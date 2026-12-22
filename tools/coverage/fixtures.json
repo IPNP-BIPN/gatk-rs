@@ -5350,12 +5350,12 @@
       ]
     },
     "AnalyzeCovariates": {
+      "$past_the_interpreter": "Rscript",
       "$why": [
         "The three report arguments take recal.table and recal2.table, the REFERENCE's own BaseRecalibrator",
         "reports over the corpus's two BAMs, or are absent: all three absent is the first refusal, and two reports",
         "whose arguments differ would be the consistency one. --intermediate-csv-file is a path or absent,",
-        "absent being the no-output refusal. --plots-report-file is held out: the plots are R's, which the",
-        "oracle image does not carry either.",
+        "absent being the no-output refusal when no plot is asked for either.",
         "Returned to the array (#1454 criteria, 2026-12-16): --plots-report-file is unset or plots.pdf. The reference runs BQSR.R in the Broad's image and the port its own rewrite in one with R ($past_the_interpreter); the five pages are compared by count, since GATK's script draws a random 2,000 points and R stamps the time."
       ],
       "--bqsr-recal-file": [
@@ -5375,7 +5375,10 @@
         "/work/out/covariates.csv",
         "null"
       ],
-      "--plots-report-file": []
+      "--plots-report-file": [
+        "<unset>",
+        "/work/out/plots.pdf"
+      ]
     },
     "CollectF1R2Counts": {
       "$why": [
@@ -14527,9 +14530,12 @@
         "/work/out/MeanQualityByCycleSpark.txt",
         "/work/out/MeanQualityByCycleSpark2.txt"
       ],
-      "--chart": [],
+      "--chart": [
+        "<unset>",
+        "/work/out/chart.pdf"
+      ],
       "$why": [
-        "The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere.",
+        "The Spark values every record walker here has.",
         "Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a row with a histogram draws one page; the PDF is compared by its page count, since the port draws with its own script and R stamps the time."
       ],
       "--sharded-output": [
@@ -14590,9 +14596,12 @@
         "/work/out/QualityScoreDistributionSpark.txt",
         "/work/out/QualityScoreDistributionSpark2.txt"
       ],
-      "--chart": [],
+      "--chart": [
+        "<unset>",
+        "/work/out/chart.pdf"
+      ],
       "$why": [
-        "The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere.",
+        "The Spark values every record walker here has.",
         "Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a row with a histogram draws one page; the PDF is compared by its page count, since the port draws with its own script and R stamps the time."
       ],
       "--sharded-output": [
@@ -14602,6 +14611,7 @@
       ]
     },
     "CollectBaseDistributionByCycleSpark": {
+      "$past_the_interpreter": "Rscript",
       "--input": [
         "/work/fixtures/reads.bam",
         "/work/fixtures/reads2.bam"
@@ -14652,9 +14662,12 @@
         "/work/out/CollectBaseDistributionByCycleSpark.txt",
         "/work/out/CollectBaseDistributionByCycleSpark2.txt"
       ],
-      "--chart": [],
+      "--chart": [
+        "<unset>",
+        "/work/out/chart.pdf"
+      ],
       "$why": [
-        "The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere.",
+        "The Spark values every record walker here has.",
         "Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. Its metrics carry no histogram, so neither side draws; onStartup still asks whether this is the Lite image, so the reference runs in the Broad's image ($past_the_interpreter), and the pair measures that no file is written."
       ],
       "--sharded-output": [

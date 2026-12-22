@@ -12,7 +12,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 
 **100%** is ROADMAP.md's "What 100% repro means": `yes`, or the criteria not met yet. `tests` is the reference's integration tests replayed on both sides, `t=2` and `t=3` the covering arrays (t=3 on the critical path only), `held-out` an argument no array varies, `fuzzer` the differential fuzzer, `quarantine` a field set aside (a `run_array:` entry is one of the covering array's own masks, declared in `tools/coverage/run_array.py`), and `masks unmeasured` a covering array whose run did not record which masks fired. A criterion nothing has measured is not met.
 
-**92 of 312 tools are at 100%.**
+**93 of 312 tools are at 100%.**
 
 | tool | port | state | records | files | argument rows | t | fuzzer branches | test resources | inputs | held-out arguments | quarantined | 100% |
 |---|---|---|---:|---:|---:|---:|---|---|---:|---:|---|---|
@@ -26,7 +26,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | AddOrReplaceReadGroups | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | AddOriginalAlignmentTags | gatk-rs | oracle-backed | 16 suite | 0 suite | 26/26 (100.0%) | 2 | 2242 probes (+0), 0/14 diverge | 2/2 | 4 | 0 | run_array:md5-of-compressed | quarantine |
 | AlleleFrequencyQC | gatk-rs | oracle-backed | 408 suite | 0 suite | 32/32 (100.0%) | 2 | 3941 probes (+0), 0/16 diverge | 1/2 | 13 | 0 | run_array:png-shape, run_array:r-exports-skipped | tests, quarantine |
-| AnalyzeCovariates | gatk-rs | oracle-backed | 15 suite | 0 suite | 11/11 (100.0%) | 2 | 1760 probes (+1), 0/7 diverge | 0/0 (4 unextracted) | 2 | 1 | none | tests, held-out |
+| AnalyzeCovariates | gatk-rs | oracle-backed | 15 suite | 0 suite | 11/11 (100.0%) | 2 | 1760 probes (+1), 0/7 diverge | 0/0 (4 unextracted) | 2 | 0 | none | tests |
 | AnalyzeSaturationMutagenesis | gatk-rs | oracle-backed | 30 suite | 0 suite | 21/21 (100.0%) | 2 | 3009 probes (+5), 0/11 diverge | no invocation | 7 | 0 | none; limit [asm-rejected-reads](#asm-rejected-reads) | yes |
 | AnnotateIntervals | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 2269 probes (+54), 0/11 diverge | 9/9 | 4 | 0 | none | yes |
 | AnnotateVcfWithBamDepth | gatk-rs | oracle-backed | 54 suite | 0 suite | 23/23 (100.0%) | 2 | 2536 probes (+5), 0/11 diverge | 1/1 | 6 | 0 | none | yes |
@@ -71,7 +71,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CollectAllelicCountsSpark | gatk-rs | oracle-backed | 72 | 11 | 28/28 (100.0%) | 2 | 3159 probes (+1), 0/14 diverge | 0/0 (1 unextracted) | 6 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests |
 | CollectArraysVariantCallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 11/11 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectBaseDistributionByCycle | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| CollectBaseDistributionByCycleSpark | gatk-rs | oracle-backed | 6 | 2 | 22/22 (100.0%) | 2 | 2141 probes (+5), 0/9 diverge | 10/10 | 4 | 1 | none; limit [array-wall-clock](#array-wall-clock) | held-out |
+| CollectBaseDistributionByCycleSpark | gatk-rs | oracle-backed | 6 | 2 | 22/22 (100.0%) | 2 | 2141 probes (+5), 0/9 diverge | 10/10 | 4 | 0 | none; limit [array-wall-clock](#array-wall-clock) | yes |
 | CollectDuplicateMetrics | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectF1R2Counts | gatk-rs | oracle-backed | 24 suite | 12 suite | 27/27 (100.0%) | 2 | 3174 probes (+27), 0/12 diverge | 1/7 (2 unextracted) | 6 | 0 | none; limit [array-identity-hash-order](#array-identity-hash-order) | tests |
 | CollectGcBiasMetrics | picard-rs | oracle-backed | not vendored | not vendored | 27/27 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -224,7 +224,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | MarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 30/30 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | MarkIlluminaAdapters | picard-rs | oracle-backed | not vendored | not vendored | 28/28 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | MeanQualityByCycle | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| MeanQualityByCycleSpark | gatk-rs | oracle-backed | 9 | 2 | 23/23 (100.0%) | 2 | 2157 probes (+4), 0/10 diverge | 5/8 (1 inapplicable) | 4 | 1 | none; limit [array-wall-clock](#array-wall-clock) | tests, held-out |
+| MeanQualityByCycleSpark | gatk-rs | oracle-backed | 9 | 2 | 23/23 (100.0%) | 2 | 2157 probes (+4), 0/10 diverge | 5/8 (1 inapplicable) | 4 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | MergeAnnotatedRegions | gatk-rs | oracle-backed | 14 suite | 0 suite | 26/26 (100.0%) | 2 | 2518 probes (+0), 0/11 diverge | 2/2 | 8 | 0 | none | yes |
 | MergeAnnotatedRegionsByAnnotation | gatk-rs | oracle-backed | 9 suite | 0 suite | 27/27 (100.0%) | 2 | 2464 probes (+0), 0/12 diverge | 1/1 | 8 | 0 | none | yes |
 | MergeBamAlignment | picard-rs | oracle-backed | not vendored | not vendored | 38/38 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -265,7 +265,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintSVEvidence | gatk-rs | oracle-backed | 27 suite | 0 suite | 17/17 (100.0%) | 2 | 2287 probes (+0), 0/9 diverge | 8/8 | 8 | 0 | none | yes |
 | PrintVariantsSpark | gatk-rs | oracle-backed | 19 | 5 | 27/27 (100.0%) | 2 | 2245 probes (+2), 0/9 diverge | 0/0 (1 inapplicable) | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | yes |
 | QualityScoreDistribution | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| QualityScoreDistributionSpark | gatk-rs | oracle-backed | 6 | 2 | 23/23 (100.0%) | 2 | 2138 probes (+4), 0/14 diverge | 1/8 | 4 | 1 | none; limit [array-wall-clock](#array-wall-clock) | tests, held-out |
+| QualityScoreDistributionSpark | gatk-rs | oracle-backed | 6 | 2 | 23/23 (100.0%) | 2 | 2138 probes (+4), 0/14 diverge | 1/8 | 4 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | RampedHaplotypeCaller | gatk-rs | oracle-backed | 576 suite | 50 suite | 58/58 (100.0%) | 2 | 14204 probes (+0), 0/38 diverge | 3/5 | 16 | 0 | run_array:md5-of-compressed, run_array:tribble-mtime; limit [identity-hashes](#identity-hashes) | tests, quarantine |
 | ReadAnonymizer | gatk-rs | oracle-backed | 28 suite | 0 suite | 22/22 (100.0%) | 2 | 2296 probes (+1), 0/9 diverge | 1/1 (1 unextracted) | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | ReadsPipelineSpark | gatk-rs | oracle-backed | 133 | 48 | 57/57 (100.0%) | 2 | 13633 probes (+6), 0/31 diverge | 0/0 (1 inapplicable) | 14 | 8 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | held-out |
@@ -530,9 +530,9 @@ Suites: `analyze-covariates`.
 
 Inputs: `recal.table`, `recal2.table`.
 
-Held out: `--plots-report-file`.
+Held out: none.
 
-The three report arguments take recal.table and recal2.table, the REFERENCE's own BaseRecalibrator reports over the corpus's two BAMs, or are absent: all three absent is the first refusal, and two reports whose arguments differ would be the consistency one. --intermediate-csv-file is a path or absent, absent being the no-output refusal. --plots-report-file is held out: the plots are R's, which the oracle image does not carry either. Returned to the array (#1454 criteria, 2026-12-16): --plots-report-file is unset or plots.pdf. The reference runs BQSR.R in the Broad's image and the port its own rewrite in one with R ($past_the_interpreter); the five pages are compared by count, since GATK's script draws a random 2,000 points and R stamps the time.
+The three report arguments take recal.table and recal2.table, the REFERENCE's own BaseRecalibrator reports over the corpus's two BAMs, or are absent: all three absent is the first refusal, and two reports whose arguments differ would be the consistency one. --intermediate-csv-file is a path or absent, absent being the no-output refusal when no plot is asked for either. Returned to the array (#1454 criteria, 2026-12-16): --plots-report-file is unset or plots.pdf. The reference runs BQSR.R in the Broad's image and the port its own rewrite in one with R ($past_the_interpreter); the five pages are compared by count, since GATK's script draws a random 2,000 points and R stamps the time.
 
 ### AnalyzeSaturationMutagenesis
 
@@ -826,9 +826,9 @@ Suites: `spark-walkers`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`.
 
-Held out: `--chart`.
+Held out: none.
 
-The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere. Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. Its metrics carry no histogram, so neither side draws; onStartup still asks whether this is the Lite image, so the reference runs in the Broad's image ($past_the_interpreter), and the pair measures that no file is written.
+The Spark values every record walker here has. Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. Its metrics carry no histogram, so neither side draws; onStartup still asks whether this is the Lite image, so the reference runs in the Broad's image ($past_the_interpreter), and the pair measures that no file is written.
 
 ### CollectF1R2Counts
 
@@ -1714,9 +1714,9 @@ Suites: `spark-walkers`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`.
 
-Held out: `--chart`.
+Held out: none.
 
-The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere. Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a row with a histogram draws one page; the PDF is compared by its page count, since the port draws with its own script and R stamps the time.
+The Spark values every record walker here has. Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a row with a histogram draws one page; the PDF is compared by its page count, since the port draws with its own script and R stamps the time.
 
 ### MergeAnnotatedRegions
 
@@ -2036,9 +2036,9 @@ Suites: `spark-walkers`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`.
 
-Held out: `--chart`.
+Held out: none.
 
-The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere. Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a row with a histogram draws one page; the PDF is compared by its page count, since the port draws with its own script and R stamps the time.
+The Spark values every record walker here has. Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a row with a histogram draws one page; the PDF is compared by its page count, since the port draws with its own script and R stamps the time.
 
 ### RampedHaplotypeCaller
 
