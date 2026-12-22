@@ -1677,17 +1677,12 @@ impl Schema {
         }
     }
 
-    /// The filters of the text, and the local-to-global index the cell stores.
+    /// The filters of the text, in the order given, as the local-to-global index the cell stores.
     fn filter_bytes(&self, vc: &VariantContext) -> Result<Vec<u8>, Reason> {
         let names: Vec<String> = match &vc.filters {
             None => Vec::new(),
             Some(filters) if filters.is_empty() => vec!["PASS".to_string()],
-            Some(filters) => gatk_engine::java_hash::hash_set_order(filters).map_err(|_| {
-                format!(
-                    "the record at {}:{} has more filters than this port lays out as a Java set.",
-                    vc.contig, vc.start
-                )
-            })?,
+            Some(filters) => filters.clone(),
         };
         let mut out = Vec::with_capacity(names.len() * 4);
         for name in names {

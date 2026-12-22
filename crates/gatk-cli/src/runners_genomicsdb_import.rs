@@ -1218,6 +1218,11 @@ fn sample_cells<'a>(
                     java_absolute_path(&sample.path)
                 )));
             }
+            // htsjdk hands the library a set of filters, which its encoder writes sorted.
+            if let (false, Some(filters)) = (bypass, &mut record.filters) {
+                filters.sort();
+                filters.dedup();
+            }
             let cell = schema.cell(&record, row, contig_offset);
             done = cell.is_err();
             return Some(cell);

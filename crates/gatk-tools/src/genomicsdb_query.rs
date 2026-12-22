@@ -245,7 +245,8 @@ fn parse_len(value: &Json) -> Result<Len, Reason> {
         _ => None,
     };
     match text.as_deref() {
-        Some("var") => Ok(Len::Var),
+        // `var` is what the importer gives a String, `VAR` a `Number=.` of any other type.
+        Some("var" | "VAR") => Ok(Len::Var),
         Some("A") => Ok(Len::A),
         Some("R") => Ok(Len::R),
         Some("G") => Ok(Len::G),
@@ -3813,21 +3814,36 @@ fn unordered_order(codes: &[u64]) -> Result<Vec<usize>, Reason> {
 /// back as it came in. `BCF2Codec` decodes typed values, so `VCFEncoder` re-encodes the record:
 /// a Float is a `Double` printed by `formatVCFDouble`, QUAL goes through `formatQualValue`, the
 /// FORMAT keys are `GT` then the others sorted, a key no sample sets is dropped, and each sample's
-/// trailing missing values are trimmed. `header` is the workspace's header text.
+/// trailing missing values are trimmed. A list of numbers loses its missing ones
+/// (`decodeTypedValue`), and AD and PL all that follows their first (`decodeIntArray`). `header` is
+/// the workspace's header text.
 ///
 /// shortcut: the floats are read back from htslib's six significant digits rather than from the
 /// float32 cells, so a value within 1e-6 of a rounding boundary of `formatVCFDouble` could print
 /// differently; stream the raw bits if a measurement ever shows one.
 pub fn as_bcf2_decoded(header: &str, records: &str) -> String {
-    let floats = |kind: &str| -> std::collections::HashSet<String> {
+    let typed = |kind: &str, of: &str| -> std::collections::HashSet<String> {
         header
             .lines()
             .filter_map(|line| line.strip_prefix(&format!("##{kind}=<ID=")))
-            .filter(|rest| rest.contains(",Type=Float"))
+            .filter(|rest| rest.contains(&format!(",Type={of},")))
             .filter_map(|rest| rest.split(',').next().map(str::to_string))
             .collect()
     };
-    let (info_floats, format_floats) = (floats("INFO"), floats("FORMAT"));
+    let (info_floats, format_floats) = (typed("INFO", "Float"), typed("FORMAT", "Float"));
+    let (info_integers, format_integers) = (typed("INFO", "Integer"), typed("FORMAT", "Integer"));
+    let pruned = |key: &str, value: &str| -> String {
+        let items = value.split(',');
+        let kept: Vec<&str> = if matches!(key, "AD" | "PL") {
+            items.take_while(|item| *item != ".").collect()
+        } else {
+            items.filter(|item| *item != ".").collect()
+        };
+        match kept[..] {
+            [] => ".".to_string(),
+            _ => kept.join(","),
+        }
+    };
     let float = |value: &str| -> String {
         value
             .split(',')
@@ -3855,7 +3871,10 @@ pub fn as_bcf2_decoded(header: &str, records: &str) -> String {
                 .split(';')
                 .map(|entry| match entry.split_once('=') {
                     Some((key, value)) if info_floats.contains(key) => {
-                        format!("{key}={}", float(value))
+                        format!("{key}={}", float(&pruned(key, value)))
+                    }
+                    Some((key, value)) if info_integers.contains(key) => {
+                        format!("{key}={}", pruned(key, value))
                     }
                     _ => entry.to_string(),
                 })
@@ -3869,6 +3888,11 @@ pub fn as_bcf2_decoded(header: &str, records: &str) -> String {
                 .map(|sample| {
                     let mut values: Vec<String> = sample.split(':').map(str::to_string).collect();
                     values.resize(keys.len(), ".".to_string());
+                    for (key, value) in keys.iter().zip(&mut values) {
+                        if format_floats.contains(key) || format_integers.contains(key) {
+                            *value = pruned(key, value);
+                        }
+                    }
                     values
                 })
                 .collect();
@@ -3952,6 +3976,13 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
 chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ=39600.000|36000.000||0.000;AS_RAW_MQRankSum=|0.000,1||;AS_RAW_ReadPosRankSum=|1.300,1||;AS_SB_TABLE=6,5|5,5||0,0;BaseQRankSum=0.842;DP=48;ExcessHet=3.01;MQRankSum=0.00;RAW_MQandDP=108000,30;ReadPosRankSum=1.25	GT:AD:DP:GQ:MIN_DP:PL:SB	./.:11,10,0,0:21:99:.:230,0,260,263,290,553,263,290,553,553:6,5,5,5	./.:.:19:30:18:0,30,450,30,450,450,30,450,450,450	.:0,0,8,0:8:99:.:300,320,0,320
 "#;
         assert_eq!(super::as_bcf2_decoded(header, vcf_codec), bcf_codec);
+        // A sample without the last allele of its record, and one without the middle one.
+        let records =
+            "1\t9\t.\tC\tG,T\t.\t.\tRAW_MQandDP=1,.\tGT:AD:SB\t0/1:9,1,.:1,.,3,4\t0/2:9,.,1:.\n";
+        assert_eq!(
+            super::as_bcf2_decoded(header, records),
+            "1\t9\t.\tC\tG,T\t.\t.\tRAW_MQandDP=1\tGT:AD:SB\t0/1:9,1:1,3,4\t0/2:9\n"
+        );
     }
 
     use super::*;
