@@ -33275,6 +33275,7 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument orf was missing: Argument 'orf' is required")
     })?;
     let defaults = asm::Settings::default();
+    let write_rejected_reads = flag(parser, "write-rejected-reads");
     let settings = asm::Settings {
         min_q: number_or(parser, "min-q", defaults.min_q),
         min_length: number_or(parser, "min-length", defaults.min_length),
@@ -33291,7 +33292,7 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
             .unwrap_or(defaults.codon_translation),
         paired_mode: flag(parser, "paired-mode"),
         dont_ignore_disjoint_pairs: flag(parser, "dont-ignore-disjoint-pairs"),
-        write_rejected_reads: flag(parser, "write-rejected-reads"),
+        write_rejected_reads,
     };
     let thrown = |error: asm::AsmError| match error {
         asm::AsmError::User(message) => Thrown::user(message),
@@ -33314,26 +33315,27 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
     };
     let mut run = asm::Run::start(settings, coordinate_sorted, contigs, &bases).map_err(thrown)?;
 
-    let mut broken = None;
+    // The pass goes on as its rejected reads are asked for, by the writer or by the loop. What
+    // stops it, the input's refusal before the tool's own, is kept for after the writer.
+    let refusal = std::cell::RefCell::new(None);
     let mut reads = source.records_all().map_err(reads_traversal_error)?;
-    let traversed = run.traverse(std::iter::from_fn(|| match reads.next()? {
+    let pass = run.traverse(std::iter::from_fn(|| match reads.next()? {
         Ok(read) => Some(read),
         Err(error) => {
-            broken = Some(error);
+            *refusal.borrow_mut() = Some(reads_traversal_error(error));
             None
         }
     }));
-    if let Some(error) = broken {
-        return Err(reads_traversal_error(error));
-    }
-    traversed.map_err(thrown)?;
-
-    // `onTraversalSuccess`: the eight reports in their order, then the rejected reads' writer is
-    // closed.
-    for (suffix, text) in run.reports().map_err(thrown)? {
-        write_file(&format!("{prefix}{suffix}"), text.as_bytes())?;
-    }
-    if let Some(rejected) = run.rejected_reads() {
+    let stopped = || (refusal.borrow().is_some()).then(|| Err(gatk_tools::sam_output::refused()));
+    let mut rejected = pass
+        .map(|read| {
+            read.map_err(|error| {
+                refusal.borrow_mut().get_or_insert_with(|| thrown(error));
+                gatk_tools::sam_output::refused()
+            })
+        })
+        .chain(std::iter::once_with(stopped).flatten());
+    let written = if write_rejected_reads {
         let command_line = crate::command_line::expanded("AnalyzeSaturationMutagenesis", parser);
         let options = gatk_tools::sam_output::Options {
             intervals: Vec::new(),
@@ -33347,16 +33349,21 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
         let mut out_header =
             gatk_tools::sam_output::header_for_sam_writer(&header, asm::TOOL_NAME, &options);
         out_header.attributes.set("SO", "unsorted");
-        let (level, deflater) = output_compression(parser);
-        let (bytes, bai) = gatk_tools::sam_output::write_records_with(
-            &out_header,
-            rejected,
-            false,
-            level,
-            deflater,
-        )
-        .map_err(reads_traversal_error)?;
-        write_bam(parser, &format!("{prefix}.rejected.bam"), &bytes, bai)?;
+        let output = format!("{prefix}.rejected.bam");
+        write_read_stream(parser, &output, &out_header, &mut rejected, false)
+    } else {
+        rejected.by_ref().for_each(drop);
+        Ok(None)
+    };
+    drop(rejected);
+    if let Some(refusal) = refusal.into_inner() {
+        return Err(refusal);
+    }
+    written?;
+
+    // `onTraversalSuccess`: the eight reports in their order.
+    for (suffix, text) in run.reports().map_err(thrown)? {
+        write_file(&format!("{prefix}{suffix}"), text.as_bytes())?;
     }
     Ok(None)
 }
