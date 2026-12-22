@@ -152,18 +152,18 @@ pub fn prior(read_base: u8, haplotype_base: u8, quality: u8) -> f64 {
 }
 
 /// Every quality's three probabilities, computed once by the functions above.
-struct Tables {
+pub(crate) struct Tables {
     /// `qual_to_prob(q)`.
-    prob: [f64; 256],
+    pub(crate) prob: [f64; 256],
     /// `qual_to_error_prob(q)`.
-    error: [f64; 256],
+    pub(crate) error: [f64; 256],
     /// `qual_to_error_prob(q) / TRISTATE_CORRECTION`, what [`prior`] gives a mismatch.
-    mismatch: [f64; 256],
+    pub(crate) mismatch: [f64; 256],
     /// `match_to_match_prob(insertion, deletion)`, indexed `insertion * 256 + deletion`.
-    match_to_match: Vec<f64>,
+    pub(crate) match_to_match: Vec<f64>,
 }
 
-static TABLES: std::sync::LazyLock<Tables> = std::sync::LazyLock::new(|| {
+pub(crate) static TABLES: std::sync::LazyLock<Tables> = std::sync::LazyLock::new(|| {
     let prob = std::array::from_fn(|q| qual_to_prob(q as f64));
     let error = std::array::from_fn(|q| qual_to_error_prob(q as f64));
     let mismatch = std::array::from_fn(|q| qual_to_error_prob(q as f64) / TRISTATE_CORRECTION);
@@ -280,14 +280,14 @@ pub struct HmmRead<'a> {
 /// Each lane is one read and does that read's own multiplies and adds, never fused, so computing
 /// the lanes in one vector instruction cannot move a bit.
 #[derive(Clone, Copy)]
-struct Cell<const N: usize> {
-    m: [f64; N],
-    x: [f64; N],
-    y: [f64; N],
+pub(crate) struct Cell<const N: usize> {
+    pub(crate) m: [f64; N],
+    pub(crate) x: [f64; N],
+    pub(crate) y: [f64; N],
 }
 
 impl<const N: usize> Cell<N> {
-    const ZERO: Self = Cell {
+    pub(crate) const ZERO: Self = Cell {
         m: [0.0; N],
         x: [0.0; N],
         y: [0.0; N],

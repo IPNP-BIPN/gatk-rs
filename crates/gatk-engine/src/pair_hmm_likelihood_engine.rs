@@ -557,33 +557,63 @@ impl PairHmmLikelihoodEngine {
             let processed = self.modify_read_qualities(sample_reads)?;
             Self::print_processed(&processed, sample_reads, Some(overlap_range));
             let mut sample_values = vec![vec![0.0; processed.len()]; haplotypes.len()];
-            for (r, read) in processed.iter().enumerate() {
-                let (insertion, deletion, gap_continuation) = self.impute(read)?;
-                // `UNCLIPPED_ORIGINAL_SPAN_ATTR`: the original read's unclipped span.
-                let original = &sample_reads[r];
-                let span = (
-                    crate::read_utils::unclipped_start(original),
-                    crate::read_utils::unclipped_end(original),
+            // Each haplotype against its reads at once; what is refused is reported below, in the
+            // reference's order, read by read.
+            let mut imputed = Vec::with_capacity(processed.len());
+            let mut refused = None;
+            for read in &processed {
+                match self.impute(read) {
+                    Ok(penalties) => imputed.push(penalties),
+                    Err(error) => {
+                        refused = Some(error);
+                        break;
+                    }
+                }
+            }
+            let hmm_reads: Vec<HmmRead<'_>> = (processed.iter().zip(&imputed))
+                .map(|(read, (insertion, deletion, gap_continuation))| HmmRead {
+                    bases: &read.bases,
+                    quals: &read.qualities,
+                    insertion_quals: insertion,
+                    deletion_quals: deletion,
+                    gap_continuation,
+                })
+                .collect();
+            // `UNCLIPPED_ORIGINAL_SPAN_ATTR`: the original read's unclipped span.
+            let spans: Vec<(i32, i32)> = (sample_reads.iter())
+                .map(|original| {
+                    (
+                        crate::read_utils::unclipped_start(original),
+                        crate::read_utils::unclipped_end(original),
+                    )
+                })
+                .collect();
+            let mut answers = Vec::with_capacity(haplotypes.len());
+            for (haplotype, pd) in haplotype_bases.iter().zip(&pd) {
+                let extent = &pd.determined_extent;
+                let margin = overlap_range + 1;
+                let near: Vec<usize> = (0..hmm_reads.len())
+                    .filter(|&r| {
+                        let span = spans[r];
+                        overlap_range < 0
+                            || (extent.start <= span.1 + margin && span.0 - margin <= extent.end)
+                    })
+                    .collect();
+                let scored = crate::pd_pair_hmm::pd_reads_likelihoods_given_haplotype_log10(
+                    haplotype,
+                    &pd.alternate_bases,
+                    &near.iter().map(|&r| hmm_reads[r]).collect::<Vec<_>>(),
                 );
+                let mut row = vec![Ok(f64::NEG_INFINITY); hmm_reads.len()];
+                for (r, answer) in near.into_iter().zip(scored) {
+                    row[r] = answer;
+                }
+                answers.push(row);
+            }
+            for (r, read) in hmm_reads.iter().enumerate() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
-                    let extent = &pd[a].determined_extent;
-                    let margin = overlap_range + 1;
-                    let likelihood = if overlap_range < 0
-                        || (extent.start <= span.1 + margin && span.0 - margin <= extent.end)
-                    {
-                        crate::pd_pair_hmm::pd_read_likelihood_given_haplotype_log10(
-                            haplotype,
-                            &pd[a].alternate_bases,
-                            &read.bases,
-                            &read.qualities,
-                            &insertion,
-                            &deletion,
-                            &gap_continuation,
-                        )
-                        .map_err(LikelihoodEngineError::Thrown)?
-                    } else {
-                        f64::NEG_INFINITY
-                    };
+                    let likelihood = std::mem::replace(&mut answers[a][r], Ok(0.0))
+                        .map_err(LikelihoodEngineError::Thrown)?;
                     sample_values[a][r] = likelihood;
                     if let Some(text) = results.as_deref_mut() {
                         let fastq =
@@ -597,15 +627,18 @@ impl PairHmmLikelihoodEngine {
                             "\n{}\t[{}]\t{}\t{}\t{}\t{}\t{}\t{}",
                             String::from_utf8_lossy(haplotype),
                             flags.join(", "),
-                            String::from_utf8_lossy(&read.bases),
-                            fastq(&read.qualities),
-                            fastq(&insertion),
-                            fastq(&deletion),
-                            fastq(&gap_continuation),
+                            String::from_utf8_lossy(read.bases),
+                            fastq(read.quals),
+                            fastq(read.insertion_quals),
+                            fastq(read.deletion_quals),
+                            fastq(read.gap_continuation),
                             java_scientific(likelihood),
                         ));
                     }
                 }
+            }
+            if let Some(error) = refused {
+                return Err(error);
             }
             hmm_qualities.push(processed.into_iter().map(|p| p.qualities).collect());
             values.push(sample_values);
