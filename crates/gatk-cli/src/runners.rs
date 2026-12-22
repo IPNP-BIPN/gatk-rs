@@ -9344,10 +9344,11 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         ),
     };
 
-    // The reads of every `--input`, kept with the header they came from: the sample a read belongs
-    // to is its read group's, and the two names above pick which pileup a read lands in.
+    // The reads of every `--input` by contig and sample: the sample a read belongs to is its read
+    // group's, and the two names above pick which pileup a read lands in.
     let resolved = resolve_read_filters(parser, "ValidateBasicSomaticShortMutations")?;
-    let mut reads: Vec<(String, htsjdk_bam::record::BamRecord)> = Vec::new();
+    let mut reads: std::collections::HashMap<(String, String), Vec<htsjdk_bam::record::BamRecord>> =
+        std::collections::HashMap::new();
     for path in arguments(parser, "input") {
         let source =
             gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
@@ -9358,7 +9359,11 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
             .map_err(|error| Thrown::user(format!("{error:?}")))?
         {
             let sample = gatk_engine::read_pileup::sample_name(&read, &header).unwrap_or_default();
-            reads.push((sample, read));
+            let contig = header
+                .sequences
+                .get(read.reference_index as usize)
+                .map_or_else(String::new, |sequence| sequence.name.clone());
+            reads.entry((contig, sample)).or_default().push(read);
         }
     }
 
@@ -9406,23 +9411,14 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         // The pileup of one named sample at the record's START, which is the locus the validator
         // counts at.
         let pileup_of = |wanted: &str| -> Option<gatk_engine::read_pileup::ReadPileup<'_>> {
-            let elements: Vec<gatk_engine::pileup::PileupElement> = reads
-                .iter()
-                .filter(|(sample, _)| sample == wanted)
-                .filter_map(|(_, read)| {
-                    let offset = record.start as i32 - read.alignment_start;
-                    gatk_engine::pileup::PileupElement::for_read_and_offset(read, offset)
-                })
-                .collect();
-            if elements.is_empty() {
-                None
-            } else {
-                Some(gatk_engine::read_pileup::ReadPileup::new(
-                    &record.contig,
-                    record.start as i32,
-                    elements,
-                ))
-            }
+            let pileup = gatk_engine::read_pileup::pileup_from_reads(
+                &record.contig,
+                record.start as i32,
+                reads.get(&(record.contig.clone(), wanted.to_string()))?,
+                |read| read.flags & 0x200 == 0,
+                |read| read.flags & 0x400 == 0,
+            );
+            (!pileup.elements.is_empty()).then_some(pileup)
         };
         let case = pileup_of(&options.validation_case_name);
         let control = pileup_of(&options.validation_control_name);

@@ -183,14 +183,16 @@ pub fn variant_sample(variant: &VariantContext) -> Option<String> {
         .map(|genotype| genotype.sample_name.clone())
 }
 
-/// The alt and total counts of one site, from the reads the walker handed to `apply`.
+/// The alt and total counts of one site, from the reads the walker handed to `apply`: its
+/// `ReadsContext` holds the reads that overlap the site and no other.
 ///
 /// Each read is walked to the variant's start; a read that does not land exactly there is dropped,
 /// and a read that lands there inside a deletion counts towards the total alone.
 pub fn site_counts(reads: &[BamRecord], start: i32, alt_base: u8) -> AltAndTotalReadCounts {
     let mut counts = AltAndTotalReadCounts::default();
     for read in reads {
-        if read.flags & VENDOR_QUALITY_CHECK_FAILED != 0 {
+        let (first, last) = reachable_starts(read);
+        if read.flags & VENDOR_QUALITY_CHECK_FAILED != 0 || start < first || start > last {
             continue;
         }
         let mut machine = AlignmentStateMachine::new(read);
@@ -219,13 +221,13 @@ pub fn site_counts(reads: &[BamRecord], start: i32, alt_base: u8) -> AltAndTotal
     counts
 }
 
-/// The starts [`site_counts`] can count `read` at: the walk starts one base before the read and
-/// can step one past its end, and a site anywhere else is dropped. A tool streaming its reads past
-/// the sites asks only these.
+/// The starts [`site_counts`] can count `read` at: the bases it is aligned over. The walk would
+/// also land one past the read's end, where the walker hands the site no such read. A tool
+/// streaming its reads past the sites asks only these.
 pub fn reachable_starts(read: &BamRecord) -> (i32, i32) {
     (
-        read.alignment_start - 1,
-        read.alignment_start + read.cigar.reference_length() as i32,
+        read.alignment_start,
+        read.alignment_start + read.cigar.reference_length() as i32 - 1,
     )
 }
 
@@ -415,10 +417,10 @@ mod tests {
         assert!(rows[0].1.is_nan());
     }
 
-    /// A read counts nowhere outside [`reachable_starts`], whatever its cigar: clips, insertions,
-    /// deletions, skips, a leading deletion and no cigar at all.
+    /// A read counts only over the bases it is aligned to, the one past its end not among them,
+    /// whatever its cigar: clips, insertions, deletions, skips, a leading deletion and none at all.
     #[test]
-    fn a_read_counts_only_inside_its_reachable_starts() {
+    fn a_read_counts_only_where_it_is_aligned() {
         use htsjdk_bam::text_parse::parse_cigar;
         for cigar in [
             "",
@@ -439,9 +441,9 @@ mod tests {
                 cigar: parsed,
                 ..BamRecord::default()
             };
-            let (low, high) = reachable_starts(&read);
+            let past = 50 + read.cigar.reference_length() as i32;
             for start in 0..300 {
-                if start < low || start > high {
+                if start < 50 || start >= past {
                     assert_eq!(
                         site_counts(std::slice::from_ref(&read), start, b'A').total,
                         0,
