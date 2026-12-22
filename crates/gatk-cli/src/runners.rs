@@ -32785,7 +32785,7 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
     )
     .map_err(thrown)?
     else {
-        crate::runners_spark::sv_discovery_with_complex(
+        spark_runners::sv_discovery_with_complex(
             parser, TOOL, &header, &records, &canonical, &output,
         )?;
         return Ok(None);
