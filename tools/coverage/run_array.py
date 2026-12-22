@@ -99,6 +99,7 @@ NORMALISATIONS = {
     "scorer-pickle": ("mask", "a scorer pickle's frames and its script's temporary-file digits"),
     "bwa-image-addresses": ("mask", "a BWA-MEM index image's pointers and structure padding"),
     "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's or a MAF's GATKCommandLine Date"),
+    "assembly-seconds": ("mask", "how many seconds each local assembly took, in FindBreakpointEvidenceSpark's intervals"),
     "maf-header-order": ("decode", "a MAF's `source` and `GATKCommandLine` lines put in one order when they stand as "
                                    "their hash codes say"),
     "identity-hashes": ("mask", "JVM identity hashes in HaplotypeCaller's debug files, and their line order"),
@@ -1042,7 +1043,11 @@ def zip_members(raw):
         try:
             text = without_start_time(content.decode("utf-8"))
         except UnicodeDecodeError:
-            text = f"BINARY sha256={hashlib.sha256(content).hexdigest()} bytes={len(content)}"
+            # A BAM or its index is judged by what it holds, as it is outside an archive.
+            with tempfile.TemporaryDirectory() as folder:
+                archive.extractall(folder)
+                text = bgzf_content(Path(folder) / name, content)
+            text = text or f"BINARY sha256={hashlib.sha256(content).hexdigest()} bytes={len(content)}"
         rendered.append(f"[{name}: {text}]")
     return "ZIP " + " ".join(rendered)
 
@@ -1378,6 +1383,10 @@ def maf_tool_lines(text):
     return MAF_TOOL_LINES.sub(one_order, text)
 
 
+# `AlignedAssemblyOrExcuse.writeIntervalFile`'s line of `--breakpoint-intervals`: how long an assembly took.
+ASSEMBLY_SECONDS = re.compile(r"(\tproduced \d+ contigs in )\d+( secs\.)$", re.MULTILINE)
+
+
 def without_start_time(text):
     """A metrics file with its wall-clock line taken out, and a MAF's and a VCF header's dates.
 
@@ -1393,7 +1402,10 @@ def without_start_time(text):
     masked = MAF_DATE.sub(r"\g<1><date>\g<2>", masked)
     if masked != text:
         note("start-time")
-    return masked
+    timed = ASSEMBLY_SECONDS.sub(r"\1<seconds>\2", masked)
+    if timed != masked:
+        note("assembly-seconds")
+    return timed
 
 
 # log4j's `%d{HH:mm:ss.SSS}` at the head of a GATK log line.

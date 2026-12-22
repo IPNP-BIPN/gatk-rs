@@ -71,6 +71,10 @@ import tempfile  # noqa: E402
 with tempfile.TemporaryDirectory() as tmp:
     eof = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
     assert run_array.bgzf_content(Path(tmp) / "in.tbi", eof).startswith("INDEX CONTENT")
+# How long an assembly took is set aside, how many contigs it gave is not.
+line = "0\t21:1-9\tproduced {} contigs in {} secs.\n"
+timed = [fired(lambda: run_array.without_start_time(line.format(*said))) for said in ((7, 1), (7, 0), (8, 0))]
+assert timed[0] == timed[1] != timed[2] and timed[0][1] == {"assembly-seconds"}, timed
 # One ulp of x86-64 Java's log10 against the port's (the matrix of fuzz case HBVR/HOSTILE).
 assert run_array.log10_ulp_rounded("V:10 0 1 60 -2.2560418816392485 -16.521042908945788 G") == \
     run_array.log10_ulp_rounded("V:10 0 1 60 -2.2560418816392485 -16.521042908945844 G") == \
@@ -96,6 +100,15 @@ with tempfile.TemporaryDirectory() as tmp:
         path.write_bytes(bgzf_block(b"BAM\1" + b"@HD\tVN:1.6\n" * 50, level) + b"##fileformat=VCFv4.2\n")
         judged.append(run_array.bgzf_content(path, path.read_bytes()))
     assert judged[0] == judged[1] and "after the last block" in judged[0], judged
+    # The same inside a zip, where another content still differs.
+    import io, zipfile  # noqa: E401,E402
+    zipped = []
+    for text, level in ((b"BAM\1\xff", 1), (b"BAM\1\xff", 9), (b"BAM\1\xfe", 9)):
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w") as archive:
+            archive.writestr("haplotypes.bam", bgzf_block(text * 50, level))
+        zipped.append(run_array.zip_members(raw.getvalue()))
+    assert zipped[0] == zipped[1] != zipped[2] and "BGZF CONTENT" in zipped[0], zipped
     # Its .md5, which digests the compressed bytes, is judged by whether it is that file's digest.
     import hashlib  # noqa: E402
     md5 = Path(tmp) / "converted1.bam.md5"

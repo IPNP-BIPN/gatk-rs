@@ -210,10 +210,11 @@
       ],
       "rules": [
         "run_array:start-time",
+        "run_array:assembly-seconds",
         "run_array:error-log-time",
         "run_array:tribble-mtime"
       ],
-      "verdict": "byte-identical outside a metrics file's `# Started on` value, a MAF or segment file's `Date`, that of a `GATKCommandLine` header line, a log line's date and time of day and a Tribble index's record of when the file the row wrote was last modified",
+      "verdict": "byte-identical outside a metrics file's `# Started on` value, a MAF or segment file's `Date`, that of a `GATKCommandLine` header line, a log line's date and time of day, the seconds a local assembly took and a Tribble index's record of when the file the row wrote was last modified",
       "proof": [
         "`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`,",
         "`MafOutputRenderer.writeHeader` stamps `new Date()` after `| Date`, the `GATKCommandLine` line of a",
