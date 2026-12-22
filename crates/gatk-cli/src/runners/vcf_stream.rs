@@ -79,7 +79,16 @@ impl VcfStream {
         } else {
             format!("{output}.partial-{}", std::process::id())
         };
-        let index = if !create_index {
+        // `write_variant_file`'s dictionary, without which there is no index.
+        let own = super::header_dictionary(header_text);
+        let (dictionary, failed) = match super::best_index_dictionary(parser, own, None) {
+            Ok(dictionary) => (dictionary, None),
+            Err(thrown) => {
+                let message = thrown.message.unwrap_or_default();
+                (None, Some(std::io::Error::other(message)))
+            }
+        };
+        let index = if !create_index || dictionary.is_none() {
             Index::None
         } else {
             match index_feature_file::index_kind(output) {
@@ -100,24 +109,10 @@ impl VcfStream {
             partial,
             body: None,
             index,
-            // The header's `##contig` lines, as `write_variant_file` reads them.
-            dictionary: header_text
-                .lines()
-                .take_while(|line| line.starts_with('#'))
-                .filter_map(|line| {
-                    let body = line.strip_prefix("##contig=<")?.trim_end_matches('>');
-                    let name = body.split(',').find_map(|f| f.strip_prefix("ID="))?;
-                    let length = body
-                        .split(',')
-                        .find_map(|f| f.strip_prefix("length="))
-                        .and_then(|value| value.parse().ok())
-                        .unwrap_or(0);
-                    Some((name.to_string(), length))
-                })
-                .collect(),
+            dictionary: dictionary.unwrap_or_default(),
             level,
             lists: gatk_engine::vcf_text::ListFiller::new(header_text),
-            failed: None,
+            failed,
         };
         match std::fs::File::create(&stream.partial) {
             Ok(file) => {

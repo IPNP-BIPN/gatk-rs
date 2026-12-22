@@ -271,3 +271,24 @@ fn a_scored_bam_keeps_the_version_of_its_input() {
     assert_eq!(&written[8..18], b"@HD\tVN:1.5");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `getBestAvailableSequenceDictionary`: contig lines without a length are not a dictionary, so a
+/// variant walker's index lists the reference's.
+#[test]
+fn a_streamed_vcf_is_indexed_with_the_references_contigs() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/calibrate_dragstr_parallel");
+    let fasta = data.join("reference.fasta").display().to_string();
+    let dir = std::env::temp_dir().join(format!("replay-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (vcf, out) = (dir.join("in.vcf"), dir.join("out.vcf"));
+    let contig = "##contig=<ID=chr1>\n#CHROM";
+    let text = VCF.replace("#CHROM", contig).replace("chr2\t", "chr1\t");
+    std::fs::write(&vcf, text).unwrap();
+    let (vcf, out) = (vcf.display().to_string(), out.display().to_string());
+    let run = refusal(&["VariantFiltration", "-V", &vcf, "-R", &fasta, "-O", &out]);
+    assert_eq!(run, (0, String::new()));
+    let index = std::fs::read(format!("{out}.idx")).unwrap();
+    let index = String::from_utf8_lossy(&index).replace('\0', " ");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(index.contains("DICT:chr1 18000 "));
+}
