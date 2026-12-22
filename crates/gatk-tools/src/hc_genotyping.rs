@@ -750,7 +750,7 @@ impl BamoutTags {
                     .position(|a| *a == allele)
                     .map_or(-1, |i| i as i64);
                 let text = format!("{}:{}={index}", call.contig, call.start);
-                for read in &evidence[best.evidence_index].reads {
+                for read in evidence[best.evidence_index].reads.iter() {
                     self.append((read.read_name.clone(), read.flags), &text);
                 }
             }
