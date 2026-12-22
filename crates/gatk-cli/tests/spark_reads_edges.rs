@@ -504,6 +504,113 @@ fn sam_text_is_read_whole_under_an_interval() {
     }
 }
 
+/// CRAM 3.0 is refused by its number, before a read is asked for: the last of these is cut short.
+#[test]
+fn cram_3_0_is_refused_before_the_reads() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let (header, records) = htsjdk_bam::sam_file::read_sam(&sam).expect("the SAM text");
+    let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header).expect("a writer");
+    for _ in 0..5000 {
+        writer.write(&records[0]).expect("a record");
+    }
+    let bytes = writer.finish().expect("the BAM");
+    let bam = std::env::temp_dir().join(format!("gatk-cli-reads-cut-{}.bam", std::process::id()));
+    let bam = bam.to_string_lossy().to_string();
+    std::fs::write(&bam, &bytes[..bytes.len() * 6 / 10]).expect("the BAM file");
+    let refusal = "CRAM 3.0 output is not supported by GATK Spark tools.";
+    for tool in ["PrintReadsSpark", "SortSamSpark"] {
+        let args = [tool, "-I", &bam, "-R", "{ref}", "-O", "{cram}"];
+        let (status, stderr, _) = run("cut", &sam, &args);
+        assert_eq!(status, 3, "{tool}: {stderr}");
+        let version = ["--output-cram-version", "3.0"];
+        let (status, stderr, _) = run("cut", &sam, &[&args[..], &version].concat());
+        assert_eq!(status, 2, "{tool}: {stderr}");
+        assert!(stderr.contains(refusal), "{tool}: {stderr}");
+    }
+    let _ = std::fs::remove_file(&bam);
+}
+
+/// A write that sorts its reads to the header knows two orders, and refuses htsjdk's third before
+/// it asks for a read. The tools that write the reads as they come take any.
+#[test]
+fn a_sorted_write_refuses_the_duplicate_order() {
+    let coordinate = matching(100, "10M", 10, "RG:Z:g1");
+    let duplicate = coordinate.replace("SO:coordinate", "SO:duplicate");
+    let unsorted =
+        "USER ERROR has occurred: The sort order \"duplicate\" is not supported in Spark.";
+    let unwritten = "CRAM 3.0 output is not supported by GATK Spark tools.";
+    let recalibrate = "BQSRPipelineSpark -I {in} -R {ref} --known-sites {sites}";
+    let pipeline = "ReadsPipelineSpark -I {in} -R {ref} --known-sites {sites} -O {vcf}";
+    let compare = "CompareDuplicatesSpark -I {in} -I2 {in} -R {ref}";
+    let cram = "-O {cram} -O2 {bam} --output-cram-version 3.0";
+    for (command, more, sam, expected, refusal) in [
+        ("PrintReadsSpark -I {in}", "-O {bam}", &duplicate, 0, ""),
+        ("MarkDuplicatesSpark -I {in}", "-O {bam}", &duplicate, 0, ""),
+        ("SortSamSpark -I {in}", "-O {bam}", &duplicate, 0, ""),
+        (
+            "SortSamSpark -I {in}",
+            "-O {bam} -SO duplicate",
+            &duplicate,
+            1,
+            "Argument sort-order has a bad value: duplicate.",
+        ),
+        (
+            "RevertSamSpark -I {in}",
+            "-O {bam} -SO duplicate",
+            &duplicate,
+            0,
+            "",
+        ),
+        (recalibrate, "-O {bam}", &duplicate, 2, unsorted),
+        (
+            recalibrate,
+            "-O {out} --sharded-output true",
+            &duplicate,
+            2,
+            unsorted,
+        ),
+        (pipeline, "--read-shard-size 600", &duplicate, 0, ""),
+        (pipeline, "--output-bam {bam}", &duplicate, 2, unsorted),
+        (compare, "--verbosity INFO", &duplicate, 0, ""),
+        (compare, "-O {bam} -O2 {sam}", &duplicate, 2, unsorted),
+        (compare, cram, &duplicate, 2, unwritten),
+        (compare, cram, &coordinate, 2, unwritten),
+    ] {
+        let args: Vec<_> = command.split(' ').chain(more.split(' ')).collect();
+        let (status, stderr, _) = run_bam("duplicate", sam, |_| {}, &args);
+        assert_eq!(status, expected, "{args:?}: {stderr}");
+        assert!(stderr.contains(refusal), "{args:?}: {stderr}");
+    }
+}
+
+/// Each part of a sharded output is written by a writer that holds its reads to the header's order,
+/// as the writer of the parts of a single file does not.
+#[test]
+fn a_sharded_output_is_held_to_its_order() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let after = sam
+        .lines()
+        .last()
+        .expect("a read")
+        .replace("\t100\t", "\t200\t");
+    let refusal = "java.lang.IllegalArgumentException: Alignments added out of order in \
+                   SAMFileWriterImpl.addAlignment for null. Sort order is queryname. Offending \
+                   records are at [a] and [a]";
+    let revert = &["RevertSamSpark", "-I", "{in}", "-O"][..];
+    let sharded = &["{out}", "--sharded-output", "true"][..];
+    for (first, output, expected) in [
+        ("b", sharded, 3),
+        ("b", &["{bam}"][..], 0),
+        ("a", sharded, 0),
+    ] {
+        let sam = sam.replace("\na\t", &format!("\n{first}\t")) + &after + "\n";
+        let args = [revert, output].concat();
+        let (status, stderr, _) = run_bam("shards", &sam, |_| {}, &args);
+        assert_eq!(status, expected, "{first} {output:?}: {stderr}");
+        assert_eq!(stderr.contains(refusal), expected == 3, "{stderr}");
+    }
+}
+
 /// The writer of a single BAM asks for the references in order, for its index, and no more.
 #[test]
 fn a_bam_whose_references_go_back_is_not_indexed() {

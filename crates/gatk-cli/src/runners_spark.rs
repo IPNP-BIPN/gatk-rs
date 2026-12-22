@@ -451,9 +451,7 @@ fn spark_traversal_source(
         return Ok(source);
     }
     // Disq reads from the record its guesser accepts, which is not always the first.
-    source
-        .with_disq_split_start()
-        .map_err(reads_traversal_error)
+    Ok(source.with_disq_split_start())
 }
 
 /// `CountVariantsSpark.runTool`: Disq's variants over `-L`, counted and printed like the reads.
@@ -2858,6 +2856,7 @@ fn write_pathseq_sorted(
     output: &str,
     reducers: usize,
 ) -> Result<(), Thrown> {
+    refuse_duplicate_order(header)?;
     let sort_order = header.attributes.get("SO");
     let parts = partition_reads(taken, reducers, None, output)?;
     write_spark_indexed(parser, header, sort_order, parts, output, (true, true))
@@ -3565,6 +3564,7 @@ pub fn print_reads_spark(parser: &Parser) -> Outcome {
     })?;
     let filter = read_filter(parser, &filters, &header)?;
     let traversal: Traversal = (&source, &intervals, &filter);
+    refuse_spark_cram_3_0(parser, &output)?;
     // `writeReads(ctx, output, reads, header, false)`: PrintReadsSpark asks for no sort.
     if looks_at_no_more(&filters) {
         write_spark_untouched(parser, &header, traversal, &output)?;
@@ -3996,6 +3996,7 @@ pub fn sort_sam_spark(parser: &Parser) -> Outcome {
         Some(lean) => records.next_as_read(lean, lean_record::unchanged),
         None => (records.next_alone()).map(|record| record.map(AsRead::from)),
     };
+    refuse_spark_cram_3_0(parser, &output)?;
     let (records, sketch) = sketched_reads(parser, &sorted, traversal, 15, next)?;
     let records = records.map(|read| {
         let read = read?;
@@ -5428,6 +5429,8 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
             ((&source, &filter, &header), output),
             ((&second_source, &keep_all, &second_header), output2),
         ] {
+            refuse_spark_cram_3_0(parser, path)?;
+            refuse_duplicate_order(&header)?;
             let contigs = contig_map(own, &header);
             let kept = gatk_tools::read_walker::traverse_iter(
                 source,
@@ -6568,6 +6571,7 @@ fn write_spark_streamed(
     records: impl Iterator<Item = Result<impl Into<Written>, Thrown>>,
     output: &str,
 ) -> Result<(), Thrown> {
+    refuse_spark_cram_3_0(parser, output)?;
     let (header, sort_order) = disq_header(header);
     written_as_read(records, |records| {
         let parts: Reads<_> = if streams_spark_output(parser) {
@@ -6575,7 +6579,6 @@ fn write_spark_streamed(
         } else {
             partition_reads(take_reads(parser, None, records, output)?, 1, None, output)?
         };
-        refuse_spark_cram_3_0(parser, output)?;
         let parts = std::iter::once(Ok((0, None))).chain(parts);
         write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
     })
@@ -6625,6 +6628,8 @@ fn write_spark_sorted(
     output: &str,
     sketch: Option<Sketch>,
 ) -> Result<(), Thrown> {
+    refuse_spark_cram_3_0(parser, output)?;
+    refuse_duplicate_order(header)?;
     let compare = sort_comparator(header.attributes.get("SO"));
     if compare.is_none() {
         return write_spark_streamed(parser, header, records.into_iter(), output);
@@ -6655,7 +6660,6 @@ fn write_spark_sorted(
             (sketch.sizes)()?;
         }
     }
-    refuse_spark_cram_3_0(parser, output)?;
     let sketched = sketching.and_then(Sketching::finish);
     let parts = partition_reads(taken, reducers, sketched, output)?;
     write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
@@ -6674,6 +6678,7 @@ fn write_aligned_reads(
     let sort_order = sort_order.as_deref();
     let both = (true, true);
     if sort_to_header {
+        refuse_duplicate_order(&header)?;
         let parts = sorted_partitions(parser, sort_order, records, output)?;
         write_spark_indexed(parser, &header, sort_order, parts, output, both)
     } else {
@@ -6811,9 +6816,13 @@ fn write_spark_indexed(
     if flag(parser, "sharded-output") {
         let directory = std::path::Path::new(output);
         std::fs::create_dir_all(directory).map_err(|error| failed(output, error.to_string()))?;
-        let open = |index: usize| {
-            std::fs::File::create(directory.join(format!("part-r-{index:05}.bam")))
-                .and_then(|file| {
+        // Hadoop's committer names the parts once the job is done.
+        let mut written = Vec::new();
+        let mut open = |index: usize| {
+            let part = directory.join(format!("part-r-{index:05}.bam"));
+            gatk_tools::output_file::Scratch::create(&part)
+                .and_then(|(scratch, file)| {
+                    written.push((scratch, part));
                     htsjdk_bam::writer::BamWriter::with_compression(
                         std::io::BufWriter::new(file),
                         header,
@@ -6829,28 +6838,37 @@ fn write_spark_indexed(
                 .and_then(|mut file| file.flush())
                 .map_err(|error| failed(output, error.to_string()))
         };
-        let mut current: Option<(usize, _)> = None;
+        let mut current: Option<(usize, _, _)> = None;
         for part in parts {
             let (index, record) = part?;
-            while current.as_ref().is_none_or(|(open, _)| *open < index) {
-                let next = current.as_ref().map_or(0, |(open, _)| open + 1);
-                if let Some((_, writer)) = current.take() {
+            while current.as_ref().is_none_or(|(open, ..)| *open < index) {
+                let next = current.as_ref().map_or(0, |(open, ..)| open + 1);
+                if let Some((_, writer, _)) = current.take() {
                     close(writer)?;
                 }
-                current = Some((next, open(next)?));
+                // Each part's writer checks its own reads, and has no name, as that of SAM text.
+                let unnamed = std::path::Path::new(".sam");
+                let order = gatk_tools::sam_output::SortCheck::new(header, unnamed);
+                current = Some((next, open(next)?, order));
             }
-            if let (Some(record), Some((_, writer))) = (record, current.as_mut()) {
+            if let (Some(record), Some((_, writer, order))) = (record, current.as_mut()) {
+                let record = record.into_record();
+                if let Err(refusal) = order.check(&record).map_err(reads_traversal_error) {
+                    let (class, message) = (refusal.exception, refusal.message.unwrap_or_default());
+                    return Err(evidence_task_failure(&format!("{class}: {message}")));
+                }
                 writer
-                    .write(&record.into_record())
+                    .write(&record)
                     .map_err(|error| failed(output, error.to_string()))?;
             }
         }
-        if let Some((_, writer)) = current {
+        if let Some((_, writer, _)) = current {
             close(writer)?;
         }
-        std::fs::write(directory.join("_SUCCESS"), b"")
-            .map_err(|error| failed(output, error.to_string()))?;
-        return Ok(());
+        return (written.into_iter())
+            .try_for_each(|(scratch, part)| scratch.put_in_place(&part))
+            .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
+            .map_err(|error| failed(output, error.to_string()));
     }
 
     if output.ends_with(".cram") {
@@ -7137,6 +7155,20 @@ fn sort_comparator(sort_order: Option<&str>) -> Option<Compare> {
         Some("coordinate") => Some(SortedRead::by_coordinate),
         Some("queryname") => Some(SortedRead::by_query_name),
         _ => None,
+    }
+}
+
+/// What `getSAMRecordComparator` says, on the driver, of a write that sorts to a header in the one
+/// order it has no comparator for.
+fn refuse_duplicate_order(header: &SamHeader) -> Result<(), Thrown> {
+    match header.attributes.get("SO") {
+        Some("duplicate") => Err(Thrown {
+            failure: Failure::User,
+            exception:
+                "org.broadinstitute.hellbender.exceptions.UserException$UnimplementedFeature",
+            message: Some("The sort order \"duplicate\" is not supported in Spark.".to_string()),
+        }),
+        _ => Ok(()),
     }
 }
 

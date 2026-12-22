@@ -897,8 +897,9 @@ pub struct ReadsDataSource {
     /// The path the BAM was opened from, which a `RuntimeEOFException` names.
     path: String,
     /// The virtual pointer no record before which is read: Disq's guessed first record for a
-    /// Spark tool, and 0, which clips nothing, for everything else.
-    split_start: u64,
+    /// Spark tool, once a traversal has asked for it, and 0, which clips nothing, for everything
+    /// else.
+    split_start: std::sync::OnceLock<u64>,
     /// `ReadsPathDataSource.traverseUnmapped`: `-L unmapped` was given, so a walker's traversal
     /// ends with the unplaced unmapped reads. Like the reference's, it is part of the traversal
     /// bounds the data source holds rather than an argument of each traversal.
@@ -990,7 +991,7 @@ impl ReadsDataSource {
             decoded: None,
             header,
             path: named_path(path),
-            split_start: 0,
+            split_start: 0u64.into(),
             traverse_unmapped: false,
             sorts_tags: false,
             asks_for_cigars: true,
@@ -1018,7 +1019,7 @@ impl ReadsDataSource {
             }),
             header,
             path: named_path(path),
-            split_start: 0,
+            split_start: 0u64.into(),
             traverse_unmapped: false,
             sorts_tags: false,
             asks_for_cigars: false,
@@ -1289,7 +1290,7 @@ impl ReadsDataSource {
 
     /// [`Self::query`], a record at a time.
     pub fn query_iter(&self, intervals: &[SimpleInterval]) -> Result<Records<'_>, ReadsError> {
-        self.query_within_iter(intervals, self.split_start, u64::MAX)
+        self.query_within_iter(intervals, self.split_start()?, u64::MAX)
     }
 
     /// `query` over what `span.removeContentsBefore(splitSpan)` and `removeContentsAfter` leave of
@@ -1404,7 +1405,7 @@ impl ReadsDataSource {
             Some(pointer) => pointer,
             // Disq (a source with a split start is one Disq cut) asks the index for the last
             // linear bin and, when there is none, reads no unplaced reads at all.
-            None if self.split_start != 0 => return Ok(self.records(Kind::Done)),
+            None if self.split_start()? != 0 => return Ok(self.records(Kind::Done)),
             // No mapped reads in the file, so start at the first record.
             None => self.first_record_pointer()?,
         };
@@ -1483,8 +1484,9 @@ impl ReadsDataSource {
             }));
         }
         let bam = self.bam()?;
-        if self.split_start != 0 {
-            let mut cursor = BlockCursor::seek(&bam.compressed, self.split_start, u64::MAX)?;
+        let split_start = self.split_start()?;
+        if split_start != 0 {
+            let mut cursor = BlockCursor::seek(&bam.compressed, split_start, u64::MAX)?;
             cursor.batched = true;
             return Ok(self.records(Kind::Tail(cursor)));
         }
@@ -2178,13 +2180,23 @@ impl ReadsDataSource {
     /// within ten of it is never read: the reads are lost, not refused. No accepted position in
     /// the first ten million is a partition with no reads.
     ///
-    /// Only the blocks the guess looks at are inflated: a damaged one after them is refused when
-    /// the traversal comes to it.
+    /// The guess is the task's, so what it cannot read is refused by the first traversal, and only
+    /// the blocks it looks at are inflated: a damaged one after them is refused when the traversal
+    /// comes to it.
     ///
     /// shortcut: one partition, which is what a file under the split size gets; a larger file is
     /// split and each split guesses its own start, which [`Self::disq_partitions`] does.
-    pub fn with_disq_split_start(mut self) -> Result<ReadsDataSource, ReadsError> {
-        self.split_start = match self.guessed_start(GUESSED_FIRST)? {
+    pub fn with_disq_split_start(mut self) -> ReadsDataSource {
+        self.split_start = std::sync::OnceLock::new();
+        self
+    }
+
+    /// The field, guessed if it has not been.
+    fn split_start(&self) -> Result<u64, ReadsError> {
+        if let Some(start) = self.split_start.get() {
+            return Ok(*start);
+        }
+        let start = match self.guessed_start(GUESSED_FIRST)? {
             Some(start) => start,
             // Nothing accepted: past every block, so nothing is read.
             None => match self.guessed_start(u64::MAX)? {
@@ -2194,7 +2206,7 @@ impl ReadsDataSource {
                 }
             },
         };
-        Ok(self)
+        Ok(*self.split_start.get_or_init(|| start))
     }
 
     /// The first position the guesser accepts, over the blocks that hold the first `limit`
