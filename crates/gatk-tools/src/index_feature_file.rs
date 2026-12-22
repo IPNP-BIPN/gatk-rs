@@ -323,9 +323,15 @@ impl TabixStream {
             });
             return;
         }
+        let same_contig =
+            (self.last.as_ref()).is_some_and(|previous| previous.contig == feature.contig);
         if self.creating.is_none() {
-            // `featToString`, which is what the reference's own refusal quotes.
-            let description = format!("{}:{}-{}", feature.contig, feature.start, feature.end);
+            // `featToString`, which is what the reference's own refusal quotes: that of a contig
+            // met before, so never of a feature on the last one's.
+            let description = match same_contig {
+                true => String::new(),
+                false => format!("{}:{}-{}", feature.contig, feature.start, feature.end),
+            };
             let entry = FeatureRef {
                 contig: &feature.contig,
                 start: feature.start,
@@ -343,7 +349,7 @@ impl TabixStream {
                 });
             }
         }
-        if self.last.as_ref().map(|last| &last.contig) != Some(&feature.contig) {
+        if !same_contig {
             self.visited.push(feature.clone());
         }
         self.last = Some(feature);
@@ -352,6 +358,9 @@ impl TabixStream {
     /// `check_ordering`'s verdict on this feature after the ones before it.
     fn out_of_order(&self, feature: &Feature) -> Option<htsjdk_tribble::index_write::CreateError> {
         let previous = self.last.as_ref()?;
+        if previous.contig == feature.contig && previous.start <= feature.start {
+            return None;
+        }
         let mut witness: Vec<Feature> = Vec::new();
         if previous.contig == feature.contig {
             witness.push(previous.clone());
