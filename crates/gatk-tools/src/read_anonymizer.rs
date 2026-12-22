@@ -42,6 +42,7 @@
 
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_exception::{at, throw};
+use gatk_engine::read::set_base_qualities;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
@@ -188,7 +189,7 @@ pub fn anonymize_read(
     let mut out = record.clone();
     out.cigar = Cigar::new(new_cigar);
     out.read_bases = new_bases;
-    out.base_qualities = new_quals;
+    set_base_qualities(&mut out, new_quals);
 
     // `clearAttributes()` then `setReadGroup(readGroup)`: everything else goes.
     let read_group = out.tags.get(htsjdk_bam::tag::Tag::new(b"RG")).cloned();

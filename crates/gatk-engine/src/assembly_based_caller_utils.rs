@@ -328,8 +328,8 @@ fn adjust_quals_of_overlapping_paired_fragments(
             second_quals[si] = 0;
         }
     }
-    reads[first].base_qualities = first_quals;
-    reads[second].base_qualities = second_quals;
+    read::set_base_qualities(&mut reads[first], first_quals);
+    read::set_base_qualities(&mut reads[second], second_quals);
     if let Some(max_indel) = half_of_pcr_indel_qual {
         for tag in [b"BD", b"BI"] {
             let mut first_indel = indel_qualities(&reads[first], tag);

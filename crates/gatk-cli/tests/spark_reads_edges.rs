@@ -577,6 +577,33 @@ fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
     assert_eq!(status, 0, "{stderr}");
 }
 
+/// To Java a quality of 128 or more is negative: too low to be recalibrated, and refused where a
+/// read is given its qualities.
+#[test]
+fn a_negative_quality_is_not_counted_and_not_given_to_a_read() {
+    let sam = matching(9, "10M", 10, "RG:Z:g1");
+    let run = |args: &[&str]| run_bam("negative", &sam, |read| read.base_qualities[5] = 200, args);
+    let (status, stderr, table) = run(&RECALIBRATE);
+    assert_eq!(status, 0, "{stderr}");
+    let row = quality_row(&table);
+    assert_eq!((row[1], row[4]), ("30", "9"), "{row:?}");
+
+    let recalibrate = "BQSRPipelineSpark -I {in} -R {ref} --known-sites {sites} -O {bam}";
+    let filter = "PathSeqFilterSpark -I {in} --unpaired-output {bam} --min-clipped-read-length 5";
+    let refusal = "java.lang.IllegalArgumentException: Base quality score -56 is invalid";
+    for command in [
+        recalibrate,
+        filter,
+        "ReadAnonymizer -I {in} -R {ref} -O {bam}",
+        "ClipReads -I {in} -O {bam} -CT 1-3 -CR WRITE_Q0S",
+        "ClipReads -I {in} -O {bam} -CT 1-3 -CR HARDCLIP_BASES",
+    ] {
+        let (status, stderr, _) = run(&command.split(' ').collect::<Vec<_>>());
+        assert_eq!(status, 3, "{command}: {stderr}");
+        assert!(stderr.contains(refusal), "{command}: {stderr}");
+    }
+}
+
 /// `-L unmapped` is the reads without a place, alone or after those of the other intervals.
 #[test]
 fn duplicates_are_marked_among_the_reads_the_unmapped_interval_names() {

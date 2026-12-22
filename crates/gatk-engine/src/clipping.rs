@@ -197,7 +197,7 @@ impl ClippingOp {
     fn write_q0s(&self, record: &mut BamRecord) {
         let mut quals = record.base_qualities.clone();
         self.overwrite(&mut quals, 0);
-        record.base_qualities = quals;
+        read::set_base_qualities(record, quals);
         // `setBaseQualities`, stale whatever it set, as `setBases` in `write_ns`.
         record.tags.forget_raw();
     }
@@ -271,7 +271,8 @@ pub fn hard_clip_bases(
         return Err(ClipError::IndexOutOfBounds);
     }
     clipped.read_bases = record.read_bases[copy_start..end].to_vec();
-    clipped.base_qualities = record.base_qualities[copy_start..end].to_vec();
+    let kept = record.base_qualities[copy_start..end].to_vec();
+    read::set_base_qualities(&mut clipped, kept);
     // `hasBaseIndelQualities`: either tag present, and then BOTH are written back clipped, the
     // absent one from its Q45 default. Mutect2's overlapping-mate correction is what usually
     // writes them, and a region's clip then has to keep them aligned with the bases.

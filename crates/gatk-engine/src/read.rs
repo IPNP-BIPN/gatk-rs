@@ -21,6 +21,8 @@
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::Tag;
 
+use crate::java_exception::throw;
+
 /// The SAM flag bits, as `SAMFlag` defines them.
 pub mod flags {
     pub const READ_PAIRED: u16 = 0x1;
@@ -123,6 +125,17 @@ pub fn length(read: &BamRecord) -> usize {
 /// as `SAMRecord.getBaseQualities()` returns an empty array for it.
 pub fn base_quality_count(read: &BamRecord) -> usize {
     read.base_qualities.len()
+}
+
+/// `GATKRead.setBaseQualities()`, which refuses what a Java byte makes negative.
+pub fn set_base_qualities(read: &mut BamRecord, qualities: Vec<u8>) {
+    if let Some(&quality) = qualities.iter().find(|quality| !quality.is_ascii()) {
+        throw(
+            "java.lang.IllegalArgumentException",
+            format!("Base quality score {} is invalid", quality as i8),
+        );
+    }
+    read.base_qualities = qualities;
 }
 
 pub fn mapping_quality(read: &BamRecord) -> u8 {

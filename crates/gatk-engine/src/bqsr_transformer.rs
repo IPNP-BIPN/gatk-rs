@@ -48,6 +48,7 @@ use crate::covariates::{
 };
 use crate::math_utils::{fast_round, qual_to_prob};
 use crate::qual_quantizer::{bound_qual, QuantizationInfo, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE};
+use crate::read::set_base_qualities;
 use crate::read_group;
 use crate::recal_datum::{EventType, MAX_RECALIBRATED_Q_SCORE};
 use crate::recalibration_tables::{RecalibrationTables, SharedDatum};
@@ -378,7 +379,7 @@ impl<'a> BqsrReadTransformer<'a> {
                     None => self.quantized_quals[pre_update[index] as usize],
                 };
             }
-            read.base_qualities = recalibrated;
+            set_base_qualities(&mut read, recalibrated);
             return Ok(read);
         }
 
@@ -398,7 +399,7 @@ impl<'a> BqsrReadTransformer<'a> {
         // reference's own `continue` leaves it untouched.
         #[allow(clippy::needless_range_loop)]
         for offset in 0..recalibrated.len() {
-            if (recalibrated[offset] as i32) < self.preserve_q_less_than {
+            if i32::from(recalibrated[offset] as i8) < self.preserve_q_less_than {
                 continue;
             }
             // The array is cleared and reused, so a covariate that is skipped this time does not
@@ -446,7 +447,7 @@ impl<'a> BqsrReadTransformer<'a> {
             };
         }
 
-        read.base_qualities = recalibrated;
+        set_base_qualities(&mut read, recalibrated);
         Ok(read)
     }
 }

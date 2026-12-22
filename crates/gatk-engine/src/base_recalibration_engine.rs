@@ -379,7 +379,7 @@ pub fn calculate_skip_array(
         .map(|i| {
             let base = record.read_bases[i];
             let regular = matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T');
-            let quality = record.base_qualities.get(i).copied().unwrap_or(0) as i32;
+            let quality = record.base_qualities.get(i).copied().unwrap_or(0) as i8 as i32;
             !regular || quality < preserve_qscores_less_than || known[i]
         })
         .collect()

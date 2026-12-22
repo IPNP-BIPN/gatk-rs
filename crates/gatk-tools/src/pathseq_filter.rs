@@ -399,7 +399,7 @@ fn cleared(record: BamRecord) -> BamRecord {
     }
     out.read_name = record.read_name;
     out.read_bases = record.read_bases;
-    out.base_qualities = record.base_qualities;
+    read::set_base_qualities(&mut out, record.base_qualities);
     out
 }
 
