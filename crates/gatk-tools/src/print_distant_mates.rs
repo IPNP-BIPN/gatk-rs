@@ -282,12 +282,10 @@ pub fn undo_distant_mate_alterations(
     Ok(copy)
 }
 
-/// `PrintDistantMates`: every read the traversal reaches, moved onto its mate, coordinate-sorted.
+/// `PrintDistantMates`: every read the traversal reaches, moved onto its mate, sorted.
 ///
 /// The sort is `preSorted = false`, not a tidying step: the transform makes the traversal order
-/// wrong, and htsjdk's sorting collection sorts what it is handed with
-/// [`htsjdk_bam::coordinate::compare`]. A stable sort, because two records that compare equal keep
-/// the order they arrived in.
+/// wrong, and htsjdk's sorting collection puts what it is handed in the header's order.
 pub fn print_distant_mates(
     source: &ReadsDataSource,
     options: &Options,
@@ -319,7 +317,7 @@ pub fn print_distant_mates_with(
         .iter()
         .map(|record| do_distant_mate_alterations(record, &input_header))
         .collect();
-    altered.sort_by(coordinate::compare);
+    crate::sam_output::sort_as_written(source.header(), &mut altered);
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
     crate::sam_output::write_records_with(
         &header,

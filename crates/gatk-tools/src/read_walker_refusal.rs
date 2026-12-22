@@ -36,8 +36,11 @@ pub enum Refusal {
     CouldNotRead { path: String, reason: String },
     /// `SAMFormatException`, status three: the stream is not SAM text either.
     NotSamText {
+        reason: String,
         /// The file's name where the reader still had it, which a decompressed stream does not.
         file: Option<String>,
+        /// The line's number, from one.
+        number: usize,
         line: String,
     },
     /// `IllegalArgumentException`, status three: an interval was given and the dictionary is empty.
@@ -72,14 +75,17 @@ impl Refusal {
             Refusal::CouldNotRead { path, reason } => {
                 format!("Couldn't read file. Error was: {path} with exception: {reason}")
             }
-            Refusal::NotSamText { file, line } => {
+            Refusal::NotSamText {
+                reason,
+                file,
+                number,
+                line,
+            } => {
                 let named = match file {
                     Some(name) => format!(" File {name};"),
                     None => String::new(),
                 };
-                format!(
-                    "Error parsing text SAM file. Not enough fields;{named} Line 1\nLine: {line}"
-                )
+                format!("Error parsing text SAM file. {reason};{named} Line {number}\nLine: {line}")
             }
             Refusal::EmptyDictionary => "Dictionary cannot have size zero".to_string(),
         }
@@ -146,12 +152,14 @@ pub fn refusal(
         })
         .unwrap_or_default();
     Some(Refusal::NotSamText {
+        reason: "Not enough fields".to_string(),
         // A decompressed stream has lost the file's name by the time the reader complains.
         file: if was_compressed {
             None
         } else {
             Some(path.to_string())
         },
+        number: 1,
         line,
     })
 }

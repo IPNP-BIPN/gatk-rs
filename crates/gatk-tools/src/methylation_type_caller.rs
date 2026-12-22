@@ -158,20 +158,61 @@ pub fn methylation_type_caller(
     filter: &dyn Fn(&BamRecord) -> bool,
 ) -> Result<String, MethylationError> {
     let header = source.header().clone();
+    let vcf_header = create_methylation_header(&header, default_lines, sites_only);
+
+    // A locus at a time. Anything but a clean run is answered again from the whole traversal
+    // below, which refuses where it always did.
+    let options = crate::locus_walker::Options::default();
+    if crate::locus_walker::streams(&options) {
+        let mut records = Vec::new();
+        let reads = crate::read_walker::traverse_iter(
+            source,
+            intervals.unwrap_or(&[]),
+            false,
+            &|_: &BamRecord| true,
+        )
+        .map_err(|error| MethylationError::Reference(format!("{error:?}")))?;
+        let done = crate::locus_walker::for_each_streamed(
+            reads,
+            &header,
+            None,
+            intervals,
+            options,
+            filter,
+            crate::locus_walker::SEGMENT_READS,
+            |one| {
+                // The context `traverse` builds for a locus: the locus itself, backed by the FASTA.
+                let locus = SimpleInterval {
+                    contig: one.context.contig.clone(),
+                    start: one.context.position,
+                    end: one.context.position,
+                };
+                let Ok(context) = ReferenceContext::new(reference, Some(locus), 0, 0) else {
+                    return false;
+                };
+                match apply(&one.context, reference, &context) {
+                    Ok(record) => {
+                        records.extend(record);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            },
+        );
+        if done.is_ok() {
+            return htsjdk_vcf::vcf_file::write_vcf(&vcf_header, &records)
+                .map_err(|error| MethylationError::Reference(format!("{error:?}")));
+        }
+    }
+
     let reads = crate::read_walker::traverse(source, intervals.unwrap_or(&[]), &|_| true)
         .map_err(|error| MethylationError::Reference(format!("{error:?}")))?;
 
     // The filter is the CALLER's: a command line adds to the tool's defaults and can invert or
     // disable them, and a row that keeps no read at all writes a header and nothing else.
-    let applied = crate::locus_walker::traverse(
-        &reads,
-        &header,
-        Some(reference),
-        intervals,
-        crate::locus_walker::Options::default(),
-        filter,
-    )
-    .map_err(|error| MethylationError::Reference(format!("{error:?}")))?;
+    let applied =
+        crate::locus_walker::traverse(&reads, &header, Some(reference), intervals, options, filter)
+            .map_err(|error| MethylationError::Reference(format!("{error:?}")))?;
 
     let mut records = Vec::new();
     for one in &applied {
@@ -180,7 +221,6 @@ pub fn methylation_type_caller(
         }
     }
 
-    let vcf_header = create_methylation_header(&header, default_lines, sites_only);
     htsjdk_vcf::vcf_file::write_vcf(&vcf_header, &records)
         .map_err(|error| MethylationError::Reference(format!("{error:?}")))
 }

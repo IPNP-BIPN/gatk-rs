@@ -208,4 +208,27 @@ fn every_file_is_the_one_the_reference_wrote() {
             );
         }
     }
+    split_cram_refuses_a_damaged_block();
+}
+
+/// `SplitCRAM` copies the blocks without inflating them, and still refuses one that its checksum is
+/// not of, as `Block.read` does.
+fn split_cram_refuses_a_damaged_block() {
+    let split = |input: &str| {
+        gatk_cli::run(&["SplitCRAM", "-I", input, "-O", "shard_%04d.cram"].map(String::from))
+    };
+    assert_eq!(split("cram-output/cram/out.cram").status, 0);
+    let mut cram = std::fs::read("cram-output/cram/out.cram").expect("the CRAM");
+    // The last byte of the last block's content: its checksum and the end container follow.
+    let at = cram.len() - 38 - 4 - 1;
+    cram[at] ^= 1;
+    std::fs::write("damaged.cram", cram).expect("a damaged CRAM");
+    let run = split("damaged.cram");
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("java.lang.RuntimeException: Block CRC32 mismatch, actual: "),
+        "{}",
+        run.stderr
+    );
 }

@@ -189,6 +189,7 @@ pub fn add_original_alignment_tags_to(
     filter: &dyn Fn(&BamRecord) -> bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
 ) -> Result<crate::sam_output::Written, crate::sam_output::RewriteError<UnpairedRead>> {
     let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
         .map_err(crate::sam_output::RewriteError::Traversal)?;
@@ -204,5 +205,6 @@ pub fn add_original_alignment_tags_to(
         create_index,
         level,
         deflater,
+        md5,
     )
 }

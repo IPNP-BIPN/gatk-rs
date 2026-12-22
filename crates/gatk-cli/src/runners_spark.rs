@@ -163,10 +163,8 @@ fn spark_reads_open(
     let path = std::path::Path::new(input);
     // SAM text, and CRAM decoded against `--reference`, are read as the BAM they transcode to.
     if lower.ends_with(".sam") || lower.ends_with(".cram") {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Some(transcoded) = transcode_reads(parser, path, &bytes)? {
-                return transcoded_source(path, transcoded);
-            }
+        if let Some(transcoded) = transcode_reads(parser, path, None)? {
+            return Ok(transcoded.source);
         }
     }
     if lower.ends_with(".cram") {
@@ -204,6 +202,7 @@ fn intervals_specified(parser: &Parser) -> bool {
 
 /// `validateSequenceDictionaries`: the reference against the reads, and nothing else.
 fn validate_reference_against_reads(
+    parser: &Parser,
     reference: &SamHeader,
     reads: &SamHeader,
 ) -> Result<(), Thrown> {
@@ -212,7 +211,7 @@ fn validate_reference_against_reads(
         &reference.sequences,
         "reads",
         &reads.sequences,
-        false,
+        cram_input(parser),
         false,
     )
     .map_err(|refusal| Thrown {
@@ -304,7 +303,7 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
         || (tool == "ReadsPipelineSpark" && flag(parser, "align"));
     if !aligning && !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reference) = &reference {
-            validate_reference_against_reads(reference, &header)?;
+            validate_reference_against_reads(parser, reference, &header)?;
         }
     }
 
@@ -373,8 +372,7 @@ fn spark_split_source(
     if is_transcoded(input) {
         return Ok(source);
     }
-    ReadsDataSource::open_for_splits(path, Some(&index))
-        .map_err(|error| Thrown::user(format!("{error:?}")))
+    ReadsDataSource::open_for_splits(path, Some(&index)).map_err(reads_traversal_error)
 }
 
 /// What `getUnfilteredReads` traverses: the BAM with its index under intervals, from Disq's first
@@ -389,8 +387,7 @@ fn spark_traversal_source(
         match htsjdk_bam::sam_files::find_index(path) {
             // The transcoded source already carries the index its CRAM's `.crai` gave it.
             Some(_) if is_transcoded(input) => source,
-            Some(index) => ReadsDataSource::open(path, &index)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+            Some(index) => ReadsDataSource::open(path, &index).map_err(reads_traversal_error)?,
             None => return Err(no_spark_index(input)),
         }
     } else {
@@ -399,7 +396,7 @@ fn spark_traversal_source(
     // Disq reads from the record its guesser accepts, which is not always the first.
     source
         .with_disq_split_start()
-        .map_err(|error| Thrown::user(format!("{error:?}")))
+        .map_err(reads_traversal_error)
 }
 
 /// `CountVariantsSpark.runTool`: Disq's variants over `-L`, counted and printed like the reads.
@@ -481,7 +478,7 @@ fn variant_spark_startup(
         };
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let (Some(reference), Some(reads)) = (&reference, &reads) {
-            validate_reference_against_reads(reference, reads)?;
+            validate_reference_against_reads(parser, reference, reads)?;
         }
     }
 
@@ -892,7 +889,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     }
 
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     no_reads_refusal(parser, &records, &whole, shard_size)?;
     oversized_read_refusal(parser, &records, &header, shard_size)?;
     let shards = shards_of(&whole, shard_size);
@@ -1059,9 +1056,7 @@ pub fn calc_metadata_spark(parser: &Parser) -> Outcome {
     let reads = disq_reads(parser, &source, &intervals)?;
     let mut builder = MetadataBuilder::new(&header, MetadataArguments::default(), Vec::new());
     for partition in 0..reads.count() {
-        let records = reads
-            .reads(partition)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let records = reads.reads(partition).map_err(reads_traversal_error)?;
         builder
             .add_partition(&records)
             .map_err(sv_metadata_failure)?;
@@ -1132,7 +1127,7 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
         ));
     }
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let metadata = sv_read_metadata(parser, &header, &records, &arguments_read.metadata)?;
     let write_text = |path: &str, text: String| {
         std::fs::write(path, text).map_err(|error| {
@@ -1485,7 +1480,7 @@ fn disq_reads<'a>(
     let chunks = source
         .disq_partitions(size as i32, flag(parser, "use-nio"))
         .map_err(|error| match error {
-            DisqSplitError::Reads(error) => Thrown::user(format!("{error:?}")),
+            DisqSplitError::Reads(error) => reads_traversal_error(error),
             DisqSplitError::Sbi(message) => {
                 Thrown::non_user("htsjdk.samtools.SAMFormatException", message)
             }
@@ -1551,11 +1546,7 @@ fn gather_breakpoints(
     let mut finder = sv_evidence::CoverageFinder::new(&metadata, &lengths, scan);
     for partition in 0..reads.chunks.len() {
         use gatk_tools::read_metadata::ReadPartitions;
-        finder.add_partition(
-            &reads
-                .reads(partition)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        );
+        finder.add_partition(&reads.reads(partition).map_err(reads_traversal_error)?);
     }
     let ignored = finder.finish();
     if let Some(path) = argument(parser, "high-coverage-intervals") {
@@ -1861,9 +1852,7 @@ fn sv_partitioned_metadata(
     let ignored_contigs = cross_contigs_to_ignore(parser, header)?;
     let mut builder = MetadataBuilder::new(header, *arguments_read, ignored_contigs);
     for partition in 0..reads.count() {
-        let records = reads
-            .reads(partition)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let records = reads.reads(partition).map_err(reads_traversal_error)?;
         builder
             .add_partition(&records)
             .map_err(sv_metadata_failure)?;
@@ -1941,7 +1930,7 @@ pub fn discover_variants_from_contig_alignments_sam_spark(parser: &Parser) -> Ou
 
     let filter = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
@@ -2123,7 +2112,7 @@ pub fn sv_discover_from_local_assembly_contig_alignments_spark(parser: &Parser) 
 
     let filter = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
@@ -2329,7 +2318,7 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
 
     let filter = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
@@ -2551,7 +2540,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     }
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let (Some(reference), Some(reads)) = (&reference, &reads) {
-            validate_reference_against_reads(reference, reads)?;
+            validate_reference_against_reads(parser, reference, reads)?;
         }
     }
     if reads.is_some() {
@@ -2570,7 +2559,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
         let source = spark_reads_header(parser, &path)?;
         let header = source.header().clone();
         let records = gatk_tools::read_walker::traverse(&source, &[], &|_| true)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(reads_traversal_error)?;
         Ok(Some((score::primary_reads(records), header)))
     };
     let paired = read_input("paired-input")?;
@@ -2629,8 +2618,8 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
         records
     });
     let scored = score::score_reads(
-        paired.map(|(records, _)| records),
-        unpaired,
+        paired.map(|(records, _)| records).into_iter().collect(),
+        unpaired.into_iter().collect(),
         &contigs,
         &database,
         double_or(parser, "min-score-identity", 0.90),
@@ -2826,7 +2815,7 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let filter_arguments = pathseq_filter_arguments(parser)?;
     let filter_reads = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter_reads)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     let filtered = pathseq_run_filter(parser, tool, records, &contigs, &filter_arguments)?;
     let total = filtered.paired.len() + filtered.unpaired.len();
@@ -2858,24 +2847,23 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let bytes = bwa_image(&image)?;
     let options = pathseq_bwa_options(parser);
     let threads = bwa_threads();
-    let align = |batches: Vec<Vec<BamRecord>>, paired: bool| -> Result<Vec<BamRecord>, Thrown> {
-        let mut aligned = Vec::new();
-        for batch in &batches {
-            aligned.extend(
+    let align = |batches: Vec<Vec<BamRecord>>, paired: bool| {
+        batches
+            .iter()
+            .map(|batch| {
                 gatk_tools::bwa_aligner::align_for_pathseq(
                     batch, paired, &bytes, &microbe, &options, threads,
                 )
-                .map_err(pathseq_task_failure)?,
-            );
-        }
-        Ok(aligned)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(pathseq_task_failure)
     };
     let aligned_paired = align(paired_batches, true)?;
     let aligned_unpaired = align(unpaired_batches, false)?;
 
     let scored = score::score_reads(
-        Some(aligned_paired),
-        Some(aligned_unpaired),
+        aligned_paired,
+        aligned_unpaired,
         &names,
         &database,
         double_or(parser, "min-score-identity", 0.90),
@@ -2956,7 +2944,7 @@ pub fn pathseq_filter_spark(parser: &Parser) -> Outcome {
     let arguments = pathseq_filter_arguments(parser)?;
     let filter_reads = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter_reads)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     let filtered = pathseq_run_filter(parser, tool, records, &contigs, &arguments)?;
 
@@ -3044,7 +3032,7 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
     interval_arguments(parser, &dictionary)?;
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reads) = &reads {
-            validate_reference_against_reads(&dictionary, reads)?;
+            validate_reference_against_reads(parser, &dictionary, reads)?;
         }
     }
     let output = argument(parser, "output").ok_or_else(|| {
@@ -3181,7 +3169,7 @@ fn high_copy_lines(path: &str) -> Result<Vec<Vec<u8>>, Thrown> {
 }
 
 /// What `FileInputStream` puts in the parentheses of its `FileNotFoundException`.
-fn java_io_reason(error: &std::io::Error) -> &'static str {
+pub(crate) fn java_io_reason(error: &std::io::Error) -> &'static str {
     match error.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory",
         std::io::ErrorKind::PermissionDenied => "Permission denied",
@@ -3231,7 +3219,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
         let mut oversized: Option<BamRecord> = None;
         let mut counts = Vec::new();
         let reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_err(reads_traversal_error)?
             .inspect(|read| {
                 if let Ok(read) = read {
                     if first.is_none() {
@@ -3270,7 +3258,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
     }
 
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     no_reads_refusal(parser, &records, &intervals, shard_size)?;
     let sample = sample_name(&header)?;
     oversized_read_refusal(parser, &records, &header, shard_size)?;
@@ -3286,7 +3274,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
             // An unplaced read, which `-L unmapped` adds to every traversal, is in no shard.
             if flag(parser, "shuffle")
                 && gatk_tools::read_walker::traverse(&source, std::slice::from_ref(&shard), &filter)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?
+                    .map_err(reads_traversal_error)?
                     .iter()
                     .all(|read| read.reference_index < 0)
             {
@@ -3334,13 +3322,13 @@ pub fn print_reads_spark(parser: &Parser) -> Outcome {
     let filter = read_filter(parser, &filters, &header)?;
     if streams_spark_output(parser, &output) {
         let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-            .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}"))));
+            .map_err(reads_traversal_error)?
+            .map(|record| record.map_err(reads_traversal_error));
         write_spark_streamed(parser, &header, records, &output)?;
         return Ok(None);
     }
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     // `writeReads(ctx, output, reads, header, false)`: PrintReadsSpark asks for no sort.
     write_spark_reads(parser, &header, &records, &output, false, None)?;
     Ok(None)
@@ -3428,7 +3416,7 @@ pub fn bwa_spark(parser: &Parser) -> Outcome {
     } else {
         gatk_tools::read_walker::traverse(&source, &intervals, &filter)
     }
-    .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    .map_err(reads_traversal_error)?;
     let aligned = bwa_align(&reads, paired, &image, &aligned_header)?;
     let kept: Vec<_> = if paired {
         aligned.into_iter().filter(|read| filter(read)).collect()
@@ -3464,7 +3452,7 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     let (aligned_header, image) = bwa_engine(parser, &header)?;
     let filter = read_filter(parser, &filters, &aligned_header)?;
     let reads = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let aligned: Vec<_> = bwa_align(&reads, true, &image, &aligned_header)?
         .into_iter()
         .filter(|read| filter(read))
@@ -3491,16 +3479,12 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
 }
 
 /// `PSBwaAligner`'s setters, as `bwa mem` spells them.
-fn pathseq_bwa_options(parser: &Parser) -> Vec<String> {
-    let hits = number_or(parser, "max-alternate-hits", 5000);
-    vec![
-        "-h".to_string(),
-        format!("{hits},{hits}"),
-        "-k".to_string(),
-        number_or(parser, "microbe-min-seed-length", 19).to_string(),
-        "-T".to_string(),
-        number_or(parser, "bwa-score-threshold", 30).to_string(),
-    ]
+fn pathseq_bwa_options(parser: &Parser) -> gatk_tools::bwa_aligner::AlignerOptions {
+    gatk_tools::bwa_aligner::AlignerOptions {
+        max_xa_hits: Some(number_or(parser, "max-alternate-hits", 5000)),
+        min_seed_length: Some(number_or(parser, "microbe-min-seed-length", 19)),
+        score_threshold: Some(number_or(parser, "bwa-score-threshold", 30)),
+    }
 }
 
 /// `BwaMemIndexCache.getInstance`, in the executor.
@@ -3634,7 +3618,7 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
             ));
         }
         let reads = gatk_tools::read_walker::traverse(&source, &[], &|_| true)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(reads_traversal_error)?;
         let bytes = bwa_image(&image)?;
         if paired && reads.len() % 2 != 0 {
             return Err(pathseq_task_failure(
@@ -3678,8 +3662,8 @@ pub fn sort_sam_spark(parser: &Parser) -> Outcome {
     let filter = read_filter(parser, &filters, &header)?;
     let filter: &dyn Fn(&BamRecord) -> bool = &filter;
     let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?
-        .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}"))));
+        .map_err(reads_traversal_error)?
+        .map(|record| record.map_err(reads_traversal_error));
     // `SparkSortOrder`'s two constants, which Barclay has already checked; an enum, so read as a
     // scalar rather than as text.
     let order = scalar(parser, "sort-order").unwrap_or_else(|| "coordinate".to_string());
@@ -4201,7 +4185,7 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         }
     }
     let mut records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     // `assertAttributeNameIsLegal` runs inside the task that writes the first output, so without
     // `--sanitize` the failure is Hadoop's "Job aborted." and leaves that output's empty `.parts`
     // directory. With `--sanitize` an earlier task fails, whose message names the executor's host.
@@ -4316,8 +4300,8 @@ fn write_reverted_streamed(
     output: &str,
 ) -> Result<(), Thrown> {
     let mut records = gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?
-        .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}"))));
+        .map_err(reads_traversal_error)?
+        .map(|record| record.map_err(reads_traversal_error));
     // The directory the writer needs, which the run it replaces made only once every read was
     // reverted: on a refusal of a read it is removed again.
     let mut created = None;
@@ -4409,7 +4393,7 @@ pub fn extract_original_alignment_records_by_name_spark(parser: &Parser) -> Outc
     // The name test is the traversal's filter, so only the kept reads are ever held.
     let by_name: Filter = Box::new(|record| names.contains(&record.read_name) != invert);
     let kept = gatk_tools::read_walker::traverse(&source, &intervals, &by_name)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     write_spark_reads(parser, &header, &kept, &output, false, None)?;
     Ok(None)
 }
@@ -4922,10 +4906,10 @@ fn spark_metric_text(
     ];
     let mut failure = None;
     let mut reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?
+        .map_err(reads_traversal_error)?
         .map_while(|record| {
             record
-                .map_err(|error| failure = Some(Thrown::user(format!("{error:?}"))))
+                .map_err(|error| failure = Some(reads_traversal_error(error)))
                 .ok()
         });
     let text = compute(&mut reads, &headers);
@@ -5113,7 +5097,7 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
         if reads.is_none() {
             let records =
                 gatk_tools::read_walker::traverse(&start.source, &start.intervals, &allow_all)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                    .map_err(reads_traversal_error)?;
             let headers = vec![
                 crate::command_line::expanded(tool, parser),
                 format!("Started on: {}", java_display_now()),
@@ -5203,10 +5187,10 @@ pub fn collect_insert_size_metrics_spark(parser: &Parser) -> Outcome {
     let mut any = false;
     let mut reads =
         gatk_tools::read_walker::traverse_iter(&start.source, &start.intervals, false, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_err(reads_traversal_error)?
             .map_while(|record| {
                 record
-                    .map_err(|error| failure = Some(Thrown::user(format!("{error:?}"))))
+                    .map_err(|error| failure = Some(reads_traversal_error(error)))
                     .ok()
             })
             .inspect(|_| any = true);
@@ -5295,7 +5279,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     };
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reference) = &reference {
-            validate_reference_against_reads(reference, &header)?;
+            validate_reference_against_reads(parser, reference, &header)?;
         }
     }
     let output = argument(parser, "output").ok_or_else(|| {
@@ -5546,7 +5530,7 @@ fn traversal_failure(error: gatk_engine::reads::ReadsError) -> Thrown {
                 format!("Contig {contig} not present in reads sequence dictionary"),
             )
         }
-        error => Thrown::user(format!("{error:?}")),
+        error => reads_traversal_error(error),
     }
 }
 
@@ -5616,7 +5600,7 @@ pub(super) fn reads_pipeline_reads(
         Some((aligned, image)) if !flag(parser, "single-end-alignment") => {
             // After alignment, since filtering does not know about pairs.
             let reads = gatk_tools::read_walker::traverse(source, intervals, &|_| true)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .map_err(reads_traversal_error)?;
             bwa_align(&reads, true, image, aligned)?
                 .into_iter()
                 .filter(|read| filter(read))
@@ -5624,11 +5608,11 @@ pub(super) fn reads_pipeline_reads(
         }
         Some((aligned, image)) => {
             let reads = gatk_tools::read_walker::traverse(source, intervals, &filter)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .map_err(reads_traversal_error)?;
             bwa_align(&reads, false, image, aligned)?
         }
         None => gatk_tools::read_walker::traverse(source, intervals, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?,
+            .map_err(reads_traversal_error)?,
     };
     drop(filter);
     let settings = mark_arguments(
@@ -6298,7 +6282,7 @@ fn disq_partition_sizes(
             reads
                 .reads(partition)
                 .map(|records| records.iter().filter(|record| filter(record)).count())
-                .map_err(|error| Thrown::user(format!("{error:?}")))
+                .map_err(reads_traversal_error)
         })
         .collect()
 }
@@ -6483,7 +6467,7 @@ pub fn count_reads_spark(parser: &Parser) -> Outcome {
     } = spark_startup(parser, "CountReadsSpark")?;
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     gatk_tools::tool_stdout::println(&count.to_string());
     spark_output(parser, &gatk_tools::count_reads::output(count))?;
     Ok(None)
@@ -6499,7 +6483,7 @@ pub fn count_bases_spark(parser: &Parser) -> Outcome {
     } = spark_startup(parser, "CountBasesSpark")?;
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_bases(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     gatk_tools::tool_stdout::println(&count.to_string());
     spark_output(parser, &gatk_tools::count_reads::output(count))?;
     Ok(None)
@@ -6518,10 +6502,10 @@ pub fn flag_stat_spark(parser: &Parser) -> Outcome {
     let filter = read_filter(parser, &filters, &header)?;
     // A read at a time, as `FlagStat` reads them: a refusal partway is the same refusal.
     let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let mut status = gatk_tools::counting_walkers::FlagStatus::default();
     for record in records {
-        let record = record.map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let record = record.map_err(reads_traversal_error)?;
         status.add(
             &record,
             contig_name(&header, record.reference_index),
@@ -6573,7 +6557,7 @@ pub fn apply_bqsr_spark(parser: &Parser) -> Outcome {
     })?;
     let filter = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     // The report is opened in `runTool`, after the reads are defined and before any is read.
     let recal = argument(parser, "bqsr-recal-file").unwrap_or_default();
     // `BucketUtils.openFile` wraps the `FileNotFoundException`'s own message, not htsjdk's.
@@ -6630,7 +6614,7 @@ pub fn bqsr_pipeline_spark(parser: &Parser) -> Outcome {
     tables_combine(&header)?;
     let filter = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     // `ApplyBQSRUniqueArgumentCollection.toApplyBQSRArgumentCollection(bqsrArgs)`: the
     // preserve threshold and the original-qualities switch are the table's own arguments.
     let recalibrated = recalibrated(

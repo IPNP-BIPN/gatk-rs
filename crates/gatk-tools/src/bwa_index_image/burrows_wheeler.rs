@@ -177,7 +177,7 @@ impl Transform {
                 counts[3] += u64::from(both);
                 counts[2] += u64::from(high.count_ones() - both);
                 counts[1] += u64::from(low.count_ones() - both);
-                counts[0] += u64::from(32 - high.count_ones() - low.count_ones() + both);
+                counts[0] += u64::from(32 + both - high.count_ones() - low.count_ones());
             }
         }
         for at in start..end {

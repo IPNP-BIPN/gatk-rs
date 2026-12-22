@@ -3833,7 +3833,7 @@ mod tests {
     /// served in order; a tile cut short at the end of the file is refused.
     #[test]
     fn tiles_read_in_pieces_are_the_whole_files_tiles() {
-        use libz_sys::*;
+        use libz_rs_sys::*;
         let tiles: Vec<Vec<u8>> = (0..40u32)
             .map(|tile| {
                 (0..(100_000 + tile * 37))
@@ -3845,8 +3845,7 @@ mod tests {
         let mut starts = Vec::new();
         for tile in &tiles {
             starts.push(file.len() as u64);
-            // SAFETY: a pure function of the length.
-            let mut size = unsafe { compressBound(tile.len() as uLong) };
+            let mut size = compressBound(tile.len() as uLong);
             let mut compressed = vec![0u8; size as usize];
             // SAFETY: `compressed` holds `size` bytes and `tile` its length.
             let status = unsafe {

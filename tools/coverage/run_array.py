@@ -27,9 +27,11 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -82,6 +84,8 @@ NORMALISATIONS = {
     "tar-members": ("decode", "a tar.gz compared as its members by name; entry times and order dropped"),
     "zip-members": ("decode", "a zip compared as its members by name; entry times, order and level dropped"),
     "hdf5-tree": ("decode", "an HDF5 file compared as its groups and datasets; object-header times dropped"),
+    "genomicsdb-tiles": ("decode", "a GenomicsDB fragment's tile files compared as the tiles they inflate to, "
+                                   "its book-keeping's offsets as the number of the stream each points at"),
     "genomicsdb-names": ("mask", "GenomicsDB fragment and metadata names, the header's Date, the schema's directory"),
     "panel-solver": ("mask", "the panel of normals' singular values and eigensamples beyond their column count"),
     "histogram-columns": ("mask", "a metrics histogram's columns put in label order"),
@@ -424,7 +428,7 @@ def read_output(out_dir, row_args=()):
     produced = sorted(p for p in out_dir.rglob("*") if p.is_file())
     if not produced:
         return ""
-    fragments = genomicsdb_names(produced, out_dir)
+    fragments = genomicsdb_tiles(genomicsdb_names(produced, out_dir))
     # A fragment's name is a random uuid, so the order is the stable name's, not the file's.
     produced.sort(key=lambda p: Path(fragments[p][1]) if p in fragments else p.relative_to(out_dir))
     parts = []
@@ -704,6 +708,93 @@ def genomicsdb_names(produced, out_dir):
             for index, path in enumerate(metas):
                 stable = path.relative_to(out_dir).as_posix().replace(path.name, f"genomicsdb_meta_{index}.json")
                 found[path] = (found[path][0], stable)
+    return found
+
+
+def zlib_streams(raw):
+    """A tile file's zlib streams, in order, each as (start, inflated); None when it is anything else."""
+    found, at, view = [], 0, memoryview(raw)
+    while at < len(raw):
+        stream, tile, end = zlib.decompressobj(), b"", at
+        try:
+            while not stream.eof and end < len(raw):
+                tile += stream.decompress(view[end : end + 65536])
+                end = min(end + 65536, len(raw))
+        except zlib.error:
+            return None
+        if not stream.eof:
+            return None
+        found.append((at, tile))
+        at = end - len(stream.unused_data)
+    return found
+
+
+def book_keeping_numbered(raw, tiles):
+    """`__book_keeping.tdb.gz` inflated, each offset into a tile file as the number of the stream there.
+
+    Its tail, as the writer lays it out: a list of tile offsets per attribute and one for the
+    coordinates, a list of var-tile offsets and one of var-tile sizes per attribute (empty for a
+    fixed one), then the last tile's cell count. `tiles` is each tile file's stream starts and its
+    length, by name, which gives how long that tail is. None when an offset falls on no stream.
+    """
+    import gzip
+
+    if "__coords.tdb" not in tiles:
+        return None
+    try:
+        plain = gzip.decompress(raw)
+    except (OSError, EOFError, zlib.error):
+        return None
+    var = [tiles[leaf] for leaf in sorted(tiles) if leaf.endswith("_var.tdb")]
+    fixed = [tiles[leaf] for leaf in sorted(tiles) if not leaf.endswith("_var.tdb")]
+    count = len(tiles["__coords.tdb"][0])
+    words = len(fixed) * (1 + count) + 2 * (len(fixed) - 1) + 2 * len(var) * count + 1
+    head = len(plain) - 8 * words
+    if head < 0:
+        return None
+    values, at = list(struct.unpack(f"<{words}q", plain[head:])), 0
+    for files, lists in ((fixed, len(fixed)), (var, len(fixed) - 1)):
+        for _ in range(lists):
+            if at >= words or not 0 <= values[at] < words - at:
+                return None
+            offsets = values[at + 1 : at + 1 + values[at]]
+            for starts, length in files:
+                number = {length: len(starts), **{start: index for index, start in enumerate(starts)}}
+                if all(o in number for o in offsets) and (files is var or len(offsets) == len(starts)):
+                    values[at + 1 : at + 1 + len(offsets)] = [number[o] for o in offsets]
+                    break
+            else:
+                if offsets:
+                    return None
+            at += 1 + len(offsets)
+    return plain[:head] + struct.pack(f"<{words}q", *values)
+
+
+def genomicsdb_tiles(found):
+    """The files `genomicsdb_names` found, each fragment's tiles as what they inflate to.
+
+    Decision 0056 compares what a file holds, not how its deflate chose matches: the port writes
+    tiles through zlib-rs and the reference through C zlib. A tile file becomes its inflated tiles,
+    each after its length, and the book-keeping's offsets, the one other thing a different deflate
+    moves, become stream numbers. A file that does not read so stays as it was written, and so
+    differs. `genomicsdb_import_end_to_end.rs` compares the suite's workspaces the same way.
+    """
+    fragments = {}
+    for path, (_, name) in found.items():
+        if Path(name).parent.name.startswith("fragment-"):
+            fragments.setdefault(path.parent, {})[path.name] = path
+    for files in fragments.values():
+        tiles = {}
+        for leaf, path in files.items():
+            raw, name = found[path]
+            streams = zlib_streams(raw) if leaf.endswith(".tdb") and leaf != "__tiledb_fragment.tdb" else None
+            if streams is not None and note("genomicsdb-tiles"):
+                tiles[leaf] = ([start for start, _ in streams], len(raw))
+                found[path] = (b"".join(struct.pack("<q", len(tile)) + tile for _, tile in streams), name)
+        path = files.get("__book_keeping.tdb.gz")
+        numbered = path and book_keeping_numbered(found[path][0], tiles)
+        if numbered:
+            found[path] = (numbered, found[path][1])
     return found
 
 

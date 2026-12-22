@@ -167,10 +167,18 @@ fn every_recalibration_table_is_the_reference_line_for_line() {
     assert_eq!(tables.len(), 7, "seven runs");
 
     let mut compared = 0;
-    // One thread, then three counting threads handed one read at a time, the finest split there
-    // is: the counts are added across threads, and the table must not show it. Each against the
-    // default reference window and a one-base window, which refetches for nearly every read.
-    for (workers, batch, window) in [(1, 1024, 1 << 20), (3, 1, 1 << 20), (1, 1024, 1), (3, 1, 1)] {
+    // One thread, then three, four and six counting threads handed one read at a time, the finest
+    // split there is: the counts are added across threads, and the table must not show it. Each
+    // against the default reference window and a one-base window, which refetches for nearly
+    // every read.
+    for (workers, batch, window) in [
+        (1, 1024, 1 << 20),
+        (3, 1, 1 << 20),
+        (4, 1, 1 << 20),
+        (6, 1, 1 << 20),
+        (1, 1024, 1),
+        (3, 1, 1),
+    ] {
         for (label, expected) in &tables {
             let (engine_arguments, levels) = arguments(label);
             let source = ReadsDataSource::open(&dir.join("input.bam"), &dir.join("input.bai"))

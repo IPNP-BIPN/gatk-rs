@@ -175,15 +175,18 @@ fn a_bgzipped_known_sites_file_gives_the_plain_files_table() {
     let gz = dir.join("sites.vcf.gz");
     let compressed = bgzip(&sites_vcf(true));
     std::fs::write(&gz, &compressed).expect("the bgzipped sites");
-    let index = gatk_cli::run(&[
-        "IndexFeatureFile".to_string(),
-        "-I".to_string(),
-        gz.to_string_lossy().to_string(),
-    ]);
-    assert_eq!(index.status, 0, "{}", index.stderr);
-    assert!(dir.join("sites.vcf.gz.tbi").exists());
     let empty = dir.join("none.vcf");
     std::fs::write(&empty, sites_vcf(false)).expect("no sites");
+    // Known sites are queried, a plain file's too.
+    for file in [&plain, &gz, &empty] {
+        let index = gatk_cli::run(&[
+            "IndexFeatureFile".to_string(),
+            "-I".to_string(),
+            file.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(index.status, 0, "{}", index.stderr);
+    }
+    assert!(dir.join("sites.vcf.gz.tbi").exists());
 
     let (status, from_plain) = recalibrate(&dir, "plain", &plain.to_string_lossy());
     assert_eq!(status, 0, "{from_plain}");

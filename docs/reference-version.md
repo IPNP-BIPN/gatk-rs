@@ -14,7 +14,7 @@ It was audited on main at 3eb313e4. The last green main run is 46082123492, on 6
 | 365 suites in the CI oracle matrix (73 jobs) | 4.7.0.0, regenerated on every run | `gatk-rs-oracle` Dockerfile `ARG GATK_VERSION=4.7.0.0`; `run_suite.py` re-runs every dump in the container, fixtures included, and compares the result with the committed golden | none |
 | `r-plots` | `broadinstitute/gatk@sha256:7da5cf58…`, which is 4.7.0.0 | the digest | none; PNG bytes are never compared |
 | `nvscorevariants` | the same digest | `manifest.json` (`python_image`) | none; only the printed `%.3f` score is compared |
-| `gcnv-frozen`, `vets-isolation-forest` | `broadinstitute/gatk:4.7.0.0` | `ci.yml` pulls it by **tag**, not digest | pin the digest |
+| `gcnv-frozen`, `gcnv-ploidy-paths`, `vets-isolation-forest` | the same digest | `manifest.json` (`image`) | none |
 | covering arrays, t=2 and t=3 (`tools/coverage`, 208 tools) | 4.7.0.0, the reference runs live on every CI run | `run_array.py` with `IMAGE` | `tools/coverage/measured.json` has to be re-frozen and gated (below) |
 | speed: `tools/speed/baseline.json` (10-09) and `current.json` (10-15) | **4.6.2.0** | both dated before V.10 | re-bench under 4.7.0.0; the cost column of `docs/STATUS.md` comes from these |
 | `tools/fermilite-conformance` | **4.6.2.0** (fermi-lite r53 as GATK 4.6.2.0 bundles it) | its README; it runs by hand, not in CI | re-run under 4.7.0.0 |
@@ -80,16 +80,15 @@ an explicit decision before it lands.
 
 ## The work, in order
 
-1. Pin `gcnv-frozen` and `vets-isolation-forest` to the 4.7.0.0 digest the other jobs use.
-2. Re-freeze `tools/coverage/measured.json` from a green main run, and gate it.
-3. Freeze picard-rs's 5 golden-pending suites from CI.
-4. Re-bench `tools/speed` under 4.7.0.0, with CPU and peak RSS on both sides, and refresh the cost
+1. Re-freeze `tools/coverage/measured.json` from a green main run, and gate it.
+2. Freeze picard-rs's 5 golden-pending suites from CI.
+3. Re-bench `tools/speed` under 4.7.0.0, with CPU and peak RSS on both sides, and refresh the cost
    column of `docs/STATUS.md`.
-5. Re-run `tools/fermilite-conformance` against the fermi-lite that 4.7.0.0 bundles.
-6. Decide on a GKL 0.9.1 probe in htsjdk-rs.
-7. Decide whether the htsjdk-rs 6.0.0 divergences reach the consumers. Until then, leave the pins
+4. Re-run `tools/fermilite-conformance` against the fermi-lite that 4.7.0.0 bundles.
+5. Decide on a GKL 0.9.1 probe in htsjdk-rs.
+6. Decide whether the htsjdk-rs 6.0.0 divergences reach the consumers. Until then, leave the pins
    where they are.
-8. Stale text:
+7. Stale text:
    - ROADMAP still names 4.6.2.0, 3.4.0 and 4.2.0, and older suite counts.
    - About 600 files under `crates/` mention 4.6.2.0, mostly in doc comments, which record where
      the code was transcribed from.

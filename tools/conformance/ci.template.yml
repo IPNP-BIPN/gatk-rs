@@ -762,6 +762,9 @@ jobs:
       - name: Build the port binary, in the shipped profile (as in `argument-coverage`)
         run: cargo build --profile dist -p gatk-cli
 
+      - name: Room for the Broad's image, which the replay of a tool that needs no python pulls
+        run: sudo rm -rf /usr/local/lib/android
+
       - name: Fuzz the reference and replay against the port
         run: |
           python3 tools/fuzz/run_fuzz.py --shard ${{ matrix.shard }}/8 --iterations 30 \
@@ -974,6 +977,59 @@ jobs:
           path: tools/conformance/pending/
           if-no-files-found: ignore
 
+  pure-rust:
+    name: The shipped binary builds without a C compiler
+    # Decision 0056 (htsjdk-rs#352): the default binary needs no C, Python, R or JVM. This builds it
+    # as release.yml does (`--profile dist`, default features) in a container whose C compiler is
+    # `false`: the `cc` and `cmake` crates read CC and CXX, so a build script that compiles C fails
+    # and the log names its crate. rustc still links through `cc`, which is the linker driver and
+    # not a compiler a build script can reach; the second step checks what the binary links.
+    #
+    # Some crates still need C: they are listed below, each with why, and a new one fails the job.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    container: rust:1.98.0-slim-bookworm
+    env:
+      CC: "false"
+      CXX: "false"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the shipped binary with no C compiler; only the listed crates may need C
+        # The exceptions, each with what removes it:
+        #   libz-sys        htsjdk-bgzf turns on flate2's C zlib; it leaves with the noodles migration
+        #   libdeflate-sys  htsjdk-bgzf's deflater, which leaves with the noodles migration, and the
+        #                   GenomicsDB query's inflater, until a Rust one is as fast
+        #   libsais-sys     the suffix array of bwa-mem4-index, which indexes an image's reference
+        #   bwa-mem3-sys    bwa-mem3 is C++, by the decision docs/bwa-mem3.md records; it stays
+        #   ring            TLS, waiting on Benjamin's decision
+        #   aws-lc-sys      TLS again, for gs:// and s3:// paths: object_store's crypto, same decision
+        # A crate not on the list fails the job; one on the list that no longer needs C is printed
+        # so the list can shrink.
+        shell: bash    # a container job's default is sh, which has no pipefail
+        run: |
+          set -o pipefail
+          allowed="aws-lc-sys bwa-mem3-sys libdeflate-sys libsais-sys libz-sys ring"
+          status=0
+          cargo build --profile dist --locked -p gatk-cli --keep-going 2>&1 | tee build.log || status=1
+          needs_c=$(sed -n 's/.*failed to run custom build command for `\([^ ]*\) v.*/\1/p' build.log | sort -u)
+          echo "build scripts that need C: ${needs_c:-none}"
+          new=$(for c in $needs_c; do case " $allowed " in (*" $c "*) ;; (*) echo "$c";; esac; done)
+          gone=$(for c in $allowed; do echo "$needs_c" | grep -qx "$c" || echo "$c"; done)
+          [ -z "$gone" ] || echo "no longer need C, drop them from the list: $gone"
+          if [ -n "$new" ]; then echo "new crates that need C: $new"; exit 1; fi
+          if [ "$status" = 1 ] && [ -z "$needs_c" ]; then echo "the build failed for another reason"; exit 1; fi
+          echo "built=$([ "$status" = 0 ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+        id: build
+
+      - name: It links nothing beyond the C runtime
+        if: steps.build.outputs.built == 'yes'
+        run: |
+          ldd target/dist/gatk-rs
+          extra=$(ldd target/dist/gatk-rs | grep -v -E 'linux-vdso|ld-linux|lib(c|m|gcc_s|pthread|dl|rt)\.so' || true)
+          if [ -n "$extra" ]; then echo "linked beyond the C runtime:"; echo "$extra"; exit 1; fi
+
   inventory:
     name: Inventory is internally consistent
     runs-on: ubuntu-latest
@@ -1056,6 +1112,12 @@ jobs:
         # tools/coverage/run_array.py rewrites an output only through a rule it declares, so the
         # set of masks a tool's 100% is judged against stays closed.
         run: python3 tools/coverage/check_normalisations.py
+
+      - name: The covering arrays are made from the fixtures
+        # An array generated without its fixtures has rows with nothing to read, which match.
+        run: |
+          python3 tools/coverage/check_arrays.py
+          python3 tools/coverage/compare_measured.py --self-test
 
       - name: ROADMAP.md's counts are generated, not written
         run: python3 tools/reports/roadmap_counts.py --check

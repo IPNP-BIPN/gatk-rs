@@ -1,18 +1,12 @@
 //! `DetermineGermlineContigPloidy.doWork` and `GermlineCNVCaller.doWork`: the Java around
 //! gcnvkernel. The arguments are checked in the reference's order, the intervals resolved, the
-//! read counts subset and written to temporary files, and GATK's own script is run on them with the
-//! argument list the Java composes. Everything the tools write is the script's.
+//! read counts subset and written to temporary files, and the script is run on them with the
+//! argument list the Java composes. Everything the tools write is the script's. The ploidy
+//! scripts are native (`gatk_tools::gcnv_ploidy::run_script`, docs/gcnv-native.md); the caller
+//! still runs GATK's own through `python`.
 
 use super::*;
 
-const COHORT_PLOIDY: PythonResource = PythonResource {
-    name: "cohort_determine_ploidy_and_depth.py",
-    text: include_str!("python/cohort_determine_ploidy_and_depth.py"),
-};
-const CASE_PLOIDY: PythonResource = PythonResource {
-    name: "case_determine_ploidy_and_depth.py",
-    text: include_str!("python/case_determine_ploidy_and_depth.py"),
-};
 const COHORT_CALLING: PythonResource = PythonResource {
     name: "cohort_denoising_calling.py",
     text: include_str!("python/cohort_denoising_calling.py"),
@@ -461,7 +455,7 @@ pub(super) fn ploidy(parser: &Parser) -> Outcome {
         args.push(format!("--psi_j_scale={}", percent_e(global_psi_scale)));
     }
     args.extend(advi_arguments(parser, &PLOIDY_ADVI));
-    let script = match &model {
+    match &model {
         None => {
             args.push(format!(
                 "--interval_list={}",
@@ -475,15 +469,14 @@ pub(super) fn ploidy(parser: &Parser) -> Outcome {
                 "--output_model_path={}",
                 output_path(&output, &prefix, "-model")
             ));
-            &COHORT_PLOIDY
         }
         Some(model) => {
             args.push(format!("--input_model_path={}", canonical_path(model)));
-            &CASE_PLOIDY
         }
-    };
-    let script = python_resource(&tmp_dir, script)?;
-    run_python_script(&script.0, &args)?;
+    }
+    // Where the script would fail, `PythonScriptExecutor` reports it as this exception.
+    gatk_tools::gcnv_ploidy::run_script(&args)
+        .map_err(|error| Thrown::non_user(PYTHON_SCRIPT_EXCEPTION, error))?;
     Ok(None)
 }
 

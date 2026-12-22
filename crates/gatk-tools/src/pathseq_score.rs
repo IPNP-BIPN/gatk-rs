@@ -3,7 +3,7 @@
 //! # Every sum is taken in a hash table's order
 //!
 //! A score is a sum of doubles, so the order is in the bytes. A hit's taxa come out of a `HashSet`
-//! into the ancestors' descendant scores, each input is its own partition with its own map, and the
+//! into the ancestors' descendant scores, each Spark partition has its own map, and the
 //! normalization walks a `HashMap` built from `collectAsMap`'s Scala map. That last order is a Java
 //! table's, except within a bucket, where it is the Scala table's: slots by the same spreading,
 //! chains ascending by hash, so nothing in it depends on the order the keys arrived.
@@ -599,11 +599,12 @@ pub struct Scored {
     pub metrics: ScoreMetrics,
 }
 
-/// `scoreReads`: each input is its own partition, and `reduceByKey` adds the two maps.
+/// `scoreReads`: each input is a list of Spark partitions, scored one by one, and `reduceByKey` adds
+/// the maps in partition order, which the last digit of a score shows.
 #[allow(clippy::too_many_arguments)]
 pub fn score_reads(
-    paired: Option<Vec<BamRecord>>,
-    unpaired: Option<Vec<BamRecord>>,
+    paired: Vec<Vec<BamRecord>>,
+    unpaired: Vec<Vec<BamRecord>>,
     contigs: &[String],
     database: &TaxonomyDatabase,
     min_identity: f64,
@@ -611,37 +612,22 @@ pub fn score_reads(
     divide_by_genome_length: bool,
     not_normalized_by_kingdom: bool,
 ) -> Result<Scored, ScoreError> {
+    let paired_reads = paired.iter().map(Vec::len).sum();
     let mut reads = Vec::new();
     let mut partitions = Vec::new();
-    if let Some(mut records) = paired {
+    for (mut records, mates) in paired
+        .into_iter()
+        .map(|records| (records, 2))
+        .chain(unpaired.into_iter().map(|records| (records, 1)))
+    {
         let mut hits = Vec::new();
-        let mut chunks = records.chunks_mut(2);
-        for template in &mut chunks {
-            if template.len() < 2 || template[0].read_name != template[1].read_name {
+        for template in records.chunks_mut(mates) {
+            if template.len() < mates || template[0].read_name != template[mates - 1].read_name {
                 return Err(ScoreError::BadInput(format!(
                     "Found an unpaired read but expected all reads to be paired: {}",
                     template[0].read_name
                 )));
             }
-            hits.push(map_template(
-                template,
-                contigs,
-                database,
-                min_identity,
-                identity_margin,
-            )?);
-        }
-        reads.extend(records);
-        partitions.push(compute_tax_scores(
-            &hits,
-            &database.tree,
-            divide_by_genome_length,
-        ));
-    }
-    let paired_reads = reads.len();
-    if let Some(mut records) = unpaired {
-        let mut hits = Vec::new();
-        for template in records.chunks_mut(1) {
             hits.push(map_template(
                 template,
                 contigs,
@@ -704,5 +690,41 @@ mod tests {
     #[test]
     fn order_is_the_java_table_when_no_bucket_is_shared() {
         assert_eq!(collect_as_map_order(vec![9, 3, 17]), vec![17, 3, 9]);
+    }
+
+    /// Fifteen reads that hit two taxa each, over the partitions PathSeqPipelineSpark gave them: the
+    /// score of row 10 of its t=2 array, in gatk-rs-oracle:4.7.0.0. One partition adds up to
+    /// 1363.6363636363637.
+    #[test]
+    fn a_score_is_added_partition_by_partition() {
+        let mut tree = PsTree::new(ROOT_ID);
+        tree.add_node(562, "bacterium", ROOT_ID, 40000, "species");
+        tree.add_node(11234, "virus", ROOT_ID, 5500, "species");
+        let mut accession_to_tax_id = JavaHashMap::new();
+        accession_to_tax_id.insert("b".to_string(), 562);
+        accession_to_tax_id.insert("v".to_string(), 11234);
+        let database = TaxonomyDatabase {
+            tree,
+            accession_to_tax_id,
+        };
+        let mut read = BamRecord {
+            read_bases: b"ACGT".to_vec(),
+            reference_index: 0,
+            alignment_start: 1,
+            ..BamRecord::default()
+        };
+        read.cigar.elements = text_cigar("4M").unwrap();
+        read.tags.insert(Tag::new(b"NM"), TagValue::Int(0));
+        let alternate = TagValue::Str("v,+1,4M,0;".to_string());
+        read.tags.insert(Tag::new(b"XA"), alternate);
+        let score = |partitions: &[usize]| {
+            let unpaired = partitions.iter().map(|n| vec![read.clone(); *n]).collect();
+            let contigs = ["b".to_string()];
+            score_reads(vec![], unpaired, &contigs, &database, 0.9, 0.02, true, true)
+                .unwrap()
+                .scores
+        };
+        assert!(score(&[3, 9, 3]).contains("\t1363.6363636363635\t"));
+        assert!(score(&[15]).contains("\t1363.6363636363637\t"));
     }
 }
