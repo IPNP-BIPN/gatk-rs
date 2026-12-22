@@ -178,6 +178,7 @@ count-array-count|CountReads -I inputs/array_count.cram -R inputs/r.fasta -O {ou
 cram-array-count|PrintReads -I inputs/array_count.cram -R inputs/r.fasta -O {out}/o.bam
 long-cigar|PrintReads -I inputs/long_cigar.bam -O {out}/o.sam
 long-cigar-bam|PrintReads -I inputs/long_cigar.bam -O {out}/o.bam
+long-cigar-unmark|UnmarkDuplicates -I inputs/long_cigar.bam -O {out}/o.bam
 long-cigar-text|PrintReads -I read-inputs/long-cigar/o.sam -O {out}/o.bam
 long-cigar-short|PrintReads -I inputs/short_tag_cigar.bam -O {out}/o.sam
 cram-codecs-30|PrintReads -I inputs/codecs_30.cram -R inputs/r.fasta -O {out}/o.sam
