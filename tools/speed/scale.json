@@ -603,8 +603,7 @@
    "group": "prep-b",
    "needs": [],
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam --known-sites {data}/dbsnp138.chr20.vcf.gz --known-sites {data}/mills.chr20.vcf.gz --known-sites {data}/known_indels.chr20.vcf.gz -O {out}/calls.vcf --spark-master local[{threads}] --conf spark.ui.enabled=false",
-   "timeout": 12600,
-   "reps": 1
+   "timeout": 12600
   },
   {
    "name": "HaplotypeCallerSpark",
@@ -613,8 +612,7 @@
     "ApplyBQSR"
    ],
    "args": "-R {data}/chr20.fasta -I {in}/ApplyBQSR/bqsr.bam -L chr20 -O {out}/calls.vcf.gz --add-output-vcf-command-line false --spark-master local[{threads}] --conf spark.ui.enabled=false",
-   "timeout": 12600,
-   "reps": 1
+   "timeout": 12600
   },
   {
    "name": "HaplotypeCaller",
@@ -1725,7 +1723,6 @@
    ],
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.pairs.bam --bwa-mem-index-image {in}/BwaMemIndexImageCreator/chr20.img -O {out}/aligned.bam --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 7200,
-   "reps": 1,
    "comment": "The aligners take whole pairs, sorted by name."
   },
   {
@@ -1736,7 +1733,6 @@
    ],
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.pairs.bam --bwa-mem-index-image {in}/BwaMemIndexImageCreator/chr20.img -O {out}/aligned.bam --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 7200,
-   "reps": 1,
    "comment": "The aligners take whole pairs, sorted by name."
   },
   {
@@ -1783,9 +1779,9 @@
    "needs": [
     "FindBreakpointEvidenceSpark"
    ],
-   "args": "-R {data}/chr20.fasta -I {prep}/contigs.sam --outputVCFName {out}/svd.vcf",
+   "args": "-R {data}/chr20.fasta -I {prep}/contigs.bam --outputVCFName {out}/svd.vcf",
    "timeout": 1800,
-   "prepare": "/work/port-binary/gatk-rs SortSam -I {in}/FindBreakpointEvidenceSpark/contigs.sam -O {prep}/contigs.sam -SO queryname",
+   "prepare": "/work/port-binary/gatk-rs SortSamSpark -I {in}/FindBreakpointEvidenceSpark/contigs.sam -O {prep}/contigs.bam -SO queryname",
    "comment": "It takes the contigs sorted by name."
   },
   {
@@ -1796,7 +1792,6 @@
    ],
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20only.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {prep}/kmers.txt --contig-sam-file {out}/contigs.sam -O {out}/variants --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 7200,
-   "reps": 1,
    "prepare": "/work/port-binary/gatk-rs FindBadGenomicKmersSpark -R {data}/chr20.fasta -O {prep}/kmers.txt",
    "comment": "The k-mers to ignore are the port's, which GATK gives with the fix of broadinstitute/gatk#9592 and never without. The heap of the other steps is not enough for GATK here: it ends in an OutOfMemoryError at 3.5 GB.",
    "java_options": "-Xmx10g"
@@ -2316,13 +2311,15 @@
   },
   {
    "name": "NVScoreVariants",
-   "group": "python",
-   "needs": [],
+   "group": "late-b",
+   "needs": [
+    "GenotypeGVCFs"
+   ],
    "args": "-R {data}/chr20.fasta -V {prep}/variants.vcf --tensor-type reference -O {out}/scored.vcf",
    "timeout": 1800,
    "image": "broad",
-   "prepare": "zcat {data}/hapmap.chr20.vcf.gz | awk '/^#/ || ($2 >= 10000000 && $2 <= 10500000)' > {prep}/variants.vcf && mkdir {prep}/weights && python3 /nvscorevariants/extract_weights.py {prep}/weights && export GATK_RS_NVSCORE_WEIGHTS={prep}/weights",
-   "comment": "Small on purpose: the time is the network's. The port has its own, whose weights come out of GATK's jar."
+   "prepare": "zcat {in}/GenotypeGVCFs/geno.vcf.gz | awk '/^#/ || ($2 >= 10000000 && $2 <= 10500000)' > {prep}/variants.vcf && mkdir {prep}/weights && python3 /nvscorevariants/extract_weights.py {prep}/weights && export GATK_RS_NVSCORE_WEIGHTS={prep}/weights",
+   "comment": "Small on purpose: the time is the network's. It takes calls that have the annotations it reads. The port has its own network, whose weights come out of GATK's jar."
   },
   {
    "name": "PlotDenoisedCopyRatios",
