@@ -5816,16 +5816,14 @@ fn write_aligned_reads(
 
 /// The header as Disq writes it, `GO` and then `SO` moved behind what else `@HD` holds, and its order.
 fn disq_header(header: &SamHeader) -> (SamHeader, Option<String>) {
-    let mut header = header.clone();
+    let mut written = header.clone();
+    written.attributes = SamHeader::default().attributes;
+    written.set_group_order(header.attributes.get("GO").unwrap_or("none"));
     let sort_order = header.attributes.get("SO").map(str::to_string);
-    let group_order = header.attributes.get("GO").unwrap_or("none").to_string();
-    header.attributes.remove("SO");
-    header.attributes.remove("GO");
-    header.set_group_order(&group_order);
     if let Some(order) = &sort_order {
-        header.set_sort_order(order);
+        written.set_sort_order(order);
     }
-    (header, sort_order)
+    (written, sort_order)
 }
 
 /// A read of the output and the partition it is written in, partitions in order; `None` opens a
