@@ -254,6 +254,19 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
                 }
             }
         }
+        // These three leave `requiresReads` false, so the parser lets no reads through and
+        // `runTool` opens with `getReads`, whose `makeReadFilter` hands the plugin a null header.
+        if matches!(
+            tool,
+            "MeanQualityByCycleSpark"
+                | "QualityScoreDistributionSpark"
+                | "CollectBaseDistributionByCycleSpark"
+        ) {
+            return Err(Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                "Null object is not allowed here.",
+            ));
+        }
         return Err(Thrown::command_line(
             "Argument input was missing: Argument 'input' is required",
         ));
@@ -659,8 +672,10 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header);
     let mut line = String::new();
     let mut any = false;
+    let header_text = file.header.write();
+    let lists = gatk_engine::vcf_text::ListFiller::new(&header_text);
     let write_all = || -> Option<()> {
-        out.write_all(file.header.write().as_bytes()).ok()?;
+        out.write_all(header_text.as_bytes()).ok()?;
         let records = crate::vcf_stream::Records::new(
             crate::vcf_stream::Body::Stream(reader),
             &file,
@@ -670,7 +685,7 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
             line.clear();
             encoder.encode_into(&record.ok()?, &mut line).ok()?;
             line.push('\n');
-            out.write_all(line.as_bytes()).ok()?;
+            out.write_all(lists.line(&line).as_bytes()).ok()?;
             any = true;
         }
         out.flush().ok()
@@ -701,6 +716,7 @@ pub(super) fn write_spark_vcf(
     let failed = |error: String| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     };
+    let records_text = &*gatk_engine::vcf_text::ListFiller::new(header_text).text(records_text);
     let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     if !block_compressed {
         std::fs::write(output, format!("{header_text}{records_text}"))
@@ -743,20 +759,13 @@ pub(super) fn write_spark_vcf(
 /// the shards through `SparkSharder.joinOverlapping`, which fails inside a task when the filtered
 /// reads are empty: every partition is, so the shards are given partition `-1`.
 pub fn pileup_spark(parser: &Parser) -> Outcome {
-    if !arguments(parser, "metadata").is_empty() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "PileupSpark's --metadata is a feature source this port does not open yet, and a run \
-             that ignored it would answer without the column it asks for. This message is the \
-             port's own and not GATK's.",
-        ));
-    }
     let SparkStart {
         source,
         header,
         intervals,
         filters,
     } = spark_startup(parser, "PileupSpark")?;
+    let metadata = super::open_pileup_metadata(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -800,8 +809,12 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
 
     // A locus at a time over the shards, which are disjoint and in order, so their loci are each
     // shard's in turn. A run with no read, or with one longer than a shard, and any failure, drops
-    // its scratch file and takes the whole-list path below, which refuses as it always did.
-    if gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped() {
+    // its scratch file and takes the whole-list path below, which refuses as it always did. So does
+    // a run with `--metadata`, whose features that path looks up.
+    if gatk_tools::locus_walker::streams(&options)
+        && metadata.is_empty()
+        && !source.traverses_unmapped()
+    {
         let scratch = format!("{output}.part-00000.partial");
         let reads = gatk_tools::read_walker::traverse_iter(
             &source,
@@ -904,6 +917,16 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             &|_| true,
         )
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        // Every locus queries the metadata inside `saveAsTextFile`'s job, so a source without an
+        // index fails the job, which leaves the output directory it had made, empty.
+        if !applied.is_empty() && super::pileup_metadata_unqueryable(&metadata).is_some() {
+            std::fs::create_dir_all(&output)
+                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+            return Err(Thrown::non_user(
+                "org.apache.spark.SparkException",
+                "Job aborted.",
+            ));
+        }
         for one in &applied {
             let base = bases
                 .get(&one.context.contig)
@@ -911,10 +934,12 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                 .map(|base| *base as char)
                 .unwrap_or('N');
             // `saveAsTextFile` ends every record with a newline of its own, after the tool's.
+            let features =
+                super::pileup_features(&metadata, &one.context.contig, one.context.position)?;
             text.push_str(&gatk_tools::pileup::line_unfiltered(
                 &one.context.pileup,
                 base,
-                &[],
+                &features,
                 output_insert_length,
                 show_verbose,
             ));
@@ -2010,7 +2035,8 @@ fn write_sv_vcf(
             .map_err(|error| failed(format!("{error:?}")))?;
         text.push('\n');
     }
-    std::fs::write(output, text).map_err(|error| {
+    let text = gatk_engine::vcf_text::fill_text(&text);
+    std::fs::write(output, text.as_bytes()).map_err(|error| {
         Thrown::user(format!(
             "Could not create file at path:{output} due to {output} ({})",
             java_io_reason(&error)
@@ -3691,13 +3717,15 @@ fn revert_output_files(
     let Some(map) = argument(parser, "output-map") else {
         // Barclay's mutex guarantees one of the two, and `Paths.get(outputDir, fileName)` joins them.
         let directory = output.unwrap_or_default();
-        return Ok(groups
-            .iter()
-            .map(|id| {
-                let path = std::path::Path::new(&directory).join(format!("{id}{extension}"));
-                (Some(id.clone()), path.display().to_string())
-            })
-            .collect());
+        return in_hash_map_order(
+            groups
+                .iter()
+                .map(|id| {
+                    let path = std::path::Path::new(&directory).join(format!("{id}{extension}"));
+                    (Some(id.clone()), path.display().to_string())
+                })
+                .collect(),
+        );
     };
 
     // `createOutputMapFromFile` through `TableCodec(null)`: the first line names the columns, any
@@ -3727,20 +3755,56 @@ fn revert_output_files(
     for line in lines.filter(|line| !line.starts_with('#') && !line.starts_with("track")) {
         let (id_at, output_at) = (column("READ_GROUP_ID")?, column("OUTPUT")?);
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let (Some(id), Some(file)) = (fields.get(id_at), fields.get(output_at)) else {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "{map}: a row short of its columns fails the reference's TableFeature, which \
-                     this port does not reproduce. This message is the port's own and not GATK's."
-                ),
-            ));
+        // `row.get(name)` indexes the row's array, the group's column first.
+        let field = |at: usize| {
+            fields.get(at).ok_or_else(|| {
+                Thrown::non_user(
+                    "java.lang.ArrayIndexOutOfBoundsException",
+                    format!("Index {at} out of bounds for length {}", fields.len()),
+                )
+            })
         };
+        let (id, file) = (field(id_at)?, field(output_at)?);
         // A `HashMap`, so a later row of the same group wins.
-        files.retain(|(group, _)| group.as_deref() != Some(*id));
-        files.push((Some(id.to_string()), file.to_string()));
+        // `HashMap.put` replaces the value and keeps the key where it was.
+        match files
+            .iter_mut()
+            .find(|(group, _)| group.as_deref() == Some(*id))
+        {
+            Some(entry) => entry.1 = file.to_string(),
+            None => files.push((Some(id.to_string()), file.to_string())),
+        }
     }
-    Ok(files)
+    in_hash_map_order(files)
+}
+
+/// The groups' files in the order the reference's `HashMap` iterates them, which is the order
+/// `outputMap` prints in and the order the files are written.
+fn in_hash_map_order(
+    files: Vec<(Option<String>, String)>,
+) -> Result<Vec<(Option<String>, String)>, Thrown> {
+    let keys: Vec<String> = files
+        .iter()
+        .map(|(group, _)| group.clone().unwrap_or_default())
+        .collect();
+    let order = gatk_engine::java_hash::hash_set_order(&keys).map_err(|error| {
+        Thrown::non_user(
+            PORT_LIMITATION,
+            format!(
+                "a HashMap order this port has not measured: {error:?}. This message is the \
+                 port's own and not GATK's."
+            ),
+        )
+    })?;
+    Ok(order
+        .iter()
+        .filter_map(|key| {
+            files
+                .iter()
+                .find(|(group, _)| group.as_deref() == Some(key.as_str()))
+                .cloned()
+        })
+        .collect())
 }
 
 /// `new SAMFileHeader()` with what `createOutHeader` carries over, and the read groups it is given.
@@ -4102,10 +4166,16 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     let attributes = arguments(parser, "attributes-to-clear");
     let restore = !flag(parser, "dont-restore-original-qualities");
     let keep_duplicates = flag(parser, "remove-duplicate-information");
+    let illegal = |name: &String| {
+        let bytes = name.as_bytes();
+        !(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphanumeric())
+    };
     // One output and no read group lookup: each read is reverted and written as it is read.
     if let [(None, file)] = files.as_slice() {
         let bam_or_sam = file.ends_with(".bam") || file.ends_with(".sam");
-        if !sanitize && bam_or_sam && streams_spark_output(parser, file) {
+        // An illegal name fails the job only once a read exists, which the buffered path below knows.
+        let legal = !attributes.iter().any(illegal);
+        if !sanitize && bam_or_sam && legal && streams_spark_output(parser, file) {
             let out = revert_out_header(&driver, &sort_order, &driver.read_groups, keep_alignment);
             let revert = |mut record: BamRecord| {
                 revert_record(
@@ -4132,6 +4202,19 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     }
     let mut records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    // `assertAttributeNameIsLegal` runs inside the task that writes the first output, so without
+    // `--sanitize` the failure is Hadoop's "Job aborted." and leaves that output's empty `.parts`
+    // directory. With `--sanitize` an earlier task fails, whose message names the executor's host.
+    if !sanitize && !records.is_empty() && attributes.iter().any(illegal) {
+        if let Some((_, first)) = files.first() {
+            std::fs::create_dir_all(format!("{first}.parts"))
+                .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
+        }
+        return Err(Thrown::non_user(
+            "org.apache.spark.SparkException",
+            "Job aborted.",
+        ));
+    }
     for record in &mut records {
         revert_record(
             record,
@@ -4174,14 +4257,29 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
             .cloned()
             .collect();
         if groups.is_empty() {
-            // `headerMap.get(id)` is null for a group only the map names.
+            // `headerMap.get(id)` is null for a group only the map names. `writeReads` checks the
+            // CRAM version and reference first, then the null header throws: inside a task when
+            // sharded, on the driver otherwise, in the SAM text writer or the BAM/CRAM sink.
+            refuse_spark_cram_3_0(parser, &file)?;
+            if file.ends_with(".cram") && argument(parser, "reference").is_none() {
+                return Err(Thrown::user(
+                    "A reference is required for CRAM input".to_string(),
+                ));
+            }
+            if flag(parser, "sharded-output") {
+                eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
+                return Err(Thrown::non_user(
+                    "org.apache.spark.SparkException",
+                    "Job aborted.",
+                ));
+            }
             return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "The output map names read group {id}, which the header does not: the \
-                     reference fails on a null header. This message is the port's own and not \
-                     GATK's."
-                ),
+                "java.lang.NullPointerException",
+                if file.ends_with(".sam") {
+                    "Cannot invoke \"htsjdk.samtools.SAMFileHeader.getAttributes()\" because \"this.mFileHeader\" is null"
+                } else {
+                    "Cannot invoke \"htsjdk.samtools.SAMFileHeader.getSortOrder()\" because \"header\" is null"
+                },
             ));
         }
         let out = revert_out_header(&driver, &sort_order, &groups, keep_alignment);

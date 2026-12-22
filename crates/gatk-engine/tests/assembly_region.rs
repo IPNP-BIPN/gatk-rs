@@ -423,3 +423,55 @@ fn the_trim_javadoc_describes_a_region_the_code_does_not_produce() {
         "the javadoc's answer and the code's now agree, which they did not: {produced}"
     );
 }
+
+/// A Spark tool's reads carry no header, so `hardClipAttributes` finds no read group and a hard
+/// clip leaves the flow tags whole: HaplotypeCallerSpark's FlowBasedHMM likelihoods of a read cut
+/// at the region's edge then differ from HaplotypeCaller's.
+#[test]
+fn a_headerless_read_keeps_its_flow_tags_through_a_trim() {
+    use htsjdk_bam::tag::{Tag, TagValue};
+    let mut header = SamHeader::default();
+    header
+        .sequences
+        .push(htsjdk_bam::header::SequenceRecord::new("chr1", 6000));
+    let mut group = htsjdk_bam::header::ReadGroup::new("rgFlow");
+    group.attributes.set("SM", "s");
+    group.attributes.set("FO", "TGCA");
+    header.read_groups.push(group);
+    let mut tags = htsjdk_bam::tag::Tags::new();
+    tags.insert(Tag::new(b"RG"), TagValue::Str("rgFlow".to_string()));
+    tags.insert(
+        Tag::new(b"tp"),
+        TagValue::ByteArray {
+            values: vec![0; 50],
+            unsigned: false,
+        },
+    );
+    let read = BamRecord {
+        read_name: "r".to_string(),
+        reference_index: 0,
+        alignment_start: 1140,
+        mapping_quality: 60,
+        read_bases: vec![b'A'; 50],
+        base_qualities: vec![30; 50],
+        cigar: htsjdk_bam::text_parse::parse_cigar("50M").expect("a cigar"),
+        tags,
+        ..Default::default()
+    };
+    let span = interval("chr1", 1150, 1250);
+    for (headerless, kept) in [(false, 40), (true, 50)] {
+        let mut region = AssemblyRegion::new(span.clone(), span.clone(), true).expect("a region");
+        region
+            .add(read.clone(), &header)
+            .expect("the read overlaps");
+        region.set_headerless_reads(headerless);
+        let trimmed = region
+            .trim(&span, &span, &header)
+            .expect("the region trims");
+        let tp = trimmed.reads()[0].tags.get(Tag::new(b"tp"));
+        assert!(
+            matches!(tp, Some(TagValue::ByteArray { values, .. }) if values.len() == kept),
+            "headerless={headerless}: {tp:?}"
+        );
+    }
+}

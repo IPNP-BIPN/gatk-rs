@@ -534,7 +534,17 @@ fn without_r(text: &str, root: &Path, failures: &mut Vec<String>) {
     };
     let out = root.join("r-plots-dump/out/qc-without-r");
     std::fs::create_dir_all(&out).expect("an output directory");
-    let ran = gatk_cli::run(&argv("qc"));
+    // The skipped plot's warning is a log line, which goes to the process's stderr and not into
+    // `Outcome::stderr`, so this run is the binary's.
+    let ran = Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(argv("qc"))
+        .output()
+        .expect("gatk-rs");
+    let ran = gatk_cli::Outcome {
+        stdout: String::from_utf8_lossy(&ran.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&ran.stderr).into_owned(),
+        status: ran.status.code().unwrap_or(-1),
+    };
     let metrics =
         |dir: &str| std::fs::read(root.join(format!("r-plots-dump/out/{dir}/qc.metrics")));
     let images = files_under(&out)
@@ -556,6 +566,8 @@ fn without_r(text: &str, root: &Path, failures: &mut Vec<String>) {
             ran.status, ran.stderr
         ));
     }
+    std::fs::create_dir_all(root.join("r-plots-dump/out/denoised-default-without-r"))
+        .expect("an output directory");
     let ran = gatk_cli::run(&argv("denoised-default"));
     if ran.status != 2
         || !ran.stderr.contains("Unable to execute Rscript command")

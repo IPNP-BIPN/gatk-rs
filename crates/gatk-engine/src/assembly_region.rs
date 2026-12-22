@@ -207,6 +207,9 @@ pub struct AssemblyRegion {
     reads: Vec<BamRecord>,
     hard_clipped_pileup_reads: Vec<BamRecord>,
     has_been_finalized: bool,
+    /// The reads have no header, as a Spark tool's do: `hardClipAttributes` then finds no read
+    /// group, so a hard clip leaves the flow tags whole.
+    headerless_reads: bool,
 }
 
 impl AssemblyRegion {
@@ -258,6 +261,7 @@ impl AssemblyRegion {
             reads: Vec::new(),
             hard_clipped_pileup_reads: Vec::new(),
             has_been_finalized: false,
+            headerless_reads: false,
         })
     }
 
@@ -267,6 +271,15 @@ impl AssemblyRegion {
 
     pub fn padded_span(&self) -> &SimpleInterval {
         &self.padded_span
+    }
+
+    /// The header a hard clip of these reads sees: none when they are headerless.
+    pub fn clip_header<'h>(&self, header: &'h SamHeader) -> Option<&'h SamHeader> {
+        (!self.headerless_reads).then_some(header)
+    }
+
+    pub fn set_headerless_reads(&mut self, headerless: bool) {
+        self.headerless_reads = headerless;
     }
 
     pub fn is_active(&self) -> bool {
@@ -415,12 +428,13 @@ impl AssemblyRegion {
         })?;
 
         let mut result = AssemblyRegion::new(new_active, new_padded.clone(), self.is_active)?;
+        result.headerless_reads = self.headerless_reads;
 
         let mut trimmed: Vec<BamRecord> = Vec::new();
         for record in &self.reads {
             let clipped = clipping::hard_clip_to_region(
                 record,
-                Some(header),
+                self.clip_header(header),
                 new_padded.start,
                 new_padded.end,
             )

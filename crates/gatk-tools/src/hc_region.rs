@@ -1365,6 +1365,7 @@ fn finalize_arguments(arguments: &RegionAssemblyArguments) -> FinalizeArguments 
         soft_clip_low_quality_ends: arguments.soft_clip_low_quality_ends,
         override_softclip_fragment_check: arguments.override_softclip_fragment_check,
         track_hardclipped_reads: true,
+        headerless_reads: arguments.headerless_reads,
     }
 }
 
@@ -1388,6 +1389,8 @@ pub struct RegionAssemblyArguments {
     pub error_correct_reads: bool,
     /// `--kmer-length-for-read-error-correction`.
     pub kmer_length_for_read_error_correction: i32,
+    /// HaplotypeCallerSpark's and ReadsPipelineSpark's reads, which carry no header.
+    pub headerless_reads: bool,
 }
 
 impl Default for RegionAssemblyArguments {
@@ -1404,6 +1407,7 @@ impl Default for RegionAssemblyArguments {
             capture_assembly_failure_bam: None,
             error_correct_reads: false,
             kmer_length_for_read_error_correction: 25,
+            headerless_reads: false,
         }
     }
 }

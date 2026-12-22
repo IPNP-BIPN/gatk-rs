@@ -217,3 +217,33 @@ fn every_command_line_resolves_to_the_reference_filters() {
         "the dump carries a case this test does not"
     );
 }
+
+/// A default the tool lists twice is one filter, at its first place, and one name in a refusal.
+#[test]
+fn a_default_listed_twice_resolves_once() {
+    use gatk_tools::filter_resolution::FilterResolutionError;
+    let defaults = &[
+        "WellformedReadFilter",
+        "MappedReadFilter",
+        "MappedReadFilter",
+    ];
+    let names: Vec<String> = resolve(defaults, &CATALOGUE, &[], &[], &[], false)
+        .expect("the defaults")
+        .into_iter()
+        .map(|filter| filter.name)
+        .collect();
+    assert_eq!(names, ["WellformedReadFilter", "MappedReadFilter"]);
+    assert_eq!(
+        resolve(
+            defaults,
+            &CATALOGUE,
+            &[],
+            &[],
+            &strings(&["MappedReadFilter"]),
+            false
+        ),
+        Err(FilterResolutionError::InvertedIsADefault {
+            names: vec!["MappedReadFilter".to_string()]
+        })
+    );
+}

@@ -138,15 +138,11 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
             "Could not copy file: {source_uri} -> {destination_uri}"
         ))
     };
-    // The source is opened before the destination, so a missing source leaves nothing behind.
-    // shortcut: the archive is held in memory, as the local copy above always was; stream it to the
-    // destination and hash it as it goes if a data-source archive outgrows the task's memory.
-    let bytes = htsjdk_nio::read(&source).map_err(|_| copy_refusal())?;
-    std::fs::write(&destination, &bytes).map_err(|_| copy_refusal())?;
+    // The source is opened before the destination, so a missing source leaves nothing behind, and a
+    // destination that cannot be written refuses before the archive (16 GB) is fetched.
+    let checksum = copy_hashed(&source, &destination).map_err(|_| copy_refusal())?;
 
     if let Some(expected) = expected {
-        use sha2::Digest;
-        let checksum = dl::print_hex_binary(&sha2::Sha256::digest(&bytes));
         dl::validate_integrity(&checksum, &expected)
             .map_err(|error| Thrown::user(error.message()))?;
     }
@@ -159,6 +155,26 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
         extract_tar_gz(&destination, &parent, overwrite)?;
     }
     Ok(Some("true".to_string()))
+}
+
+/// `source` copied to `destination` a buffer at a time, and its SHA-256 in upper-case hexadecimal.
+fn copy_hashed(source: &str, destination: &str) -> std::io::Result<String> {
+    use sha2::Digest;
+    use std::io::{Read, Write};
+
+    let mut input = htsjdk_nio::open(source)?;
+    let mut output = std::fs::File::create(destination)?;
+    let mut hash = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        output.write_all(&buffer[..read])?;
+    }
+    Ok(gatk_tools::funcotator_data_source_downloader::print_hex_binary(&hash.finalize()))
 }
 
 /// `Files.lines(path).findFirst()`: the first line, which is ABSENT for an empty file and empty
@@ -1774,4 +1790,31 @@ pub fn funcotator(parser: &Parser) -> Outcome {
         write_variant_output(parser, &output, &rendered)?;
     }
     Ok(Some("true".to_string()))
+}
+
+#[cfg(test)]
+mod copy_hashed_tests {
+    use super::copy_hashed;
+
+    /// A copy longer than one buffer is the source and carries its digest; a destination that cannot
+    /// be created refuses.
+    #[test]
+    fn the_copy_is_the_source_and_its_digest() {
+        use sha2::Digest;
+        let dir = std::env::temp_dir().join(format!("gatk-rs-copy-hashed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let source = dir.join("source").display().to_string();
+        let copy = dir.join("copy").display().to_string();
+        std::fs::write(&source, &bytes).unwrap();
+        let expected: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        assert_eq!(copy_hashed(&source, &copy).unwrap(), expected);
+        assert!(std::fs::read(&copy).unwrap() == bytes);
+        let nowhere = dir.join("missing/copy").display().to_string();
+        assert!(copy_hashed(&source, &nowhere).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

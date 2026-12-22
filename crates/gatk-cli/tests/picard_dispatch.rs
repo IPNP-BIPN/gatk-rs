@@ -70,3 +70,28 @@ fn every_bundled_picard_tool_is_dispatched() {
 
     std::fs::remove_dir_all(&bin).unwrap();
 }
+
+#[test]
+fn a_compression_level_outside_deflaters_range_is_refused_before_the_work() {
+    for level in ["-1", "10"] {
+        let outcome = gatk_cli::run(&args(&[
+            "AddCommentsToBam",
+            "--INPUT",
+            "missing.bam",
+            "--OUTPUT",
+            "out.bam",
+            "--COMMENT",
+            "c",
+            "--COMPRESSION_LEVEL",
+            level,
+        ]));
+        assert_eq!(outcome.status, 3, "{}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains(&format!(
+                "java.lang.IllegalArgumentException: Invalid compression level: {level}"
+            )),
+            "{}",
+            outcome.stderr
+        );
+    }
+}

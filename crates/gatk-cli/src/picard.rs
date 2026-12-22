@@ -162,6 +162,19 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             stderr.push('\n');
             Ok(1)
         }
+        // `instanceMain`, after `parseArgs`: `BlockCompressedOutputStream.setDefaultCompressionLevel`
+        // refuses a level outside `Deflater`'s 0 to 9.
+        Ok(parser)
+            if scalar(&parser, "COMPRESSION_LEVEL")
+                .and_then(|value| value.parse::<i32>().ok())
+                .is_some_and(|level| !(0..=9).contains(&level)) =>
+        {
+            let level = scalar(&parser, "COMPRESSION_LEVEL").unwrap_or_default();
+            Err(Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                format!("Invalid compression level: {level}"),
+            ))
+        }
         Ok(parser) => {
             let _ = gatk_tools::tool_stdout::take();
             let result = work(&parser, &mut stderr);
@@ -508,6 +521,12 @@ impl<'a> VcfStream<'a> {
 
     pub(crate) fn finish(self, parser: &Parser) -> Option<()> {
         self.writer.finish(parser).ok()
+    }
+
+    /// [`finish`](Self::finish) with the writer's refusal, for a caller whose whole-text path
+    /// could not refuse the same way.
+    pub(crate) fn finish_or_refuse(self, parser: &Parser) -> Result<(), Thrown> {
+        self.writer.finish(parser)
     }
 }
 

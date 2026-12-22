@@ -443,6 +443,16 @@ impl<'a> RegionCutter<'a> {
         Ok(())
     }
 
+    /// How many regions are ready and not yet taken.
+    pub fn ready_len(&self) -> usize {
+        self.ready.len()
+    }
+
+    /// The first `count` ready regions, taken out.
+    pub fn take_ready(&mut self, count: usize) -> Vec<AssemblyRegion> {
+        self.ready.drain(..count).collect()
+    }
+
     /// Out of loci: close the profile with forceConversion, then drain the queue.
     pub fn finish(mut self) -> Result<Vec<AssemblyRegion>, RegionError> {
         if !self.profile.is_empty() {
@@ -533,7 +543,8 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
                     .cloned()
                     .collect()
             }
-            None => Vec::new(),
+            // The next region is not known yet: one handed out later may need any of them.
+            None => region.reads().to_vec(),
         };
         let is_active = if self.force_active {
             region.set_is_active(true);
@@ -542,6 +553,32 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
             region.is_active()
         };
         Ok(TraversedRegion { region, is_active })
+    }
+}
+
+impl<'s> RegionFiller<'_, Box<dyn Iterator<Item = BamRecord> + 's>> {
+    /// More regions to fill, after those already handed out, and the reads they add.
+    pub fn extend(
+        &mut self,
+        reads: Box<dyn Iterator<Item = BamRecord> + 's>,
+        regions: Vec<AssemblyRegion>,
+    ) {
+        let rest: Vec<BamRecord> = std::mem::replace(
+            &mut self.reads,
+            (Box::new(std::iter::empty()) as Box<dyn Iterator<Item = BamRecord> + 's>).peekable(),
+        )
+        .collect();
+        self.reads = (Box::new(rest.into_iter().chain(reads))
+            as Box<dyn Iterator<Item = BamRecord> + 's>)
+            .peekable();
+        self.ready = self
+            .ready
+            .as_slice()
+            .iter()
+            .cloned()
+            .chain(regions)
+            .collect::<Vec<_>>()
+            .into_iter();
     }
 }
 
