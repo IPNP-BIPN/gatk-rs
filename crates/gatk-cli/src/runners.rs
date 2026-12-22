@@ -20146,7 +20146,7 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
                 });
                 formats.collect()
             });
-        return walk_streamed(
+        let outcome = walk_streamed(
             &driving,
             readers,
             intervals.as_deref(),
@@ -20174,9 +20174,6 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
             |record, hand_over| {
                 let Some((_, record)) = record else {
                     walker.finish().ok()?;
-                    if walker.cut_blocks {
-                        warn_of_cut_blocks();
-                    }
                     return hand_over(std::mem::take(&mut walker.sites));
                 };
                 walker.accept(record).ok()?;
@@ -20189,8 +20186,12 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
                 write(lines.unwrap_or_default());
                 Some(())
             },
-        )
-        .unwrap_or_else(|| Err(streamed_run_restart()));
+        );
+        // After the last sites are merged, as a refusal of one of them comes first.
+        if outcome.is_some() && walker.cut_blocks {
+            warn_of_cut_blocks();
+        }
+        return outcome.unwrap_or_else(|| Err(streamed_run_restart()));
     }
     let (order, failure) = driving.merged(intervals.as_deref())?;
     let mut written = Vec::new();
