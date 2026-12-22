@@ -260,6 +260,85 @@ pub fn each_in_order<J: Send, R: Send, E>(
     })
 }
 
+/// [`each_in_order`] for jobs that may fail to come, with `finish` on a thread of its own: jobs that
+/// take a while to pull and answers that take a while to finish would, one after the other, hold up
+/// the threads. The first failure of either ends it, once every answer before it is finished.
+pub fn each_in_order_apart<J: Send, R: Send, E: Send>(
+    threads: usize,
+    jobs: impl Iterator<Item = Result<J, E>>,
+    work: impl Fn(J) -> R + Sync,
+    mut finish: impl FnMut(R) -> Result<(), E> + Send,
+) -> Result<(), E> {
+    let mut failed = false;
+    let jobs = jobs.take_while(|job| !std::mem::replace(&mut failed, job.is_err()));
+    let work = |job: Result<J, E>| job.map(&work);
+    let mut finish = move |answer: Result<R, E>| finish(answer?);
+    if threads <= 1 {
+        return each_in_order(threads, jobs, work, finish);
+    }
+    std::thread::scope(|scope| {
+        let (give, answers) = std::sync::mpsc::sync_channel(threads);
+        let finisher = scope.spawn(move || answers.into_iter().try_for_each(&mut finish));
+        // A finisher that failed takes no more answers, and no more jobs are pulled then.
+        let _ = each_in_order(threads, jobs, work, |answer| give.send(answer));
+        drop(give);
+        (finisher.join()).unwrap_or_else(|panic| resume_unwind(panic))
+    })
+}
+
+/// How many items that are little work each, such as reads, a thread takes at once.
+const BATCH: usize = 128;
+
+/// The items by [`BATCH`]es, an error after the last batch before it.
+pub fn batches<T, E>(
+    items: impl Iterator<Item = Result<T, E>>,
+) -> impl Iterator<Item = Result<Vec<T>, E>> {
+    let mut items = items.fuse();
+    let mut failure = None;
+    std::iter::from_fn(move || {
+        let mut batch = Vec::new();
+        while failure.is_none() && batch.len() < BATCH {
+            match items.next() {
+                Some(Ok(item)) => batch.push(item),
+                Some(Err(error)) => failure = Some(error),
+                None => break,
+            }
+        }
+        match batch.is_empty() {
+            true => failure.take().map(Err),
+            false => Some(Ok(batch)),
+        }
+    })
+}
+
+/// Things that are costly to make and that one piece of work leaves for the next, so that there are
+/// no more of them than threads.
+pub struct Spares<T>(Mutex<Vec<T>>);
+
+impl<T> Default for Spares<T> {
+    fn default() -> Self {
+        Spares(Mutex::default())
+    }
+}
+
+impl<T> Spares<T> {
+    pub fn take(&self, new: impl FnOnce() -> T) -> T {
+        let spare = self.0.lock().expect("no panic holds it").pop();
+        spare.unwrap_or_else(new)
+    }
+
+    pub fn put(&self, thing: T) {
+        self.0.lock().expect("no panic holds it").push(thing);
+    }
+
+    pub fn with<R>(&self, new: impl FnOnce() -> T, work: impl FnOnce(&mut T) -> R) -> R {
+        let mut thing = self.take(new);
+        let result = work(&mut thing);
+        self.put(thing);
+        result
+    }
+}
+
 /// An iterator any thread takes from, each item by its number.
 pub struct Numbered<I> {
     /// The number of the next item.
@@ -619,6 +698,42 @@ mod tests {
             );
             assert_eq!(outcome, Err("150"));
             assert_eq!(seen, (0..=150u64).map(|job| job * job).collect::<Vec<_>>());
+        }
+    }
+
+    /// Batches or single items, finished on a thread of its own or not: the items finished are those
+    /// before the first failure of either side.
+    #[test]
+    fn finishing_apart_ends_at_the_first_failure() {
+        let last = 3 * BATCH + 7;
+        for (refused, pulled, ends) in [
+            (usize::MAX, usize::MAX, None),
+            (BATCH + 1, usize::MAX, Some("refused")),
+            (usize::MAX, BATCH + 1, Some("pulled")),
+            (2 * BATCH, 2 * BATCH + 1, Some("refused")),
+            (40, 41, Some("refused")),
+        ] {
+            for threads in [1, 3] {
+                let items = (0..last).map(|item| match item == pulled {
+                    true => Err("pulled"),
+                    false => Ok(item),
+                });
+                let mut finished = Vec::new();
+                let mut finish = |batch: Vec<usize>| {
+                    batch.into_iter().try_for_each(|item| {
+                        if item == refused {
+                            return Err("refused");
+                        }
+                        finished.push(item);
+                        Ok(())
+                    })
+                };
+                let outcome =
+                    each_in_order_apart(threads, batches(items), |batch| batch, &mut finish);
+                assert_eq!(outcome.err(), ends);
+                let expected = last.min(refused).min(pulled);
+                assert_eq!(finished, (0..expected).collect::<Vec<_>>());
+            }
         }
     }
 
