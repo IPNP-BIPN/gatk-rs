@@ -210,11 +210,14 @@ fn a_select_expression_on_a_genotype_rewrites_it() {
     let dir = std::env::temp_dir().join(format!("replay-jexl-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let at = |name: &str| dir.join(name).display().to_string();
-    let vcf = VCF.replace("GT:GQ:RD\t0/1:9:2", "GT:RD:GQ\t0/1:2:9");
+    // Sorted samples: the codec decodes every record of a file whose samples are not.
+    let vcf = VCF
+        .replace("s2\ts1", "s1\ts2")
+        .replace("GT:GQ:RD\t0/1:9:2", "GT:RD:GQ\t0/1:2:9");
     std::fs::write(at("in.vcf"), vcf).unwrap();
     for (expression, format) in [
         ("QUAL > 1.0", "GT:RD:GQ\t0/1:2:9"),
-        ("vc.getGenotype(\"s2\").isHet()", "GT:GQ:RD\t0/1:9:2"),
+        ("vc.getGenotype(\"s1\").isHet()", "GT:GQ:RD\t0/1:9:2"),
     ] {
         let (code, message) = refusal(&[
             "SelectVariants",
