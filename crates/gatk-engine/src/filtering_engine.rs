@@ -424,7 +424,12 @@ fn answer_for(
                     &alternates,
                     record.reference_length,
                 )
-                .map_err(|error| refuse("java.lang.ArrayIndexOutOfBoundsException", error))?;
+                .map_err(|error| EngineError::Filter {
+                    class: error
+                        .class()
+                        .unwrap_or("java.lang.ArrayIndexOutOfBoundsException"),
+                    message: error.message().unwrap_or_else(|| format!("{error:?}")),
+                })?;
                 if probabilities.is_empty() {
                     FilterOutcome::Nothing
                 } else {
@@ -563,7 +568,10 @@ fn answer_for(
                 arguments.min_slippage_length,
                 arguments.slippage_rate,
             )
-            .map_err(|error| refuse("java.lang.NumberFormatException", error))?;
+            .map_err(|error| EngineError::Filter {
+                class: error.class().unwrap_or("java.lang.NumberFormatException"),
+                message: error.message().unwrap_or_else(|| format!("{error:?}")),
+            })?;
             FilterOutcome::PerSite(*probabilities.first().unwrap_or(&0.0))
         }
         // `calculateErrorProbability`: the alt-depth-weighted median of the tumour genotypes'

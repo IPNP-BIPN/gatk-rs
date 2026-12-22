@@ -1,6 +1,6 @@
 //! BGZF through noodles-bgzf, deflate through flate2 (`docs/a-library-first-and-gatks-rules-on-top.md`).
 //!
-//! What is here is only what the tools ask of BGZF that noodles-bgzf 0.54 does not hand out:
+//! What is here is only what the tools ask of BGZF that noodles-bgzf 0.55 does not hand out:
 //! the whole-buffer inflate every caller wants, the terminator block, and htsjdk's
 //! `BlockCompressedInputStream.checkTermination`, which `CheckTerminatorBlock`, `GatherBamFiles`
 //! and `AddCommentsToBam` answer from.

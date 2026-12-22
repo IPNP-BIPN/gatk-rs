@@ -70,10 +70,27 @@ jobs:
 
       - run: cargo build --release -p gatk-cli
 
+      # `gatk-rs MarkDuplicates` runs picard-rs's binary of that name, looked for beside gatk-rs
+      # (crates/gatk-cli/src/picard.rs). It is the only scale step that needs picard-rs. Pinned, so
+      # a nightly measures one picard-rs; bump the SHA on purpose.
+      - uses: actions/checkout@v7
+        with:
+          repository: IPNP-BIPN/picard-rs
+          ref: 2329bdc6eed68e17f9b894a21db11836e1652b4f
+          path: picard-rs
+
+      - name: picard-rs's MarkDuplicates, beside gatk-rs
+        working-directory: picard-rs
+        run: |
+          cargo build --release -p picard-analysis --bin MarkDuplicates
+          cp target/release/MarkDuplicates ../target/release/MarkDuplicates
+
       - uses: actions/upload-artifact@v7
         with:
           name: scale-port-binary-${{ inputs.arch }}
-          path: target/release/gatk-rs
+          path: |
+            target/release/gatk-rs
+            target/release/MarkDuplicates
           retention-days: 3
 
   prep:

@@ -128,6 +128,9 @@ def refresh():
         measured = git(clone, "show", f"{PORT_REF}:{MEASURED_PATH}")
         if measured is not None:
             summary["coverage"] = json.loads(measured).get("tools", {})
+            # What each rule a tool's `normalised` names is, mask or decode, for the report.
+            if "normalisations" in json.loads(measured):
+                summary["normalisations"] = json.loads(measured)["normalisations"]
         # The port's fuzzer measurement, for the validation report's fuzzer column.
         fuzzed = git(clone, "show", f"{PORT_REF}:{FUZZED_PATH}")
         if fuzzed is not None:

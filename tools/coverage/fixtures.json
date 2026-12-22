@@ -378,14 +378,16 @@
         "--validate-sample-name-map, --header, --bypass-feature-reader, --avoid-nio,",
         "--merge-contigs-into-num-partitions and --consolidate are those the port refuses or Barclay refuses",
         "beside --variant; --read-filter and --disable-read-filter name read filters for a tool that reads no",
-        "reads."
+        "reads.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --variant gains <unset> and --sample-name-map is unset, gdb.sample_map (A and B as their headers name them) or gdb_renamed.sample_map (B imported as C); Barclay's mutex forbids the map beside --variant, and neither is the missing-input refusal, also forbidden. --validate-sample-name-map is unset or true: GATK hands it to GenomicsDB, which only warns at a renamed sample. --header is unset or gdb_a.g.vcf, beside a sample map only for now. --consolidate is unset or true, in a single batch only for now. --read-filter GoodCigarReadFilter and --disable-read-filter WellformedReadFilter reach no read but are written into vcfheader.vcf's command line. Still out: an update workspace and its interval list, the feature-reader bypass and --avoid-nio, which needs it, and the contig merge, all refused by the port."
       ],
       "$lists": [
         "--variant"
       ],
       "--variant": [
         "/work/fixtures/gdb_a.g.vcf /work/fixtures/gdb_b.g.vcf",
-        "/work/fixtures/gdb_a.g.vcf"
+        "/work/fixtures/gdb_a.g.vcf",
+        "<unset>"
       ],
       "--genomicsdb-workspace-path": [
         "/work/out/ws",
@@ -430,12 +432,25 @@
       "--max-variants-per-shard": [
         "0"
       ],
-      "--read-filter": [],
-      "--disable-read-filter": [],
+      "--read-filter": [
+        "<unset>",
+        "GoodCigarReadFilter"
+      ],
+      "--disable-read-filter": [
+        "<unset>",
+        "WellformedReadFilter"
+      ],
       "--genomicsdb-update-workspace-path": [],
       "--output-interval-list-to-file": [],
-      "--sample-name-map": [],
-      "--validate-sample-name-map": [],
+      "--sample-name-map": [
+        "<unset>",
+        "/work/fixtures/gdb.sample_map",
+        "/work/fixtures/gdb_renamed.sample_map"
+      ],
+      "--validate-sample-name-map": [
+        "<unset>",
+        "true"
+      ],
       "--header": [],
       "--bypass-feature-reader": [],
       "--avoid-nio": [],
@@ -835,7 +850,8 @@
         "and the miss is unboxed.",
         "--variant carries duo.vcf, whose two samples are what the annotation multiplies, and",
         "reads.vcf, which declares no sample at all.",
-        "--read-index and --input are held out: this tool reads no reads."
+        "--read-index and --input are held out: this tool reads no reads.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. reads.bam is on reference.fasta's chr1, so a row with other.fasta or other.dict is the dictionary refusal both sides make."
       ],
       "--variant": [
         "/work/fixtures/duo.vcf",
@@ -849,8 +865,14 @@
         "/work/out/expected.vcf",
         "/work/out/expected2.vcf"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--create-output-variant-index": [
         "false"
       ]
@@ -903,7 +925,8 @@
         "--eval-info-key and --truth-info-key carry AF, which population.vcf declares, and a key no",
         "header declares. A key the header declares and no record carries would be a third case, and",
         "the tool's own suite has it.",
-        "--input and --read-index are held out: this tool reads no reads."
+        "--input and --read-index are held out: this tool reads no reads.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. The truth and evaluation files are opened by the concordance walker itself and are not features, so the BAM is compared only with the reference and the master dictionary; constraints keep it off other.fasta and other.dict, whose refusal is the reads-against-reference check the read walkers' arrays measure. --confidence is unset or regions.bed: AbstractConcordanceWalker declares the File (`TO BE IMPLEMENTED`) and never reads it, so the row measures that it is accepted and inert."
       ],
       "--evaluation": [
         "/work/fixtures/shifted.vcf",
@@ -925,8 +948,18 @@
         "/work/out/concordance.table",
         "/work/out/concordance2.table"
       ],
-      "--input": [],
-      "--read-index": []
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--confidence": [
+        "<unset>",
+        "/work/fixtures/regions.bed"
+      ]
     },
     "CallCopyRatioSegments": {
       "$why": [
@@ -981,7 +1014,8 @@
         "--input and --read-index are held out: this tool reads no reads.",
         "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the",
         "reason every variant writer holds them: one writes the run's own time into the header and",
-        "the other writes the output file's last-modified time into an index."
+        "the other writes the output file's last-modified time into an index.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or reads.bam, the corpus's BAM over the same chr1 of 100000 bases, so the reads-against-features (and against-reference) dictionary check passes and is observed beside every other argument; --read-index is absent or reads.bai, the index the reads are opened with, and ignored when no --input is given, on both sides. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation."
       ],
       "--variant": [
         "/work/fixtures/indexed.vcf",
@@ -1014,8 +1048,14 @@
       "--apply-allele-specific-filters": [
         "false"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -1387,11 +1427,13 @@
         "needs an index it does not have.",
         "--intervals and --exclude-intervals are held out: the file the tool walks has no index in the",
         "corpus, so any interval turns the traversal into a query the reference refuses before the first",
-        "record."
+        "record.",
+        "Returned to the array (#1454 criteria, 2026-12-16): sv_idx.counts.tsv is sv.counts.tsv with a Tribble index, under a name the codec claims: -L chr1:1-3000 keeps two of the four bins and -XL chr1:4001-5000 drops the third. Intervals are forbidden with the unindexed sv.counts.tsv; with counts.tsv they meet the no-suitable-codec refusal first. The indexed copy, intervals and reads.bam are forbidden beside other.fasta and other.dict: the driving file is registered with the FeatureManager, so the index's synthesized chr1 dictionary is validated against them. --input is unset or reads.bam, whose chr1 matches reference.fasta and matching.dict, so the reads-against-reference check passes; --read-index is unset or reads.bai, inert without reads."
       ],
       "--counts-filename": [
         "/work/fixtures/sv.counts.tsv",
-        "/work/fixtures/counts.tsv"
+        "/work/fixtures/counts.tsv",
+        "/work/fixtures/sv_idx.counts.tsv"
       ],
       "--output": [
         "/work/out/depth.rd.txt",
@@ -1401,10 +1443,22 @@
         "s1",
         "renamed"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-3000"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:4001-5000"
+      ],
       "--max-variants-per-shard": [
         "0"
       ]
@@ -1425,14 +1479,22 @@
         "single record, so it exists even for a run that refuses.",
         "--intervals and --exclude-intervals are held OUT. A feature file needs an index for a",
         "bounded traversal and a text counts table has none, so every row that carried one measured",
-        "the random-access refusal rather than the rewrite."
+        "the random-access refusal rather than the rewrite.",
+        "Returned to the array (#1454 criteria, 2026-12-16): sv_idx.counts.tsv is sv.counts.tsv with a Tribble index, under a name the codec claims: -L chr1:1-3000 keeps two of the four bins, and stays two under --interval-padding 100 since the next bin starts at 4001 (the runner filters -L itself, ignoring padding; these positions make the rows agree). Intervals are forbidden with the unindexed sv.counts.tsv; with counts.tsv they meet the no-suitable-codec refusal first. The indexed copy, intervals and reads.bam are forbidden beside other.fasta and other.dict: the driving file is registered with the FeatureManager, so the index's synthesized chr1 dictionary is validated against them. --input is unset or reads.bam, whose chr1 matches reference.fasta and matching.dict, so the reads-against-reference check passes; --read-index is unset or reads.bai, inert without reads. --exclude-intervals stays out: the runner ignores it."
       ],
       "--input-counts": [
         "/work/fixtures/sv.counts.tsv",
-        "/work/fixtures/counts.tsv"
+        "/work/fixtures/counts.tsv",
+        "/work/fixtures/sv_idx.counts.tsv"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--max-variants-per-shard": [
         "0"
       ],
@@ -1444,7 +1506,10 @@
         "/work/out/files.list",
         "/work/out/files2.list"
       ],
-      "--intervals": [],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-3000"
+      ],
       "--exclude-intervals": []
     },
     "DenoiseReadCounts": {
@@ -1501,15 +1566,16 @@
         "A SMALL window, chr1:101-200, because every base of the interval is a row whether a read",
         "reaches it or not: the corpus's usual chr1:1-6000 would make a corpus file of six thousand",
         "rows per accepted row of the array.",
-        "The three table omissions are held at TRUE. The files they would write carry quantiles",
-        "computed in a partitioned data store this port does not carry, so the port refuses a run",
-        "that asks for them; holding them true is what makes the array measure the per-base table",
-        "rather than that refusal, and it narrows the claim to exactly that file.",
+        "--omit-locus-table and --omit-per-sample-statistics are held at TRUE: the array compares",
+        "the per-base file, and the cumulative tables and per-sample summaries are measured by the",
+        "depth-of-coverage suite. --omit-interval-statistics is held at FALSE, because every row carries",
+        "--calculate-coverage-over-genes and the parser refuses the two together.",
         "--output-format is held at CSV and --partition-type at `sample` for the same reason: the",
         "other format is a padded table and the other partitions are the read group, the library",
         "and the centre, none of which this port writes.",
-        "--calculate-coverage-over-genes is held out: it writes a per-gene table that is not",
-        "written here either.",
+        "--calculate-coverage-over-genes is doc_genes.refseq, whose genes the fixture places",
+        "around both windows and the exclusion. The array compares the per-base file and the run;",
+        "the gene and interval tables themselves are measured by the depth-of-coverage suite.",
         "--min-base-quality and --max-base-quality carry values INSIDE the byte range. Outside it",
         "the parser refuses two different ways, which the tool's own golden measures.",
         "--include-deletions is held at FALSE: it adds a sixth column, D, to every base-count",
@@ -1538,7 +1604,7 @@
         "true"
       ],
       "--omit-interval-statistics": [
-        "true"
+        "false"
       ],
       "--omit-per-sample-statistics": [
         "true"
@@ -1579,7 +1645,9 @@
       "--include-deletions": [
         "false"
       ],
-      "--calculate-coverage-over-genes": []
+      "--calculate-coverage-over-genes": [
+        "/work/fixtures/doc_genes.refseq"
+      ]
     },
     "GatherBQSRReports": {
       "$why": [
@@ -1840,7 +1908,8 @@
         "--intervals is the DENOMINATOR here and not only a filter: the table's rate is the count",
         "divided by the merged intervals' bases, so two windows of different sizes give two",
         "different rates over the same records. That is the property no other tool's array has.",
-        "--input and --read-index are held out: this tool reads no reads."
+        "--input and --read-index are held out: this tool reads no reads.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. reads.bam is on reference.fasta's chr1, so a row with other.fasta or other.dict is the dictionary refusal both sides make."
       ],
       "--variant": [
         "/work/fixtures/indexed.vcf",
@@ -1854,8 +1923,14 @@
         "/work/out/falsepositives.table",
         "/work/out/falsepositives2.table"
       ],
-      "--input": [],
-      "--read-index": []
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ]
     },
     "CalculateMixingFractions": {
       "$why": [
@@ -2406,7 +2481,8 @@
         "refused. This tool WALKS the GTF, so `--intervals` asks for random access to a file the",
         "corpus has no index for, and `--input` is reads, which this tool does not read at all: the",
         "array was handing it the corpus's VCFs and BEDs as reads and pairing them with a BAM index.",
-        "--read-index goes with --input, and --exclude-intervals with --intervals, for the same reasons."
+        "--read-index goes with --input, and --exclude-intervals with --intervals, for the same reasons.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. reads.bam is on reference.fasta's 100 kb chr1 and gtf.dict's chr1 is 1040 bases, so with the dictionary validation on that pair is the master-against-reads refusal; a constraint keeps the BAM off gtf.dict unless the validation is disabled, where the row runs with the reads inert. --intervals and --exclude-intervals are held out until the runner honours them (the reference queries the GTF by interval, which needs annotation.gtf.idx)."
       ],
       "--gtf-path": [
         "/work/fixtures/annotation.gtf"
@@ -2419,8 +2495,14 @@
         "/work/fixtures/gtf.dict",
         "/work/fixtures/matching.dict"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--intervals": [],
       "--exclude-intervals": []
     },
@@ -2526,7 +2608,8 @@
         "output's lines mid-repeat, which is what makes the writer's running count observable.",
         "--input and --read-index are held out. This tool reads no reads at all, and the corpus's",
         "shared values are VCFs and BEDs, so every row would have measured a reader refusal on a file",
-        "the tool never asks for."
+        "the tool never asks for.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. reads.bam is on reference.fasta's chr1; constraints keep it off other.fasta and other.dict, whose refusal is the reads-against-reference check the read walkers' arrays measure."
       ],
       "--output": [
         "/work/out/shifted.fasta",
@@ -2548,8 +2631,14 @@
         "60",
         "7"
       ],
-      "--input": [],
-      "--read-index": []
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ]
     },
     "TransferReadTags": {
       "$why": [
@@ -2563,7 +2652,8 @@
         "and the second on none, and a missing value is refused by name.",
         "--read-index is held out. Neither query-name sorted file can have an index, and the corpus's",
         "coordinate indexes belong to other files, so every row carrying one would measure a reader",
-        "refusal rather than the tool."
+        "refusal rather than the tool.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --read-index is unset or reads.bai. A query-name sorted file has no index, so beside qname.bam the index belongs to another file; the walker never bounds the traversal and htsjdk opens an explicit index lazily, so the row still reaches the tool. Beside reads.bam it is that file's own index and the row is the coordinate-sorted refusal."
       ],
       "--input": [
         "/work/fixtures/qname.bam",
@@ -2581,7 +2671,10 @@
         "/work/out/tagged.bam",
         "/work/out/tagged2.bam"
       ],
-      "--read-index": []
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ]
     },
     "PostProcessReadsForRSEM": {
       "$why": [
@@ -2595,7 +2688,8 @@
         "PrimaryLineReadFilter leaves a query-name group with no PRIMARY first-of-pair, and the reference",
         "then dereferences null inside the guard that exists because read1 may be null; that refusal is",
         "measured by the module's own tests. Inverting SecondOfPairReadFilter keeps the first reads and the",
-        "unpaired ones, so every group the filter passes has its read1 and the rows reach the reordering."
+        "unpaired ones, so every group the filter passes has its read1 and the rows reach the reordering.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --read-index is unset or reads.bai. A query-name sorted file has no index, so beside qname.bam the index belongs to another file; the walker never bounds the traversal and htsjdk opens an explicit index lazily, so the row still reaches the tool. Beside reads.bam it is that file's own index and the row is the coordinate-sorted refusal."
       ],
       "--input": [
         "/work/fixtures/qname.bam",
@@ -2605,7 +2699,10 @@
         "/work/out/rsem.bam",
         "/work/out/rsem2.bam"
       ],
-      "--read-index": [],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--inverted-read-filter": [
         "<unset>",
         "SecondOfPairReadFilter"
@@ -2623,7 +2720,8 @@
         "which is what --split-multi-allelic splits and what -ASF reads differently.",
         "--input and --read-index are held out. This tool reads no reads, and the corpus's shared value",
         "for --input is a VCF, which a reads source opens as a stream with no dictionary: the refusal",
-        "that produces is measured by CountVariants, which shares this startup."
+        "that produces is measured by CountVariants, which shares this startup.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or reads.bam, the corpus's BAM over the same chr1 of 100000 bases, so the reads-against-features (and against-reference) dictionary check passes and is observed beside every other argument; --read-index is absent or reads.bai, the index the reads are opened with, and ignored when no --input is given, on both sides. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation."
       ],
       "--variant": [
         "/work/fixtures/population.vcf",
@@ -2647,8 +2745,14 @@
       "--asGenotypeFieldsToTake": [
         "GT"
       ],
-      "--input": [],
-      "--read-index": []
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ]
     },
     "CompareBaseQualities": {
       "$why": [
@@ -2686,7 +2790,8 @@
         "--min-indel-spacing is REQUIRED on this tool, which is why it carries values here rather than",
         "sitting at its declared default: a row without it is refused by the parser.",
         "--input and --read-index are held out. This tool reads no reads, and the corpus's shared value",
-        "for --input is a VCF, whose refusal as a reads source is measured by CountVariants."
+        "for --input is a VCF, whose refusal as a reads source is measured by CountVariants.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or reads.bam, the corpus's BAM over the same chr1 of 100000 bases, so the reads-against-features (and against-reference) dictionary check passes and is observed beside every other argument; --read-index is absent or reads.bai, the index the reads are opened with, and ignored when no --input is given, on both sides. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation."
       ],
       "--variant": [
         "/work/fixtures/indels.vcf",
@@ -2700,8 +2805,14 @@
         "10",
         "200"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -2727,7 +2838,8 @@
         "refused. Every row carries every argument in the domain, and this tool refuses the pair",
         "--sequence-dictionary and --source-dictionary outright, so an array holding both measures that",
         "one refusal and nothing else. The refusal itself is measured by the runner's own check and by",
-        "the golden; what the array is for is the four kinds of source and the records they accept."
+        "the golden; what the array is for is the four kinds of source and the records they accept.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or reads.bam, the corpus's BAM over the same chr1 of 100000 bases, so the reads-against-features (and against-reference) dictionary check passes and is observed beside every other argument; --read-index is absent or reads.bai, the index the reads are opened with, and ignored when no --input is given, on both sides. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation. --source-dictionary also takes <unset>, and --sequence-dictionary is absent or matching.dict: a row without --source-dictionary takes the master dictionary as its source (logged as such) or, with neither, the reference's; the pair given together is the CommandLineException the first array measured on every row, now forbidden by constraint so the master-dictionary path is the one the rows observe."
       ],
       "--variant": [
         "/work/fixtures/indexed.vcf",
@@ -2739,17 +2851,27 @@
       ],
       "--source-dictionary": [
         "/work/fixtures/matching.dict",
+        "/work/fixtures/reads.bam",
+        "<unset>"
+      ],
+      "--input": [
+        "<unset>",
         "/work/fixtures/reads.bam"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
       "--create-output-variant-index": [
         "false"
       ],
-      "--sequence-dictionary": []
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/matching.dict"
+      ]
     },
     "SelectVariants": {
       "$why": [
@@ -2919,30 +3041,58 @@
         "that, by --max-variants-per-shard's range and by an interval the reference does not hold, so",
         "the IndexOutOfBoundsException is measured by the tool's suite and reproduced by the runner",
         "rather than covered here.",
-        "--base-comparison is held at NO_BASE_COMPARISON and --base-comparison-output is held out with",
-        "it. FULL_ALIGNMENT shells out to mummer, which the oracle image does not carry, and",
-        "FIND_SNPS_ONLY compares bases into a directory this port does not write yet: a row carrying",
-        "either would measure a refusal of the port's own.",
-        "--input and --read-index are held out. This tool reads no reads, and the shared --input value",
+        "--base-comparison is NO_BASE_COMPARISON or FIND_SNPS_ONLY, and --base-comparison-output is",
+        "absent, /work/out or a directory that does not exist. snp.fasta is reference.fasta's chr1 with",
+        "three bases changed, one to an ambiguity code, so the pair the mode compares differs in sequence",
+        "and the SNP table has rows. FULL_ALIGNMENT shells out to mummer, which the oracle image does not",
+        "carry, so it stays out. FIND_SNPS_ONLY is kept off other.fasta as --reference, whose chrOther",
+        "refuses every chr1 interval before the mode is reached.",
         "is a VCF whose refusal as a reads source is measured by CountVariants.",
         "--sequence-dictionary is held out. It is the master dictionary, which the engine validates",
-        "against the reference, and that validation is measured by the tools that traverse."
+        "against the reference, and that validation is measured by the tools that traverse.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and",
+        "--read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the",
+        "BAM, counts the index against it and validates the BAM's dictionary against the master, the",
+        "reference and the features, so a BAM on the same contig is inert and the row measures that it",
+        "is. --read-index with no --input is ignored by initializeReads, and that pair is a row too.",
+        "Constraints keep the BAM off other.fasta and other.dict, the reads-against-reference refusal.",
+        "--sequence-dictionary is unset, reference.dict or other.dict, each forbidden beside the other",
+        "reference: it is the master dictionary, which resolves -L and is validated against --reference,",
+        "and the mismatch is measured by the tools that traverse. --base-comparison-output stays held out",
+        "with --base-comparison: under the held NO_BASE_COMPARISON the reference never reads it, and the",
+        "two modes that do need port work and mummer in the oracle image."
       ],
       "--references-to-compare": [
         "/work/fixtures/other.fasta",
-        "/work/fixtures/renamed.fasta"
+        "/work/fixtures/renamed.fasta",
+        "/work/fixtures/snp.fasta"
       ],
       "--output": [
         "/work/out/references.table",
         "/work/out/references2.table"
       ],
       "--base-comparison": [
-        "NO_BASE_COMPARISON"
+        "NO_BASE_COMPARISON",
+        "FIND_SNPS_ONLY"
       ],
-      "--base-comparison-output": [],
-      "--input": [],
-      "--read-index": [],
-      "--sequence-dictionary": []
+      "--base-comparison-output": [
+        "<unset>",
+        "/work/out",
+        "/work/out/no_such_directory"
+      ],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/reference.dict",
+        "/work/fixtures/other.dict"
+      ]
     },
     "CheckReferenceCompatibility": {
       "$why": [
@@ -3078,7 +3228,8 @@
         "--input and --read-index are held out, as for PrintReadCounts: this tool reads a feature file",
         "and no reads. --intervals and --exclude-intervals are held out because a bounded feature",
         "traversal needs an index and measures the random-access path rather than the merge.",
-        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags."
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam, whose chr1 matches reference.fasta and matching.dict, so the reads-against-reference check passes and the merge runs on reads it never reads (forbidden beside other.fasta and other.dict, which share no contig with it); --read-index is unset or reads.bai, inert without reads. --intervals and --exclude-intervals stay out until the port bounds a feature traversal: the runner ignores both."
       ],
       "--depth-evidence": [
         "/work/fixtures/depth.rd.txt",
@@ -3100,8 +3251,14 @@
         "4",
         "0"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--max-variants-per-shard": [
         "0"
       ],
@@ -3147,7 +3304,8 @@
         "--output carries a mixed-case name, which the codec lower-cases, and --compression-level is 4",
         "and 0, which a text output never reads. A block-compressed or .bci output, and any evidence",
         "type but depth, are refusals of the port's own, so the claim is narrower by those.",
-        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives."
+        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam: MultiFeatureWalker folds the reads' dictionary into its choice, and beside sv.dict or reference.fasta the larger one wins, so the pair measures that it changes nothing; the row with neither is forbidden (the reads would become the walk's dictionary, port work). --read-index is unset or reads.bai, inert without reads. --intervals and --exclude-intervals stay out until the port bounds a feature traversal: the runner ignores both."
       ],
       "--evidence-file": [
         "/work/fixtures/depth.rd.txt",
@@ -3173,8 +3331,14 @@
         "4",
         "0"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--max-variants-per-shard": [
         "0"
       ],
@@ -3195,7 +3359,8 @@
         "dictionary IS the walk's, and a mismatch is an AssertionError whose message the port does not",
         "reproduce, so a row that varied either would measure that gap. --sample-names is held out: it",
         "reaches only a .bci output, and a .bci or block-compressed output is a refusal of the port's own.",
-        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives."
+        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --reference is unset or sv_reference.fasta, whose contigs are sv.dict's and the sites VCFs', so the dictionary assertion passes and the tool runs; a mismatching reference is not listed (its AssertionError is port work). --sample-names is unset or samples.list: the text BAF sink ignores it, which the pair measures; the .bci output it is for is the port's refusal. --input is unset or reads.bam, chr1 at 100 kb, consistent with sv.dict, so MultiFeatureWalker keeps sv.dict; --read-index is unset or reads.bai, inert without reads. --intervals and --exclude-intervals stay out until the port bounds a feature traversal: the runner ignores both."
       ],
       "--site-depth": [
         "/work/fixtures/depth.sd.txt",
@@ -3228,10 +3393,22 @@
       "--sequence-dictionary": [
         "/work/fixtures/sv.dict"
       ],
-      "--reference": [],
-      "--sample-names": [],
-      "--input": [],
-      "--read-index": [],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/sv_reference.fasta"
+      ],
+      "--sample-names": [
+        "<unset>",
+        "/work/fixtures/samples.list"
+      ],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--max-variants-per-shard": [
         "0"
       ],
@@ -3303,7 +3480,8 @@
         "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives, and",
         "--sequence-dictionary with them: beside a reference it is compared against that reference's,",
         "which measures the engine's validation rather than the tool.",
-        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags."
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or two_contigs_reads.bam, one read over two_contigs.fasta's dictionary, and --read-index unset or its two_contigs_reads.bai, inert without reads; the BAM is forbidden beside reference.fasta, whose chr1 is longer. --sequence-dictionary is unset or two_contigs.dict, forbidden beside the other reference. The tool is a plain GATKTool that reads its segment files directly and never asks for its intervals, so -L chr1:1-1000 and -XL chr1:400-600 are resolved against the dictionary and otherwise inert: the pairs measure that they change nothing."
       ],
       "--segments": [
         "/work/fixtures/regions.seg",
@@ -3318,10 +3496,22 @@
         "/work/fixtures/two_contigs.fasta",
         "/work/fixtures/reference.fasta"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/two_contigs_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/two_contigs_reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-1000"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:400-600"
+      ],
       "--read-filter-tag-op": [
         "<unset>",
         "GREATER"
@@ -3335,7 +3525,10 @@
         "<unset>",
         "true"
       ],
-      "--sequence-dictionary": [],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/two_contigs.dict"
+      ],
       "--max-variants-per-shard": [
         "0"
       ],
@@ -3360,7 +3553,8 @@
         "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives, and",
         "--sequence-dictionary with them: beside a reference it is compared against that reference's,",
         "which measures the engine's validation rather than the tool.",
-        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags."
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or two_contigs_reads.bam, one read over two_contigs.fasta's dictionary, and --read-index unset or its two_contigs_reads.bai, inert without reads; the BAM is forbidden beside reference.fasta, whose chr1 is longer. --sequence-dictionary is unset or two_contigs.dict, forbidden beside the other reference. The tool is a plain GATKTool that reads its segment files directly and never asks for its intervals, so -L chr1:1-1000 and -XL chr1:400-600 are resolved against the dictionary and otherwise inert: the pairs measure that they change nothing."
       ],
       "--segments": [
         "/work/fixtures/regions.seg",
@@ -3391,10 +3585,22 @@
         "/work/fixtures/two_contigs.fasta",
         "/work/fixtures/reference.fasta"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/two_contigs_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/two_contigs_reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-1000"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:400-600"
+      ],
       "--read-filter-tag-op": [
         "<unset>",
         "GREATER"
@@ -3408,7 +3614,10 @@
         "<unset>",
         "true"
       ],
-      "--sequence-dictionary": [],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/two_contigs.dict"
+      ],
       "--max-variants-per-shard": [
         "0"
       ],
@@ -3436,7 +3645,8 @@
         "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives, and",
         "--sequence-dictionary with them: beside a reference it is compared against that reference's,",
         "which measures the engine's validation rather than the tool.",
-        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags."
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or two_contigs_reads.bam, one read over two_contigs.fasta's dictionary, and --read-index unset or its two_contigs_reads.bai, inert without reads; the BAM is forbidden beside reference.fasta, whose chr1 is longer. --sequence-dictionary is unset or two_contigs.dict, forbidden beside the other reference. The tool is a plain GATKTool that reads its segment files directly and never asks for its intervals, so -L chr1:1-1000 and -XL chr1:400-600 are resolved against the dictionary and otherwise inert: the pairs measure that they change nothing."
       ],
       "--segments": [
         "/work/fixtures/tumour.seg",
@@ -3462,10 +3672,22 @@
         "/work/fixtures/two_contigs.fasta",
         "/work/fixtures/reference.fasta"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/two_contigs_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/two_contigs_reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-1000"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:400-600"
+      ],
       "--read-filter-tag-op": [
         "<unset>",
         "GREATER"
@@ -3479,7 +3701,10 @@
         "<unset>",
         "true"
       ],
-      "--sequence-dictionary": [],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/two_contigs.dict"
+      ],
       "--max-variants-per-shard": [
         "0"
       ],
@@ -3532,7 +3757,8 @@
         "variant writer holds it: the index records the output's last-modified time.",
         "--variant-output-filtering is held at ANYWHERE: any other mode needs -L, and -L is held out.",
         "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives.",
-        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags."
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. reads.bam and mito.vcf share chr1. --intervals is unset or chr1:1-450 and --exclude-intervals unset or chr1:150-250, which the shared --interval-padding and --interval-exclusion-padding widen, so the calls kept move with the padding as well; mito.vcf and mito_plain.vcf are indexed, so both are queries the reference answers rather than its random-access refusal."
       ],
       "--variant": [
         "/work/fixtures/mito.vcf",
@@ -3550,10 +3776,22 @@
         "/work/out/numt.vcf",
         "/work/out/numt.vcf.gz"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-450"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:150-250"
+      ],
       "--read-filter-tag-op": [
         "<unset>",
         "GREATER"
@@ -3597,7 +3835,8 @@
         "the field is a private final with a constant initialiser, so javac folded every read of it.",
         "--create-output-variant-index is held at false and --variant-output-filtering at ANYWHERE for",
         "the reasons NuMTFilterTool gives, and the engine's read arguments are held out likewise.",
-        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags."
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. reads.bam and mito.vcf share chr1. --intervals is unset or chr1:1-450, which keeps three of the five unfiltered sites below 0.1 (padded to 550 it adds only the filtered site at 500), so the default allowance of three is met and the file comes out untouched; --exclude-intervals is unset or chr1:150-250, which drops the site at 200 and, padded by 50, those at 100 and 300 too, so the count falls to four or three either side of the allowance. mito.vcf and mito_plain.vcf are indexed, so both are queries the reference answers."
       ],
       "--variant": [
         "/work/fixtures/mito.vcf",
@@ -3615,10 +3854,22 @@
         "/work/out/lowhet.vcf",
         "/work/out/lowhet.vcf.gz"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-450"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:150-250"
+      ],
       "--read-filter-tag-op": [
         "<unset>",
         "GREATER"
@@ -3726,7 +3977,8 @@
         "reads-against-reference dictionary check, which the read walkers' arrays measure.",
         "--intervals and --exclude-intervals are held out: the file the tool walks has no index in the",
         "corpus, so any interval turns the traversal into a query the reference refuses before the first",
-        "record."
+        "record.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or reads.bam, the corpus's BAM over the same chr1 of 100000 bases, so the reads-against-features (and against-reference) dictionary check passes and is observed beside every other argument; --read-index is absent or reads.bai, the index the reads are opened with, and ignored when no --input is given, on both sides. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation. --intervals is absent or chr1:150-250 and --exclude-intervals absent or chr1:300: summed.vcf and summed_missing.vcf are now indexed (MakeFixtures), so -L queries them; the window keeps 200 and skips summed_missing.vcf's refused site at 300, and -XL drops that site alone, so both files run to completion in some rows."
       ],
       "--variant": [
         "/work/fixtures/summed.vcf",
@@ -3740,10 +3992,22 @@
         "/work/out/averaged.vcf",
         "/work/out/averaged.vcf.gz"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:150-250"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:300"
+      ],
       "--read-filter-tag-op": [
         "<unset>",
         "GREATER"
@@ -3793,7 +4057,8 @@
         "reads-against-reference dictionary check, which the read walkers' arrays measure.",
         "--intervals and --exclude-intervals are held out: the file the tool walks has no index in the",
         "corpus, so any interval turns the traversal into a query the reference refuses before the first",
-        "record."
+        "record.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or reads.bam, the corpus's BAM over the same chr1 of 100000 bases, so the reads-against-features (and against-reference) dictionary check passes and is observed beside every other argument; --read-index is absent or reads.bai, the index the reads are opened with, and ignored when no --input is given, on both sides. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation. --intervals is absent or chr1:50-650 and --exclude-intervals absent or chr1:500: cnn.vcf is now indexed (MakeFixtures); the window drops the unscored site at 700 and the LowQual one at 800, and -XL drops the insertion, leaving the deletion alone for the indel tranche."
       ],
       "--variant": [
         "/work/fixtures/cnn.vcf"
@@ -3818,10 +4083,22 @@
         "/work/out/tranched.vcf",
         "/work/out/tranched.vcf.gz"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:50-650"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:500"
+      ],
       "--create-output-variant-index": [
         "false"
       ],
@@ -3843,11 +4120,13 @@
         "molecules, which the walker refuses as not sorted by MI. --fraction-to-keep is 0.5 and 1.0: the",
         "seeded draws keep and drop whole molecules, and a rejected molecule costs no draw. --min-reads is",
         "1 and 4, --min-per-strand-reads 0 and 1. --read-index, --intervals and --exclude-intervals are",
-        "held out: the file is unsorted and unindexed. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags."
+        "held out: the file is unsorted and unindexed. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): molecules_coord.bam is molecules.bam under a coordinate header with its index: the molecules already start ten bases apart in molecule order, so the file is sorted both ways. Over it --intervals chr1:1000-1055 keeps molecules 1 to 5, --exclude-intervals chr1:1070-1079 drops molecule 7, and --read-index is its own .bai or unset. The unsorted, unindexed files are forbidden beside any of the three, where every row would be the same missing-index refusal."
       ],
       "--input": [
         "/work/fixtures/molecules.bam",
-        "/work/fixtures/molecules_backwards.bam"
+        "/work/fixtures/molecules_backwards.bam",
+        "/work/fixtures/molecules_coord.bam"
       ],
       "--fraction-to-keep": [
         "0.5",
@@ -3865,9 +4144,18 @@
         "/work/out/downsampled.bam",
         "/work/out/downsampled2.bam"
       ],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/molecules_coord.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1000-1055"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:1070-1079"
+      ],
       "--read-filter-tag-op": [
         "<unset>",
         "GREATER"
@@ -3908,7 +4196,8 @@
         "3; --output is a file or null, the second writing to stdout, which the array compares. --intervals",
         "and --exclude-intervals are held out, as for CondenseDepthEvidence. --read-index is each BAM's own",
         "index or unset; a row pairing a BAM with another's index is forbidden, since it would measure htsjdk",
-        "reading a foreign index rather than the tool."
+        "reading a foreign index rather than the tool.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --intervals is unset or chr1:1000-1150, which keeps the sites at 1001 and 1102 and drops 1203 and 1304; --exclude-intervals is unset or chr1:1100-1105, which drops 1102. ase.bam and ase_sites.vcf are both indexed, so the locus query answers; beside ase_sites_unindexed.vcf it is the same refusal the unindexed VCF already gives."
       ],
       "--input": [
         "/work/fixtures/ase.bam"
@@ -3951,8 +4240,14 @@
         "<unset>",
         "/work/fixtures/ase.bai"
       ],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--intervals": [
+        "<unset>",
+        "chr1:1000-1150"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:1100-1105"
+      ],
       "--max-variants-per-shard": [
         "0"
       ]
@@ -3973,7 +4268,8 @@
         "reads-against-reference dictionary check, which the read walkers' arrays measure.",
         "--intervals and --exclude-intervals are held out: the file the tool walks has no index in the",
         "corpus, so any interval turns the traversal into a query the reference refuses before the first",
-        "record."
+        "record.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or reads.bam, the corpus's BAM over the same chr1 of 100000 bases, so the reads-against-features (and against-reference) dictionary check passes and is observed beside every other argument; --read-index is absent or reads.bai, the index the reads are opened with, and ignored when no --input is given, on both sides. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation. --intervals is absent or chr1:350-650 and --exclude-intervals absent or chr1:600: vqsr_input.vcf and vqsr_snp_applied.vcf are now indexed (MakeFixtures); the window holds the SNP+insertion site, the LowQual SNP and the deletion, and -XL removes the deletion (a CA>C at 600-601), so a row's tranche filtering is observed on a subset of sites."
       ],
       "--variant": [
         "/work/fixtures/vqsr_input.vcf",
@@ -4010,10 +4306,22 @@
         "/work/out/applied.vcf",
         "/work/out/applied.vcf.gz"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:350-650"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:600"
+      ],
       "--create-output-variant-index": [
         "false"
       ],
@@ -4037,7 +4345,8 @@
         "arguments are held out, the writer's index, filtering mode and command line held as elsewhere.",
         "--split-output and --allow-multiple-matches list the accepting value first, and",
         "--max-variants-per-shard is held at 0, so the rows that fill in the rest are runs rather than refusals.",
-        "--sequence-dictionary is held at sv.dict: without it the tool refuses before anything else."
+        "--sequence-dictionary is held at sv.dict: without it the tool refuses before anything else.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --reference is unset or sv_reference.fasta, sv.dict's contigs. --input is unset or reads.bam (chr1 at 100 kb, a subset of the master), --read-index unset or reads.bai, inert without reads. sv_calls.vcf and sv_bad.vcf are indexed in place: -L chr1:1-25000 keeps the deletions and the duplication and drops the insertion, inversion and breakend, -XL chr2 drops the undefined insertion; sv_bad.vcf's refused record stays inside both."
       ],
       "--variant": [
         "/work/fixtures/sv_calls.vcf",
@@ -4078,11 +4387,26 @@
         "1",
         "2"
       ],
-      "--reference": [],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/sv_reference.fasta"
+      ],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-25000"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr2"
+      ],
       "--create-output-variant-index": [
         "false"
       ],
@@ -4116,7 +4440,8 @@
         "--sequence-dictionary is held at sv.dict, and the reference and the",
         "engine's read and interval arguments are held out.",
         "--stratify-config, --clustering-config and --track-intervals have no fixture, so the three",
-        "--stratify-* thresholds they would use are varied without a stratification to reach."
+        "--stratify-* thresholds they would use are varied without a stratification to reach.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --reference is unset or sv_reference.fasta, whose dictionary is sv.dict's. --confidence is unset or sv_rm.bed: AbstractConcordanceWalker declares it and never reads it, so the pair measures that it changes nothing. --input is unset or reads.bam, whose chr1 at 100 kb is a subset of the master dictionary, and --read-index unset or reads.bai, inert without reads. --intervals and --exclude-intervals stay out until the port bounds both sources: the runner ignores them."
       ],
       "--evaluation": [
         "/work/fixtures/sv_eval.vcf",
@@ -4182,10 +4507,22 @@
       "--max-variants-per-shard": [
         "0"
       ],
-      "--reference": [],
-      "--confidence": [],
-      "--input": [],
-      "--read-index": [],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/sv_reference.fasta"
+      ],
+      "--confidence": [
+        "<unset>",
+        "/work/fixtures/sv_rm.bed"
+      ],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--intervals": [],
       "--exclude-intervals": [],
       "--create-output-variant-index": [
@@ -4234,7 +4571,8 @@
         "never read), --variant-prefix and the four switches are all varied; --algorithm DEFRAGMENT_CNV is the",
         "port's limitation and not listed. The sample-overlap arguments are held at 0, since the carrier test",
         "they need refuses the second input differently inside the linkage. The engine's read, interval and",
-        "dictionary arguments are held out as for SVStratify."
+        "dictionary arguments are held out as for SVStratify.",
+        "Returned to the array (#1454 criteria, 2026-12-16): Both --variant files are indexed in place (each declares its contigs, so the index changes nothing else). --intervals chr1:1-30000 leaves out the inversion, the breakends and the depth-only DEL/DUP pair on chr2; --exclude-intervals chr1:4000-9000 removes the two duplications, so a row with both clusters deletions and insertions only. --sequence-dictionary is unset or the reference's own .dict. --input is unset or reads.bam (chr1 at 100 kb, a subset of sv_reference.fasta), so the reads-against-reference check passes; --read-index is unset or reads.bai, inert without reads."
       ],
       "--variant": [
         "/work/fixtures/sv_cluster_input.vcf",
@@ -4320,14 +4658,29 @@
       "--defrag-sample-overlap": [
         "0.8"
       ],
-      "--sequence-dictionary": [],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/sv_reference.dict"
+      ],
       "--max-variants-per-shard": [
         "0"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-30000"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:4000-9000"
+      ],
       "--create-output-variant-index": [
         "false"
       ],
@@ -4427,10 +4780,22 @@
       "--max-variants-per-shard": [
         "0"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-30000"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:4000-9000"
+      ],
       "--create-output-variant-index": [
         "false"
       ],
@@ -4453,7 +4818,8 @@
         "reads-against-reference dictionary check, which the read walkers' arrays measure.",
         "--intervals and --exclude-intervals are held out: the file the tool walks has no index in the",
         "corpus, so any interval turns the traversal into a query the reference refuses before the first",
-        "record."
+        "record.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam, chr1 at 100 kb, which sv_reference.fasta contains, so the reads-against-reference check passes and the tool runs; --read-index is unset or reads.bai, inert without reads. Both --variant files are indexed in place: --intervals chr1:1-30000 keeps the deletions, duplications and insertions and drops the inversion and the chr2 records, and --exclude-intervals chr1:4000-9000 removes the duplications, so DUP_all is empty in those rows."
       ],
       "--stratify-config": [
         "/work/fixtures/sv_grp_strata.tsv"
@@ -4491,11 +4857,13 @@
         "and zero, whose promoter interval is refused before the writer. --max-breakend-as-cnv-length is",
         "zero, which leaves a breakend a breakend, or long enough to read the pair as a deletion; the",
         "default -1 cannot be written, an int taking no null. The engine's read, interval and",
-        "dictionary arguments are held out."
+        "dictionary arguments are held out.",
+        "Returned to the array (#1454 criteria, 2026-12-16): sv_annotate_sorted.vcf is sv_annotate.vcf's records in coordinate order with a Tribble index, the only form of it an interval can query; sv_calls.vcf is indexed in place. --intervals chr1:1-5000 keeps the CDS, intron, UTR and enhancer calls and the spanning inversion and drops the rest; --exclude-intervals chr1:10000-12000 drops the CNV and the short breakend pair while the duplication spanning it stays. Both are forbidden with the unsorted sv_annotate.vcf, which has no index. --reference is unset or sv_reference.fasta, --sequence-dictionary unset or sv.dict, both the calls' own contigs. --input is unset or reads.bam, whose chr1 at 100 kb is a subset of the calls' dictionary, so the reads-against-features check passes and the tool runs; --read-index is unset or its reads.bai, inert without reads."
       ],
       "--variant": [
         "/work/fixtures/sv_annotate.vcf",
-        "/work/fixtures/sv_calls.vcf"
+        "/work/fixtures/sv_calls.vcf",
+        "/work/fixtures/sv_annotate_sorted.vcf"
       ],
       "--protein-coding-gtf": [
         "/work/fixtures/sv_genes.gtf",
@@ -4521,12 +4889,30 @@
       "--max-variants-per-shard": [
         "0"
       ],
-      "--reference": [],
-      "--sequence-dictionary": [],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/sv_reference.fasta"
+      ],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/sv.dict"
+      ],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-5000"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:10000-12000"
+      ],
       "--create-output-variant-index": [
         "false"
       ],
@@ -4544,7 +4930,8 @@
         "GVCF the length extraction refuses. The three histogram outputs carry two names each. Every metrics",
         "file is headed by the time the run started, which run_array replaces before comparing. The engine's",
         "read, interval and dictionary arguments are held out.",
-        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags."
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. --reference is unset or reference.fasta and --sequence-dictionary unset or its .dict. --truth and --evaluation are opened by the concordance walker itself, not by the FeatureManager, so the GVCFs' chr2 is not compared with reference.fasta: the BAM, the reference and the master agree on chr1 and every row with them runs with all three inert. --confidence is unset or regions.bed: AbstractConcordanceWalker declares the File and never reads it. --intervals and --exclude-intervals are held out until the runner honours them (the reference queries both GVCFs by interval)."
       ],
       "--truth": [
         "/work/fixtures/rbc_truth.g.vcf",
@@ -4569,11 +4956,26 @@
       "--max-variants-per-shard": [
         "0"
       ],
-      "--reference": [],
-      "--sequence-dictionary": [],
-      "--confidence": [],
-      "--input": [],
-      "--read-index": [],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/reference.fasta"
+      ],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/reference.dict"
+      ],
+      "--confidence": [
+        "<unset>",
+        "/work/fixtures/regions.bed"
+      ],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--intervals": [],
       "--exclude-intervals": [],
       "--read-filter-tag-op": [
@@ -4615,7 +5017,8 @@
         "reads-against-reference dictionary check, which the read walkers' arrays measure.",
         "--intervals and --exclude-intervals are held out: the file the tool walks has no index in the",
         "corpus, so any interval turns the traversal into a query the reference refuses before the first",
-        "record."
+        "record.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or two_contigs_reads.bam, one read over two_contigs.fasta's dictionary, so the reads-against-reference check passes; it is forbidden with neither --reference nor --sequence-dictionary, where the reads' dictionary would become the best available (port work). --read-index is unset or its two_contigs_reads.bai, inert without reads. The tool is a plain GATKTool that never asks for its intervals, so -L chr1:1-1000 and -XL chr1:400-600 are resolved against the dictionary and otherwise inert: the pairs measure that they change nothing. They are forbidden with no reference, where they are the engine's no-dictionary refusal."
       ],
       "--segments": [
         "/work/fixtures/csb_pair.list",
@@ -4642,10 +5045,22 @@
         "<unset>",
         "/work/fixtures/two_contigs.dict"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/two_contigs_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/two_contigs_reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-1000"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:400-600"
+      ],
       "--read-filter-tag-op": [
         "<unset>",
         "GREATER"
@@ -4678,7 +5093,8 @@
         "filtered one it lacks, and the same without its ##tumor_sample line, the reference's",
         "NullPointerException. --output is plain or BGZF. The engine's read, interval and dictionary",
         "arguments are held out, and the writer's index, filtering mode and command line held.",
-        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags."
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. --reference is unset or reference.fasta and --sequence-dictionary unset or its .dict. --truth and --evaluation are opened by the concordance walker itself, not by the FeatureManager, so none of these is compared with the VCFs: the BAM, the reference and the master agree on chr1 and every row with them runs with all three inert. --confidence is unset or regions.bed: AbstractConcordanceWalker declares the File and never reads it. --intervals and --exclude-intervals are held out until the runner honours them (the reference queries both VCFs by interval)."
       ],
       "--truth": [
         "/work/fixtures/mc3.vcf"
@@ -4694,11 +5110,26 @@
       "--max-variants-per-shard": [
         "0"
       ],
-      "--reference": [],
-      "--sequence-dictionary": [],
-      "--confidence": [],
-      "--input": [],
-      "--read-index": [],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/reference.fasta"
+      ],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/reference.dict"
+      ],
+      "--confidence": [
+        "<unset>",
+        "/work/fixtures/regions.bed"
+      ],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--intervals": [],
       "--exclude-intervals": [],
       "--read-filter-tag-op": [
@@ -4749,7 +5180,8 @@
         "reads-against-reference dictionary check, which the read walkers' arrays measure.",
         "--intervals and --exclude-intervals are held out: the file the tool walks has no index in the",
         "corpus, so any interval turns the traversal into a query the reference refuses before the first",
-        "record."
+        "record.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. reads.bam, funcotated.vcf, reference.fasta and its .dict share one chr1. --intervals is unset or chr1:1-450, which cuts the MUTYH compound-het pair at 400 and 500 in two unless --interval-padding 100 brings 500 back; --exclude-intervals is unset or chr1:550-650, which drops the ATP7B hom-var at 600 (and 500 and 700 when padded). funcotated.vcf and unfuncotated.vcf are indexed (.idx beside each), so an interval is a query the reference answers rather than the random-access refusal."
       ],
       "--variant": [
         "/work/fixtures/funcotated.vcf",
@@ -4778,10 +5210,22 @@
         "<unset>",
         "/work/fixtures/reference.dict"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--intervals": [],
-      "--exclude-intervals": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--intervals": [
+        "<unset>",
+        "chr1:1-450"
+      ],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:550-650"
+      ],
       "--create-output-variant-index": [
         "false"
       ],
@@ -4798,7 +5242,8 @@
         "reports over the corpus's two BAMs, or are absent: all three absent is the first refusal, and two reports",
         "whose arguments differ would be the consistency one. --intermediate-csv-file is a path or absent,",
         "absent being the no-output refusal. --plots-report-file is held out: the plots are R's, which the",
-        "oracle image does not carry either."
+        "oracle image does not carry either.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --plots-report-file is unset or plots.pdf. The reference runs BQSR.R in the Broad's image and the port its own rewrite in one with R ($past_the_interpreter); the five pages are compared by count, since GATK's script draws a random 2,000 points and R stamps the time."
       ],
       "--bqsr-recal-file": [
         "/work/fixtures/recal.table",
@@ -4990,7 +5435,8 @@
         "--reference is unset or reference.fasta and --sequence-dictionary unset or its .dict: the variants'",
         "contig is reference.fasta's chr1.",
         "--input and --read-index are held out: this tool reads no reads, so a BAM would only add the",
-        "reads-against-reference dictionary check, which the read walkers' arrays measure."
+        "reads-against-reference dictionary check, which the read walkers' arrays measure.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam and --read-index unset or its .bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. reads.bam, pon_normals.vcf, reference.fasta and its .dict all carry the same chr1, so the BAM is accepted beside each; over pon_nocontig.vcf, whose only dictionary is its index's, the BAM's dictionary is the best available one, which is what the value reaches there."
       ],
       "--variant": [
         "/work/fixtures/pon_normals.vcf",
@@ -5028,8 +5474,14 @@
         "<unset>",
         "/work/fixtures/reference.dict"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--exclude-intervals": [
         "<unset>",
         "chr1:410-490"
@@ -5259,7 +5711,8 @@
         "is forbidden, the dictionary check's refusal being measured elsewhere. --exclude-intervals is unset",
         "or chr1:660-740, inside the window -L names.",
         "--input and --read-index are held out: this tool reads no reads, so a BAM would only add the",
-        "reads-against-reference dictionary check, which the read walkers' arrays measure."
+        "reads-against-reference dictionary check, which the read walkers' arrays measure.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or mutect_t.bam and --read-index unset or mutect_t.bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. mutect_t.bam is on mutect_ref.fasta's 3 kb chr1; constraints keep it off two_contigs.fasta and two_contigs.dict, whose 30 kb chr1 is the reads-against-reference refusal the read walkers' arrays measure."
       ],
       "--reference": [
         "/work/fixtures/mutect_ref.fasta",
@@ -5295,8 +5748,14 @@
         "/work/fixtures/mutect_ref.dict",
         "/work/fixtures/two_contigs.dict"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bai"
+      ],
       "--exclude-intervals": [
         "<unset>",
         "chr1:660-740"
@@ -5591,7 +6050,8 @@
         "writer holds them: one writes the run's own time into the header and the other writes the output",
         "file's last-modified time into an index. --annotation also asks for HmerIndelLength and --flow-",
         "order-for-annotations is absent or TGCA: a flow annotation is not one this tool computes, so it adds",
-        "its header line and the order is only validated, refused when no flow annotation is asked for."
+        "its header line and the order is only validated, refused when no flow annotation is asked for.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or mutect_t.bam, whose one contig is cgv_ref.fasta's chr1 (same bases, same 3000 length), so the reads dictionary is a compatible subset of the reference's and the features' and the check passes; --read-index is absent or mutect_t.bai, ignored when no --input is given. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation."
       ],
       "--variant": [
         "/work/fixtures/cg_abc.list",
@@ -5642,8 +6102,14 @@
         "<unset>",
         "/work/fixtures/cgv_ref.dict"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bai"
+      ],
       "--pedigree": [
         "<unset>",
         "/work/fixtures/gg.ped"
@@ -6057,7 +6523,8 @@
         "measure htsjdk reading a foreign index rather than the tool. --sequence-dictionary is unset or the",
         "reference's own .dict; a dictionary beside another reference is forbidden, the dictionary check's",
         "refusal being measured elsewhere. --exclude-intervals is unset or chr1:380-420, inside the window -L",
-        "names."
+        "names.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --gvcf-gq-bands is unset or 10 and --floor-blocks false or true. FlowFeatureMapper reads both only to build a GVCFWriter under --emit-ref-confidence GVCF, which this port does not write, so over NONE and BP_RESOLUTION the rows record that they change nothing."
       ],
       "--input": [
         "/work/fixtures/flow_snv.bam"
@@ -6177,8 +6644,14 @@
         "false",
         "true"
       ],
-      "--gvcf-gq-bands": [],
-      "--floor-blocks": [],
+      "--gvcf-gq-bands": [
+        "<unset>",
+        "10"
+      ],
+      "--floor-blocks": [
+        "false",
+        "true"
+      ],
       "--read-index": [
         "<unset>",
         "/work/fixtures/flow_snv.bai"
@@ -6227,7 +6700,8 @@
         "is refused without its plugin, and every row would set it. A run that finds nothing prints nothing,",
         "so every accepted row answers the same and distinct_outputs is one by construction: what varies is",
         "WHICH complaint a rejected row reports. The three read-filter arguments vary with their filters, as",
-        "for AddOriginalAlignmentTags."
+        "for AddOriginalAlignmentTags.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or reads.bam, the corpus's BAM over the same chr1 of 100000 bases, so the reads-against-features (and against-reference) dictionary check passes and is observed beside every other argument; --read-index is absent or reads.bai, the index the reads are opened with, and ignored when no --input is given, on both sides. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation. --positions-only and --allow-new-stars are absent or true, and their mutex partners (--ignore-quals, --dp-change-allowed, --ignore-annotations, --ignore-genotype-annotations, --ignore-filters, --ignore-attribute, --allow-extra-alleles) now take <unset> beside their values, since Barclay refuses a pair given together whatever the values; constraints forbid those pairs, so a positions-only row compares positions alone. --allow-old-rms-mapping-quality-annotation-data is absent or true: its RMSMappingQuality is in StandardAnnotation, a tool default group, so it is always accepted. --assembly-complexity-reference-mode and --dirichlet-keep-prior-in-count are absent or true, each only in rows whose --annotation names its owner (AssemblyComplexity, AllelePseudoDepth, both added to --annotation); the trim copies annotations, so they reach the descriptor's validation and the claimed keys."
       ],
       "$tagged": [
         "--variant"
@@ -6241,11 +6715,24 @@
         "first:/work/fixtures/vcfc_expected.vcf second:/work/fixtures/vcfc_actual.vcf",
         "expected:/work/fixtures/vcfc_expected.g.vcf"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--positions-only": [],
-      "--allow-new-stars": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--positions-only": [
+        "<unset>",
+        "true"
+      ],
+      "--allow-new-stars": [
+        "<unset>",
+        "true"
+      ],
       "--ignore-attribute": [
+        "<unset>",
         "ReadPosRankSum",
         "DP"
       ],
@@ -6266,7 +6753,7 @@
         "20.0"
       ],
       "--dp-change-allowed": [
-        "0",
+        "<unset>",
         "2"
       ],
       "--ranksum-change-allowed": [
@@ -6291,7 +6778,9 @@
       ],
       "--annotation": [
         "<unset>",
-        "AS_QualByDepth"
+        "AS_QualByDepth",
+        "AssemblyComplexity",
+        "AllelePseudoDepth"
       ],
       "--annotation-group": [
         "<unset>",
@@ -6316,9 +6805,18 @@
         "<unset>",
         "true"
       ],
-      "--allow-old-rms-mapping-quality-annotation-data": [],
-      "--assembly-complexity-reference-mode": [],
-      "--dirichlet-keep-prior-in-count": [],
+      "--allow-old-rms-mapping-quality-annotation-data": [
+        "<unset>",
+        "true"
+      ],
+      "--assembly-complexity-reference-mode": [
+        "<unset>",
+        "true"
+      ],
+      "--dirichlet-keep-prior-in-count": [
+        "<unset>",
+        "true"
+      ],
       "--read-filter": [
         "GoodCigarReadFilter",
         "MappedReadFilter",
@@ -6337,6 +6835,26 @@
       "--founder-id": [
         "<unset>",
         "s1"
+      ],
+      "--ignore-quals": [
+        "<unset>",
+        "true"
+      ],
+      "--ignore-annotations": [
+        "<unset>",
+        "true"
+      ],
+      "--ignore-genotype-annotations": [
+        "<unset>",
+        "true"
+      ],
+      "--ignore-filters": [
+        "<unset>",
+        "true"
+      ],
+      "--allow-extra-alleles": [
+        "<unset>",
+        "true"
       ]
     },
     "GenotypeGVCFs": {
@@ -6652,9 +7170,18 @@
         "<unset>",
         "TGCA"
       ],
-      "--sequence-dictionary": [],
-      "--input": [],
-      "--read-index": [],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/cgv_ref.dict"
+      ],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bai"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -6707,7 +7234,8 @@
         "it adds its header line and the order is only validated, refused when no flow annotation is asked",
         "for. --population-callset is absent, cg_dbsnp.vcf (over the same reference) or a file that does not",
         "exist: only the HaplotypeCaller engine queries it, so here it is opened at startup, a missing file",
-        "refused, and no record read."
+        "refused, and no record read.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or mutect_t.bam, whose one contig is cgv_ref.fasta's chr1 (same bases, same 3000 length), so the reads dictionary is a compatible subset of the reference's and the features' and the check passes; --read-index is absent or mutect_t.bai, ignored when no --input is given. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation. --sequence-dictionary is absent or cgv_ref.dict, the reference's own, as for CombineGVCFs."
       ]
     },
     "GnarlyGenotyper": {
@@ -6768,8 +7296,14 @@
         "<unset>",
         "/work/fixtures/cgv_ref.dict"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bai"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -6807,7 +7341,8 @@
         ".dict; a dictionary beside another reference is forbidden, the dictionary check's refusal being",
         "measured elsewhere. --population-callset is absent, cg_dbsnp.vcf (over the same reference) or a",
         "file that does not exist: only the HaplotypeCaller engine queries it, so here it is opened at",
-        "startup, a missing file refused, and no record read."
+        "startup, a missing file refused, and no record read.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or mutect_t.bam, whose one contig is cgv_ref.fasta's chr1 (same bases, same 3000 length), so the reads dictionary is a compatible subset of the reference's and the features' and the check passes; --read-index is absent or mutect_t.bai, ignored when no --input is given. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation."
       ]
     },
     "VariantEval": {
@@ -6925,10 +7460,24 @@
         "/work/fixtures/ve_ancestral.fasta",
         "/work/fixtures/no_such_ancestral.fasta"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--sequence-dictionary": [],
-      "--variant-output-filtering": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bai"
+      ],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/cgv_ref.dict"
+      ],
+      "--variant-output-filtering": [
+        "<unset>",
+        "ANYWHERE",
+        "STARTS_IN",
+        "CONTAINED"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -6958,7 +7507,23 @@
         "the writer holds are the ones every variant tool keeps. --ancestral-alignments is absent,",
         "ve_ancestral.fasta (cgv_ref's chr1 with every third base swapped for its transition partner, and",
         "chr2 in lower case) or a file that does not exist: every eval then carries the bases it spans as",
-        "ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read."
+        "ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read.",
+        "queries it for a CNV with no comp. --input, --read-index and --sequence-dictionary are held out, as",
+        "for CombineGVCFs, and the writer holds are the ones every variant tool keeps. --ancestral-alignments",
+        "is absent, ve_ancestral.fasta (cgv_ref's chr1 with every third base swapped for its transition",
+        "partner, and chr2 in lower case) or a file that does not exist: every eval then carries the bases it",
+        "spans as ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read.",
+        "--variant-output-filtering is absent, ANYWHERE, STARTS_IN or CONTAINED. VariantEval writes no VCF,",
+        "so a mode only decides whether a run with no -L or -XL is refused at the end of onStartup, which is",
+        "what its rows measure.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or mutect_t.bam, whose one",
+        "contig is cgv_ref.fasta's chr1 (same bases, same 3000 length), so the reads dictionary is a",
+        "compatible subset of the reference's and the features' and the check passes; --read-index is absent",
+        "or mutect_t.bai, ignored when no --input is given. A variant walker opens reads it never consults,",
+        "so what a row measures is the open, the --read-index count check and the dictionary validation.",
+        "--sequence-dictionary is absent or cgv_ref.dict, as for CombineGVCFs. --variant-output-filtering is",
+        "absent or STARTS_IN, the latter only with -L (constraint): VariantEval writes no VCF, so the mode",
+        "only reaches onStartup's -L requirement."
       ],
       "--pedigreeValidationType": [
         "STRICT",
@@ -7039,7 +7604,11 @@
         "ReadPosRankSumTest",
         "TandemRepeat",
         "ReferenceBases",
-        "PossibleDeNovo"
+        "PossibleDeNovo",
+        "RMSMappingQuality",
+        "AllelePseudoDepth",
+        "AssemblyComplexity",
+        "HmerIndelLength"
       ],
       "--annotation-group": [
         "null",
@@ -7054,9 +7623,18 @@
       "--enable-all-annotations": [
         "false"
       ],
-      "--allow-old-rms-mapping-quality-annotation-data": [],
-      "--assembly-complexity-reference-mode": [],
-      "--dirichlet-keep-prior-in-count": [],
+      "--allow-old-rms-mapping-quality-annotation-data": [
+        "<unset>",
+        "true"
+      ],
+      "--assembly-complexity-reference-mode": [
+        "<unset>",
+        "true"
+      ],
+      "--dirichlet-keep-prior-in-count": [
+        "<unset>",
+        "true"
+      ],
       "--pedigree": [
         "<unset>",
         "/work/fixtures/va_trio.ped"
@@ -7065,7 +7643,10 @@
         "<unset>",
         "s2"
       ],
-      "--flow-order-for-annotations": [],
+      "--flow-order-for-annotations": [
+        "<unset>",
+        "TGCA"
+      ],
       "--read-filter": [
         "null",
         "MappingQualityNotZeroReadFilter",
@@ -7095,10 +7676,25 @@
         "<unset>",
         "true"
       ],
-      "--read-validation-stringency": [],
-      "--sequence-dictionary": [],
-      "--read-index": [],
-      "--variant-output-filtering": [],
+      "--read-validation-stringency": [
+        "SILENT",
+        "LENIENT",
+        "STRICT"
+      ],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/va_ref.dict"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/va.bai"
+      ],
+      "--variant-output-filtering": [
+        "<unset>",
+        "ANYWHERE",
+        "STARTS_IN",
+        "CONTAINED"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -7109,44 +7705,57 @@
         "0"
       ],
       "$why": [
-        "va.vcf is three samples written out of order over va_ref.fasta (an AC repeat at 501-520 and an",
-        "N at 700): a SNP, a three-base deletion, a two-base insertion, a deletion of one repeat unit, a",
-        "triallelic SNP, an MNP, a SNP over the N, a filtered SNP with an rsID, a record with no",
-        "alternate and a SNP no read reaches. Every called genotype carries PLs but the one over the N,",
-        "so a -G StandardAnnotation row runs with the reference, which skips that site, and is refused",
-        "by ExcessHet without it. va_noidx.vcf is the same file with no index, refused under -L.",
-        "va.bam is the three samples' reads with varied mapping and base qualities, soft clips,",
-        "duplicates, QC failures, secondary and supplementary lines, reads starting inside the deletion",
-        "and varied fragment lengths; va2.bam is two of the samples at another length and step.",
-        "--min-base-quality-score, --disable-read-filter NotDuplicateReadFilter and the two enabled",
-        "filters change which pileup elements pick an allele, and the pileup's rank is the likelihood",
-        "row it fills, whichever read that row belongs to.",
-        "--annotation names one annotation per row among those whose output the reads decide; the",
-        "rest the port carries were compared by hand against the oracle, one run each, over this",
-        "corpus. --annotation-group is limited to the groups every member of which the port carries:",
-        "StandardMutectAnnotation, GenotypeAnnotation and AS_StandardAnnotation each hold one it does",
-        "not (AS_StrandBiasMutectAnnotation, AllelePseudoDepth, the allele-specific rank sums), and",
-        "--enable-all-annotations is held at false for the same reason and the flow annotations.",
-        "--resource is tagged res (va_res.vcf) or res and res2 (va_res2.vcf), and --expression reads one",
-        "field per row: per-allele, per-reference-and-allele, scalar, ID, FILTER, a flag, the second",
-        "resource's field (refused when only res is given) and an unbounded field, which",
-        "--resource-allele-concordance refuses at the multiallelic site it cannot index into.",
-        "--comparison is untagged, so its flag is named by the file's absolute path: va_comp.vcf, or",
-        "va_dbsnp.vcf; a comparison tagged DB, refused, and one tagged after a standard key were",
-        "compared by hand. --dbsnp is va_dbsnp.vcf, which matches some sites and not others, or its",
-        "copy with no index, refused at the first site annotated.",
-        "--allow-old-rms-mapping-quality-annotation-data, --assembly-complexity-reference-mode and",
-        "--dirichlet-keep-prior-in-count are held out: each is refused without its annotation, and",
         "the port's parser does not yet tie an annotation's arguments to it.",
         "--pedigree is va_trio.ped, which makes va.vcf's three samples one trio, and PossibleDeNovo is",
         "the annotation that reads it; --founder-id names a parent. --flow-order-for-annotations is held",
         "out: the port carries no flow annotation for this tool. The three read-filter arguments vary with",
         "their filters, as for AddOriginalAlignmentTags.",
-        "--read-validation-stringency, --sequence-dictionary and --read-index are held out, as for the",
-        "other variant walkers that read BAMs. --variant-output-filtering is held out: every mode but",
-        "ANYWHERE needs -L, and was compared by hand.",
-        "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the",
-        "reason every variant writer holds them, and --max-variants-per-shard at 0."
+        "va.vcf is three samples written out of order over va_ref.fasta (an AC repeat at 501-520 and an N at",
+        "700): a SNP, a three-base deletion, a two-base insertion, a deletion of one repeat unit, a",
+        "triallelic SNP, an MNP, a SNP over the N, a filtered SNP with an rsID, a record with no alternate",
+        "and a SNP no read reaches. Every called genotype carries PLs but the one over the N, so a -G",
+        "StandardAnnotation row runs with the reference, which skips that site, and is refused by ExcessHet",
+        "without it. va_noidx.vcf is the same file with no index, refused under -L. va.bam is the three",
+        "samples' reads with varied mapping and base qualities, soft clips, duplicates, QC failures,",
+        "secondary and supplementary lines, reads starting inside the deletion and varied fragment lengths;",
+        "va2.bam is two of the samples at another length and step. --min-base-quality-score, --disable-read-",
+        "filter NotDuplicateReadFilter and the two enabled filters change which pileup elements pick an",
+        "allele, and the pileup's rank is the likelihood row it fills, whichever read that row belongs to.",
+        "--annotation names one annotation per row among those whose output the reads decide; the rest the",
+        "port carries were compared by hand against the oracle, one run each, over this corpus. --annotation-",
+        "group is limited to the groups every member of which the port carries: StandardMutectAnnotation,",
+        "GenotypeAnnotation and AS_StandardAnnotation each hold one it does not",
+        "(AS_StrandBiasMutectAnnotation, AllelePseudoDepth, the allele-specific rank sums), and --enable-all-",
+        "annotations is held at false for the same reason and the flow annotations. --resource is tagged res",
+        "(va_res.vcf) or res and res2 (va_res2.vcf), and --expression reads one field per row: per-allele,",
+        "per-reference-and-allele, scalar, ID, FILTER, a flag, the second resource's field (refused when only",
+        "res is given) and an unbounded field, which --resource-allele-concordance refuses at the",
+        "multiallelic site it cannot index into. --comparison is untagged, so its flag is named by the file's",
+        "absolute path: va_comp.vcf, or va_dbsnp.vcf; a comparison tagged DB, refused, and one tagged after a",
+        "standard key were compared by hand. --dbsnp is va_dbsnp.vcf, which matches some sites and not",
+        "others, or its copy with no index, refused at the first site annotated. --allow-old-rms-mapping-",
+        "quality-annotation-data, --assembly-complexity-reference-mode and --dirichlet-keep-prior-in-count",
+        "are held out: each is refused without its annotation, and the port's parser does not yet tie an",
+        "annotation's arguments to it. --pedigree, --founder-id and --flow-order-for-annotations are held",
+        "out: the port carries no pedigree or flow annotation for this tool. --read-filter-tag-op, --keep-",
+        "reverse-strand-only and --dont-require-soft-clips-both-ends belong to filters no row enables, and",
+        "each is refused without it; --read-validation-stringency, --sequence-dictionary and --read-index are",
+        "held out, as for the other variant walkers that read BAMs. --variant-output-filtering is held out:",
+        "every mode but ANYWHERE needs -L, and was compared by hand. --add-output-vcf-command-line and",
+        "--create-output-variant-index are held at FALSE for the reason every variant writer holds them, and",
+        "--max-variants-per-shard at 0. --variant-output-filtering is absent, ANYWHERE, STARTS_IN or",
+        "CONTAINED; the deletions and insertions that cross the -L windows' edges are what STARTS_IN and",
+        "CONTAINED keep or drop. A mode with no -L is the refusal GATKTool.onStartup ends with, which a",
+        "constraint keeps off the rows.",
+        "--annotation also names RMSMappingQuality, AllelePseudoDepth, AssemblyComplexity and",
+        "HmerIndelLength, the owners of --allow-old-rms-mapping-quality-annotation- data,",
+        "--dirichlet-keep-prior-in-count, --assembly-complexity-reference-mode and --flow-order-for-",
+        "annotations. Each of those four is <unset> or set, and constraints keep a set one beside its owner:",
+        "the plugin refuses an annotation's argument when its annotation is not enabled. The old-RMS flag",
+        "reaches only finalizeRawData, which this tool never calls, so a row holding it measures that it is",
+        "accepted. --read-validation-stringency is SILENT, LENIENT or STRICT over va.bam.",
+        "--sequence-dictionary is absent or va_ref.dict, validated against the reads, the reference and the",
+        "features. --read-index is absent or va.bai, forbidden beside va2.bam."
       ],
       "--read-filter-tag": [
         "<unset>",
@@ -7155,8 +7764,8 @@
     },
     "FuncotatorDataSourceDownloader": {
       "$why": [
-        "Every archive this tool copies is in the Broad bucket (gs://), and the oracle container has no",
-        "network, so the claim is the part of the tool that answers before the bucket is reached. The",
+        "Every archive this tool copies is in the Broad bucket (gs://), and what the bucket answers depends",
+        "on the network, so the claim is the part of the tool that answers before the bucket is reached. The",
         "testing override that copies a local file instead is @Hidden, so the inventory does not carry",
         "it and no row can name it: the copy, the checksum and the extraction are measured by the",
         "funcotator-data-source-downloader suite through that override, and not here.",
@@ -7171,18 +7780,31 @@
         "checksum), and the constraints keep a row with --somatic true from carrying",
         "--validate-integrity true (the checksum is read from the bucket first) or",
         "--overwrite-output-file true (the copy would start). No row is accepted: an accepted row is a",
-        "download."
+        "download.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --germline and --hg19 are unset or true, and --somatic and --hg38 gain unset: Barclay's mutex fires on an argument being SET, so constraints forbid each pair set together and a row naming --germline or --hg19 leaves its partner off the command line. What --germline and --hg19 reach offline is what --somatic and --hg38 reach: onStartup's two refusals and the copier's refusal of the existing destination, on the germline or hg19 bucket path; the constraints that keep --somatic true away from --validate-integrity true and --overwrite-output-file true hold for --germline true as well, since either would reach the gs:// bucket.",
+        "$seeds_only: the fuzzer replays these rows and does not mutate them. A mutant ignores the",
+        "constraints, and run 49776438188 unset --output with --somatic and --hg38 true: GATK began",
+        "copying the 15 GB hg38 somatic archive and answered true, which no port reproduces offline."
       ],
+      "$seeds_only": true,
       "--somatic": [
+        "<unset>",
         "true",
         "false"
       ],
-      "--germline": [],
+      "--germline": [
+        "<unset>",
+        "true"
+      ],
       "--hg38": [
+        "<unset>",
         "true",
         "false"
       ],
-      "--hg19": [],
+      "--hg19": [
+        "<unset>",
+        "true"
+      ],
       "--output": [
         "/work/fixtures/funco_ds.tar.gz",
         "/work/fixtures/funco_ds.sha256"
@@ -7222,7 +7844,8 @@
         "--sequence-dictionary is unset or the reference's own .dict; a dictionary beside another reference",
         "is forbidden, the dictionary check's refusal being measured elsewhere.",
         "--input and --read-index are held out: this tool reads no reads, so a BAM would only add the",
-        "reads-against-reference dictionary check, which the read walkers' arrays measure."
+        "reads-against-reference dictionary check, which the read walkers' arrays measure.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or funco_reads.bam and --read-index unset or funco_reads.bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. funco_reads.bam is one read on funco_ref.fasta's 6 kb chr1; reads.bam's chr1 is 100 kb, which would make every row carrying it the dictionary refusal. With reference.fasta the row is refused by the dictionary check, now with the reads in it."
       ],
       "--variant": [
         "/work/fixtures/funco_variants.vcf",
@@ -7308,8 +7931,14 @@
         "/work/fixtures/funco_ref.dict",
         "/work/fixtures/reference.dict"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/funco_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/funco_reads.bai"
+      ],
       "--create-output-variant-index": [
         "false"
       ],
@@ -7343,7 +7972,8 @@
         "message -L already measures, so its rows would repeat that refusal.",
         "--sequence-dictionary is unset or funco_ref.dict, forbidden beside the other reference.",
         "--input and --read-index are held out: this tool reads no reads, so a BAM would only add the",
-        "reads-against-reference dictionary check, which the read walkers' arrays measure."
+        "reads-against-reference dictionary check, which the read walkers' arrays measure.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --exclude-intervals is unset or chr1:3500-6000: like -L it bounds the traversal of an unindexed segment file, so its rows measure the same missing-index refusal, and it is forbidden without -L so it rides the rows that already refuse; an indexed segment file is port work. --input is unset or funco_reads.bam, one read over funco_ref.fasta's dictionary, so the reads-against-reference check passes and the tool runs; it is forbidden beside reference.fasta. --read-index is unset or its funco_reads.bai, inert without reads."
       ],
       "--segments": [
         "/work/fixtures/funco_segments.seg",
@@ -7408,13 +8038,22 @@
         "null",
         "chr1:1000-2000"
       ],
-      "--exclude-intervals": [],
+      "--exclude-intervals": [
+        "<unset>",
+        "chr1:3500-6000"
+      ],
       "--sequence-dictionary": [
         "<unset>",
         "/work/fixtures/funco_ref.dict"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/funco_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/funco_reads.bai"
+      ],
       "--create-output-variant-index": [
         "false"
       ],
@@ -7511,7 +8150,8 @@
         "corpus belongs to the refused coordinate-sorted file.",
         "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "The complex-event path (three or more alignments) is not in the corpus: the port refuses it",
-        "as its own limitation."
+        "as its own limitation.",
+        "Returned to the array (#1454 criteria, 2026-12-16): -L is unset or chr1 and --read-index unset or svd_coord.bai. The tool needs a queryname-sorted BAM and an interval or an index needs a coordinate-sorted one, so no corpus value lets either run: both ride svd_coord.bam (forbidden with svd.bam and svd2.bam), where the index is found and the query reaches the tool's own queryname refusal, which the rows measure."
       ],
       "--input": [
         "/work/fixtures/svd.bam",
@@ -7564,7 +8204,10 @@
         "false",
         "true"
       ],
-      "--intervals": [],
+      "--intervals": [
+        "<unset>",
+        "chr1"
+      ],
       "--exclude-intervals": [
         "null",
         "chr2"
@@ -7590,7 +8233,10 @@
         "false",
         "true"
       ],
-      "--read-index": [],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/svd_coord.bai"
+      ],
       "--sequence-dictionary": [
         "null",
         "/work/fixtures/svd_ref.dict"
@@ -7663,7 +8309,8 @@
         "a dictionary beside another reference is forbidden, the dictionary check's refusal being measured",
         "elsewhere.",
         "--read-validation-stringency is unset, LENIENT or STRICT: no reads are read, so it is expected",
-        "inert."
+        "inert.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or jgcs_reads.bam, one read over jgcs_ref.fasta's own three contigs at 200 kb, so the reads-against-reference check passes and the tool runs on reads it never reads; --read-index is unset or its jgcs_reads.bai, inert without reads."
       ],
       "--variant": [
         "/work/fixtures/jgcs_male1.vcf",
@@ -7758,8 +8405,14 @@
         "<unset>",
         "/work/fixtures/jgcs_ref.dict"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/jgcs_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/jgcs_reads.bai"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -7798,7 +8451,8 @@
         "calls (docs/numeric-functions-a-ported-call-site-reaches.md), so a trained model matches the reference's",
         "to fifteen or sixteen digits and not always to seventeen: two of the first array's rows differed there",
         "and nowhere else. The scores the recal file carries at four decimals, the tranches and the plotting script",
-        "do not reach those digits and are measured on every row; --input-model reads the reference's own report."
+        "do not reach those digits and are measured on every row; --input-model reads the reference's own report.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or vr_reads.bam (MakeFixtures), a BAM over the call sets' own chr1:2000000 and chr2:600000, so the reads dictionary agrees with the driving variants' and shares chr2 with vr_ref.fasta; --read-index is absent or vr_reads.bai, ignored when no --input is given. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation. --sequence-dictionary is absent or vr_ref.dict (chr2 alone): the master dictionary is validated against the reads, the reference and every call set as a common subset, while -L and the output's ##contig lines keep the driving variants' dictionary."
       ],
       "$tagged": [
         "--resource"
@@ -7937,13 +8591,22 @@
       "--add-output-vcf-command-line": [
         "false"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/vr_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/vr_reads.bai"
+      ],
       "--reference": [
         "null",
         "/work/fixtures/vr_ref.fasta"
       ],
-      "--sequence-dictionary": [],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/vr_ref.dict"
+      ],
       "--max-variants-per-shard": [
         "0"
       ]
@@ -7968,7 +8631,8 @@
         "before its report exists is added to the rejected BAM twice, once tagged XX:unmapped and then,",
         "after processReport retags the same object XX:lowQ, again. Whether the first copy was encoded",
         "before the retag depends on the writer thread, so the reference itself answers either way from",
-        "run to run (4 of 18 runs under load kept XX:unmapped on dup1 and qc1)."
+        "run to run (4 of 18 runs under load kept XX:unmapped on dup1 and qc1).",
+        "Returned to the array (#1454 criteria, 2026-12-16): --read-index is unset or asm_coord.bai, asm_coord.bam's own index; the tool traverses the file itself and never bounds the reads, so the index is opened and not queried, and a row pairing asm.bam with it is forbidden as a foreign index."
       ],
       "--input": [
         "/work/fixtures/asm.bam",
@@ -8026,7 +8690,10 @@
         "/work/fixtures/amplicon.dict",
         "/work/fixtures/amplicon_plus.dict"
       ],
-      "--read-index": [],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/asm_coord.bai"
+      ],
       "--write-rejected-reads": [
         "false"
       ]
@@ -8242,8 +8909,14 @@
         "/work/fixtures/ve_ancestral.fasta",
         "/work/fixtures/no_such_ancestral.fasta"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/mutect_t.bai"
+      ],
       "--sequence-dictionary": [
         "<unset>",
         "/work/fixtures/cgv_ref.dict"
@@ -8283,7 +8956,8 @@
         "is forbidden, the dictionary check's refusal being measured elsewhere.",
         "--variant-output-filtering is unset, STARTS_IN or OVERLAPS, and forbidden without -L.",
         "--input and --read-index are held out: this tool reads no reads, so a BAM would only add the",
-        "reads-against-reference dictionary check, which the read walkers' arrays measure."
+        "reads-against-reference dictionary check, which the read walkers' arrays measure.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is unset or mutect_t.bam and --read-index unset or mutect_t.bai. The tool reads no reads, but GATKTool.onStartup still opens the BAM, counts the index against it and validates the BAM's dictionary against the master, the reference and the features, so a BAM on the same contig is inert and the row measures that it is. --read-index with no --input is ignored by initializeReads, and that pair is a row too. mutect_t.bam's chr1 is cgv_ref.fasta's chr1 (the same seeded 3 kb), and a BAM without chr2 is not required to cover the reference, so every row with it runs."
       ]
     },
     "GroundTruthScorer": {
@@ -8812,7 +9486,8 @@
         "--reference is absent or vr_ref.fasta, which holds chr2 alone: the output's ##contig lines come from",
         "getBestAvailableSequenceDictionary, the call sets' own dictionary, and the reference only names their",
         "assembly= and the ##reference line, by name. chr20 30x is where the port wrote the reference's",
-        "dictionary instead (gatk-rs#1453)."
+        "dictionary instead (gatk-rs#1453).",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or vr_reads.bam (MakeFixtures), a BAM over the call sets' own chr1:2000000 and chr2:600000, so the reads dictionary agrees with the driving variants' and shares chr2 with vr_ref.fasta; --read-index is absent or vr_reads.bai, ignored when no --input is given. A variant walker opens reads it never consults, so what a row measures is the open, the --read-index count check and the dictionary validation. --sequence-dictionary is absent or vr_ref.dict, as for VariantRecalibrator."
       ],
       "$tagged": [
         "--resource"
@@ -8876,13 +9551,22 @@
       "--max-variants-per-shard": [
         "0"
       ],
-      "--input": [],
-      "--read-index": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/vr_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/vr_reads.bai"
+      ],
       "--reference": [
         "null",
         "/work/fixtures/vr_ref.fasta"
       ],
-      "--sequence-dictionary": []
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/vr_ref.dict"
+      ]
     },
     "FilterAlignmentArtifacts": {
       "$why": [
@@ -13556,9 +14240,13 @@
       "$why": [
         "CountVariantsSpark's values, with a plain and a block-compressed output, which Disq",
         "writes as text with no index and as BGZF with its .tbi.",
-        "The sites-only VCFs reach the writer, where a record with genotypes never does, and the genotyped one is that failure. No --reference: the corpus's other dictionary only refuses, and the startup's refusal is the other Spark tools' to measure."
+        "The sites-only VCFs reach the writer, where a record with genotypes never does, and the genotyped one is that failure. No --reference: the corpus's other dictionary only refuses, and the startup's refusal is the other Spark tools' to measure.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --reference is unset or reference.fasta, whose single chr1 of 100000 is the dictionary of the reads and of every --variant value, so a row with a reference runs rather than refusing."
       ],
-      "--reference": [],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/reference.fasta"
+      ],
       "--disable-read-filter": [
         "WellformedReadFilter"
       ],
@@ -13584,9 +14272,13 @@
       ],
       "--output": [
         "/work/out/revert_spark.bam",
-        "/work/out/revert_spark2.bam"
+        "/work/out/revert_spark2.bam",
+        "<unset>"
       ],
-      "--output-map": [],
+      "--output-map": [
+        "<unset>",
+        "/work/fixtures/revert_map.tsv"
+      ],
       "--output-by-readgroup-file-format": [
         "sam",
         "bam",
@@ -13641,9 +14333,13 @@
         "SortSamSpark's values and writer. `cram` is left out of the file format because Disq's CRAM",
         "writer is not ported, and `--output-map` because a row cannot carry both it and `--output`;",
         "the map is measured by the `revert-sam-map` runs of the spark-walkers golden.",
-        "`--remove-default-attributes-to-clear` always fails, so it would take every row it sits on; the `revert-sam-defaults` run measures it."
+        "`--remove-default-attributes-to-clear` always fails, so it would take every row it sits on; the `revert-sam-defaults` run measures it.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --output-map is unset or revert_map.tsv, which sends rg1 and rg2 to two BAMs under /work/out; --output gains <unset>, and since Barclay accepts exactly one of the two, both-given and both-unset are forbidden, as is the map without --output-by-readgroup (the null-path refusal the revert-sam-map golden measures). --remove-default-attributes-to-clear is unset or true; true always ends in the UnsupportedOperationException of addAll on the unmodifiable defaults, a stable refusal the port reproduces."
       ],
-      "--remove-default-attributes-to-clear": [],
+      "--remove-default-attributes-to-clear": [
+        "<unset>",
+        "true"
+      ],
       "--sharded-output": [
         "false",
         "true",
@@ -13703,7 +14399,8 @@
       ],
       "--chart": [],
       "$why": [
-        "The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere."
+        "The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a row with a histogram draws one page; the PDF is compared by its page count, since the port draws with its own script and R stamps the time."
       ],
       "--sharded-output": [
         "false",
@@ -13764,7 +14461,8 @@
       ],
       "--chart": [],
       "$why": [
-        "The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere."
+        "The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a row with a histogram draws one page; the PDF is compared by its page count, since the port draws with its own script and R stamps the time."
       ],
       "--sharded-output": [
         "false",
@@ -13825,7 +14523,8 @@
       ],
       "--chart": [],
       "$why": [
-        "The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere."
+        "The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --chart is unset or chart.pdf. Its metrics carry no histogram, so neither side draws; onStartup still asks whether this is the Lite image, so the reference runs in the Broad's image ($past_the_interpreter), and the pair measures that no file is written."
       ],
       "--sharded-output": [
         "false",
@@ -14625,7 +15324,8 @@
         "ported. --read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
         "forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
         "--dragen-378-concordance-mode and --dragen-mode are mutually exclusive, so both take <unset> and the",
-        "given pairs are forbidden."
+        "given pairs are forbidden.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --sharded-output is unset or true: HaplotypeCallerSpark writes its VCF through VariantsSparkSink, which takes no sharding flag, so the argument reaches the parser and Barclay's mutex with --output-shard-tmp-dir (that pair is forbidden) and nothing else. The splitting index and --use-nio stay out until the port honours them on this tool. The engine's eight debug files stay out until the port writes what the reference leaves on disk: the histogram file is never created (only shutdown() writes it, and Spark never calls it), the assembly-variants VCF is empty (its header waits in a 128 KiB buffer nobody flushes), and the other six hold what each engine's unclosed buffer flushed, which is deterministic here because every row runs one partition."
       ],
       "--input": [
         "/work/fixtures/mutect_t.bam",
@@ -15806,7 +16506,10 @@
         "<unset>",
         "/work/tmp/shards"
       ],
-      "--sharded-output": [],
+      "--sharded-output": [
+        "<unset>",
+        "true"
+      ],
       "--create-output-bam-splitting-index": [],
       "--splitting-index-granularity": [],
       "--use-nio": [],
@@ -15836,7 +16539,8 @@
         "complete. --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING, the one PDHMM kernel",
         "ported. --dragen-378-concordance-mode is true or unset beside a --dragen-mode that may be unset, and",
         "--output-shard-tmp-dir is given only where --sharded-output is not, both pairs being Barclay",
-        "mutexes; --read-index is each BAM's own index or unset."
+        "mutexes; --read-index is each BAM's own index or unset.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --align is unset or true, over mutect_pl.bam against mutect_ref.fasta, whose image mutect_ref.fasta.img the corpus now holds; --bwa-mem-index-image is unset (that default image) or mutect_ref_named.img, a copy under another name; --single-end-alignment is unset or true. Paired alignment of a coordinate-sorted file is BwaSparkEngine's \"Input must be queryname sorted\" refusal, so (--align true, --single-end-alignment unset) is forbidden and paired alignment stays with the suite; (true, true) aligns single-ended. --binary-tag-name is unset or XX, a tag no read carries. The engine's eight debug files stay out until the port writes what the reference leaves on disk, as for HaplotypeCallerSpark."
       ],
       "--input": [
         "/work/fixtures/mutect_pl.bam",
@@ -17021,10 +17725,22 @@
         "null",
         "/work/out/recalibrated.bam"
       ],
-      "--align": [],
-      "--bwa-mem-index-image": [],
-      "--single-end-alignment": [],
-      "--binary-tag-name": [],
+      "--align": [
+        "<unset>",
+        "true"
+      ],
+      "--bwa-mem-index-image": [
+        "<unset>",
+        "/work/fixtures/mutect_ref_named.img"
+      ],
+      "--single-end-alignment": [
+        "<unset>",
+        "true"
+      ],
+      "--binary-tag-name": [
+        "<unset>",
+        "XX"
+      ],
       "--duplicate-scoring-strategy": [
         "SUM_OF_BASE_QUALITIES",
         "TOTAL_MAPPED_REFERENCE_LENGTH"
@@ -17420,7 +18136,10 @@
         "/work/fixtures/sv_evidence2.bai",
         "/work/fixtures/sv_evidence_lone.bai"
       ],
-      "--reference": [],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/sv_evidence_ref.fasta"
+      ],
       "--intervals": [
         "<unset>",
         "chr1:1-9000",
@@ -17439,7 +18158,8 @@
         "--read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
         "forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
         "--reference is held out: no reference in the corpus carries the reads' three contigs, so any value",
-        "is the startup's dictionary refusal."
+        "is the startup's dictionary refusal.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --reference is unset or sv_evidence_ref.fasta, which names the reads' three contigs (chr1 30 kb, chr2 20 kb, alt 5 kb), so the Spark startup's reference-must-contain-the-reads check passes and the tool runs with a reference."
       ],
       "--cross-contigs-to-ignore": [
         "<unset>",
@@ -17907,7 +18627,10 @@
         "<unset>",
         "/work/tmp/shards"
       ],
-      "--read-index": [],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--intervals": [
         "<unset>"
       ],
@@ -17928,7 +18651,8 @@
       "$why": [
         "Reads as a sequencer leaves them, paired and single-ended, on a reference with its own image and one named by the argument. A filter that a paired run applies after alignment is the suite's, as is the non-image, which kills the reference's JVM.",
         "--sharded-output is held out: the reference then writes one part per reducer with its Hadoop checksums, which the suite measures.",
-        "--read-index is held out: the reads are unaligned, and no input BAM has an index."
+        "--read-index is held out: the reads are unaligned, and no input BAM has an index.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --read-index is unset or reads.bai. GATKSparkTool never reads the read-index argument (the Spark sources take no index), so the pair records that a given index changes nothing; the reads are unaligned and have no index of their own to give."
       ],
       "--input": [
         "/work/fixtures/bwa_reads.bam",
@@ -17973,7 +18697,10 @@
         "<unset>",
         "/work/tmp/shards"
       ],
-      "--read-index": [],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
       "--intervals": [
         "<unset>"
       ],
@@ -17993,7 +18720,8 @@
       ],
       "$why": [
         "The same reads with the marking over them, which is why the fixture repeats fragments. The flow arguments are held out: they read flow reads, and these are not.",
-        "--read-index is held out: the reads are unaligned, and no input BAM has an index."
+        "--read-index is held out: the reads are unaligned, and no input BAM has an index.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --read-index is unset or reads.bai. GATKSparkTool never reads the read-index argument, so the pair records that a given index changes nothing; the reads are unaligned and have no index of their own to give."
       ],
       "--input": [
         "/work/fixtures/bwa_reads.bam",
@@ -18441,7 +19169,16 @@
         "are the reference's own, made before the rows (run_array.build_gcnv). GATKTool's startup comes first, and -L there reads",
         "the shards' interval lists for its dictionary. --input-intervals-vcf and --clustered-breakpoints name a file that is",
         "not there, which the script refuses: the composer's joint-calling path is not ported. --reference, --input and the rest",
-        "of the standard arguments are held out: past the import nothing reads them."
+        "of the standard arguments are held out: past the import nothing reads them.",
+        "--variant-output-filtering is absent, ANYWHERE, STARTS_IN or CONTAINED: a mode with no -L is refused at the end of",
+        "onStartup.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --sequence-dictionary is unset or gcnv.dict, the shards' own three",
+        "contigs: the tool's getBestAvailableSequenceDictionary returns a master before it reads the shards, so the pair measures",
+        "that the same dictionary from the other source writes the same VCFs. --reference is unset or reference.fasta, which this",
+        "tool's dictionary override never consults; it is forbidden beside gcnv.dict, whose chr1 differs. --input is unset or",
+        "reads.bam and --read-index unset or reads.bai: GATKTool's startup opens and validates them against the reference and",
+        "nothing after reads them; reads.bam is forbidden beside gcnv.dict. --variant-output-filtering is not an argument of this",
+        "tool (VariantWalkerBase declares it; the inventory lists none), so its key is dropped."
       ],
       "$past_the_interpreter": "python",
       "$environment": "tools/python-tools/gcnv_frozen_env.sh",
@@ -18507,14 +19244,31 @@
       "--exclude-intervals": [
         "null"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--reference": [],
-      "--sequence-dictionary": [],
+      "--input": [
+        "<unset>",
+        "/work/fixtures/reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/reads.bai"
+      ],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/reference.fasta"
+      ],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/gcnv.dict"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
-      "--variant-output-filtering": []
+      "--variant-output-filtering": [
+        "<unset>",
+        "ANYWHERE",
+        "STARTS_IN",
+        "CONTAINED"
+      ]
     },
     "TrainVariantAnnotationsModel": {
       "$why": [
@@ -18557,13 +19311,26 @@
     },
     "ScoreVariantAnnotations": {
       "$why": [
-        "The variants, resources, annotations and modes are ExtractVariantAnnotations': the same walker's onTraversalStart runs,",
-        "with the reserved snp label its refusal. The header goes to a writer nothing closes, and only then the backend. The",
-        "reference runs in the Broad's image, so past the import, and the port there too, through the pinned image's glibc",
-        "($past_the_interpreter); it/both and it/snp then hold scorers the reference trained before the rows",
-        "(run_array.train_scorers), and nothing holds none. PYTHON_SCRIPT runs it/score.py (MakeFixtures) on each side.",
-        "The command line is held off because it records the date. The two thresholds are not varied: their bounds refuse a null",
-        "where the parser reads one, so a row without them would stop before the pass. The dump covers their refusals."
+        "The variants, resources, annotations and modes are ExtractVariantAnnotations': the same walker's",
+        "onTraversalStart runs, with the reserved snp label its refusal. The header goes to a writer nothing",
+        "closes, and only then the backend. The reference runs in the Broad's image, so past the import, and",
+        "the port there too, through the pinned image's glibc ($past_the_interpreter); it/both and it/snp",
+        "then hold scorers the reference trained before the rows (run_array.train_scorers), and nothing holds",
+        "none. PYTHON_SCRIPT runs it/score.py (MakeFixtures) on each side. The command line is held off",
+        "because it records the date. --variant-output-filtering is absent, ANYWHERE, STARTS_IN or CONTAINED:",
+        "the writer drops a record outside -L, while the scores file keeps it. A mode with no -L is a",
+        "constraint's. The two thresholds are 0.5 or 0.99: a threshold with no calibration scores in the",
+        "model files is the refusal, and with them it decides which records are filtered as LOW_SCORE.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --input is absent or vr_reads.bam",
+        "(MakeFixtures), a BAM over the call sets' own chr1:2000000 and chr2:600000, so the reads dictionary",
+        "agrees with the driving variants' and shares chr2 with vr_ref.fasta; --read-index is absent or",
+        "vr_reads.bai, ignored when no --input is given. A variant walker opens reads it never consults, so",
+        "what a row measures is the open, the --read-index count check and the dictionary validation.",
+        "--reference is absent or vr_ref.fasta and --sequence-dictionary absent or vr_ref.dict, as for",
+        "ExtractVariantAnnotations. The two calibration-sensitivity thresholds are absent or 0.9: <unset>",
+        "leaves the argument off, so the parser's bounds never see a null; given, a row hard-filters calls at",
+        "or above it with the scorers' calibration scores (it/both and it/snp were trained over a calibration",
+        "resource), and is refused where the prefix has none."
       ],
       "$past_the_interpreter": "python",
       "$output_on_failure": true,
@@ -18635,8 +19402,18 @@
         "%.4f",
         "%.2f"
       ],
-      "--snp-calibration-sensitivity-threshold": [],
-      "--indel-calibration-sensitivity-threshold": [],
+      "--snp-calibration-sensitivity-threshold": [
+        "0.5",
+        "0.99",
+        "<unset>",
+        "0.9"
+      ],
+      "--indel-calibration-sensitivity-threshold": [
+        "0.5",
+        "0.99",
+        "<unset>",
+        "0.9"
+      ],
       "--ignore-filter": [
         "null",
         "LowQual"
@@ -18658,11 +19435,28 @@
       "--max-variants-per-shard": [
         "0"
       ],
-      "--input": [],
-      "--read-index": [],
-      "--reference": [],
-      "--sequence-dictionary": [],
-      "--variant-output-filtering": []
+      "--input": [
+        "<unset>",
+        "/work/fixtures/vr_reads.bam"
+      ],
+      "--read-index": [
+        "<unset>",
+        "/work/fixtures/vr_reads.bai"
+      ],
+      "--reference": [
+        "<unset>",
+        "/work/fixtures/vr_ref.fasta"
+      ],
+      "--sequence-dictionary": [
+        "<unset>",
+        "/work/fixtures/vr_ref.dict"
+      ],
+      "--variant-output-filtering": [
+        "<unset>",
+        "ANYWHERE",
+        "STARTS_IN",
+        "CONTAINED"
+      ]
     },
     "DetermineGermlineContigPloidy": {
       "$past_the_interpreter": "python",
@@ -23952,6 +24746,46 @@
     },
     {
       "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--variant-output-filtering": "STARTS_IN",
+        "--intervals": "null"
+      },
+      "why": "A filtering mode with no -L is the refusal GATKTool.onStartup ends with; the pair would measure that rather than the filter."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--variant-output-filtering": "CONTAINED",
+        "--intervals": "null"
+      },
+      "why": "A filtering mode with no -L is the refusal GATKTool.onStartup ends with; the pair would measure that rather than the filter."
+    },
+    {
+      "tools": [
+        "ScoreVariantAnnotations"
+      ],
+      "forbid": {
+        "--variant-output-filtering": "STARTS_IN",
+        "--intervals": "null"
+      },
+      "why": "A filtering mode with no -L is the refusal GATKTool.onStartup ends with; the pair would measure that rather than the filter."
+    },
+    {
+      "tools": [
+        "ScoreVariantAnnotations"
+      ],
+      "forbid": {
+        "--variant-output-filtering": "CONTAINED",
+        "--intervals": "null"
+      },
+      "why": "A filtering mode with no -L is the refusal GATKTool.onStartup ends with; the pair would measure that rather than the filter."
+    },
+    {
+      "tools": [
         "PathSeqFilterSpark"
       ],
       "forbid": {
@@ -23959,6 +24793,1469 @@
         "--is-host-aligned": "false"
       },
       "why": "--ignore-alignment-contigs is refused without --is-host-aligned; the filter-ignored-unaligned run of the spark-walkers golden measures that refusal."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--base-comparison": "FIND_SNPS_ONLY",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta refuses the chr1 intervals before the base comparison is reached."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--references-to-compare": "/work/fixtures/snp.fasta",
+        "--base-comparison-output": "<unset>"
+      },
+      "why": "snp.fasta is the one pair that writes a SNP table, so its rows give the mode a directory it can write into."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--references-to-compare": "/work/fixtures/snp.fasta",
+        "--base-comparison-output": "/work/out/no_such_directory"
+      },
+      "why": "snp.fasta is the one pair that writes a SNP table, so its rows give the mode a directory it can write into."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "Coverage"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "null"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "DepthPerAlleleBySample"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "AlleleFraction"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "StrandBiasBySample"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "FisherStrand"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "ReadPosRankSumTest"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "TandemRepeat"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "ReferenceBases"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "AllelePseudoDepth"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "AssemblyComplexity"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "HmerIndelLength"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "Coverage"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "null"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "DepthPerAlleleBySample"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "AlleleFraction"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "StrandBiasBySample"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "FisherStrand"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "ReadPosRankSumTest"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "TandemRepeat"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "ReferenceBases"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "RMSMappingQuality"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "AssemblyComplexity"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "HmerIndelLength"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "Coverage"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "null"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "DepthPerAlleleBySample"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "AlleleFraction"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "StrandBiasBySample"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "FisherStrand"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "ReadPosRankSumTest"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "TandemRepeat"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "ReferenceBases"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "RMSMappingQuality"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "AllelePseudoDepth"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "HmerIndelLength"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "Coverage"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "null"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "DepthPerAlleleBySample"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "AlleleFraction"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "StrandBiasBySample"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "FisherStrand"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "ReadPosRankSumTest"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "TandemRepeat"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "ReferenceBases"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "RMSMappingQuality"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "AllelePseudoDepth"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "AssemblyComplexity"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "SVAnnotate"
+      ],
+      "forbid": {
+        "--intervals": "chr1:1-5000",
+        "--variant": "/work/fixtures/sv_annotate.vcf"
+      },
+      "why": "sv_annotate.vcf is out of coordinate order, so it cannot be indexed, and any interval makes the reference refuse it for want of an index; sv_annotate_sorted.vcf is the same records sorted and indexed, which carries the interval rows."
+    },
+    {
+      "tools": [
+        "SVAnnotate"
+      ],
+      "forbid": {
+        "--exclude-intervals": "chr1:10000-12000",
+        "--variant": "/work/fixtures/sv_annotate.vcf"
+      },
+      "why": "sv_annotate.vcf is out of coordinate order, so it cannot be indexed, and any interval makes the reference refuse it for want of an index; sv_annotate_sorted.vcf is the same records sorted and indexed, which carries the interval rows."
+    },
+    {
+      "tools": [
+        "CondenseDepthEvidence"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "CondenseDepthEvidence"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "other.dict names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "PrintSVEvidence"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--sequence-dictionary": "null",
+        "--reference": "null"
+      },
+      "why": "With neither a dictionary nor a reference, MultiFeatureWalker takes the reads' chr1-only dictionary as the walk's, which the port does not yet do; with either present the larger dictionary wins and the reads change nothing."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--intervals": "chr1:1-3000",
+        "--counts-filename": "/work/fixtures/sv.counts.tsv"
+      },
+      "why": "sv.counts.tsv has no index, so any interval is the engine's missing-index refusal before the first record; sv_idx.counts.tsv carries the interval rows."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--exclude-intervals": "chr1:4001-5000",
+        "--counts-filename": "/work/fixtures/sv.counts.tsv"
+      },
+      "why": "sv.counts.tsv has no index, so any interval is the engine's missing-index refusal before the first record; sv_idx.counts.tsv carries the interval rows."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--intervals": "chr1:1-3000",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--intervals": "chr1:1-3000",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "other.dict names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--exclude-intervals": "chr1:4001-5000",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--exclude-intervals": "chr1:4001-5000",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "other.dict names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "other.dict names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--counts-filename": "/work/fixtures/sv_idx.counts.tsv",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "ConvertCountsToDepthFile"
+      ],
+      "forbid": {
+        "--counts-filename": "/work/fixtures/sv_idx.counts.tsv",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "other.dict names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "PrintReadCounts"
+      ],
+      "forbid": {
+        "--intervals": "chr1:1-3000",
+        "--input-counts": "/work/fixtures/sv.counts.tsv"
+      },
+      "why": "sv.counts.tsv has no index, so any interval is the engine's missing-index refusal before the first record; sv_idx.counts.tsv carries the interval rows."
+    },
+    {
+      "tools": [
+        "PrintReadCounts"
+      ],
+      "forbid": {
+        "--intervals": "chr1:1-3000",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "PrintReadCounts"
+      ],
+      "forbid": {
+        "--intervals": "chr1:1-3000",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "other.dict names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "PrintReadCounts"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "PrintReadCounts"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "other.dict names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "PrintReadCounts"
+      ],
+      "forbid": {
+        "--input-counts": "/work/fixtures/sv_idx.counts.tsv",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "PrintReadCounts"
+      ],
+      "forbid": {
+        "--input-counts": "/work/fixtures/sv_idx.counts.tsv",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "other.dict names only chrOther, which shares no contig with chr1 (the interval's, the reads', or the indexed table's): the dictionary refusal the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "PostprocessGermlineCNVCalls"
+      ],
+      "forbid": {
+        "--reference": "/work/fixtures/reference.fasta",
+        "--sequence-dictionary": "/work/fixtures/gcnv.dict"
+      },
+      "why": "reference.fasta's chr1 is 100 kb and the gCNV contigs' is 2 Mb: the master-against-reference refusal, which the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "PostprocessGermlineCNVCalls"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--sequence-dictionary": "/work/fixtures/gcnv.dict"
+      },
+      "why": "reads.bam's chr1 is 100 kb and the gCNV contigs' is 2 Mb: the master-against-reads refusal, which the dictionary arrays measure."
+    },
+    {
+      "tools": [
+        "CombineSegmentBreakpoints"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/two_contigs_reads.bam",
+        "--reference": "null",
+        "--sequence-dictionary": "<unset>"
+      },
+      "why": "With neither a reference nor a dictionary, GATKTool takes the reads' dictionary as the best available, which the port does not yet do; with either present the reads are only validated."
+    },
+    {
+      "tools": [
+        "CombineSegmentBreakpoints"
+      ],
+      "forbid": {
+        "--intervals": "chr1:1-1000",
+        "--reference": "null"
+      },
+      "why": "With no reference an interval has no dictionary to resolve against unless a master or reads give one, and the engine refuses it before the tool; that refusal is measured elsewhere."
+    },
+    {
+      "tools": [
+        "CombineSegmentBreakpoints"
+      ],
+      "forbid": {
+        "--exclude-intervals": "chr1:400-600",
+        "--reference": "null"
+      },
+      "why": "With no reference an interval has no dictionary to resolve against unless a master or reads give one, and the engine refuses it before the tool; that refusal is measured elsewhere."
+    },
+    {
+      "tools": [
+        "MergeAnnotatedRegions"
+      ],
+      "forbid": {
+        "--sequence-dictionary": "/work/fixtures/two_contigs.dict",
+        "--reference": "/work/fixtures/reference.fasta"
+      },
+      "why": "A master dictionary that belongs to the other reference: chr1 is 30 kb in one and 100 kb in the other."
+    },
+    {
+      "tools": [
+        "MergeAnnotatedRegions"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/two_contigs_reads.bam",
+        "--reference": "/work/fixtures/reference.fasta"
+      },
+      "why": "The reads' chr1 is two_contigs.fasta's 30 kb and reference.fasta's is 100 kb: the reads-against-reference refusal, which the read walkers' arrays measure."
+    },
+    {
+      "tools": [
+        "MergeAnnotatedRegionsByAnnotation"
+      ],
+      "forbid": {
+        "--sequence-dictionary": "/work/fixtures/two_contigs.dict",
+        "--reference": "/work/fixtures/reference.fasta"
+      },
+      "why": "A master dictionary that belongs to the other reference: chr1 is 30 kb in one and 100 kb in the other."
+    },
+    {
+      "tools": [
+        "MergeAnnotatedRegionsByAnnotation"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/two_contigs_reads.bam",
+        "--reference": "/work/fixtures/reference.fasta"
+      },
+      "why": "The reads' chr1 is two_contigs.fasta's 30 kb and reference.fasta's is 100 kb: the reads-against-reference refusal, which the read walkers' arrays measure."
+    },
+    {
+      "tools": [
+        "TagGermlineEvents"
+      ],
+      "forbid": {
+        "--sequence-dictionary": "/work/fixtures/two_contigs.dict",
+        "--reference": "/work/fixtures/reference.fasta"
+      },
+      "why": "A master dictionary that belongs to the other reference: chr1 is 30 kb in one and 100 kb in the other."
+    },
+    {
+      "tools": [
+        "TagGermlineEvents"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/two_contigs_reads.bam",
+        "--reference": "/work/fixtures/reference.fasta"
+      },
+      "why": "The reads' chr1 is two_contigs.fasta's 30 kb and reference.fasta's is 100 kb: the reads-against-reference refusal, which the read walkers' arrays measure."
+    },
+    {
+      "tools": [
+        "FuncotateSegments"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/funco_reads.bam",
+        "--reference": "/work/fixtures/reference.fasta"
+      },
+      "why": "The reads' chr1 is funco_ref.fasta's 6 kb and reference.fasta's is 100 kb: the reads-against-reference refusal, which the read walkers' arrays measure."
+    },
+    {
+      "tools": [
+        "FuncotateSegments"
+      ],
+      "forbid": {
+        "--exclude-intervals": "chr1:3500-6000",
+        "--intervals": "null"
+      },
+      "why": "Every interval argument is the same missing-index refusal over an unindexed segment file; -XL rides the rows -L already spends on it rather than turning more runs into refusals."
+    },
+    {
+      "tools": [
+        "StructuralVariantDiscoverer"
+      ],
+      "forbid": {
+        "--intervals": "chr1",
+        "--input": "/work/fixtures/svd.bam"
+      },
+      "why": "A queryname-sorted BAM cannot be indexed, so -L on it is the engine's missing-index refusal on every row; -L rides svd_coord.bam, whose index lets the query through to the tool's queryname refusal, so it spends no row that would otherwise run."
+    },
+    {
+      "tools": [
+        "StructuralVariantDiscoverer"
+      ],
+      "forbid": {
+        "--intervals": "chr1",
+        "--input": "/work/fixtures/svd2.bam"
+      },
+      "why": "A queryname-sorted BAM cannot be indexed, so -L on it is the engine's missing-index refusal on every row; -L rides svd_coord.bam, whose index lets the query through to the tool's queryname refusal, so it spends no row that would otherwise run."
+    },
+    {
+      "tools": [
+        "StructuralVariantDiscoverer"
+      ],
+      "forbid": {
+        "--read-index": "/work/fixtures/svd_coord.bai",
+        "--input": "/work/fixtures/svd.bam"
+      },
+      "why": "svd_coord.bai indexes svd_coord.bam; paired with another BAM it would measure htsjdk reading a foreign index rather than the tool."
+    },
+    {
+      "tools": [
+        "StructuralVariantDiscoverer"
+      ],
+      "forbid": {
+        "--read-index": "/work/fixtures/svd_coord.bai",
+        "--input": "/work/fixtures/svd2.bam"
+      },
+      "why": "svd_coord.bai indexes svd_coord.bam; paired with another BAM it would measure htsjdk reading a foreign index rather than the tool."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--positions-only": "true",
+        "--ignore-quals": "true"
+      },
+      "why": "Barclay's mutex: --positions-only refuses each of its eight partners whenever both are on the command line, whatever the value."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--positions-only": "true",
+        "--dp-change-allowed": "2"
+      },
+      "why": "Barclay's mutex: --positions-only refuses each of its eight partners whenever both are on the command line, whatever the value."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--positions-only": "true",
+        "--ignore-annotations": "true"
+      },
+      "why": "Barclay's mutex: --positions-only refuses each of its eight partners whenever both are on the command line, whatever the value."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--positions-only": "true",
+        "--ignore-genotype-annotations": "true"
+      },
+      "why": "Barclay's mutex: --positions-only refuses each of its eight partners whenever both are on the command line, whatever the value."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--positions-only": "true",
+        "--ignore-filters": "true"
+      },
+      "why": "Barclay's mutex: --positions-only refuses each of its eight partners whenever both are on the command line, whatever the value."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--positions-only": "true",
+        "--ignore-attribute": "ReadPosRankSum"
+      },
+      "why": "Barclay's mutex: --positions-only refuses each of its eight partners whenever both are on the command line, whatever the value."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--positions-only": "true",
+        "--ignore-attribute": "DP"
+      },
+      "why": "Barclay's mutex: --positions-only refuses each of its eight partners whenever both are on the command line, whatever the value."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--positions-only": "true",
+        "--allow-new-stars": "true"
+      },
+      "why": "Barclay's mutex: --positions-only refuses each of its eight partners whenever both are on the command line, whatever the value."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--positions-only": "true",
+        "--allow-extra-alleles": "true"
+      },
+      "why": "Barclay's mutex: --positions-only refuses each of its eight partners whenever both are on the command line, whatever the value."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--allow-new-stars": "true",
+        "--allow-extra-alleles": "true"
+      },
+      "why": "Barclay's mutex: --allow-extra-alleles refuses --allow-new-stars whenever both are on the command line."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "<unset>"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, which no default or given group holds here: the descriptor refuses it while the command line is parsed unless --annotation names it."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "AS_QualByDepth"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, which no default or given group holds here: the descriptor refuses it while the command line is parsed unless --annotation names it."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "AllelePseudoDepth"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, which no default or given group holds here: the descriptor refuses it while the command line is parsed unless --annotation names it."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "<unset>"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, which no default or given group holds here: the descriptor refuses it while the command line is parsed unless --annotation names it."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "AS_QualByDepth"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, which no default or given group holds here: the descriptor refuses it while the command line is parsed unless --annotation names it."
+    },
+    {
+      "tools": [
+        "VCFComparator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "AssemblyComplexity"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, which no default or given group holds here: the descriptor refuses it while the command line is parsed unless --annotation names it."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--read-index": "/work/fixtures/va.bai",
+        "--input": "/work/fixtures/va2.bam"
+      },
+      "why": "va.bai indexes va.bam; handed to va2.bam it answers every per-site reads query with another file's offsets, which measures htsjdk reading garbage rather than the tool."
+    },
+    {
+      "tools": [
+        "VariantEval"
+      ],
+      "forbid": {
+        "--variant-output-filtering": "STARTS_IN",
+        "--intervals": "null"
+      },
+      "why": "An output filtering mode without -L is refused at the end of onStartup."
+    },
+    {
+      "tools": [
+        "UpdateVCFSequenceDictionary"
+      ],
+      "forbid": {
+        "--sequence-dictionary": "/work/fixtures/matching.dict",
+        "--source-dictionary": "/work/fixtures/matching.dict"
+      },
+      "why": "The tool refuses --sequence-dictionary beside --source-dictionary outright (CommandLineException); the first array measured that refusal on all 24 rows, and the runner's own check and the golden keep it."
+    },
+    {
+      "tools": [
+        "UpdateVCFSequenceDictionary"
+      ],
+      "forbid": {
+        "--sequence-dictionary": "/work/fixtures/matching.dict",
+        "--source-dictionary": "/work/fixtures/reads.bam"
+      },
+      "why": "The tool refuses --sequence-dictionary beside --source-dictionary outright (CommandLineException); the first array measured that refusal on all 24 rows, and the runner's own check and the golden keep it."
+    },
+    {
+      "tools": [
+        "FuncotatorDataSourceDownloader"
+      ],
+      "forbid": {
+        "--germline": "true",
+        "--somatic": "true"
+      },
+      "why": "Barclay's mutex fires when both are set, whatever their values: every such row is the parser's refusal, so --germline is varied with --somatic off the command line."
+    },
+    {
+      "tools": [
+        "FuncotatorDataSourceDownloader"
+      ],
+      "forbid": {
+        "--germline": "true",
+        "--somatic": "false"
+      },
+      "why": "Barclay's mutex fires when both are set, whatever their values: every such row is the parser's refusal, so --germline is varied with --somatic off the command line."
+    },
+    {
+      "tools": [
+        "FuncotatorDataSourceDownloader"
+      ],
+      "forbid": {
+        "--hg19": "true",
+        "--hg38": "true"
+      },
+      "why": "Barclay's mutex fires when both are set, whatever their values: every such row is the parser's refusal, so --hg19 is varied with --hg38 off the command line."
+    },
+    {
+      "tools": [
+        "FuncotatorDataSourceDownloader"
+      ],
+      "forbid": {
+        "--hg19": "true",
+        "--hg38": "false"
+      },
+      "why": "Barclay's mutex fires when both are set, whatever their values: every such row is the parser's refusal, so --hg19 is varied with --hg38 off the command line."
+    },
+    {
+      "tools": [
+        "FuncotatorDataSourceDownloader"
+      ],
+      "forbid": {
+        "--germline": "true",
+        "--validate-integrity": "true"
+      },
+      "why": "As for --somatic true: a row that picks a data source kind and a reference reaches the gs:// bucket once it gets past the existing-destination check, and the oracle has no network."
+    },
+    {
+      "tools": [
+        "FuncotatorDataSourceDownloader"
+      ],
+      "forbid": {
+        "--germline": "true",
+        "--overwrite-output-file": "true"
+      },
+      "why": "As for --somatic true: a row that picks a data source kind and a reference reaches the gs:// bucket once it gets past the existing-destination check, and the oracle has no network."
+    },
+    {
+      "tools": [
+        "EvaluateInfoFieldConcordance"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "reads.bam's chr1 against chrOther is the reads-against-reference dictionary refusal every read walker's array measures; the pair would spend the BAM's rows on that one refusal rather than on the tool."
+    },
+    {
+      "tools": [
+        "EvaluateInfoFieldConcordance"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "reads.bam's chr1 against chrOther is the reads-against-reference dictionary refusal every read walker's array measures; the pair would spend the BAM's rows on that one refusal rather than on the tool."
+    },
+    {
+      "tools": [
+        "ShiftFasta"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "reads.bam's chr1 against chrOther is the reads-against-reference dictionary refusal every read walker's array measures; the pair would spend the BAM's rows on that one refusal rather than on the tool."
+    },
+    {
+      "tools": [
+        "ShiftFasta"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "reads.bam's chr1 against chrOther is the reads-against-reference dictionary refusal every read walker's array measures; the pair would spend the BAM's rows on that one refusal rather than on the tool."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "reads.bam's chr1 against chrOther is the reads-against-reference dictionary refusal every read walker's array measures; the pair would spend the BAM's rows on that one refusal rather than on the tool."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--sequence-dictionary": "/work/fixtures/other.dict"
+      },
+      "why": "reads.bam's chr1 against chrOther is the reads-against-reference dictionary refusal every read walker's array measures; the pair would spend the BAM's rows on that one refusal rather than on the tool."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--sequence-dictionary": "/work/fixtures/reference.dict",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "A master dictionary that belongs to the other reference."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--sequence-dictionary": "/work/fixtures/other.dict",
+        "--reference": "/work/fixtures/reference.fasta"
+      },
+      "why": "A master dictionary that belongs to the other reference."
+    },
+    {
+      "tools": [
+        "GtfToBed"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--sequence-dictionary": "/work/fixtures/gtf.dict",
+        "--disable-sequence-dictionary-validation": "false"
+      },
+      "why": "gtf.dict's 1040-base chr1 against reads.bam's 100 kb one is the master-against-reads refusal; with the validation disabled the pair runs and stays in the array."
+    },
+    {
+      "tools": [
+        "ComposeSTRTableFile"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/mutect_t.bam",
+        "--reference": "/work/fixtures/two_contigs.fasta"
+      },
+      "why": "mutect_t.bam's 3 kb chr1 against two_contigs' 30 kb one is the reads-against-reference refusal the read walkers' arrays measure; the pair would spend the BAM's rows on that one refusal rather than on the tool."
+    },
+    {
+      "tools": [
+        "ComposeSTRTableFile"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/mutect_t.bam",
+        "--sequence-dictionary": "/work/fixtures/two_contigs.dict"
+      },
+      "why": "mutect_t.bam's 3 kb chr1 against two_contigs' 30 kb one is the reads-against-reference refusal the read walkers' arrays measure; the pair would spend the BAM's rows on that one refusal rather than on the tool."
+    },
+    {
+      "tools": [
+        "AnalyzeSaturationMutagenesis"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/asm.bam",
+        "--read-index": "/work/fixtures/asm_coord.bai"
+      },
+      "why": "An index that belongs to another input."
+    },
+    {
+      "tools": [
+        "DownsampleByDuplicateSet"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/molecules.bam",
+        "--intervals": "chr1:1000-1055"
+      },
+      "why": "The file is unsorted and unindexed, so a bounded traversal is ReadsPathDataSource's missing-index refusal on every such row."
+    },
+    {
+      "tools": [
+        "DownsampleByDuplicateSet"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/molecules.bam",
+        "--exclude-intervals": "chr1:1070-1079"
+      },
+      "why": "The file is unsorted and unindexed, so a bounded traversal is ReadsPathDataSource's missing-index refusal on every such row."
+    },
+    {
+      "tools": [
+        "DownsampleByDuplicateSet"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/molecules.bam",
+        "--read-index": "/work/fixtures/molecules_coord.bai"
+      },
+      "why": "An index that belongs to another input."
+    },
+    {
+      "tools": [
+        "DownsampleByDuplicateSet"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/molecules_backwards.bam",
+        "--intervals": "chr1:1000-1055"
+      },
+      "why": "The file is unsorted and unindexed, so a bounded traversal is ReadsPathDataSource's missing-index refusal on every such row."
+    },
+    {
+      "tools": [
+        "DownsampleByDuplicateSet"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/molecules_backwards.bam",
+        "--exclude-intervals": "chr1:1070-1079"
+      },
+      "why": "The file is unsorted and unindexed, so a bounded traversal is ReadsPathDataSource's missing-index refusal on every such row."
+    },
+    {
+      "tools": [
+        "DownsampleByDuplicateSet"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/molecules_backwards.bam",
+        "--read-index": "/work/fixtures/molecules_coord.bai"
+      },
+      "why": "An index that belongs to another input."
+    },
+    {
+      "tools": [
+        "ReadsPipelineSpark"
+      ],
+      "forbid": {
+        "--align": "true",
+        "--single-end-alignment": "<unset>"
+      },
+      "why": "Paired alignment of the coordinate-sorted mutect_pl.bam is BwaSparkEngine.ReadAligner's \"Input must be queryname sorted\" refusal on every such row; paired alignment stays with the suite rows."
+    },
+    {
+      "tools": [
+        "HaplotypeCallerSpark"
+      ],
+      "forbid": {
+        "--sharded-output": "true",
+        "--output-shard-tmp-dir": "/work/tmp/shards"
+      },
+      "why": "Barclay refuses --output-shard-tmp-dir beside --sharded-output whenever both are given."
+    },
+    {
+      "tools": [
+        "RevertSamSpark"
+      ],
+      "forbid": {
+        "--output": "/work/out/revert_spark.bam",
+        "--output-map": "/work/fixtures/revert_map.tsv"
+      },
+      "why": "Barclay's mutex: --output and --output-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "RevertSamSpark"
+      ],
+      "forbid": {
+        "--output": "/work/out/revert_spark2.bam",
+        "--output-map": "/work/fixtures/revert_map.tsv"
+      },
+      "why": "Barclay's mutex: --output and --output-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "RevertSamSpark"
+      ],
+      "forbid": {
+        "--output": "<unset>",
+        "--output-map": "<unset>"
+      },
+      "why": "Barclay requires one of --output and --output-map; the pair would be its missing-argument refusal on every row."
+    },
+    {
+      "tools": [
+        "RevertSamSpark"
+      ],
+      "forbid": {
+        "--output-map": "/work/fixtures/revert_map.tsv",
+        "--output-by-readgroup": "false"
+      },
+      "why": "Without --output-by-readgroup the map is ignored and the null output path is refused on every such row; the revert-sam-map golden measures it."
+    },
+    {
+      "tools": [
+        "RevertSamSpark"
+      ],
+      "forbid": {
+        "--output": "<unset>",
+        "--output-by-readgroup": "false"
+      },
+      "why": "Implied by the three above: without --output-by-readgroup the reference needs --output, and the map is forbidden there."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--variant": "/work/fixtures/gdb_a.g.vcf /work/fixtures/gdb_b.g.vcf",
+        "--sample-name-map": "/work/fixtures/gdb.sample_map"
+      },
+      "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--variant": "/work/fixtures/gdb_a.g.vcf /work/fixtures/gdb_b.g.vcf",
+        "--sample-name-map": "/work/fixtures/gdb_renamed.sample_map"
+      },
+      "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--variant": "/work/fixtures/gdb_a.g.vcf",
+        "--sample-name-map": "/work/fixtures/gdb.sample_map"
+      },
+      "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--variant": "/work/fixtures/gdb_a.g.vcf",
+        "--sample-name-map": "/work/fixtures/gdb_renamed.sample_map"
+      },
+      "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--variant": "<unset>",
+        "--sample-name-map": "<unset>"
+      },
+      "why": "Neither input is assertVariantPathsOrSampleNameFileWasSpecified's refusal on every such row."
     }
   ],
   "exclude": {

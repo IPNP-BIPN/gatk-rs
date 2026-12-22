@@ -96,6 +96,13 @@ NORMALISATIONS = {
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
     "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
+    "md5-of-compressed": ("mask", "a block-compressed file's .md5 checked against that file's own bytes "
+                                  "rather than compared, the file itself compared inflated"),
+    "r-missing-skipped": ("mask", "a refusal for a missing Rscript after the outputs, read as the skipped plot (#1732)"),
+    "pairhmm-log10-ulp": ("mask", "HaplotypeBasedVariantRecaller's likelihood matrix rounded to 12 decimals: "
+                                  "x86-64 Java's Math.log10 and the port's (arm64 Java's fdlibm) differ by an ulp"),
+    "as-mq-missing-element": ("mask", "an empty element of INFO `AS_MQ` read as the `.` the port writes for it, "
+                                      "and the .md5 of that VCF taken over the text so read"),
 }
 FIRED = set()
 
@@ -400,7 +407,9 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
-        first_error(result.stderr or result.stdout),
+        # Read only for a refusal, which is all `outcome` compares it for: noting the masks of an
+        # accepted row's log would report a rewrite of a line nothing compares.
+        first_error(result.stderr or result.stdout) if result.returncode else "",
     )
 
 
@@ -434,7 +443,8 @@ def read_output(out_dir, row_args=()):
         if name.endswith(".zip") and note("zip-members"):
             parts.append(f"{name}: {zip_members(raw)}")
             continue
-        if (name.endswith(".hdf5") or name.endswith(".h5")) and note("hdf5-tree"):
+        # By signature too: `--format HDF5 --output counts.tsv` (CollectReadCounts) is an HDF5 file.
+        if (name.endswith((".hdf5", ".h5")) or raw[:8] == b"\x89HDF\r\n\x1a\n") and note("hdf5-tree"):
             parts.append(f"{name}: {hdf5_members(path)}")
             continue
         if unordered_traversals(name, row_args) and note("unordered-traversals"):
@@ -470,10 +480,21 @@ def read_output(out_dir, row_args=()):
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)")
                 continue
+        if name.endswith(".md5") and md5_of_compressed(path, raw) is not None and note("md5-of-compressed"):
+            parts.append(f"{name}: {md5_of_compressed(path, raw)}")
+            continue
+        if name == likelihood_matrix(row_args) and note("pairhmm-log10-ulp"):
+            parts.append(f"{name}: {log10_ulp_rounded(raw.decode('utf-8'))}")
+            continue
+        if name.endswith(".md5") and as_mq_md5(path, raw) is not None and note("as-mq-missing-element"):
+            parts.append(f"{name}: {as_mq_md5(path, raw)}")
+            continue
         judged = bgzf_content(path, raw)
         if judged is not None:
             parts.append(f"{name}: {judged}")
             continue
+        if as_mq_filled(raw) != raw and note("as-mq-missing-element"):
+            raw = as_mq_filled(raw)
         try:
             text = without_start_time(raw.decode("utf-8"))
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
@@ -483,7 +504,57 @@ def read_output(out_dir, row_args=()):
     return "\n".join(parts)
 
 
+AS_MQ = re.compile(rb"(?m)^((?:[^#\t\n][^\t\n]*\t)(?:[^\t\n]*\t){6}(?:[^\t\n]*;)?AS_MQ=)([0-9.,NaInfity-]*)(?=[;\t\n])")
+
+
+def as_mq_filled(raw):
+    """A VCF's bytes with `AS_MQ=57.52,` read as `AS_MQ=57.52,.`, anything else as it is.
+
+    GATK leaves the element of an allele without data empty; the port writes the `.` that VCF 4.5
+    section 1 asks for (decision 0056, 2026-12-09; `limits.json`'s `as-mq-missing-element`).
+    """
+    if not raw.startswith(b"##fileformat=VCF"):
+        return raw
+    return AS_MQ.sub(lambda m: m[1] + b",".join(e or b"." for e in m[2].split(b",")) if b"," in m[2] else m[0], raw)
+
+
+def as_mq_md5(path, raw):
+    """The `.md5` of a VCF whose `AS_MQ` was filled, as the digest of the filled text, or None.
+
+    None too when nothing was filled, or when it is not the digest of the file beside it: then it is
+    compared as written.
+    """
+    hashed = path.with_name(path.name[: -len(".md5")])
+    if not hashed.is_file():
+        return None
+    body = hashed.read_bytes()
+    filled = as_mq_filled(body)
+    if filled == body or raw[:32] != hashlib.md5(body).hexdigest().encode():
+        return None
+    return hashlib.md5(filled).hexdigest() + raw[32:].decode("utf-8", "replace")
+
+
 BGZF_MAGIC = b"\x1f\x8b\x08\x04"
+
+
+def md5_of_compressed(path, raw):
+    """A `.md5` of a BGZF file as whether it is that file's digest, or None for any other `.md5`.
+
+    The port writes BGZF through noodles and flate2 (71963853, htsjdk-rs decision 0056), so a digest
+    of the compressed bytes differs from the reference's on every row; the file it digests is compared
+    inflated beside it. A mask, kept by the decision `limits.json`'s `bgzf-deflate` records.
+    """
+    hashed = path.with_name(path.name[: -len(".md5")])
+    if not hashed.is_file():
+        return None
+    body = hashed.read_bytes()
+    if body[:4] != BGZF_MAGIC:
+        return None
+    text = raw.decode("ascii", "replace")
+    digest = hashlib.md5(body).hexdigest()
+    right = text[:32] == digest
+    # Only the digest is set aside; anything the tool writes after it is compared as written.
+    return f"MD5 of {hashed.name} {'matches it' if right else 'DOES NOT MATCH IT'}{text[32:] if right else ''}"
 
 
 def bgzf_block_starts(raw):
@@ -504,7 +575,9 @@ def bgzf_content(path, raw):
     The port deflates with flate2 where GATK uses GKL, so the compressed bytes differ and nothing
     else does: a `.bam`/`.gz` is its inflated bytes, and a `.bai`, `.tbi` or Disq `.sbi` has every
     virtual offset resolved into a position in the text of the file beside it. An offset that is not
-    a block start of that file shows as UNRESOLVED and differs. `None` for any other file.
+    a block start of that file shows as UNRESOLVED and differs. An index of a file that is not an
+    output (IndexFeatureFile's) points into the same input on both sides, so it is its inflated
+    bytes. `None` for any other file.
     """
     import gzip
 
@@ -514,19 +587,31 @@ def bgzf_content(path, raw):
             stem = stem[: -len(extension)]
             candidates = [path.with_name(stem), path.with_name(f"{stem}.bam")]
             indexed = next((c for c in candidates if c.is_file()), None)
-            if indexed is None:
-                return None
             body = gzip.decompress(raw) if raw[:4] == BGZF_MAGIC else raw
+            if indexed is None:
+                return f"INDEX CONTENT sha256={hashlib.sha256(body).hexdigest()} (inflated; indexes an input)"
             starts = bgzf_block_starts(indexed.read_bytes())
             text = resolved_index(extension, body, starts)
             return f"INDEX CONTENT sha256={hashlib.sha256(text.encode()).hexdigest()} (virtual offsets resolved)"
     if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
         # Streamed: a chr20 BAM inflates to 7.4 GB, which held whole swapped a 16 GiB runner for hours.
         digest, size = hashlib.sha256(), 0
-        with gzip.open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 22), b""):
-                digest.update(chunk)
-                size += len(chunk)
+        try:
+            with gzip.open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 22), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+        except (gzip.BadGzipFile, EOFError):
+            # BGZF blocks followed by bytes that are not one: ConvertHeaderlessHadoopBamShardToBam
+            # writes its header block and appends the shard as given, a VCF included. The blocks
+            # are judged inflated, the tail as written.
+            end = max(bgzf_block_starts(raw))
+            try:
+                body = gzip.decompress(raw[:end]) + raw[end:]
+            except (gzip.BadGzipFile, EOFError):
+                return None  # a truncated block: judged as the bytes it is
+            return (f"BGZF CONTENT sha256={hashlib.sha256(body).hexdigest()} bytes={len(body)} "
+                    f"(inflated, {len(raw) - end} bytes after the last block as written)")
         return f"BGZF CONTENT sha256={digest.hexdigest()} bytes={size} (inflated)"
     return None
 
@@ -635,6 +720,10 @@ def tribble_index_masked(raw):
     end = raw.find(b"\0", 12)
     if end < 0 or end + 17 > len(raw):
         return None
+    # A file the row did not write, a fixture, has one time for both sides: compared as written.
+    # htsjdk writes the indexed path as a URI (`file:///work/out/...`).
+    if not raw[12:end].startswith((b"/work/out/", b"file:///work/out/")):
+        return None
     start = end + 1 + 8
     return raw[:start] + bytes(8) + raw[start + 8:]
 
@@ -665,6 +754,27 @@ def _identity_hashes_masked(name, text):
     if name == "genotyper.txt":
         return re.sub(r"\[D@[0-9a-f]+", "[D@N", text)
     return text
+
+
+def likelihood_matrix(row_args):
+    """The name of HaplotypeBasedVariantRecaller's `--matrix-file-csv` in the output dir, or None."""
+    for arg in row_args:
+        if arg.startswith("--matrix-file-csv=/work/out/"):
+            return arg[len("--matrix-file-csv=/work/out/"):]
+    return None
+
+
+def log10_ulp_rounded(text):
+    """Every decimal in the likelihood matrix rounded to 12 places.
+
+    Each likelihood is `Math.log10(sum) - Math.log10(2^1020)` (LoglessPairHMM), so one ulp of the
+    first log10, near 300, is 5.7e-14 in the result. x86-64 HotSpot's `Math.log10` is a correctly
+    rounded stub; arm64 HotSpot's is fdlibm, which the port takes on every target (82cd2c09) so that
+    its output does not depend on the CPU. The two differ by that ulp on a few sums.
+    """
+    import re
+
+    return re.sub(r"-?\d+\.\d+(?:E-?\d+)?", lambda m: f"{float(m.group()):.12f}", text)
 
 
 def unordered_traversals(name, row_args):
@@ -1190,7 +1300,9 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
-        first_error(result.stderr or result.stdout),
+        # Read only for a refusal, which is all `outcome` compares it for: noting the masks of an
+        # accepted row's log would report a rewrite of a line nothing compares.
+        first_error(result.stderr or result.stdout) if result.returncode else "",
     )
 
 
@@ -1233,6 +1345,10 @@ def outcome(code, text, error, keep_output=False):
     it left are compared with the refusal rather than thrown away with it.
     """
     if code != 0:
+        # Without R the port writes the outputs and skips the plot where GATK refuses after them;
+        # where there are no outputs, the port refuses as GATK does and this does not fire.
+        if keep_output and text and "Unable to execute Rscript command" in error and note("r-missing-skipped"):
+            return text
         if keep_output and text:
             return f"EXIT={code} {error}\n{text}"
         return f"EXIT={code} {error}"
@@ -1263,19 +1379,17 @@ def main(argv):
     array = json.loads(array_path.read_text())
     held = array.get("excluded", [])
 
-    # `ignore_cleanup_errors` is not enough on its own and is kept for the rest: what a tool whose
-    # `--output` is a DIRECTORY leaves behind belongs to ROOT, because the container created it,
-    # and `shutil.rmtree` cannot remove it however the errors are handled. The container is what
-    # takes it away again, in the `finally` below.
-    with tempfile.TemporaryDirectory(
-        prefix="gatk-coverage-", ignore_cleanup_errors=True
-    ) as tmp:
-        workdir = Path(tmp)
-        try:
-            return run_rows(options, array, held, workdir)
-        finally:
-            stop_htsget(workdir)
-            empty_output_in_container(workdir)
+    # What a tool whose `--output` is a DIRECTORY leaves behind, and the fixtures a container wrote,
+    # belong to ROOT; the container takes the outputs away again in the `finally` below. Not a
+    # `TemporaryDirectory`: on Python 3.14 its `ignore_cleanup_errors` still raises when resetting
+    # a root-owned directory's permissions fails, so a run that measured everything exited 1.
+    workdir = Path(tempfile.mkdtemp(prefix="gatk-coverage-"))
+    try:
+        return run_rows(options, array, held, workdir)
+    finally:
+        stop_htsget(workdir)
+        empty_output_in_container(workdir)
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def empty_output_in_container(workdir):

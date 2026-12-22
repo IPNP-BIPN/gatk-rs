@@ -48,6 +48,8 @@ pub struct FinalizeArguments {
     pub soft_clip_low_quality_ends: bool,
     pub override_softclip_fragment_check: bool,
     pub track_hardclipped_reads: bool,
+    /// A Spark tool's reads, which carry no header: see [`AssemblyRegion::clip_header`].
+    pub headerless_reads: bool,
 }
 
 /// What `finalizeRegion` refuses.
@@ -79,6 +81,8 @@ pub fn finalize_region(
     if region.is_finalized() {
         return Ok(());
     }
+    region.set_headerless_reads(arguments.headerless_reads);
+    let clip_header = region.clip_header(header);
     let min_tail_quality = if arguments.error_correct_reads {
         MIN_TAIL_QUALITY_WITH_ERROR_CORRECTION
     } else {
@@ -96,22 +100,22 @@ pub fn finalize_region(
             || !(arguments.override_softclip_fragment_check
                 || read_utils::has_well_defined_fragment_size(original))
         {
-            hard_clip_soft_clipped_bases(original, Some(header), 0)?
+            hard_clip_soft_clipped_bases(original, clip_header, 0)?
         } else {
-            revert_soft_clipped_bases_keeping_span(original, header)?
+            revert_soft_clipped_bases_keeping_span(original, clip_header)?
         };
-        let read = clip_low_qual_ends(&unclipped, Some(header), min_tail_quality, tail)?;
-        if let Some(kept) = hard_clip_and_possibly_keep(region, &read, header)? {
+        let read = clip_low_qual_ends(&unclipped, clip_header, min_tail_quality, tail)?;
+        if let Some(kept) = hard_clip_and_possibly_keep(region, &read, header, clip_header)? {
             reads_to_use.push(kept);
         }
         if arguments.track_hardclipped_reads {
             let hard = clip_low_qual_ends(
-                &hard_clip_soft_clipped_bases(original, Some(header), 0)?,
-                Some(header),
+                &hard_clip_soft_clipped_bases(original, clip_header, 0)?,
+                clip_header,
                 min_tail_quality,
                 ClippingRepresentation::HardclipBases,
             )?;
-            if let Some(kept) = hard_clip_and_possibly_keep(region, &hard, header)? {
+            if let Some(kept) = hard_clip_and_possibly_keep(region, &hard, header, clip_header)? {
                 hard_clipped_reads_to_use.push(kept);
             }
         }
@@ -137,11 +141,11 @@ pub fn finalize_region(
 /// in `os` and `oe`.
 fn revert_soft_clipped_bases_keeping_span(
     read: &BamRecord,
-    header: &SamHeader,
+    clip_header: Option<&SamHeader>,
 ) -> Result<BamRecord, FinalizeError> {
     let soft_start = read_utils::start(read);
     let soft_end = read_utils::end(read);
-    let mut result = revert_soft_clipped_bases(read, Some(header))?;
+    let mut result = revert_soft_clipped_bases(read, clip_header)?;
     result.tags.insert(
         Tag::new(ORIGINAL_SOFTCLIP_START_TAG),
         TagValue::Int(soft_start.into()),
@@ -159,16 +163,17 @@ fn hard_clip_and_possibly_keep(
     region: &AssemblyRegion,
     read: &BamRecord,
     header: &SamHeader,
+    clip_header: Option<&SamHeader>,
 ) -> Result<Option<BamRecord>, FinalizeError> {
     if read_utils::start(read) > read_utils::end(read) || read::is_unmapped(read) {
         return Ok(None);
     }
-    let adaptor_clipped = hard_clip_adaptor_sequence(read, Some(header))?;
+    let adaptor_clipped = hard_clip_adaptor_sequence(read, clip_header)?;
     if adaptor_clipped.read_bases.is_empty() || adaptor_clipped.cigar.read_length() == 0 {
         return Ok(None);
     }
     let padded = region.padded_span();
-    let clipped = hard_clip_to_region(&adaptor_clipped, Some(header), padded.start, padded.end)?;
+    let clipped = hard_clip_to_region(&adaptor_clipped, clip_header, padded.start, padded.end)?;
     let contig = header
         .sequences
         .get(adaptor_clipped.reference_index as usize)

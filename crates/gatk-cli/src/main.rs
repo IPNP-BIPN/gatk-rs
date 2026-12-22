@@ -25,7 +25,7 @@ fn main() {
         println!("gatk {}", launch.args.join(" "));
         return;
     }
-    let outcome = gatk_cli::run(&launch.args);
+    let outcome = gatk_cli::remote::run_staged(&launch.args, gatk_cli::run);
     print!("{}", outcome.stdout);
     let _ = std::io::stdout().flush();
     eprint!("{}", outcome.stderr);

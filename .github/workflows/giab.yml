@@ -23,6 +23,11 @@ concurrency:
 env:
   SPEC: tools/giab/HG002.json
 
+# bash -eo pipefail: a step piped into tee must fail when the command before it does.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   data:
     name: HG002 chr20, from GIAB and NCBI, pinned by sha256
@@ -104,11 +109,12 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: giab-port-binary
-          path: target/release/gatk
+          path: target/release/gatk-rs
+          if-no-files-found: error
           retention-days: 3
 
   prep:
-    name: MarkDuplicates, BaseRecalibrator, ApplyBQSR
+    name: MarkDuplicatesSpark, BaseRecalibrator, ApplyBQSR
     needs: [data, image, port]
     runs-on: ubuntu-latest
     timeout-minutes: 355
@@ -133,10 +139,10 @@ jobs:
 
       - name: Run the prep steps, both sides
         run: |
-          chmod +x /tmp/port/gatk
+          chmod +x /tmp/port/gatk-rs
           lscpu | grep -E 'Model name|Architecture'; nproc; free -g
           steps=$(python3 -c "import json;print(' '.join('--step ' + s['name'] for s in json.load(open('$SPEC'))['steps'] if s['group'] == 'prep'))")
-          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk --data /tmp/giab-data \
+          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk-rs --data /tmp/giab-data \
             --results giab-results $steps --keep-port-output --out /tmp/giab-prep.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -151,7 +157,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           mkdir -p /tmp/own
-          for step in MarkDuplicates BaseRecalibrator ApplyBQSR; do
+          for step in MarkDuplicatesSpark BaseRecalibrator ApplyBQSR; do
             if [ -d "giab-results/$step/oracle" ]; then mv "giab-results/$step/oracle" "/tmp/own/$step"; fi
           done
           ls /tmp/own
@@ -205,10 +211,10 @@ jobs:
 
       - name: Run the call steps, both sides
         run: |
-          chmod +x /tmp/port/gatk
+          chmod +x /tmp/port/gatk-rs
           lscpu | grep -E 'Model name|Architecture'; nproc; free -g
           steps=$(python3 -c "import json;print(' '.join('--step ' + s['name'] for s in json.load(open('$SPEC'))['steps'] if s['group'] == 'call'))")
-          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk --data /tmp/giab-data \
+          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk-rs --data /tmp/giab-data \
             --results giab-results $steps --keep-port-output --out /tmp/giab-call.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
 

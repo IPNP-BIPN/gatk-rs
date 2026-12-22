@@ -10,7 +10,9 @@
 //!  * **and a missing field is the string `NA`**.
 
 use gatk_corpus as corpus;
-use gatk_tools::variants_to_table::{extract_fields, header, Arguments, CountTypes, Record, Value};
+use gatk_tools::variants_to_table::{
+    extract_fields, header, Arguments, CountTypes, Record, Refusal, Value,
+};
 
 fn golden() -> String {
     corpus::read_golden(
@@ -376,4 +378,51 @@ fn a_missing_field_is_na_and_an_unfiltered_record_is_pass() {
     assert!(filtered.iter().any(|line| line == "300\tLowQD"));
     let without = produced(&records, &samples, &declared, "mandatory");
     assert!(!without.iter().any(|line| line.starts_with("chr1\t300")));
+}
+
+/// `-ASGF GT` with `-SMA` is the reference's `NullPointerException` (`GT` is not an extended
+/// attribute), measured on fuzz run 49776438188; `-ASGF AD` keeps its own rule and `GT` without
+/// the split prints the call.
+#[test]
+fn an_inline_genotype_field_split_as_allele_specific_is_the_reference_s_npe() {
+    let record = Record {
+        contig: "chr1".to_string(),
+        start: 100,
+        id: ".".to_string(),
+        reference: "A".to_string(),
+        alternates: vec!["C".to_string()],
+        qual: None,
+        filters: Vec::new(),
+        info: Vec::new(),
+        genotypes: vec![vec![
+            ("GT".to_string(), Value::One("0/1".to_string())),
+            ("GQ".to_string(), Value::One(".".to_string())),
+            (
+                "AD".to_string(),
+                Value::Many(vec!["3".to_string(), "4".to_string()]),
+            ),
+        ]],
+    };
+    let samples = vec!["sample1".to_string()];
+    let run = |field: &str, split: bool| {
+        let arguments = Arguments {
+            allele_specific_genotype_fields: vec![field.to_string()],
+            split_multi_allelic: split,
+            ..Arguments::default()
+        };
+        extract_fields(&record, &samples, &arguments, &CountTypes::new())
+    };
+    for field in ["GT", "FT", "DP"] {
+        let expected = if field == "DP" {
+            // No DP in the FORMAT: `hasDP()` is false and the cell is NA.
+            Ok(vec![vec!["NA".to_string()]])
+        } else {
+            Err(Refusal::NullExtendedAttribute)
+        };
+        assert_eq!(run(field, true), expected, "{field}");
+    }
+    // A missing GQ is not `hasGQ()`, so it does not reach the dereference.
+    assert!(run("GQ", true).is_ok());
+    assert_eq!(run("AD", true), Ok(vec![vec!["3,4".to_string()]]));
+    assert_eq!(run("GT", false), Ok(vec![vec!["0/1".to_string()]]));
 }
