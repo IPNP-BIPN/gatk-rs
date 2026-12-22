@@ -2063,13 +2063,7 @@ fn write_sv_vcf(
 ) -> Result<(), Thrown> {
     let mut vcf = htsjdk_vcf::header::VcfHeader::new();
     vcf.lines = gatk_tools::sv_discovery::header_lines();
-    for (index, sequence) in header.sequences.iter().enumerate() {
-        vcf.lines.push(htsjdk_vcf::header::HeaderLine::contig(
-            &sequence.name,
-            sequence.length as i64,
-            index as i32,
-        ));
-    }
+    vcf.lines.extend(contig_lines(&header.sequences));
     vcf.lines
         .extend(default_tool_vcf_header_lines(parser, tool));
     let failed = |error: String| {
