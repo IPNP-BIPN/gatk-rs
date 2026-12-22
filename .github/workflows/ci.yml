@@ -1154,6 +1154,9 @@ jobs:
       - name: Build the port binary, in the shipped profile (as in `argument-coverage`)
         run: cargo build --profile dist -p gatk-cli
 
+      - name: Room for the Broad's image, which the replay of a tool that needs no python pulls
+        run: sudo rm -rf /usr/local/lib/android
+
       - name: Fuzz the reference and replay against the port
         run: |
           python3 tools/fuzz/run_fuzz.py --shard ${{ matrix.shard }}/8 --iterations 30 \

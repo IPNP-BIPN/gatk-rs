@@ -112,4 +112,31 @@ assert as_mq_answer("AS_MQ=57.52,")[0] != as_mq_answer("AS_MQ=57.53,.")[0]
 assert as_mq_answer("AS_FS=57.52,")[0] != as_mq_answer("AS_FS=57.52,.")[0]
 assert as_mq_answer("XAS_MQ=1,")[0] != as_mq_answer("XAS_MQ=1,.")[0]
 assert as_mq_answer("AS_MQ=57.52,", "0" * 32)[0] != port[0]
+
+# A GenomicsDB fragment is judged by its tiles and by which stream each offset names, whatever wrote
+# the streams; another tile, or an offset inside a stream, is another answer.
+def fragment_answer(level, last=b"END", moved=0):
+    tiles = {"AD": [b"a" * 90, b"b" * 70], "END": [b"e" * 80, last * 20],
+             "AD_var": [b"1,2,3;" * 30, b"4;" * 40], "__coords": [b"12345678" * 9, b"87654321" * 7]}
+    with tempfile.TemporaryDirectory() as tmp:
+        fragment = Path(tmp) / "ws" / "chr20$1$9" / "__uuid1_1700000000000"
+        fragment.mkdir(parents=True)
+        (Path(tmp) / "ws" / "__tiledb_workspace.tdb").write_bytes(b"")
+        offsets = {}
+        for name, held in tiles.items():
+            streams = [zlib.compress(tile, level) for tile in held]
+            offsets[name] = [0, len(streams[0])]
+            (fragment / f"{name}.tdb").write_bytes(b"".join(streams))
+        offsets["AD"][1] += moved
+        tail = [2, *offsets["AD"], 2, *offsets["END"], 2, *offsets["__coords"], 2, *offsets["AD_var"], 0,
+                2, *(len(tile) for tile in tiles["AD_var"]), 0, 7]
+        plain = b"domain" + b"".join(word.to_bytes(8, "little") for word in tail)
+        (fragment / "__book_keeping.tdb.gz").write_bytes(gzip.compress(plain, level, mtime=0))
+        return fired(lambda: run_array.read_output(Path(tmp)))
+
+
+judged, rules = fragment_answer(1)
+assert judged == fragment_answer(9)[0] and rules == {"genomicsdb-names", "genomicsdb-tiles"}, (judged, rules)
+assert judged != fragment_answer(1, last=b"XND")[0]
+assert judged != fragment_answer(1, moved=1)[0]
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")
