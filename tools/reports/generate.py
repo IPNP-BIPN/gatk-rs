@@ -15,7 +15,8 @@ Every number is read from a committed source, and a number that no source holds 
 * inputs and held-out arguments, from `tools/coverage/fixtures.json`. An argument with no values is
   one no array varies, and the entry's `$why` says why;
 * quarantined fields, from each suite's `compare` rules, less those `tools/reports/limits.json`
-  proves the reference itself does not reproduce; its entries are the known limits;
+  proves the reference itself does not reproduce, or keeps by a decision (`"decision": true`); its
+  entries are the known limits;
 * fuzzer coverage, from each port's `tools/fuzz/measured.json` (a sibling's as the dashboard
   vendors it): the reference's JaCoCo probes the covering
   array's rows reach, how many more the fuzzer's mutants reach, and on how many kept cases the
@@ -304,7 +305,9 @@ def render(inventory, tools, fixtures, limits):
         "it, written down with its proof under [Known limits](#known-limits), whose verdict says what is "
         "claimed; where a field the tool writes is set aside, the ROADMAP calls the tool bio-identical.",
         "",
-        "**100%** is ROADMAP.md's \"What 100% repro means\": `yes`, or the criteria not met yet. "
+        "**100%** is ROADMAP.md's \"What 100% repro means\": `yes`, bit-identical; `yes, same calls`, "
+        "where every criterion is met and a **decision** limit still sets a field aside; or the criteria "
+        "not met yet. "
         "`tests` is the reference's integration tests replayed on both sides, `t=2` and `t=3` the "
         "covering arrays (t=3 on the critical path only), `held-out` an argument no array varies, "
         "`fuzzer` the differential fuzzer, `quarantine` a field set aside (a `run_array:` entry is one "
@@ -318,7 +321,8 @@ def render(inventory, tools, fixtures, limits):
         "|---|---|---|---:|---:|---:|---:|---|---|---:|---:|---|---|",
     ]
     details = []
-    complete = 0
+    decided = {limit["id"] for limit in limits if limit.get("decision")}
+    complete = same_calls = 0
     for name in sorted(tools):
         tool = tools[name]
         states = {status for _, status in tool["suites"]}
@@ -341,11 +345,13 @@ def render(inventory, tools, fixtures, limits):
         if tool.get("limits"):
             quarantine += "; limit " + ", ".join(f"[{i}](#{i})" for i in tool["limits"])
         gaps = missing(tool, held)
+        by_decision = not gaps and not decided.isdisjoint(tool.get("limits", []))
         complete += not gaps
+        same_calls += by_decision
         lines.append(
             f"| {name} | {tool['port'] or '-'} | {state} | {records} | {files} | {covered} | {level} "
             f"| {fuzz_text(tool['fuzz'])} | {tests_text(tool['tests'], tool['port'])} | {len(inputs)} | {len(held)} | {quarantine} "
-            f"| {', '.join(gaps) or 'yes'} |"
+            f"| {', '.join(gaps) or ('yes, same calls' if by_decision else 'yes')} |"
         )
         entry = fixtures.get(name)
         if entry:
@@ -361,7 +367,9 @@ def render(inventory, tools, fixtures, limits):
                 block.extend(["", why])
             block.append("")
             details.extend(block)
-    lines[lines.index("HUNDRED")] = f"**{complete} of {len(tools)} tools are at 100%.**"
+    lines[lines.index("HUNDRED")] = (
+        f"**{complete} of {len(tools)} tools are at 100%: {complete - same_calls} bit-identical, "
+        f"{same_calls} with the same calls under a listed decision.**")
     lines.extend(["", "## Known limits", "", "From `tools/reports/limits.json`.", ""])
     for limit in limits:
         lines.extend([f"### {limit['id']}", "", f"**{limit['title']}.** Tools: "

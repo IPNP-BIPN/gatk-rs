@@ -2,7 +2,8 @@
   "$why": [
     "The ROADMAP's bit-identical bar demands zero quarantined fields. A field a suite sets aside is",
     "lifted only by a fix in the port, or written down here with the proof that the reference",
-    "itself does not reproduce it, or with the decision that keeps it. tools/reports/generate.py",
+    "itself does not reproduce it, or with the decision that keeps it, marked `decision`: a tool under",
+    "one reads `yes, same calls` in docs/VALIDATION.md, never `yes`. tools/reports/generate.py",
     "renders each entry into docs/VALIDATION.md, links it from the tools it names, and stops",
     "reporting a compare rule as quarantined once an entry for that tool covers it. An entry whose",
     "rule no suite of its tools declares any more is refused, so a lifted quarantine cannot leave",
@@ -139,7 +140,7 @@
       "tools": [
         "GenomicsDBImport"
       ],
-      "verdict": "byte-identical outside the fragment and metadata names, the header's `Date` and the schema's absolute path, which the dump numbers or masks",
+      "verdict": "identical outside the fragment and metadata names, the header's `Date` and the schema's absolute path, which the dump numbers or masks; the tiles are compared as what they inflate to",
       "proof": [
         "Two reference runs on the same input wrote 134 files of which 133 are identical; what",
         "differs is the fragment and `genomicsdb_meta` file names (a UUID, a thread id and the wall",
@@ -178,10 +179,17 @@
         "CpxVariantReInterpreterSpark",
         "DiscoverVariantsFromContigAlignmentsSAMSpark",
         "ExtractSVEvidenceSpark",
+        "FilterVcf",
+        "FixVcfHeader",
+        "FuncotateSegments",
+        "Funcotator",
+        "GatherVcfs",
         "HaplotypeCaller",
         "HaplotypeCallerSpark",
+        "MakeSitesOnlyVcf",
         "MarkDuplicatesSpark",
         "MeanQualityByCycleSpark",
+        "MergeVcfs",
         "Mutect2",
         "PathSeqFilterSpark",
         "PathSeqPipelineSpark",
@@ -189,22 +197,30 @@
         "PileupSpark",
         "PrintVariantsSpark",
         "QualityScoreDistributionSpark",
+        "RampedHaplotypeCaller",
         "ReadsPipelineSpark",
         "ReferenceBlockConcordance",
-        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
+        "RenameSampleInVcf",
+        "RevertSamSpark",
+        "SortVcf",
+        "SplitVcfs",
+        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark",
+        "UpdateVcfSequenceDictionary",
+        "VcfFormatConverter"
       ],
       "rules": [
         "run_array:start-time",
         "run_array:error-log-time",
         "run_array:tribble-mtime"
       ],
-      "verdict": "byte-identical outside a metrics file's `# Started on` value, a log line's time of day and a Tribble index's record of when the file the row wrote was last modified",
+      "verdict": "byte-identical outside a metrics file's `# Started on` value, a MAF or segment file's `Date`, a log line's date and time of day and a Tribble index's record of when the file the row wrote was last modified",
       "proof": [
-        "`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`, log4j heads a",
-        "line with `%d{HH:mm:ss.SSS}`, and a Tribble index records `File.lastModified()` of the",
-        "file it indexes, which the row has just written. Each witness row below is the",
-        "reference run twice in the pinned image by `tools/reports/prove_limits.py`: what it",
-        "wrote differs, and what the array compares does not."
+        "`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`,",
+        "`MafOutputRenderer.writeHeader` stamps `new Date()` after `| Date`, log4j heads a line with",
+        "`%d{HH:mm:ss.SSS}` and htsjdk's `Log` with `yyyy-MM-dd HH:mm:ss`, and a Tribble index records",
+        "`Files.getLastModifiedTime` of the file it indexes, which the row has just written. Each witness",
+        "row below is the reference run twice in the pinned image by `tools/reports/prove_limits.py`: what",
+        "it wrote differs, and what the array compares does not."
       ],
       "witness": [
         {
@@ -217,6 +233,18 @@
         },
         {
           "tool": "HaplotypeCaller",
+          "row": 3
+        },
+        {
+          "tool": "FuncotateSegments",
+          "row": 4
+        },
+        {
+          "tool": "GatherVcfs",
+          "row": 0
+        },
+        {
+          "tool": "GatherVcfs",
           "row": 3
         }
       ]
@@ -236,6 +264,7 @@
         "PileupSpark",
         "PrintVariantsSpark",
         "ReadsPipelineSpark",
+        "RevertSamSpark",
         "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
       ],
       "rules": [
@@ -320,7 +349,10 @@
     {
       "id": "as-mq-missing-element",
       "title": "gatk-rs writes a missing AS_MQ element as `.`, where GATK leaves it empty",
-      "tools": [],
+      "decision": true,
+      "tools": [
+        "Mutect2"
+      ],
       "rules": [
         "run_array:as-mq-missing-element"
       ],
@@ -337,7 +369,55 @@
     {
       "id": "bgzf-deflate",
       "title": "gatk-rs deflates BGZF with flate2, so a digest of compressed bytes is not GATK's",
-      "tools": [],
+      "decision": true,
+      "tools": [
+        "AddCommentsToBam",
+        "AddFlowBaseQuality",
+        "AddFlowSNVQuality",
+        "AddOriginalAlignmentTags",
+        "ApplyBQSR",
+        "ApplyVQSR",
+        "CalculateAverageCombinedAnnotations",
+        "ClipReads",
+        "CreateSomaticPanelOfNormals",
+        "DownsampleByDuplicateSet",
+        "ExtractVariantAnnotations",
+        "FilterAlignmentArtifacts",
+        "FilterFuncotations",
+        "FilterMutectCalls",
+        "FilterVariantTranches",
+        "FixMisencodedBaseQualityReads",
+        "Funcotator",
+        "GatherBamFiles",
+        "GroupedSVCluster",
+        "HaplotypeCaller",
+        "JointGermlineCNVSegmentation",
+        "LeftAlignIndels",
+        "MTLowHeteroplasmyFilterTool",
+        "MergeMutect2CallsWithMC3",
+        "Mutect2",
+        "NuMTFilterTool",
+        "PostProcessReadsForRSEM",
+        "PostprocessGermlineCNVCalls",
+        "PrintDistantMates",
+        "PrintReads",
+        "RampedHaplotypeCaller",
+        "ReadAnonymizer",
+        "RevertBaseQualityScores",
+        "SVAnnotate",
+        "SVCluster",
+        "SVConcordance",
+        "SVStratify",
+        "SetNmAndUqTags",
+        "SetNmMdAndUqTags",
+        "SplitNCigarReads",
+        "SplitReads",
+        "TransferReadTags",
+        "UnmarkDuplicates",
+        "VariantAnnotator",
+        "VariantFiltration",
+        "VariantRecalibrator"
+      ],
       "rules": [
         "run_array:md5-of-compressed"
       ],
@@ -348,7 +428,43 @@
         "JDK. The inflated bytes are GATK's; the compressed bytes, and any digest of them",
         "(`--create-output-variant-md5`, `--create-output-bam-md5`), are not. On run 49658985117",
         "every `.vcf.gz.md5` written through `VcfStream` differed and every other line of those rows",
-        "matched; the BAM writers still on htsjdk's deflater matched theirs."
+        "matched; the BAM writers still on htsjdk's deflater matched theirs.",
+        "The reference's own compressed bytes follow the machine too: SelectVariants and PrintReads of",
+        "one input write 2,317 and 237,287 bytes where Intel's library loads (x86-64), 2,335 and 239,297",
+        "where it does not (arm64, or x86-64 without it), with two `.md5` each and one content. The",
+        "witness runs the reference as it is and with that library out of reach (`USE_LIBRARY_PATH=1`)."
+      ],
+      "witness": [
+        {
+          "tool": "AddFlowBaseQuality",
+          "row": 2,
+          "env": [
+            "",
+            "USE_LIBRARY_PATH=1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "array-r-plots",
+      "title": "The plots are drawn by gatk-rs's own R scripts",
+      "decision": true,
+      "tools": [
+        "AlleleFrequencyQC",
+        "PlotDenoisedCopyRatios",
+        "PlotModeledSegments"
+      ],
+      "rules": [
+        "run_array:png-shape",
+        "run_array:r-exports-skipped"
+      ],
+      "verdict": "a decision, not an instability: a PNG is compared by its pixel size and resolution and not by its pixels, and the `.data.rds`, `.ggplot.rds` and `.af_combined.png` files the scripts add are left out; every other file, every refusal and every exit status is compared as written",
+      "proof": [
+        "GATK hands these plots to R scripts and keeps their exit status. #807 decided that gatk-rs's",
+        "scripts are rewritten on ggplot2 and export the data they draw, so the pixels are not GATK's and",
+        "no claim is made on them (`docs/plots.md`). What the pictures show is measured apart: suite",
+        "`r-plots` compares the exported numbers with those GATK 4.7.0.0's own scripts hand to their",
+        "graphics calls, and the files around the pictures and the exit statuses (run 50961907086)."
       ]
     },
     {
