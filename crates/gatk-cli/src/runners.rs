@@ -21717,7 +21717,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     Ok(None)
 }
 
-/// The reference as the walker reads it, which is the engine's source queried base by base.
+/// The reference as the walker reads it: a few bases at each site, forward.
 struct ReferenceBases<'a>(&'a mut gatk_engine::reference::ReferenceFileSource);
 
 impl gatk_tools::combine_gvcfs::Reference for ReferenceBases<'_> {
@@ -21727,7 +21727,7 @@ impl gatk_tools::combine_gvcfs::Reference for ReferenceBases<'_> {
 
     fn bases(&mut self, contig: &str, start: i64, end: i64) -> Vec<u8> {
         self.0
-            .query(contig, start as i32, end as i32)
+            .query_windowed(contig, start as i32, end as i32)
             .unwrap_or_default()
     }
 }

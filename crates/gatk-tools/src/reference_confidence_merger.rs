@@ -36,6 +36,8 @@
 //! value that is a `Double` in one input keeps its `Double` rendering: `0.0` becomes `0.00`, and any
 //! negative value takes `formatVCFDouble`'s exponent branch, `-0.524` becoming `-5.240e-01`.
 
+use std::borrow::Borrow;
+
 use gatk_annotation::catalogue::Entry;
 use gatk_engine::genotype_index::{
     canonical_genotypes, index_of_first_genotype_with_allele, subsetted_pl_indices,
@@ -290,13 +292,13 @@ pub fn remap_alleles(vc: &VariantContext, reference: &Allele) -> Result<Vec<Alle
 
 /// `GATKVariantContextUtils.determineReferenceAllele(VCs, loc)`: the longest reference among the
 /// records that start at the position, or `None` when none does.
-fn determine_reference_allele(
-    vcs: &[VariantContext],
+fn determine_reference_allele<V: Borrow<VariantContext>>(
+    vcs: &[V],
     contig: &str,
     start: i64,
 ) -> Result<Option<Allele>, MergeError> {
     let mut reference: Option<Allele> = None;
-    for vc in vcs {
+    for vc in vcs.iter().map(V::borrow) {
         // `contextMatchesLoc`: the same contig and the same start.
         if vc.contig != contig || vc.start != start {
             continue;
@@ -645,9 +647,9 @@ impl Merger<'_> {
     ///
     /// `None` is the reference's `null`, which only a site with no record starting at it and no
     /// reference base can produce.
-    pub fn merge(
+    pub fn merge<V: Borrow<VariantContext>>(
         &self,
-        vcs: &[VariantContext],
+        vcs: &[V],
         contig: &str,
         start: i64,
         reference_base: Option<u8>,
@@ -670,7 +672,7 @@ impl Merger<'_> {
         let mut remapped: Vec<Remapped> = Vec::with_capacity(vcs.len());
         let mut aggregated_filters: Vec<String> = Vec::new();
         let mut saw_pass_sample = false;
-        for vc in vcs {
+        for vc in vcs.iter().map(V::borrow) {
             let is_spanning_event = start != vc.start;
             let new_alleles = if is_spanning_event {
                 replace_with_no_calls_and_dels(vc, self.somatic)
