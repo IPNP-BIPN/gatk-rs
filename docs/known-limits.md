@@ -167,7 +167,7 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
   §1.6.1.8: `key[=value[,...,value]]`. noodles' maintainer, @zaeleus, pointed this out in
   zaeleus/noodles#514. Benjamin decided it on 2026-12-09, under decision 0056.
 - **Where.** Where the file is written, through `gatk_engine::vcf_text::ListFiller`: the two
-  streaming writers (`VcfStream`, `VariantStreamWriter`), `write_variant_output`, the Spark sink and
+  streaming writers (`VcfStream`, `VariantStreamWriter`), `write_variant_output` and
   `encode_vcf_until_refused`. So every GATK tool that writes a VCF follows it, streamed or not.
 - **Fields.** In the port's output, only `AS_MQ` leaves an element empty. It does so at
   annotation, in Mutect2, HaplotypeCaller and VariantAnnotator, when an alternate allele (usually
@@ -194,6 +194,12 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
 genome (2.63 G bases) its `CompareBaseQualities` writes `-156.2881` as the `%total` of the equal
 qualities; the port writes the percentage, and the same counts. `DepthOfCoverage` takes its quartiles
 with the same sum. Fix open upstream: broadinstitute/gatk#9146.
+
+**A pipe as a Spark tool's output receives the file.** Disq joins a Spark tool's parts in a file of
+its own and gives it the output's name, so in GATK 4.7.0.0 a file takes the pipe's place and the
+pipe's reader receives nothing (`PrintVariantsSpark` and `PrintReadsSpark`, measured). The port
+writes into the pipe, as both do in the other tools. Over an old file or a link it does as GATK: a
+new file has the name, and what the link led to is left alone.
 
 ## 6. Covering arrays that compare refusals only
 

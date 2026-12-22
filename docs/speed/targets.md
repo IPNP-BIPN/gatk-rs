@@ -2366,7 +2366,23 @@ except the last two, on 1.7 M and 0.3 M reads of it.
 | `BwaAndMarkDuplicatesPipelineSpark` | 740 G | 763 G | 5.44 GiB | 4.38 GiB |
 | `ReadsPipelineSpark --align` | 4,876 G | 4,858 G | 3.26 GiB | 3.27 GiB |
 
-The last one gains nothing at this size: the index and one batch of the aligner are the peak.
+The last one gains nothing at this size: the index and one batch of the aligner are the peak. The
+tools that align (`Bwa*`, `PathSeqBwaSpark`, `PathSeqPipelineSpark`, `--align`) were measured in both
+rounds over bwa-mem4, which bwa-mem3 has replaced since.
+
+Third round: the disk of `ReadsPipelineSpark`. Its marked reads and its recalibrated ones each lay
+inflated in `--tmp-dir`. Reads that come in coordinate order are now marked again as the
+recalibration asks for them, and what is written is deflated at level 1. Whole chr20 at 30x, four
+threads, one run each:
+
+| `ReadsPipelineSpark` | Wall | CPU | RSS | Scratch at most |
+|---|---:|---:|---:|---:|
+| up to the caller, first round | 154 s | 265.5 s | 8.94 GiB | 14.76 GB |
+| up to the caller, third round | 147 s | 300.0 s | 0.33 GiB | 2.31 GB |
+| the whole run | 304 s | 559 s | 0.47 GiB | 2.4 GB |
+
+Most of the memory went in the second round. Reads that are not sorted by coordinate, and those of
+`--align`, still go through sort runs that lie inflated: about 7.4 GB for this input, by estimate.
 
 The end of a string tag is found by the `memchr` crate rather than by `CStr`: `CountReadsSpark`
 13.4 to 12.3 G instructions and 1.4% fewer cycles (median of 12), and as many instructions less in
@@ -2384,7 +2400,8 @@ of 66,000 bases with as many cigar operators went from 83 to 40 GB, all of it th
 `MeanQualityByCycleSpark`) and the walk over each record's tags. Writing a BAM: deflate, about
 half of `RevertSamSpark` and of `MarkDuplicatesSpark`'s second pass. `ApplyBQSRSpark`: the
 recalibration itself (86%). `PathSeqFilterSpark`: DUST (60%). `BwaSpark`: bwa-mem3, which aligns a
-partition as one batch.
+partition as one batch. `--shuffle` (`HaplotypeCallerSpark`, `PileupSpark`, `PrintVariantsSpark`,
+`CollectAllelicCountsSpark`) holds what it sorts into shards: their order is known only at the end.
 
 **Java PR.** Branch `perf/dust-search-bound` of the GATK clone holds the last item, on top of
 `perf/pathseq-filter-transformers`; not sent. The reads kept as bytes and the search for the end of
