@@ -17,6 +17,7 @@
 //! * one input only, for the tools that do not merge, and `--read-index` names nothing: Disq finds
 //!   the index beside the BAM itself.
 use super::*;
+use gatk_engine::interval::SimpleInterval;
 use gatk_engine::lean_record::{self, AsRead, Fields, Lean};
 use gatk_engine::reads::{ReadsError, Records};
 use gatk_tools::external_sort::{file_order, Placed, SortedRead};
@@ -716,6 +717,38 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     write_spark_vcf(parser, &output, &header_text, &records_text)
 }
 
+/// `VariantsSparkSink`'s refusal of a BCF, by its name.
+pub(super) fn refuse_spark_bcf(output: &str) -> Result<(), Thrown> {
+    if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
+        return Err(Thrown {
+            failure: Failure::User,
+            exception:
+                "org.broadinstitute.hellbender.exceptions.UserException$UnimplementedFeature",
+            message: Some(
+                "It is currently not possible to write a BCF file on spark.  See \
+                 https://github.com/broadinstitute/gatk/issues/4303 for more details ."
+                    .to_string(),
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// What `VariantsSparkSink`, then Disq, refuse in the name of a VCF, before any task runs.
+pub(super) fn refuse_vcf_name(output: &str) -> Result<(), Thrown> {
+    refuse_spark_bcf(output)?;
+    if ![".vcf", ".vcf.gz", ".vcf.bgz"]
+        .iter()
+        .any(|extension| output.ends_with(extension))
+    {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Path does not end in VCF extension, and format not specified.",
+        ));
+    }
+    Ok(())
+}
+
 /// [`print_variants_spark`] with no `-L` and a plain-text output: each record encoded and written
 /// as it is read, into a scratch file put in place at the end. `None`, with nothing left behind,
 /// wherever the whole path answers otherwise than with the file: a reader's refusal,
@@ -841,30 +874,17 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
         ),
         None => None,
     };
-    let dictionary = match reference.as_mut() {
-        Some(source) => source.sequences().to_vec(),
-        None => header
-            .sequences
-            .iter()
-            .map(|sequence| (sequence.name.clone(), sequence.length as usize))
-            .collect(),
-    };
+    let contigs = all_contigs(reference.as_ref(), &header);
+    let places = contig_places(&contigs, &header);
 
     let filter = read_filter(parser, &filters, &header)?;
-    let shard_size = number_or(parser, "read-shard-size", 10000).max(1);
-    let whole: Vec<gatk_engine::interval::SimpleInterval> =
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            dictionary
-                .iter()
-                .map(|(name, length)| gatk_engine::interval::SimpleInterval {
-                    contig: name.clone(),
-                    start: 1,
-                    end: *length as i32,
-                })
-                .collect()
-        } else {
-            intervals.clone()
-        };
+    let shard_size = shard_size(parser, "read-shard-size", 10000)?;
+    let shuffle = flag(parser, "shuffle");
+    let whole = if intervals.is_empty() && !source.traverses_unmapped() {
+        contigs.clone()
+    } else {
+        intervals.clone()
+    };
     let options = gatk_tools::locus_walker::Options {
         max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
         ..gatk_tools::locus_walker::Options::default()
@@ -872,13 +892,19 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     let output_insert_length = flag(parser, "output-insert-length");
     let show_verbose = flag(parser, "show-verbose");
 
+    // A shard on a contig that the reads' header lacks has no read, and so no locus.
+    let known = |shard: &SimpleInterval| header_knows(&header, std::slice::from_ref(shard));
+
     // A locus at a time over the shards, which are disjoint and in order, so their loci are each
     // shard's in turn. A run with no read, or with one that no shard takes, and any failure, drops
     // its scratch file and takes the whole-list path below, which refuses as it always did. So does
-    // a run with `--metadata`, whose features that path looks up.
-    if gatk_tools::locus_walker::streams(&options)
+    // a run with `--metadata`, whose features that path looks up, one whose header has the contigs
+    // in another order than the shards', and one that shuffles the shards.
+    if !shuffle
+        && gatk_tools::locus_walker::streams(&options)
         && metadata.is_empty()
         && !source.traverses_unmapped()
+        && in_order(&places)
     {
         let scratch = format!("{output}.part-00000");
         let scratch = gatk_tools::output_file::Scratch::create(std::path::Path::new(&scratch));
@@ -889,14 +915,12 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             |record: &BamRecord| filter(record),
         );
         if let (Ok(reads), Ok((scratch, file))) = (reads, scratch) {
-            let shards: Vec<gatk_engine::interval::SimpleInterval> =
-                shards_of(&whole, shard_size).collect();
-            let shuffle = flag(parser, "shuffle");
+            let shards: Vec<_> = shards_of(&whole, shard_size).filter(known).collect();
             let (any, unshardable) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
             let reads = reads.take_while(|read| {
                 if let Ok(record) = read {
                     any.set(true);
-                    unshardable.set(!shuffle && is_unshardable(record, shard_size));
+                    unshardable.set(is_unshardable(record, &places, &header, shard_size));
                 }
                 !unshardable.get()
             });
@@ -951,13 +975,12 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
 
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
-    no_reads_refusal(parser, &records, &whole, shard_size)?;
+    let first = (records.first()).map(|read| place_of(read, &places, &header));
+    first_refusal(parser, first, &whole, shard_size)?;
     // `getDownsamplingInfo`, asked for once the shards are cut and before the tool's own work.
     options
         .downsampling_info()
         .map_err(super::locus_traversal_error)?;
-    unshardable_read_refusal(parser, &records, &header, shard_size)?;
-    let shards = shards_of(&whole, shard_size);
 
     let mut bases: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
     if let Some(source) = reference.as_mut() {
@@ -969,12 +992,13 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
         }
     }
     let mut text = String::new();
-    for shard in shards {
+    let shards = locus_shards(&contigs, &whole, shard_size, &header, &records, shuffle)?;
+    for (shard, own) in shards.iter().filter(|(shard, _)| known(shard)) {
         let applied = gatk_tools::locus_walker::traverse(
-            &records,
+            own.as_ref().unwrap_or(&records),
             &header,
             None,
-            Some(std::slice::from_ref(&shard)),
+            Some(std::slice::from_ref(shard)),
             options,
             &|_| true,
         )
@@ -1029,8 +1053,8 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
 /// `lines.coalesce(numReducers)`, which only ever lowers that count.
 ///
 /// shortcut: every locus is written to part-00000, which is GATK's answer only when the traversed
-/// loci all fall in the first split, or with `--num-reducers 1`; and `--shuffle` over several
-/// shards orders them by hash in GATK. Map each shard to its partition to upgrade.
+/// loci all fall in the first split, or with `--num-reducers 1`. Map each shard to its partition to
+/// upgrade.
 fn empty_parts(parser: &Parser, directory: &std::path::Path) -> std::io::Result<()> {
     let input = arguments(parser, "input")
         .into_iter()
@@ -1056,15 +1080,43 @@ fn empty_parts(parser: &Parser, directory: &std::path::Path) -> std::io::Result<
     Ok(())
 }
 
+/// `getAllIntervalsForReference` of the best dictionary: the reference's, else the reads'.
+pub(super) fn all_contigs(
+    reference: Option<&gatk_engine::reference::ReferenceFileSource>,
+    header: &SamHeader,
+) -> Vec<SimpleInterval> {
+    let whole = |(name, length): (&String, i32)| SimpleInterval::new(name, 1, length);
+    match reference {
+        Some(reference) => (reference.sequences().iter())
+            .filter_map(|(name, length)| whole((name, *length as i32)))
+            .collect(),
+        None => (header.sequences.iter())
+            .filter_map(|sequence| whole((&sequence.name, sequence.length)))
+            .collect(),
+    }
+}
+
+/// The bases of a shard, which `Shard.divideIntervalIntoShards` refuses below one.
+pub(super) fn shard_size(parser: &Parser, name: &str, default: i32) -> Result<i32, Thrown> {
+    let size = number_or(parser, name, default);
+    if size < 1 {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "shardSize must be >= 1",
+        ));
+    }
+    Ok(size)
+}
+
 /// `Shard.divideIntervalIntoShards` with no padding.
 fn shards_of(
-    whole: &[gatk_engine::interval::SimpleInterval],
+    whole: &[SimpleInterval],
     shard_size: i32,
-) -> impl Iterator<Item = gatk_engine::interval::SimpleInterval> + '_ {
+) -> impl Iterator<Item = SimpleInterval> + '_ {
     whole.iter().flat_map(move |interval| {
         (interval.start..=interval.end)
             .step_by(shard_size as usize)
-            .map(move |start| gatk_engine::interval::SimpleInterval {
+            .map(move |start| SimpleInterval {
                 contig: interval.contig.clone(),
                 start,
                 end: (start + shard_size - 1).min(interval.end),
@@ -1084,17 +1136,27 @@ fn locus_task_failure(error: gatk_tools::locus_walker::LocusWalkerError) -> Thro
     }
 }
 
-/// `SparkSharder`'s overlaps partitioning, which `--shuffle` does not go through: no read leaves
-/// `computePartitionReadExtents` nothing, so the first shard's partition index is -1 in whichever
-/// task `parallelize` gave that shard. This happens while the RDD is built, before the tool runs.
-pub(super) fn no_reads_refusal(
+/// What `SparkSharder` refuses while the RDD is built, before the tool runs, and `--shuffle` does not:
+/// `first` is the place in the best dictionary and the contig of the first read or variant. With none
+/// `computePartitionReadExtents` leaves nothing, so the first shard's partition index is -1 in
+/// whichever task `parallelize` gave that shard.
+pub(super) fn first_refusal(
     parser: &Parser,
-    records: &[BamRecord],
-    intervals: &[gatk_engine::interval::SimpleInterval],
+    first: Option<(Option<usize>, &str)>,
+    intervals: &[SimpleInterval],
     shard_size: i32,
 ) -> Result<(), Thrown> {
+    if flag(parser, "shuffle") {
+        return Ok(());
+    }
+    if let Some((None, contig)) = first {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalStateException",
+            format!("Contig not found in sequence dictionary: {contig}"),
+        ));
+    }
     // `-L unmapped` alone leaves no shard, and so no task.
-    if records.is_empty() && !intervals.is_empty() && !flag(parser, "shuffle") {
+    if first.is_none() && !intervals.is_empty() {
         let master = scalar(parser, "spark-master").unwrap_or_else(|| "local[*]".to_string());
         let slices = master
             .strip_prefix("local[")
@@ -1124,47 +1186,264 @@ pub(super) fn no_reads_refusal(
     Ok(())
 }
 
-/// Whether `SparkSharder` stops at `read`: it is longer than a shard, or it is unmapped and has no
-/// contig to compare with a shard's.
-pub(super) fn is_unshardable(read: &BamRecord, shard_size: i32) -> bool {
-    gatk_engine::read::is_unmapped(read)
+/// `IntervalUtils.compareContigs`, given a contig that its dictionary lacks.
+pub(super) const NO_COMPARISON: &str =
+    "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+
+/// Whether the reads' own dictionary has the contig of every interval, by which the iterator that
+/// gives the empty loci too compares each locus.
+pub(super) fn header_knows(header: &SamHeader, intervals: &[SimpleInterval]) -> bool {
+    intervals
+        .chunk_by(|a, b| a.contig == b.contig)
+        .all(|same| (header.sequences.iter()).any(|sequence| sequence.name == same[0].contig))
+}
+
+/// The place of each contig in `contigs`, the best dictionary's.
+fn places_of(contigs: &[SimpleInterval]) -> std::collections::HashMap<&str, usize> {
+    (contigs.iter().enumerate())
+        .map(|(place, contig)| (contig.contig.as_str(), place))
+        .collect()
+}
+
+/// The place in `contigs`, the best dictionary's, of each contig of the reads' header.
+pub(super) fn contig_places(contigs: &[SimpleInterval], header: &SamHeader) -> Vec<Option<usize>> {
+    let places = places_of(contigs);
+    (header.sequences.iter())
+        .map(|sequence| places.get(sequence.name.as_str()).copied())
+        .collect()
+}
+
+/// Whether the reads' header has the contigs of the best dictionary in the dictionary's order, so
+/// that the reads come in the order of the shards.
+pub(super) fn in_order(places: &[Option<usize>]) -> bool {
+    places.iter().flatten().is_sorted()
+}
+
+/// The place in the best dictionary of the contig `read` is on, and its name; an unmapped one is on
+/// none.
+pub(super) fn place_of<'a>(
+    read: &BamRecord,
+    places: &[Option<usize>],
+    header: &'a SamHeader,
+) -> (Option<usize>, &'a str) {
+    match usize::try_from(read.reference_index) {
+        Ok(contig) if !gatk_engine::read::is_unmapped(read) => {
+            (places[contig], &header.sequences[contig].name)
+        }
+        _ => (None, "null"),
+    }
+}
+
+/// Whether `SparkSharder` stops at `read`: it is longer than a shard, or its contig cannot be
+/// compared with a shard's.
+fn is_unshardable(
+    read: &BamRecord,
+    places: &[Option<usize>],
+    header: &SamHeader,
+    shard_size: i32,
+) -> bool {
+    place_of(read, places, header).0.is_none()
         || read.alignment_end() - read.alignment_start + 1 > shard_size
 }
 
-/// The same partitioning filling its shards, in coordinate order and inside a task, so after
-/// anything the tool does before its first action: a read that `is_unshardable` is refused.
-pub(super) fn unshardable_read_refusal(
-    parser: &Parser,
-    records: &[BamRecord],
-    header: &SamHeader,
+/// The shards with what is over each, or a refusal met on the way.
+pub(super) type Shards<'a, T> =
+    Box<dyn Iterator<Item = Result<(SimpleInterval, Vec<T>), Thrown>> + 'a>;
+
+/// A shard with what is over it so far and, for the sharder to compare it by, its contig's place in
+/// the best dictionary and its padded ends.
+struct PendingShard<T> {
+    shard: SimpleInterval,
+    place: usize,
+    start: i32,
+    end: i32,
+    items: Vec<T>,
+}
+
+impl<T> PendingShard<T> {
+    fn ends_before(&self, place: usize, start: i32) -> bool {
+        (self.place, self.end) < (place, start)
+    }
+
+    fn starts_by(&self, place: usize, end: i32) -> bool {
+        (self.place, self.start) <= (place, end)
+    }
+
+    /// `ShardBoundary.hashCode`, of the interval and of the padded one.
+    fn hash(&self) -> i32 {
+        let contig = gatk_engine::java_hash::string_hash_code(&self.shard.contig);
+        let next = |hash: i32, value: i32| hash.wrapping_mul(31).wrapping_add(value);
+        let interval = |start, end| next(next(start, end), contig);
+        next(
+            next(1, interval(self.shard.start, self.shard.end)),
+            interval(self.start, self.end),
+        )
+    }
+}
+
+/// `SparkSharder.shard` over one partition: the shards of `intervals`, which are in the order of
+/// `contigs`, the best dictionary's, each with the items over it and `padding` bases on either side.
+/// `at` gives the place in `contigs` of an item's contig, if it has one, and the item's ends; `name`
+/// is what a refusal calls it.
+///
+/// A shard is let go once an item after it has come, so where the items come in another order, one
+/// can find its shard gone. `shuffle` loses none: it gives the shards that have an item, as
+/// `groupByKey` leaves them.
+///
+/// shortcut: one partition, which is what a file under the split size gets. A larger file shares its
+/// shards out among its partitions, which changes what is lost, and the order of a shuffle.
+pub(super) fn per_shard<'a, T: Clone + 'a>(
+    contigs: &'a [SimpleInterval],
+    intervals: &'a [SimpleInterval],
+    (shard_size, padding): (i32, i32),
+    shuffle: bool,
+    items: impl Iterator<Item = Result<T, Thrown>> + 'a,
+    at: impl Fn(&T) -> (Option<usize>, i32, i32) + 'a,
+    name: impl Fn(&T) -> String + 'a,
+) -> Shards<'a, T> {
+    let mut place = 0;
+    let shards = shards_of(intervals, shard_size).map(move |shard| {
+        // Intervals are resolved against the best dictionary, and sorted by it.
+        while contigs[place].contig != shard.contig {
+            place += 1;
+        }
+        PendingShard {
+            place,
+            start: (shard.start - padding).max(1),
+            end: (shard.end + padding).min(contigs[place].end),
+            shard,
+            items: Vec::new(),
+        }
+    });
+    if shuffle {
+        let shards: Vec<PendingShard<T>> = shards.collect();
+        let mut pairs = Vec::new();
+        for item in items {
+            let item = match item {
+                Ok(item) => item,
+                Err(error) => return Box::new(std::iter::once(Err(error))),
+            };
+            let (Some(place), start, end) = at(&item) else {
+                continue;
+            };
+            if start > end {
+                continue;
+            }
+            let first = shards.partition_point(|shard| shard.ends_before(place, start));
+            let after = shards.partition_point(|shard| shard.starts_by(place, end));
+            // `OverlapDetector.getOverlaps` gives a hash set.
+            let over: Vec<_> = (first..after).map(|at| (at, shards[at].hash())).collect();
+            let over = gatk_engine::java_hash::hash_map_order(&over)
+                .unwrap_or_else(|_| (first..after).collect());
+            pairs.extend(over.into_iter().map(|at| (at, item.clone())));
+        }
+        let grouped = gatk_tools::sv_discovery::append_only_group(pairs, |&at| shards[at].hash());
+        let mut shards: Vec<_> = shards.into_iter().map(|shard| Some(shard.shard)).collect();
+        return Box::new(
+            grouped
+                .into_iter()
+                .filter_map(move |(at, items)| shards[at].take().map(|shard| Ok((shard, items)))),
+        );
+    }
+    let (mut items, mut shards) = (items.fuse(), shards.peekable());
+    let mut pending = std::collections::VecDeque::<PendingShard<T>>::new();
+    Box::new(std::iter::from_fn(move || {
+        for item in items.by_ref() {
+            let item = match item {
+                Ok(item) => item,
+                Err(error) => return Some(Err(error)),
+            };
+            let (place, start, end) = at(&item);
+            let size = end - start + 1;
+            if size > shard_size {
+                return Some(Err(Thrown::non_user(
+                    "org.apache.spark.SparkException",
+                    format!(
+                        "Max size of locatable exceeded. Max size is {shard_size}, but locatable \
+                         size is {size}. Try increasing shard size and/or padding. Locatable: {}",
+                        name(&item)
+                    ),
+                )));
+            }
+            if pending.is_empty() && shards.peek().is_none() {
+                continue;
+            }
+            let Some(place) = place else {
+                return Some(Err(evidence_task_failure(NO_COMPARISON)));
+            };
+            while let Some(shard) = shards.next_if(|shard| shard.starts_by(place, end)) {
+                pending.push_back(shard);
+            }
+            // The shards wait in order, so those over the item are together.
+            let first = pending.partition_point(|shard| shard.ends_before(place, start));
+            let after = pending.partition_point(|shard| shard.starts_by(place, end));
+            let after = after.max(first);
+            for shard in pending.range_mut(first..after).skip(1) {
+                shard.items.push(item.clone());
+            }
+            if first < after {
+                pending[first].items.push(item);
+            }
+            if let Some(shard) = pending.pop_front_if(|shard| shard.ends_before(place, start)) {
+                return Some(Ok((shard.shard, shard.items)));
+            }
+        }
+        let shard = pending.pop_front().or_else(|| shards.next())?;
+        Some(Ok((shard.shard, shard.items)))
+    }))
+}
+
+/// [`per_shard`] of reads.
+pub(super) fn reads_per_shard<'a, R: Borrow<BamRecord> + Clone + 'a>(
+    contigs: &'a [SimpleInterval],
+    intervals: &'a [SimpleInterval],
+    sizes: (i32, i32),
+    shuffle: bool,
+    header: &'a SamHeader,
+    reads: impl Iterator<Item = Result<R, Thrown>> + 'a,
+) -> Shards<'a, R> {
+    use gatk_engine::read_utils::{end, start};
+    let places = contig_places(contigs, header);
+    let at = move |read: &R| {
+        let read = read.borrow();
+        (place_of(read, &places, header).0, start(read), end(read))
+    };
+    let name = move |read: &R| {
+        let read = read.borrow();
+        let contig = &header.sequences[read.reference_index as usize].name;
+        format!("{} {contig}:{}-{}", read.read_name, start(read), end(read))
+    };
+    per_shard(contigs, intervals, sizes, shuffle, reads, at, name)
+}
+
+/// A shard and its reads, or `None` for all there are.
+type LocusShard = (SimpleInterval, Option<Vec<BamRecord>>);
+
+/// The shards of a tool that piles up `records`: all of these give the same loci as a shard's own
+/// where they come in the shards' order.
+fn locus_shards(
+    contigs: &[SimpleInterval],
+    intervals: &[SimpleInterval],
     shard_size: i32,
-) -> Result<(), Thrown> {
-    if flag(parser, "shuffle") {
-        return Ok(());
-    }
-    for record in records {
-        if gatk_engine::read::is_unmapped(record) {
-            return Err(evidence_task_failure(
-                "Can't do comparison because Locatables' contigs not found in sequence dictionary",
-            ));
-        }
-        let size = record.alignment_end() - record.alignment_start + 1;
-        if size > shard_size {
-            let contig = &header.sequences[record.reference_index as usize].name;
-            return Err(Thrown::non_user(
-                "org.apache.spark.SparkException",
-                format!(
-                    "Max size of locatable exceeded. Max size is {shard_size}, but locatable size \
-                     is {size}. Try increasing shard size and/or padding. Locatable: {} \
-                     {contig}:{}-{}",
-                    record.read_name,
-                    record.alignment_start,
-                    record.alignment_end()
-                ),
-            ));
-        }
-    }
-    Ok(())
+    header: &SamHeader,
+    records: &[BamRecord],
+    shuffle: bool,
+) -> Result<Vec<LocusShard>, Thrown> {
+    let all = !shuffle && in_order(&contig_places(contigs, header));
+    let records = records.iter().map(Ok);
+    reads_per_shard(
+        contigs,
+        intervals,
+        (shard_size, 0),
+        shuffle,
+        header,
+        records,
+    )
+    .map(|shard| {
+        let (shard, reads) = shard?;
+        Ok((shard, (!all).then(|| reads.into_iter().cloned().collect())))
+    })
+    .collect()
 }
 
 /// `CalcMetadataSpark.runTool`: every read, with no read filter, into one statistics block per
@@ -2014,7 +2293,7 @@ fn sv_partitioned_metadata(
     builder.finish().map_err(sv_metadata_failure)
 }
 
-fn evidence_task_failure(message: &str) -> Thrown {
+pub(super) fn evidence_task_failure(message: &str) -> Thrown {
     eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
     Thrown::non_user(
         "org.apache.spark.SparkException",
@@ -3446,7 +3725,10 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
     let filter = read_filter(parser, &filters, &header)?;
-    let shard_size = number_or(parser, "read-shard-size", 10000).max(1);
+    let shard_size = shard_size(parser, "read-shard-size", 10000)?;
+    let shuffle = flag(parser, "shuffle");
+    let contigs = all_contigs(Some(&reference), &header);
+    let places = contig_places(&contigs, &header);
     let options = gatk_tools::locus_walker::Options {
         max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
         emit_empty_loci: true,
@@ -3454,30 +3736,28 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
     };
 
     // A locus at a time when nothing needs the shards themselves: no `--shuffle`, which asks
-    // each shard for its own reads, no downsampling and no unplaced reads. A pileup at a locus is
-    // the same whichever shard asks for it, so the shards' loci in order are the intervals'
-    // loci. The two refusals that look at the reads need only the first read and the first
-    // one that no shard takes, kept as they pass; any other refusal is the whole-list path's below.
-    if !flag(parser, "shuffle")
+    // each shard for its own reads, no downsampling, no unplaced reads and one order of contigs. A
+    // pileup at a locus is the same whichever shard asks for it, so the shards' loci in order are
+    // the intervals' loci. A run with no read, or with one that no shard takes, is refused by the
+    // whole-list path below, as is any other refusal.
+    if !shuffle
         && gatk_tools::locus_walker::streams(&options)
         && !source.traverses_unmapped()
+        && in_order(&places)
+        && header_knows(&header, &intervals)
     {
         let minimum_base_quality = number_or(parser, "minimum-base-quality", 20).max(0) as u8;
-        let mut first: Option<BamRecord> = None;
-        let mut unshardable: Option<BamRecord> = None;
         use std::io::Write;
         let mut rows = allelic_count_rows(parser)?;
+        let (any, unshardable) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
         let reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
             .map_err(reads_traversal_error)?
-            .inspect(|read| {
-                if let Ok(read) = read {
-                    if first.is_none() {
-                        first = Some(read.clone());
-                    }
-                    if unshardable.is_none() && is_unshardable(read, shard_size) {
-                        unshardable = Some(read.clone());
-                    }
+            .take_while(|read| {
+                if let Ok(record) = read {
+                    any.set(true);
+                    unshardable.set(is_unshardable(record, &places, &header, shard_size));
                 }
+                !unshardable.get()
             });
         let done = gatk_tools::locus_walker::for_each_streamed(
             reads,
@@ -3490,53 +3770,43 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
                 Err(_) => false,
             },
         );
-        if done.is_ok() {
-            no_reads_refusal(parser, first.as_slice(), &intervals, shard_size)?;
+        if done.is_ok() && any.get() && !unshardable.get() {
             let sample = sample_name(&header)?;
-            unshardable_read_refusal(parser, unshardable.as_slice(), &header, shard_size)?;
             return write_allelic_counts(&header, &sample, rows, &output);
         }
     }
 
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
-    no_reads_refusal(parser, &records, &intervals, shard_size)?;
+    let first = (records.first()).map(|read| place_of(read, &places, &header));
+    first_refusal(parser, first, &intervals, shard_size)?;
     // `getDownsamplingInfo`, asked for once the shards are cut and before the tool's own work.
     options
         .downsampling_info()
         .map_err(super::locus_traversal_error)?;
     let sample = sample_name(&header)?;
-    unshardable_read_refusal(parser, &records, &header, shard_size)?;
+    if !shuffle && !header_knows(&header, &intervals) {
+        return Err(evidence_task_failure(NO_COMPARISON));
+    }
+    let mut shards = locus_shards(&contigs, &intervals, shard_size, &header, &records, shuffle)?;
+    // `AbstractLocatableCollection.sortRecords`, by the reads' dictionary.
+    shards.sort_by_cached_key(|(shard, _)| {
+        let contig = (header.sequences.iter()).position(|known| known.name == shard.contig);
+        (contig, shard.start)
+    });
     let mut applied = Vec::new();
-    for interval in &intervals {
-        for start in (interval.start..=interval.end).step_by(shard_size as usize) {
-            let shard = gatk_engine::interval::SimpleInterval {
-                contig: interval.contig.clone(),
-                start,
-                end: (start + shard_size - 1).min(interval.end),
-            };
-            // The shuffle groups reads by shard, so a shard no read reaches never exists.
-            // An unplaced read, which `-L unmapped` adds to every traversal, is in no shard.
-            if flag(parser, "shuffle")
-                && gatk_tools::read_walker::traverse(&source, std::slice::from_ref(&shard), &filter)
-                    .map_err(reads_traversal_error)?
-                    .iter()
-                    .all(|read| read.reference_index < 0)
-            {
-                continue;
-            }
-            applied.extend(
-                gatk_tools::locus_walker::traverse(
-                    &records,
-                    &header,
-                    None,
-                    Some(std::slice::from_ref(&shard)),
-                    options,
-                    &|_| true,
-                )
-                .map_err(locus_task_failure)?,
-            );
-        }
+    for (shard, own) in &shards {
+        applied.extend(
+            gatk_tools::locus_walker::traverse(
+                own.as_ref().unwrap_or(&records),
+                &header,
+                None,
+                Some(std::slice::from_ref(shard)),
+                options,
+                &|_| true,
+            )
+            .map_err(locus_task_failure)?,
+        );
     }
     allelic_counts_table(parser, &header, &mut reference, &applied, &sample, &output)
 }
@@ -3702,8 +3972,11 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     let aligned = bwa_align(traversal, true, aligner, &aligned_header)?;
     let aligned = scratch_reads(parser, &aligned_header, false, aligned)?;
     let glance = |_, fields| -> Result<Glances<'_, Thrown>, Thrown> {
-        let reads = glanced(&[], (&aligned, &[], &|_| true), fields).map_err(traversal_failure)?;
-        Ok(Box::new(reads.map(|read| read.map_err(traversal_failure))))
+        let reads =
+            glanced(&[], (&aligned, &[], &|_| true), fields).map_err(reads_traversal_error)?;
+        Ok(Box::new(
+            reads.map(|read| read.map_err(reads_traversal_error)),
+        ))
     };
     let reads =
         |_| -> Result<Reads<'_>, Thrown> { Ok(Box::new(traversed((&aligned, &[], &|_| true))?)) };
@@ -6028,9 +6301,9 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         .collect();
     let glance = |at: usize, fields: Fields| -> Result<Glances<'_, Thrown>, Thrown> {
         let records = glanced(&filters, (&sources[at], &intervals, &kept[at]), fields)
-            .map_err(traversal_failure)?;
+            .map_err(reads_traversal_error)?;
         Ok(Box::new(records.map(move |record| {
-            let mut record = record.map_err(traversal_failure)?;
+            let mut record = record.map_err(reads_traversal_error)?;
             if translating {
                 translate(at)(Rc::make_mut(&mut record));
             }
@@ -6044,9 +6317,9 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
             true,
             &kept[at],
         )
-        .map_err(traversal_failure)?;
+        .map_err(reads_traversal_error)?;
         Ok(Box::new(records.map(move |record| {
-            let mut record = record.map_err(traversal_failure)?;
+            let mut record = record.map_err(reads_traversal_error)?;
             if translating {
                 translate(at)(&mut record);
             }
@@ -6115,9 +6388,9 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
             move |bytes, record| lean_record::without(duplicate_type, bytes, record),
             kept,
         );
-        let records = records.map_err(traversal_failure)?;
+        let records = records.map_err(reads_traversal_error)?;
         Ok(Box::new(
-            records.map(|record| record.map_err(traversal_failure)),
+            records.map(|record| record.map_err(reads_traversal_error)),
         ))
     };
     let traversed = (0..sources.len())
@@ -6317,10 +6590,10 @@ fn sort_marked<'a>(
     take_reads(parser, Some("coordinate"), by_name, output)
 }
 
-/// A refusal of the traversal, as `getReads` raises it.
-fn traversal_failure(error: gatk_engine::reads::ReadsError) -> Thrown {
+/// [`super::reads_traversal_error`] of a traversal that `getReads` makes.
+pub(super) fn reads_traversal_error(error: ReadsError) -> Thrown {
     match error {
-        // Disq's query, in the executor, over a file that lacks a contig the merge has.
+        // Disq's query, in the executor, over a file that lacks a contig the intervals name.
         gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
             eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
             Thrown::non_user(
@@ -6328,7 +6601,7 @@ fn traversal_failure(error: gatk_engine::reads::ReadsError) -> Thrown {
                 format!("Contig {contig} not present in reads sequence dictionary"),
             )
         }
-        error => reads_traversal_error(error),
+        error => super::reads_traversal_error(error),
     }
 }
 

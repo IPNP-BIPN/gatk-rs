@@ -525,40 +525,6 @@ pub(crate) fn pedigree_arguments(
 /// An `AssemblyRegionWalker`'s transformers and filters over one read: the read they keep, if any.
 type PrepareRead<'a> = dyn Fn(BamRecord) -> Result<Option<BamRecord>, Thrown> + 'a;
 
-/// Every read of the file through `prepare`, as a walker that read the file whole and then
-/// transformed it refuses: a read the file cannot decode first, wherever it is, then the first read
-/// `prepare` refuses. These are the reads a Spark tool holds when no index lets it query a shard.
-fn prepare_reads(
-    source: &ReadsDataSource,
-    prepare: &PrepareRead<'_>,
-) -> Result<Vec<BamRecord>, Thrown> {
-    let mut kept = Vec::new();
-    let reads = source.records_all().map_err(reads_traversal_error)?;
-    for_each_prepared(reads, prepare, |read| kept.push(read))?;
-    Ok(kept)
-}
-
-/// [`prepare_reads`], each read handed to `keep` instead of held.
-fn for_each_prepared(
-    reads: gatk_engine::reads::Records<'_>,
-    prepare: &PrepareRead<'_>,
-    mut keep: impl FnMut(BamRecord),
-) -> Result<(), Thrown> {
-    let mut refused = None;
-    for read in reads {
-        let read = read.map_err(reads_traversal_error)?;
-        if refused.is_some() {
-            continue;
-        }
-        match prepare(read) {
-            Err(thrown) => refused = Some(thrown),
-            Ok(None) => {}
-            Ok(Some(read)) => keep(read),
-        }
-    }
-    refused.map_or(Ok(()), Err)
-}
-
 /// `ReadsPathDataSource.setTraversalBounds`' refusal.
 const NOT_INDEXED: &str =
     "Traversal by intervals was requested but some input files are not indexed.";
@@ -17581,12 +17547,31 @@ where
         }
     };
     Err(match error {
+        // On Spark both are a task's. `-L` names the reference's contigs, so one of those is a
+        // contig that the reads' file lacks.
+        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig)
+            if !walker && (dictionary.sequences.iter()).any(|known| known.name == contig) =>
+        {
+            spark_runners::reads_traversal_error(
+                gatk_engine::reads::ReadsError::ContigNotInDictionary(contig),
+            )
+        }
         // A read failure is the reference's own exception, class and all: the EOF on a record body
         // is `RuntimeEOFException` at status three, not a user banner carrying a Rust debug string.
-        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
-            "Contig {contig} not present in the sequence dictionary {}\n",
-            gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
-        )),
+        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
+            let message = format!(
+                "Contig {contig} not present in the sequence dictionary {}\n",
+                gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
+            );
+            if !walker {
+                let class = "UserException$MissingContigInSequenceDictionary";
+                let class = format!("org.broadinstitute.hellbender.exceptions.{class}");
+                return Err(spark_runners::evidence_task_failure(&format!(
+                    "{class}: {message}"
+                )));
+            }
+            Thrown::user(message)
+        }
         error => reads_traversal_error(error),
     })
 }

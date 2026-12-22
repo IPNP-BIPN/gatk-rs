@@ -100,6 +100,9 @@ pub struct HaplotypeCallerArguments {
     pub sample_name: Option<String>,
     /// `--disable-optimizations`.
     pub disable_optimizations: bool,
+    /// What HaplotypeCallerSpark `--strict` cut its activity from and found no read for: their loci
+    /// are inactive whatever the regions find there.
+    pub shards_without_reads: Vec<SimpleInterval>,
     /// `--flow-assembly-collapse-hmer-size` (-1 asks the read groups) and
     /// `--flow-assembly-collapse-partial-mode`.
     pub flow_collapse_hmer_size: i32,
@@ -511,6 +514,9 @@ fn call_variants_into(
         let track_pileups = detection.use_pileup_detection && arguments.track_pileups;
         let loci: std::cell::RefCell<Vec<crate::pileup_based_alleles::LocusSummary>> =
             Default::default();
+        let without_reads: Vec<&SimpleInterval> = (arguments.shards_without_reads.iter())
+            .filter(|shard| shard.contig == contig)
+            .collect();
         // The reads `isActive` gives `MZ`: every read of a non-empty pileup it examines.
         let seen: std::cell::RefCell<crate::pileup_based_alleles::SeenReads> = Default::default();
         let is_active: &mut dyn FnMut(
@@ -537,7 +543,12 @@ fn call_variants_into(
                     return (1.0, None);
                 }
             }
-            let Some(context) = context else {
+            let Some(context) = context.filter(|_| {
+                let after = without_reads.partition_point(|shard| shard.end < locus.start);
+                without_reads
+                    .get(after)
+                    .is_none_or(|shard| locus.start < shard.start)
+            }) else {
                 return (0.0, None);
             };
             // `getLocalActiveGenotyper(ref)`: the activity engine of the locus's ploidy.

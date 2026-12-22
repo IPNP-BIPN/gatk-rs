@@ -442,23 +442,30 @@ fn a_pileup_of_no_interval_is_empty() {
 }
 
 /// The shards of the Spark walkers are compared with the contig of each read, which an unmapped one
-/// does not have. Measured in `PileupSpark`; the other two are from the source.
+/// does not have, and `--shuffle` finds none for it. SAM text loses it to the intervals, which a
+/// caller always has.
 #[test]
 fn an_unmapped_read_stops_the_sharding() {
     let read = "b\t4\tchr1\t120\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
     let sam = matching(100, "10M", 10, "RG:Z:g1") + read;
-    let args = "-I {in} -R {ref} -O {out} --disable-tool-default-read-filters true";
-    for tool in [
-        "PileupSpark",
-        "CollectAllelicCountsSpark -L chr1:1-600",
-        "HaplotypeCallerSpark",
+    let inserted = read.replace("b\t4\tchr1\t120\t0\t*", "c\t0\tchr1\t120\t60\t10I");
+    let args = "-I {in} -R {ref} -O {vcf} --disable-tool-default-read-filters true";
+    let refusal =
+        "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+    for (tool, text) in [
+        ("PileupSpark", 3),
+        ("CollectAllelicCountsSpark -L chr1:1-600", 0),
+        ("HaplotypeCallerSpark", 0),
     ] {
         let args: Vec<_> = tool.split(' ').chain(args.split(' ')).collect();
         let (status, stderr, _) = run_bam("sharded", &sam, |_| {}, &args);
         assert_eq!(status, 3, "{tool}: {stderr}");
-        let refusal =
-            "Can't do comparison because Locatables' contigs not found in sequence dictionary";
         assert!(stderr.contains(refusal), "{tool}: {stderr}");
+        let shuffled = [&args[..], &["--shuffle", "true"]].concat();
+        let (status, stderr, _) = run_bam("sharded", &(sam.clone() + &inserted), |_| {}, &shuffled);
+        assert_eq!(status, 0, "{tool}: {stderr}");
+        let (status, stderr, _) = run("sharded", &sam, &args);
+        assert_eq!(status, text, "{tool}: {stderr}");
     }
 }
 
@@ -501,6 +508,209 @@ fn sam_text_is_read_whole_under_an_interval() {
         let reads = printed.lines().filter(|line| !line.starts_with('@'));
         let names: Vec<_> = reads.map(|line| &line[..1]).collect();
         assert_eq!(names, expected, "{intervals:?}");
+    }
+}
+
+/// A header of chr1 and chr2 with a read of this length on each, or on chr1 alone.
+fn on_two_contigs(length: usize, chr2: bool) -> String {
+    let sam = matching(100, &format!("{length}M"), length, "RG:Z:g1");
+    let sam = sam.replace("@RG", "@SQ\tSN:chr2\tLN:600\n@RG");
+    let read = sam
+        .lines()
+        .last()
+        .expect("a read")
+        .replace("a\t0\tchr1", "b\t0\tchr2");
+    if chr2 {
+        sam + &read + "\n"
+    } else {
+        sam
+    }
+}
+
+/// Intervals and shards are the reference's, and a contig that the reads' header lacks, or that
+/// only it has, is met by a refusal of Disq's, of the sharder or of a task, or by none. SAM text is
+/// asked for no contig: it has no index.
+#[test]
+fn a_contig_one_side_lacks_is_refused_where_it_is_looked_up() {
+    let narrow = matching(100, "10M", 10, "RG:Z:g1");
+    let (one, both) = (on_two_contigs(10, false), on_two_contigs(10, true));
+    let unread = "Contig chr2 not present in reads sequence dictionary";
+    let unsharded = "Can't do comparison because Locatables' contigs not found in sequence \
+                     dictionary";
+    let unknown = "UserException$MissingContigInSequenceDictionary: Contig chr2 not present in \
+                   the sequence dictionary [chr1]";
+    let call = "HaplotypeCallerSpark -O {vcf}";
+    let pipeline = "ReadsPipelineSpark -O {vcf} --known-sites {sites}";
+    let recalibrate = "BaseRecalibratorSpark -O {out} --known-sites {sites}";
+    for (tool, more, sam, bam, expected, refusal) in [
+        (call, "-R {ref}", &both, true, 0, ""),
+        (call, "-R {wide}", &narrow, true, 3, unread),
+        (call, "-R {wide}", &narrow, false, 3, unsharded),
+        (call, "-R {wide} -XL chr2", &narrow, true, 0, ""),
+        (pipeline, "-R {ref}", &one, true, 0, ""),
+        (pipeline, "-R {ref}", &both, true, 3, unknown),
+        (pipeline, "-R {wide}", &narrow, true, 3, unsharded),
+        (pipeline, "-R {wide} -L chr2", &narrow, true, 3, unread),
+        (pipeline, "-R {wide} -XL chr2", &narrow, true, 0, ""),
+        (recalibrate, "-R {ref}", &both, true, 3, unknown),
+        (recalibrate, "-R {wide} -L chr2", &narrow, true, 3, unread),
+        (
+            "PrintReadsSpark -O {bam}",
+            "-R {wide} -L chr2",
+            &narrow,
+            true,
+            3,
+            unread,
+        ),
+        (
+            "PrintReadsSpark -O {bam}",
+            "-R {wide} -L chr2",
+            &narrow,
+            false,
+            0,
+            "",
+        ),
+        (
+            "PileupSpark -O {out}",
+            "-R {ref}",
+            &both,
+            true,
+            3,
+            unsharded,
+        ),
+        ("PileupSpark -O {out}", "-R {wide}", &narrow, true, 0, ""),
+        (
+            "CollectAllelicCountsSpark -O {out}",
+            "-R {wide} -L chr1:99-101 -L chr2:1-2",
+            &narrow,
+            false,
+            3,
+            unsharded,
+        ),
+    ] {
+        let args: Vec<_> = tool
+            .split(' ')
+            .chain(["-I", "{in}"])
+            .chain(more.split(' '))
+            .collect();
+        let (status, stderr, _) = if bam {
+            run_bam("contigs", sam, |_| {}, &args)
+        } else {
+            run("contigs", sam, &args)
+        };
+        assert_eq!(status, expected, "{args:?}: {stderr}");
+        assert!(stderr.contains(refusal), "{args:?}: {stderr}");
+    }
+}
+
+/// The sharder lets go of the shards before a read, in the reference's order, so where the reads
+/// come in another the contig that comes back to is lost. `--shuffle` loses none, and leaves the
+/// shards in the order of their hashes. The table of counts is sorted by the reads' own dictionary.
+#[test]
+fn reads_that_come_after_their_shards_are_lost() {
+    let pileup = "PileupSpark -I {in} -O {out} -R";
+    let counts = "CollectAllelicCountsSpark -I {in} -O {out} -L chr1:100-109 -L chr2:100-109 -R";
+    for (command, reference, covered) in [
+        (pileup, "{wide}", &["chr1", "chr2"][..]),
+        (pileup, "{turned}", &["chr1"]),
+        (pileup, "{turned} --shuffle", &["chr1", "chr2"]),
+        (counts, "{wide}", &["chr1", "chr2"]),
+        (counts, "{turned}", &["chr1"]),
+        (counts, "{turned} --shuffle", &["chr1", "chr2"]),
+    ] {
+        let args: Vec<_> = command.split(' ').chain(reference.split(' ')).collect();
+        let (status, stderr, output) = run_bam("turned", &on_two_contigs(10, true), |_| {}, &args);
+        assert_eq!(status, 0, "{args:?}: {stderr}");
+        let rows: Vec<Vec<_>> = (output.lines())
+            .filter(|line| line.starts_with("chr"))
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        let mut contigs: Vec<_> = rows.iter().map(|row| row[0]).collect();
+        contigs.dedup();
+        if command == counts {
+            assert_eq!(contigs, ["chr1", "chr2"], "{args:?}");
+        }
+        let mut seen: Vec<_> = (rows.iter())
+            .filter(|row| command == pileup || row[2..4] != ["0", "0"])
+            .map(|row| row[0])
+            .collect();
+        seen.sort_unstable();
+        let expected: Vec<_> = covered.iter().flat_map(|contig| [*contig; 10]).collect();
+        assert_eq!(seen, expected, "{args:?}: {output}");
+    }
+}
+
+/// The caller loses the same reads, and still writes the blocks of their contig, but for `--strict`,
+/// which goes over the reads' own contigs. The depth of a block is the median of its places', and
+/// here a contig is one block, so its read has to cover most of it.
+#[test]
+fn a_caller_goes_over_the_references_contigs() {
+    let args = "HaplotypeCallerSpark -I {in} -R {turned} -O {vcf} -ERC GVCF --strict";
+    for (strict, expected) in [
+        ("false", [("chr2", 0), ("chr1", 1)]),
+        ("true", [("chr1", 1), ("chr2", 1)]),
+    ] {
+        let args: Vec<_> = args.split(' ').chain([strict]).collect();
+        let (status, stderr, output) = run_bam("called", &on_two_contigs(400, true), |_| {}, &args);
+        assert_eq!(status, 0, "{strict}: {stderr}");
+        let mut depths: Vec<(&str, i32)> = Vec::new();
+        for line in output.lines().filter(|line| line.starts_with("chr")) {
+            let contig = line.split('\t').next().expect("a contig");
+            let depth = line.rsplit(':').nth(3).expect("GT:DP:GQ:MIN_DP:PL");
+            let depth = depth.parse().expect("a depth");
+            match depths.last_mut() {
+                Some((last, deepest)) if *last == contig => *deepest = (*deepest).max(depth),
+                _ => depths.push((contig, depth)),
+            }
+        }
+        assert_eq!(depths, expected, "{strict}: {output}");
+    }
+}
+
+/// The size of the shards is looked at as they are cut, the GQ bands and the name of the VCF as it
+/// is about to be written, once the pipeline has written its reads.
+#[test]
+fn what_no_shard_and_no_vcf_can_be_made_of_is_refused() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let name = "Path does not end in VCF extension, and format not specified.";
+    let size = "shardSize must be >= 1";
+    for (args, refusal, written) in [
+        ("HaplotypeCallerSpark -O {out}", name, false),
+        (
+            "HaplotypeCallerSpark -O {out} -ERC GVCF -GQB 20 -GQB 10",
+            "The list of GQ partitions is out of order. Previous value is 20 but the next is 10.",
+            false,
+        ),
+        (
+            "ReadsPipelineSpark -O {out} --known-sites {sites} --output-bam {bam}",
+            name,
+            true,
+        ),
+        (
+            "HaplotypeCallerSpark -O {vcf} --read-shard-size 0",
+            size,
+            false,
+        ),
+        (
+            "HaplotypeCallerSpark -O {vcf} --read-shard-padding -1",
+            "shardPadding must be >= 0",
+            false,
+        ),
+        ("PileupSpark -O {vcf} --read-shard-size 0", size, false),
+        (
+            "CollectAllelicCountsSpark -O {vcf} -L chr1 --read-shard-size 0",
+            size,
+            false,
+        ),
+    ] {
+        let args: Vec<_> = (args.split(' '))
+            .chain(["-I", "{in}", "-R", "{ref}"])
+            .collect();
+        let (status, stderr, output) = run("refused", &sam, &args);
+        assert_eq!(status, 3, "{args:?}: {stderr}");
+        let refusal = format!("java.lang.IllegalArgumentException: {refusal}");
+        assert!(stderr.contains(&refusal), "{args:?}: {stderr}");
+        assert_eq!(!output.is_empty(), written, "{args:?}: {output}");
     }
 }
 
@@ -701,6 +911,7 @@ fn a_read_without_qualities_is_refused_where_one_is_asked_for() {
         (status, stderr)
     };
     let written = &["-R", "{ref}", "-O", "{out}"][..];
+    let called = &["-R", "{ref}", "-O", "{vcf}"][..];
     let loci = &["-L", "chr1:1-600"][..];
     for (tool, more, refusal) in [
         ("PileupSpark", &[][..], first),
@@ -721,7 +932,12 @@ fn a_read_without_qualities_is_refused_where_one_is_asked_for() {
         ("ClipReads", &["-QT", "10"], last),
     ] {
         for qualities in [&[][..], &[0xff, 30, 30, 30, 30, 30, 30, 30, 30, 30]] {
-            let (status, stderr) = run(&[&[tool][..], written, more].concat(), &sam, qualities);
+            let output = if tool.starts_with("HaplotypeCaller") {
+                called
+            } else {
+                written
+            };
+            let (status, stderr) = run(&[&[tool][..], output, more].concat(), &sam, qualities);
             assert_eq!(status, 3, "{tool} {qualities:?}: {stderr}");
             assert!(stderr.contains(refusal), "{tool} {qualities:?}: {stderr}");
         }
