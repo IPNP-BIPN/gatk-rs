@@ -268,3 +268,32 @@ bqsr-spark-sites-ahead|BaseRecalibratorSpark -I inputs/bqsr.sam -R inputs/r.fast
 bqsr-spark-past-contig-end|BaseRecalibratorSpark -I inputs/past.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
 bqsr-spark-oq-short|BaseRecalibratorSpark -I inputs/oq_short.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
 bqsr-spark-no-platform|BaseRecalibratorSpark -I inputs/nopl.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+invalid-lenient|PrintReads -I inputs/invalid.bam -VS LENIENT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-strict|PrintReads -I inputs/invalid.bam -VS STRICT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-cram-lenient|PrintReads -I inputs/invalid.cram -R inputs/r.fasta -VS LENIENT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-cram-strict|PrintReads -I inputs/invalid.cram -R inputs/r.fasta -VS STRICT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-text-lenient|PrintReads -I inputs/invalid.sam -VS LENIENT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-text-strict|PrintReads -I inputs/invalid.sam -VS STRICT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-cigar-lenient|PrintReads -I inputs/invalid_cigar.bam -VS LENIENT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-cigar-strict|PrintReads -I inputs/invalid_cigar.bam -VS STRICT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-cigar-text-strict|PrintReads -I inputs/invalid_cigar.sam -VS STRICT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-group-lenient|PrintReads -I inputs/invalid_group.bam -VS LENIENT --disable-tool-default-read-filters true -O {out}/o.sam
+invalid-two-lenient|PrintReads -I inputs/invalid_few.bam -I inputs/invalid_cigar.sam -VS LENIENT -O {out}/o.sam
+invalid-count-lenient|CountReads -I inputs/invalid.bam -VS LENIENT
+invalid-count-cram-lenient|CountReads -I inputs/invalid.cram -R inputs/r.fasta -VS LENIENT
+invalid-unmark-lenient|UnmarkDuplicates -I inputs/invalid_few.bam -VS LENIENT -O {out}/o.bam
+invalid-index-lenient|BuildBamIndex -I inputs/invalid.bam --VALIDATION_STRINGENCY LENIENT -O {out}/o.bai
+invalid-index|BuildBamIndex -I inputs/invalid_few.bam -O {out}/o.bai
+invalid-tags|SetNmMdAndUqTags -I inputs/invalid_few.bam -R inputs/r.fasta -O {out}/o.sam
+invalid-tags-lenient|SetNmMdAndUqTags -I inputs/invalid_few.bam -R inputs/r.fasta --VALIDATION_STRINGENCY LENIENT -O {out}/o.sam
+invalid-gather|GatherBamFiles -I inputs/invalid_few.sam -O {out}/o.sam
+invalid-gather-lenient|GatherBamFiles -I inputs/invalid_few.sam -I inputs/invalid_cigar.bam --VALIDATION_STRINGENCY LENIENT -O {out}/o.sam
+invalid-gather-copied|GatherBamFiles -I inputs/invalid_few.bam -I inputs/invalid_cigar.bam -O {out}/o.bam
+invalid-spark-lenient|PrintReadsSpark -I inputs/invalid_few.bam -VS LENIENT -O {out}/o.sam
+invalid-spark-strict|PrintReadsSpark -I inputs/invalid_few.bam -VS STRICT -O {out}/o.sam
+picard-tags-cram|SetNmMdAndUqTags -I inputs/ten.cram -R inputs/r.fasta -O {out}/o.sam
+picard-tags-to-cram|SetNmMdAndUqTags -I inputs/ten.cram -R inputs/r.fasta -O {out}/o.cram
+picard-tags-from-cram|PrintReads -I read-inputs/picard-tags-to-cram/o.cram -R inputs/r.fasta -O {out}/o.sam
+picard-gather-cram|GatherBamFiles -I inputs/ten.cram -I inputs/ten.cram -R inputs/r.fasta -O {out}/o.bam
+picard-gather-cram-no-reference|GatherBamFiles -I inputs/ten.cram -O {out}/o.sam
+picard-gather-out-of-order|GatherBamFiles -I inputs/ties.sam -I inputs/ties.sam -O {out}/o.sam
