@@ -19159,11 +19159,15 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
             .collect()
     });
     let mut source = ReferenceBases(&mut reference);
-    let mut walker = combine::Walker::new(
+    let break_bands = number_or(parser, "break-bands-at-multiples-of", 0) as i64;
+    let closing = combine::Closing {
         merger,
+        base_pair_resolution: flag(parser, "convert-to-base-pair-resolution") || break_bands == 1,
+    };
+    let mut walker = combine::Walker::new(
         combine::Arguments {
-            base_pair_resolution: flag(parser, "convert-to-base-pair-resolution"),
-            break_bands_at_multiples_of: number_or(parser, "break-bands-at-multiples-of", 0) as i64,
+            base_pair_resolution: closing.base_pair_resolution,
+            break_bands_at_multiples_of: break_bands,
             call_genotypes: flag(parser, "call-genotypes"),
             ignore_variants_starting_outside_interval: flag(
                 parser,
@@ -19184,34 +19188,64 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
             Thrown::non_user(java_class_name(&class), message)
         }
     };
-    if let Some(readers) = readers.take() {
-        let records = driving
-            .stream(readers, intervals.as_deref())
-            .ok_or_else(streamed_run_restart)?;
-        return combine_gvcfs_streamed(parser, &output, header, &driving, records, walker, &keep);
-    }
-    let (order, failure) = driving.merged(intervals.as_deref())?;
-    for (input, record) in order {
-        walker
-            .accept(combine::Sourced {
-                record: record.clone(),
-                source: driving.inputs[input].input.name().to_string(),
-            })
-            .map_err(|_| driving.apply_failure(input, record))?;
-    }
-    if let Some(thrown) = failure {
-        return Err(thrown);
-    }
-    walker.finish().map_err(failed)?;
-    if walker.cut_blocks {
+    let warn_of_cut_blocks = || {
         eprintln!(
             "WARN  CombineGVCFs - You have asked for an interval that cuts in the middle of one or \
              more gVCF blocks. Please note that this will cause you to lose records that don't end \
              within your interval."
         );
+    };
+    if let Some(readers) = readers.take() {
+        apply_sites_only(parser, &mut header, &mut []);
+        return walk_streamed(
+            &driving,
+            readers,
+            intervals.as_deref(),
+            RecordSink::open(parser, &output, &header),
+            &keep,
+            |site| closing.merge(&site).ok(),
+            |record, sites| {
+                let Some((input, record)) = record else {
+                    walker.finish().ok()?;
+                    if walker.cut_blocks {
+                        warn_of_cut_blocks();
+                    }
+                    sites.append(&mut walker.sites);
+                    return Some(());
+                };
+                let source = driving.inputs[input].input.name().to_string();
+                walker.accept(combine::Sourced { record, source }).ok()?;
+                sites.append(&mut walker.sites);
+                Some(())
+            },
+        )
+        .unwrap_or_else(|| Err(streamed_run_restart()));
+    }
+    let (order, failure) = driving.merged(intervals.as_deref())?;
+    let mut written = Vec::new();
+    // The sites a record closed are merged before the walk's own refusal of it is thrown.
+    let mut merged = |walker: &mut combine::Walker, accepted: Result<(), combine::Failure>| {
+        for site in walker.sites.drain(..) {
+            written.push(closing.merge(&site)?);
+        }
+        accepted
+    };
+    for (input, record) in order {
+        let accepted = walker.accept(combine::Sourced {
+            record: record.clone(),
+            source: driving.inputs[input].input.name().to_string(),
+        });
+        merged(&mut walker, accepted).map_err(|_| driving.apply_failure(input, record))?;
+    }
+    if let Some(thrown) = failure {
+        return Err(thrown);
+    }
+    let finished = walker.finish();
+    merged(&mut walker, finished).map_err(failed)?;
+    if walker.cut_blocks {
+        warn_of_cut_blocks();
     }
 
-    let mut written = std::mem::take(&mut walker.written);
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
@@ -19219,49 +19253,102 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
     Ok(None)
 }
 
-/// [`combine_gvcfs_run`]'s traversal over `records`, `multi_variant`'s streamed merge: each
-/// merged record handed to the walker as it is read, and what the walker finishes written at once.
-/// Anything that stops it abandons the output and asks for the whole run again.
-fn combine_gvcfs_streamed(
-    parser: &Parser,
-    output: &str,
-    mut header: htsjdk_vcf::header::VcfHeader,
+/// A multi-variant walker's traversal over its inputs as they are read, its output written as it
+/// goes. The threads decode the records and make, filter and encode the output's (`made`, of each
+/// `S`); `walk` between them, on the calling thread, is handed the records in order with the
+/// number of their input, and a `None` after the last, and leaves what it found in the list.
+/// `None`, the output abandoned, when anything stops it.
+fn walk_streamed<S: Send>(
     driving: &multi_variant::DrivingVariants,
-    records: impl Iterator<
-        Item = Result<
-            (usize, htsjdk_vcf::variant::VariantContext),
-            gatk_tools::multi_variant::MergeStop<crate::vcf_stream::Failure>,
-        >,
-    >,
-    mut walker: gatk_tools::combine_gvcfs::Walker,
-    keep: &dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool,
-) -> Outcome {
-    apply_sites_only(parser, &mut header, &mut []);
-    let mut sink = RecordSink::open(parser, output, &header);
-    for item in records {
-        let accepted = item.ok().is_some_and(|(input, record)| {
-            walker
-                .accept(gatk_tools::combine_gvcfs::Sourced {
-                    record,
-                    source: driving.inputs[input].input.name().to_string(),
-                })
-                .is_ok()
-        });
-        if !accepted || !sink.write(&mut walker.written, keep) {
-            return sink.restart();
+    readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    mut sink: RecordSink,
+    keep: &VariantOutputFilter,
+    made: impl Fn(S) -> Option<htsjdk_vcf::variant::VariantContext> + Sync,
+    mut walk: impl FnMut(
+        Option<(usize, htsjdk_vcf::variant::VariantContext)>,
+        &mut Vec<S>,
+    ) -> Option<()>,
+) -> Option<Outcome> {
+    use crate::vcf_stream::{decode_piece, decoded_ahead, Failure, Pieces, Traversal};
+    use gatk_tools::in_order::{threads, with_pool, write_behind};
+    enum Job<S> {
+        Decode(usize, String, Option<Traversal>),
+        Make(Vec<S>),
+    }
+    enum Answer {
+        Decoded(Result<Vec<htsjdk_vcf::variant::VariantContext>, Failure>),
+        /// The records' lines, unless one is refused.
+        Made(Option<String>),
+    }
+    let files: Vec<_> = driving.inputs.iter().map(|input| &input.file).collect();
+    let (encoder, sites_only) = (&sink.encoder, sink.sites_only);
+    let encoded = |found: Vec<S>| -> Option<String> {
+        let mut lines = String::new();
+        for one in found {
+            let mut record = made(one)?;
+            if !keep(&record) {
+                continue;
+            }
+            if sites_only {
+                record.genotypes = Vec::new().into();
+            }
+            encoder.encode_into(&record, &mut lines).ok()?;
+            lines.push('\n');
         }
-    }
-    if walker.finish().is_err() || !sink.write(&mut walker.written, keep) {
-        return sink.restart();
-    }
-    if walker.cut_blocks {
-        eprintln!(
-            "WARN  CombineGVCFs - You have asked for an interval that cuts in the middle of one or \
-             more gVCF blocks. Please note that this will cause you to lose records that don't end \
-             within your interval."
-        );
-    }
-    sink.finish()
+        Some(lines)
+    };
+    let work = |job: Job<S>| match job {
+        Job::Decode(input, piece, traversal) => {
+            Answer::Decoded(decode_piece(&piece, files[input], traversal))
+        }
+        Job::Make(found) => Answer::Made(encoded(found)),
+    };
+    let threads = threads();
+    // Enough of each for every thread to have the next job; more inputs keep fewer pieces each.
+    let most = 2 * threads;
+    let ahead = most.div_ceil(files.len().max(1));
+    let out = sink.out.as_mut().expect("an unfinished file");
+    let write = |lines: String| {
+        for line in lines.split_inclusive('\n') {
+            out.write_line(line);
+        }
+    };
+    with_pool(threads, work, |pool| {
+        write_behind(write, |write| -> Option<()> {
+            let records = driving.stream_by(readers, intervals, |input, lines, traversal| {
+                let through = traversal.clone();
+                decoded_ahead(
+                    Pieces::new(lines, traversal, 1 << 16),
+                    ahead,
+                    move |piece| pool.put(Job::Decode(input, piece, through.clone())),
+                    move |ticket| match pool.take(ticket) {
+                        Answer::Decoded(records) => records,
+                        Answer::Made(_) => unreachable!("a piece's ticket"),
+                    },
+                )
+            })?;
+            let mut asked = std::collections::VecDeque::new();
+            let mut finish = |ticket| match pool.take(ticket) {
+                Answer::Made(lines) => lines.map(&mut *write),
+                Answer::Decoded(_) => unreachable!("the output's ticket"),
+            };
+            let mut found = Vec::new();
+            for record in records {
+                walk(Some(record.ok()?), &mut found)?;
+                if found.len() >= 128 {
+                    asked.push_back(pool.put(Job::Make(std::mem::take(&mut found))));
+                    if asked.len() > most {
+                        asked.pop_front().map_or(Some(()), &mut finish)?;
+                    }
+                }
+            }
+            walk(None, &mut found)?;
+            asked.push_back(pool.put(Job::Make(found)));
+            asked.into_iter().try_for_each(finish)
+        })
+    })?;
+    Some(sink.finish())
 }
 
 /// `Utils.getRandomGenerator()`: ONE generator for the whole process, as the JVM's static one is.
@@ -19603,32 +19690,28 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
     );
 
     if let Some(readers) = readers.take() {
-        let records = driving
-            .stream(readers, intervals.as_deref())
-            .ok_or_else(streamed_run_restart)?;
         apply_sites_only(parser, &mut header, &mut []);
-        let mut sink = RecordSink::open(parser, &output, &header);
         let mut source = ReferenceBases(&mut reference);
-        let drain = |written: &mut Vec<htsjdk_vcf::variant::VariantContext>,
-                     sink: &mut RecordSink|
-         -> bool {
-            for record in written.iter() {
+        return walk_streamed(
+            &driving,
+            readers,
+            intervals.as_deref(),
+            RecordSink::open(parser, &output, &header),
+            &keep,
+            |record: htsjdk_vcf::variant::VariantContext| {
                 record.genotypes.decode();
-            }
-            sink.write(written, &keep)
-        };
-        for item in records {
-            let applied = item
-                .ok()
-                .is_some_and(|(_, record)| reblocker.apply(record, &mut source).is_ok());
-            if !applied || !drain(&mut reblocker.writer.written, &mut sink) {
-                return sink.restart();
-            }
-        }
-        if reblocker.writer.close().is_err() || !drain(&mut reblocker.writer.written, &mut sink) {
-            return sink.restart();
-        }
-        return sink.finish();
+                Some(record)
+            },
+            |record, written| {
+                match record {
+                    Some((_, record)) => reblocker.apply(record, &mut source).ok()?,
+                    None => reblocker.writer.close().ok()?,
+                }
+                written.append(&mut reblocker.writer.written);
+                Some(())
+            },
+        )
+        .unwrap_or_else(|| Err(streamed_run_restart()));
     }
     let (order, merge_failure) = driving.merged(intervals.as_deref())?;
     let mut source = ReferenceBases(&mut reference);
@@ -21731,7 +21814,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
                 }
             };
             let mut unread = None;
-            let mut pieces = crate::vcf_stream::Pieces::new(lines, traversal.clone());
+            let mut pieces = crate::vcf_stream::Pieces::new(lines, traversal.clone(), 1 << 18);
             let pieces = std::iter::from_fn(|| match pieces.next()? {
                 Ok(piece) => Some(piece),
                 Err(failure) => {
@@ -22150,7 +22233,7 @@ fn remove_nearby_indels_streamed(
 
 /// The predicate `--variant-output-filtering` builds, which every emitted record passes through.
 pub(crate) type VariantOutputFilter<'a> =
-    Box<dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool + 'a>;
+    Box<dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool + Sync + 'a>;
 
 /// `--variant-output-filtering`, which WRAPS the VCF writer rather than the traversal.
 ///

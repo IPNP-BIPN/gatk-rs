@@ -184,16 +184,36 @@ impl<J, R> Board<J, R> {
     }
 }
 
-/// `work` over `jobs` on `threads` threads, each answer handed to `finish` in the jobs' order on the
-/// calling thread, which also asks for the jobs, a few more than the threads are at.
-pub fn each_in_order<J: Send, R: Send, E>(
+/// Threads that work the jobs put to them, each answer taken when it is wanted.
+pub struct Pool<'p, J, R> {
+    board: &'p Board<J, R>,
+    alone: Option<&'p dyn Fn(J) -> R>,
+    put: std::cell::Cell<usize>,
+}
+
+/// A job put to a [`Pool`].
+pub struct Ticket(usize);
+
+impl<J, R> Pool<'_, J, R> {
+    pub fn put(&self, job: J) -> Ticket {
+        let number = self.put.replace(self.put.get() + 1);
+        self.board.put(number, job);
+        Ticket(number)
+    }
+
+    pub fn take(&self, ticket: Ticket) -> R {
+        self.board.take([Some(ticket.0), None], self.alone)
+    }
+}
+
+/// `body` with a pool of `threads` threads doing `work`; with one or none, the calling thread does
+/// it when an answer is wanted.
+pub fn with_pool<J: Send, R: Send, O>(
     threads: usize,
-    jobs: impl IntoIterator<Item = J>,
     work: impl Fn(J) -> R + Sync,
-    mut finish: impl FnMut(R) -> Result<(), E>,
-) -> Result<(), E> {
+    body: impl FnOnce(&Pool<'_, J, R>) -> O,
+) -> O {
     let alone: Option<&dyn Fn(J) -> R> = if threads <= 1 { Some(&work) } else { None };
-    let most = if threads <= 1 { 1 } else { 2 * threads };
     let board = Board::new();
     std::thread::scope(|scope| {
         let _stop = StopOnDrop(&board);
@@ -202,19 +222,35 @@ pub fn each_in_order<J: Send, R: Send, E>(
                 scope.spawn(|| board.serve(&work));
             }
         }
+        body(&Pool {
+            board: &board,
+            alone,
+            put: std::cell::Cell::new(0),
+        })
+    })
+}
+
+/// `work` over `jobs` on `threads` threads, each answer handed to `finish` in the jobs' order on the
+/// calling thread, which also asks for the jobs, a few more than the threads are at.
+pub fn each_in_order<J: Send, R: Send, E>(
+    threads: usize,
+    jobs: impl IntoIterator<Item = J>,
+    work: impl Fn(J) -> R + Sync,
+    mut finish: impl FnMut(R) -> Result<(), E>,
+) -> Result<(), E> {
+    let most = if threads <= 1 { 1 } else { 2 * threads };
+    with_pool(threads, work, |pool| {
         let mut jobs = jobs.into_iter().fuse();
-        let (mut put, mut taken) = (0, 0);
+        let mut asked = VecDeque::new();
         loop {
-            while put - taken < most {
+            while asked.len() < most {
                 let Some(job) = jobs.next() else { break };
-                board.put(put, job);
-                put += 1;
+                asked.push_back(pool.put(job));
             }
-            if taken == put {
+            let Some(next) = asked.pop_front() else {
                 return Ok(());
-            }
-            finish(board.take([Some(taken), None], alone))?;
-            taken += 1;
+            };
+            finish(pool.take(next))?;
         }
     })
 }

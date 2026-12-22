@@ -320,26 +320,64 @@ fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     Some((contig, start, stop))
 }
 
-/// A file's record lines in pieces, each for [`Records`] of its own on any thread. One a traversal
-/// is over is the last.
+/// A file's record lines in pieces of some `size` bytes, each for [`Records`] of its own on any
+/// thread. One a traversal is over is the last.
 pub struct Pieces {
     reader: LineReader,
     traversal: Option<Traversal>,
+    size: usize,
     over: bool,
 }
 
-/// The bytes of a piece: a few milliseconds of a tool's work.
-const PIECE: usize = 1 << 20;
-
 impl Pieces {
     /// `traversal` is that of the pieces' records.
-    pub fn new(reader: LineReader, traversal: Option<Traversal>) -> Self {
+    pub fn new(reader: LineReader, traversal: Option<Traversal>, size: usize) -> Self {
         Pieces {
             reader,
             traversal,
+            size,
             over: false,
         }
     }
+}
+
+/// The records of `piece`, one of a file's whose header `file` holds.
+pub fn decode_piece(
+    piece: &str,
+    file: &VcfFile,
+    traversal: Option<Traversal>,
+) -> Result<Vec<VariantContext>, Failure> {
+    Records::new(Body::Text(piece.lines()), file, 0)
+        .through(traversal)
+        .collect()
+}
+
+/// The records of `pieces`, `ahead` of them being decoded while one is read: `put` hands a piece
+/// over and `take` waits for its records.
+pub fn decoded_ahead<T>(
+    mut pieces: Pieces,
+    ahead: usize,
+    put: impl Fn(String) -> T,
+    take: impl Fn(T) -> Result<Vec<VariantContext>, Failure>,
+) -> impl Iterator<Item = Result<VariantContext, Failure>> {
+    let mut asked = VecDeque::new();
+    let mut records = Vec::new().into_iter();
+    std::iter::from_fn(move || loop {
+        if let Some(record) = records.next() {
+            return Some(Ok(record));
+        }
+        while asked.len() <= ahead {
+            match pieces.next() {
+                Some(Ok(piece)) => asked.push_back(put(piece)),
+                Some(Err(failure)) => return Some(Err(failure)),
+                None => break,
+            }
+        }
+        match take(asked.pop_front()?) {
+            Ok(decoded) => records = decoded.into_iter(),
+            Err(failure) => return Some(Err(failure)),
+        }
+    })
 }
 
 impl Iterator for Pieces {
@@ -349,7 +387,7 @@ impl Iterator for Pieces {
         if self.over {
             return None;
         }
-        let piece = match self.reader.next_lines(PIECE) {
+        let piece = match self.reader.next_lines(self.size) {
             Ok(piece) if piece.is_empty() => return None,
             Ok(piece) => piece,
             Err(error) => return Some(Err(Failure::Read(error))),

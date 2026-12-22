@@ -390,14 +390,45 @@ impl DrivingVariants {
                 >,
             > + 'a,
     > {
+        use crate::vcf_stream::{Body, Records};
+        let header_lines: Vec<usize> = readers.iter().map(|(_, lines)| *lines).collect();
+        self.stream_by(readers, intervals, move |input, lines, traversal| {
+            let file = &self.inputs[input].file;
+            Records::new(Body::Stream(lines), file, header_lines[input]).through(traversal)
+        })
+    }
+
+    /// [`stream`](Self::stream) with each input's records made by `records` of its number, the
+    /// lines past its header and the traversal they go through.
+    pub fn stream_by<'a, I>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+        records: impl Fn(
+            usize,
+            crate::vcf_stream::LineReader,
+            Option<crate::vcf_stream::Traversal>,
+        ) -> I,
+    ) -> Option<
+        impl Iterator<
+                Item = Result<
+                    (usize, VariantContext),
+                    engine::MergeStop<crate::vcf_stream::Failure>,
+                >,
+            > + 'a,
+    >
+    where
+        I: Iterator<Item = Result<VariantContext, crate::vcf_stream::Failure>> + 'a,
+    {
         let contigs = self.merged.contigs();
         let inputs: Vec<_> = readers
             .into_iter()
-            .zip(&self.inputs)
-            .map(|(lines, driving)| {
+            .enumerate()
+            .map(|(input, (lines, _))| {
                 let contigs = contigs.clone();
-                let records = reached_records(&driving.path, lines, &driving.file, intervals)?;
-                Some(records.map(move |record| {
+                let lines = reached_lines(&self.inputs[input].path, lines, intervals)?;
+                let traversal = crate::vcf_stream::Traversal::of(intervals)?;
+                Some(records(input, lines, traversal).map(move |record| {
                     record.map(|record| {
                         (
                             engine::key_of(&contigs, &record.contig, record.start),

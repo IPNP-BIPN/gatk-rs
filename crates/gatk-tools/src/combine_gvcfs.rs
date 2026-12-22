@@ -47,7 +47,7 @@ use crate::reference_confidence_merger::{
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// What the tool's own arguments and its walker's say.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,9 +162,28 @@ fn samples_of(vc: &VariantContext) -> impl Iterator<Item = &str> {
     vc.genotypes.iter().map(|g| g.sample_name.as_str())
 }
 
+/// Records stopped at one place, which [`Closing::merge`] makes one record.
+pub struct Site {
+    records: Vec<Arc<VariantContext>>,
+    position: i64,
+    kind: SiteKind,
+}
+
+enum SiteKind {
+    /// The merger's, over this reference base.
+    Variant { base: u8 },
+    /// `referenceBlockMerge`'s, from `start`: right after the last site when it has the base there.
+    Block { start: i64, base: Option<u8> },
+}
+
+/// What turns the walk's sites into records, each on its own.
+pub struct Closing<'a> {
+    pub merger: Merger<'a>,
+    pub base_pair_resolution: bool,
+}
+
 /// The walk, fed one record at a time in the merged order.
-pub struct Walker<'a, 'r> {
-    merger: Merger<'a>,
+pub struct Walker<'r> {
     arguments: Arguments,
     reference: &'r mut dyn Reference,
     /// The dictionary's contig order, which `IntervalUtils.isAfter` compares by.
@@ -178,34 +197,31 @@ pub struct Walker<'a, 'r> {
     last_current_start: i64,
 
     // `CombineGVCFs`.
-    overlapping: Vec<Rc<VariantContext>>,
+    overlapping: Vec<Arc<VariantContext>>,
     /// The samples of the overlapping records.
     samples: HashSet<String>,
     previous: Option<(String, i64)>,
     reference_after_previous: u8,
     stored: Option<Context>,
 
-    /// What has been written, in order.
-    pub written: Vec<VariantContext>,
-    pub notes: MergeNotes,
+    /// The sites met since the caller took the last ones, in order. When [`Self::accept`] or
+    /// [`Self::finish`] fails, what the reference throws first may be the merge of one of them.
+    pub sites: Vec<Site>,
     /// Whether `onTraversalSuccess` found state left over and warned about it.
     pub cut_blocks: bool,
 }
 
-impl<'a, 'r> Walker<'a, 'r> {
+impl<'r> Walker<'r> {
     pub fn new(
-        merger: Merger<'a>,
         mut arguments: Arguments,
         reference: &'r mut dyn Reference,
         contigs: Vec<String>,
         intervals: Option<Vec<(String, i64, i64)>>,
     ) -> Self {
-        if arguments.break_bands_at_multiples_of == 1 || arguments.base_pair_resolution {
-            arguments.base_pair_resolution = true;
+        if arguments.base_pair_resolution {
             arguments.break_bands_at_multiples_of = 1;
         }
         Walker {
-            merger,
             arguments,
             reference,
             contigs,
@@ -218,8 +234,7 @@ impl<'a, 'r> Walker<'a, 'r> {
             previous: None,
             reference_after_previous: 0,
             stored: None,
-            written: Vec::new(),
-            notes: MergeNotes::default(),
+            sites: Vec::new(),
             cut_blocks: false,
         }
     }
@@ -430,7 +445,7 @@ impl<'a, 'r> Walker<'a, 'r> {
             }
         }
         self.overlapping
-            .extend(group.into_iter().map(|sourced| Rc::new(sourced.record)));
+            .extend(group.into_iter().map(|sourced| Arc::new(sourced.record)));
         for vc in &self.overlapping {
             for sample in samples_of(vc) {
                 if !self.samples.contains(sample) {
@@ -488,7 +503,7 @@ impl<'a, 'r> Walker<'a, 'r> {
             reference_base
         };
 
-        let mut stopped: Vec<Rc<VariantContext>> = Vec::new();
+        let mut stopped: Vec<Arc<VariantContext>> = Vec::new();
         let mut index = self.overlapping.len();
         while index > 0 {
             index -= 1;
@@ -506,7 +521,7 @@ impl<'a, 'r> Walker<'a, 'r> {
                     }
                     stopped.push(vc);
                 } else {
-                    stopped.push(Rc::clone(vc));
+                    stopped.push(Arc::clone(vc));
                 }
             }
         }
@@ -516,47 +531,79 @@ impl<'a, 'r> Walker<'a, 'r> {
             Some(previous) => self.is_after(contig, position, previous)?,
         };
         if !stopped.is_empty() && after {
-            let closing_contig = stopped[0].contig.clone();
-            let merged = if stopped.iter().any(|vc| vc.alleles.len() > 2) {
-                self.merger
-                    .merge(
-                        &stopped,
-                        &closing_contig,
-                        position,
-                        Some(reference_base),
-                        false,
-                        &mut self.notes,
-                    )?
-                    .expect("a reference base was given")
+            let first = &stopped[0];
+            let kind = if stopped.iter().any(|vc| vc.alleles.len() > 2) {
+                SiteKind::Variant {
+                    base: reference_base,
+                }
             } else {
-                self.reference_block_merge(&stopped, position)?
+                match &self.previous {
+                    Some((contig, previous))
+                        if *contig == first.contig && first.start < previous + 1 =>
+                    {
+                        SiteKind::Block {
+                            start: previous + 1,
+                            base: Some(self.reference_after_previous),
+                        }
+                    }
+                    _ => SiteKind::Block {
+                        start: first.start,
+                        base: None,
+                    },
+                }
             };
-            self.written.push(merged);
-            self.previous = Some((closing_contig, position));
+            match &mut self.previous {
+                Some((contig, at)) if *contig == first.contig => *at = position,
+                previous => *previous = Some((first.contig.clone(), position)),
+            }
             self.reference_after_previous = next_base;
+            self.sites.push(Site {
+                records: stopped,
+                position,
+                kind,
+            });
         }
         Ok(())
+    }
+}
+
+impl Closing<'_> {
+    /// The record the reference writes for `site`.
+    pub fn merge(&self, site: &Site) -> Result<VariantContext, Failure> {
+        match site.kind {
+            SiteKind::Variant { base } => Ok(self
+                .merger
+                .merge(
+                    &site.records,
+                    &site.records[0].contig,
+                    site.position,
+                    Some(base),
+                    false,
+                    &mut MergeNotes::default(),
+                )?
+                .expect("a reference base was given")),
+            SiteKind::Block { start, base } => {
+                self.reference_block_merge(&site.records, start, base, site.position)
+            }
+        }
     }
 
     /// `referenceBlockMerge`: one block over every stopped record, each genotype kept and called
     /// again against the reference and `<NON_REF>`.
     fn reference_block_merge(
         &self,
-        records: &[Rc<VariantContext>],
+        records: &[Arc<VariantContext>],
+        start: i64,
+        base: Option<u8>,
         end: i64,
     ) -> Result<VariantContext, Failure> {
         let first = &records[0];
-        let (start, reference) = match &self.previous {
-            Some((contig, previous)) if *contig == first.contig && first.start < previous + 1 => (
-                previous + 1,
-                Allele::create(&[self.reference_after_previous], true).map_err(|error| {
-                    Failure::Runtime {
-                        class: "java.lang.IllegalArgumentException".to_string(),
-                        message: error.to_string(),
-                    }
-                })?,
-            ),
-            _ => (first.start, first.reference().clone()),
+        let reference = match base {
+            Some(base) => Allele::create(&[base], true).map_err(|error| Failure::Runtime {
+                class: "java.lang.IllegalArgumentException".to_string(),
+                message: error.to_string(),
+            })?,
+            None => first.reference().clone(),
         };
         let alleles = vec![reference, non_ref()];
 
@@ -583,7 +630,7 @@ impl<'a, 'r> Walker<'a, 'r> {
 
         let mut merged = VariantContext::new(&first.contig, start, alleles);
         merged.stop = end;
-        if !self.arguments.base_pair_resolution && end != start {
+        if !self.base_pair_resolution && end != start {
             merged.attributes = vec![("END".to_string(), Value::Str(end.to_string()))];
         }
         merged.genotypes = genotypes.into();
