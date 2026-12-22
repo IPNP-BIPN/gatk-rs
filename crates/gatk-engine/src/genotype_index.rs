@@ -103,6 +103,10 @@ pub enum GenotypeIndexError {
     OddLengthCounts,
     /// A binomial too large for the reference's `int`, which it refuses rather than wraps.
     TooManyGenotypes { ploidy: usize, alleles: usize },
+    /// `Integer.parseInt` over one strand count of a genotype's `SAC`.
+    NotAnInteger(String),
+    /// A `SAC` that holds fewer than two counts for each allele.
+    PastTheCounts { index: usize, length: usize },
 }
 
 impl GenotypeIndexError {
@@ -118,12 +122,22 @@ impl GenotypeIndexError {
             GenotypeIndexError::TooManyGenotypes { ploidy, alleles } => format!(
                 "the number of genotypes is too large for ploidy {ploidy} and {alleles} alleles"
             ),
+            GenotypeIndexError::NotAnInteger(text) => format!("For input string: \"{text}\""),
+            GenotypeIndexError::PastTheCounts { index, length } => {
+                format!("Index {index} out of bounds for length {length}")
+            }
         }
     }
 
-    /// Both refusals are `Utils.validateArg`, which throws `IllegalArgumentException`.
+    /// The refusals of the index are `Utils.validateArg`, which throws `IllegalArgumentException`.
     pub fn java_class(&self) -> &'static str {
-        "java.lang.IllegalArgumentException"
+        match self {
+            GenotypeIndexError::OddLengthCounts | GenotypeIndexError::TooManyGenotypes { .. } => {
+                "java.lang.IllegalArgumentException"
+            }
+            GenotypeIndexError::NotAnInteger(_) => "java.lang.NumberFormatException",
+            GenotypeIndexError::PastTheCounts { .. } => "java.lang.ArrayIndexOutOfBoundsException",
+        }
     }
 }
 

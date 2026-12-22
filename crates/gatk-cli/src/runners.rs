@@ -7465,6 +7465,9 @@ fn split_refusal(error: gatk_engine::variant_context_utils::SplitError) -> Throw
         gatk_engine::variant_context_utils::SplitError::OriginalCounts(_) => {
             "java.lang.IndexOutOfBoundsException"
         }
+        gatk_engine::variant_context_utils::SplitError::GenotypeIndex(ref error) => {
+            error.java_class()
+        }
         _ => "org.broadinstitute.hellbender.exceptions.GATKException",
     };
     Thrown::non_user(exception, error.message())
@@ -24217,11 +24220,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             let read = to_bcf.then(|| bridged.clone());
             let subset =
                 gatk_tools::select_variants::into_subset(bridged, &selection, &subset_arguments)
-                    .map_err(|error| Thrown {
-                        failure: Failure::User,
-                        exception: "org.broadinstitute.hellbender.exceptions.GATKException",
-                        message: Some(error.message()),
-                    })?;
+                    .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
             // The second round of JEXL sees the record the subset produced, not the one that was read.
             // With no expression to evaluate nothing reads it, so it is not built; one copied through is
             // the record that was read.

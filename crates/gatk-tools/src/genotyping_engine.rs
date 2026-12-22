@@ -35,6 +35,7 @@ use std::collections::VecDeque;
 
 use gatk_engine::allele_frequency_calculator::{AfCalculationResult, AlleleFrequencyCalculator};
 use gatk_engine::genotype_index::{canonical_genotypes, genotype_count, subsetted_pl_indices};
+use gatk_engine::subset_alleles::subset_sac;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
@@ -733,10 +734,22 @@ pub fn subset_alleles_with_priors(
             priors,
         )?;
 
-        if g.extended.iter().any(|(key, _)| key == "SAC") {
-            return Err(EngineError::Limitation(
-                "subsetting SAC to the alleles kept is not ported yet.".to_string(),
-            ));
+        if let Some((_, sac)) = g.extended.iter().find(|(key, _)| key == "SAC") {
+            use crate::reference_confidence_merger::value_to_string;
+            // A list is the `int[]` of an earlier subsetting, the text what the file holds.
+            // shortcut: a BCF's list is subset too, where GATK refuses it ("Unexpected SAC type").
+            let text = match sac {
+                Value::List(counts) => {
+                    (counts.iter().map(value_to_string).collect::<Vec<_>>()).join(",")
+                }
+                text => value_to_string(text),
+            };
+            let counts = subset_sac(&text, original_alleles.len(), &kept).map_err(index_error)?;
+            let counts = counts.into_iter().map(|count| Value::Int(count.into()));
+            built.extended.retain(|(key, _)| key != "SAC");
+            built
+                .extended
+                .push(("SAC".to_string(), Value::List(counts.collect())));
         }
         if let (Some(ad), true) = (&g.ad, built.ad.is_some()) {
             let mut new_ad: Vec<i32> = kept.iter().map(|index| ad[*index]).collect();

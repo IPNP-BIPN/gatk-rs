@@ -1871,7 +1871,7 @@ impl Comparator<'_> {
             AssignmentMethod::BestMatchToOriginal,
         )
         .map_err(|error| Failure::Runtime {
-            class: "java.lang.IllegalArgumentException",
+            class: error.java_class(),
             message: error.message(),
         })?;
         let rebuilt: Vec<Genotype> = genotypes
