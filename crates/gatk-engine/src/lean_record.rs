@@ -384,6 +384,28 @@ pub fn without(dropped: Tag, bytes: &[u8], record: &BamRecord) -> Option<Box<[u8
     written_alike(bytes, record).then(|| out.into())
 }
 
+/// The read group a record names, its qualities, of which `0xFF` throughout are none, and how many
+/// bases it has. `None` where only the record's own reader can say.
+pub fn group_and_qualities(bytes: &[u8]) -> Option<(Option<&str>, &[u8], usize)> {
+    let Sections {
+        qualities,
+        tags: mut rest,
+        ..
+    } = sections(bytes)?;
+    let mut group = None;
+    while !rest.is_empty() && group.is_none() {
+        let (tag, after) = next_tag(rest)?;
+        if tag.starts_with(b"RGZ") {
+            let id = &tag[3..tag.len() - 1];
+            group = Some(std::str::from_utf8(id).ok().filter(|id| id.is_ascii())?);
+        }
+        rest = after;
+    }
+    let given = qualities.iter().any(|&quality| quality != 0xff);
+    let bases = qualities.len();
+    Some((group, if given { qualities } else { &[] }, bases))
+}
+
 /// The complement of both bases of each packed byte, the second first.
 const BYTE_REVERSED: [u8; 256] = {
     const fn complement(base: usize) -> usize {
@@ -632,6 +654,12 @@ mod tests {
                     if drop {
                         record.tags.remove(nm);
                     }
+                    let look = group_and_qualities(&unplaced).unwrap();
+                    let group = match record.tags.get(Tag::new(b"RG")) {
+                        Some(TagValue::Str(id)) => Some(id.as_str()),
+                        _ => None,
+                    };
+                    assert_eq!(look, (group, &record.base_qualities[..], length));
                     let record = BamRecord {
                         read_name: record.read_name,
                         flags: 0x4d,

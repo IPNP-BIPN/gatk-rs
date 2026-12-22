@@ -4307,13 +4307,6 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         .map(|()| record)
     };
     let traversal = |error: ReadsError| Thrown::user(format!("{error:?}"));
-    let records = || {
-        let records = gatk_tools::read_walker::traverse_with_ordered_tags(
-            &source, &intervals, changed, &filter,
-        );
-        let records = records.map_err(traversal)?;
-        Ok::<_, Thrown>(records.map(move |record| record.map_err(traversal)))
-    };
     // One output and no read group lookup: each read is reverted, or judged, as it is written.
     let alone = match files.as_slice() {
         [(None, file)]
@@ -4328,7 +4321,19 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         || revert_out_header(&driver, &sort_order, &driver.read_groups, keep_alignment);
     // An illegal name fails the job only once a read exists.
     let illegal = attributes.iter().any(illegal);
-    if let Some(file) = alone.filter(|_| !sanitize && !illegal) {
+    // `r.getReadGroup().equals(key)` is the first thing to touch a read when a group is looked up:
+    // `--attributes-to-clear RG`, or a read that never had one, fails the first task.
+    let looks_up_group =
+        (sanitize && !driver.read_groups.is_empty()) || flag(parser, "output-by-readgroup");
+    let bams =
+        flag(parser, "sharded-output") || files.iter().all(|(_, file)| file.ends_with(".bam"));
+    // Reverted in their bytes where they can be, which a SAM would only decode again.
+    let in_bytes = bams
+        && !keep_alignment
+        && !illegal
+        && looks_at_no_more(&filters)
+        && !(looks_up_group && attributes.iter().any(|name| name == "RG"));
+    let records: Reads<'_, AsRead> = if in_bytes {
         let dropped: Vec<_> = attributes
             .iter()
             .map(|name| htsjdk_bam::tag::Tag::new(&[name.as_bytes()[0], name.as_bytes()[1]]))
@@ -4338,37 +4343,36 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
             let reverse = record.flags & REVERSE != 0;
             lean_record::unplaced(bytes, flags, reverse, restore, &dropped)
         };
-        // Reverted in their bytes where they can be, which a SAM would only decode again.
-        let records: Reads<'_, AsRead> =
-            if file.ends_with(".bam") && !keep_alignment && looks_at_no_more(&filters) {
-                let records = gatk_tools::read_walker::traverse_as_read(
-                    &source, &intervals, NO_BASES, reverted, &filter,
-                );
-                Box::new(
-                    records
-                        .map_err(traversal)?
-                        .map(|record| record.map_err(traversal)),
-                )
-            } else {
-                Box::new(records()?.map(|record| record.map(AsRead::from)))
-            };
-        let revert = |read: AsRead| {
-            let read = match read.into_parts() {
-                Ok(bytes) => Written::Sorted(SortedRead::encoding(bytes)),
-                Err(record) => Written::from(revert(*record)?),
-            };
-            Ok((0, Some(read)))
-        };
+        let records = gatk_tools::read_walker::traverse_as_read(
+            &source, &intervals, NO_BASES, reverted, &filter,
+        );
+        Box::new(
+            records
+                .map_err(traversal)?
+                .map(|record| record.map_err(traversal)),
+        )
+    } else {
+        let records = gatk_tools::read_walker::traverse_with_ordered_tags(
+            &source, &intervals, changed, &filter,
+        );
+        let records = records.map_err(traversal)?;
+        Box::new(records.map(|record| record.map(AsRead::from).map_err(traversal)))
+    };
+    let revert = |read: AsRead| -> Result<Written<'static>, Thrown> {
+        Ok(match read.into_parts() {
+            Ok(bytes) => Written::Sorted(SortedRead::encoding(bytes)),
+            Err(record) => Written::from(revert(*record)?),
+        })
+    };
+    if let Some(file) = alone.filter(|_| !sanitize && !illegal) {
+        let revert = |read| Ok((0, Some(revert(read)?)));
         write_reverted_streamed(parser, &out_header(), &sort_order, records, revert, file)?;
         return Ok(None);
     }
-    let records = records()?;
 
     // Otherwise no file is begun before every read is reverted: they wait in `--tmp-dir`, by name
     // for `--sanitize`, by file for more than one. A SAM or a CRAM takes its reads as they were
     // given, from memory.
-    let bams =
-        flag(parser, "sharded-output") || files.iter().all(|(_, file)| file.ends_with(".bam"));
     let budget = if bams { SORT_BUDGET } else { usize::MAX };
     let mut shelves = gatk_tools::external_sort::ExternalSorter::new(
         |a: &Shelved, b: &Shelved| a.file.cmp(&b.file),
@@ -4386,13 +4390,10 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         let Some(read) = read else {
             return (0..files.len()).try_for_each(|file| shelves.push(shelved((file, None))));
         };
-        let record;
-        let (read, group) = match read {
-            _ if files[0].0.is_none() => (read, None),
-            read => {
-                record = read.into_record();
-                let group = read_group_of(&record, |id| id.map(str::to_string));
-                (Written::from(record), group)
+        let file = match files.as_slice() {
+            [(None, _)] => Some(0),
+            files => {
+                read.look(|group, _, _| files.iter().position(|(id, _)| id.as_deref() == group))
             }
         };
         let read = if bams {
@@ -4400,7 +4401,7 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         } else {
             read
         };
-        match files.iter().position(|(id, _)| *id == group) {
+        match file {
             Some(file) => shelves.push(shelved((file, Some(read)))),
             None => Ok(()),
         }
@@ -4424,49 +4425,42 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         .iter()
         .map(|group| (group.id.as_str(), QualityRange::NONE))
         .collect();
-    // `r.getReadGroup().equals(key)` is the first thing to touch a read when a group is looked up:
-    // `--attributes-to-clear RG`, or a read that never had one, fails the first task.
-    let looks_up_group =
-        (sanitize && !driver.read_groups.is_empty()) || flag(parser, "output-by-readgroup");
     let (mut any, mut refused, mut ungrouped) = (false, None, false);
     if !sanitize {
         shelve((0, None)).map_err(sort_failure(&output))?;
     }
-    for record in records {
-        let record = record?;
+    for read in records {
+        let read = read?;
         any = true;
         if refused.is_some() || (illegal && !sanitize) {
             continue;
         }
-        let record = match revert(record) {
-            Ok(record) => record,
+        let read = match revert(read) {
+            Ok(read) => read,
             Err(thrown) => {
                 refused = Some(thrown);
                 continue;
             }
         };
-        ungrouped |= looks_up_group && read_group_of(&record, |id| id.is_none());
+        ungrouped |= looks_up_group && read.look(|id, _, _| id.is_none());
         if ungrouped {
             continue;
         }
         if !sanitize {
-            shelve((0, Some(record.into()))).map_err(sort_failure(&output))?;
+            shelve((0, Some(read))).map_err(sort_failure(&output))?;
             continue;
         }
-        if ranges.iter().any(|(_, range)| !range.is_whole()) {
-            read_group_of(&record, |id| {
-                for (_, range) in ranges
-                    .iter_mut()
-                    .filter(|(group, range)| Some(*group) == id && !range.is_whole())
-                {
-                    range.observe(&record.base_qualities);
-                }
-            });
-        }
-        if record.read_bases.len() == record.base_qualities.len() {
-            by_name
-                .push(SortedRead::new(record))
-                .map_err(sort_failure(&output))?;
+        let of_equal_lengths = read.look(|id, qualities, bases| {
+            for (_, range) in ranges
+                .iter_mut()
+                .filter(|(group, range)| Some(*group) == id && !range.is_whole())
+            {
+                range.observe(qualities);
+            }
+            qualities.len() == bases
+        });
+        if of_equal_lengths {
+            by_name.push(read.into()).map_err(sort_failure(&output))?;
         }
     }
     // `assertAttributeNameIsLegal` runs inside the task that writes the first output, so without
@@ -6437,6 +6431,25 @@ enum Written<'a> {
 }
 
 impl Written<'_> {
+    /// `f` of the read group it names, its qualities, and how many bases it has.
+    fn look<T>(&self, f: impl FnOnce(Option<&str>, &[u8], usize) -> T) -> T {
+        let decoded;
+        let record = match self {
+            Written::Given(record) => &**record,
+            Written::Sorted(read) => {
+                if let Some(look) = read.encoded().and_then(lean_record::group_and_qualities) {
+                    let (group, qualities, bases) = look;
+                    return f(group, qualities, bases);
+                }
+                decoded = read.clone().into_record();
+                &decoded
+            }
+        };
+        read_group_of(record, |group| {
+            f(group, &record.base_qualities, record.read_bases.len())
+        })
+    }
+
     fn into_record(self) -> BamRecord {
         match self {
             Written::Given(record) => record.into_owned(),
