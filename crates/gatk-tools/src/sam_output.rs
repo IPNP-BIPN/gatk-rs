@@ -344,12 +344,14 @@ fn not_written(error: WriteError) -> ReadsError {
     ReadsError::Malformed(format!("{error:?}"))
 }
 
-/// Whether `BAMIndexer` has no bin for a read: it has one for each window of the contig, and the
-/// read starts past them all. Java overruns its array there and refuses the read, where
-/// `BamIndexer` would panic.
+/// Whether `BAMIndexer` has no bin for a read: it has a start and no contig, which is refused as an
+/// unexpected reference, or there is a bin for each window of the contig and it starts past them all.
+/// Java overruns its array there, where `BamIndexer` would panic.
 fn past_index(header: &SamHeader, contig: i32, first: i32, last: impl FnOnce() -> i32) -> bool {
-    let contig = usize::try_from(contig).ok();
-    let contig = contig.and_then(|index| header.sequences.get(index));
+    let Ok(contig) = usize::try_from(contig) else {
+        return first != bin::NO_ALIGNMENT_START;
+    };
+    let contig = header.sequences.get(contig);
     let length = contig.map_or(0, |contig| contig.length);
     let bins = bin::LEVEL_STARTS[5] + (length >> 14);
     length > 0
