@@ -21,9 +21,11 @@
 //! `--subsampling-ratio` draws from an unseeded `java.util.Random`, so a ratio strictly between
 //! nought and one is the port's limitation: the reference itself answers differently on each run.
 use super::*;
+use gatk_engine::reference::ReferenceFileSource;
 use gatk_tools::flow_based_read::FlowRead;
 use gatk_tools::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype;
 use gatk_tools::ground_truth_reads_builder as gtrb;
+use gatk_tools::in_order::{batches, each_in_order_apart, threads, Spares};
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
 
@@ -154,12 +156,13 @@ fn reference_haplotype(
     Ok((bases, length))
 }
 
-/// `scoreReadAgainstHaplotype` and `scoreReadAgainstReference`, which are the same computation.
+/// `scoreReadAgainstHaplotype` and `scoreReadAgainstReference`, which are the same computation, on
+/// the read as it was synthesised: a reverse one is turned round for the first haplotype.
 fn score(
-    read: &BamRecord,
+    flow_read: &mut FlowRead,
+    to_turn: &mut bool,
     haplotype: &[u8],
     info: &gatk_tools::flow_based_read::ReadGroupInfo,
-    flow: &gatk_tools::flow_based_read::FlowArguments,
 ) -> Result<f64, Thrown> {
     let flow_haplotype = FlowHaplotype::new(haplotype, &info.flow_order).ok_or_else(|| {
         Thrown::non_user(
@@ -171,9 +174,7 @@ fn score(
             ),
         )
     })?;
-    let mut flow_read =
-        FlowRead::new(read, &info.flow_order, info.max_class, flow).map_err(flow_refusal)?;
-    if reverse(read) {
+    if std::mem::take(to_turn) {
         flow_read.flip_to_synthesis();
         flow_read.apply_alignment().map_err(flow_refusal)?;
     }
@@ -181,7 +182,7 @@ fn score(
         return Ok(-1.0);
     }
     gatk_tools::flow_feature_mapper::compute_likelihood_local(
-        &flow_read,
+        flow_read,
         &flow_haplotype,
         flow_haplotype.key.len(),
     )
@@ -195,6 +196,58 @@ type Span = (String, i32, i32);
 struct Translators {
     base: String,
     tables: Vec<(String, gtrb::Translator)>,
+}
+
+/// The files a read is looked up in: every thread has its own handles.
+struct Sources {
+    maternal: ReferenceFileSource,
+    paternal: ReferenceFileSource,
+    reference: Option<ReferenceFileSource>,
+    translators: Translators,
+}
+
+/// Where they are.
+struct Paths {
+    maternal: String,
+    paternal: String,
+    reference: Option<String>,
+    translators: String,
+}
+
+impl Paths {
+    fn open(&self) -> Result<Sources, Thrown> {
+        Ok(Sources {
+            maternal: open(&self.maternal)?,
+            paternal: open(&self.paternal)?,
+            reference: self.reference.as_deref().map(open).transpose()?,
+            translators: Translators {
+                base: self.translators.clone(),
+                tables: Vec::new(),
+            },
+        })
+    }
+}
+
+fn required(parser: &Parser, name: &str) -> Result<String, Thrown> {
+    argument(parser, name).ok_or_else(|| {
+        Thrown::command_line(format!(
+            "Argument {name} was missing: Argument '{name}' is required"
+        ))
+    })
+}
+
+fn open(path: &str) -> Result<ReferenceFileSource, Thrown> {
+    ReferenceFileSource::open(std::path::Path::new(path))
+        .map_err(|error| Thrown::user(format!("{error:?}")))
+}
+
+fn query(
+    source: &mut ReferenceFileSource,
+    contig: &str,
+    start: i32,
+    end: i32,
+) -> Result<Vec<u8>, Thrown> {
+    (source.query_windowed(contig, start, end)).map_err(|error| Thrown::user(format!("{error:?}")))
 }
 
 impl Translators {
@@ -258,29 +311,23 @@ pub fn ground_truth_reads_builder(parser: &Parser) -> Outcome {
         filters,
     } = read_walker_startup(parser, "GroundTruthReadsBuilder")?;
     let filter = read_filter(parser, &filters, &header)?;
-    let required = |name: &str| {
-        argument(parser, name).ok_or_else(|| {
-            Thrown::command_line(format!(
-                "Argument {name} was missing: Argument '{name}' is required"
-            ))
-        })
-    };
-    let output = required("output-csv")?;
-    let open = |path: &str| {
-        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))
-    };
-    let mut maternal_reference = open(&required("maternal-ref")?)?;
-    let mut paternal_reference = open(&required("paternal-ref")?)?;
-    let mut base = required("ancestral-translators-base-path")?;
+    let output = required(parser, "output-csv")?;
+    let maternal = required(parser, "maternal-ref")?;
+    let paternal = required(parser, "paternal-ref")?;
+    let mut translators = required(parser, "ancestral-translators-base-path")?;
     // `getURIString()` ends an existing folder with a slash, and the file's name is appended to it.
-    if std::path::Path::new(&base).is_dir() && !base.ends_with('/') {
-        base.push('/');
+    if std::path::Path::new(&translators).is_dir() && !translators.ends_with('/') {
+        translators.push('/');
     }
-    let mut translators = Translators {
-        base,
-        tables: Vec::new(),
+    let paths = Paths {
+        maternal,
+        paternal,
+        reference: argument(parser, "reference"),
+        translators,
     };
+    // The two ancestors are opened here, the reference with the traversal.
+    open(&paths.maternal)?;
+    open(&paths.paternal)?;
     let engine =
         scalar(parser, "likelihood-calculation-engine").unwrap_or_else(|| "PairHMM".to_string());
     likelihood_engine_side_effects(parser, &engine)?;
@@ -293,33 +340,23 @@ pub fn ground_truth_reads_builder(parser: &Parser) -> Outcome {
     let mut csv = CsvOutput::create(&output)?;
     csv.row(&gtrb::header())?;
     let result = ground_truth_reads_builder_traverse(
-        parser,
-        &source,
-        &header,
-        &intervals,
-        &filter,
-        [&mut maternal_reference, &mut paternal_reference],
-        &mut translators,
-        &mut csv,
+        parser, &source, &header, &intervals, &filter, &paths, &mut csv,
     );
     csv.close()?;
     result?;
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn ground_truth_reads_builder_traverse(
     parser: &Parser,
     source: &ReadsDataSource,
     header: &SamHeader,
     intervals: &[gatk_engine::interval::SimpleInterval],
     filter: &Filter,
-    ancestors: [&mut gatk_engine::reference::ReferenceFileSource; 2],
-    translators: &mut Translators,
+    paths: &Paths,
     csv: &mut CsvOutput,
 ) -> Result<(), Thrown> {
     use gatk_engine::read_utils;
-    let [maternal_reference, paternal_reference] = ancestors;
     let flow = flow_arguments(parser);
     let ratio = double_or(parser, "subsampling-ratio", 1.0);
     let max_output_reads = number_or(parser, "max-output-reads", 20_000_000);
@@ -346,62 +383,37 @@ fn ground_truth_reads_builder_traverse(
                 .to_string(),
         ));
     }
-    let mut reference = match argument(parser, "reference") {
-        Some(path) => Some(
-            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        ),
-        None => None,
-    };
+    let sources = paths.open()?;
     let reads = gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
         .map_err(reads_traversal_error)?;
-    let query = |source: &mut gatk_engine::reference::ReferenceFileSource,
-                 contig: &str,
-                 start: i32,
-                 end: i32| {
-        source
-            .query_windowed(contig, start, end)
-            .map_err(|error| Thrown::user(format!("{error:?}")))
-    };
-    let mut count = 0i32;
-    for read in reads {
-        if max_output_reads != 0 && count >= max_output_reads {
-            break;
-        }
-        let read = &read.map_err(reads_traversal_error)?;
+    let row = |read: &BamRecord, sources: &mut Sources| -> Result<Option<String>, Thrown> {
         if min_mq != 0.0 && f64::from(read.mapping_quality) < min_mq {
-            continue;
+            return Ok(None);
         }
         if read.flags & 0x800 != 0 && !include_supp {
-            continue;
+            return Ok(None);
         }
         if discard_softclipped && end_softclipped(read) && !end_polyt_softclipped(read) {
-            continue;
+            return Ok(None);
         }
         // `random.nextDouble() > subsamplingRatio`, which a ratio of one never passes and a
         // negative one always does.
         if ratio < 0.0 {
-            continue;
+            return Ok(None);
         }
         let info =
             gatk_tools::flow_based_read::read_group_info(read, header).map_err(flow_refusal)?;
-        let build =
-            || FlowRead::new(read, &info.flow_order, info.max_class, &flow).map_err(flow_refusal);
-        let mut flow_read: Option<FlowRead> = None;
+        let mut flow_read =
+            FlowRead::new(read, &info.flow_order, info.max_class, &flow).map_err(flow_refusal)?;
         if max_rq != 0.0 {
-            let built = build()?;
-            let quality: f64 = (0..built.key.len())
-                .map(|n| built.prob(n, built.max_hmer))
+            let quality: f64 = (0..flow_read.key.len())
+                .map(|n| flow_read.prob(n, flow_read.max_hmer))
                 .sum();
             if quality > max_rq {
-                continue;
+                return Ok(None);
             }
-            flow_read = Some(built);
         }
-        let flow_read = match flow_read {
-            Some(built) => built,
-            None => build()?,
-        };
+        let mut read_key = flow_read.key.clone();
 
         let contig = usize::try_from(read.reference_index)
             .ok()
@@ -409,16 +421,15 @@ fn ground_truth_reads_builder_traverse(
             .map(|sequence| sequence.name.clone())
             .unwrap_or_default();
         let (start, end) = (read_utils::start(read), read_utils::end(read));
-        let Some(spans) = translators.translate(&contig, start, end)? else {
-            continue;
+        let Some(spans) = sources.translators.translate(&contig, start, end)? else {
+            return Ok(None);
         };
         let rev = reverse(read);
         let mut scored: Vec<Scored> = Vec::new();
         for (index, (ancestor_contig, s, e)) in spans.iter().enumerate() {
-            let source: &mut gatk_engine::reference::ReferenceFileSource = if index == 0 {
-                maternal_reference
-            } else {
-                paternal_reference
+            let source = match index {
+                0 => &mut sources.maternal,
+                _ => &mut sources.paternal,
             };
             let bases = query(source, ancestor_contig, *s, *e)?;
             let (haplotype, haplotype_length) =
@@ -437,10 +448,9 @@ fn ground_truth_reads_builder_traverse(
         }
         // `buildExtendedRef`, maternal then paternal.
         for (index, sh) in scored.iter_mut().enumerate() {
-            let source: &mut gatk_engine::reference::ReferenceFileSource = if index == 0 {
-                maternal_reference
-            } else {
-                paternal_reference
+            let source = match index {
+                0 => &mut sources.maternal,
+                _ => &mut sources.paternal,
             };
             let (mut extend_start, mut extend_end) = (0i32, 0i32);
             if fill_softclipped {
@@ -505,29 +515,30 @@ fn ground_truth_reads_builder_traverse(
         }
 
         // The reference's own score, then each ancestor's unless its haplotype IS the reference.
-        let reference_bases = match reference.as_mut() {
+        let reference_bases = match sources.reference.as_mut() {
             Some(source) => query(source, &contig, start, end)?,
             None => Vec::new(),
         };
         let (reference_haplotype_bases, _) =
             reference_haplotype(&reference_bases, end - start + 1, read, false_snp)?;
-        let reference_score = score(read, &reference_haplotype_bases, &info, &flow)?;
+        let mut to_turn = rev;
+        let mut score = |haplotype: &[u8]| score(&mut flow_read, &mut to_turn, haplotype, &info);
+        let reference_score = score(&reference_haplotype_bases)?;
         let oriented_reference = gtrb::oriented(&reference_bases, rev);
         for sh in scored.iter_mut() {
             sh.score = if sh.haplotype == oriented_reference {
                 reference_score
             } else {
-                score(read, &sh.haplotype, &info, &flow)?
+                score(&sh.haplotype)?
             };
         }
         let (maternal_score, paternal_score) = (scored[0].score, scored[1].score);
         if min_score != 0.0 && maternal_score.min(paternal_score) > min_score {
-            continue;
+            return Ok(None);
         }
         if min_delta != 0.0 && (maternal_score - paternal_score).abs() > min_delta {
-            continue;
+            return Ok(None);
         }
-        count += 1;
 
         // `emit`.
         let tm =
@@ -621,7 +632,6 @@ fn ground_truth_reads_builder_traverse(
         };
         let consensus = gtrb::consensus_key(&keys[1], &keys[0]);
         let read_sequence = gtrb::oriented(&read.read_bases, rev);
-        let mut read_key = flow_read.key.clone();
         if rev {
             read_key.reverse();
         }
@@ -655,11 +665,44 @@ fn ground_truth_reads_builder_traverse(
             interval(&scored[1]),
             interval(&scored[0]),
         ];
-        if !no_output {
-            csv.row(&columns.join(","))?;
-        }
-    }
-    Ok(())
+        Ok(Some(columns.join(",")))
+    };
+
+    // An end that is no failure is the traversal's stop at `--max-output-reads`.
+    let mut count = 0i32;
+    let spares = Spares::default();
+    spares.with(|| Some(sources), |_| ());
+    let outcome = each_in_order_apart(
+        threads(),
+        batches(reads.map(|read| read.map_err(|error| Some(reads_traversal_error(error))))),
+        |reads: Vec<BamRecord>| {
+            spares.with(Default::default, |held: &mut Option<Sources>| {
+                let row = |read| {
+                    let sources = match held {
+                        Some(sources) => sources,
+                        None => held.insert(paths.open()?),
+                    };
+                    row(read, sources)
+                };
+                reads.iter().map(row).collect::<Vec<_>>()
+            })
+        },
+        |rows: Vec<Result<Option<String>, Thrown>>| {
+            rows.into_iter().try_for_each(|row| {
+                if max_output_reads != 0 && count >= max_output_reads {
+                    return Err(None);
+                }
+                if let Some(row) = row.map_err(Some)? {
+                    count += 1;
+                    if !no_output {
+                        csv.row(&row).map_err(Some)?;
+                    }
+                }
+                Ok(())
+            })
+        },
+    );
+    outcome.or_else(|end| end.map_or(Ok(()), Err))
 }
 
 /// `shouldFillFromHaplotype`: a soft clip decides first, then the `tm` tag's letters.
