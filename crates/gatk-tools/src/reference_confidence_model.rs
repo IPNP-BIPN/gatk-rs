@@ -19,10 +19,13 @@
 //! indel ends in zero bytes.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
+use gatk_engine::alignment_state::MalformedRead;
 use gatk_engine::genotype_likelihood_calculator::each_pl;
 use gatk_engine::interval::SimpleInterval;
-use gatk_engine::locus_iterator::elements_of;
+use gatk_engine::locus_iterator::{elements_of, pieces_of, Piece, Run};
 use gatk_engine::pair_hmm::approximate_log10_sum_log10;
 use gatk_engine::pileup::PileupElement;
 use gatk_engine::qual_quantizer::qual_to_prob_log10;
@@ -186,6 +189,8 @@ struct Bases<'a> {
     calls: Vec<Option<&'a VariantContext>>,
     /// The likelihoods' evidence, by coordinate.
     reads: Vec<&'a BamRecord>,
+    /// Whether [`is_mismatch`] takes each of `ref_bases` for a match of itself.
+    plain: bool,
 }
 
 impl<'a> Bases<'a> {
@@ -209,24 +214,8 @@ impl<'a> Bases<'a> {
             span,
             calls: (span.start..=span.end).map(starting_at).collect(),
             reads,
+            plain: !ref_bases.iter().any(|&base| is_mismatch(base, base)),
         }
-    }
-
-    /// What `getPileupsOverReference` piles up of a read at the bases to examine, each element with
-    /// how far into the span it is.
-    fn elements_of(
-        &self,
-        read: &'a BamRecord,
-        mut each: impl FnMut(usize, PileupElement<'a>),
-    ) -> Result<(), EngineError> {
-        let span = (self.span.start, self.span.end);
-        elements_of(read, span, |position, element| {
-            let at = (position - self.span.start) as usize;
-            if self.calls[at].is_none() {
-                each(at, element);
-            }
-        })
-        .map_err(|e| runtime(format!("{:?}", ReadStateError::Malformed(e))))
     }
 }
 
@@ -247,14 +236,14 @@ pub fn calculate_ref_confidence_records(
     population: Option<&crate::population_priors::PopulationPriors>,
 ) -> Result<Vec<RefRecord>, EngineError> {
     let bases = Bases::new(ref_bases, span, padded_start, evidence, variant_calls);
-    let (depths, mut likelihoods) = ref_vs_any(&bases, ploidy, arguments)?;
-    let sums = depths.iter().zip(likelihoods.chunks_exact_mut(ploidy + 1));
+    let (depths, mut sums) = ref_vs_any(&bases, ploidy, arguments)?;
+    let sums = depths.iter().zip(sums.chunks_exact_mut(ploidy + 2));
 
     let mut memo = Memo::new();
     let mut results = Vec::new();
     // The sites since the last call.
     let mut open: Option<RefSites> = None;
-    for ((at, call), (depths, likelihoods)) in bases.calls.iter().enumerate().zip(sums) {
+    for ((at, call), (depths, sums)) in bases.calls.iter().enumerate().zip(sums) {
         if let Some(call) = *call {
             results.extend(open.take().map(RefRecord::Sites));
             results.push(RefRecord::Call(match population {
@@ -279,7 +268,7 @@ pub fn calculate_ref_confidence_records(
             ploidy,
             ref_base,
             depths,
-            likelihoods,
+            &mut sums[..=ploidy],
             &mut memo,
             &mut run.pls,
         )?;
@@ -310,17 +299,19 @@ pub fn calculate_somatic_ref_confidence(
     // unless it is a deletion, and a deletion counts at `DELETION_QUAL`.
     let mut pileups = vec![(0i32, Vec::new()); bases.calls.len()];
     for &read in &bases.reads {
-        bases.elements_of(read, |at, element| {
+        elements_of(read, (span.start, span.end), |position, element| {
             if !element.is_deletion() && (element.qual() as i8) <= (BASE_QUAL_THRESHOLD as i8) {
                 return;
             }
+            let at = (position - span.start) as usize;
             let (ref_depth, alt_quals) = &mut pileups[at];
             if element.base() != ref_bases[bases.ref_start + at] || element.is_deletion() {
                 alt_quals.push(element.qual());
             } else {
                 *ref_depth += 1;
             }
-        })?;
+        })
+        .map_err(malformed)?;
     }
     let sites = (bases.calls.iter()).zip(pileups).enumerate();
     sites
@@ -337,6 +328,10 @@ pub fn calculate_somatic_ref_confidence(
             ),
         })
         .collect()
+}
+
+fn malformed(read: MalformedRead) -> EngineError {
+    runtime(format!("{:?}", ReadStateError::Malformed(read)))
 }
 
 fn runtime(message: String) -> EngineError {
@@ -467,68 +462,115 @@ impl Memo {
     }
 }
 
-/// What one pileup element adds to each genotype's likelihood in
-/// `calcGenotypeLikelihoodsOfRefVsAny`: `refLikelihood + log10(ploidy)` to hom-ref,
-/// `approximateLog10SumLog10(refLikelihood + log10(j), nonRefLikelihood + log10(i))` to each mixed
-/// genotype and `nonRefLikelihood + log10(ploidy)` to hom-non-ref. Those depend on the element's
-/// quality and on whether it is an alternate only, so each is computed once, by the reference's
-/// own expressions, the first time it is asked for.
+/// What a read adds to the sums of a locus in `calcGenotypeLikelihoodsOfRefVsAny`.
+///
+/// The sums are the likelihoods of the `ploidy + 1` genotypes and, last, a count of the reads. A
+/// read adds `refLikelihood + log10(ploidy)` to hom-ref, `approximateLog10SumLog10(refLikelihood +
+/// log10(j), nonRefLikelihood + log10(i))` to each mixed genotype and `nonRefLikelihood +
+/// log10(ploidy)` to hom-non-ref, all times its weight. Those depend on the quality and on whether
+/// it is an alternate only, so each is computed once, by the reference's own expressions.
 #[derive(Clone)]
 pub(crate) struct RefVsAnyTerms {
-    count: usize,
-    pub(crate) log10_ploidy: f64,
-    log10_one_third: f64,
-    // `log10(i)` and `log10(j)` per element in the reference.
-    log10_counts: Vec<f64>,
-    /// `count` terms per (quality, alternate), and whether they are filled yet.
-    values: Vec<f64>,
-    filled: Vec<bool>,
+    /// How many sums a locus has.
+    pub(crate) width: usize,
+    log10_ploidy: f64,
+    /// A row of terms for each quality, with the reference's base and with another.
+    rows: Vec<f64>,
+    /// The same but for the qualities that do not count, whose rows add nothing.
+    rows_of_runs: Vec<f64>,
 }
 
+/// What an alternate adds to the count of a locus' reads, beside the one of any read: so one number
+/// holds both depths, exactly, up to as many reads.
+const ALTERNATE: i64 = 1 << 26;
+
 impl RefVsAnyTerms {
-    pub(crate) fn new(ploidy: usize) -> Self {
-        let count = ploidy + 1;
+    /// The bases that count are those of a quality above `threshold`, compared as Java compares its
+    /// bytes.
+    pub(crate) fn new(ploidy: usize, threshold: u8, alt_weight: f64) -> Self {
+        use jmath::math::log10;
+        let width = ploidy + 2;
+        let (log10_ploidy, log10_one_third) = (log10(ploidy as f64), -log10(3.0));
+        let mut rows = vec![0.0; 512 * width];
+        for (number, row) in rows.chunks_exact_mut(width).enumerate() {
+            let (qual, is_alt) = ((number / 2) as u8, number % 2 == 1);
+            let right = qual_to_prob_log10(qual);
+            let wrong = f64::from(qual) * -0.1 + log10_one_third;
+            let (reference, non_ref, weight) = if is_alt {
+                (wrong, right, alt_weight)
+            } else {
+                (right, wrong, 1.0)
+            };
+            row[0] = weight * (reference + log10_ploidy);
+            row[ploidy] = weight * (non_ref + log10_ploidy);
+            for (i, term) in row.iter_mut().enumerate().take(ploidy).skip(1) {
+                let of_ref = reference + log10((ploidy - i) as f64);
+                let of_alt = non_ref + log10(i as f64);
+                *term = weight * approximate_log10_sum_log10(of_ref, of_alt);
+            }
+            row[ploidy + 1] = (1 + i64::from(is_alt) * ALTERNATE) as f64;
+        }
+        let mut rows_of_runs = rows.clone();
+        for (qual, rows) in (0..=u8::MAX).zip(rows_of_runs.chunks_exact_mut(2 * width)) {
+            if (qual as i8) <= (threshold as i8) {
+                rows.fill(0.0);
+            }
+        }
         RefVsAnyTerms {
-            count,
-            log10_ploidy: jmath::math::log10(ploidy as f64),
-            log10_one_third: -jmath::math::log10(3.0),
-            log10_counts: (0..count).map(|k| jmath::math::log10(k as f64)).collect(),
-            values: vec![0.0; 512 * count],
-            filled: vec![false; 512],
+            width,
+            log10_ploidy,
+            rows,
+            rows_of_runs,
         }
     }
 
-    pub(crate) fn get(&mut self, qual: u8, is_alt: bool) -> &[f64] {
-        let key = usize::from(qual) * 2 + usize::from(is_alt);
-        let count = self.count;
-        let terms = &mut self.values[key * count..(key + 1) * count];
-        if !self.filled[key] {
-            self.filled[key] = true;
-            let qual_to_error_log10 = f64::from(qual) * -0.1;
-            let (reference, non_ref) = if is_alt {
-                (
-                    qual_to_error_log10 + self.log10_one_third,
-                    qual_to_prob_log10(qual),
-                )
-            } else {
-                (
-                    qual_to_prob_log10(qual),
-                    qual_to_error_log10 + self.log10_one_third,
-                )
-            };
-            terms[0] = reference + self.log10_ploidy;
-            terms[count - 1] = non_ref + self.log10_ploidy;
-            let mut j = count as i64 - 2;
-            for (i, slot) in terms.iter_mut().enumerate().take(count - 1).skip(1) {
-                *slot = approximate_log10_sum_log10(
-                    reference + self.log10_counts[j as usize],
-                    non_ref + self.log10_counts[i],
-                );
-                j -= 1;
+    /// Adds a read that counts to the sums of a locus.
+    pub(crate) fn add(&self, sums: &mut [f64], qual: u8, is_alt: bool) {
+        let row = 2 * usize::from(qual) + usize::from(is_alt);
+        for (sum, term) in sums.iter_mut().zip(&self.rows[row * self.width..]) {
+            *sum += term;
+        }
+    }
+
+    /// Adds those bases of a run that count to `sums`, which begin with those of its first locus.
+    pub(crate) fn add_run(&self, sums: &mut [f64], run: &Run<'_>, ref_bases: &[u8]) {
+        /// Where the compiler knows `width` it needs no loop over the terms.
+        #[inline(always)]
+        fn add(sums: &mut [f64], rows: &[f64], width: usize, run: &Run<'_>, ref_bases: &[u8]) {
+            let bases = run.bases.iter().zip(run.quals).zip(ref_bases);
+            for (sums, ((base, qual), ref_base)) in sums.chunks_exact_mut(width).zip(bases) {
+                let row = 2 * usize::from(*qual) + usize::from(base != ref_base);
+                for (sum, term) in sums.iter_mut().zip(&rows[row * width..][..width]) {
+                    *sum += term;
+                }
             }
         }
-        terms
+        match self.width {
+            // Diploid.
+            4 => add(sums, &self.rows_of_runs, 4, run, ref_bases),
+            width => add(sums, &self.rows_of_runs, width, run, ref_bases),
+        }
     }
+
+    /// Takes `log10(ploidy)` off a locus' likelihoods for each of its reads, which every term they
+    /// added holds, and gives its depths: the reads with the reference's base, and the alternates.
+    pub(crate) fn take_ploidy_off(&self, sums: &mut [f64]) -> (i32, i32) {
+        let (count, likelihoods) = sums.split_last_mut().expect("the count");
+        let (reads, alternates) = (*count as i64 % ALTERNATE, *count as i64 / ALTERNATE);
+        let denominator = reads as f64 * self.log10_ploidy;
+        for value in likelihoods {
+            *value -= denominator;
+        }
+        ((reads - alternates) as i32, alternates as i32)
+    }
+}
+
+/// The [`RefVsAnyTerms`] of the reference model, made once for each ploidy.
+fn terms_of(ploidy: usize) -> Arc<RefVsAnyTerms> {
+    static MADE: Mutex<BTreeMap<usize, Arc<RefVsAnyTerms>>> = Mutex::new(BTreeMap::new());
+    let mut made = MADE.lock().expect("nothing panics under the lock");
+    let terms = || Arc::new(RefVsAnyTerms::new(ploidy, BASE_QUAL_THRESHOLD, 1.0));
+    made.entry(ploidy).or_insert_with(terms).clone()
 }
 
 /// What the reads over a base add up to there, beside its likelihoods.
@@ -542,84 +584,164 @@ struct Depths {
 
 /// `calcGenotypeLikelihoodsOfRefVsAny(ploidy, pileup, refBase, BASE_QUAL_THRESHOLD, null, true)`
 /// and `calcNReadsWithNoPlausibleIndelsReads(pileup, ...)` of each base of the span: its depths,
-/// and its `ploidy + 1` likelihoods.
+/// and its sums, the `ploidy + 1` likelihoods first.
 fn ref_vs_any(
     bases: &Bases<'_>,
     ploidy: usize,
     arguments: &RefConfidenceArguments,
 ) -> Result<(Vec<Depths>, Vec<f64>), EngineError> {
-    let count = ploidy + 1;
-    let mut terms = RefVsAnyTerms::new(ploidy);
-    let mut depths = vec![Depths::default(); bases.calls.len()];
-    let mut likelihoods = vec![0.0; depths.len() * count];
+    let terms = &*terms_of(ploidy);
+    let mut adding = RefVsAny {
+        bases,
+        arguments,
+        terms,
+        informative: vec![0; bases.calls.len()],
+        sums: vec![0.0; bases.calls.len() * terms.width],
+    };
     for &read in &bases.reads {
+        adding.add(read)?;
+    }
+    let mut sums = adding.sums;
+    let loci = sums.chunks_exact_mut(terms.width).zip(adding.informative);
+    let depths = loci.zip(&bases.calls).map(|((sums, informative), call)| {
+        if call.is_some() {
+            sums.fill(0.0);
+            return Depths::default();
+        }
+        let (reference, non_ref) = terms.take_ploidy_off(sums);
+        Depths {
+            reference,
+            non_ref,
+            informative: usize::from(informative).min(MAX_N_INDEL_INFORMATIVE_READS + 1),
+        }
+    });
+    let depths = depths.collect();
+    Ok((depths, sums))
+}
+
+/// The sums of a span's bases while its reads are added.
+struct RefVsAny<'b, 'a> {
+    bases: &'b Bases<'a>,
+    arguments: &'b RefConfidenceArguments,
+    terms: &'b RefVsAnyTerms,
+    /// By base, the reads with no plausible indel there. Past the cap it is only known to be past.
+    informative: Vec<u8>,
+    /// By base, its likelihoods and the count of its reads. Those under a call are not looked at.
+    sums: Vec<f64>,
+}
+
+impl<'a> RefVsAny<'_, 'a> {
+    fn add(&mut self, read: &'a BamRecord) -> Result<(), EngineError> {
         // Each made once, for the first base that asks.
         let mut informative = None;
         let mut soft_clips = None;
-        bases.elements_of(read, |at, element| {
-            let depths = &mut depths[at];
-            let ref_offset = bases.ref_start + at;
-            let ref_base = bases.ref_bases[ref_offset];
-            // One read past the cap, no more are asked.
-            if depths.informative <= MAX_N_INDEL_INFORMATIVE_READS
-                && !element.is_before_deletion_start()
-                && !element.is_before_insertion()
-                && !element.is_deletion()
-            {
-                let offset = cigar_modified_offset(&element);
-                let bits: &Vec<bool> = informative.get_or_insert_with(|| {
-                    let max_indel_size = arguments.indel_informative_depth_indel_size;
-                    informative_bases(read, offset, bases.ref_bases, ref_offset, max_indel_size)
-                });
-                depths.informative += usize::from(bits.get(offset).copied().unwrap_or(false));
+        let span = self.bases.span;
+        pieces_of(read, (span.start, span.end), |piece| match piece {
+            Piece::Run(run) if self.arguments.use_soft_clipped_bases => {
+                self.add_run(&run, &mut informative);
             }
+            Piece::Run(run) => (0..run.bases.len()).for_each(|at| {
+                let (position, element) = run.element(at);
+                self.add_one(position, &element, &mut informative, &mut soft_clips);
+            }),
+            Piece::One(position, element) => {
+                self.add_one(position, &element, &mut informative, &mut soft_clips);
+            }
+        })
+        .map_err(malformed)?;
+        match soft_clips {
+            Some(Err(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
 
-            let qual = if element.is_deletion() {
-                // `getDeletionQuality(p, refBase, true)`.
-                let next = (element.offset + 1) as usize;
-                if arguments.flow_based_model && read.read_bases[next] == ref_base {
-                    read.base_qualities[next]
-                } else {
-                    arguments.ref_model_deletion_quality
-                }
-            } else {
-                element.qual()
-            };
-            if (qual as i8) <= (BASE_QUAL_THRESHOLD as i8)
-                && (arguments.flow_based_model || !element.is_deletion())
-            {
-                return;
-            }
-            if !arguments.use_soft_clipped_bases {
-                let position = bases.span.start + at as i32;
-                match soft_clips.get_or_insert_with(|| original_soft_clips(read)) {
-                    Ok((start, end)) if *start <= position && position <= *end => {}
-                    _ => return,
-                }
-            }
-            // `isAltAfterAssembly`.
-            let is_alt = element.base() != ref_base || element.is_deletion();
-            if is_alt {
-                depths.non_ref += 1;
-            } else {
-                depths.reference += 1;
-            }
-            let slots = &mut likelihoods[at * count..(at + 1) * count];
-            for (slot, term) in slots.iter_mut().zip(terms.get(qual, is_alt)) {
-                *slot += term;
-            }
-        })?;
-        if let Some(Err(error)) = soft_clips {
-            return Err(error);
-        }
+    /// Whether the base `at` still asks a read if it has no plausible indel there: one read past
+    /// the cap, no more are asked.
+    fn asks(&self, at: usize) -> bool {
+        self.bases.calls[at].is_none()
+            && usize::from(self.informative[at]) <= MAX_N_INDEL_INFORMATIVE_READS
     }
-    for (depths, likelihoods) in depths.iter().zip(likelihoods.chunks_exact_mut(count)) {
-        let denominator = f64::from(depths.reference + depths.non_ref) * terms.log10_ploidy;
-        for value in likelihoods {
-            *value -= denominator;
+
+    fn add_run(&mut self, run: &Run<'a>, informative: &mut Option<Vec<bool>>) {
+        let at = (run.locus - self.bases.span.start) as usize;
+        let loci = at..at + run.bases.len();
+        let offset = cigar_modified_offset(&run.first);
+        if informative.is_none() {
+            let first = loci.clone().find(|&at| self.asks(at));
+            let bits = |first| self.informative_bases(run.first.read, offset + first - at, first);
+            *informative = first.map(bits);
         }
+        // A base that no longer asks is past the cap already.
+        let bits = informative.as_ref().and_then(|bits| bits.get(offset..));
+        let counts = self.informative[loci.clone()].iter_mut();
+        for (count, bit) in counts.zip(bits.unwrap_or_default()) {
+            *count = count.saturating_add(u8::from(*bit));
+        }
+        let sums = &mut self.sums[at * self.terms.width..];
+        let ref_bases = &self.bases.ref_bases[self.bases.ref_start + at..];
+        (self.terms).add_run(sums, run, &ref_bases[..run.bases.len()]);
     }
-    Ok((depths, likelihoods))
+
+    fn add_one(
+        &mut self,
+        position: i32,
+        element: &PileupElement<'a>,
+        informative: &mut Option<Vec<bool>>,
+        soft_clips: &mut Option<Result<(i32, i32), EngineError>>,
+    ) {
+        let (bases, arguments, read) = (self.bases, self.arguments, element.read);
+        let at = (position - bases.span.start) as usize;
+        if bases.calls[at].is_some() {
+            return;
+        }
+        let ref_base = bases.ref_bases[bases.ref_start + at];
+        if self.asks(at)
+            && !element.is_before_deletion_start()
+            && !element.is_before_insertion()
+            && !element.is_deletion()
+        {
+            let offset = cigar_modified_offset(element);
+            let bits = informative.get_or_insert_with(|| self.informative_bases(read, offset, at));
+            self.informative[at] += u8::from(bits.get(offset).copied().unwrap_or(false));
+        }
+
+        let qual = if element.is_deletion() {
+            // `getDeletionQuality(p, refBase, true)`.
+            let next = (element.offset + 1) as usize;
+            if arguments.flow_based_model && read.read_bases[next] == ref_base {
+                read.base_qualities[next]
+            } else {
+                arguments.ref_model_deletion_quality
+            }
+        } else {
+            element.qual()
+        };
+        if (qual as i8) <= (BASE_QUAL_THRESHOLD as i8)
+            && (arguments.flow_based_model || !element.is_deletion())
+        {
+            return;
+        }
+        if !arguments.use_soft_clipped_bases {
+            match soft_clips.get_or_insert_with(|| original_soft_clips(read)) {
+                Ok((start, end)) if *start <= position && position <= *end => {}
+                _ => return,
+            }
+        }
+        // `isAltAfterAssembly`.
+        let is_alt = element.base() != ref_base || element.is_deletion();
+        let sums = &mut self.sums[at * self.terms.width..][..self.terms.width];
+        self.terms.add(sums, qual, is_alt);
+    }
+
+    /// [`informative_bases`] of a read whose base `offset` lies on the base `at`, which asks.
+    fn informative_bases(&self, read: &BamRecord, offset: usize, at: usize) -> Vec<bool> {
+        let (bases, size) = (
+            self.bases,
+            self.arguments.indel_informative_depth_indel_size,
+        );
+        let reference = (bases.ref_bases, bases.plain);
+        informative_bases(read, offset, reference, bases.ref_start + at, size)
+    }
 }
 
 /// `getOriginalSoftStart` and `getOriginalSoftEnd`: the `os` and `oe` tags finalization wrote.
@@ -763,71 +885,51 @@ fn aligned_one_to_one(read: &BamRecord) -> (Cow<'_, [u8]>, Cow<'_, [u8]>) {
 
 /// `readHasNoPlausibleIdealsOfSize`'s bitset, computed at `read_start` against the reference from
 /// `ref_start`: true where no indel of up to `max_indel_size` bases explains the read better than
-/// its alignment.
+/// its alignment. Past its end all are false.
+///
+/// `plain` is [`Bases::plain`] of `ref_bases`.
 fn informative_bases(
     read: &BamRecord,
     read_start: usize,
-    ref_bases: &[u8],
+    (ref_bases, plain): (&[u8], bool),
     ref_start: usize,
     max_indel_size: usize,
 ) -> Vec<bool> {
     let read_length = read.read_bases.len();
-    let mut bits = vec![false; read_length.max(1)];
-    let mut set = |bits: &mut Vec<bool>, index: usize, value: bool| {
-        if index >= bits.len() {
-            bits.resize(index + 1, false);
-        }
-        bits[index] = value;
-    };
-    if read_length as i64 - (read_start as i64) < max_indel_size as i64
-        || ref_bases.len() as i64 - (ref_start as i64) < max_indel_size as i64
-    {
-        return bits;
+    if read_length < read_start + max_indel_size || ref_bases.len() < ref_start + max_indel_size {
+        return Vec::new();
     }
-    let secondary_break = read_length as i64 - max_indel_size as i64;
     let (bases, quals) = aligned_one_to_one(read);
-    if bases.len() as i64 - read_start as i64 <= max_indel_size as i64 {
-        return bits;
+    if bases.len() <= read_start + max_indel_size {
+        return Vec::new();
     }
-    let (last, reference_shorter) = if bases.len() < ref_bases.len() - ref_start + read_start + 1 {
-        (bases.len() as i64 - max_indel_size as i64, false)
+    let reference_shorter = bases.len() > ref_bases.len() - ref_start + read_start;
+    let last = if reference_shorter {
+        ref_bases.len() - ref_start + read_start + 1 - max_indel_size
     } else {
-        (
-            ref_bases.len() as i64 - ref_start as i64 + read_start as i64 - max_indel_size as i64
-                + 1,
-            true,
-        )
+        bases.len() - max_indel_size
     };
-    let baseline = baseline_mismatch_qualities(&bases, &quals, read_start, ref_bases, ref_start);
+    let past_break = read_length - max_indel_size + 1;
+
+    let aligned = (&bases[read_start..], &quals[read_start..]);
+    let reference = &ref_bases[ref_start..];
+    let baseline = baseline_mismatch_qualities(aligned, reference, plain);
+    // True where an indel is plausible, until all of them are flipped.
+    let mut bits = vec![false; bases.len()];
+    let marked = last.min(past_break);
     for indel_size in 1..=max_indel_size {
-        for insertion in [false, true] {
+        for (read_shift, ref_shift) in [(0, indel_size), (indel_size, 0)] {
+            let marked = &mut bits[read_start.min(marked)..marked];
             traverse_for_indel_mismatches(
-                &mut bits,
-                &mut set,
-                read_start,
-                &bases,
-                &quals,
-                last,
-                secondary_break,
-                ref_start,
-                ref_bases,
-                &baseline,
-                indel_size,
-                insertion,
+                marked, aligned, reference, &baseline, read_shift, ref_shift,
             );
         }
     }
-    let flip_to = if last <= secondary_break {
-        last
-    } else {
-        secondary_break + 1
-    };
-    for index in 0..flip_to.max(0) as usize {
-        let current = bits.get(index).copied().unwrap_or(false);
-        set(&mut bits, index, !current);
+    for bit in &mut bits[..marked] {
+        *bit = !*bit;
     }
-    if last <= secondary_break && reference_shorter {
-        set(&mut bits, (last - 1) as usize, false);
+    if last < past_break && reference_shorter {
+        bits[last - 1] = false;
     }
     bits
 }
@@ -835,69 +937,67 @@ fn informative_bases(
 /// `calculateBaselineMMQualities`: from each position on, the summed quality of the mismatches
 /// against the reference.
 fn baseline_mismatch_qualities(
-    bases: &[u8],
-    quals: &[u8],
-    read_start: usize,
-    ref_bases: &[u8],
-    ref_start: usize,
+    (bases, quals): (&[u8], &[u8]),
+    reference: &[u8],
+    plain: bool,
 ) -> Vec<i32> {
-    let n = (bases.len() - read_start).min(ref_bases.len() - ref_start);
+    const TOGETHER: usize = 16;
+    let n = bases.len().min(reference.len());
     let mut results = vec![0; n];
     let mut sum = 0i32;
-    for i in (0..n).rev() {
-        if is_mismatch(bases[read_start + i], ref_bases[ref_start + i]) {
-            sum += i32::from(quals[read_start + i] as i8);
+    let blocks = (results.rchunks_mut(TOGETHER))
+        .zip(
+            bases[..n]
+                .rchunks(TOGETHER)
+                .zip(quals[..n].rchunks(TOGETHER)),
+        )
+        .zip(reference[..n].rchunks(TOGETHER));
+    for ((results, (bases, quals)), reference) in blocks {
+        // Most reads are the reference but for a base or two.
+        if plain && bases == reference {
+            results.fill(sum);
+            continue;
         }
-        results[i] = sum;
+        let bases = bases.iter().zip(quals).zip(reference);
+        for (result, ((&base, &qual), &ref_base)) in results.iter_mut().zip(bases).rev() {
+            if is_mismatch(base, ref_base) {
+                sum += i32::from(qual as i8);
+            }
+            *result = sum;
+        }
     }
     results
 }
 
-/// `traverseEndOfReadForIndelMismatches`: walking back from the end of the read with an indel of
-/// `indel_size` assumed, mark each base where the indel costs no more than the alignment.
-#[allow(clippy::too_many_arguments)]
+/// `traverseEndOfReadForIndelMismatches`: walking back from the end of the read with an insertion
+/// of `read_shift` bases assumed, or a deletion of `ref_shift`, mark each base where the indel costs
+/// no more than the alignment. The bases past `marked` are walked over, and none of them is marked.
 fn traverse_for_indel_mismatches(
-    bits: &mut Vec<bool>,
-    set: &mut dyn FnMut(&mut Vec<bool>, usize, bool),
-    read_start: usize,
-    bases: &[u8],
-    quals: &[u8],
-    last: i64,
-    secondary_break: i64,
-    ref_start: usize,
-    ref_bases: &[u8],
+    marked: &mut [bool],
+    (bases, quals): (&[u8], &[u8]),
+    reference: &[u8],
     baseline: &[i32],
-    indel_size: usize,
-    insertion: bool,
+    read_shift: usize,
+    ref_shift: usize,
 ) {
-    let global = baseline[0];
+    let count =
+        (bases.len().saturating_sub(read_shift)).min(reference.len().saturating_sub(ref_shift));
     let mut quality_sum = 0i32;
-    let insertion_length = if insertion { indel_size as i64 } else { 0 };
-    let deletion_length = if insertion { 0 } else { indel_size as i64 };
-    let direct = (bases.len() as i64 - read_start as i64 - insertion_length)
-        .min(ref_bases.len() as i64 - ref_start as i64 - deletion_length);
-    let mut read_offset = direct + insertion_length - 1;
-    let mut ref_offset = direct + deletion_length - 1;
-    while read_offset >= 0 && ref_offset >= 0 {
-        let read_base = bases[read_start + read_offset as usize];
-        let ref_base = ref_bases[ref_start + ref_offset as usize];
-        if is_mismatch(read_base, ref_base) {
-            quality_sum += i32::from(quals[read_start + read_offset as usize] as i8);
-            if quality_sum > global {
+    let shifted = (bases[read_shift.min(bases.len())..].iter())
+        .zip(&quals[read_shift.min(quals.len())..])
+        .zip(&reference[ref_shift.min(reference.len())..]);
+    for (site, ((&base, &qual), &ref_base)) in shifted.take(count).enumerate().rev() {
+        if is_mismatch(base, ref_base) {
+            quality_sum += i32::from(qual as i8);
+            if quality_sum > baseline[0] {
                 break;
             }
         }
-        let site = read_offset.min(ref_offset);
-        let at = read_start as i64 + site;
-        if bases[at as usize] != GAP_CHARACTER
-            && at < last
-            && at <= secondary_break
-            && baseline[site as usize] >= quality_sum
-        {
-            set(bits, at as usize, true);
+        if let Some(mark) = marked.get_mut(site) {
+            if bases[site] != GAP_CHARACTER && baseline[site] >= quality_sum {
+                *mark = true;
+            }
         }
-        read_offset -= 1;
-        ref_offset -= 1;
     }
 }
 
@@ -1032,6 +1132,154 @@ pub(crate) mod tests {
         contexts.into_iter().map(|c| (c.position, c)).collect()
     }
 
+    /// [`super::informative_bases`] as the reference has it: a `BitSet`, set and grown a bit at a time.
+    mod java {
+        use super::super::{aligned_one_to_one, is_mismatch, BamRecord, GAP_CHARACTER};
+
+        /// The bitset of `readHasNoPlausibleIdealsOfSize`, computed at `read_start` against the reference from
+        /// `ref_start`: true where no indel of up to `max_indel_size` bases explains the read better than
+        /// its alignment.
+        pub fn informative_bases(
+            read: &BamRecord,
+            read_start: usize,
+            ref_bases: &[u8],
+            ref_start: usize,
+            max_indel_size: usize,
+        ) -> Vec<bool> {
+            let read_length = read.read_bases.len();
+            let mut bits = vec![false; read_length.max(1)];
+            let mut set = |bits: &mut Vec<bool>, index: usize, value: bool| {
+                if index >= bits.len() {
+                    bits.resize(index + 1, false);
+                }
+                bits[index] = value;
+            };
+            if read_length as i64 - (read_start as i64) < max_indel_size as i64
+                || ref_bases.len() as i64 - (ref_start as i64) < max_indel_size as i64
+            {
+                return bits;
+            }
+            let secondary_break = read_length as i64 - max_indel_size as i64;
+            let (bases, quals) = aligned_one_to_one(read);
+            if bases.len() as i64 - read_start as i64 <= max_indel_size as i64 {
+                return bits;
+            }
+            let (last, reference_shorter) =
+                if bases.len() < ref_bases.len() - ref_start + read_start + 1 {
+                    (bases.len() as i64 - max_indel_size as i64, false)
+                } else {
+                    (
+                        ref_bases.len() as i64 - ref_start as i64 + read_start as i64
+                            - max_indel_size as i64
+                            + 1,
+                        true,
+                    )
+                };
+            let baseline =
+                baseline_mismatch_qualities(&bases, &quals, read_start, ref_bases, ref_start);
+            for indel_size in 1..=max_indel_size {
+                for insertion in [false, true] {
+                    traverse_for_indel_mismatches(
+                        &mut bits,
+                        &mut set,
+                        read_start,
+                        &bases,
+                        &quals,
+                        last,
+                        secondary_break,
+                        ref_start,
+                        ref_bases,
+                        &baseline,
+                        indel_size,
+                        insertion,
+                    );
+                }
+            }
+            let flip_to = if last <= secondary_break {
+                last
+            } else {
+                secondary_break + 1
+            };
+            for index in 0..flip_to.max(0) as usize {
+                let current = bits.get(index).copied().unwrap_or(false);
+                set(&mut bits, index, !current);
+            }
+            if last <= secondary_break && reference_shorter {
+                set(&mut bits, (last - 1) as usize, false);
+            }
+            bits
+        }
+
+        /// `calculateBaselineMMQualities`: from each position on, the summed quality of the mismatches
+        /// against the reference.
+        fn baseline_mismatch_qualities(
+            bases: &[u8],
+            quals: &[u8],
+            read_start: usize,
+            ref_bases: &[u8],
+            ref_start: usize,
+        ) -> Vec<i32> {
+            let n = (bases.len() - read_start).min(ref_bases.len() - ref_start);
+            let mut results = vec![0; n];
+            let mut sum = 0i32;
+            for i in (0..n).rev() {
+                if is_mismatch(bases[read_start + i], ref_bases[ref_start + i]) {
+                    sum += i32::from(quals[read_start + i] as i8);
+                }
+                results[i] = sum;
+            }
+            results
+        }
+
+        /// `traverseEndOfReadForIndelMismatches`: walking back from the end of the read with an indel of
+        /// `indel_size` assumed, mark each base where the indel costs no more than the alignment.
+        #[allow(clippy::too_many_arguments)]
+        fn traverse_for_indel_mismatches(
+            bits: &mut Vec<bool>,
+            set: &mut dyn FnMut(&mut Vec<bool>, usize, bool),
+            read_start: usize,
+            bases: &[u8],
+            quals: &[u8],
+            last: i64,
+            secondary_break: i64,
+            ref_start: usize,
+            ref_bases: &[u8],
+            baseline: &[i32],
+            indel_size: usize,
+            insertion: bool,
+        ) {
+            let global = baseline[0];
+            let mut quality_sum = 0i32;
+            let insertion_length = if insertion { indel_size as i64 } else { 0 };
+            let deletion_length = if insertion { 0 } else { indel_size as i64 };
+            let direct = (bases.len() as i64 - read_start as i64 - insertion_length)
+                .min(ref_bases.len() as i64 - ref_start as i64 - deletion_length);
+            let mut read_offset = direct + insertion_length - 1;
+            let mut ref_offset = direct + deletion_length - 1;
+            while read_offset >= 0 && ref_offset >= 0 {
+                let read_base = bases[read_start + read_offset as usize];
+                let ref_base = ref_bases[ref_start + ref_offset as usize];
+                if is_mismatch(read_base, ref_base) {
+                    quality_sum += i32::from(quals[read_start + read_offset as usize] as i8);
+                    if quality_sum > global {
+                        break;
+                    }
+                }
+                let site = read_offset.min(ref_offset);
+                let at = read_start as i64 + site;
+                if bases[at as usize] != GAP_CHARACTER
+                    && at < last
+                    && at <= secondary_break
+                    && baseline[site as usize] >= quality_sum
+                {
+                    set(bits, at as usize, true);
+                }
+                read_offset -= 1;
+                ref_offset -= 1;
+            }
+        }
+    }
+
     /// `calcGenotypeLikelihoodsOfRefVsAny(ploidy, pileup, refBase, BASE_QUAL_THRESHOLD, null,
     /// true)` and `calcNReadsWithNoPlausibleIndelsReads(pileup, ...)` as the reference has them,
     /// over a pileup.
@@ -1040,14 +1288,15 @@ pub(crate) mod tests {
         at: usize,
         bases: &Bases<'_>,
         arguments: &RefConfidenceArguments,
-        terms: &mut RefVsAnyTerms,
+        ploidy: usize,
         cache: &mut HashMap<String, Vec<bool>>,
     ) -> (Depths, Vec<f64>) {
         let ref_offset = bases.ref_start + at;
         let ref_base = bases.ref_bases[ref_offset];
         let position = bases.span.start + at as i32;
         let mut depths = Depths::default();
-        let mut likelihoods = vec![0.0; terms.count];
+        let log10 = |value: usize| jmath::math::log10(value as f64);
+        let mut likelihoods = vec![0.0; ploidy + 1];
         let mut read_count = 0usize;
         for element in pileup {
             let qual = if element.is_deletion() {
@@ -1077,11 +1326,21 @@ pub(crate) mod tests {
             } else {
                 depths.reference += 1;
             }
-            for (slot, term) in likelihoods.iter_mut().zip(terms.get(qual, is_alt)) {
-                *slot += term;
+            let right = qual_to_prob_log10(qual);
+            let wrong = f64::from(qual) * -0.1 + -log10(3);
+            let (reference, non_ref) = if is_alt {
+                (wrong, right)
+            } else {
+                (right, wrong)
+            };
+            likelihoods[0] += reference + log10(ploidy);
+            likelihoods[ploidy] += non_ref + log10(ploidy);
+            for (i, sum) in likelihoods.iter_mut().enumerate().take(ploidy).skip(1) {
+                *sum +=
+                    approximate_log10_sum_log10(reference + log10(ploidy - i), non_ref + log10(i));
             }
         }
-        let denominator = read_count as f64 * terms.log10_ploidy;
+        let denominator = read_count as f64 * log10(ploidy);
         for value in &mut likelihoods {
             *value -= denominator;
         }
@@ -1095,7 +1354,7 @@ pub(crate) mod tests {
             let offset = cigar_modified_offset(element);
             let bits = (cache.entry(element.read.read_name.clone())).or_insert_with(|| {
                 let max_indel_size = arguments.indel_informative_depth_indel_size;
-                informative_bases(
+                java::informative_bases(
                     element.read,
                     offset,
                     bases.ref_bases,
@@ -1113,6 +1372,56 @@ pub(crate) mod tests {
         (depths, likelihoods)
     }
 
+    /// From any base of a read on, over any part of the reference or the one it lies on, and with
+    /// bytes in both that are no bases, not even their own match.
+    #[test]
+    fn the_bases_with_no_plausible_indel_are_the_references() {
+        let mut random = JavaRandom::new(5);
+        let (mut set, mut clear, mut odd) = (0, 0, 0);
+        for round in 0..200 {
+            let mut reference = random_bases(&mut random, 160 + round);
+            if round % 3 == 0 {
+                // Repeats, where an indel costs nothing.
+                (0..reference.len()).for_each(|at| reference[at] = b"ACA"[at / 7 % 3]);
+            }
+            let mut reads = random_reads(&mut random, &reference, &["s"], 40);
+            let mut pick = |bound: usize| random.next_int_bound(bound.max(1) as i32) as usize;
+            for read in &mut reads {
+                let (offset, size) = (pick(read.read_bases.len()), pick(13));
+                let lies = read.alignment_start as usize - 1;
+                let from = pick(lies + 1);
+                let mut ref_bases = reference[from..].to_vec();
+                ref_bases.truncate(lies + offset - from + pick(60));
+                let start = match pick(3) {
+                    0 => pick(ref_bases.len()),
+                    _ => (lies + offset - from).min(ref_bases.len()),
+                };
+                // The same byte in both, where the one lies on the other.
+                let at = pick(read.read_bases.len());
+                if let (0, Some(base)) = (pick(2), ref_bases.get_mut(lies + at - from)) {
+                    *base = b"N.-*a"[pick(5)];
+                    read.read_bases[at] = *base;
+                }
+                let plain = !ref_bases.iter().any(|&base| is_mismatch(base, base));
+                let got = informative_bases(read, offset, (&ref_bases, plain), start, size);
+                let expected = java::informative_bases(read, offset, &ref_bases, start, size);
+                for at in 0..got.len().max(expected.len()) {
+                    let [got, expected] = [&got, &expected].map(|bits| bits.get(at) == Some(&true));
+                    assert_eq!(
+                        got, expected,
+                        "base {at}, {round}, {offset}, {start}, {size}"
+                    );
+                    *(if got { &mut set } else { &mut clear }) += 1;
+                }
+                odd += usize::from(!plain);
+            }
+        }
+        assert!(
+            set > 10_000 && clear > 10_000 && odd > 1000,
+            "{set} {clear} {odd}"
+        );
+    }
+
     /// Added up one read after the other, every base has what its pileup adds up to, to the bit.
     #[test]
     fn the_sums_of_the_reads_are_those_of_the_pileups() {
@@ -1121,7 +1430,11 @@ pub(crate) mod tests {
         let (mut capped, mut called, mut informative) = (0, 0, 0);
         for round in 0..24 {
             let reference = random_bases(&mut random, 400);
-            let reads = random_reads(&mut random, &reference, &["s"], 60 + 40 * round);
+            let mut reads = random_reads(&mut random, &reference, &["s"], 60 + 40 * round);
+            if round > 19 {
+                // Deeper than a byte counts.
+                reads = (reads.iter().flat_map(|r| vec![r.clone(); 2 * round])).collect();
+            }
             // The padded span starts at 21, the span at 41.
             let span = SimpleInterval::new("chr1", 41, 360).unwrap();
             let ref_bases = &reference[20..380];
@@ -1154,7 +1467,7 @@ pub(crate) mod tests {
             .unwrap();
 
             let pileups = pileups(bases.reads.iter().copied(), &["s"], &header);
-            let (mut terms, mut cache) = (RefVsAnyTerms::new(ploidy), HashMap::new());
+            let mut cache = HashMap::new();
             for (at, call) in bases.calls.iter().enumerate() {
                 let case = format!("round {round}, base {at}");
                 let (position, ref_base) = (span.start + at as i32, ref_bases[20 + at]);
@@ -1165,7 +1478,7 @@ pub(crate) mod tests {
                     (Depths::default(), vec![0.0; ploidy + 1], call.clone())
                 } else {
                     let (depths, sums) =
-                        of_pileup(pileup, at, &bases, &arguments, &mut terms, &mut cache);
+                        of_pileup(pileup, at, &bases, &arguments, ploidy, &mut cache);
                     // The somatic sums, as the reference has them.
                     let counted = || {
                         pileup
@@ -1184,7 +1497,7 @@ pub(crate) mod tests {
                 assert_eq!(depths[at], expected, "{case}");
                 let bits =
                     |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<u64>>();
-                let got = &likelihoods[at * (ploidy + 1)..(at + 1) * (ploidy + 1)];
+                let got = &likelihoods[at * (ploidy + 2)..][..=ploidy];
                 assert_eq!(bits(got), bits(&sums), "{case}");
                 assert_eq!(records[at], record, "{case}");
                 informative += usize::from(expected.informative > 0);

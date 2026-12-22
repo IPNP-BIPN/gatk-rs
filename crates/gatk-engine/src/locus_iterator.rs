@@ -71,8 +71,56 @@ pub fn adaptor_of(read: &BamRecord) -> Option<(i32, bool)> {
 /// and locus.
 pub fn elements_of<'a>(
     read: &'a BamRecord,
-    (first, last): (i32, i32),
+    window: (i32, i32),
     mut each: impl FnMut(i32, PileupElement<'a>),
+) -> Result<(), MalformedRead> {
+    pieces_of(read, window, |piece| match piece {
+        Piece::Run(run) => (0..run.bases.len()).for_each(|at| {
+            let (locus, element) = run.element(at);
+            each(locus, element);
+        }),
+        Piece::One(locus, element) => each(locus, element),
+    })
+}
+
+/// The bases strictly inside one aligned element of a read's cigar, or some of them.
+///
+/// None of them is before, after or next to an insertion, a deletion or a clip. What a tool makes of
+/// each hangs on the base, its quality and the reference, so it can go over the three side by side.
+pub struct Run<'a> {
+    /// The locus of the first.
+    pub locus: i32,
+    pub bases: &'a [u8],
+    pub quals: &'a [u8],
+    pub first: PileupElement<'a>,
+}
+
+impl<'a> Run<'a> {
+    /// The element of its base `at`, with its locus.
+    pub fn element(&self, at: usize) -> (i32, PileupElement<'a>) {
+        let (at, first) = (at as i32, &self.first);
+        let element = PileupElement::new(
+            first.read,
+            first.offset + at,
+            first.current_cigar_element,
+            first.current_cigar_offset,
+            first.offset_in_current_cigar + at,
+        );
+        (self.locus + at, element)
+    }
+}
+
+/// Some of a read's elements: many alike, or one with its locus.
+pub enum Piece<'a> {
+    Run(Run<'a>),
+    One(i32, PileupElement<'a>),
+}
+
+/// [`elements_of`], those of a [`Run`] handed over together.
+pub fn pieces_of<'a>(
+    read: &'a BamRecord,
+    (first, last): (i32, i32),
+    mut each: impl FnMut(Piece<'a>),
 ) -> Result<(), MalformedRead> {
     if read.alignment_start > last {
         return Ok(());
@@ -99,11 +147,31 @@ pub fn elements_of<'a>(
                 length
             };
             let end = held.min(to.saturating_sub(locus).saturating_add(1));
-            for at in from.saturating_sub(locus).max(0)..end {
+            let start = from.saturating_sub(locus).max(0);
+            let element = |at| {
                 // A deletion stays at the base before it.
                 let base = if on_read { offset + 1 + at } else { offset };
-                let element = PileupElement::new(read, base, element, index as i32, at);
-                each(locus + at, element);
+                PileupElement::new(read, base, element, index as i32, at)
+            };
+            let (mut at, past) = (start, end.min(length - 1));
+            while at < end {
+                let inside = (offset + 1 + at) as usize..(offset + 1 + past) as usize;
+                match read.base_qualities.get(inside.clone()) {
+                    Some(quals) if on_read && 0 < at && at < past => {
+                        each(Piece::Run(Run {
+                            locus: locus + at,
+                            bases: &read.read_bases[inside],
+                            quals,
+                            first: element(at),
+                        }));
+                        at = past;
+                    }
+                    // Also of a read without its qualities, for whoever asks for one.
+                    _ => {
+                        each(Piece::One(locus + at, element(at)));
+                        at += 1;
+                    }
+                }
             }
         }
         if on_read {

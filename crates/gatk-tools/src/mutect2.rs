@@ -53,7 +53,7 @@ use gatk_engine::fragment::Fragment;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
-use gatk_engine::locus_iterator::{elements_of, AlignmentContext};
+use gatk_engine::locus_iterator::{pieces_of, AlignmentContext, Piece};
 use gatk_engine::mutect_engine::log_likelihood_ratio;
 use gatk_engine::natural_log_utils::{log_sum_exp, normalize_from_log_to_linear_space, posteriors};
 use gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineArguments;
@@ -891,7 +891,7 @@ fn is_normal(read: &BamRecord, header: &SamHeader, arguments: &Mutect2Arguments)
 }
 
 /// [`activity`] of each locus of `interval`, and whether a read covers it: what its pileups add up
-/// to, added up one read after the other ([`elements_of`]).
+/// to, added up one read after the other ([`pieces_of`]).
 ///
 /// `reads`, in the order of the pileups, hold all those over the interval, `bases` are the
 /// contig's, `forced` says where a usable given record is, and `f1r2` counts for the only tumour
@@ -918,15 +918,49 @@ fn activities(
     let mut alternates: Vec<(usize, bool, usize, i8)> = Vec::new();
     for read in reads {
         let of_normal = is_normal(read, header, arguments);
-        elements_of(read, (interval.start, interval.end), |position, element| {
-            let at = (position - interval.start) as usize;
-            depths[at][usize::from(of_normal)] += 1;
-            let ref_base = bases[position as usize - 1];
-            if let Some((kind, qual)) = alternate(&element, position, ref_base, arguments) {
+        let mut look = |at: usize, element: &PileupElement<'_>, ref_base: u8| {
+            let position = interval.start + at as i32;
+            if let Some((kind, qual)) = alternate(element, position, ref_base, arguments) {
                 alternates.push((at, of_normal, kind, qual));
             }
-            if let (Some(args), false) = (&arguments.f1r2, of_normal) {
-                sites[at].add(&Element::from_pileup(&element, None), args);
+        };
+        let counted = arguments.f1r2.as_ref().filter(|_| !of_normal);
+        pieces_of(read, (interval.start, interval.end), |piece| match piece {
+            Piece::Run(run) => {
+                let at = (run.locus - interval.start) as usize;
+                let loci = at..at + run.bases.len();
+                for depths in &mut depths[loci.clone()] {
+                    depths[usize::from(of_normal)] += 1;
+                }
+                // Here only a base that is not the reference's can be an alternate.
+                let ref_bases = &bases[run.locus as usize - 1..][..run.bases.len()];
+                for (i, (base, ref_base)) in run.bases.iter().zip(ref_bases).enumerate() {
+                    if base != ref_base {
+                        look(at + i, &run.element(i).1, *ref_base);
+                    }
+                }
+                if let Some(args) = counted {
+                    let first = Element::from_pileup(&run.first, None);
+                    let elements = run.bases.iter().zip(run.quals);
+                    for (site, (&base, &qual)) in sites[loci].iter_mut().zip(elements) {
+                        site.add(
+                            &Element {
+                                base,
+                                qual,
+                                ..first
+                            },
+                            args,
+                        );
+                    }
+                }
+            }
+            Piece::One(position, element) => {
+                let at = (position - interval.start) as usize;
+                depths[at][usize::from(of_normal)] += 1;
+                look(at, &element, bases[position as usize - 1]);
+                if let Some(args) = counted {
+                    sites[at].add(&Element::from_pileup(&element, None), args);
+                }
             }
         })?;
     }
