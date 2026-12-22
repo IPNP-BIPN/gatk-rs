@@ -119,6 +119,18 @@ class Overlay(unittest.TestCase):
                 self.assertNotIn("log4j2.xml", z.namelist())
 
 
+    def test_a_rebuilt_jar_keeps_the_released_ones_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = Path(tmp) / "a.jar"
+            with zipfile.ZipFile(jar, "w") as z:
+                for name in ("New.class", "B.class", "A.class"):
+                    z.writestr(name, name)
+            drift.in_order(jar, ["A.class", "Gone.class", "B.class"])
+            with zipfile.ZipFile(jar) as z:
+                self.assertEqual(z.namelist(), ["A.class", "B.class", "New.class"])
+                self.assertEqual([z.read(n).decode() for n in z.namelist()], z.namelist())
+
+
 class Replay(unittest.TestCase):
     def test_a_row_names_the_first_line_that_moved(self):
         self.assertEqual(drift.first_difference("a\\nb\\nc", "a\\nB"), "`b` became `B`")

@@ -12,7 +12,9 @@ look by hand.
    Picard's default branches over its `htsjdk/` and `picard/` classes. Each jar goes in the pinned
    oracle image (`Dockerfile` here, `FROM gatk-rs-oracle:4.7.0.0`). The jar is built with
    `-DversionOverride=4.7.0.0`. Without it every golden would differ on the version string in its
-   `@PG` or `##GATKCommandLine` line.
+   `@PG` or `##GATKCommandLine` line. Its entries are put in the released jar's order: Barclay finds
+   the read filters in a jar's own order and declares and prints them in it, so a jar rebuilt from the
+   very same source gave other declarations and another usage text (gatk-rs issue 1808).
 2. **replay**: runs every suite of `tools/conformance/manifest.json` against both oracles, using
    `run_suite.py --oracle-image`, in 8 shards each. A divergence of `head` counts only where
    `gatk-head` still agrees with 4.7.0.0: a dependency head that breaks GATK (it happens, see

@@ -48,7 +48,8 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "tools" / "coverage"))
+sys.path[:0] = [str(REPO / "tools" / d) for d in ("conformance", "coverage")]
+import compare  # noqa: E402
 import run_array  # noqa: E402
 
 BASE_IMAGE = "gatk-rs-oracle:4.7.0.0"
@@ -191,6 +192,15 @@ def overlay(fat, layers, out):
             dst.writestr(info, data)
 
 
+def in_order(jar, names):
+    """List `jar`'s entries in the order of `names`, new ones last. Barclay finds the plugins in a jar's
+    own order, and prints the read filters in it, so a rebuilt jar must keep the released one's."""
+    rank = {name: i for i, name in enumerate(names)}
+    with zipfile.ZipFile(jar, "a") as z:
+        z.infolist().sort(key=lambda info: rank.get(info.filename, len(rank)))
+        z.comment = z.comment    # has the directory written again, and nothing else
+
+
 def build_jar(clones, state, cache, out):
     fat = build_component(clones, "gatk", state["gatk"], cache)
     pinned = {p: git(clone_dir(clones, p), "rev-parse", f"{PINS[p]}^{{commit}}") for p in PINS}
@@ -203,6 +213,11 @@ def build_jar(clones, state, cache, out):
         overlay(fat, layers, out)
     else:
         shutil.copy(fat, out)
+    released = Path(cache) / "released-entries.txt"
+    if not released.exists():
+        released.write_text(sh(["docker", "run", "--rm", "--platform", "linux/amd64", BASE_IMAGE,
+                                'jar tf "$GATK_JAR"']).stdout)
+    in_order(out, released.read_text().splitlines())
     return Path(out)
 
 
@@ -241,8 +256,7 @@ def first_difference(base, head):
     """The first line where two outcomes of an array row part, both sides, from just before they part."""
     for a, b in itertools.zip_longest(base.split("\\n"), head.split("\\n"), fillvalue="(nothing)"):
         if a != b:
-            start = max(0, len(os.path.commonprefix([a, b])) - 60)
-            return f"`{a[start:start + 200]}` became `{b[start:start + 200]}`"
+            return "`{}` became `{}`".format(*compare.apart(a, b))
 
 
 def array_corpus(image, tool, t, out, fixtures):
