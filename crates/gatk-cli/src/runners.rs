@@ -11204,46 +11204,28 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
     let sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
     let one_sample = samples.len() == 1;
     // One locus into the collector, or the refusal and whether the archive is written before it.
-    let mut step = |one: &gatk_tools::locus_walker::Applied<'_>,
+    let mut step = |contig: &str,
+                    position: i32,
+                    elements: Result<Vec<f1r2::Element<'_>>, Thrown>,
                     collector: &mut f1r2::Collector,
                     window: Option<&mut BaseWindow>|
      -> Result<(), (Thrown, bool)> {
         let Some(length) = sequences
             .iter()
-            .find(|sequence| sequence.name == one.context.contig)
+            .find(|sequence| sequence.name == contig)
             .map(|sequence| sequence.length)
         else {
             return Err((
                 Thrown::user(format!(
-                    "Contig {} not present in the sequence dictionary {}\n",
-                    one.context.contig,
+                    "Contig {contig} not present in the sequence dictionary {}\n",
                     gatk_tools::sequence_dictionary::pretty_print(&sequences)
                 )),
                 true,
             ));
         };
-        let mut elements = Vec::new();
-        for element in &one.context.pileup.elements {
-            let sample = sample_name(element.read);
-            // `splitBySample(header, null)`: a read with no sample is refused, but only on the
-            // path that splits, which is every sample count but one.
-            if sample.is_none() && !one_sample {
-                return Err((
-                    Thrown::user(format!(
-                        "SAM/BAM/CRAM file (unknown) is malformed: Read {} is missing the read \
-                         group (RG) tag, which is required by the GATK.  Please use \
-                         http://gatkforums.broadinstitute.org/discussion/59/\
-                         companion-utilities-replacereadgroups to fix this problem",
-                        element.read.read_name
-                    )),
-                    true,
-                ));
-            }
-            elements.push(f1r2::Element::from_pileup(element, sample));
-        }
+        let elements = elements.map_err(|thrown| (thrown, true))?;
         // `getKmerAround(position, 1)`: the window widened within the contig, and no k-mer at all
         // when the contig's end cut it short.
-        let position = one.context.position;
         let start = (position - 1).max(1);
         let end = (position + 1).min(length);
         let kmer = if end - start < 2 * f1r2::REF_CONTEXT_PADDING as i32 {
@@ -11252,18 +11234,12 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
             // The same bases a query answers, a window at a time: a streamed run only, which an
             // unreadable window sends back to the whole-list path.
             let bases = window
-                .bases(
-                    &mut reference,
-                    &one.context.contig,
-                    start,
-                    end,
-                    length as usize,
-                )
+                .bases(&mut reference, contig, start, end, length as usize)
                 .ok_or_else(|| (Thrown::user(String::new()), false))?;
             Some(String::from_utf8_lossy(bases).to_ascii_uppercase())
         } else {
             let bases = reference
-                .query(&one.context.contig, start, end)
+                .query(contig, start, end)
                 .map_err(|error| (Thrown::user(format!("{error:?}")), false))?;
             Some(String::from_utf8_lossy(&bases).to_ascii_uppercase())
         };
@@ -11281,13 +11257,28 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
                 true
             })
             .map_err(reads_traversal_error)?;
-        let done = gatk_tools::locus_walker::for_each_streamed(
+        let done = gatk_tools::locus_walker::for_each_locus(
             reads,
             &header,
             bounds,
             options,
             &filter,
-            |one| step(&one, &mut streamed, Some(&mut window)).is_ok(),
+            |locus| {
+                let (contig, position) = (locus.contig, locus.position);
+                let elements: Vec<_> = locus
+                    .elements()
+                    .map(|(sample, element)| f1r2::Element::from_pileup(&element, Some(sample)))
+                    .collect();
+                elements.is_empty()
+                    || step(
+                        contig,
+                        position,
+                        Ok(elements),
+                        &mut streamed,
+                        Some(&mut window),
+                    )
+                    .is_ok()
+            },
         );
         if done.is_ok() {
             archive(&streamed, true)?;
@@ -11307,7 +11298,25 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
             }
         };
     for one in &applied {
-        if let Err((thrown, archived)) = step(one, &mut collector, None) {
+        let elements = one.context.pileup.elements.iter().map(|element| {
+            let sample = sample_name(element.read);
+            // `splitBySample(header, null)`: a read with no sample is refused, but only on the
+            // path that splits, which is every sample count but one.
+            if sample.is_none() && !one_sample {
+                return Err(Thrown::user(format!(
+                    "SAM/BAM/CRAM file (unknown) is malformed: Read {} is missing the read \
+                     group (RG) tag, which is required by the GATK.  Please use \
+                     http://gatkforums.broadinstitute.org/discussion/59/\
+                     companion-utilities-replacereadgroups to fix this problem",
+                    element.read.read_name
+                )));
+            }
+            Ok(f1r2::Element::from_pileup(element, sample))
+        });
+        let (contig, position) = (&one.context.contig, one.context.position);
+        if let Err((thrown, archived)) =
+            step(contig, position, elements.collect(), &mut collector, None)
+        {
             if archived {
                 archive(&collector, false)?;
             }

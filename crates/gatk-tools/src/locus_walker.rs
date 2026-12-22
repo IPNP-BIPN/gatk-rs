@@ -372,10 +372,20 @@ pub struct Locus<'l> {
     pub contig: &'l str,
     pub position: i32,
     held: &'l mut [Held],
+    samples: &'l [Option<String>],
     options: Options,
 }
 
 impl<'l> Locus<'l> {
+    /// The elements of [`Locus::applied`]'s pileup, each with its read's sample.
+    pub fn elements(self) -> impl Iterator<Item = (&'l str, PileupElement<'l>)> {
+        let (position, samples, options) = (self.position, self.samples, self.options);
+        self.held.iter_mut().filter_map(move |held| {
+            let sample = samples[held.sample].as_deref().unwrap_or_default();
+            Some((sample, held.at(position, options)?))
+        })
+    }
+
     /// What `apply` gets here, or `None` when no read is in the pileup and the tool does not ask
     /// for empty loci: the traversal has no such locus. The reference is not read.
     pub fn applied(self) -> Option<Applied<'l>> {
@@ -406,6 +416,7 @@ struct Walk<'h> {
     span: usize,
     position: i32,
     options: Options,
+    samples: &'h [Option<String>],
     /// By sample, then in the order they came: the pileup's order. All on one contig.
     held: Vec<Held>,
     contig: i32,
@@ -472,6 +483,7 @@ impl Walk<'_> {
                     contig: name,
                     position: self.position,
                     held: &mut self.held,
+                    samples: self.samples,
                     options: self.options,
                 };
                 if !visit(locus) {
@@ -575,6 +587,7 @@ pub fn for_each_locus<E>(
         position: spans.first().map_or(0, |span| span.2),
         spans,
         options,
+        samples: &samples,
         held: Vec::new(),
         contig: -1,
         settled: i32::MAX,
