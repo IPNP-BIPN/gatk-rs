@@ -10572,7 +10572,10 @@ fn vcf_comparator_run(parser: &Parser, stream: bool) -> Outcome {
         ));
     }
     let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
-    let (driving, readers) = match stream
+    // The warnings are printed as they come, and a pipe would show them again if the run restarts.
+    let into_pipe = argument(parser, "output-warnings")
+        .is_some_and(|path| output_file::special(std::path::Path::new(&path)));
+    let (driving, readers) = match (stream && !into_pipe)
         .then(|| multi_variant::open_streamed(inputs.clone(), cross_validate))
         .flatten()
     {
@@ -10650,18 +10653,13 @@ fn vcf_comparator_run(parser: &Parser, stream: bool) -> Outcome {
     });
     // `throwOrWarn` prints each message to `--output-warnings`, which `closeTool` closes on
     // failure too, so the file keeps what was printed before the run stopped.
-    let write_thrown = |thrown: &[String]| -> Result<(), Thrown> {
-        match argument(parser, "output-warnings") {
-            Some(path) => std::fs::write(
-                &path,
-                thrown
-                    .iter()
-                    .map(|line| format!("{line}\n"))
-                    .collect::<String>(),
-            )
-            .map_err(|error| Thrown::user(format!("Couldn't write file {path} because {error}"))),
-            None => Ok(()),
-        }
+    let mut printed = match argument(parser, "output-warnings") {
+        Some(path) => Some(std::io::BufWriter::new(
+            std::fs::File::create(&path).map_err(|error| {
+                Thrown::user(format!("Couldn't write file {path} because {error}"))
+            })?,
+        )),
+        None => None,
     };
     let sources: Vec<(&str, &[String])> = driving
         .inputs
@@ -10704,33 +10702,30 @@ fn vcf_comparator_run(parser: &Parser, stream: bool) -> Outcome {
         &mut |warning| {
             let _ = writeln!(log, "WARN  VCFComparator - {warning}");
         },
+        // A `PrintStream`, which reports no failure.
+        &mut |message| {
+            if let Some(file) = &mut printed {
+                let _ = writeln!(file, "{message}");
+            }
+        },
     );
     drop(records);
     drop(log);
+    drop(printed);
     if let Some(refusal) = refusal {
         return Err(refusal);
     }
-    match compared {
-        Ok(thrown) => {
-            write_thrown(&thrown)?;
-            Ok(None)
-        }
-        Err(stopped) => Err(
-            match (write_thrown(&stopped.thrown), stopped.failure, stopped.at) {
-                (Err(thrown), _, _) => thrown,
-                (Ok(()), comparator::Failure::Limitation(message), _) => {
-                    Thrown::non_user(PORT_LIMITATION, message)
-                }
-                // `MultiVariantWalker.traverse` wraps whatever `apply` throws, naming the record it
-                // was on, and the cause is not what prints.
-                (Ok(()), _, Some((input, record))) => driving.apply_failure(input, &record),
-                (Ok(()), comparator::Failure::User(message), None) => Thrown::user(message),
-                (Ok(()), comparator::Failure::Runtime { class, message }, None) => {
-                    Thrown::non_user(class, message)
-                }
-            },
-        ),
-    }
+    let Err(stopped) = compared else {
+        return Ok(None);
+    };
+    Err(match (stopped.failure, stopped.at) {
+        (comparator::Failure::Limitation(message), _) => Thrown::non_user(PORT_LIMITATION, message),
+        // `MultiVariantWalker.traverse` wraps whatever `apply` throws, naming the record it was
+        // on, and the cause is not what prints.
+        (_, Some((input, record))) => driving.apply_failure(input, &record),
+        (comparator::Failure::User(message), None) => Thrown::user(message),
+        (comparator::Failure::Runtime { class, message }, None) => Thrown::non_user(class, message),
+    })
 }
 
 /// `FeatureInput.getName()` for an untagged input: its path made absolute.

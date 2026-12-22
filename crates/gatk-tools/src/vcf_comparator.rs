@@ -216,7 +216,7 @@ pub struct Stopped {
     /// failure. `None` for a failure after the traversal, which reaches the user unwrapped.
     pub at: Option<(usize, Box<VariantContext>)>,
     /// What `throwOrWarn` printed to `--output-warnings` before the run stopped, which the stream
-    /// keeps when `closeTool` closes it.
+    /// keeps when `closeTool` closes it. [`compare`]'s only: [`compare_merged`] hands it out.
     pub thrown: Vec<String>,
 }
 
@@ -499,23 +499,28 @@ fn null_pointer() -> Failure {
 /// A record as the comparison reads it: the file's record, the input it came from, and its INFO
 /// attributes in the order a `HashMap` of them iterates.
 #[derive(Debug, Clone)]
-struct Record {
-    source: String,
+struct Record<'a> {
+    source: &'a str,
+    /// Its own attributes are taken out, into the next field.
     vc: VariantContext,
     attributes: Vec<(String, Value)>,
 }
 
 /// The iteration order of a `HashMap` built by putting `entries` in order, at `capacity` buckets.
 fn hash_order(
-    entries: &[(String, Value)],
+    entries: Vec<(String, Value)>,
     capacity: Option<usize>,
 ) -> Result<Vec<(String, Value)>, Failure> {
+    // A reference block has no more than its END.
+    if entries.len() < 2 {
+        return Ok(entries);
+    }
     let mut map: JavaHashMap<String, Value> = match capacity {
         Some(capacity) => JavaHashMap::with_capacity(capacity),
         None => JavaHashMap::new(),
     };
     for (key, value) in entries {
-        map.insert(key.clone(), value.clone());
+        map.insert(key, value);
     }
     map.check().map_err(|_| {
         Failure::Limitation(
@@ -524,10 +529,7 @@ fn hash_order(
                 .to_string(),
         )
     })?;
-    Ok(map
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect())
+    Ok(map.into_entries().collect())
 }
 
 /// The bucket count a map copied from `size` entries into an empty map starts at: the entry count
@@ -536,13 +538,23 @@ fn copied_capacity(size: usize) -> usize {
     ((size as f32 / 0.75f32) + 1.0f32) as usize
 }
 
-impl Record {
+impl<'a> Record<'a> {
+    fn new(source: &'a str, mut vc: VariantContext) -> Result<Record<'a>, Failure> {
+        let attributes = Self::attributes(std::mem::take(&mut vc.attributes))?;
+        Ok(Record {
+            source,
+            vc,
+            attributes,
+        })
+    }
+
     /// A record's attributes as the codec decoded them. The INFO field is parsed into one map and handed to the
     /// builder, which copies it into another; every later builder copies it again at the same
     /// size, which keeps the order, so this is the order every comparison iterates in.
-    fn attributes(vc: &VariantContext) -> Result<Vec<(String, Value)>, Failure> {
-        let parsed = hash_order(&vc.attributes, None)?;
-        hash_order(&parsed, Some(copied_capacity(parsed.len())))
+    fn attributes(decoded: Vec<(String, Value)>) -> Result<Vec<(String, Value)>, Failure> {
+        let parsed = hash_order(decoded, None)?;
+        let size = parsed.len();
+        hash_order(parsed, Some(copied_capacity(size)))
     }
 
     fn attribute(&self, key: &str) -> Option<&Value> {
@@ -576,15 +588,14 @@ impl Record {
         &self.vc.alleles[1..]
     }
 
-    fn genotypes(&self) -> Vec<Genotype> {
-        self.vc.genotypes.iter().cloned().collect()
+    fn genotypes(&self) -> &[Genotype] {
+        &self.vc.genotypes
     }
 
-    fn genotype(&self, index: usize) -> Result<Genotype, Failure> {
+    fn genotype(&self, index: usize) -> Result<&Genotype, Failure> {
         let genotypes = self.genotypes();
         genotypes
             .get(index)
-            .cloned()
             .ok_or_else(|| index_out_of_bounds(index, genotypes.len()))
     }
 
@@ -805,7 +816,7 @@ struct Comparator<'a> {
     inbreeding_coeff_is_different: bool,
     fail_on_completion: bool,
     log: &'a mut dyn FnMut(&str),
-    thrown: Vec<String>,
+    print: &'a mut dyn FnMut(&str),
 }
 
 impl Comparator<'_> {
@@ -825,7 +836,7 @@ impl Comparator<'_> {
         }
         if self.options.warn_on_errors || self.options.finish_before_failing {
             self.warn(format!("***** {message} *****"));
-            self.thrown.push(message);
+            (self.print)(&message);
             if self.options.finish_before_failing {
                 self.fail_on_completion = true;
             }
@@ -873,7 +884,7 @@ impl Comparator<'_> {
             let max = pl.iter().copied().max().unwrap_or(0);
             return Ok(vc.qual() > 0.01 && max > 0);
         }
-        for genotype in &genotypes {
+        for genotype in genotypes {
             if genotype.is_hom_ref() {
                 continue;
             }
@@ -917,6 +928,12 @@ impl Comparator<'_> {
             }
         }
 
+        let no_calls_nearby = group.iter().any(|other| {
+            other
+                .genotypes()
+                .iter()
+                .any(|genotype| genotype.is_no_call() || genotype.gq == Some(0))
+        });
         for vc in group {
             // Only an expected record is compared, against whatever else starts where it does.
             if vc.source == "actual" {
@@ -958,12 +975,6 @@ impl Comparator<'_> {
                     .collect();
                 let expected_trimmed = self.trim_alleles(vc, &deletions)?;
                 let actual_trimmed = self.trim_alleles(matched, &deletions)?;
-                let no_calls_nearby = group.iter().any(|other| {
-                    other
-                        .genotypes()
-                        .iter()
-                        .any(|genotype| genotype.is_no_call() || genotype.gq == Some(0))
-                });
                 if self.single_sample && !(self.options.ignore_gq0 && no_calls_nearby) {
                     match self.validate_single_sample_deletions(
                         vc,
@@ -1080,17 +1091,17 @@ impl Comparator<'_> {
             };
             return Err(at(Failure::User(format!(
                 "phasing is swapped. Actual in phaseset {} has {} expected in phaseset {} has {}",
-                phase_set(&actual_genotype),
-                genotype_string(&actual_genotype),
-                phase_set(&expected_genotype),
-                genotype_string(&expected_genotype)
+                phase_set(actual_genotype),
+                genotype_string(actual_genotype),
+                phase_set(expected_genotype),
+                genotype_string(expected_genotype)
             ))));
         }
         if deletions.is_empty() {
             return Err(at(genotype_difference(
                 "called genotype alleles",
-                &genotype_string(&actual_genotype),
-                &genotype_string(&expected_genotype),
+                &genotype_string(actual_genotype),
+                &genotype_string(expected_genotype),
             )));
         }
 
@@ -1104,8 +1115,8 @@ impl Comparator<'_> {
         }
         if hom_ref_deletion {
             // Note the arguments: the EXPECTED record as actual, and every allele as alternates.
-            let dp = depth_for_qual(&vc.genotypes());
-            let as_ad = allele_depth_sum(&vc.genotypes())?;
+            let dp = depth_for_qual(vc.genotypes());
+            let as_ad = allele_depth_sum(vc.genotypes())?;
             match self.check_attributes(
                 &vc.attributes,
                 &matched.attributes,
@@ -1126,7 +1137,7 @@ impl Comparator<'_> {
                 Ok(()) => {}
             }
             return self
-                .check_genotypes(&expected_genotype, &actual_genotype, nearby_gq0)
+                .check_genotypes(expected_genotype, actual_genotype, nearby_gq0)
                 .map_err(at);
         }
         if deletions.iter().any(|deletion| deletion.source == "actual") {
@@ -1135,9 +1146,9 @@ impl Comparator<'_> {
                     "genotype alleles do not match at spanning deletion site. {} has {} and {} \
                      has {}",
                     vc.source,
-                    genotype_to_string(&expected_genotype),
+                    genotype_to_string(expected_genotype),
                     matched.source,
-                    genotype_to_string(&actual_genotype)
+                    genotype_to_string(actual_genotype)
                 ))));
             }
             return Ok(());
@@ -1196,8 +1207,8 @@ impl Comparator<'_> {
         }
 
         if !skip {
-            let dp = depth_for_qual(&expected.genotypes());
-            let as_ad = allele_depth_sum(&expected.genotypes())?;
+            let dp = depth_for_qual(expected.genotypes());
+            let as_ad = allele_depth_sum(expected.genotypes())?;
             self.check_attributes(
                 &actual.attributes,
                 &expected.attributes,
@@ -1242,7 +1253,7 @@ impl Comparator<'_> {
             }
             // The loop runs once per genotype and compares the FIRST each time.
             for _ in 0..actual.genotypes().len() {
-                self.check_genotypes(&actual.genotype(0)?, &expected.genotype(0)?, nearby_gq0)
+                self.check_genotypes(actual.genotype(0)?, expected.genotype(0)?, nearby_gq0)
                     .map_err(at)?;
             }
         }
@@ -1382,13 +1393,13 @@ impl Comparator<'_> {
         expected_dp: i32,
         expected_as_ad: i32,
     ) -> Result<(), Failure> {
-        let get = |map: &[(String, Value)], key: &str| -> Option<Value> {
+        fn get<'a>(map: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
             map.iter()
                 .find(|(name, _)| name == key)
-                .map(|(_, value)| value.clone())
-        };
-        let text = |value: Option<Value>| -> Result<String, Failure> {
-            value.as_ref().map(value_string).ok_or_else(null_pointer)
+                .map(|(_, value)| value)
+        }
+        let text = |value: Option<&Value>| -> Result<String, Failure> {
+            value.map(value_string).ok_or_else(null_pointer)
         };
 
         // The allele number first, because the rest cannot be expected to match without it. The
@@ -1397,7 +1408,7 @@ impl Comparator<'_> {
             let expected_number = text(get(expected, ALLELE_NUMBER_KEY))?;
             let equal = self.attribute_value_equal(
                 ALLELE_NUMBER_KEY,
-                &value_string(&actual_number),
+                &value_string(actual_number),
                 &expected_number,
             )?;
             self.allele_number_is_different = !equal;
@@ -1410,8 +1421,8 @@ impl Comparator<'_> {
                     _ => 1,
                 };
                 let expected_ac = get(expected, ALLELE_COUNT_KEY);
-                let actual_size = size(Some(&actual_ac));
-                if actual_size != size(expected_ac.as_ref()) && actual_size == actual_alts.len() {
+                let actual_size = size(Some(actual_ac));
+                if actual_size != size(expected_ac) && actual_size == actual_alts.len() {
                     return Ok(());
                 }
             }
@@ -1420,13 +1431,13 @@ impl Comparator<'_> {
         if let Some(actual_coefficient) = get(actual, INBREEDING_COEFFICIENT_KEY) {
             let result = match get(expected, INBREEDING_COEFFICIENT_KEY) {
                 Some(expected_coefficient) => {
-                    let a = parse_double(&value_string(&actual_coefficient))?;
-                    let e = parse_double(&value_string(&expected_coefficient))?;
+                    let a = parse_double(&value_string(actual_coefficient))?;
+                    let e = parse_double(&value_string(expected_coefficient))?;
                     Self::double_equal(INBREEDING_COEFFICIENT_KEY, a, e, 0.001)
                 }
                 None => Err(variant_difference(
                     INBREEDING_COEFFICIENT_KEY,
-                    &value_string(&actual_coefficient),
+                    &value_string(actual_coefficient),
                     "missing",
                 )),
             };
@@ -1442,7 +1453,7 @@ impl Comparator<'_> {
 
         if let Some(value) = get(actual, AS_INBREEDING_COEFFICIENT_KEY) {
             if !matches!(value, Value::List(_)) {
-                let a = parse_double(&value_string(&value))?;
+                let a = parse_double(&value_string(value))?;
                 let e = parse_double(&text(get(expected, AS_INBREEDING_COEFFICIENT_KEY))?)?;
                 match Self::double_equal(AS_INBREEDING_COEFFICIENT_KEY, a, e, 0.001) {
                     Ok(equal) => self.inbreeding_coeff_is_different = !equal,
@@ -1483,14 +1494,14 @@ impl Comparator<'_> {
                     if (key.contains("AS_") && key.contains("RAW")) || key == AS_SB_TABLE_KEY {
                         (
                             decode_raw_list(&value_string(expected_value)),
-                            decode_raw_list(&value_string(&actual_value)),
+                            decode_raw_list(&value_string(actual_value)),
                         )
                     } else {
                         let items = |value: &Value| match value {
                             Value::List(items) => items.iter().map(value_string).collect(),
                             other => vec![value_string(other)],
                         };
-                        (items(expected_value), items(&actual_value))
+                        (items(expected_value), items(actual_value))
                     };
                 if actual_list.len() != expected_list.len() && !key.contains("AS_") {
                     return Err(variant_difference(
@@ -1529,7 +1540,7 @@ impl Comparator<'_> {
                     if i >= actual_list.len() || i >= expected_list.len() {
                         return Err(variant_difference(
                             key,
-                            &value_string(&actual_value),
+                            &value_string(actual_value),
                             &value_string(expected_value),
                         ));
                     }
@@ -1608,13 +1619,13 @@ impl Comparator<'_> {
                 }
             } else {
                 let compared = if key.contains("RankSum") && !key.contains("AS_") {
-                    let a = parse_double(&value_string(&actual_value))?;
+                    let a = parse_double(&value_string(actual_value))?;
                     let e = parse_double(&value_string(expected_value))?;
                     Self::double_equal(key, a, e, self.options.ranksum_change_allowed)
                 } else {
                     self.attribute_value_equal(
                         key,
-                        &value_string(&actual_value),
+                        &value_string(actual_value),
                         &value_string(expected_value),
                     )
                 };
@@ -1627,7 +1638,7 @@ impl Comparator<'_> {
                     continue;
                 }
                 if key == QUAL_BY_DEPTH_KEY || key == AS_QUAL_BY_DEPTH_KEY {
-                    let a = parse_double(&value_string(&actual_value))?;
+                    let a = parse_double(&value_string(actual_value))?;
                     let e = parse_double(&value_string(expected_value))?;
                     if qual_by_depth_difference_is_acceptable(
                         a,
@@ -1660,7 +1671,7 @@ impl Comparator<'_> {
                                     "{key} difference (actual = {} versus expected:{} is larger \
                                      than expected, but so is DP (actual={actual_depth} versus \
                                      expected:{expected_depth})",
-                                    value_string(&actual_value),
+                                    value_string(actual_value),
                                     value_string(expected_value)
                                 ));
                             }
@@ -1813,7 +1824,11 @@ impl Comparator<'_> {
 
     /// `trimAlleles`: the record cut down to the alleles its genotypes call, the genotypes
     /// subset to match, and a record that is not hom-ref trimmed from the right.
-    fn trim_alleles(&self, variant: &Record, deletions: &[&Record]) -> Result<Record, Failure> {
+    fn trim_alleles<'r>(
+        &self,
+        variant: &Record<'r>,
+        deletions: &[&Record],
+    ) -> Result<Record<'r>, Failure> {
         let genotypes = variant.genotypes();
         let reference = variant.reference().clone();
         let mut relevant: Vec<Allele> = Vec::new();
@@ -1822,7 +1837,7 @@ impl Comparator<'_> {
                 relevant.push(allele.clone());
             }
         };
-        for genotype in &genotypes {
+        for genotype in genotypes {
             add(&reference, &mut relevant);
             if !genotype.alleles.iter().any(Allele::is_no_call) {
                 for allele in &genotype.alleles {
@@ -1880,28 +1895,35 @@ impl Comparator<'_> {
             .map(|(original, engine)| vcf_genotype(original, engine, &relevant))
             .collect();
 
-        let mut vc = variant.vc.clone();
-        vc.alleles = relevant.clone();
-        vc.genotypes = GenotypesContext::new(rebuilt);
+        let vc = VariantContext {
+            contig: variant.vc.contig.clone(),
+            start: variant.vc.start,
+            stop: variant.vc.stop,
+            id: variant.vc.id.clone(),
+            log10_p_error: variant.vc.log10_p_error,
+            filters: variant.vc.filters.clone(),
+            attributes: Vec::new(),
+            genotypes: GenotypesContext::new(rebuilt),
+            alleles: relevant,
+        };
         // A hom-ref record is built before the annotations are set, so whatever the subsetting
         // computed for it is thrown away.
         let hom_ref = genotypes.first().is_some_and(Genotype::is_hom_ref);
         if hom_ref {
             return Ok(Record {
-                source: variant.source.clone(),
+                source: variant.source,
                 vc,
                 attributes: variant.attributes.clone(),
             });
         }
-        let attributes = if relevant.len() != variant.alleles().len() {
-            let first = vc.genotypes.iter().next().cloned();
-            self.subset_annotations(variant, first.as_ref(), &kept)?
+        let attributes = if kept.len() != variant.alleles().len() {
+            self.subset_annotations(variant, vc.genotypes.first(), &kept)?
         } else {
             variant.attributes.clone()
         };
         Ok(Record {
-            source: variant.source.clone(),
-            vc: reverse_trim(&vc)?,
+            source: variant.source,
+            vc: reverse_trim(vc)?,
             attributes,
         })
     }
@@ -1939,7 +1961,7 @@ impl Comparator<'_> {
         }
         // `copyInfoAnnotations` reads the original record, attributes and alleles both.
         let mut source = variant.vc.clone();
-        source.attributes = original.clone();
+        source.attributes.clone_from(original);
 
         let mut destination: Vec<(String, Value)> = Vec::new();
         let put =
@@ -2006,7 +2028,8 @@ impl Comparator<'_> {
             }
         }
         // The builder copies the new map into one of its own, sized to it.
-        hash_order(&destination, Some(copied_capacity(destination.len())))
+        let size = destination.len();
+        hash_order(destination, Some(copied_capacity(size)))
     }
 }
 
@@ -2098,8 +2121,8 @@ fn vcf_genotype(original: &Genotype, subset: &EngineGenotype, alleles: &[Allele]
 }
 
 /// `GATKVariantContextUtils.reverseTrimAlleles`, shared with GenotypeGVCFs.
-fn reverse_trim(vc: &VariantContext) -> Result<VariantContext, Failure> {
-    crate::variant_trim::reverse_trim_alleles(vc.clone()).map_err(|message| Failure::Runtime {
+fn reverse_trim(vc: VariantContext) -> Result<VariantContext, Failure> {
+    crate::variant_trim::reverse_trim_alleles(vc).map_err(|message| Failure::Runtime {
         class: "java.lang.IllegalStateException",
         message,
     })
@@ -2211,16 +2234,20 @@ pub fn compare(
         .iter()
         .map(|input| (input.name.as_str(), input.samples.as_slice()))
         .collect();
-    let mut warnings = Vec::new();
-    let thrown = compare_merged(
+    let (mut warnings, mut thrown) = (Vec::new(), Vec::new());
+    let outcome = compare_merged(
         &sources,
         records,
         start_intervals,
         reference,
         options,
         &mut |message| warnings.push(message.to_string()),
-    )?;
-    Ok(Finished { warnings, thrown })
+        &mut |message| thrown.push(message.to_string()),
+    );
+    match outcome {
+        Ok(()) => Ok(Finished { warnings, thrown }),
+        Err(stopped) => Err(Stopped { thrown, ..stopped }),
+    }
 }
 
 /// The traversal: the merged records grouped by overlap, each group compared when the next record
@@ -2229,8 +2256,8 @@ pub fn compare(
 /// `sources` is each input's name and samples, and `records` every record with its input's index,
 /// in the merge's order, a failure of which ends the run. `start_intervals` is `-L` for
 /// `--ignore-variants-starting-outside-interval`; the records are already the ones the traversal
-/// reaches. `reference` is the reference's contigs. `log` is handed each warning as it is made;
-/// what comes back is what `throwOrWarn` prints to `--output-warnings`.
+/// reaches. `reference` is the reference's contigs. `log` is handed each warning as it is made, and
+/// `print` what `throwOrWarn` prints to `--output-warnings`: a run can make millions of them.
 pub fn compare_merged(
     sources: &[(&str, &[String])],
     records: impl Iterator<Item = Result<(usize, VariantContext), Failure>>,
@@ -2238,7 +2265,8 @@ pub fn compare_merged(
     reference: Option<&[String]>,
     options: &Options,
     log: &mut dyn FnMut(&str),
-) -> Result<Vec<String>, Stopped> {
+    print: &mut dyn FnMut(&str),
+) -> Result<(), Stopped> {
     let mut samples: Vec<&String> = sources.iter().flat_map(|source| source.1).collect();
     samples.sort();
     samples.dedup();
@@ -2249,25 +2277,21 @@ pub fn compare_merged(
         inbreeding_coeff_is_different: false,
         fail_on_completion: false,
         log,
-        thrown: Vec::new(),
+        print,
     };
-    let outcome = traverse(
+    traverse(
         &mut comparator,
         sources,
         records,
         start_intervals,
         reference,
         options,
-    );
-    let thrown = comparator.thrown;
-    match outcome {
-        Ok(()) => Ok(thrown),
-        Err((failure, at)) => Err(Stopped {
-            failure,
-            at,
-            thrown,
-        }),
-    }
+    )
+    .map_err(|(failure, at)| Stopped {
+        failure,
+        at,
+        thrown: Vec::new(),
+    })
 }
 
 /// `apply` over every group of overlapping records, then `onTraversalSuccess`.
@@ -2299,10 +2323,6 @@ fn traverse(
         if options.ignore_reference_blocks && vc.alleles.len() == 2 && is_non_ref(&vc.alleles[1]) {
             continue;
         }
-        let attributes = match Record::attributes(&vc) {
-            Ok(attributes) => attributes,
-            Err(failure) => return Err((failure, Some((input, Box::new(vc))))),
-        };
         if current.is_empty() {
             last_contig.clone_from(&vc.contig);
         } else if current[0].contig() != vc.contig || vc.start > last_end {
@@ -2317,11 +2337,8 @@ fn traverse(
             last_end = vc.stop;
             last_contig.clone_from(&vc.contig);
         }
-        current.push(Record {
-            source: sources[input].0.to_string(),
-            vc,
-            attributes,
-        });
+        // Its one failure is the port's own, which names no record.
+        current.push(Record::new(sources[input].0, vc).map_err(|failure| (failure, None))?);
     }
     if current.is_empty() {
         comparator.warn(
