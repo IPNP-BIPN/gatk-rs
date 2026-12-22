@@ -2105,6 +2105,35 @@ fn driving_variant_index_refusal(input: &str) -> Result<(), Thrown> {
     )
 }
 
+/// `CommandLineProgram.instanceMainPostParseArgs`, which judges `--tmp-dir` before any work: the
+/// directory exists and this process reads and writes it. GATK looks for the file system of an
+/// ordinary file and finds none.
+pub(crate) fn tmp_dir_refusal(parser: &Parser) -> Option<Thrown> {
+    let tmp = argument(parser, "tmp-dir")?;
+    let absolute = absolute_path(&tmp);
+    let path = std::path::Path::new(&tmp);
+    if path.is_file() {
+        return Some(Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"java.nio.file.Path.getFileSystem()\" because \"path\" is null",
+        ));
+    }
+    if std::fs::read_dir(path).is_ok() && tempfile::tempfile_in(path).is_ok() {
+        return None;
+    }
+    // `File.toURI` ends a directory's name with a slash.
+    let slash = if path.is_dir() && !absolute.ends_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    Some(Thrown::user(format!(
+        "Failure working with the tmp directory {absolute}{slash}. Try changing the tmp dir with \
+         with --tmp-dir on the command line.  Exact error was should exist and have read/write \
+         access"
+    )))
+}
+
 /// `FeatureManager`'s constructor: every `FeatureInput` argument is opened as a `FeatureDataSource`
 /// at startup, used or not, so each one with a block-compressed name and no index is refused, in
 /// declaration order. Driving variants are no `FeatureInput` argument (a `GATKPath`); their own
@@ -8135,25 +8164,15 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
             conc::Side::Truth => truth_header.clone(),
             conc::Side::Eval => eval_header.clone(),
         };
-        header.lines.push(htsjdk_vcf::header::HeaderLine::Compound {
-            key: "INFO".to_string(),
-            id: conc::TRUTH_STATUS_VCF_ATTRIBUTE.to_string(),
-            number: htsjdk_vcf::header::Cardinality::Fixed(1),
-            line_type: htsjdk_vcf::header::LineType::String,
-            description: "Truth status: TP/FP/FN for true positive/false positive/false negative."
-                .to_string(),
-            extra: Vec::new(),
-        });
-        if flag(parser, "add-output-vcf-command-line") {
-            header
-                .lines
-                .push(htsjdk_vcf::header::HeaderLine::Unstructured {
-                    key: "source".to_string(),
-                    value: "Concordance".to_string(),
-                });
-            if let Some(command_line) = command_line_header_line(parser, "Concordance") {
-                header.lines.push(command_line);
-            }
+        let status = htsjdk_vcf::header::HeaderLine::info(
+            conc::TRUTH_STATUS_VCF_ATTRIBUTE,
+            htsjdk_vcf::header::Cardinality::Fixed(1),
+            htsjdk_vcf::header::LineType::String,
+            "Truth status: TP/FP/FN for true positive/false positive/false negative.",
+        );
+        add_meta_data_line(&mut header, status);
+        for line in default_tool_vcf_header_lines(parser, "Concordance") {
+            add_meta_data_line(&mut header, line);
         }
         // `--sites-only-vcf-output` empties the sample set on the header and the genotypes on every
         // record, the same way it does on every other tool here that writes a VCF.
@@ -19612,6 +19631,24 @@ fn default_tool_vcf_header_lines(
     ]
 }
 
+/// `VCFHeader.addMetaDataLine`: a line whose key (and identifier, for an `INFO` or a `FORMAT`) the
+/// header has already is not added, so a tool that adds its command line this way leaves the
+/// `##GATKCommandLine` and the `##source` of its input alone.
+fn add_meta_data_line(
+    header: &mut htsjdk_vcf::header::VcfHeader,
+    line: htsjdk_vcf::header::HeaderLine,
+) {
+    fn name(line: &htsjdk_vcf::header::HeaderLine) -> (&str, &str) {
+        match line {
+            htsjdk_vcf::header::HeaderLine::Compound { key, id, .. } => (key, id),
+            other => (other.key(), ""),
+        }
+    }
+    if !header.lines.iter().any(|kept| name(kept) == name(&line)) {
+        header.lines.push(line);
+    }
+}
+
 /// `CombineGVCFs`: several GVCFs walked together, grouped on start, and merged into one.
 ///
 /// The walk and both merges are [`gatk_tools::combine_gvcfs`] and
@@ -23089,7 +23126,7 @@ pub fn remove_nearby_indels(parser: &Parser) -> Outcome {
 
     let mut header = file.header.clone();
     for line in default_tool_vcf_header_lines(parser, "RemoveNearbyIndels") {
-        header.lines.push(line);
+        add_meta_data_line(&mut header, line);
     }
     let emitted = gatk_tools::remove_nearby_indels::remove_nearby_indels(&records, spacing);
     let written: Vec<htsjdk_vcf::variant::VariantContext> = emitted
@@ -23176,7 +23213,7 @@ fn remove_nearby_indels_streamed(
 
     let mut header = file.header.clone();
     for line in default_tool_vcf_header_lines(parser, "RemoveNearbyIndels") {
-        header.lines.push(line);
+        add_meta_data_line(&mut header, line);
     }
     let keep = match variant_output_filter(parser, None) {
         Ok(keep) => keep,
@@ -23586,7 +23623,7 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
         .lines
         .retain(|line| !matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }));
     for line in default_tool_vcf_header_lines(parser, "UpdateVCFSequenceDictionary") {
-        header.lines.push(line);
+        add_meta_data_line(&mut header, line);
     }
     header.lines.extend(contig_lines(&dictionary));
 
@@ -23743,7 +23780,7 @@ fn update_vcf_sequence_dictionary_streamed(
         .lines
         .retain(|line| !matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }));
     for line in default_tool_vcf_header_lines(parser, "UpdateVCFSequenceDictionary") {
-        header.lines.push(line);
+        add_meta_data_line(&mut header, line);
     }
     header.lines.extend(contig_lines(&dictionary));
     let keep = match variant_output_filter(parser, None) {
@@ -33852,21 +33889,6 @@ pub fn bwa_mem_index_image_creator(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
     })?;
     let output = argument(parser, "output").unwrap_or_else(|| tool::default_output(&input));
-
-    // `CommandLineProgram.instanceMainPostParseArgs` judges `--tmp-dir` before `doWork` runs:
-    // it must be a directory this process can read and write.
-    if let Some(tmp) = argument(parser, "tmp-dir") {
-        let usable = std::fs::metadata(&tmp)
-            .map(|m| m.is_dir() && !m.permissions().readonly())
-            .unwrap_or(false);
-        if !usable {
-            return Err(Thrown::user(format!(
-                "Failure working with the tmp directory {tmp}. Try changing the tmp dir with with \
-                 --tmp-dir on the command line.  Exact error was should exist and have read/write \
-                 access"
-            )));
-        }
-    }
 
     // `assertLooksLikeFastaFile`: the extension, then a non-empty readable regular file, then a
     // `>` as the first non-space character.

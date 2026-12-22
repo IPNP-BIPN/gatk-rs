@@ -534,3 +534,88 @@ fn count_variants_refuses_a_record_the_codec_refuses() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// GATK 4.7.0.0 judges `--tmp-dir` before it opens an input, whatever the tool.
+#[test]
+fn a_temporary_directory_that_cannot_be_used_is_refused_first() {
+    let dir = std::env::temp_dir().join(format!("replay-tmp-dir-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing = dir.join("missing").display().to_string();
+    for tool in ["CountVariants", "CountVariantsSpark"] {
+        let (status, said) = refusal(&[tool, "-V", "absent.vcf", "--tmp-dir", &missing]);
+        assert_eq!(status, 2, "{tool}");
+        let expected = format!("Failure working with the tmp directory {missing}. Try changing");
+        assert!(said.contains(&expected), "{tool}: {said}");
+    }
+    let vcf = dir.join("in.vcf").display().to_string();
+    std::fs::write(&vcf, VCF).unwrap();
+    let file = refusal(&["CountVariants", "-V", &vcf, "--tmp-dir", &vcf]).0;
+    let usable = dir.display().to_string();
+    let taken = refusal(&["CountVariants", "-V", &vcf, "--tmp-dir", &usable]).0;
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((file, taken), (3, 0));
+}
+
+/// `VCFHeader.addMetaDataLine` drops a line whose key the header has: the outputs of Concordance,
+/// RemoveNearbyIndels and UpdateVCFSequenceDictionary keep the command line of their input.
+#[test]
+fn an_inputs_command_line_is_kept_where_htsjdk_keeps_it() {
+    let dir = std::env::temp_dir().join(format!("replay-kept-line-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    let (vcf, out, summary) = (path("in.vcf"), path("out.vcf"), path("summary"));
+    let kept =
+        "##GATKCommandLine=<ID=Old,Version=1>\n##source=me\n##contig=<ID=chr2,length=9000>\n";
+    let text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                chr2\t10\t.\tA\tC\t9\t.\t.\n";
+    std::fs::write(&vcf, text.replace("#CHROM", &format!("{kept}#CHROM"))).unwrap();
+    for (name, tail) in [
+        (
+            "Concordance",
+            [
+                "--evaluation",
+                &vcf,
+                "--truth",
+                &vcf,
+                "--summary",
+                &summary,
+                "-tpfn",
+                &out,
+            ]
+            .as_slice(),
+        ),
+        (
+            "RemoveNearbyIndels",
+            &["-V", &vcf, "--min-indel-spacing", "1", "-O", &out],
+        ),
+        (
+            "UpdateVCFSequenceDictionary",
+            &[
+                "-V",
+                &vcf,
+                "--source-dictionary",
+                &vcf,
+                "--replace",
+                "true",
+                "-O",
+                &out,
+            ],
+        ),
+    ] {
+        assert_eq!(
+            refusal(&[&[name], tail].concat()),
+            (0, String::new()),
+            "{name}"
+        );
+        let written = std::fs::read_to_string(&out).unwrap();
+        let lines: Vec<&str> = (written.lines())
+            .filter(|line| line.starts_with("##GATK") || line.starts_with("##source"))
+            .collect();
+        assert_eq!(
+            lines,
+            ["##GATKCommandLine=<ID=Old,Version=1>", "##source=me"],
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
