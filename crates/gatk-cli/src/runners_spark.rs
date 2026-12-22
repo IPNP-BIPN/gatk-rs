@@ -1065,7 +1065,7 @@ pub fn calc_metadata_spark(parser: &Parser) -> Outcome {
 /// `ExtractSVEvidenceSpark`: the metadata and the high-coverage regions first, whatever becomes of
 /// the classification, then the evidence as a text file directory.
 pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
-    use gatk_tools::read_metadata::{MetadataArguments, ReadPartitions};
+    use gatk_tools::read_metadata::{fold_partition, MetadataArguments, ReadPartitions};
     let SparkStart {
         source,
         header,
@@ -1102,11 +1102,7 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
     }
     // `getUnfilteredReads`, a partition at a time at each of the three stages.
     let reads = disq_reads(parser, &source, &intervals)?;
-    let partition = |partition: usize| {
-        reads
-            .reads(partition)
-            .map_err(|error| Thrown::user(format!("{error:?}")))
-    };
+    let refused = |error| Thrown::user(format!("{error:?}"));
     let metadata = sv_partitioned_metadata(parser, &header, &reads, &arguments_read.metadata)?;
     let write_text = |path: &str, text: String| {
         std::fs::write(path, text).map_err(|error| {
@@ -1127,7 +1123,7 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
         .collect();
     let mut finder = sv_evidence::CoverageFinder::new(&metadata, &lengths, &arguments_read);
     for number in 0..reads.count() {
-        finder.add_partition(&partition(number)?);
+        fold_partition(&reads, number, |records| finder.add_partition(records)).map_err(refused)?;
     }
     let ignored = finder.finish();
     if let Some(path) = argument(parser, "high-coverage-intervals") {
@@ -1138,9 +1134,11 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
     let failed = |error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
     std::fs::create_dir_all(directory).map_err(failed)?;
     for number in 0..reads.count() {
-        let records = partition(number)?;
-        let lines = sv_evidence::classify(&records, &metadata, &ignored, &arguments_read.metadata)
-            .map_err(|message| evidence_task_failure(&message))?;
+        let lines = fold_partition(&reads, number, |records| {
+            sv_evidence::classify(records, &metadata, &ignored, &arguments_read.metadata)
+        })
+        .map_err(refused)?
+        .map_err(|message| evidence_task_failure(&message))?;
         let mut text = String::new();
         for line in lines {
             text.push_str(&line);
@@ -1424,8 +1422,11 @@ impl gatk_tools::read_metadata::ReadPartitions for DisqReads<'_> {
         self.chunks.len()
     }
 
-    fn reads(&self, partition: usize) -> Result<Vec<BamRecord>, gatk_engine::reads::ReadsError> {
-        self.iter(partition)?.collect()
+    fn reads(
+        &self,
+        partition: usize,
+    ) -> Result<gatk_tools::read_metadata::PartitionReads<'_>, gatk_engine::reads::ReadsError> {
+        Ok(Box::new(self.iter(partition)?))
     }
 }
 
@@ -1545,12 +1546,10 @@ fn gather_breakpoints(
         .collect();
     let mut finder = sv_evidence::CoverageFinder::new(&metadata, &lengths, scan);
     for partition in 0..reads.chunks.len() {
-        use gatk_tools::read_metadata::ReadPartitions;
-        finder.add_partition(
-            &reads
-                .reads(partition)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        );
+        gatk_tools::read_metadata::fold_partition(&reads, partition, |records| {
+            finder.add_partition(records);
+        })
+        .map_err(|error| Thrown::user(format!("{error:?}")))?;
     }
     let ignored = finder.finish();
     if let Some(path) = argument(parser, "high-coverage-intervals") {

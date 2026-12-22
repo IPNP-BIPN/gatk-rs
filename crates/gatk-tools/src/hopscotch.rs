@@ -38,7 +38,8 @@
 //! `int`, whatever will go in it. The reference's cost is the arrays, four bytes of reference and a
 //! status byte a bucket, which its heap holds or does not. Here the entries live elsewhere and a
 //! bucket holds a number with 0 for empty, so the two arrays are zeroed pages that only what is
-//! touched ever occupies. At the top of the legal sizes `bucket + offset` passes `Integer.MAX_VALUE`
+//! touched ever occupies. Entries that few are on a page each, though, so a caller that knows them
+//! beforehand asks for [`Hopscotch::for_these`], which leaves the empty buckets out. At the top of the legal sizes `bucket + offset` passes `Integer.MAX_VALUE`
 //! and comes back negative, which [`Hopscotch::index`] does as Java does.
 
 /// `SetSizeUtils.legalSizes`.
@@ -94,14 +95,114 @@ pub struct Hopscotch<T: HopscotchEntry> {
     entries: Vec<Option<T>>,
     free: Vec<u32>,
     find_again: bool,
+    /// Of [`for_these`](Self::for_these), where the buckets that are left are.
+    kept: Option<Kept>,
     /// The arrays of the size before this one, for the next.
     spare: (Vec<(u32, i32)>, Vec<u64>, Vec<i8>),
 }
 
+/// The buckets of a table that can come to hold something: runs of them, in order.
+struct Kept {
+    /// The capacity of the table they are of.
+    capacity: i32,
+    /// Where each run starts, there and here.
+    runs: Vec<(i32, i32)>,
+    /// The first run to look at for each of as many equal parts of the table.
+    first: Vec<u32>,
+}
+
+impl Kept {
+    /// The runs that the buckets the hashes go to fill, each next to an empty bucket, and how many
+    /// buckets that is. None if there is one that an offset does not cross, that goes around the
+    /// end, or if there is little to leave out.
+    fn new(capacity: i32, hashes: impl Iterator<Item = i32>) -> Option<(Kept, i32)> {
+        let mut homes: Vec<i32> = hashes.map(|hash| spread(hash, capacity)).collect();
+        if homes.is_empty() || homes.len() > capacity as usize / 16 {
+            return None;
+        }
+        homes.sort_unstable();
+        let mut runs: Vec<(i32, i32)> = Vec::with_capacity(homes.len());
+        // The bucket after the run there is, there and here.
+        let (mut end, mut size) = (0, -1);
+        for home in homes {
+            if runs.is_empty() || home > end {
+                size += 1;
+                runs.push((home, size));
+                end = home;
+            }
+            end += 1;
+            size += 1;
+            if end - runs.last().expect("a run").0 > i32::from(i8::MAX) || end >= capacity - 1 {
+                return None;
+            }
+        }
+        let mut first = vec![0; runs.len()];
+        for (run, (start, _)) in runs.iter().enumerate().rev() {
+            first[Self::part(*start, capacity, runs.len())] = run as u32;
+        }
+        // A part with no start in it goes on with the run before.
+        for part in 1..first.len() {
+            if first[part] == 0 {
+                first[part] = first[part - 1];
+            }
+        }
+        Some((
+            Kept {
+                capacity,
+                runs,
+                first,
+            },
+            size + 1,
+        ))
+    }
+
+    fn part(bucket: i32, capacity: i32, parts: usize) -> usize {
+        (bucket as u64 * parts as u64 / capacity as u64) as usize
+    }
+
+    fn bucket(&self, hash: i32) -> i32 {
+        let bucket = spread(hash, self.capacity);
+        let part = Self::part(bucket, self.capacity, self.runs.len());
+        let first = (self.first[part] as usize).saturating_sub(1);
+        let run = (self.runs[first..].iter())
+            .take_while(|(start, _)| *start <= bucket)
+            .last();
+        let (there, here) = run.expect("a hash the table was made for");
+        here + (bucket - there)
+    }
+}
+
+/// `hashToIndex`.
+fn spread(hash: i32, capacity: i32) -> i32 {
+    let result = SPREADER.wrapping_mul(hash) % capacity;
+    if result < 0 {
+        result + capacity
+    } else {
+        result
+    }
+}
+
 impl<T: HopscotchEntry> Hopscotch<T> {
+    /// [`new`](Self::new), for entries whose hashes are among these and no others, which it gives
+    /// back in the same order. An entry goes to the first empty bucket after its own, and what
+    /// moves stays between the two. So what a bucket has come to is one run with those around it,
+    /// and the empty ones between two runs can go, but for one.
+    pub fn for_these(capacity: i32, hashes: impl Iterator<Item = i32>) -> Hopscotch<T> {
+        match Kept::new(compute_capacity(capacity), hashes) {
+            Some((kept, size)) => Hopscotch {
+                kept: Some(kept),
+                ..Hopscotch::of_size(size)
+            },
+            None => Hopscotch::new(capacity),
+        }
+    }
+
     /// `new HopscotchCollection(capacity)`, through `computeCapacity`.
     pub fn new(capacity: i32) -> Hopscotch<T> {
-        let capacity = compute_capacity(capacity);
+        Hopscotch::of_size(compute_capacity(capacity))
+    }
+
+    fn of_size(capacity: i32) -> Hopscotch<T> {
         Hopscotch {
             initial: capacity,
             capacity,
@@ -112,6 +213,7 @@ impl<T: HopscotchEntry> Hopscotch<T> {
             entries: Vec::new(),
             free: Vec::new(),
             find_again: false,
+            kept: None,
             spare: Default::default(),
         }
     }
@@ -275,7 +377,20 @@ impl<T: HopscotchEntry> Hopscotch<T> {
 
     /// `contains`, of whatever is in the bucket for this hash.
     pub fn contains(&self, hash: i32, matches: impl Fn(&T) -> bool) -> bool {
-        !self.find_each(hash, matches).is_empty()
+        let mut bucket = self.hash_to_index(hash);
+        if !self.is_chain_head(bucket) {
+            return false;
+        }
+        loop {
+            if self.entry_of(bucket, hash).is_some_and(&matches) {
+                return true;
+            }
+            let offset = self.offset(bucket);
+            if offset == 0 {
+                return false;
+            }
+            bucket = self.index(bucket, offset);
+        }
     }
 
     /// `findEach`: what the chain holds of a key, in link order.
@@ -405,11 +520,9 @@ impl<T: HopscotchEntry> Hopscotch<T> {
     }
 
     fn hash_to_index(&self, hash: i32) -> i32 {
-        let result = SPREADER.wrapping_mul(hash) % self.capacity;
-        if result < 0 {
-            result + self.capacity
-        } else {
-            result
+        match &self.kept {
+            None => spread(hash, self.capacity),
+            Some(kept) => kept.bucket(hash),
         }
     }
 
@@ -659,6 +772,7 @@ impl<T: HopscotchEntry> Hopscotch<T> {
     }
 
     fn resize(&mut self) -> Result<(), HopscotchFailed> {
+        assert!(self.kept.is_none(), "an entry the table was not made for");
         let old_capacity = self.capacity;
         let old_size = self.size;
         let new_capacity = legal_size_above(old_capacity);
@@ -790,6 +904,50 @@ mod tests {
         let mut seen: Vec<i32> = table.iter().map(|key| key.0).collect();
         seen.sort_unstable();
         assert_eq!(seen, (0..5000).map(|v: i32| v * 31).collect::<Vec<_>>());
+    }
+
+    /// The entries are close to each other, so that they take each other's buckets.
+    #[test]
+    fn a_table_for_some_entries_gives_them_as_the_whole_one_does() {
+        let mut state = 5u32;
+        let mut random = |below: i32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 8) as i32 % below
+        };
+        for size in [9_000, 60_000, 300_000] {
+            let mut whole = Hopscotch::new(size);
+            let capacity = whole.capacity();
+            // The hash that goes to bucket 1.
+            let one = (1..capacity).find(|hash| spread(*hash, capacity) == 1);
+            let one = i64::from(one.expect("a prime capacity"));
+            let mut keys: Vec<i32> = Vec::new();
+            for _ in 0..size / 200 {
+                let near = random(capacity - 200);
+                for _ in 0..random(9) + 1 {
+                    let hash = i64::from(near + random(9)) * one % i64::from(capacity);
+                    keys.push(hash as i32 + random(10) * capacity);
+                }
+            }
+            keys.sort_by_key(|key| key.wrapping_mul(0x9E37_79B1u32 as i32));
+            keys.dedup();
+            let mut some = Hopscotch::for_these(size, keys.iter().copied());
+            assert!(some.kept.is_some() && some.capacity() < capacity / 10);
+            for key in &keys {
+                assert_eq!(whole.add(Key(*key)), Ok(true));
+                assert_eq!(some.add(Key(*key)), Ok(true));
+            }
+            let elsewhere = |bucket: &i32| {
+                (whole.entry(*bucket)).is_some_and(|key| spread(key.0, capacity) != *bucket)
+            };
+            assert!((0..capacity).filter(elsewhere).count() > keys.len() / 10);
+            assert!(whole.iter().eq(some.iter()));
+            for key in keys.iter().step_by(3) {
+                assert_eq!(some.find_each(*key, |held| held.0 == *key), [&Key(*key)]);
+                assert!(whole.remove_each(*key, |held| held.0 == *key));
+                assert!(some.remove_each(*key, |held| held.0 == *key));
+            }
+            assert!(whole.iter().eq(some.iter()));
+        }
     }
 
     /// What an output's order rests on: the memory of an earlier filling leaves no trace.

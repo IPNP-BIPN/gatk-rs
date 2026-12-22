@@ -1538,63 +1538,119 @@ fn novel_adjacency(
     })
 }
 
-/// Spark's `AppendOnlyMap` walked in slot order, as `ExternalAppendOnlyMap.iterator` walks it when
-/// nothing has spilled. A key keeps its first arrival's object.
+/// Spark's `AppendOnlyMap`. A key keeps its first arrival's object.
+pub struct AppendOnlyMap<K, V> {
+    /// One more than an entry's place in `entries`, and 0 for an empty slot.
+    slots: Vec<u32>,
+    entries: Vec<(K, V, i32)>,
+}
+
+impl<K, V> Default for AppendOnlyMap<K, V> {
+    fn default() -> AppendOnlyMap<K, V> {
+        AppendOnlyMap {
+            slots: vec![0; 64],
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<K, V> AppendOnlyMap<K, V> {
+    /// The slot a hash comes to where `taken` is asked of each it passes.
+    fn slot(slots: &[u32], hash: i32, taken: impl Fn(u32) -> bool) -> usize {
+        let mask = slots.len() - 1;
+        let mut at = crate::pathseq_filter::murmur3_32_int(hash) as u32 as usize & mask;
+        let mut step = 1;
+        while taken(slots[at]) {
+            at = (at + step) & mask;
+            step += 1;
+        }
+        at
+    }
+
+    /// `changeValue`: what is held for a key, `first` until now if there was nothing.
+    pub fn value(&mut self, key: K, hash: i32, first: impl FnOnce() -> V) -> &mut V
+    where
+        K: PartialEq,
+    {
+        let slot = self.slot_of(hash, |one| *one == key);
+        self.value_in(slot, key, hash, first)
+    }
+
+    /// [`Self::value`] of keys that stand for what `same` says is the same.
+    pub fn value_where(
+        &mut self,
+        key: K,
+        hash: i32,
+        same: impl Fn(&K) -> bool,
+        first: impl FnOnce() -> V,
+    ) -> &mut V {
+        let slot = self.slot_of(hash, same);
+        self.value_in(slot, key, hash, first)
+    }
+
+    fn slot_of(&self, hash: i32, same: impl Fn(&K) -> bool) -> usize {
+        Self::slot(&self.slots, hash, |held| {
+            held != 0 && {
+                let (one, _, its) = &self.entries[held as usize - 1];
+                *its != hash || !same(one)
+            }
+        })
+    }
+
+    fn value_in(&mut self, slot: usize, key: K, hash: i32, first: impl FnOnce() -> V) -> &mut V {
+        let held = match self.slots[slot] {
+            0 => {
+                self.entries.push((key, first(), hash));
+                self.slots[slot] = self.entries.len() as u32;
+                if self.entries.len() > (0.7 * self.slots.len() as f64) as usize {
+                    self.grow();
+                }
+                self.entries.len()
+            }
+            held => held as usize,
+        };
+        &mut self.entries[held - 1].1
+    }
+
+    fn grow(&mut self) {
+        let mut grown = vec![0; self.slots.len() * 2];
+        for held in self.slots.iter().filter(|held| **held != 0) {
+            let hash = self.entries[*held as usize - 1].2;
+            let slot = Self::slot(&grown, hash, |held| held != 0);
+            grown[slot] = *held;
+        }
+        self.slots = grown;
+    }
+
+    /// [`Self::into_slot_order`], of what stays.
+    pub fn in_slot_order(&self) -> impl Iterator<Item = (&K, &V)> {
+        (self.slots.iter().filter(|held| **held != 0)).map(|held| {
+            let (key, value, _) = &self.entries[*held as usize - 1];
+            (key, value)
+        })
+    }
+
+    /// As `ExternalAppendOnlyMap.iterator` walks it when nothing has spilled.
+    pub fn into_slot_order(self) -> impl Iterator<Item = (K, V)> {
+        let mut entries: Vec<Option<(K, V)>> = (self.entries.into_iter())
+            .map(|(key, value, _)| Some((key, value)))
+            .collect();
+        (self.slots.into_iter().filter(|held| *held != 0))
+            .map(move |held| entries[held as usize - 1].take().expect("each entry once"))
+    }
+}
+
+/// `groupByKey` on the reduce side.
 pub fn append_only_group<K: PartialEq, V>(
     pairs: Vec<(K, V)>,
     hash_of: impl Fn(&K) -> i32,
 ) -> Vec<(K, Vec<V>)> {
-    let slot_hash = |hash: i32| crate::pathseq_filter::murmur3_32_int(hash) as u32 as usize;
-    let mut capacity = 64usize;
-    let mut slots: Vec<Option<usize>> = vec![None; capacity];
-    let mut groups: Vec<(K, Vec<V>, i32)> = Vec::new();
+    let mut groups = AppendOnlyMap::default();
     for (key, value) in pairs {
         let hash = hash_of(&key);
-        let mask = capacity - 1;
-        let mut position = slot_hash(hash) & mask;
-        let mut delta = 1;
-        loop {
-            match slots[position] {
-                None => {
-                    slots[position] = Some(groups.len());
-                    groups.push((key, vec![value], hash));
-                    if groups.len() > (0.7 * capacity as f64) as usize {
-                        let doubled = capacity * 2;
-                        let mut grown = vec![None; doubled];
-                        for slot in slots.iter().flatten() {
-                            let mut at = slot_hash(groups[*slot].2) & (doubled - 1);
-                            let mut step = 1;
-                            while grown[at].is_some() {
-                                at = (at + step) & (doubled - 1);
-                                step += 1;
-                            }
-                            grown[at] = Some(*slot);
-                        }
-                        slots = grown;
-                        capacity = doubled;
-                    }
-                    break;
-                }
-                Some(group) if groups[group].2 == hash && groups[group].0 == key => {
-                    groups[group].1.push(value);
-                    break;
-                }
-                Some(_) => {
-                    position = (position + delta) & mask;
-                    delta += 1;
-                }
-            }
-        }
+        groups.value(key, hash, Vec::new).push(value);
     }
-    let order: Vec<usize> = slots.into_iter().flatten().collect();
-    let mut taken: Vec<Option<(K, Vec<V>)>> = groups
-        .into_iter()
-        .map(|(key, values, _)| Some((key, values)))
-        .collect();
-    order
-        .into_iter()
-        .map(|group| taken[group].take().expect("each group once"))
-        .collect()
+    groups.into_slot_order().collect()
 }
 
 /// What `produceAnnotatedVcFromAssemblyEvidence` needs from outside.
