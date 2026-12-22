@@ -48,7 +48,9 @@
 //! holding an enum, whose `hashCode` is an identity hash, so THEIR order is not reproducible from
 //! one JVM to the next and [`alt_histograms`] hands them back sorted by label instead.
 
+use gatk_engine::java_exception::at;
 use gatk_engine::java_hash::{hash_map_order, string_hash_code};
+use gatk_engine::pileup::{DELETION_BASE, DELETION_QUAL};
 use htsjdk_metrics::file::Histogram;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -151,9 +153,11 @@ pub type Context = [u8; REFERENCE_CONTEXT_SIZE];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element<'a> {
     pub sample: &'a str,
-    /// `PileupElement.getBase()`, which is `D` for a deletion and counts nowhere.
-    pub base: u8,
-    pub qual: u8,
+    /// The read's, looked into at `offset` only when [`base`](Self::base) or [`qual`](Self::qual)
+    /// is asked for: a read may have none, and a locus or a sample passed over never asks.
+    pub bases: &'a [u8],
+    pub quals: &'a [u8],
+    pub offset: i32,
     pub reverse_strand: bool,
     pub first_of_pair: bool,
     pub mapping_quality: i32,
@@ -165,20 +169,39 @@ pub struct Element<'a> {
 impl<'a> Element<'a> {
     /// What `process` reads of a pileup element, `sample` being its read's.
     pub fn from_pileup(
-        element: &gatk_engine::pileup::PileupElement<'_>,
+        element: &gatk_engine::pileup::PileupElement<'a>,
         sample: Option<&'a str>,
     ) -> Self {
         let flags = element.read.flags;
         Element {
             sample: sample.unwrap_or_default(),
-            base: element.base(),
-            qual: element.qual(),
+            bases: &element.read.read_bases,
+            quals: &element.read.base_qualities,
+            offset: element.offset,
             reverse_strand: flags & 0x10 != 0,
             first_of_pair: flags & 0x1 != 0 && flags & 0x40 != 0,
             mapping_quality: element.mapping_qual() as i32,
             deletion: element.is_deletion(),
             after_insertion: element.is_after_insertion(),
             before_deletion_start: element.is_before_deletion_start(),
+        }
+    }
+
+    /// `PileupElement.getBase()`, which is `D` for a deletion and counts nowhere.
+    pub fn base(&self) -> u8 {
+        if self.deletion {
+            DELETION_BASE
+        } else {
+            at(self.bases, self.offset)
+        }
+    }
+
+    /// `PileupElement.getQual()`.
+    pub fn qual(&self) -> u8 {
+        if self.deletion {
+            DELETION_QUAL
+        } else {
+            at(self.quals, self.offset)
         }
     }
 
@@ -255,7 +278,8 @@ impl Site {
 
     /// Adds an element, if its base quality lets it count.
     pub fn add(&mut self, element: &Element, args: &Args) {
-        if element.qual as i32 <= args.min_base_quality {
+        // A quality is a signed byte.
+        if i32::from(element.qual() as i8) <= args.min_base_quality {
             return;
         }
         self.elements += 1;
@@ -269,7 +293,7 @@ impl Site {
             self.lowest_over = self.lowest_over.min(element.mapping_quality);
         }
         // `ReadPileup.getBaseCounts` counts only the four bases.
-        if let Some(index) = base_index(element.base) {
+        if let Some(index) = base_index(element.base()) {
             self.bases[index] += 1;
             self.f1r2[index] += i32::from(element.orientation() == ReadOrientation::F1R2);
         }
@@ -384,7 +408,12 @@ impl Collector {
     /// `ref_context` is the three-base k-mer around the locus, or `None` when it ran off the
     /// reference, which is the first thing the method checks.
     pub fn process(&mut self, elements: &[Element], ref_context: Option<&str>) {
-        let context = ref_context.and_then(|context| context.as_bytes().try_into().ok());
+        let context: Option<Context> =
+            ref_context.and_then(|context| context.as_bytes().try_into().ok());
+        // Nothing is asked of the elements there, and a read may have no quality to give.
+        if context.is_none_or(|context| context.contains(&b'N')) {
+            return;
+        }
 
         // One sample filters the pileup down to it; any other count splits the pileup by sample,
         // and the split holds only the samples that have a read HERE, in the hash order of that
@@ -615,11 +644,15 @@ mod tests {
             } else {
                 pick(9)
             };
-            let elements: Vec<Element> = (0..count)
-                .map(|_| Element {
+            let reads: Vec<_> = (0..count)
+                .map(|_| ([b"ACGTN"[pick(5) as usize]], [20 + u8::from(pick(4) > 0)]))
+                .collect();
+            let elements: Vec<Element> = (reads.iter())
+                .map(|(bases, quals)| Element {
                     sample: "s",
-                    base: b"ACGTN"[pick(5) as usize],
-                    qual: 20 + u8::from(pick(4) > 0),
+                    bases,
+                    quals,
+                    offset: 0,
                     reverse_strand: pick(2) == 0,
                     first_of_pair: pick(2) == 0,
                     mapping_quality: 18 + pick(7),
@@ -634,9 +667,9 @@ mod tests {
             }
 
             let pileup: Vec<&Element> = (elements.iter())
-                .filter(|element| element.qual as i32 > args.min_base_quality)
+                .filter(|element| i32::from(element.qual()) > args.min_base_quality)
                 .collect();
-            let of_base = |base: u8| pileup.iter().filter(move |element| element.base == base);
+            let of_base = |base: u8| pileup.iter().filter(move |element| element.base() == base);
             let is_f1r2 = |element: &&&Element| element.orientation() == ReadOrientation::F1R2;
             assert_eq!(site.bases, BASES.map(|base| of_base(base).count() as i32));
             assert_eq!(

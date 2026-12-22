@@ -14,7 +14,7 @@ use gatk_tools::main_entry::{Thrown, PORT_FAILURE, PORT_LIMITATION};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
-use super::add_comments_to_bam::block_copy;
+use super::add_comments_to_bam::{termination, Head};
 use super::{absolute, assert_readable, assert_writable, thrown};
 use crate::runners::{argument, arguments, flag, is_coordinate_sorted, output_compression};
 
@@ -42,23 +42,15 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let failed = |path: &str, error: std::io::Error| {
         Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
     };
-    // Written as it is gathered, as `gatherWithBlockCopying` does: no input is held whole but one
-    // past the first, whose header block has to be cut from its records.
+    // Written as it is gathered, as `gatherWithBlockCopying` does: no input is held whole.
     let mut out = std::io::BufWriter::with_capacity(
         1 << 20,
         std::fs::File::create(&output).map_err(|error| failed(&output, error))?,
     );
     for (index, input) in inputs.iter().enumerate() {
         let mut file = std::fs::File::open(input).map_err(|error| failed(input, error))?;
-        let length = file.metadata().map_err(|error| failed(input, error))?.len();
-        // `check_termination` looks no further back than the last 64 KiB.
-        let tail_length = length.min(1 << 16);
-        let mut tail = vec![0u8; tail_length as usize];
-        file.seek(std::io::SeekFrom::Start(length - tail_length))
-            .and_then(|_| file.read_exact(&mut tail))
-            .map_err(|error| failed(input, error))?;
-        let termination = gatk_engine::bgzf::check_termination(&tail);
-        if termination == gatk_engine::bgzf::FileTermination::Defective {
+        let (length, ending) = termination(&mut file).map_err(|error| failed(input, error))?;
+        if ending == gatk_engine::bgzf::FileTermination::Defective {
             return Err(thrown(
                 "htsjdk.samtools.SAMException",
                 format!(
@@ -67,19 +59,19 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 ),
             ));
         }
+        let end = if ending == gatk_engine::bgzf::FileTermination::HasTerminatorBlock {
+            length - gatk_engine::bgzf::EOF_BLOCK.len() as u64
+        } else {
+            length
+        };
         if index == 0 {
-            // `block_copy` with no header to skip: the bytes up to the terminator, as they are.
-            let end = if termination == gatk_engine::bgzf::FileTermination::HasTerminatorBlock {
-                length - gatk_engine::bgzf::EOF_BLOCK.len() as u64
-            } else {
-                length
-            };
+            // No header to skip: the bytes up to the terminator, as they are.
             file.seek(std::io::SeekFrom::Start(0))
                 .and_then(|_| std::io::copy(&mut (&mut file).take(end), &mut out))
                 .map_err(|error| failed(&output, error))?;
         } else {
-            let bam = std::fs::read(input).map_err(|error| failed(input, error))?;
-            block_copy(&bam, true, true, compression, &mut out)
+            Head::read(input)?
+                .copy_records(&mut file, end, compression, &mut out)
                 .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?;
         }
     }
@@ -180,8 +172,12 @@ pub(super) fn write_reads(
     } else {
         format!("file://{}", absolute(output))
     };
-    assert_presorted(header, records, &name)?;
+    let mut order = PresortCheck::new(header, &name);
+    records.iter().try_for_each(|record| order.check(record))?;
     let bytes = if output.ends_with(".sam") {
+        records
+            .iter()
+            .for_each(gatk_engine::read::ask_for_quality_string);
         htsjdk_bam::sam_file::write_sam(header, records)
             .ok_or_else(|| Thrown::non_user(PORT_FAILURE, "records failed to encode as SAM"))?
             .into_bytes()
@@ -227,45 +223,156 @@ pub(super) fn write_reads(
     Ok(())
 }
 
-/// `SAMSortOrderChecker` over the records, for the two orders it has a comparator for.
-fn assert_presorted(header: &SamHeader, records: &[BamRecord], name: &str) -> Result<(), Thrown> {
-    use std::cmp::Ordering::Greater;
-    let order = header.attributes.get("SO").unwrap_or("unsorted");
-    if order != "coordinate" && order != "queryname" {
-        return Ok(());
+/// [`read_reads`] for a BAM, its records left in the file until they are asked for; `None` for
+/// anything else, or a header that does not read, which [`read_reads`] answers for.
+#[allow(clippy::type_complexity)]
+pub(super) fn stream_reads(
+    path: &str,
+) -> Option<(SamHeader, impl Iterator<Item = Result<BamRecord, Thrown>>)> {
+    use std::io::BufRead;
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    if path.ends_with(".cram") || !file.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]) {
+        return None;
     }
-    let sort_key = |record: &BamRecord| {
-        if order == "queryname" {
-            return record.read_name.clone();
-        }
-        let contig = usize::try_from(record.reference_index)
-            .ok()
-            .and_then(|index| header.sequences.get(index))
-            .map_or("*", |sequence| sequence.name.as_str());
-        format!("{contig}:{}", record.alignment_start)
-    };
-    for pair in records.windows(2) {
-        let out_of_order = if order == "coordinate" {
-            htsjdk_bam::coordinate::file_order_compare(&pair[0], &pair[1]) == Greater
-        } else {
-            htsjdk_bam::query_name::compare_read_names(&pair[0].read_name, &pair[1].read_name)
-                == Greater
-        };
-        if out_of_order {
-            return Err(thrown(
-                "java.lang.IllegalArgumentException",
-                format!(
-                    "Alignments added out of order in SAMFileWriterImpl.addAlignment for {name}. \
-                     Sort order is {order}. Offending records are at [{}] and [{}]",
-                    // `isSorted` has already made the offending record the previous one, so the
-                    // reference prints that record's key twice.
-                    sort_key(&pair[1]),
-                    sort_key(&pair[1])
-                ),
-            ));
-        }
+    let blocks = htsjdk_bgzf::BgzfReader::new(file);
+    let reader = htsjdk_bam::reader::BamStreamReader::from_file(blocks).ok()?;
+    let header = reader.header.text.clone();
+    let records = reader.map(|record| {
+        record.map_err(|error| {
+            thrown(
+                "htsjdk.samtools.SAMFormatException",
+                match error {
+                    htsjdk_bam::reader::BamStreamError::Read(error) => format!("{error:?}"),
+                    htsjdk_bam::reader::BamStreamError::Io(error) => format!("{error:?}"),
+                },
+            )
+        })
+    });
+    Some((header, records))
+}
+
+/// [`write_reads`] to a BAM, a record at a time as `records` makes them. The first refusal, its
+/// own or the writer's, leaves `output` as it was.
+pub(super) fn write_bam_stream(
+    parser: &Parser,
+    output: &str,
+    header: &SamHeader,
+    records: impl Iterator<Item = Result<BamRecord, Thrown>>,
+    create_index: bool,
+    create_md5: bool,
+) -> Result<(), Thrown> {
+    let name = format!("file://{}", absolute(output));
+    let mut order = PresortCheck::new(header, &name);
+    let mut refusal = None;
+    let records = records.map(|record| {
+        record
+            .and_then(|record| order.check(&record).map(|()| record))
+            .map_err(|error| {
+                refusal = Some(error);
+                // Only stops the writer; the refusal itself is the one kept above.
+                gatk_engine::reads::ReadsError::Malformed(String::new())
+            })
+    });
+    let (level, deflater) = output_compression(parser);
+    let written = gatk_tools::sam_output::write_bam_file(
+        std::path::Path::new(output),
+        header,
+        records,
+        create_index,
+        level,
+        deflater,
+        create_md5,
+    );
+    if let Some(refusal) = refusal {
+        return Err(refusal);
+    }
+    let written = written
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+    if let Some(bai) = written.index {
+        write(&index_path(output), &bai)?;
+    }
+    if let Some(md5) = written.md5 {
+        write(&format!("{output}.md5"), md5.as_bytes())?;
     }
     Ok(())
+}
+
+/// `SAMSortOrderChecker` over the records, for the two orders it has a comparator for.
+struct PresortCheck<'a> {
+    header: &'a SamHeader,
+    name: &'a str,
+    order: &'a str,
+    /// What the comparators read of the last record: its place, or its name.
+    last: Option<(i32, i32, String)>,
+}
+
+impl<'a> PresortCheck<'a> {
+    fn new(header: &'a SamHeader, name: &'a str) -> Self {
+        PresortCheck {
+            header,
+            name,
+            order: header.attributes.get("SO").unwrap_or("unsorted"),
+            last: None,
+        }
+    }
+
+    fn check(&mut self, record: &BamRecord) -> Result<(), Thrown> {
+        use std::cmp::Ordering::Greater;
+        // `fileOrderCompare`: an unmapped read, whose reference index is -1, after every other.
+        let place = |reference: i32, start: i32| match reference {
+            -1 => (u32::MAX, 0),
+            reference => (reference as u32, start),
+        };
+        let by_name = self.order == "queryname";
+        if !by_name && self.order != "coordinate" {
+            return Ok(());
+        }
+        if let Some((reference, start, name)) = &mut self.last {
+            let out_of_order = if by_name {
+                htsjdk_bam::query_name::compare_read_names(name, &record.read_name) == Greater
+            } else {
+                place(*reference, *start) > place(record.reference_index, record.alignment_start)
+            };
+            if out_of_order {
+                return Err(self.refusal(record));
+            }
+            (*reference, *start) = (record.reference_index, record.alignment_start);
+            if by_name {
+                name.clone_from(&record.read_name);
+            }
+        } else {
+            let name = if by_name {
+                record.read_name.clone()
+            } else {
+                String::new()
+            };
+            self.last = Some((record.reference_index, record.alignment_start, name));
+        }
+        Ok(())
+    }
+
+    fn refusal(&self, record: &BamRecord) -> Thrown {
+        let key = if self.order == "queryname" {
+            record.read_name.clone()
+        } else {
+            let contig = usize::try_from(record.reference_index)
+                .ok()
+                .and_then(|index| self.header.sequences.get(index))
+                .map_or("*", |sequence| sequence.name.as_str());
+            format!("{contig}:{}", record.alignment_start)
+        };
+        thrown(
+            "java.lang.IllegalArgumentException",
+            format!(
+                // `isSorted` has already made the offending record the previous one, so the
+                // reference prints that record's key twice.
+                "Alignments added out of order in SAMFileWriterImpl.addAlignment for {}. Sort \
+                 order is {}. Offending records are at [{key}] and [{key}]",
+                self.name, self.order
+            ),
+        )
+    }
 }
 
 /// `IOUtil.basename(output) + ".bai"` beside the output: its last extension replaced.

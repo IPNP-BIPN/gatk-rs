@@ -1,0 +1,175 @@
+# One command line per case: `name|arguments`. {out} is the case's own directory; a later case may
+# read what an earlier one wrote.
+bqsr-table|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-oq|BaseRecalibrator -I inputs/oq.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+bqsr-oq-space|BaseRecalibrator -I inputs/oq_space.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+bqsr-oq-int|BaseRecalibrator -I inputs/oq_int.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+bqsr-oq-long|BaseRecalibrator -I inputs/oq_long.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+bqsr-oq-short|BaseRecalibrator -I inputs/oq_short.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+apply-oq|ApplyBQSR -I inputs/oq.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+apply-oq-space|ApplyBQSR -I inputs/oq_space.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+apply-oq-int|ApplyBQSR -I inputs/oq_int.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+apply-oq-long|ApplyBQSR -I inputs/oq_long.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+apply-oq-short|ApplyBQSR -I inputs/oq_short.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+bqsr-past-contig-end|BaseRecalibrator -I inputs/past.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-undeclared-read-group|BaseRecalibrator -I inputs/badrg.sam -R inputs/r.fasta --known-sites inputs/known.vcf --disable-read-filter WellformedReadFilter -O {out}/o.table
+bqsr-no-read-groups|BaseRecalibrator -I inputs/norg.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-no-platform|BaseRecalibrator -I inputs/nopl.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-default-platform|BaseRecalibrator -I inputs/nopl.sam -R inputs/r.fasta --known-sites inputs/known.vcf --default-platform illumina -O {out}/o.table
+bqsr-force-platform|BaseRecalibrator -I inputs/nopl.sam -R inputs/r.fasta --known-sites inputs/known.vcf --force-platform illumina -O {out}/o.table
+bqsr-default-qualities|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf --mismatches-default-quality 20 --insertions-default-quality 21 --deletions-default-quality 22 -O {out}/o.table
+bqsr-baq|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf --enable-baq -O {out}/o.table
+bqsr-baq-gap-open|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf --enable-baq --bqsr-baq-gap-open-penalty 5 -O {out}/o.table
+bqsr-unindexed-sites|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/unindexed.vcf -O {out}/o.table
+covariates-differ|AnalyzeCovariates -before read-inputs/bqsr-table/o.table -after read-inputs/bqsr-default-qualities/o.table -csv {out}/o.csv
+order-sam|PrintReads -I inputs/unsorted.sam -O {out}/o.sam
+order-bam|PrintReads -I inputs/unsorted.sam -O {out}/o.bam
+order-cram|PrintReads -I inputs/unsorted.sam -R inputs/r.fasta -O {out}/o.cram
+order-unmapped-first|PrintReads -I inputs/unmapped_first.sam -O {out}/o.sam
+order-names|PrintReads -I inputs/names_unsorted.sam -O {out}/o.sam
+order-apply-bqsr|ApplyBQSR -I inputs/unsorted.sam -bqsr read-inputs/bqsr-table/o.table -O {out}/o.bam
+order-clip|ClipReads -I inputs/unsorted.sam -CT 1-2 -CR WRITE_NS -O {out}/o.sam
+order-clip-sorted|ClipReads -I inputs/unsorted.sam -CT 1-2 -CR SOFTCLIP_BASES -O {out}/o.sam
+order-clip-names|ClipReads -I inputs/ties_names.sam -CT 1-2 -CR SOFTCLIP_BASES -O {out}/o.sam
+order-clip-unsorted|ClipReads -I inputs/ties_unsorted.sam -CT 1-2 -CR SOFTCLIP_BASES -O {out}/o.sam
+order-anonymize-ties|ReadAnonymizer -I inputs/ties.sam -R inputs/r.fasta -O {out}/o.sam
+order-anonymize-coordinate|ReadAnonymizer -I inputs/unsorted.sam -R inputs/r.fasta -O {out}/o.sam
+order-anonymize-names|ReadAnonymizer -I inputs/ties_names.sam -R inputs/r.fasta -O {out}/o.sam
+order-anonymize-unsorted|ReadAnonymizer -I inputs/ties_unsorted.sam -R inputs/r.fasta -O {out}/o.sam
+order-mates-names|PrintDistantMates -I inputs/mates_names.sam -O {out}/o.sam
+order-split-names|SplitNCigarReads -I inputs/spliced_names.sam -R inputs/r.fasta -O {out}/o.sam
+order-split-unsorted|SplitNCigarReads -I inputs/spliced_unsorted.sam -R inputs/r.fasta -O {out}/o.sam
+overhang-past-start|SplitNCigarReads -I inputs/overhang_past_start.sam -R inputs/r.fasta -O {out}/o.sam
+overhang-past-start-unsorted|SplitNCigarReads -I inputs/overhang_past_start_unsorted.sam -R inputs/r.fasta -O {out}/o.sam
+order-split-reads|SplitReads -I inputs/unsorted.sam --split-read-group true -O {out}
+order-split-reads-sam|SplitReads -I inputs/ties.sam --split-read-group true -O {out}
+order-rsem|PostProcessReadsForRSEM -I inputs/pairs_names.sam -O {out}/o.sam
+cram-names-star|PrintReads -I inputs/names_star.cram -R inputs/r.fasta -O {out}/o.sam
+cram-names-lossy|PrintReads -I inputs/names_lossy.cram -R inputs/r.fasta -O {out}/o.sam
+cram-query|PrintReads -I inputs/ten.cram -R inputs/r.fasta -L chr1:1100-1110 -L chr2:60-70 -O {out}/o.sam
+cram-write-gap|PrintReads -I inputs/gap.sam -R inputs/r.fasta -O {out}/o.cram
+cram-query-gap|PrintReads -I read-inputs/cram-write-gap/o.cram --read-index read-inputs/cram-write-gap/o.cram.bai -R inputs/r.fasta -L chr1:2490-2510 -O {out}/o.sam
+cram-query-read-index|PrintReads -I inputs/ten_noindex.cram --read-index inputs/ten_elsewhere.crai -R inputs/r.fasta -L chr1:1100-1110 -O {out}/o.sam
+cram-query-read-index-bqsr|BaseRecalibrator -I inputs/ten_noindex.cram --read-index inputs/ten_elsewhere.crai -R inputs/r.fasta -L chr1:1100-1110 --known-sites inputs/known.vcf -O {out}/o.table
+cram-query-read-index-apply|ApplyBQSR -I inputs/ten_noindex.cram --read-index inputs/ten_elsewhere.crai -R inputs/r.fasta -L chr1:1100-1110 -bqsr read-inputs/bqsr-table/o.table -O {out}/o.sam
+cram-query-no-index|PrintReads -I inputs/ten_noindex.cram -R inputs/r.fasta -L chr1:1100-1110 -O {out}/o.sam
+cram-index-empty|PrintReads -I inputs/ten.cram --read-index inputs/index_empty.crai -R inputs/r.fasta -O {out}/o.sam
+cram-index-text|CountReads -I inputs/ten.cram --read-index inputs/index_text.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-gzip|CountReads -I inputs/ten.cram --read-index inputs/index_gzip.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-columns|CountReads -I inputs/ten.cram --read-index inputs/index_columns.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-number|CountReads -I inputs/ten.cram --read-index inputs/index_number.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-multiple|CountReads -I inputs/ten.cram --read-index inputs/index_multiple.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-apply|ApplyBQSR -I inputs/ten.cram --read-index inputs/index_text.crai -R inputs/r.fasta -bqsr read-inputs/bqsr-table/o.table -O {out}/o.sam
+cram-noend|PrintReads -I inputs/ten_noend.cram -R inputs/r.fasta -O {out}/o.sam
+cram-noend-count|CountReads -I inputs/ten_noend.cram -R inputs/r.fasta -O {out}/o.txt
+cram-noend-flagstat|FlagStat -I inputs/ten_noend.cram -R inputs/r.fasta
+cram-noend-bqsr|BaseRecalibrator -I inputs/ten_noend.cram -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+cram-noend-apply|ApplyBQSR -I inputs/ten_noend.cram -R inputs/r.fasta -bqsr read-inputs/bqsr-table/o.table -O {out}/o.sam
+cram-noend-spark|CountReadsSpark -I inputs/ten_noend.cram -R inputs/r.fasta -O {out}/o.txt
+cram-noend-query|PrintReads -I inputs/ten_noend.cram -R inputs/r.fasta -L chr1:1100-1110 -O {out}/o.sam
+cram-noend-query-past|PrintReads -I inputs/ten_noend.cram -R inputs/r.fasta -L chr2:60-70 -O {out}/o.sam
+cram-noend-noindex-spark|CountReadsSpark -I inputs/bare_noend.cram -R inputs/r.fasta -O {out}/o.txt
+cram-noend-query-spark|PrintReadsSpark -I inputs/ten_noend.cram -R inputs/r.fasta -L chr2:60-70 -O {out}/o.sam
+cram-noend-detector|CRAMIssue8768Detector -I inputs/ten_noend.cram -R inputs/r.fasta -O {out}/o.txt
+cram-noindex-assembly|HaplotypeCaller -I inputs/bare_noend.cram -R inputs/r.fasta -O {out}/o.vcf
+detector-ambiguous|CRAMIssue8768Detector -I inputs/ambiguous.cram -R inputs/r.fasta -O {out}/o.txt
+cram-ambiguous|PrintReads -I inputs/ambiguous.cram -R inputs/r.fasta -O {out}/o.sam
+misencoded-qualities|FixMisencodedBaseQualityReads -I inputs/bqsr.sam -O {out}/o.sam
+apply-no-table|ApplyBQSR -I inputs/bqsr.sam -bqsr inputs/none.table -O {out}/o.sam
+apply-table-by-name|ApplyBQSR -I inputs/bqsr.sam -bqsr inputs/not_zipped.table.gz -O {out}/o.sam
+output-no-directory|PrintReads -I inputs/bqsr.sam -O {out}/no/o.bam
+output-no-directory-sam|PrintReads -I inputs/bqsr.sam -O {out}/no/o.sam
+output-no-directory-cram|PrintReads -I inputs/bqsr.sam -R inputs/r.fasta -O {out}/no/o.cram
+output-no-directory-bqsr|ApplyBQSR -I inputs/bqsr.sam -bqsr read-inputs/bqsr-table/o.table -O {out}/no/o.bam
+multi-print|PrintReads -I inputs/bqsr.sam -I inputs/oq.sam -I inputs/ties.sam -O {out}/o.sam
+multi-print-names|PrintReads -I inputs/pairs_names.sam -I inputs/mates_names.sam -O {out}/o.sam
+multi-print-bam|PrintReads -I inputs/bqsr.sam -O {out}/o.bam
+multi-print-formats|PrintReads -I read-inputs/multi-print-bam/o.bam -I inputs/ten.cram -I inputs/norg.sam -R inputs/r.fasta -O {out}/o.sam
+multi-print-read-groups|PrintReads -I inputs/bqsr.sam -I inputs/other_groups.sam -O {out}/o.sam
+multi-print-intervals|PrintReads -I read-inputs/multi-print-bam/o.bam -I inputs/ten.cram -R inputs/r.fasta -L chr1:100-1100 -L chr2 -O {out}/o.sam
+multi-print-one-unindexed|PrintReads -I read-inputs/multi-print-bam/o.bam -I inputs/bqsr.sam -L chr1:100-1100 -O {out}/o.sam
+multi-apply|ApplyBQSR -I read-inputs/multi-print-bam/o.bam -I inputs/oq.sam -bqsr read-inputs/bqsr-table/o.table -O {out}/o.sam
+multi-bqsr|BaseRecalibrator -I read-inputs/multi-print-bam/o.bam -I inputs/oq.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+multi-count|CountReads -I inputs/ten.cram -I read-inputs/multi-print-bam/o.bam -R inputs/r.fasta -L chr1:100-1100 -O {out}/o.txt
+index-text|PrintReads -I read-inputs/multi-print-bam/o.bam --read-index inputs/index_text.crai -O {out}/o.sam
+index-text-intervals|PrintReads -I read-inputs/multi-print-bam/o.bam --read-index inputs/index_text.crai -L chr1:100-1100 -O {out}/o.sam
+index-text-intervals-count|CountReads -I read-inputs/multi-print-bam/o.bam --read-index inputs/index_text.crai -L chr1:100-1100 -O {out}/o.txt
+index-text-unmapped|PrintReads -I read-inputs/multi-print-bam/o.bam --read-index inputs/index_text.crai -L unmapped -O {out}/o.sam
+index-text-intervals-apply|ApplyBQSR -I read-inputs/multi-print-bam/o.bam --read-index inputs/index_text.crai -L chr1:100-1100 -bqsr read-inputs/bqsr-table/o.table -O {out}/o.sam
+apply-no-table-bad-interval|ApplyBQSR -I read-inputs/multi-print-bam/o.bam -bqsr inputs/none.table -L chr9 -O {out}/o.sam
+cram-master-smaller|PrintReads -I inputs/ten.cram -R inputs/r.fasta --sequence-dictionary inputs/one.dict -O {out}/o.sam
+bam-master-smaller|PrintReads -I read-inputs/multi-print-bam/o.bam --sequence-dictionary inputs/one.dict -O {out}/o.sam
+bam-no-text|PrintReads -I inputs/bam_no_text.bam -O {out}/o.sam
+bam-reference-count|PrintReads -I inputs/bam_reference_count.bam -O {out}/o.sam
+bam-reference-name|PrintReads -I inputs/bam_reference_name.bam -O {out}/o.sam
+bam-reference-length|PrintReads -I inputs/bam_reference_length.bam -O {out}/o.sam
+bam-header-cut|PrintReads -I inputs/bam_header_cut.bam -O {out}/o.sam
+bam-name-cut|PrintReads -I inputs/bam_name_cut.bam -O {out}/o.sam
+bam-count-negative|PrintReads -I inputs/bam_count_negative.bam -O {out}/o.sam
+bam-sequence-twice|PrintReads -I inputs/bam_sequence_twice.bam -O {out}/o.sam
+bam-sequence-unnamed|PrintReads -I inputs/bam_sequence_unnamed.bam -O {out}/o.sam
+bam-text-negative|PrintReads -I inputs/bam_text_negative.bam -O {out}/o.sam
+bam-length-cut|PrintReads -I inputs/bam_length_cut.bam -O {out}/o.sam
+bam-length-negative|PrintReads -I inputs/bam_length_negative.bam -O {out}/o.sam
+bam-reference-unknown|PrintReads -I inputs/bam_reference_unknown.bam -O {out}/o.sam
+bam-operator|PrintReads -I inputs/bam_operator.bam -O {out}/o.sam
+bam-fields-past-end|PrintReads -I inputs/bam_fields_past_end.bam -O {out}/o.sam
+bam-reference-name-bqsr|BaseRecalibrator -I inputs/bam_reference_name.bam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bam-reference-unknown-flagstat|FlagStat -I inputs/bam_reference_unknown.bam
+bam-record-cut-count|CountReads -I inputs/bam_record_cut2.bam
+bam-record-cut-bqsr|BaseRecalibrator -I inputs/bam_record_cut2.bam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bam-record-cut-compare|CompareBaseQualities inputs/bam_record_cut2.bam inputs/ties.sam -O {out}/o.txt
+bam-ahead-1|FixMisencodedBaseQualityReads -I inputs/bam_record_cut1.bam -O {out}/o.sam
+bam-ahead-2|FixMisencodedBaseQualityReads -I inputs/bam_record_cut2.bam -O {out}/o.sam
+bam-ahead-intervals-3|FixMisencodedBaseQualityReads -I inputs/bam_record_cut3.bam --read-index inputs/bam_record_cut.bai -L chr1 -O {out}/o.sam
+bam-ahead-intervals-4|FixMisencodedBaseQualityReads -I inputs/bam_record_cut4.bam --read-index inputs/bam_record_cut.bai -L chr1 -O {out}/o.sam
+bgzf-cut|PrintReads -I inputs/bgzf_cut.bam -O {out}/o.sam
+bgzf-header-cut|PrintReads -I inputs/bgzf_header_cut.bam -O {out}/o.sam
+bgzf-edge|PrintReads -I inputs/bgzf_edge.bam -O {out}/o.sam
+bgzf-symbol|PrintReads -I inputs/bgzf_symbol.bam -O {out}/o.sam
+bgzf-checksum|PrintReads -I inputs/bgzf_checksum.bam -O {out}/o.sam
+bgzf-size|PrintReads -I inputs/bgzf_size.bam -O {out}/o.sam
+bgzf-size-negative|PrintReads -I inputs/bgzf_size_negative.bam -O {out}/o.sam
+bgzf-identifier|PrintReads -I inputs/bgzf_identifier.bam -O {out}/o.sam
+order-none|PrintReads -I inputs/no_order.sam -O {out}/o.sam
+flow-base|AddFlowBaseQuality -I inputs/flow.sam -R inputs/r.fasta -O {out}/o.sam
+flow-snv|AddFlowSNVQuality -I inputs/flow.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+flow-base-no-tags|AddFlowBaseQuality -I inputs/flow_no_tags.sam -R inputs/r.fasta -O {out}/o.sam
+flow-snv-no-tags|AddFlowSNVQuality -I inputs/flow_no_tags.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+flow-base-illumina|AddFlowBaseQuality -I inputs/flow_illumina.sam -R inputs/r.fasta -O {out}/o.sam
+flow-base-no-order|AddFlowBaseQuality -I inputs/flow_no_order.sam -R inputs/r.fasta -O {out}/o.sam
+flow-snv-no-order|AddFlowSNVQuality -I inputs/flow_no_order.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+flow-base-unknown-group|AddFlowBaseQuality -I inputs/flow_unknown_group.sam -R inputs/r.fasta -O {out}/o.sam
+flow-snv-unknown-group|AddFlowSNVQuality -I inputs/flow_unknown_group.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+flow-snv-no-group|AddFlowSNVQuality -I inputs/flow_no_group.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+pileup-columns|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_columns.pileup -O {out}/o.txt
+pileup-four|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_four.pileup -O {out}/o.txt
+pileup-coverage|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_coverage.pileup -O {out}/o.txt
+pileup-no-samples|CheckPileup -I inputs/bam_no_text.bam -R inputs/r.fasta --pileup inputs/pile_four.pileup -O {out}/o.txt
+pileup-unindexed|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_unindexed.pileup -O {out}/o.txt
+pileup-tool-no-samples|Pileup -I inputs/bam_no_text.bam -O {out}/o.txt
+compare-differ|CompareBaseQualities inputs/ten.cram inputs/ten_differ.sam -R inputs/r.fasta --throw-on-diff true -O {out}/o.txt
+raw-print|PrintReads -I inputs/odd_bytes.bam -O {out}/o.bam
+raw-print-unfiltered|PrintReads -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter -O {out}/o.bam
+raw-print-whole|PrintReads -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter --read-filter HasReadGroupReadFilter -O {out}/o.bam
+raw-print-intervals|PrintReads -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter -L chr1:105-135 -L chr1:1805 -L chr2 -L unmapped -O {out}/o.bam
+raw-print-text|PrintReads -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter -O {out}/o.sam
+raw-unmark|UnmarkDuplicates -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter -O {out}/o.bam
+raw-align|LeftAlignIndels -I inputs/odd_bytes.bam -R inputs/r.fasta --disable-read-filter WellformedReadFilter -O {out}/o.bam
+raw-unmark-tags|UnmarkDuplicates -I inputs/bam_tag_type.bam -O {out}/o.bam
+raw-unmark-tags-strict|UnmarkDuplicates -I inputs/bam_tag_type.bam --read-validation-stringency STRICT -O {out}/o.bam
+raw-print-tags|PrintReads -I inputs/bam_tag_type.bam -O {out}/o.bam
+raw-print-tags-unfiltered|PrintReads -I inputs/bam_tag_type.bam --disable-tool-default-read-filters true -O {out}/o.bam
+align-past-end|LeftAlignIndels -I inputs/past.sam -R inputs/r.fasta -O {out}/o.sam
+align-indel-past-end|LeftAlignIndels -I inputs/past_indel.sam -R inputs/r.fasta -O {out}/o.sam
+align-elsewhere|LeftAlignIndels -I inputs/elsewhere.sam -R inputs/r.fasta --read-filter ReadLengthReadFilter --max-read-length 22 -O {out}/o.sam
+align-indel-elsewhere|LeftAlignIndels -I inputs/elsewhere.sam -R inputs/r.fasta -O {out}/o.sam
+cram-kinds|PrintReads -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.sam
+count-kinds|CountReads -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.txt
+count-kinds-bases|CountBases -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.txt
+count-kinds-flags|FlagStat -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.txt
+count-kinds-unfiltered|FlagStat -I inputs/kinds.cram -R inputs/r.fasta --disable-tool-default-read-filters true -O {out}/o.txt
+count-kinds-filters|FlagStat -I inputs/kinds.cram -R inputs/r.fasta --read-filter NotDuplicateReadFilter --read-filter MappingQualityReadFilter --minimum-mapping-quality 40 -O {out}/o.txt
+count-substitution-code|CountReads -I inputs/substitution_code.cram -R inputs/r.fasta -O {out}/o.txt
+count-array-count|CountReads -I inputs/array_count.cram -R inputs/r.fasta -O {out}/o.txt
+cram-array-count|PrintReads -I inputs/array_count.cram -R inputs/r.fasta -O {out}/o.bam

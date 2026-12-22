@@ -745,6 +745,13 @@ impl Record {
             .find(|genotype| genotype.sample == sample)
     }
 
+    /// [`Record::genotype`], looked for first at `at`: two files of one cohort have their samples
+    /// in the same order.
+    fn genotype_near(&self, at: usize, sample: &str) -> Option<&Genotype> {
+        let there = self.genotypes.get(at).filter(|g| g.sample == sample);
+        there.or_else(|| self.genotype(sample))
+    }
+
     pub fn is_cnv(&self) -> bool {
         self.call.sv_type == SvType::Cnv
     }
@@ -826,8 +833,8 @@ fn alleles_within(eval: &Record, truth: &Record) -> Vec<i32> {
 pub fn genotype_distance(a: &Record, b: &Record) -> i32 {
     let within = alleles_within(a, b);
     let mut matches = 0;
-    for genotype in &a.genotypes {
-        if let Some(other) = b.genotype(&genotype.sample) {
+    for (at, genotype) in a.genotypes.iter().enumerate() {
+        if let Some(other) = b.genotype_near(at, &genotype.sample) {
             if genotype.same_genotype(other, &within) {
                 matches += 1;
             }
@@ -838,15 +845,14 @@ pub fn genotype_distance(a: &Record, b: &Record) -> i32 {
 
 /// The comparator chain `getClosestItem` and `ActiveClosestPair.update` share, in order. The last
 /// two exist only so that a tie resolves the same way twice: a candidate whose id equals the eval
-/// record's wins, and after that the smaller id does.
-fn closeness<'a>(eval: &Record, truth: &'a Record) -> (i32, i32, i32, bool, &'a str) {
-    (
-        total_distance(&eval.call, &truth.call),
-        min_distance(&eval.call, &truth.call),
-        genotype_distance(eval, truth),
-        truth.call.id != eval.call.id,
-        &truth.call.id,
-    )
+/// record's wins, and after that the smaller id does. The genotypes are compared only for a tie.
+fn closer(eval: &Record, left: &Record, right: &Record) -> std::cmp::Ordering {
+    let by = |key: &dyn Fn(&Record) -> i32| key(left).cmp(&key(right));
+    by(&|truth| total_distance(&eval.call, &truth.call))
+        .then_with(|| by(&|truth| min_distance(&eval.call, &truth.call)))
+        .then_with(|| by(&|truth| genotype_distance(eval, truth)))
+        .then_with(|| by(&|truth| i32::from(truth.call.id != eval.call.id)))
+        .then_with(|| left.call.id.cmp(&right.call.id))
 }
 
 /// `getClosestItem`: the closest candidate the linkage allows, keyed by whatever the caller keys
@@ -860,7 +866,7 @@ pub fn closest<'a, K>(
         .into_iter()
         .map(|(key, truth)| (key, truth, are_clusterable(linkage, eval, truth)))
         .filter(|(_, _, result)| result.result)
-        .min_by(|left, right| closeness(eval, left.1).cmp(&closeness(eval, right.1)))
+        .min_by(|left, right| closer(eval, left.1, right.1))
         .map(|(key, _, result)| (key, result))
 }
 
@@ -887,14 +893,6 @@ pub struct Annotation {
     pub truth_linkage: Option<LinkageResult>,
 }
 
-/// `copyNumbersMatch`: null unless BOTH sides carry a copy number.
-pub fn copy_numbers_match(sample: &str, eval: &Record, truth: Option<&Record>) -> Option<bool> {
-    let truth = truth?;
-    let evaluated = eval.genotype(sample)?;
-    let expected = truth.genotype(sample)?;
-    Some(evaluated.copy_number? == expected.copy_number?)
-}
-
 /// `SVConcordanceAnnotator.annotate`.
 ///
 /// `common` is the intersection of the two VCFs' sample sets: a sample outside it is annotated on
@@ -912,15 +910,18 @@ pub fn annotate(
     let mut cnv_matches = 0;
     let mut cnv_comparisons = 0;
 
-    for genotype in &eval.genotypes {
-        let counted = common.contains(&genotype.sample);
+    for (at, genotype) in eval.genotypes.iter().enumerate() {
+        let sample = &genotype.sample;
+        let counted = common.get(at) == Some(sample) || common.contains(sample);
         if !counted {
             contingency.push((genotype.sample.clone(), None));
             copy_number_equal.push((genotype.sample.clone(), None));
             continue;
         }
         if is_cnv {
-            let result = copy_numbers_match(&genotype.sample, eval, truth);
+            // `copyNumbersMatch`: null unless BOTH sides carry a copy number.
+            let expected = truth.and_then(|record| record.genotype_near(at, sample)?.copy_number);
+            let result = (genotype.copy_number.zip(expected)).map(|(own, theirs)| own == theirs);
             if let Some(matched) = result {
                 cnv_comparisons += 1;
                 if matched {
@@ -931,7 +932,7 @@ pub fn annotate(
             contingency.push((genotype.sample.clone(), None));
         } else {
             let truth_state =
-                truth_state(truth.and_then(|record| record.genotype(&genotype.sample)));
+                truth_state(truth.and_then(|record| record.genotype_near(at, sample)));
             let call_state = eval_state(genotype);
             counts.increment(truth_state, call_state);
             contingency.push((
@@ -1119,10 +1120,10 @@ impl Finder {
         &mut self,
         id: u64,
         is_truth: bool,
-        items: &[Record],
+        items: &std::collections::HashMap<u64, Record>,
         sequences: &[(String, i32)],
     ) -> Result<(), ConcordanceError> {
-        let item = &items[id as usize];
+        let item = &items[&id];
         if self
             .last_start
             .is_some_and(|start| start > item.call.position_a)
@@ -1139,13 +1140,13 @@ impl Finder {
         if is_truth {
             self.truth.insert(id, reach);
             for (eval_id, active) in &mut self.active.entries {
-                let eval = &items[*eval_id as usize];
+                let eval = &items[eval_id];
                 let result = are_clusterable(&self.linkage, eval, item);
                 if result.result {
                     // `update`: the new one only when it is strictly closer.
-                    let replaces = active.closest.is_none_or(|(current, _)| {
-                        closeness(eval, item) < closeness(eval, &items[current as usize])
-                    });
+                    let replaces = active
+                        .closest
+                        .is_none_or(|(current, _)| closer(eval, item, &items[&current]).is_lt());
                     if replaces {
                         active.closest = Some((id, result));
                     }
@@ -1155,7 +1156,7 @@ impl Finder {
             let order = self.truth.order();
             let candidates = order.iter().map(|&index| {
                 let truth_id = self.truth.entries[index].0;
-                (truth_id, &items[truth_id as usize])
+                (truth_id, &items[&truth_id])
             });
             let closest = closest(&self.linkage, item, candidates);
             self.active.insert(
@@ -1262,8 +1263,9 @@ pub struct Finished {
 /// two records that start together.
 #[derive(Debug, Clone)]
 pub struct Engine {
-    /// Every record added, numbered by `nextItemId`.
-    items: Vec<Record>,
+    /// The records added, by `nextItemId`'s numbering, less those [`Engine::release`] dropped.
+    items: std::collections::HashMap<u64, Record>,
+    next_id: u64,
     groups: Vec<(String, Finder)>,
     default: Finder,
     trackers: std::collections::HashMap<u64, Tracker>,
@@ -1285,7 +1287,8 @@ impl Engine {
             .map(|index| (groups[index].0.clone(), Finder::new(groups[index].1)))
             .collect();
         Engine {
-            items: Vec::new(),
+            items: std::collections::HashMap::new(),
+            next_id: 0,
             groups,
             default: Finder::new(default),
             trackers: std::collections::HashMap::new(),
@@ -1296,23 +1299,57 @@ impl Engine {
 
     /// The record numbered `id`.
     pub fn item(&self, id: u64) -> &Record {
-        &self.items[id as usize]
+        &self.items[&id]
+    }
+
+    fn number(&mut self, record: Record) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.insert(id, record);
+        id
+    }
+
+    /// Drops the records nothing can ask for again: those no group holds, and no eval record still
+    /// waiting has as its answer.
+    pub fn release(&mut self) {
+        let mut held = std::collections::HashSet::new();
+        for finder in self
+            .groups
+            .iter()
+            .map(|(_, finder)| finder)
+            .chain([&self.default])
+        {
+            held.extend(finder.truth.entries.iter().map(|(id, _)| *id));
+            for (id, active) in &finder.active.entries {
+                held.insert(*id);
+                held.extend(active.closest.map(|(truth, _)| truth));
+            }
+        }
+        for (id, tracker) in &self.trackers {
+            held.insert(*id);
+            held.extend(
+                tracker
+                    .out
+                    .and_then(|(_, answer)| answer)
+                    .map(|(truth, _)| truth),
+            );
+        }
+        self.items.retain(|id, _| held.contains(id));
     }
 
     /// `addTruthVariant`: matched in every group.
     pub fn add_truth(&mut self, record: Record) -> Result<(), ConcordanceError> {
-        let id = self.items.len() as u64;
-        self.items.push(record);
+        let id = self.number(record);
         for index in 0..self.groups.len() {
             self.add_to(Some(index), id, true)?;
         }
         self.add_to(None, id, true)
     }
 
-    /// `addEvalVariant`, with the names of the strata it matched in the stratification's order.
-    pub fn add_eval(&mut self, record: Record, strata: &[String]) -> Result<(), ConcordanceError> {
-        let id = self.items.len() as u64;
-        self.items.push(record);
+    /// `addEvalVariant`, with the names of the strata it matched in the stratification's order:
+    /// the record's number.
+    pub fn add_eval(&mut self, record: Record, strata: &[String]) -> Result<u64, ConcordanceError> {
+        let id = self.number(record);
         for stratum in strata {
             let index = self
                 .groups
@@ -1332,7 +1369,7 @@ impl Engine {
                 out: None,
             },
         );
-        Ok(())
+        Ok(id)
     }
 
     /// `flush`: every group in turn, then the default, and what finished since the last call.
@@ -1351,7 +1388,7 @@ impl Engine {
         id: u64,
         is_truth: bool,
     ) -> Result<(), ConcordanceError> {
-        let contig = &self.items[id as usize].call.contig_a;
+        let contig = &self.items[&id].call.contig_a;
         let finder = match group {
             Some(index) => &self.groups[index].1,
             None => &self.default,

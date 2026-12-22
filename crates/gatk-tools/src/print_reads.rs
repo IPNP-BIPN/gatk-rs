@@ -75,23 +75,28 @@ pub fn print_reads_with(
 }
 
 /// [`print_reads_with`] straight to `output`, a read at a time: see
-/// [`crate::sam_output::write_bam_file`]. The outer error is the traversal's, the inner one the
-/// file's.
+/// [`crate::sam_output::copy_to`], also for what a `lean` filter is.
+#[allow(clippy::too_many_arguments)]
 pub fn print_reads_to(
     output: &std::path::Path,
     source: &ReadsDataSource,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
+    lean: Option<&'static [[u8; 2]]>,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
-) -> Result<Result<crate::sam_output::Written, std::io::Error>, ReadsError> {
-    let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)?;
+) -> Result<crate::sam_output::Written, crate::sam_output::RewriteError<std::convert::Infallible>> {
     let header = header_for_sam_writer(source.header(), options);
-    crate::sam_output::write_bam_file(
+    crate::sam_output::copy_to(
         output,
         &header,
-        records,
+        source,
+        &options.intervals,
+        filter,
+        lean,
+        |read| Some(read.flags),
+        |_| Ok(()),
         options.create_output_bam_index,
         level,
         deflater,

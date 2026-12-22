@@ -23,6 +23,7 @@ mod bcf;
 pub mod command_line;
 pub mod definitions;
 pub mod picard;
+mod read_window;
 pub mod remote;
 pub mod runners;
 pub mod variant_bridge;
@@ -71,9 +72,10 @@ fn run_capturing(
     stdout: &mut String,
 ) -> Result<Option<String>, Thrown> {
     let _ = gatk_tools::tool_stdout::take();
-    let result = runner(main_entry::tool_arguments(args));
+    let _ = runners::reads_input::take_decode_refusal();
+    let result = Thrown::catch(|| runner(main_entry::tool_arguments(args)));
     stdout.push_str(&gatk_tools::tool_stdout::take());
-    result
+    runners::reads_input::take_decode_refusal().map_or(result, Err)
 }
 
 /// `Main.instanceMain`, with the two streams returned rather than written.

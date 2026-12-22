@@ -652,19 +652,6 @@ fn limitation(what: &str) -> Thrown {
     )
 }
 
-/// The refusal of any declared argument the port does not read.
-fn unimplemented_bcf() -> Thrown {
-    Thrown {
-        failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException$UnimplementedFeature",
-        message: Some(
-            "It is currently not possible to write a BCF file on spark.  See \
-             https://github.com/broadinstitute/gatk/issues/4303 for more details ."
-                .to_string(),
-        ),
-    }
-}
-
 /// `HaplotypeCallerSpark.runTool`'s own checks, in its order.
 /// The engine's debug files on Spark: its executor never calls `shutdown`, so what they hold is
 /// whatever their buffers happened to flush, and the port does not pretend to reproduce that.
@@ -707,9 +694,7 @@ fn annotation_broadcast_refusal(parser: &Parser) -> Result<(), Thrown> {
 
 fn spark_refusals(parser: &Parser, header: &SamHeader) -> Result<(), Thrown> {
     let output = argument(parser, "output").unwrap_or_default();
-    if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
-        return Err(unimplemented_bcf());
-    }
+    super::spark_runners::refuse_spark_bcf(&output)?;
     let illegal =
         |message: &str| Thrown::non_user("java.lang.IllegalArgumentException", message.to_string());
     if argument(parser, "dbsnp").is_some() {
@@ -976,13 +961,14 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     } else {
         read_walker_startup(parser, tool)?
     };
-    let mut pipeline_reads = None;
+    let traverses_unmapped = source.traverses_unmapped();
+    let mut source = source;
     let header = if pipeline {
         let (reads, reads_header) = super::spark_runners::reads_pipeline_reads(
             parser, &source, &header, &intervals, &filters,
         )?;
         annotation_broadcast_refusal(parser)?;
-        pipeline_reads = Some(reads);
+        source = reads;
         reads_header
     } else {
         if spark {
@@ -1063,29 +1049,50 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    // `getAllIntervalsForReference` over the reads' dictionary when no `-L` was given.
-    let has_user_intervals = !intervals.is_empty() || source.traverses_unmapped();
+    // `getAllIntervalsForReference` when no `-L` was given: over the reads' dictionary for a walker,
+    // over the best available one, which is the reference's, on Spark.
+    let contigs = super::spark_runners::all_contigs(spark.then_some(&reference), &header);
+    let contig_length = |name: &str| {
+        let contig = contigs.iter().find(|contig| contig.contig == name);
+        contig.map_or(i32::MAX, |contig| contig.end)
+    };
     // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
-    let traversal: Vec<gatk_engine::interval::SimpleInterval> =
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            header
-                .sequences
-                .iter()
-                .filter_map(|sequence| {
-                    gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-                })
-                .collect()
-        } else {
-            intervals
-        };
+    let traversal = if intervals.is_empty() && !traverses_unmapped {
+        contigs.clone()
+    } else {
+        intervals
+    };
+    let shard_size = super::spark_runners::shard_size(parser, "read-shard-size", 5000)?;
+    let shard_padding = number_or(parser, "read-shard-padding", 100);
+    if shard_padding < 0 {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "shardPadding must be >= 0",
+        ));
+    }
+    // `AssemblyRegionWalkerSpark.editIntervals`: the reads are loaded over the intervals, given or
+    // not, with a shard's padding.
+    let loaded: Vec<gatk_engine::interval::SimpleInterval> = traversal
+        .iter()
+        .filter_map(|interval| {
+            interval.expand_within_contig(shard_padding, contig_length(&interval.contig))
+        })
+        .collect();
 
     // `makePreReadFilterTransformer`, then the filters.
-    let filter = read_filter(parser, &filters, &header)?;
+    let filter: super::Filter<'_> = if pipeline {
+        // The tool's own came before the duplicates were marked.
+        Box::new(super::standard_hc_read_filter(&header)?)
+    } else {
+        read_filter(parser, &filters, &header)?
+    };
     let transform_mapping_quality = flag(parser, "transform-dragen-mapping-quality");
-    // `getReads` on Spark: a `-L` is the traversal the source applies, before any padding.
-    let in_spark_traversal = |read: &htsjdk_bam::record::BamRecord| {
-        !has_user_intervals
-            || traversal.iter().any(|interval| {
+    let strict = spark && flag(parser, "strict");
+    let shuffle = spark && flag(parser, "shuffle");
+    // What `load` below gives, for the strict traversal, which asks the index region by region.
+    let is_loaded = |read: &htsjdk_bam::record::BamRecord| {
+        pipeline
+            || loaded.iter().any(|interval| {
                 header
                     .sequences
                     .get(read.reference_index.max(0) as usize)
@@ -1100,7 +1107,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         if !spark {
             hc::iupac_to_n(&mut read).map_err(Thrown::user)?;
         }
-        if !filter(&read) || (spark && !in_spark_traversal(&read)) {
+        if !filter(&read) || (spark && !is_loaded(&read)) {
             return Ok(None);
         }
         // `makePostReadFilterTransformer`: DRAGEN's mapping quality swap, after the filters.
@@ -1114,44 +1121,20 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     // Each shard is queried, and a read the transformers refuse refuses when the traversal reaches
     // it, its class kept here.
     let refused = std::cell::RefCell::new(None);
-    let shard_size = number_or(parser, "read-shard-size", 5000).max(1);
-    let shard_padding = number_or(parser, "read-shard-padding", 100).max(0);
-    let (reads, queried) = match pipeline_reads {
-        Some(mut given) => {
-            given.retain(in_spark_traversal);
-            (given, false)
-        }
-        // With an index the shards are queried, and only the reads the refusals below ask about
-        // are held: the first, and the first longer than a shard.
-        None if spark && source.has_index() => {
-            let mut asked: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
-            let reads = if has_user_intervals {
-                source.query_iter(&traversal)
-            } else {
-                source.records_all()
-            }
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            super::for_each_prepared(reads, &prepare, |read| {
-                let oversized = || {
-                    !read.read_unmapped()
-                        && read.alignment_end() - read.alignment_start + 1 > shard_size
-                };
-                if asked.is_empty() || (asked.len() == 1 && oversized()) {
-                    asked.push(read);
-                }
-            })?;
-            (asked, true)
-        }
-        // Disq filters a SAM's lines, and needs an index for anything else: with no `-L` the
-        // intervals are the contigs.
-        None if spark => {
-            let input = &arguments(parser, "input")[0];
-            if !input.to_ascii_lowercase().ends_with(".sam") {
-                return Err(super::spark_runners::no_spark_index(input));
-            }
-            (super::prepare_reads(&source, &prepare)?, false)
-        }
-        None => (Vec::new(), true),
+    // Disq needs an index for anything but SAM text: with no `-L` the intervals are the contigs.
+    if spark && !pipeline && !source.has_index() && !source.scans() {
+        return Err(super::spark_runners::no_spark_index(
+            &arguments(parser, "input")[0],
+        ));
+    }
+    // `getReads`; the pipeline has done its own.
+    let load = || {
+        let intervals = if pipeline { &[][..] } else { &loaded };
+        let kept = |read: &htsjdk_bam::record::BamRecord| filter(read);
+        let refused = super::spark_runners::reads_traversal_error;
+        gatk_tools::read_walker::traverse_iter(&source, intervals, false, kept)
+            .map(|reads| reads.map(move |read| read.map_err(refused)))
+            .map_err(refused)
     };
 
     // `DragstrParamUtils.parse(hcArgs.likelihoodArgs.dragstrParams)`.
@@ -1229,8 +1212,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
         priors
     });
-    let arguments = HaplotypeCallerArguments {
-        intervals_apart: spark && !flag(parser, "strict"),
+    let mut arguments = HaplotypeCallerArguments {
+        intervals_apart: spark && !strict,
         trimmer: TrimmerArguments {
             assembly_region_padding: region.assembly_region_padding,
             indel_padding_for_genotyping: region.indel_padding_for_genotyping,
@@ -1463,6 +1446,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         priors,
         sample_name: sample_name.clone(),
         disable_optimizations: flag(parser, "disable-optimizations"),
+        shards_without_reads: Vec::new(),
         flow_collapse_hmer_size: number_or(parser, "flow-assembly-collapse-hmer-size", 0),
         flow_collapse_partial_mode: flag(parser, "flow-assembly-collapse-partial-mode"),
         ramps_debug_post_assembler_on: flag(parser, "ramps-debug-post-assembler-on"),
@@ -1530,9 +1514,42 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             )),
         )
     });
+    // The iterator over a shard's loci, in a task, which `--shuffle` runs for no shard without reads.
+    let refuse_unknown_contigs = || match super::spark_runners::header_knows(&header, &traversal) {
+        true => Ok(()),
+        false => Err(super::spark_runners::evidence_task_failure(
+            super::spark_runners::NO_COMPARISON,
+        )),
+    };
+    let sizes = (shard_size, shard_padding);
+    let mut unindexed = Vec::new();
     if spark {
-        super::spark_runners::no_reads_refusal(parser, &reads, &traversal, shard_size)?;
-        super::spark_runners::oversized_read_refusal(parser, &reads, &header, shard_size)?;
+        use super::spark_runners as spark;
+        let places = spark::contig_places(&contigs, &header);
+        let mut reads = load()?;
+        let first = reads.next().transpose()?;
+        let found = (first.as_ref()).map(|read| spark::place_of(read, &places, &header));
+        spark::first_refusal(parser, found, &traversal, shard_size)?;
+        if strict {
+            // shortcut: `--shuffle` leaves the activity of the shards in the order of their hashes,
+            // so that regions end where two of them do not follow each other, and none for a shard
+            // without a read. Here it is as without it.
+            if !shuffle {
+                refuse_unknown_contigs()?;
+                let reads = first.into_iter().map(Ok).chain(reads);
+                let sharded =
+                    spark::reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads);
+                for shard in sharded {
+                    let (shard, reads) = shard?;
+                    if reads.is_empty() && !spark::in_order(&places) {
+                        arguments.shards_without_reads.push(shard);
+                    }
+                }
+            }
+            if !source.has_index() {
+                unindexed = load()?.collect::<Result<_, _>>()?;
+            }
+        }
     }
     // `makeVCFHeader`.
     let compound =
@@ -1697,7 +1714,15 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     };
     // The calls go to the VCF as the regions make them.
     let mut final_header = vcf_header.clone();
-    let combiner = gvcf_combiner(parser, &emit_mode, spark, &mut final_header);
+    let mut combiner = gvcf_combiner(parser, &emit_mode, spark, &mut final_header);
+    if spark {
+        // `VariantsSparkSink`, before any task but the strict mode's.
+        combiner = Ok(combiner?);
+        super::spark_runners::refuse_vcf_name(&output)?;
+        if !strict && !shuffle {
+            refuse_unknown_contigs()?;
+        }
+    }
     if flag(parser, "sites-only-vcf-output") {
         final_header.samples.clear();
     }
@@ -1726,97 +1751,58 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
     };
     let mut streamed = StreamedVcf::new(parser, &output, &final_header, combiner, &lines, spark);
-    let called = if spark && !flag(parser, "strict") {
-        // Sorted, as anything with an index is: each shard's reads are what is left of the last
-        // shard's and what starts before this one's end.
+    use gatk_engine::assembly_region_walker::WalkerReads;
+    let called = if spark && !strict {
+        use super::spark_runners as spark;
         type Read = Result<htsjdk_bam::record::BamRecord, Thrown>;
-        let prepare = &prepare;
         let read = |_: &()| -> Box<dyn Iterator<Item = Read> + '_> {
-            if !queried {
-                return Box::new(std::iter::empty());
-            }
-            match source.query_iter(&traversal) {
-                Ok(reads) => {
-                    let reads = reads.map(move |read| match read {
-                        Ok(read) => prepare(read),
-                        Err(error) => Err(Thrown::user(format!("{error:?}"))),
-                    });
-                    Box::new(reads.filter_map(Result::transpose))
-                }
-                Err(error) => {
-                    let refused = Thrown::user(format!("{error:?}"));
-                    Box::new(std::iter::once(Err(refused)))
-                }
+            match load() {
+                Ok(reads) => Box::new(reads),
+                Err(refusal) => Box::new(std::iter::once(Err(refusal))),
             }
         };
-        let shards: Vec<gatk_engine::interval::SimpleInterval> = (traversal.iter())
-            .flat_map(|interval| {
-                (interval.start..=interval.end)
-                    .step_by(shard_size as usize)
-                    .map(|start| gatk_engine::interval::SimpleInterval {
-                        contig: interval.contig.clone(),
-                        start,
-                        end: (start + shard_size - 1).min(interval.end),
-                    })
-            })
-            .collect();
         gatk_tools::in_order::read_ahead(read, |stream| {
-            let held: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
-            let ahead = std::cell::RefCell::new((stream(&()).peekable(), held));
+            let reads = stream(&());
+            let sharded =
+                spark::reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads);
+            // `--shuffle` gives the shards that have a read, in an order of its own.
+            let (shards, sharded): (Vec<_>, spark::Shards<'_, _>) = if shuffle {
+                let sharded = sharded.collect::<Result<Vec<_>, _>>()?;
+                let shards = sharded.iter().map(|(shard, _)| shard.clone()).collect();
+                (shards, Box::new(sharded.into_iter().map(Ok)))
+            } else {
+                (spark::shards_of(&traversal, shard_size).collect(), sharded)
+            };
+            let sharded = std::cell::RefCell::new(sharded);
             let stopped = std::cell::RefCell::new(None);
-            // The shards come in order, each once.
-            let reads_of =
-                |shard: &gatk_engine::interval::SimpleInterval| -> Result<Vec<_>, Thrown> {
-                    let (contig_index, contig_length) = (header.sequences.iter())
-                        .position(|sequence| sequence.name == shard.contig)
-                        .map_or((-1, shard.end), |index| {
-                            (index as i32, header.sequences[index].length)
-                        });
-                    let padded_start = (shard.start - shard_padding).max(1);
-                    let padded_end = (shard.end + shard_padding).min(contig_length);
-                    let in_shard = |read: &htsjdk_bam::record::BamRecord| {
-                        read.reference_index == contig_index
-                            && read.alignment_start <= padded_end
-                            && read.alignment_end() >= padded_start
-                    };
-                    if !queried {
-                        let reads = reads.iter().filter(|read| in_shard(read));
-                        return Ok(reads.cloned().collect());
-                    }
-                    let (stream, held) = &mut *ahead.borrow_mut();
-                    held.retain(in_shard);
-                    while let Some(read) = stream.next_if(|read| {
-                        !read.as_ref().is_ok_and(|read| {
-                            (read.reference_index, read.alignment_start)
-                                > (contig_index, padded_end)
-                        })
-                    }) {
-                        held.extend(Some(read?).filter(in_shard));
-                    }
-                    Ok(held.clone())
-                };
-            let shard_reads = gatk_engine::assembly_region_walker::WalkerReads {
-                query: Box::new(|shard| match reads_of(&shard.intervals[0]) {
-                    Ok(reads) => {
-                        let (shard, header) = (shard.clone(), &header);
-                        let overlaps = gatk_engine::assembly_region_walker::overlaps_shard;
-                        Box::new(
-                            (reads.into_iter())
-                                .filter(move |read| overlaps(read, &shard, header))
-                                .map(Ok),
-                        )
-                    }
-                    Err(thrown) => {
-                        stopped.borrow_mut().get_or_insert(thrown);
-                        Box::new(std::iter::once(Err(String::new())))
+            let shard_reads = WalkerReads {
+                // The shards are asked for in their order, each once.
+                query: Box::new(|shard| {
+                    let own = sharded.borrow_mut().next().expect("each shard is given");
+                    match own {
+                        Ok((_, reads)) => {
+                            let (shard, header) = (shard.clone(), &header);
+                            let overlaps = gatk_engine::assembly_region_walker::overlaps_shard;
+                            Box::new(
+                                (reads.into_iter())
+                                    .filter(move |read| overlaps(read, &shard, header))
+                                    .map(Ok),
+                            )
+                        }
+                        Err(refusal) => {
+                            stopped.borrow_mut().get_or_insert(refusal);
+                            Box::new(std::iter::once(Err(String::new())))
+                        }
                     }
                 }),
                 window: None,
                 strict_order: false,
             };
             // A file beside the calls is each shard's own, as are the loci and the reads pileup
-            // detection gathers.
-            let apart = arguments.leaves_files() || arguments.pileup_detection.use_pileup_detection;
+            // detection gathers. Regions told apart by their intervals need these in order.
+            let apart = shuffle
+                || arguments.leaves_files()
+                || arguments.pileup_detection.use_pileup_detection;
             let at_once = if apart { 1 } else { shards.len().max(1) };
             let outcome = gatk_tools::in_order::write_behind(
                 |made| streamed.take(made),
@@ -1839,10 +1825,20 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 },
             );
             drop(shard_reads);
-            stopped.into_inner().map_or(Ok(outcome), Err)
+            match (stopped.into_inner(), outcome) {
+                (Some(refusal), Err(error)) if error.message.is_empty() => Err(refusal),
+                // A region before the refusal failed, and the run ended there.
+                (_, outcome) => Ok(outcome),
+            }
         })?
     } else {
-        use gatk_engine::assembly_region_walker::WalkerReads;
+        let mut traversal = traversal.clone();
+        if strict {
+            // The regions take their reads in the order of the reads' own dictionary.
+            traversal.sort_by_cached_key(|interval| {
+                (header.sequences.iter()).position(|known| known.name == interval.contig)
+            });
+        }
         let mut call = |reads: &WalkerReads<'_>| {
             gatk_tools::in_order::write_behind(
                 |made| streamed.take(made),
@@ -1863,10 +1859,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 },
             )
         };
-        if queried {
-            super::walk_queried(&source, &header, &prepare, &refused, false, call)
+        if !spark || source.has_index() {
+            super::walk_queried(parser, &source, &header, &prepare, &refused, false, call)
         } else {
-            call(&WalkerReads::held(&reads, &header))
+            call(&WalkerReads::held(&unindexed, &header))
         }
     };
     drop(random);
@@ -1949,9 +1945,6 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         if let Some(failure) = failure {
             return Err(failure);
         }
-        if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
-            return Err(unimplemented_bcf());
-        }
         if let Some(path) = argument(parser, "bam-output") {
             std::fs::write(&path, b"").map_err(|error| {
                 Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
@@ -1977,6 +1970,9 @@ fn gvcf_combiner(
     }
     let bands: Vec<i32> = arguments_or_default_bands(parser);
     let partitions = gatk_tools::gvcf_blocks::parse_partitions(&bands).map_err(|message| {
+        if spark {
+            return Thrown::non_user("java.lang.IllegalArgumentException", message);
+        }
         Thrown::command_line(format!(
             "Argument GQBands has a bad value: are malformed: {message}"
         ))

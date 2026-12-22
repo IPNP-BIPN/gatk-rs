@@ -39,7 +39,7 @@ pub const IS_SINGLETON_KEY: &str = "ISSINGLETON";
 /// What the engine refuses, in the reference's classes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalError {
-    pub class: String,
+    pub class: &'static str,
     pub message: String,
     /// A `UserException` (printed as a user error) rather than a crash.
     pub user: bool,
@@ -48,7 +48,7 @@ pub struct EvalError {
 impl EvalError {
     fn user(message: String) -> EvalError {
         EvalError {
-            class: "org.broadinstitute.hellbender.exceptions.UserException".to_string(),
+            class: "org.broadinstitute.hellbender.exceptions.UserException",
             message,
             user: true,
         }
@@ -56,7 +56,7 @@ impl EvalError {
 
     fn command_line(message: String) -> EvalError {
         EvalError {
-            class: "org.broadinstitute.barclay.argparser.CommandLineException".to_string(),
+            class: "org.broadinstitute.barclay.argparser.CommandLineException",
             message,
             user: true,
         }
@@ -68,7 +68,7 @@ impl EvalError {
 
     fn gatk(message: String) -> EvalError {
         EvalError {
-            class: "org.broadinstitute.hellbender.exceptions.GATKException".to_string(),
+            class: "org.broadinstitute.hellbender.exceptions.GATKException",
             message,
             user: false,
         }
@@ -521,25 +521,9 @@ pub struct SelectExpression {
     pub expression: gatk_engine::jexl::Expression,
 }
 
-/// A feature the interval and CNV queries read: its contig and 1-based closed span.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Feature {
-    pub contig: String,
-    pub start: i64,
-    pub end: i64,
-}
-
-fn overlapping<'a>(
-    features: &'a [Feature],
-    contig: &str,
-    start: i64,
-    end: i64,
-) -> Vec<&'a Feature> {
-    features
-        .iter()
-        .filter(|feature| feature.contig == contig && feature.start <= end && start <= feature.end)
-        .collect()
-}
+/// A feature file asked for what overlaps a span, which is when GATK reads it: the 1-based closed
+/// spans of the features there, or what the file is refused for.
+pub type Track = Box<dyn Fn(&str, i64, i64) -> Result<Vec<(i64, i64)>, EvalError>>;
 
 /// The arguments the engine reads.
 pub struct Arguments {
@@ -566,14 +550,8 @@ pub struct Arguments {
     pub selects: Vec<SelectExpression>,
     pub traversal: Vec<(String, i64, i64)>,
     pub eval_filter_names: Vec<String>,
-    pub strat_intervals: Option<Vec<Feature>>,
-    /// The `--strat-intervals` path when it has no index: `FeatureDataSource` asks for one at the
-    /// first query, which is the first eval `IntervalStratification` sees.
-    pub strat_intervals_unindexed: Option<String>,
-    pub known_cnvs: Option<Vec<Feature>>,
-    /// The `--known-cnvs` path when it has no index, refused at the first query as
-    /// [`Arguments::strat_intervals_unindexed`] is.
-    pub known_cnvs_unindexed: Option<String>,
+    pub strat_intervals: Option<Track>,
+    pub known_cnvs: Option<Track>,
     pub gold_standard: Option<Vec<VariantContext>>,
     /// `createSampleDBFromPedigreeAndDataSources`: the PED, with the driving inputs' samples
     /// added. Empty without `--pedigree`.
@@ -741,14 +719,11 @@ impl Stratifier {
                 let Some(eval) = eval else {
                     return Ok(Vec::new());
                 };
-                if let Some(path) = &arguments.strat_intervals_unindexed {
-                    return Err(EvalError::user(format!(
-                        "Input {path} must support random access to enable queries by interval. \
-                         If it's a file, please index it using the bundled tool IndexFeatureFile"
-                    )));
-                }
-                let features = arguments.strat_intervals.as_deref().unwrap_or(&[]);
-                if overlapping(features, &eval.contig, eval.start, eval.stop).is_empty() {
+                let found = match &arguments.strat_intervals {
+                    Some(track) => track(&eval.contig, eval.start, eval.stop)?,
+                    None => Vec::new(),
+                };
+                if found.is_empty() {
                     vec![s(ALL), s("outside.intervals")]
                 } else {
                     vec![s(ALL), s("overlaps.intervals")]
@@ -1094,7 +1069,7 @@ fn snpeff_position_states(eval: Option<&VariantContext>) -> Result<Vec<State>, E
     };
     if !SNPEFF_EFFECTS.contains(&effect.as_str()) {
         return Err(EvalError {
-            class: "java.lang.IllegalArgumentException".to_string(),
+            class: "java.lang.IllegalArgumentException",
             message: format!(
                 "No enum constant org.broadinstitute.hellbender.tools.walkers.varianteval.util.\
                  SnpEffUtil.EffectType.{effect}"
@@ -1219,7 +1194,7 @@ fn jexl_matches(vc: &VariantContext, select: &SelectExpression) -> Result<bool, 
                 _ => "java.lang.String",
             };
             Err(EvalError {
-                class: "java.lang.ClassCastException".to_string(),
+                class: "java.lang.ClassCastException",
                 message: format!(
                     "class {class} cannot be cast to class java.lang.Boolean ({class} and \
                      java.lang.Boolean are in module java.base of loader 'bootstrap')"
@@ -1228,12 +1203,12 @@ fn jexl_matches(vc: &VariantContext, select: &SelectExpression) -> Result<bool, 
             })
         }
         Err(JexlError::Unsupported(what)) => Err(EvalError {
-            class: "gatk_rs::PortLimitation".to_string(),
+            class: "gatk_rs::PortLimitation",
             message: format!("JEXL construct not ported: {what}"),
             user: false,
         }),
         Err(_) => Err(EvalError {
-            class: "java.lang.IllegalArgumentException".to_string(),
+            class: "java.lang.IllegalArgumentException",
             message: format!("Invalid JEXL expression detected for {}", select.name),
             user: false,
         }),
@@ -2117,25 +2092,14 @@ impl Evaluator {
                     }
                 }
                 // `comp != null || (type == CNV && overlapsKnownCNV(eval, context))`: the known
-                // CNVs are queried only for a CNV with no comp, and an unindexed file is refused
-                // at that first query.
+                // CNVs are queried only for a CNV with no comp.
                 let known = comp.is_some()
-                    || (kind == 2
-                        && match &arguments.known_cnvs {
-                            None => false,
-                            Some(known) => {
-                                if let Some(path) = &arguments.known_cnvs_unindexed {
-                                    return Err(EvalError::user(format!(
-                                        "Input {path} must support random access to enable \
-                                         queries by interval. If it's a file, please index it \
-                                         using the bundled tool IndexFeatureFile"
-                                    )));
-                                }
-                                overlapping(known, &eval.contig, eval.start, eval.stop)
-                                    .iter()
-                                    .any(|feature| reciprocal_overlap(eval, feature) > 0.5)
-                            }
-                        });
+                    || match &arguments.known_cnvs {
+                        Some(track) if kind == 2 => (track(&eval.contig, eval.start, eval.stop)?
+                            .iter())
+                        .any(|&feature| reciprocal_overlap(eval, feature) > 0.5),
+                        _ => false,
+                    };
                 if known {
                     summary.known_variant_counts[kind].all += 1;
                 }
@@ -2147,7 +2111,7 @@ impl Evaluator {
                             .position(|sample| *sample == genotype.sample_name)
                         else {
                             return Err(EvalError {
-                                class: "java.lang.NullPointerException".to_string(),
+                                class: "java.lang.NullPointerException",
                                 message: "null".to_string(),
                                 user: false,
                             });
@@ -2643,15 +2607,15 @@ fn site_status(vc: Option<&VariantContext>) -> usize {
 }
 
 /// `GenomeLoc.reciprocialOverlapFraction`.
-fn reciprocal_overlap(vc: &VariantContext, feature: &Feature) -> f64 {
-    let start = vc.start.max(feature.start);
-    let stop = vc.stop.min(feature.end);
+fn reciprocal_overlap(vc: &VariantContext, (from, to): (i64, i64)) -> f64 {
+    let start = vc.start.max(from);
+    let stop = vc.stop.min(to);
     if start > stop {
         return 0.0;
     }
     let overlap = (stop - start + 1) as f64;
     let first = overlap / (vc.stop - vc.start + 1) as f64;
-    let second = overlap / (feature.end - feature.start + 1) as f64;
+    let second = overlap / (to - from + 1) as f64;
     first.min(second)
 }
 
@@ -3222,7 +3186,7 @@ impl Engine {
                         (None, _) => None,
                         (Some(_), None) => {
                             return Err(EvalError {
-                                class: "java.lang.NullPointerException".to_string(),
+                                class: "java.lang.NullPointerException",
                                 message: "Cannot invoke \"htsjdk.variant.variantcontext.VariantContext.getContig()\" because \"eval\" is null".to_string(),
                                 user: false,
                             })

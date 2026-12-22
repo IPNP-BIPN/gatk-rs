@@ -949,17 +949,10 @@ fn activities(
                     }
                 }
                 if let Some(args) = counted {
-                    let first = Element::from_pileup(&run.first, None);
-                    let elements = run.bases.iter().zip(run.quals);
-                    for (site, (&base, &qual)) in sites[loci].iter_mut().zip(elements) {
-                        site.add(
-                            &Element {
-                                base,
-                                qual,
-                                ..first
-                            },
-                            args,
-                        );
+                    let mut element = Element::from_pileup(&run.first, None);
+                    for site in &mut sites[loci] {
+                        site.add(&element, args);
+                        element.offset += 1;
                     }
                 }
             }

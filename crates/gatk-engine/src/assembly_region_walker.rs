@@ -377,8 +377,8 @@ impl Window {
     /// The reads in the order a pileup holds them, one of the samples after the other: at each
     /// locus it has what [`locus_iterator::elements_of`] gives of each.
     ///
-    /// `None` if they are not in the order of their starts, or one is of none of the samples: only
-    /// [`Self::walk`] tells what becomes of these.
+    /// `None` if they are not in the order of their starts, or one is of none of the samples or lacks
+    /// its bases or qualities: only [`Self::walk`] tells what becomes of these.
     pub fn reads_as_piled_up(
         &self,
         samples: &[Option<String>],
@@ -390,6 +390,9 @@ impl Window {
         }
         let mut by_sample = vec![Vec::new(); samples.len()];
         for read in &self.reads {
+            if read.read_bases.is_empty() || read.base_qualities.len() != read.read_bases.len() {
+                return None;
+            }
             let sample = crate::read_group::attribute(read, header, "SM");
             let index = samples.iter().position(|s| s.as_deref() == sample)?;
             by_sample[index].push(read);

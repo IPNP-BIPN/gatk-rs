@@ -276,7 +276,7 @@ pub fn mate_different_strand(read: &BamRecord) -> bool {
 pub fn mate_on_same_contig_or_no_mapped_mate(read: &BamRecord) -> bool {
     !read::is_paired(read)
         || read::mate_is_unmapped(read)
-        || read.mate_reference_index == read.reference_index
+        || (!read::is_unmapped(read) && read.mate_reference_index == read.reference_index)
 }
 
 /// `ReadFilterLibrary.CigarContainsNoNOperator`.
@@ -1274,6 +1274,10 @@ mod tests {
 
         read.mate_reference_index = 0;
         assert!(super::mate_on_same_contig_or_no_mapped_mate(&read));
+
+        // An unmapped read placed beside its mapped mate.
+        read.flags |= flags::READ_UNMAPPED;
+        assert!(!super::mate_on_same_contig_or_no_mapped_mate(&read));
     }
 
     fn with_cigar(text: &str) -> BamRecord {

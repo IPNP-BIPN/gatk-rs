@@ -917,7 +917,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             },
         )
     };
-    let called = super::walk_queried(&source, &header, &prepare, &refused, clip_itr, call);
+    let called = super::walk_queried(parser, &source, &header, &prepare, &refused, clip_itr, call);
     // `--debug-assembly-variants-out`: an empty header, the queue, indexed on the fly.
     if let Some((path, queue)) = &assembly_variants {
         let empty = htsjdk_vcf::header::VcfHeader {
@@ -1314,20 +1314,8 @@ fn line_span(line: &[u8]) -> Option<(&[u8], i32, i32)> {
     Some((contig, start, end))
 }
 
-/// A feature input the engine queries, read whole: a path that is not there is refused as
-/// `GATKTool` refuses it, by its URI.
+/// A feature input the engine queries, read whole.
 fn resource_records(path: &str) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
-    if std::fs::metadata(path).is_err() {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception:
-                "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
-            message: Some(format!(
-                "Couldn't read file file://{}. Error was: It doesn't exist.",
-                java_absolute_path(path)
-            )),
-        });
-    }
     Ok(feature_variants(path)?.0)
 }
 

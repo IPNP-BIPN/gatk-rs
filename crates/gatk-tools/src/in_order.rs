@@ -56,7 +56,7 @@ pub fn read_ahead<'r, Q: Clone + Send, T: Send + 'static, O>(
     }
     std::thread::scope(|scope| {
         let (ask, asked) = channel::<(Q, SyncSender<Vec<T>>)>();
-        scope.spawn(move || {
+        let reader = scope.spawn(move || {
             for (question, answer) in asked {
                 let mut stream = read(&question);
                 loop {
@@ -68,12 +68,17 @@ pub fn read_ahead<'r, Q: Clone + Send, T: Send + 'static, O>(
                 }
             }
         });
-        // A reader that panicked is gone, and its panic is this scope's.
-        work(&|question| {
+        // Only a reader that panicked is gone, and its streams end there.
+        let out = work(&|question| {
             let (answer, stream) = sync_channel(AHEAD);
             let _ = ask.send((question.clone(), answer));
             Box::new(stream.into_iter().flatten())
-        })
+        });
+        drop(ask);
+        if let Err(panic) = reader.join() {
+            resume_unwind(panic);
+        }
+        out
     })
 }
 

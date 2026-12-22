@@ -339,7 +339,7 @@ impl MemOptT {
     }
 }
 
-/// An opened image: the reference it holds, indexed for bwa-mem3 ([`ImageIndex`]).
+/// An opened image: the reference it holds, loaded into bwa-mem3 ([`ImageIndex`]).
 pub struct Index {
     image: PathBuf,
     names: Vec<String>,
@@ -350,7 +350,7 @@ pub struct Index {
 impl Index {
     pub fn open(image: &Path) -> Result<Index, String> {
         let bytes = std::fs::read(image).map_err(|e| format!("{}: {e}", image.display()))?;
-        let index = ImageIndex::from_image(&bytes)?;
+        let index = ImageIndex::from_image(bytes)?;
         let names = (0..index.index.n_contigs())
             .map(|i| index.index.contig_name(i).to_string())
             .collect();

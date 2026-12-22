@@ -8,6 +8,8 @@ A tool whose row count, matched count or share went DOWN fails the step: the too
 counts, and the first rows where the port answered differently from the reference (read from the
 run's corpus). So does a tool whose reference accepted some rows and now accepts none: every row
 still matches, and only refusals are compared (DepthOfCoverage went from 6 to 0 at share 1.000).
+So does a tool whose accepted rows gave several outputs and now all give one: ApplyBQSR's array lost
+its files, and its 20 rows, `--version` each, matched at share 1.000.
 A tool that went UP passes, with "re-freeze measured.json" so the gain is committed:
 a committed number lower than what CI measures is a claim nothing checks, which is how a stale
 `matched` survived on main. Only the t=2 `tools` section is compared, the one this job writes.
@@ -53,6 +55,8 @@ def compare(committed, candidate, corpus_dir=None):
         new_values = tuple(new.get(field, 0) for field in FIELDS)
         if old.get("accepted") and not new.get("accepted"):
             failures.append(f"{tool}: accepted {old['accepted']} -> 0: the reference refuses every row, see its fixtures")
+        if old.get("distinct_outputs", 0) > 1 == new.get("distinct_outputs"):
+            failures.append(f"{tool}: distinct outputs {old['distinct_outputs']} -> 1: every accepted row is the same run, see its array")
         counts = (
             f"rows {old.get('rows')} -> {new.get('rows')}, "
             f"matched {old.get('matched')} -> {new.get('matched')}, "
@@ -78,12 +82,14 @@ def self_test():
         "B": {"rows": 4, "matched": 2, "share": 0.5, "t": 2},
         "C": {"rows": 4, "matched": 4, "share": 1.0, "t": 2},
         "E": {"rows": 4, "accepted": 3, "matched": 4, "share": 1.0, "t": 2},
+        "F": {"rows": 4, "distinct_outputs": 3, "matched": 4, "share": 1.0, "t": 2},
     }}
     candidate = {"tools": {
         "A": {"rows": 4, "matched": 3, "share": 0.75, "t": 2},
         "B": {"rows": 4, "matched": 3, "share": 0.75, "t": 2},
         "D": {"rows": 1, "matched": 1, "share": 1.0, "t": 2},
         "E": {"rows": 4, "accepted": 0, "matched": 4, "share": 1.0, "t": 2},
+        "F": {"rows": 4, "distinct_outputs": 1, "matched": 4, "share": 1.0, "t": 2},
     }}
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, "A.t2.txt").write_text(
@@ -95,7 +101,8 @@ def self_test():
     assert failures[0].startswith("A: rows 4 -> 4, matched 4 -> 3"), failures
     assert failures[1] == "  row 1: --x 2", failures
     assert any(line.startswith("C: measured before") for line in failures), failures
-    assert failures[-1].startswith("E: accepted 3 -> 0"), failures
+    assert failures[-2].startswith("E: accepted 3 -> 0"), failures
+    assert failures[-1].startswith("F: distinct outputs 3 -> 1"), failures
     assert gains == ["B: rows 4 -> 4, matched 2 -> 3, share 0.5 -> 0.75",
                      "D: newly measured, matched 1/1"], gains
     print("self-test ok")

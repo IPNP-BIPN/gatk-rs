@@ -227,3 +227,13 @@ fn the_three_refusals_match_the_golden() {
         );
     }
 }
+
+/// A sites record with no ALT, which HapMap's file is full of, is not a SNP: the depths, which
+/// `CollectSVEvidence` writes for the SNPs alone, skip it. Measured on GATK 4.7.0.0 over chr20.
+#[test]
+fn a_site_with_no_alternate_is_skipped() {
+    let depths = read_depths("chr20\t82589\tS\t0\t9\t10\t0\n");
+    let sites = read_sites("chr20\t82300\tr1\tG\t.\nchr20\t82590\tr2\tG\tC\n");
+    let written = run(&depths, &sites, &Arguments::default()).expect("the SNP is found");
+    assert_eq!(write(&written), "chr20\t82589\t.50\tS\n");
+}

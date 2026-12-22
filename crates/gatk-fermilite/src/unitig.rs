@@ -33,28 +33,15 @@ fn fm6_set_intv(e: &Rld, c: u8, ik: &mut RldIntv) {
     ik.info = 0;
 }
 
-/// `rld_extend0`: only the sentinel's interval.
-#[inline]
-fn rld_extend0(e: &Rld, ik: &RldIntv, ok0: &mut RldIntv, is_back: bool) {
-    let (fw, bw) = (usize::from(!is_back), usize::from(is_back));
-    let (mut tk, mut tl) = ([0u64; 6], [0u64; 6]);
-    e.rank2a(ik.x[fw], ik.x[fw].wrapping_add(ik.x[2]), &mut tk, &mut tl);
-    ok0.x[fw] = tk[0];
-    ok0.x[bw] = ik.x[bw];
-    ok0.x[2] = tl[0].wrapping_sub(tk[0]);
-}
-
 /// `fm6_retrieve`: `k`; the bases go to `s`, the interval to `k2`, the containment to `contained`.
 fn fm6_retrieve(e: &Rld, x: u64, s: &mut Vec<u8>, k2: &mut RldIntv, contained: &mut i32) -> u64 {
     let mut k = x;
-    let mut ok = [0u64; 6];
     let mut ok2 = [RldIntv::default(); 6];
     s.clear();
     *contained = 0;
     loop {
-        let c = e.rank1a(k + 1, &mut ok);
-        let cu = c as usize;
-        k = e.cnt[cu].wrapping_add(ok[cu]).wrapping_sub(1);
+        let (c, upto) = e.symbol(k);
+        k = e.cnt[c] + upto - 1;
         if c == 0 {
             break;
         }
@@ -63,7 +50,7 @@ fn fm6_retrieve(e: &Rld, x: u64, s: &mut Vec<u8>, k2: &mut RldIntv, contained: &
                 k2.x[0] = k;
             } else {
                 e.extend(k2, &mut ok2, true);
-                *k2 = ok2[cu];
+                *k2 = ok2[c];
             }
         } else {
             fm6_set_intv(e, c as u8, k2);
@@ -231,7 +218,7 @@ fn try_right(a: &mut Aux, beg: i32, s: &mut Vec<u8>) -> i32 {
             e.extend(&p, &mut ok, false); // forward extension
             if ok[0].x[2] != 0 && ori_l != s.len() as i32 {
                 // some (partial) reads end here
-                rld_extend0(e, &ok[0], &mut ok0, true); // backward extension to look for sentinels
+                e.extend0(&ok[0], &mut ok0, true); // backward extension to look for sentinels
                 if ok0.x[2] != 0 {
                     // the match is bounded by sentinels - a full-length match
                     if ok[0].x[2] == p.x[2] && p.x[2] == ok0.x[2] {
@@ -260,7 +247,7 @@ fn try_right(a: &mut Aux, beg: i32, s: &mut Vec<u8>) -> i32 {
             for c in 1..5usize {
                 // collect extensible intervals
                 if ok[c].x[2] != 0 {
-                    rld_extend0(e, &ok[c], &mut ok0, true);
+                    e.extend0(&ok[c], &mut ok0, true);
                     if ok0.x[2] != 0 {
                         // do not extend intervals whose left end is not bounded by a sentinel
                         ok[c].info = (p.info & 0xffff_fff0_ffff_ffff) | ((c as u64) << 32);

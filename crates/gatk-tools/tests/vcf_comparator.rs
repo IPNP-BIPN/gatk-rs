@@ -215,7 +215,8 @@ fn a_complaint_is_raised_at_the_next_record_or_after_the_traversal() {
     .expect_err("the QUAL at 1000 differs");
     // Expected is named first, so it supplies the first record of each tied pair; the group at
     // 1000 is compared when expected's record at 2000 arrives.
-    assert_eq!(stopped.at, Some((0, 1)));
+    let at = stopped.at.map(|(input, record)| (input, record.start));
+    assert_eq!(at, Some((0, 2000)));
 
     let inputs = [
         input(&vcf(&text, "expected"), "expected"),

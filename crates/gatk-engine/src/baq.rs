@@ -94,9 +94,31 @@ pub enum BaqError {
     /// `UserException.MalformedRead`: the tag's difference takes the quality below zero. Only a
     /// hand-written tag can reach this, because `encode_bq_tag` cannot produce one.
     BaqLargerThanQuality { name: String, locus: String },
+    /// `encodeBQTag`: a BAQ further above the quality than a tag character can say, with the read
+    /// as `GATKRead.toString` prints it.
+    TagBelowZero { read: String },
+    /// `UserException.MisencodedQualityScoresRead`: a quality too far above its BAQ.
+    MisencodedQuality { read: String, quality: i8, baq: i8 },
+    /// `calcEpsilon`: a quality its table has no cell for, 128 and more being negative to Java.
+    NoSuchQuality(i8),
 }
 
 impl BaqError {
+    /// The Java class the reference throws.
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            BaqError::MissingTag(_) => "java.lang.IllegalStateException",
+            BaqError::NoSuchQuality(_) => "java.lang.ArrayIndexOutOfBoundsException",
+            BaqError::BaqLargerThanQuality { .. } => {
+                "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead"
+            }
+            BaqError::MisencodedQuality { .. } => {
+                "org.broadinstitute.hellbender.exceptions.UserException$MisencodedQualityScoresRead"
+            }
+            _ => "org.broadinstitute.hellbender.exceptions.GATKException",
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             BaqError::QualityLengthMismatch => {
@@ -115,6 +137,18 @@ impl BaqError {
             BaqError::BaqLargerThanQuality { name, locus } => format!(
                 "Read {name} {locus} is malformed: BAQ tag error: the BAQ value is larger than the \
                  base quality"
+            ),
+            BaqError::TagBelowZero { read } => {
+                format!("BAQ tag calculation error.  BAQ value above base quality at {read}")
+            }
+            BaqError::MisencodedQuality { read, quality, baq } => format!(
+                "Read {read} is malformed: Read is using the wrong encoding for quality scores: we \
+                 encountered an extremely high quality score ({quality}) with BAQ correction factor \
+                 of {baq}"
+            ),
+            BaqError::NoSuchQuality(quality) => format!(
+                "Index {quality} out of bounds for length {}",
+                MAX_PHRED_SCORE + 1
             ),
         }
     }
@@ -217,9 +251,9 @@ impl Baq {
 
     /// `hmm_glocal(ref, query, qstart, l_query, iqual, state, q)`.
     ///
-    /// A forward-backward pass over a banded matrix, three states a cell. Written out rather than
-    /// factored, because the reference's own banner says this code is kept in sync with samtools
-    /// and any rearrangement would make the two harder to compare.
+    /// A forward-backward pass over a banded matrix, three states a cell. The reference's own banner
+    /// says this code is kept in sync with samtools, so the names and the order of every operation
+    /// are its own; only the storage differs (see `bi` and `bi1`).
     ///
     /// **The forward pass rescales and the backward pass divides by the same factors**, which is why
     /// `s` is carried between them and why the posterior at the end is a ratio of differently scaled
@@ -246,6 +280,10 @@ impl Baq {
         if qstart < 0 {
             return Err(BaqError::NegativeQueryStart(qstart));
         }
+        let mut asked = iqual.iter().skip(qstart as usize).take(l_query as usize);
+        if let Some(&quality) = asked.find(|&&quality| usize::from(quality) > MAX_PHRED_SCORE) {
+            return Err(BaqError::NoSuchQuality(quality as i8));
+        }
 
         let l_ref = reference.len() as i32;
         let qstart = qstart as usize;
@@ -265,8 +303,11 @@ impl Baq {
         let bw2 = bw * 2 + 1;
 
         let width = (bw2 * 3 + 6) as usize;
-        let mut f = vec![vec![0.0f64; width]; l_query_usize + 1];
-        let mut b = vec![vec![0.0f64; width]; l_query_usize + 1];
+        let mut f = vec![0.0f64; width * (l_query_usize + 1)];
+        // The reference keeps every row of `b`. A row is made of the one after it alone, and the MAP
+        // step reads one row at a time, so this row and the next are enough. Its `b[0]` is only
+        // printed, by a debug line.
+        let (mut bi, mut bi1) = (vec![0.0f64; width], vec![0.0f64; width]);
         let mut s = vec![0.0f64; l_query_usize + 2];
 
         let s_m = 1.0 / (2.0 * l_query as f64 + 2.0);
@@ -289,10 +330,11 @@ impl Baq {
 
         // f[0]
         s[0] = 1.0;
-        f[0][set_u(bw, 0, 0) as usize] = 1.0;
+        f[set_u(bw, 0, 0) as usize] = 1.0;
 
         // f[1]
         {
+            let f1 = &mut f[width..2 * width];
             let beg = 1;
             let end = if l_ref < bw + 1 { l_ref } else { bw + 1 };
             let mut sum = 0.0;
@@ -300,16 +342,16 @@ impl Baq {
                 let e =
                     self.calc_epsilon(reference[(k - 1) as usize], query[qstart], iqual[qstart]);
                 let u = set_u(bw, 1, k) as usize;
-                f[1][u] = e * b_m;
-                f[1][u + 1] = EI * b_i;
-                sum += f[1][u] + f[1][u + 1];
+                f1[u] = e * b_m;
+                f1[u + 1] = EI * b_i;
+                sum += f1[u] + f1[u + 1];
             }
             s[1] = sum;
             let begin = set_u(bw, 1, beg) as usize;
             let stop = set_u(bw, 1, end) as usize + 2;
             // The rescale is over a RANGE OF CELLS of one row, not over its values: the bounds come
             // from the band and the row is longer than them.
-            for slot in f[1][begin..=stop].iter_mut() {
+            for slot in f1[begin..=stop].iter_mut() {
                 *slot /= sum;
             }
         }
@@ -323,37 +365,43 @@ impl Baq {
             beg = if beg > x { beg } else { x };
             let x = i + bw;
             end = if end < x { end } else { x };
+            let begin = set_u(bw, i, beg) as usize;
+            let (previous, current) = f.split_at_mut(i as usize * width);
+            // The cells of the row before: `v11` for the band's first `k`, and `v10` one further.
+            let v11 = set_u(bw, i - 1, beg - 1) as usize;
+            let (diagonal, _) = previous[(i as usize - 1) * width + v11..].as_chunks::<3>();
+            let (above, _) = previous[(i as usize - 1) * width + v11 + 3..].as_chunks::<3>();
+            let (cells, _) = current[begin..width].as_chunks_mut::<3>();
+            let iqi = iqual[qstart + i as usize - 1];
             let mut sum = 0.0;
-            for k in beg..=end {
-                let e = self.calc_epsilon(
-                    reference[(k - 1) as usize],
-                    qyi,
-                    iqual[qstart + i as usize - 1],
-                );
-                let u = set_u(bw, i, k) as usize;
-                let v11 = set_u(bw, i - 1, k - 1) as usize;
-                let v10 = set_u(bw, i - 1, k) as usize;
-                let v01 = set_u(bw, i, k - 1) as usize;
-                let (previous, current) = f.split_at_mut(i as usize);
-                let fi1 = &previous[i as usize - 1];
-                let fi = &mut current[0];
-                fi[u] = e * (m[0] * fi1[v11] + m[3] * fi1[v11 + 1] + m[6] * fi1[v11 + 2]);
-                fi[u + 1] = EI * (m[1] * fi1[v10] + m[4] * fi1[v10 + 1]);
-                fi[u + 2] = m[2] * fi[v01] + m[8] * fi[v01 + 2];
-                sum += fi[u] + fi[u + 1] + fi[u + 2];
+            // `fi[v01]` and `fi[v01 + 2]`, zero before the band.
+            let (mut left_m, mut left_d) = (0.0, 0.0);
+            for (((cell, v11), v10), &base) in cells
+                .iter_mut()
+                .zip(diagonal)
+                .zip(above)
+                .zip(&reference[beg as usize - 1..end.max(beg - 1) as usize])
+            {
+                let e = self.calc_epsilon(base, qyi, iqi);
+                cell[0] = e * (m[0] * v11[0] + m[3] * v11[1] + m[6] * v11[2]);
+                cell[1] = EI * (m[1] * v10[0] + m[4] * v10[1]);
+                cell[2] = m[2] * left_m + m[8] * left_d;
+                (left_m, left_d) = (cell[0], cell[2]);
+                sum += cell[0] + cell[1] + cell[2];
             }
             s[i as usize] = sum;
             let begin = set_u(bw, i, beg) as usize;
             let stop = set_u(bw, i, end) as usize + 2;
             // `sum = 1./sum` then a multiply, not a divide: the two differ in the last bits.
             let scale = 1.0 / sum;
-            for slot in f[i as usize][begin..=stop].iter_mut() {
+            for slot in f[i as usize * width..][begin..=stop].iter_mut() {
                 *slot *= scale;
             }
         }
 
         // f[l_query+1]
         {
+            let last = &f[l_query_usize * width..];
             let mut sum = 0.0;
             for k in 1..=l_ref {
                 let u = set_u(bw, l_query, k);
@@ -361,95 +409,70 @@ impl Baq {
                     continue;
                 }
                 let u = u as usize;
-                sum += f[l_query_usize][u] * s_m + f[l_query_usize][u + 1] * s_i;
+                sum += last[u] * s_m + last[u + 1] * s_i;
             }
             s[l_query_usize + 1] = sum;
         }
 
-        // b[l_query]
-        for k in 1..=l_ref {
-            let u = set_u(bw, l_query, k);
-            if u < 3 || u >= bw2 * 3 + 3 {
-                continue;
-            }
-            let u = u as usize;
-            b[l_query_usize][u] = s_m / s[l_query_usize] / s[l_query_usize + 1];
-            b[l_query_usize][u + 1] = s_i / s[l_query_usize] / s[l_query_usize + 1];
-        }
-
-        // b[l_query-1..1]
-        for i in (1..=l_query - 1).rev() {
-            let mut beg = 1;
-            let mut end = l_ref;
-            // `y` is zero on the first row, which is what stops the deletion state propagating
-            // past the start.
-            let y = if i > 1 { 1.0 } else { 0.0 };
-            let qyi1 = query[qstart + i as usize];
-            let x = i - bw;
-            beg = if beg > x { beg } else { x };
-            let x = i + bw;
-            end = if end < x { end } else { x };
-            for k in (beg..=end).rev() {
-                let u = set_u(bw, i, k) as usize;
-                let v11 = set_u(bw, i + 1, k + 1) as usize;
-                let v10 = set_u(bw, i + 1, k) as usize;
-                let v01 = set_u(bw, i, k + 1) as usize;
-                let epsilon = if k >= l_ref {
-                    0.0
-                } else {
-                    self.calc_epsilon(reference[k as usize], qyi1, iqual[qstart + i as usize])
-                };
-                let (current, next) = b.split_at_mut(i as usize + 1);
-                let bi = &mut current[i as usize];
-                let bi1 = &next[0];
-                // `bi1[v11]` is folded into `e`, exactly as the reference's comment says.
-                let e = epsilon * bi1[v11];
-                bi[u] = e * m[0] + EI * m[1] * bi1[v10 + 1] + m[2] * bi[v01 + 2];
-                bi[u + 1] = e * m[3] + EI * m[4] * bi1[v10 + 1];
-                bi[u + 2] = (e * m[6] + m[8] * bi[v01 + 2]) * y;
-            }
-            let begin = set_u(bw, i, beg) as usize;
-            let stop = set_u(bw, i, end) as usize + 2;
-            let y = 1.0 / s[i as usize];
-            for slot in b[i as usize][begin..=stop].iter_mut() {
-                *slot *= y;
-            }
-        }
-
-        // b[0], whose only use is the `pb` the reference prints in its debug line.
-        {
-            let beg = 1;
-            let end = if l_ref < bw + 1 { l_ref } else { bw + 1 };
-            let mut sum = 0.0;
-            for k in (beg..=end).rev() {
-                let u = set_u(bw, 1, k);
-                let e =
-                    self.calc_epsilon(reference[(k - 1) as usize], query[qstart], iqual[qstart]);
-                // The bounds test comes AFTER the epsilon lookup, which is only observable if the
-                // lookup could fail. It cannot: k is inside the reference.
-                if u < 3 || u >= bw2 * 3 + 3 {
-                    continue;
+        // b[l_query..1], and the MAP of each row
+        for i in (1..=l_query).rev() {
+            std::mem::swap(&mut bi, &mut bi1);
+            // The cells just outside the band are read, and are zero.
+            bi.fill(0.0);
+            let beg = (i - bw).max(1);
+            let end = (i + bw).min(l_ref);
+            if i == l_query {
+                for k in 1..=l_ref {
+                    let u = set_u(bw, l_query, k);
+                    if u < 3 || u >= bw2 * 3 + 3 {
+                        continue;
+                    }
+                    let u = u as usize;
+                    bi[u] = s_m / s[l_query_usize] / s[l_query_usize + 1];
+                    bi[u + 1] = s_i / s[l_query_usize] / s[l_query_usize + 1];
                 }
-                let u = u as usize;
-                sum += e * b[1][u] * b_m + EI * b[1][u + 1] * b_i;
+            } else {
+                // `y` is zero on the first row, which is what stops the deletion state propagating
+                // past the start.
+                let y = if i > 1 { 1.0 } else { 0.0 };
+                let qyi1 = query[qstart + i as usize];
+                // `bi[v01 + 2]`, zero after the band.
+                let mut right_d = 0.0;
+                for k in (beg..=end).rev() {
+                    let u = set_u(bw, i, k) as usize;
+                    // The cells `v10` and `v11` of the row after, one next to the other.
+                    let v10 = set_u(bw, i + 1, k) as usize;
+                    let after: &[f64; 4] = bi1[v10..v10 + 4].try_into().expect("four cells");
+                    let epsilon = if k >= l_ref {
+                        0.0
+                    } else {
+                        self.calc_epsilon(reference[k as usize], qyi1, iqual[qstart + i as usize])
+                    };
+                    // `bi1[v11]` is folded into `e`, exactly as the reference's comment says.
+                    let e = epsilon * after[3];
+                    let cell = &mut bi[u..u + 3];
+                    cell[0] = e * m[0] + EI * m[1] * after[1] + m[2] * right_d;
+                    cell[1] = e * m[3] + EI * m[4] * after[1];
+                    cell[2] = (e * m[6] + m[8] * right_d) * y;
+                    right_d = cell[2];
+                }
+                let begin = set_u(bw, i, beg) as usize;
+                let stop = set_u(bw, i, end) as usize + 2;
+                let y = 1.0 / s[i as usize];
+                for slot in bi[begin..=stop].iter_mut() {
+                    *slot *= y;
+                }
             }
-            b[0][set_u(bw, 0, 0) as usize] = sum / s[0];
-        }
 
-        // MAP
-        for i in 1..=l_query {
+            // MAP
+            let fi = &f[i as usize * width..][..width];
             let mut sum = 0.0;
             let mut max = 0.0;
-            let mut beg = 1;
-            let mut end = l_ref;
             let mut max_k: i32 = -1;
-            let x = i - bw;
-            beg = if beg > x { beg } else { x };
-            let x = i + bw;
-            end = if end < x { end } else { x };
-            for k in beg..=end {
-                let u = set_u(bw, i, k) as usize;
-                let z = f[i as usize][u] * b[i as usize][u];
+            let begin = set_u(bw, i, beg) as usize;
+            let cells = (fi[begin..].as_chunks::<3>().0.iter()).zip(bi[begin..].as_chunks::<3>().0);
+            for (k, (fi, bi)) in (beg..=end).zip(cells) {
+                let z = fi[0] * bi[0];
                 sum += z;
                 if z > max {
                     max = z;
@@ -457,7 +480,7 @@ impl Baq {
                     // zero and the insertion state below is one.
                     max_k = (k - 1) << 2;
                 }
-                let z = f[i as usize][u + 1] * b[i as usize][u + 1];
+                let z = fi[1] * bi[1];
                 sum += z;
                 if z > max {
                     max = z;
@@ -502,15 +525,27 @@ pub fn state_aligned_position(state: i32) -> i32 {
 /// `encodeBQTag(read, baq)`: the **difference** between the quality and the BAQ, not the BAQ.
 ///
 /// `(char)(quality - baq + 64)`, so a read whose BAQ equals its quality carries a tag of all `@`,
-/// and a BAQ above the quality encodes below `@` rather than being refused.
-pub fn encode_bq_tag(qualities: &[u8], baq: &[u8]) -> String {
+/// and a BAQ above the quality encodes below `@`. What a byte cannot hold is refused, `read` naming
+/// the read there.
+pub fn encode_bq_tag(
+    qualities: &[u8],
+    baq: &[u8],
+    read: impl Fn() -> String,
+) -> Result<Vec<u8>, BaqError> {
     qualities
         .iter()
         .zip(baq)
-        .map(|(quality, baq)| {
-            // The arithmetic is on Java `int`s, so it can leave the byte range before the cast.
-            let bq = 64 + *quality as i32 - *baq as i32;
-            char::from_u32(bq as u32).unwrap_or('\u{0}')
+        .map(|(&quality, &baq)| {
+            let (quality, baq) = (quality as i8, baq as i8);
+            match 64 + i32::from(quality) - i32::from(baq) {
+                tag @ 0..=127 => Ok(tag as u8),
+                ..0 => Err(BaqError::TagBelowZero { read: read() }),
+                _ => Err(BaqError::MisencodedQuality {
+                    read: read(),
+                    quality,
+                    baq,
+                }),
+            }
         })
         .collect()
 }
@@ -614,12 +649,103 @@ mod tests {
         assert!(repeated.iter().all(|q| *q == 4), "{repeated:?}");
     }
 
+    /// The answers of the whole backward matrix, before two rows of it did.
+    #[test]
+    fn two_rows_answer_what_the_whole_matrix_did() {
+        let longer: ([i32; 20], [u8; 20]) = (
+            [
+                1, 1, 1, 4, 8, 12, 16, 20, 24, 28, 32, 36, 37, 37, 37, 37, 37, 37, 37, 37,
+            ],
+            [
+                8, 16, 16, 16, 27, 28, 30, 34, 39, 55, 30, 27, 27, 27, 27, 27, 27, 27, 27, 40,
+            ],
+        );
+        // The band is as wide as the two lengths differ.
+        let shorter: ([i32; 15], [u8; 15]) = (
+            [
+                56, 60, 64, 68, 72, 76, 84, 88, 92, 96, 100, 104, 108, 112, 116,
+            ],
+            [11; 15],
+        );
+        // The three bases before the start keep what they held.
+        let part: ([i32; 17], [u8; 17]) = (
+            [0, 0, 0, 0, 4, 8, 12, 16, 20, 28, 32, 36, 40, 44, 48, 52, 56],
+            [
+                0, 0, 0, 46, 62, 76, 52, 49, 28, 28, 31, 67, 84, 83, 78, 61, 39,
+            ],
+        );
+        for (reference, query, start, states, expected) in [
+            (
+                "ACGTTGCAAC",
+                "TTACGTTACAACGGATTACA",
+                0,
+                &longer.0[..],
+                &longer.1[..],
+            ),
+            (
+                "ACGTTGCAACGGATCCATTGACCTGAAGTC",
+                "ACGTTGCATGAAGTC",
+                0,
+                &shorter.0,
+                &shorter.1,
+            ),
+            (
+                "ACGTTGCAACGGATCCATTG",
+                "GGGACGTTGAACGGATC",
+                3,
+                &part.0,
+                &part.1,
+            ),
+        ] {
+            let length = query.len();
+            let quals: Vec<u8> = (0..length).map(|i| 20 + (i % 7) as u8 * 3).collect();
+            let (mut state, mut q) = (vec![0; length], vec![0; length]);
+            Baq::default()
+                .hmm_glocal(
+                    reference.as_bytes(),
+                    query.as_bytes(),
+                    start,
+                    length as i32 - start,
+                    &quals,
+                    &mut state,
+                    &mut q,
+                )
+                .expect("a BAQ");
+            assert_eq!((&state[..], &q[..]), (states, expected), "{query}");
+        }
+    }
+
+    /// `new BAQ(0.2, 0.4, 3, 4)`'s answer, with gaps so likely that the band's edges weigh.
+    #[test]
+    fn nothing_lies_beyond_the_band() {
+        let (mut state, mut q) = ([0; 13], [0; 13]);
+        let (reference, query) = (b"TGGTGACC", b"GACCTACGTTAGA");
+        Baq::with_parameters(0.2, 0.4, 3, 4)
+            .hmm_glocal(reference, query, 0, 13, &[30; 13], &mut state, &mut q)
+            .expect("a BAQ");
+        assert_eq!(state, [16, 20, 24, 28, 29, 29, 29, 29, 29, 29, 29, 29, 29]);
+        assert_eq!(q, [11, 15, 7, 4, 4, 4, 4, 27, 28, 28, 29, 30, 32]);
+    }
+
     #[test]
     fn the_tag_is_the_difference_and_not_the_value() {
         // Equal quality and BAQ is the zero of the encoding.
-        assert_eq!(encode_bq_tag(&[40, 40, 40, 40], &[40, 40, 40, 40]), "@@@@");
+        let encode = |quality: &[u8], baq: &[u8]| encode_bq_tag(quality, baq, || "r".to_string());
+        assert_eq!(encode(&[40; 4], &[40; 4]), Ok(b"@@@@".to_vec()));
         // A BAQ above the quality encodes below `@`.
-        assert_eq!(encode_bq_tag(&[40], &[41]), "?");
+        assert_eq!(encode(&[40], &[41]), Ok(b"?".to_vec()));
+        // `encodeBQTag`'s two refusals.
+        assert_eq!(
+            encode(&[0], &[65]),
+            Err(BaqError::TagBelowZero {
+                read: "r".to_string()
+            })
+        );
+        assert_eq!(
+            encode(&[70], &[4]).unwrap_err().message(),
+            "Read r is malformed: Read is using the wrong encoding for quality scores: we \
+             encountered an extremely high quality score (70) with BAQ correction factor of 4"
+        );
         assert_eq!(
             calc_baq_from_tag("r", "chr1:1-4", &[40, 40, 40, 40], Some("@@@@"), false).unwrap(),
             vec![40, 40, 40, 40]

@@ -29,7 +29,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 
 | kind | what is refused |
 |---|---|
-| formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; Funcotator `vcf`/`simpleXSV` data sources; an indexless `--features-file` |
+| formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; an indexless `--features-file` |
 | engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
 | second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT`; FilterAlignmentArtifacts realignment |
 | PairHMM | `-pairHMM ORIGINAL` and `EXACT` |
@@ -38,7 +38,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 | unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1; GroundTruthReadsBuilder `--subsampling-ratio` (an unseeded `java.util.Random` has no byte to match) |
 | unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
 | JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
-| remote storage | HDFS and remote GenomicsDB workspaces (`gendb.gs://`). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |
+| remote storage | HDFS, remote GenomicsDB workspaces (`gendb.gs://`) and Funcotator's remote data sources (its bundle's gnomAD, which is a `gs://` name in a config). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |
 | GenomicsDBImport | 18 options, among them `--merge-contigs-into-num-partitions` and `--consolidate` over an update |
 | Python-backed tools | a missing Python package, `--python-script`, gcnvkernel's host-compiled C |
 
@@ -50,15 +50,15 @@ about 52 sites in picard-rs and 9 in htsjdk-rs.
 **Feature inputs.** What GATK takes as "any file with features" (`FeatureInput<Feature>`) is read
 through its codecs' rules, with these gaps, of which the last is silent:
 
-- `VariantFiltration --mask` reads VCF, BCF, BED, interval_list, table and GFF3, through the index as
-  GATK does. The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
-  `PortLimitation`.
-- BaseRecalibrator `--known-sites`, Pileup `--metadata` and VariantEval `--strat-intervals` and
-  `--known-cnvs` read VCF, BCF and BED. GATK takes the formats above there too.
-- A line its codec refuses ends the run wherever it is in these files, and in the VCFs that
-  HaplotypeCaller and Mutect2 take beside the reads. GATK reads by the index and never meets a line
-  its queries stay short of, nor parses a genotype nobody asks for: BaseRecalibrator `--known-sites`
-  with a `GT` of `0/7` beside one `ALT` is exit 0 there and exit 3 in the port.
+- `VariantFiltration --mask`, BaseRecalibrator `--known-sites` and VariantEval `--strat-intervals` and
+  `--known-cnvs` read VCF, BCF, BED, interval_list, table and GFF3, through the index as GATK does.
+  The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
+  `PortLimitation`. Pileup `--metadata` reads the same and prints a VCF's records: a feature of
+  another format over a locus is a `PortLimitation`.
+- A line its codec refuses ends the run wherever it is in the VCFs that HaplotypeCaller and Mutect2
+  take beside the reads. GATK reads by the index and never meets a line its queries stay short of:
+  HaplotypeCaller `--dbsnp` with a `GT` of `0/7` beside one `ALT` and samples out of order is exit 0
+  there and exit 3 in the port.
 - An unreadable line is refused in GATK's words, but for two details of a run with `-L`: over a plain
   VCF the port names the record before the line in the file ("just after record at: c1:598-598")
   where GATK names the last one of the interval ("at the first queried after c1:1200"), and a `POS`
@@ -102,7 +102,7 @@ stay, and why:
 | HaplotypeCaller `testPairHMMResultsFile[0]`, `testVCFModeIsConcordantWithGATK3_8Results` (2), HaplotypeCallerSpark's one | they ask for the AVX PairHMM: the reference refuses, the port runs it |
 | AlleleFrequencyQC, VariantRecalibrator `testInGatkLiteDocker` | they write into the test resources, which are mounted read-only |
 | Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | the Permutect training set is drawn with an unseeded shuffle: the reference differs from itself |
-| Funcotator (2), FuncotateSegments (3) | `simpleXSV` and `vcf` data sources (section 1) |
+| Funcotator (85 of 87) | they are counted as matches and are none: CI had not fetched the references' archives, so each side only failed to unpack them |
 | GenomicsDBImport `testGenomicsDBImportFileInputsAgainstCombineGVCFMergeContigsToSinglePartition` | the contig merge (section 1) |
 | FilterAlignmentArtifacts `testDreamTruthData` | the realignment (section 1) |
 | HaplotypeCaller `testPairHMMResultsFile[2]`, `[3]` | the `ORIGINAL` and `EXACT` PairHMM (section 1) |
@@ -167,7 +167,7 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
   §1.6.1.8: `key[=value[,...,value]]`. noodles' maintainer, @zaeleus, pointed this out in
   zaeleus/noodles#514. Benjamin decided it on 2026-12-09, under decision 0056.
 - **Where.** Where the file is written, through `gatk_engine::vcf_text::ListFiller`: the two
-  streaming writers (`VcfStream`, `VariantStreamWriter`), `write_variant_output`, the Spark sink and
+  streaming writers (`VcfStream`, `VariantStreamWriter`), `write_variant_output` and
   `encode_vcf_until_refused`. So every GATK tool that writes a VCF follows it, streamed or not.
 - **Fields.** In the port's output, only `AS_MQ` leaves an element empty. It does so at
   annotation, in Mutect2, HaplotypeCaller and VariantAnnotator, when an alternate allele (usually
@@ -194,6 +194,12 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
 genome (2.63 G bases) its `CompareBaseQualities` writes `-156.2881` as the `%total` of the equal
 qualities; the port writes the percentage, and the same counts. `DepthOfCoverage` takes its quartiles
 with the same sum. Fix open upstream: broadinstitute/gatk#9146.
+
+**A pipe as a Spark tool's output receives the file.** Disq joins a Spark tool's parts in a file of
+its own and gives it the output's name, so in GATK 4.7.0.0 a file takes the pipe's place and the
+pipe's reader receives nothing (`PrintVariantsSpark` and `PrintReadsSpark`, measured). The port
+writes into the pipe, as both do in the other tools. Over an old file or a link it does as GATK: a
+new file has the name, and what the link led to is left alone.
 
 ## 6. Covering arrays that compare refusals only
 

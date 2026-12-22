@@ -295,6 +295,13 @@ impl JavaHashCode for String {
     }
 }
 
+/// The same, for a map over names that are kept elsewhere.
+impl JavaHashCode for &str {
+    fn java_hash_code(&self) -> i32 {
+        string_hash_code(self)
+    }
+}
+
 /// A `HashMap` whose iteration order follows the measured layout, including its capacity.
 ///
 /// [`hash_map_order`] answers for a map built once with the default capacity and never shrunk.
