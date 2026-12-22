@@ -375,6 +375,16 @@ def scale_steps(names):
     return [s for s in steps if not names or s["name"] in names]
 
 
+def plan(names):
+    """`group/step` for every step, or only for `names` and the steps they need."""
+    steps = {s["name"]: s for s in scale_steps(None)}
+    wanted = {s["name"] for s in scale_steps(names)}
+    for name in reversed(steps):  # what a step needs comes before it
+        if name in wanted:
+            wanted.update(steps[name]["needs"])
+    return " ".join(f"{s['group']}/{name}" for name, s in steps.items() if name in wanted)
+
+
 def scale_command(step, side, port, threads):
     """One side's command line, with the step's placeholders resolved inside the container.
 
@@ -792,6 +802,7 @@ def main(argv):
     parser.add_argument("--image", help="with --scale: the oracle image (default gatk-rs-oracle:4.7.0.0)")
     parser.add_argument("--rank", nargs="+", help="merged scale measurements: the ranked table, worst RSS first")
     parser.add_argument("--check", action="store_true", help="every tool is a scale step or has a reason")
+    parser.add_argument("--plan", nargs="*", help="print these scale steps (default: all) and those they need")
     parser.add_argument("--scale-reps", type=int, help="with --scale: runs per side (default: the step's, else 3)")
     options = parser.parse_args(argv)
 
@@ -804,6 +815,9 @@ def main(argv):
     if options.check:
         measured, reasons = check_catalogue()
         print(f"scale.json: {measured} tools as steps, {reasons} with a written reason")
+        return 0
+    if options.plan is not None:
+        print(plan(options.plan))
         return 0
     if options.compare:
         return compare(*options.compare)
