@@ -5893,17 +5893,20 @@ fn write_aligned_reads(
     }
 }
 
-/// The header as Disq writes it, `GO` and then `SO` moved behind what else `@HD` holds, and its order.
+/// The header `GATKSparkTool`'s merger makes of the input's, and its order: the current version,
+/// `GO` and then `SO` behind what else `@HD` holds.
 fn disq_header(header: &SamHeader) -> (SamHeader, Option<String>) {
     let mut header = header.clone();
     let sort_order = header.attributes.get("SO").map(str::to_string);
     let group_order = header.attributes.get("GO").unwrap_or("none").to_string();
     header.attributes.remove("SO");
     header.attributes.remove("GO");
+    header.attributes.set(
+        htsjdk_bam::header::VERSION_TAG,
+        htsjdk_bam::header::CURRENT_VERSION,
+    );
     header.set_group_order(&group_order);
-    if let Some(order) = &sort_order {
-        header.set_sort_order(order);
-    }
+    header.set_sort_order(sort_order.as_deref().unwrap_or("unsorted"));
     (header, sort_order)
 }
 
@@ -6072,12 +6075,10 @@ fn write_spark_indexed<'a>(
     let mut records = 0u64;
     let written = gatk_tools::sam_output::write_file(path, |out| {
         let io = |error: std::io::Error| failed(output, error.to_string());
-        // The header part: a header-only BAM without its terminator.
-        let mut header_part =
-            htsjdk_bam::writer::BamWriter::with_compression(Vec::new(), header, level, deflater)
-                .and_then(|writer| writer.finish())
-                .map_err(io)?;
-        header_part.truncate(header_part.len() - gatk_engine::bgzf::EOF_BLOCK.len());
+        // The header part, by the writer that keeps the header's own version: the input's in the
+        // PathSeq tools, which read it past the merger.
+        let header_part =
+            htsjdk_bam::writer::write_bam_header_block_with(header, level, deflater).map_err(io)?;
         out.write_all(&header_part).map_err(io)?;
         let mut length = header_part.len() as u64;
         let mut encoded = Vec::new();

@@ -223,3 +223,43 @@ fn a_select_expression_on_a_genotype_rewrites_it() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `PathSeqScoreIntegrationTest#testPathSeqScoreSpark` and `PathSeqBwaSparkIntegrationTest`: these
+/// two tools read their inputs past the merger every Spark tool's header goes through, so what they
+/// write keeps the input's `VN`.
+#[test]
+fn a_scored_bam_keeps_the_version_of_its_input() {
+    let dir = std::env::temp_dir().join(format!("replay-pathseq-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let golden =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../gatk-tools/tests/data/spark_walkers.txt.gz");
+    let golden = gatk_corpus::read_golden(&golden);
+    let input = |name: &str| {
+        let row = format!("input\t{name}\t");
+        let encoded = golden.lines().find_map(|line| line.strip_prefix(&row));
+        gatk_corpus::decode_base64(encoded.unwrap())
+    };
+    let mut reads = gatk_corpus::inflate_bgzf(&input("score-paired.bam"));
+    assert_eq!(&reads[8..18], b"@HD\tVN:1.6");
+    reads[17] = b'5';
+    let bam = gatk_engine::bgzf::compress(&reads, 5).unwrap();
+    std::fs::write(at("in.bam"), bam).unwrap();
+    std::fs::write(at("taxa.db"), input("taxa.db")).unwrap();
+
+    let (code, message) = refusal(&[
+        "PathSeqScoreSpark",
+        "--taxonomy-file",
+        &at("taxa.db"),
+        "--paired-input",
+        &at("in.bam"),
+        "--scores-output",
+        &at("scores.txt"),
+        "--output",
+        &at("out.bam"),
+    ]);
+    assert_eq!((code, message.as_str()), (0, ""));
+    let written = gatk_corpus::inflate_bgzf(&std::fs::read(at("out.bam")).unwrap());
+    assert_eq!(&written[8..18], b"@HD\tVN:1.5");
+    std::fs::remove_dir_all(&dir).ok();
+}
