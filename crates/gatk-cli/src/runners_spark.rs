@@ -3453,20 +3453,31 @@ fn bwa_aligner(paired: bool, image: &str, header: &SamHeader) -> Result<Vec<u8>,
 }
 
 /// `ReadAligner`, past its construction.
-fn bwa_align(
-    reads: &[BamRecord],
-    paired: bool,
-    aligner: &[u8],
-    header: &SamHeader,
-) -> Result<Vec<BamRecord>, Thrown> {
-    gatk_tools::bwa_aligner::align(reads, paired, aligner, header, bwa_threads())
-        .map_err(|message| evidence_task_failure(&message))
-}
-
-/// `BwaSpark.runTool`: BWA over the reads, in one partition, sorted back to the header.
 ///
 /// Single-end alignment filters first. Paired alignment filters after, since a filter does not
 /// know about pairs, which is how a supplementary line of a pair never reaches the output.
+fn bwa_align<'a>(
+    (source, intervals, filter): Traversal<'a>,
+    paired: bool,
+    aligner: Vec<u8>,
+    header: &'a SamHeader,
+) -> Result<impl Iterator<Item = Result<BamRecord, Thrown>> + 'a, Thrown> {
+    use gatk_tools::bwa_aligner::{align, AlignError};
+    let failure = |error| match error {
+        AlignError::Read(thrown) => thrown,
+        AlignError::Aligner(message) => evidence_task_failure(&message),
+    };
+    let reads = move || match paired {
+        true => traversed((source, intervals, &|_| true)),
+        false => traversed((source, intervals, filter)),
+    };
+    let aligned = align(reads, paired, aligner, header, bwa_threads()).map_err(failure)?;
+    Ok(aligned
+        .filter(move |read| !paired || read.as_ref().map_or(true, filter))
+        .map(move |read| read.map_err(failure)))
+}
+
+/// `BwaSpark.runTool`: BWA over the reads, in one partition, sorted back to the header.
 pub fn bwa_spark(parser: &Parser) -> Outcome {
     let SparkStart {
         source,
@@ -3481,24 +3492,14 @@ pub fn bwa_spark(parser: &Parser) -> Outcome {
     let filter = read_filter(parser, &filters, &aligned_header)?;
     let paired = !flag(parser, "single-end-alignment");
     let aligner = bwa_aligner(paired, &image, &aligned_header)?;
-    let reads = if paired {
-        gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-    } else {
-        gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-    }
-    .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let aligned = bwa_align(&reads, paired, &aligner, &aligned_header)?;
-    let kept: Vec<_> = if paired {
-        aligned.into_iter().filter(|read| filter(read)).collect()
-    } else {
-        aligned
-    };
+    let traversal: Traversal = (&source, &intervals, &filter);
+    let aligned = bwa_align(traversal, paired, aligner, &aligned_header)?;
     // The sink's argument after the parts directory is `shardedOutput`: a single file is not sorted,
     // which leaves each read's primary line ahead of the supplementary one the comparator would move.
     write_aligned_reads(
         parser,
         &aligned_header,
-        &kept,
+        aligned,
         &output,
         flag(parser, "sharded-output"),
     )?;
@@ -3522,13 +3523,9 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     let (aligned_header, image) = bwa_engine(parser, &header)?;
     let filter = read_filter(parser, &filters, &aligned_header)?;
     let aligner = bwa_aligner(true, &image, &aligned_header)?;
-    let reads = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let aligned: Vec<_> = bwa_align(&reads, true, &aligner, &aligned_header)?
-        .into_iter()
-        .filter(|read| filter(read))
-        .collect();
-    drop(filter);
+    let traversal: Traversal = (&source, &intervals, &filter);
+    let aligned =
+        bwa_align(traversal, true, aligner, &aligned_header)?.collect::<Result<Vec<_>, _>>()?;
     let settings = mark_arguments(parser, parser, false, None, 100)?;
     if aligned_header.read_groups.is_empty() {
         return Err(Thrown::user(
@@ -3542,7 +3539,7 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     write_aligned_reads(
         parser,
         &aligned_header,
-        &marked.reads,
+        marked.reads.into_iter().map(Ok),
         &output,
         !flag(parser, "sharded-output"),
     )?;
@@ -6121,19 +6118,11 @@ pub(super) fn reads_pipeline_reads(
     let header = engine.as_ref().map_or(header, |(aligned, _)| aligned);
     let filter = read_filter(parser, filters, header)?;
     let aligned: Option<Vec<BamRecord>> = match &engine {
-        Some((aligned, image)) if !flag(parser, "single-end-alignment") => {
-            // After alignment, since filtering does not know about pairs.
-            let aligner = bwa_aligner(true, image, aligned)?;
-            let reads = gatk_tools::read_walker::traverse(source, intervals, &|_| true)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            let reads = bwa_align(&reads, true, &aligner, aligned)?;
-            Some(reads.into_iter().filter(|read| filter(read)).collect())
-        }
         Some((aligned, image)) => {
-            let aligner = bwa_aligner(false, image, aligned)?;
-            let reads = gatk_tools::read_walker::traverse(source, intervals, &filter)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            Some(bwa_align(&reads, false, &aligner, aligned)?)
+            let paired = !flag(parser, "single-end-alignment");
+            let aligner = bwa_aligner(paired, image, aligned)?;
+            let reads = bwa_align((source, intervals, &filter), paired, aligner, aligned)?;
+            Some(reads.collect::<Result<_, _>>()?)
         }
         None => None,
     };
@@ -6402,7 +6391,7 @@ fn write_spark_sorted(
 fn write_aligned_reads(
     parser: &Parser,
     header: &SamHeader,
-    records: &[BamRecord],
+    records: impl Iterator<Item = Result<BamRecord, Thrown>>,
     output: &str,
     sort_to_header: bool,
 ) -> Result<(), Thrown> {
@@ -6410,17 +6399,12 @@ fn write_aligned_reads(
     let sort_order = sort_order.as_deref();
     let both = (true, true);
     if sort_to_header {
-        let parts = sorted_partitions(parser, sort_order, records.iter().cloned().map(Ok), output)?;
+        let parts = sorted_partitions(parser, sort_order, records, output)?;
         write_spark_indexed(parser, &header, sort_order, parts, output, both)
     } else {
-        write_spark_indexed(
-            parser,
-            &header,
-            sort_order,
-            parts_of([records]),
-            output,
-            both,
-        )
+        let records = records.map(|record| Ok((0, Some(Written::from(record?)))));
+        let parts = std::iter::once(Ok((0, None))).chain(records);
+        write_spark_indexed(parser, &header, sort_order, parts, output, both)
     }
 }
 
