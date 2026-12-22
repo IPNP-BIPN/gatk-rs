@@ -442,6 +442,11 @@ impl Validation {
                 ));
             }
         }
+        // STRICT asks for the first alone, and a read group that is no text is refused as it is asked
+        // for.
+        if self.strict && !errors.is_empty() {
+            return errors;
+        }
         crate::read::read_group(read, |id| {
             if !self.read_groups.contains(id) {
                 errors.push(invalid(

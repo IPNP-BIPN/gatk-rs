@@ -125,13 +125,13 @@ impl AlignmentError {
                 "Non-null, non-empty sequences are required for the Smith-Waterman calculation"
                     .to_string()
             }
-            AlignmentError::Builder(error) => format!("{error:?}"),
+            AlignmentError::Builder(error) => error.message().to_string(),
         }
     }
 
     pub fn class(&self) -> &'static str {
         match self {
-            AlignmentError::Builder(_) => "java.lang.IllegalStateException",
+            AlignmentError::Builder(error) => error.java_class(),
             _ => "java.lang.IllegalArgumentException",
         }
     }

@@ -626,8 +626,14 @@ fn record_refused(error: DecodeError) -> ReadsError {
         // The record is as long as it says and its fields are not.
         DecodeError::Truncated { .. } => ("java.lang.IndexOutOfBoundsException", String::new()),
         DecodeError::MalformedTags(why) => {
-            let why = why.strip_prefix("SAMFormatException: ").unwrap_or(&why);
-            (SAM_FORMAT, why.to_string())
+            let (exception, message) = why.split_once(": ").unwrap_or((&why, ""));
+            let class = match exception {
+                "BufferUnderflowException" => "java.nio.BufferUnderflowException",
+                "NegativeArraySizeException" => "java.lang.NegativeArraySizeException",
+                "NumberFormatException" => "java.lang.NumberFormatException",
+                _ => SAM_FORMAT,
+            };
+            (class, message.to_string())
         }
     };
     ReadsError::Thrown { class, message }
@@ -2013,7 +2019,16 @@ impl<'a> Kind<'a> {
                 match filter.compare_to_filter(record.borrow()) {
                     FilterState::MatchesFilter => return Ok(Some(record)),
                     FilterState::ContinueIteration => {}
-                    FilterState::StopIteration => return Ok(None),
+                    FilterState::StopIteration => {
+                        // The iterator below the filter has read the one after by then.
+                        let mut unfiltered = Kind::Chunks {
+                            chunks: std::mem::take(chunks),
+                            clip: *clip,
+                            cursor: cursor.take(),
+                            filter: None,
+                        };
+                        return unfiltered.advance(source, decode).map(|_| None);
+                    }
                 }
             },
         }

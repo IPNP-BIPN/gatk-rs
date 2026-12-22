@@ -116,6 +116,7 @@ bam-length-negative|PrintReads -I inputs/bam_length_negative.bam -O {out}/o.sam
 bam-reference-unknown|PrintReads -I inputs/bam_reference_unknown.bam -O {out}/o.sam
 bam-operator|PrintReads -I inputs/bam_operator.bam -O {out}/o.sam
 bam-fields-past-end|PrintReads -I inputs/bam_fields_past_end.bam -O {out}/o.sam
+bam-tag-cut|PrintReads -I inputs/bam_tag_cut.bam -O {out}/o.sam
 bam-reference-name-bqsr|BaseRecalibrator -I inputs/bam_reference_name.bam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
 bam-reference-unknown-flagstat|FlagStat -I inputs/bam_reference_unknown.bam
 bam-record-cut-count|CountReads -I inputs/bam_record_cut2.bam
@@ -165,6 +166,7 @@ raw-print-tags|PrintReads -I inputs/bam_tag_type.bam -O {out}/o.bam
 raw-print-tags-unfiltered|PrintReads -I inputs/bam_tag_type.bam --disable-tool-default-read-filters true -O {out}/o.bam
 align-past-end|LeftAlignIndels -I inputs/past.sam -R inputs/r.fasta -O {out}/o.sam
 align-indel-past-end|LeftAlignIndels -I inputs/past_indel.sam -R inputs/r.fasta -O {out}/o.sam
+align-clip-inside|LeftAlignIndels -I inputs/clip_inside.sam -R inputs/r.fasta -O {out}/o.sam
 align-elsewhere|LeftAlignIndels -I inputs/elsewhere.sam -R inputs/r.fasta --read-filter ReadLengthReadFilter --max-read-length 22 -O {out}/o.sam
 align-indel-elsewhere|LeftAlignIndels -I inputs/elsewhere.sam -R inputs/r.fasta -O {out}/o.sam
 align-few-bases|LeftAlignIndels -I inputs/cigar_bases.sam -R inputs/r.fasta --disable-tool-default-read-filters true --read-filter ReadLengthReadFilter --max-read-length 10 -O {out}/o.sam
@@ -279,17 +281,22 @@ invalid-cigar-text-strict|PrintReads -I inputs/invalid_cigar.sam -VS STRICT --di
 invalid-group-lenient|PrintReads -I inputs/invalid_group.bam -VS LENIENT --disable-tool-default-read-filters true -O {out}/o.sam
 invalid-two-lenient|PrintReads -I inputs/invalid_few.bam -I inputs/invalid_cigar.sam -VS LENIENT -O {out}/o.sam
 invalid-count-lenient|CountReads -I inputs/invalid.bam -VS LENIENT
+invalid-query-lenient|PrintReads -I inputs/invalid_after.bam -VS LENIENT -L chr1:1-200 -O {out}/o.sam
+invalid-query-strict|PrintReads -I inputs/invalid_after.bam -VS STRICT -L chr1:1-200 -O {out}/o.sam
 invalid-count-cram-lenient|CountReads -I inputs/invalid.cram -R inputs/r.fasta -VS LENIENT
 invalid-unmark-lenient|UnmarkDuplicates -I inputs/invalid_few.bam -VS LENIENT -O {out}/o.bam
 invalid-index-lenient|BuildBamIndex -I inputs/invalid.bam --VALIDATION_STRINGENCY LENIENT -O {out}/o.bai
 invalid-index|BuildBamIndex -I inputs/invalid_few.bam -O {out}/o.bai
 invalid-tags|SetNmMdAndUqTags -I inputs/invalid_few.bam -R inputs/r.fasta -O {out}/o.sam
 invalid-tags-lenient|SetNmMdAndUqTags -I inputs/invalid_few.bam -R inputs/r.fasta --VALIDATION_STRINGENCY LENIENT -O {out}/o.sam
+picard-tags-past-end|SetNmMdAndUqTags -I inputs/past.sam -R inputs/r.fasta -O {out}/o.sam --VALIDATION_STRINGENCY SILENT
+picard-tags-no-bases|SetNmMdAndUqTags -I inputs/cigar_bases.sam -R inputs/r.fasta -O {out}/o.sam --VALIDATION_STRINGENCY SILENT
 invalid-gather|GatherBamFiles -I inputs/invalid_few.sam -O {out}/o.sam
 invalid-gather-lenient|GatherBamFiles -I inputs/invalid_few.sam -I inputs/invalid_cigar.bam --VALIDATION_STRINGENCY LENIENT -O {out}/o.sam
 invalid-gather-copied|GatherBamFiles -I inputs/invalid_few.bam -I inputs/invalid_cigar.bam -O {out}/o.bam
 invalid-spark-lenient|PrintReadsSpark -I inputs/invalid_few.bam -VS LENIENT -O {out}/o.sam
 invalid-spark-strict|PrintReadsSpark -I inputs/invalid_few.bam -VS STRICT -O {out}/o.sam
+invalid-spark-query-strict|PrintReadsSpark -I inputs/invalid_after.bam -VS STRICT -L chr1:1-200 -O {out}/o.sam
 picard-tags-cram|SetNmMdAndUqTags -I inputs/ten.cram -R inputs/r.fasta -O {out}/o.sam
 picard-tags-to-cram|SetNmMdAndUqTags -I inputs/ten.cram -R inputs/r.fasta -O {out}/o.cram
 picard-tags-from-cram|PrintReads -I read-inputs/picard-tags-to-cram/o.cram -R inputs/r.fasta -O {out}/o.sam
