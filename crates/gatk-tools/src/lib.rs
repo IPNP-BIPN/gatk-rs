@@ -77,6 +77,7 @@ pub mod f2j_gesdd;
 pub mod family_priors;
 pub mod fasta_alternate_reference_maker;
 pub mod fasta_reference_maker;
+pub mod fasta_writer;
 pub mod feature_codec;
 pub mod feature_output_stream;
 pub mod filter_alignment_artifacts;

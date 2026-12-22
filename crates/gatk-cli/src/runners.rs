@@ -3845,27 +3845,35 @@ pub fn preprocess_intervals(parser: &Parser) -> Outcome {
             .collect::<Vec<_>>()
     });
 
-    // One whole contig at a time, which is what the N filter asks for, and each is read once.
-    let mut contigs: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    // A contig the reference lacks, or has shorter, is refused before the arguments are.
     for sequence in &best.sequences {
-        let bases = source
-            .query(&sequence.name, 1, sequence.length)
+        let _ = source
+            .query(&sequence.name, sequence.length, sequence.length)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        contigs.insert(sequence.name.clone(), bases);
     }
 
+    let mut unread = None;
     let text = gatk_tools::preprocess_intervals::preprocess(
         given.as_deref(),
         &sequences,
         number_or(parser, "bin-length", 1000),
         number_or(parser, "padding", 250),
-        |contig| contigs.get(contig).cloned().unwrap_or_default(),
+        |bin| {
+            let read = source.query_windowed(&bin.contig, bin.start, bin.end);
+            read.unwrap_or_else(|error| {
+                unread.get_or_insert(error);
+                Vec::new()
+            })
+        },
     )
     .map_err(|error| Thrown {
         failure: Failure::CommandLine,
         exception: error.java_class(),
         message: Some(error.message()),
     })?;
+    if let Some(error) = unread {
+        return Err(Thrown::user(format!("{error:?}")));
+    }
 
     std::fs::write(&output, &text)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
@@ -4467,32 +4475,45 @@ pub fn fasta_reference_maker(parser: &Parser) -> Outcome {
         gatk_tools::fasta_reference_maker::DEFAULT_LINE_WIDTH as i32,
     )
     .max(0) as usize;
-    // A refused traversal still leaves three files: the writer is built in `onTraversalStart` and
-    // closed in `closeTool`, so a reference that has no data at a requested contig ends with an
-    // empty FASTA, an empty `.fai` and a dictionary of nothing but its `@HD` line. Measured on rows
-    // 8 and 18 of this tool's array, where the port wrote nothing at all.
-    let refused = |error| -> Thrown {
-        match gatk_tools::fasta_reference_maker::empty_outputs(width) {
-            Ok(empty) => {
-                let _ = write_outputs(&output, &empty);
-                fasta_maker_error(error)
-            }
-            Err(failure) => fasta_maker_error(failure),
-        }
-    };
-    let outputs = gatk_tools::fasta_reference_maker::run_over(&mut source, &intervals, width)
-        .map_err(refused)?;
-
-    write_outputs(&output, &outputs)?;
+    let outputs = written_reference(&output, width, |out| {
+        gatk_tools::fasta_reference_maker::run_over(&mut source, &intervals, width, out)
+            .map_err(fasta_maker_error)
+    })?;
+    write_beside(&output, &outputs)?;
     Ok(None)
 }
 
-/// The FASTA and the two files htsjdk writes beside it, named the way htsjdk names them.
-fn write_outputs(
+/// What `make` answers, having written its FASTA to `output`.
+///
+/// A refused traversal still leaves three files: the writer is built in `onTraversalStart` and
+/// closed in `closeTool`, so a reference that has no data at a requested contig ends with an empty
+/// FASTA, an empty `.fai` and a dictionary of nothing but its `@HD` line. Measured on rows 8 and 18
+/// of `FastaReferenceMaker`'s array, where the port wrote nothing at all. A width the writer itself
+/// refuses is refused before any file is opened: `FastaReferenceWriterBuilder.build` checks it first
+/// for exactly that reason.
+fn written_reference<T>(
+    output: &str,
+    width: usize,
+    make: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<T, Thrown>,
+) -> Result<T, Thrown> {
+    let empty =
+        gatk_tools::fasta_reference_maker::empty_outputs(width).map_err(fasta_maker_error)?;
+    let file = std::fs::File::create(output)
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
+    let made = make(&mut out);
+    drop(out);
+    if made.is_err() {
+        let _ = write_file(output, &[]).and_then(|()| write_beside(output, &empty));
+    }
+    made
+}
+
+/// The two files htsjdk writes beside a FASTA, named the way htsjdk names them.
+fn write_beside(
     output: &str,
     outputs: &htsjdk_bam::fasta_writer::FastaOutputs,
 ) -> Result<(), Thrown> {
-    write_file(output, &outputs.fasta)?;
     write_file(&format!("{output}.fai"), outputs.index.as_bytes())?;
     write_file(&dictionary_path(output), outputs.dictionary.as_bytes())
 }
@@ -4523,6 +4544,9 @@ fn fasta_maker_error(error: gatk_tools::fasta_reference_maker::MakerError) -> Th
         // prints the class of: a `--line-width` of zero is refused before the reference is read.
         gatk_tools::fasta_reference_maker::MakerError::Writer(writer) => {
             Thrown::non_user("java.lang.IllegalArgumentException", format!("{writer:?}"))
+        }
+        gatk_tools::fasta_reference_maker::MakerError::Output(error) => {
+            Thrown::non_user(PORT_FAILURE, error)
         }
     }
 }
@@ -14227,10 +14251,16 @@ fn base64_standard(bytes: &[u8]) -> String {
 /// Both of those refusals happen after the writer exists, which is why they leave the same three
 /// empty files a refused traversal does.
 ///
-/// The two feature inputs are read whole rather than queried. htsjdk's `FeatureDataSource` queries
-/// them by interval and therefore wants an index; nothing in this tool's array reaches an
+/// The two feature inputs are read through once rather than queried. htsjdk's `FeatureDataSource`
+/// queries them by interval and therefore wants an index; nothing in this tool's array reaches an
 /// unindexed one, so the refusal that would produce is not modelled here rather than guessed at.
 pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
+    streamed_first(|stream| fasta_alternate_reference_maker_run(parser, stream))
+}
+
+fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome {
+    use gatk_tools::fasta_alternate_reference_maker as alternate;
+
     let _ = resolve_read_filters(parser, "FastaAlternateReferenceMaker")?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
@@ -14243,11 +14273,14 @@ pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument variant was missing: Argument 'variant' is required")
     })?;
 
-    let (variants, samples) = feature_variants(&variant)?;
-    let mask = match argument(parser, "snp-mask") {
-        Some(path) => Some(feature_variants(&path)?.0),
-        None => None,
+    let open = |path: &str| {
+        VcfInput::open(path, stream, |path| {
+            feature_vcf(path).map(|file| (String::new(), file))
+        })
     };
+    let mut variants = open(&variant)?;
+    let mask_path = argument(parser, "snp-mask");
+    let mut mask = mask_path.as_deref().map(open).transpose()?;
 
     let mut source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
@@ -14256,17 +14289,7 @@ pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
     let master = master_dictionary(parser)?;
     let own = gatk_tools::reference_walker::dictionary(&source);
     let best = master.unwrap_or(own);
-    let intervals = match interval_arguments(parser, &best)? {
-        Some(parameters) => parameters.intervals,
-        None => best
-            .sequences
-            .iter()
-            .map(|sequence| {
-                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-                    .expect("a contig length is at least one")
-            })
-            .collect(),
-    };
+    let given = interval_arguments(parser, &best)?.map(|parameters| parameters.intervals);
 
     let width = number_or(
         parser,
@@ -14275,38 +14298,45 @@ pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
     )
     .max(0) as usize;
 
-    let arguments = gatk_tools::fasta_alternate_reference_maker::AlternateArguments {
-        mask: mask.as_deref(),
+    let arguments = alternate::AlternateArguments {
+        // Whether there is one is what the checks ask.
+        mask: mask.as_ref().map(|_| &[][..]),
         mask_priority: flag(parser, "snp-mask-priority"),
         iupac_sample: argument(parser, "use-iupac-sample"),
     };
+    let iupac_sample = arguments.iupac_sample.as_deref();
+    let samples = variants.file.header.samples.clone();
+    let mut sites = alternate::Sites::default();
+    let calls = iupac_sample.map_or(Calls::Skipped, |_| Calls::Read);
+    for record in variants.records(calls) {
+        sites.call(&record?, iupac_sample);
+    }
+    for record in mask
+        .iter_mut()
+        .flat_map(|mask| mask.records(Calls::Skipped))
+    {
+        sites.mask(&record?);
+    }
 
-    // The writer is built in `onTraversalStart` and closed in `closeTool`, so every refusal after
-    // it exists still leaves a FASTA, a `.fai` and a dictionary of nothing but its `@HD` line.
-    let refused = |error| -> Thrown {
-        match gatk_tools::fasta_reference_maker::empty_outputs(width) {
-            Ok(empty) => {
-                let _ = write_outputs(&output, &empty);
-                alternate_maker_error(error)
-            }
-            // The width itself is what the writer refused, and that happens before any file is
-            // opened: `FastaReferenceWriterBuilder.build` checks it first for exactly that reason.
-            Err(failure) => alternate_maker_error(
-                gatk_tools::fasta_alternate_reference_maker::AlternateError::Maker(failure),
-            ),
-        }
-    };
-    let outputs = gatk_tools::fasta_alternate_reference_maker::run_over(
-        &mut source,
-        &intervals,
-        width,
-        &variants,
-        &arguments,
-        &samples,
-    )
-    .map_err(refused)?;
-
-    write_outputs(&output, &outputs)?;
+    let intervals = given.unwrap_or_else(|| {
+        let sequences = best.sequences.iter();
+        sequences
+            .map(|sequence| {
+                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
+                    .expect("a contig length is at least one")
+            })
+            .collect()
+    });
+    let outputs = written_reference(&output, width, |out| {
+        alternate::check_arguments(&arguments, &samples)
+            .map_err(alternate::AlternateError::Argument)
+            .and_then(|()| {
+                let priority = arguments.mask_priority;
+                alternate::run_over(&mut source, &intervals, width, &sites, priority, out)
+            })
+            .map_err(alternate_maker_error)
+    })?;
+    write_beside(&output, &outputs)?;
     Ok(None)
 }
 
@@ -14636,10 +14666,12 @@ fn compare_references_read(
                     );
                 }
                 let reader = fasta.as_mut().expect("the FASTA opened just above");
-                let bases = reader
-                    .query(&record.name, 1, record.length as i64)
-                    .map_err(|error| Thrown::user(error.message()))?;
-                compare::calculate_md5(&bases)
+                let length = record.length as i64;
+                let pieces = (1..=length).step_by(1 << 16).map(|start| {
+                    let end = length.min(start + (1 << 16) - 1);
+                    reader.query(&record.name, start, end)
+                });
+                compare::calculate_md5(pieces).map_err(|error| Thrown::user(error.message()))?
             } else {
                 // Never read in this mode, and the reference has not opened the file either.
                 String::new()
@@ -18674,19 +18706,13 @@ pub fn shift_fasta(parser: &Parser) -> Outcome {
         }
         Ok(())
     };
-    let refused = |error: gatk_tools::shift_fasta::ShiftError| -> Thrown {
-        match gatk_tools::fasta_reference_maker::empty_outputs(width) {
-            Ok(empty) => {
-                let _ = write_outputs(&output, &empty);
-                let _ = write_companions("", "", "");
-                shift_error(error)
-            }
-            Err(failure) => fasta_maker_error(failure),
-        }
-    };
-    let outputs = gatk_tools::shift_fasta::run(&mut reference, &offsets, width).map_err(refused)?;
-
-    write_outputs(&output, &outputs.reference)?;
+    let outputs = written_reference(&output, width, |out| {
+        gatk_tools::shift_fasta::run_to(&mut reference, &offsets, width, out).map_err(|error| {
+            let _ = write_companions("", "", "");
+            shift_error(error)
+        })
+    })?;
+    write_beside(&output, &outputs.reference)?;
     write_companions(
         &outputs.chain,
         &outputs.intervals,
@@ -18697,17 +18723,19 @@ pub fn shift_fasta(parser: &Parser) -> Outcome {
 
 /// What `ShiftFasta` refused with, told apart by whose refusal it is.
 fn shift_error(error: gatk_tools::shift_fasta::ShiftError) -> Thrown {
-    match &error {
+    use gatk_tools::{fasta_reference_maker::MakerError, shift_fasta::ShiftError};
+    match error {
         // The writer's refusals are htsjdk's exceptions and no `UserException` at all, so the handler
         // prints the class and the run ends at three. A `--shift-offset-list 0` shifts no contig,
         // which leaves the writer with nothing to close: `no sequences were added to the reference`.
         // Measured on rows 4 and 9 of this tool's array, where the port had answered at zero with
         // four empty files.
-        gatk_tools::shift_fasta::ShiftError::Writer(_) => {
+        ShiftError::Maker(MakerError::Writer(_)) => {
             Thrown::non_user(error.java_class(), error.message())
         }
-        // The tool's own two, whose banner the handler prints at two.
-        _ => Thrown {
+        ShiftError::Maker(error) => fasta_maker_error(error),
+        // The tool's own, whose banner the handler prints at two.
+        ShiftError::BadOffsetList { .. } => Thrown {
             failure: Failure::User,
             exception: error.java_class(),
             message: Some(error.message()),
