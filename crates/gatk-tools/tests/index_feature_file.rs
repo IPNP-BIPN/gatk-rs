@@ -245,3 +245,23 @@ fn an_unsorted_file_is_refused_by_the_ordering_check() {
     let ours = format!("{}:{}", error.java_class(), error.message()).replace(DIR, "<dir>");
     assert_eq!(ours, expected);
 }
+
+/// htsjdk parses the path in the header as a URI, and refuses the index where it is none.
+#[test]
+fn the_header_names_the_file_by_its_uri() {
+    let text = golden();
+    for (path, uri) in [
+        (
+            "/data of 2026/a.vcf",
+            "file:///data%20of%202026/a.vcf".to_string(),
+        ),
+        (
+            "a.vcf",
+            format!("{}a.vcf", gatk_tools::index_feature_file::java_file_uri("")),
+        ),
+    ] {
+        let index = build(&input(&text, "plain"), &Source::new(path), path).expect("an index");
+        let header = String::from_utf8_lossy(&index[..200.min(index.len())]).to_string();
+        assert!(header.contains(&format!("{uri}\0")), "{header:?}");
+    }
+}

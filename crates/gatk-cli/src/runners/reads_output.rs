@@ -50,7 +50,7 @@ pub(super) fn bam_index_path(output: &str) -> String {
 
 /// `Path.toUri().toString()`, the id `SAMFileWriterFactory` gives a CRAM it writes to a file.
 fn file_id(output: &str) -> String {
-    funcotator::java_file_uri(output)
+    gatk_tools::index_feature_file::java_file_uri(output)
 }
 
 /// The header and records of a finished BAM, which this port's writers have just encoded.
