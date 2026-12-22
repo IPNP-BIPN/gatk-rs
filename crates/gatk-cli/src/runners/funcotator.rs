@@ -482,6 +482,31 @@ fn local_date_exception(year: i32, month: i32, day: i32) -> String {
 struct GencodeSource {
     factory: fe::Factory,
     genes: Vec<fe::Gene>,
+    /// Each contig's genes as (start, place in `genes`), by start, and the length of the longest.
+    by_contig: std::collections::HashMap<String, (Vec<(i32, usize)>, i32)>,
+}
+
+impl GencodeSource {
+    fn new(factory: fe::Factory, genes: Vec<fe::Gene>) -> Self {
+        let mut by_contig: std::collections::HashMap<String, (Vec<(i32, usize)>, i32)> =
+            std::collections::HashMap::new();
+        for (index, gene) in genes.iter().enumerate() {
+            if !by_contig.contains_key(&gene.contig) {
+                by_contig.insert(gene.contig.clone(), Default::default());
+            }
+            let (starts, longest) = by_contig.get_mut(&gene.contig).expect("just inserted");
+            starts.push((gene.span.start, index));
+            *longest = (*longest).max(gene.span.length());
+        }
+        for (starts, _) in by_contig.values_mut() {
+            starts.sort_unstable();
+        }
+        GencodeSource {
+            factory,
+            genes,
+            by_contig,
+        }
+    }
 }
 
 /// The settings every factory shares, from the command line.
@@ -522,11 +547,8 @@ fn create_factories(
         let resolve = |key: &str| directory.join(source.properties[key].trim());
         let gtf_path = resolve("src_file");
         let fasta_path = resolve("gencode_fasta_path");
-        let gtf_text = std::fs::read_to_string(&gtf_path)
-            .map_err(|_| Thrown::user(format!("Couldn't read file {}", gtf_path.display())))?;
-        let genes = fe::parse_gencode_gtf(&gtf_text).map_err(|error| Thrown::user(error.0))?;
-        let fasta_text = std::fs::read_to_string(&fasta_path)
-            .map_err(|_| Thrown::user(format!("Couldn't read file {}", fasta_path.display())))?;
+        let genes = over_lines(&gtf_path, |lines| fe::parse_gencode_gtf(lines))?
+            .map_err(|error| Thrown::user(error.0))?;
         let name = source.properties["name"].clone();
         let version = source.properties["version"].clone();
         let mut factory = fe::Factory {
@@ -543,7 +565,7 @@ fn create_factories(
             min_bases_for_segment: settings.min_bases_for_segment,
             overrides: Vec::new(),
             severities: settings.severities.clone(),
-            transcripts: fe::TranscriptFasta::parse(&fasta_text),
+            transcripts: over_lines(&fasta_path, |lines| fe::TranscriptFasta::parse(lines))?,
         };
         // `initializeAnnotationOverrides`: the overrides this source supports.
         let supported = factory.supported_fields();
@@ -553,9 +575,26 @@ fn create_factories(
             .filter(|(key, _)| supported.contains(key))
             .cloned()
             .collect();
-        out.push(GencodeSource { factory, genes });
+        out.push(GencodeSource::new(factory, genes));
     }
     Ok(out)
+}
+
+/// What `parse` makes of a data source file's lines, which are read as it takes them.
+fn over_lines<T>(
+    path: &std::path::Path,
+    parse: impl FnOnce(&mut dyn Iterator<Item = String>) -> T,
+) -> Result<T, Thrown> {
+    let refused = || Thrown::user(format!("Couldn't read file {}", path.display()));
+    let file = std::fs::File::open(path).map_err(|_| refused())?;
+    let mut complete = true;
+    let mut lines = std::io::BufRead::lines(std::io::BufReader::new(file)).map_while(|line| {
+        complete = line.is_ok();
+        line.ok()
+    });
+    let parsed = parse(&mut lines);
+    drop(lines);
+    complete.then_some(parsed).ok_or_else(refused)
 }
 
 /// `splitAnnotationArgsIntoMap`: `KEY:VALUE` pairs into a `LinkedHashMap`.
@@ -663,45 +702,48 @@ fn unaccounted(sources: &[GencodeSource], map: &[(String, String)]) -> Vec<(Stri
 
 /// The genes a query over `[start, end]` returns: every gene overlapping it, in file order.
 fn genes_over<'a>(sources: &'a GencodeSource, contig: &str, span: fe::Span) -> Vec<&'a fe::Gene> {
-    sources
-        .genes
+    let Some((starts, longest)) = sources.by_contig.get(contig) else {
+        return Vec::new();
+    };
+    // A gene that overlaps starts at most `longest` before the span, and at most at its end.
+    let from = starts.partition_point(|(start, _)| *start < span.start.saturating_sub(*longest));
+    let mut hits: Vec<usize> = starts[from..]
         .iter()
-        .filter(|g| g.contig == contig && g.span.overlaps(&span))
+        .take_while(|(start, _)| *start <= span.end)
+        .map(|(_, index)| *index)
+        .filter(|index| sources.genes[*index].span.overlaps(&span))
+        .collect();
+    hits.sort_unstable();
+    hits.into_iter()
+        .map(|index| &sources.genes[index])
         .collect()
 }
 
-/// The reference as the factory reads it, loaded whole.
-struct LoadedReference {
-    contigs: std::collections::BTreeMap<String, Vec<u8>>,
-}
+/// The reference as the factory reads it: around each variant in turn, so a mebibase at a time.
+struct WalkedReference(std::cell::RefCell<gatk_engine::reference::ReferenceFileSource>);
 
-impl LoadedReference {
-    fn open(path: &str) -> Result<LoadedReference, Thrown> {
-        let mut source =
-            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        let mut contigs = std::collections::BTreeMap::new();
-        for (name, length) in source.sequences().to_vec() {
-            let bases = source
-                .query(&name, 1, length as i32)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            contigs.insert(name, bases);
-        }
-        Ok(LoadedReference { contigs })
+impl WalkedReference {
+    fn open(path: &str) -> Result<WalkedReference, Thrown> {
+        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(path))
+            .map(|source| WalkedReference(source.into()))
+            .map_err(|error| Thrown::user(format!("{error:?}")))
     }
 }
 
-impl fe::Reference for LoadedReference {
+impl fe::Reference for WalkedReference {
     fn bases(&self, contig: &str, start: i64, end: i64) -> Vec<u8> {
-        let Some(bases) = self.contigs.get(contig) else {
+        let (start, end) = (start.max(1), end.min(self.length(contig)));
+        if start > end {
             return Vec::new();
-        };
-        let from = (start.max(1) - 1) as usize;
-        let to = (end.max(0) as usize).min(bases.len());
-        bases[from.min(to)..to].to_vec()
+        }
+        (self.0.borrow_mut())
+            .query_windowed(contig, start as i32, end as i32)
+            .unwrap_or_else(|error| panic!("the reference cannot be read: {error:?}"))
     }
     fn length(&self, contig: &str) -> i64 {
-        self.contigs.get(contig).map_or(0, |b| b.len() as i64)
+        (self.0.borrow())
+            .sequence_length(contig)
+            .map_or(0, |length| length as i64)
     }
 }
 
@@ -761,10 +803,13 @@ struct MafOutput {
 }
 
 impl MafOutput {
-    fn header(&mut self, columns: &[String]) {
+    /// The header, its columns those of the first row.
+    fn header(&mut self, alternate: &fe::Allele, funcotations: &[fe::Funcotation]) {
         let date = maf_date();
+        let row = self.renderer.row(alternate, funcotations);
+        let columns: Vec<String> = row.into_iter().map(|(name, _)| name.into()).collect();
         self.text.push_str(&self.renderer.header(
-            columns,
+            &columns,
             &self.input_lines,
             &[],
             crate::TOOLKIT_VERSION,
@@ -789,17 +834,14 @@ impl MafOutput {
                 continue;
             }
             for transcript in map.transcripts() {
-                let row = self.renderer.row(alternate, map.get(&transcript));
                 if !self.renderer.header_written {
-                    let columns: Vec<String> = row.iter().map(|(k, _)| k.clone()).collect();
-                    self.header(&columns);
+                    self.header(alternate, map.get(&transcript));
                 }
-                self.text.push_str(
-                    &row.iter()
-                        .map(|(_, v)| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\t"),
-                );
+                for (_, value) in self.renderer.row(alternate, map.get(&transcript)) {
+                    self.text.push_str(&value);
+                    self.text.push('\t');
+                }
+                self.text.pop();
                 self.text.push('\n');
             }
         }
@@ -807,11 +849,9 @@ impl MafOutput {
 
     fn close(&mut self) -> String {
         if !self.renderer.header_written {
-            let row = self.renderer.row(&fe::Allele("AT".to_string()), &[]);
-            let columns: Vec<String> = row.iter().map(|(k, _)| k.clone()).collect();
-            self.header(&columns);
+            self.header(&fe::Allele("AT".to_string()), &[]);
         }
-        self.text.clone()
+        std::mem::take(&mut self.text)
     }
 }
 
@@ -1099,7 +1139,7 @@ pub fn funcotate_segments(parser: &Parser) -> Outcome {
         .map(|s| s.factory.info_string())
         .collect::<Vec<_>>()
         .join(" | ");
-    let reference = LoadedReference::open(&reference_path)?;
+    let reference = WalkedReference::open(&reference_path)?;
 
     let mut tsv = fe::SimpleTsv::new(
         fe::SEG_ALIASES,
@@ -1512,6 +1552,23 @@ fn parse_segments(text: &str, path: &str) -> Result<Vec<Segment>, Thrown> {
 /// * **filtered records are dropped** under `--remove-filtered-variants`.
 pub fn funcotator(parser: &Parser) -> Outcome {
     let output = output_path(parser)?;
+    // The records annotated and written as they are read, or, for whatever stops that, the file
+    // read whole, which refuses in the reference's order.
+    let is_maf = scalar(parser, "output-file-format").as_deref() == Some("MAF");
+    let streamed = if is_maf {
+        funcotator_maf_streamed(parser, &output)
+    } else {
+        variants_streamed(parser, "Funcotator", |file| {
+            let input = argument(parser, "variant")?;
+            let (text, _) = open_feature_stream(&input).ok()?.1.read_header().ok()?;
+            let run = FuncotatorRun::start(parser, &input, &text, &file.header).ok()?;
+            let header = run.header(parser, &file.header);
+            Some((header, move |record| run.annotated(record).ok()))
+        })
+    };
+    if streamed.is_some() {
+        return Ok(Some("true".to_string()));
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -1524,141 +1581,237 @@ pub fn funcotator(parser: &Parser) -> Outcome {
         message: Some(failure.error.message()),
     })?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-
-    // `onTraversalStart`.
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        let reference = reference_dictionary(parser)?.unwrap_or_default();
-        let variants = vcf_dictionary(&text);
-        gatk_tools::sequence_dictionary::validate(
-            "Reference",
-            &reference.sequences,
-            "Driving Variants",
-            &variants.sequences,
-            true,
-            false,
-        )
-        .map_err(|refusal| Thrown {
-            failure: Failure::User,
-            exception: refusal.java_class(),
-            message: Some(refusal.message()),
-        })?;
-    }
-    let format = scalar(parser, "output-file-format").unwrap_or_default();
-    if format == "SEG" {
-        return Err(Thrown::non_user(
-            "java.lang.IllegalArgumentException",
-            "This tool does not support segment output.  Please see FuncotateSegments.",
-        ));
-    }
-    let (mut settings, defaults, overrides) = factory_settings(parser, false)?;
-    let already = file.header.lines.iter().any(|line| {
-        matches!(line, htsjdk_vcf::header::HeaderLine::Unstructured { key, .. } if key == "Funcotator Version")
-    });
-    if !flag(parser, "reannotate-vcf") && already {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-            message: Some(format!(
-                "Bad input: Given VCF {input} has already been annotated!"
-            )),
-        });
-    }
-    let sources = start_engine(parser, &mut settings)?;
-    let default_unaccounted = unaccounted(&sources, &defaults);
-    let override_unaccounted = unaccounted(&sources, &overrides);
-    let excluded = arguments(parser, "exclude-field");
-    let info = sources
-        .iter()
-        .map(|s| s.factory.info_string())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let manual: Vec<(String, String)> = default_unaccounted
-        .iter()
-        .chain(override_unaccounted.iter())
-        .fold(Vec::new(), |mut acc, (k, v)| {
-            match acc
-                .iter_mut()
-                .find(|(key, _): &&mut (String, String)| key == k)
-            {
-                Some(slot) => slot.1 = v.clone(),
-                None => acc.push((k.clone(), v.clone())),
-            }
-            acc
-        });
-    let included: Vec<String> = sources
-        .iter()
-        .flat_map(|s| s.factory.supported_fields())
-        .chain(manual.iter().map(|(k, _)| k.clone()))
-        .filter(|f| !excluded.contains(f))
-        .collect();
-    // `SamplePairExtractor`: the one sample as the tumor with no normal, or TUMOR/NORMAL names.
-    let samples = &file.header.samples;
-    let pairs: Vec<(String, String)> = if samples.len() == 1 {
-        vec![(samples[0].clone(), String::new())]
+    let mut run = FuncotatorRun::start(parser, &input, &text, &file.header)?;
+    if is_maf {
+        for record in kept {
+            run.write_maf(record)?;
+        }
+        write_file(&output, run.maf.close().as_bytes())?;
     } else {
-        let tumors: Vec<&String> = samples
-            .iter()
-            .filter(|s| ["TUMOR", "CASE", "MET"].contains(&s.as_str()))
-            .collect();
-        let normals: Vec<&String> = samples
-            .iter()
-            .filter(|s| ["NORMAL", "CONTROL"].contains(&s.as_str()))
-            .collect();
-        tumors
-            .iter()
-            .flat_map(|t| normals.iter().map(move |n| ((*t).clone(), (*n).clone())))
-            .collect()
-    };
-    if format == "MAF" && pairs.len() > 1 {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-            message: Some(format!(
-                "Bad input: Input files with more than one tumor normal pair are currently not supported.  Found: {}",
-                pairs.iter().map(|(t, n)| format!("TumorNormalPair{{tumor='{t}', normal='{n}'}}")).collect::<Vec<_>>().join("; ")
-            )),
-        });
+        let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
+        for record in kept {
+            written.extend(run.annotated(record.clone())?);
+        }
+        let mut header = run.header(parser, &file.header);
+        let keep = variant_output_filter(parser, intervals.as_deref())?;
+        written.retain(|record| keep(record));
+        apply_sites_only(parser, &mut header, &mut written);
+        let rendered = write_vcf_honouring_lenient(parser, &header, &written)?;
+        write_variant_output(parser, &output, &rendered)?;
     }
-    let input_lines: Vec<String> = text
-        .lines()
-        .take_while(|line| line.starts_with("##"))
-        .map(|line| line[2..].to_string())
-        .collect();
-    let mut maf = MafOutput {
-        renderer: fe::MafRenderer::new(
-            &sources
-                .iter()
-                .flat_map(|s| s.factory.supported_fields())
-                .collect::<Vec<_>>(),
-            &default_unaccounted,
-            &override_unaccounted,
-            &excluded,
-            &scalar(parser, "ref-version").unwrap_or_default(),
-        ),
-        input_lines,
-        info: info.clone(),
-        text: String::new(),
-    };
-    let reference =
-        LoadedReference::open(&argument(parser, "reference").expect("a required argument"))?;
-    // The INFO fields the header declares, in its order, which the input funcotations carry.
-    let info_fields: Vec<String> = file
-        .header
-        .lines
-        .iter()
-        .filter_map(|line| match line {
-            htsjdk_vcf::header::HeaderLine::Compound { key, id, .. } if key == "INFO" => {
-                Some(id.clone())
-            }
-            _ => None,
-        })
-        .collect();
+    Ok(Some("true".to_string()))
+}
 
-    let remove_filtered = flag(parser, "remove-filtered-variants");
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for record in kept {
-        if remove_filtered && record.filters.as_ref().is_some_and(|f| !f.is_empty()) {
-            continue;
+/// A MAF of the records as they are read; `None` for whatever stops it, nothing written.
+fn funcotator_maf_streamed(parser: &Parser, output: &str) -> Option<()> {
+    use std::io::Write as _;
+    if std::fs::metadata(output).is_ok_and(|meta| !meta.is_file()) {
+        return None;
+    }
+    let (walker, stream) = variant_walker_startup_streamed(parser, "Funcotator").ok()?;
+    let (lines, header_lines) = stream.filter(|_| walker.intervals.is_none())?;
+    let file = htsjdk_vcf::reader::read_vcf(&walker.text).ok()?;
+    let mut run = FuncotatorRun::start(parser, &walker.input, &walker.text, &file.header).ok()?;
+    let partial = format!("{output}.partial-{}", std::process::id());
+    let mut out = std::fs::File::create(&partial).ok()?;
+    let write = || {
+        let body = crate::vcf_stream::Body::Stream(lines);
+        for record in crate::vcf_stream::Records::new(body, &file, header_lines) {
+            run.write_maf(&record.ok()?).ok()?;
+            if run.maf.text.len() > 1 << 20 {
+                out.write_all(run.maf.text.as_bytes()).ok()?;
+                run.maf.text.clear();
+            }
+        }
+        out.write_all(run.maf.close().as_bytes()).ok()?;
+        std::fs::rename(&partial, output).ok()
+    };
+    let written = write();
+    if written.is_none() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
+}
+
+/// `Funcotator` from its `onTraversalStart` on: what `apply` needs of the arguments, the data
+/// sources and the input's header.
+struct FuncotatorRun {
+    sources: Vec<GencodeSource>,
+    reference: WalkedReference,
+    /// The INFO fields the header declares, in its order, which the input funcotations carry.
+    info_fields: Vec<String>,
+    remove_filtered: bool,
+    pairs: Vec<(String, String)>,
+    manual: Vec<(String, String)>,
+    included: Vec<String>,
+    info: String,
+    maf: MafOutput,
+}
+
+impl FuncotatorRun {
+    fn start(
+        parser: &Parser,
+        input: &str,
+        text: &str,
+        header: &htsjdk_vcf::VcfHeader,
+    ) -> Result<Self, Thrown> {
+        // `onTraversalStart`.
+        if !flag(parser, "disable-sequence-dictionary-validation") {
+            let reference = reference_dictionary(parser)?.unwrap_or_default();
+            let variants = vcf_dictionary(text);
+            gatk_tools::sequence_dictionary::validate(
+                "Reference",
+                &reference.sequences,
+                "Driving Variants",
+                &variants.sequences,
+                true,
+                false,
+            )
+            .map_err(|refusal| Thrown {
+                failure: Failure::User,
+                exception: refusal.java_class(),
+                message: Some(refusal.message()),
+            })?;
+        }
+        let format = scalar(parser, "output-file-format").unwrap_or_default();
+        if format == "SEG" {
+            return Err(Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                "This tool does not support segment output.  Please see FuncotateSegments.",
+            ));
+        }
+        let (mut settings, defaults, overrides) = factory_settings(parser, false)?;
+        let already = header.lines.iter().any(|line| {
+            matches!(line, htsjdk_vcf::header::HeaderLine::Unstructured { key, .. } if key == "Funcotator Version")
+        });
+        if !flag(parser, "reannotate-vcf") && already {
+            return Err(Thrown {
+                failure: Failure::User,
+                exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                message: Some(format!(
+                    "Bad input: Given VCF {input} has already been annotated!"
+                )),
+            });
+        }
+        let sources = start_engine(parser, &mut settings)?;
+        let default_unaccounted = unaccounted(&sources, &defaults);
+        let override_unaccounted = unaccounted(&sources, &overrides);
+        let excluded = arguments(parser, "exclude-field");
+        let info = sources
+            .iter()
+            .map(|s| s.factory.info_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let manual: Vec<(String, String)> = default_unaccounted
+            .iter()
+            .chain(override_unaccounted.iter())
+            .fold(Vec::new(), |mut acc, (k, v)| {
+                match acc
+                    .iter_mut()
+                    .find(|(key, _): &&mut (String, String)| key == k)
+                {
+                    Some(slot) => slot.1 = v.clone(),
+                    None => acc.push((k.clone(), v.clone())),
+                }
+                acc
+            });
+        let included: Vec<String> = sources
+            .iter()
+            .flat_map(|s| s.factory.supported_fields())
+            .chain(manual.iter().map(|(k, _)| k.clone()))
+            .filter(|f| !excluded.contains(f))
+            .collect();
+        // `SamplePairExtractor`: the one sample as the tumor with no normal, or TUMOR/NORMAL names.
+        let samples = &header.samples;
+        let pairs: Vec<(String, String)> = if samples.len() == 1 {
+            vec![(samples[0].clone(), String::new())]
+        } else {
+            let tumors: Vec<&String> = samples
+                .iter()
+                .filter(|s| ["TUMOR", "CASE", "MET"].contains(&s.as_str()))
+                .collect();
+            let normals: Vec<&String> = samples
+                .iter()
+                .filter(|s| ["NORMAL", "CONTROL"].contains(&s.as_str()))
+                .collect();
+            tumors
+                .iter()
+                .flat_map(|t| normals.iter().map(move |n| ((*t).clone(), (*n).clone())))
+                .collect()
+        };
+        if format == "MAF" && pairs.len() > 1 {
+            return Err(Thrown {
+                failure: Failure::User,
+                exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                message: Some(format!(
+                    "Bad input: Input files with more than one tumor normal pair are currently not supported.  Found: {}",
+                    pairs.iter().map(|(t, n)| format!("TumorNormalPair{{tumor='{t}', normal='{n}'}}")).collect::<Vec<_>>().join("; ")
+                )),
+            });
+        }
+        let input_lines: Vec<String> = text
+            .lines()
+            .take_while(|line| line.starts_with("##"))
+            .map(|line| line[2..].to_string())
+            .collect();
+        let maf = MafOutput {
+            renderer: fe::MafRenderer::new(
+                &sources
+                    .iter()
+                    .flat_map(|s| s.factory.supported_fields())
+                    .collect::<Vec<_>>(),
+                &default_unaccounted,
+                &override_unaccounted,
+                &excluded,
+                &scalar(parser, "ref-version").unwrap_or_default(),
+            ),
+            input_lines,
+            info: info.clone(),
+            text: String::new(),
+        };
+        let reference =
+            WalkedReference::open(&argument(parser, "reference").expect("a required argument"))?;
+        let info_fields: Vec<String> = header
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                htsjdk_vcf::header::HeaderLine::Compound { key, id, .. } if key == "INFO" => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        Ok(FuncotatorRun {
+            sources,
+            reference,
+            info_fields,
+            remove_filtered: flag(parser, "remove-filtered-variants"),
+            pairs,
+            manual,
+            included,
+            info,
+            maf,
+        })
+    }
+
+    fn header(&self, parser: &Parser, header: &htsjdk_vcf::VcfHeader) -> htsjdk_vcf::VcfHeader {
+        funcotator_header(
+            &header.lines,
+            &header.samples,
+            default_tool_vcf_header_lines(parser, "Funcotator"),
+            &self.info,
+            &self.included,
+        )
+    }
+
+    /// The record as the sources see it and their funcotations, or `None` for one left out.
+    fn funcotations_of(
+        &self,
+        record: &htsjdk_vcf::variant::VariantContext,
+    ) -> Result<Option<(fe::Variant, fe::FuncotationMap)>, Thrown> {
+        if self.remove_filtered && record.filters.as_ref().is_some_and(|f| !f.is_empty()) {
+            return Ok(None);
         }
         let variant = fe::Variant {
             contig: record.contig.clone(),
@@ -1672,7 +1825,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
                 .collect(),
         };
         let mut all = Vec::new();
-        for source in &sources {
+        for source in &self.sources {
             let span = source
                 .factory
                 .query_span(fe::Span::new(variant.start, variant.end));
@@ -1680,17 +1833,17 @@ pub fn funcotator(parser: &Parser) -> Outcome {
             all.extend(
                 source
                     .factory
-                    .create_funcotations(&variant, &reference, &genes)
+                    .create_funcotations(&variant, &self.reference, &genes)
                     .map_err(engine_thrown)?,
             );
         }
-        let mut map = fe::FuncotationMap::from_gencode(&all);
+        let map = fe::FuncotationMap::from_gencode(all);
         // `createFuncotations(vc, inputMetadata, INPUT_VCF)`: every attribute must be declared.
         let undeclared: Vec<String> = record
             .attributes
             .iter()
             .map(|(k, _)| k.clone())
-            .filter(|k| !info_fields.contains(k))
+            .filter(|k| !self.info_fields.contains(k))
             .collect();
         if !undeclared.is_empty() {
             return Err(Thrown {
@@ -1702,7 +1855,42 @@ pub fn funcotator(parser: &Parser) -> Outcome {
                 )),
             });
         }
-        let input_fields: Vec<(String, String)> = info_fields
+        Ok(Some((variant, map)))
+    }
+
+    /// The record with its `FUNCOTATION`. The input's own fields are left out of a VCF's.
+    fn annotated(
+        &self,
+        mut record: htsjdk_vcf::variant::VariantContext,
+    ) -> Result<Option<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        let Some((variant, map)) = self.funcotations_of(&record)? else {
+            return Ok(None);
+        };
+        let existing = (record.attributes.iter())
+            .find(|(k, _)| k == "FUNCOTATION")
+            .and_then(|(_, v)| v.format());
+        let value = fe::vcf_funcotation(
+            &variant.alternates,
+            existing.as_deref(),
+            &map,
+            &self.manual,
+            &self.included,
+        );
+        record.attributes.retain(|(k, _)| k != "FUNCOTATION");
+        record.attributes.push((
+            "FUNCOTATION".to_string(),
+            htsjdk_vcf::variant::Value::Str(value),
+        ));
+        Ok(Some(record))
+    }
+
+    /// The record's MAF rows, whose funcotations are the sources' and then the input's own fields.
+    fn write_maf(&mut self, record: &htsjdk_vcf::variant::VariantContext) -> Result<(), Thrown> {
+        let Some((variant, mut map)) = self.funcotations_of(record)? else {
+            return Ok(());
+        };
+        let input_fields: Vec<(String, String)> = self
+            .info_fields
             .iter()
             .map(|field| {
                 let value = record
@@ -1729,49 +1917,9 @@ pub fn funcotator(parser: &Parser) -> Outcome {
                 .collect();
             map.add(&transcript, &list);
         }
-        if format == "MAF" {
-            let pair = pairs.first().map(|(t, n)| (t.as_str(), n.as_str()));
-            let counts = maf_count_fields(&variant.alternates, Some(record), pair)?;
-            maf.write(&variant.alternates, counts, &mut map);
-        } else {
-            let existing = record
-                .attributes
-                .iter()
-                .find(|(k, _)| k == "FUNCOTATION")
-                .and_then(|(_, v)| v.format());
-            let value = fe::vcf_funcotation(
-                &variant.alternates,
-                existing.as_deref(),
-                &map,
-                &manual,
-                &included,
-            );
-            let mut out = record.clone();
-            out.attributes.retain(|(k, _)| k != "FUNCOTATION");
-            out.attributes.push((
-                "FUNCOTATION".to_string(),
-                htsjdk_vcf::variant::Value::Str(value),
-            ));
-            written.push(out);
-        }
+        let pair = self.pairs.first().map(|(t, n)| (t.as_str(), n.as_str()));
+        let counts = maf_count_fields(&variant.alternates, Some(record), pair)?;
+        self.maf.write(&variant.alternates, counts, &mut map);
+        Ok(())
     }
-
-    if format == "MAF" {
-        let text = maf.close();
-        write_file(&output, text.as_bytes())?;
-    } else {
-        let mut header = funcotator_header(
-            &file.header.lines,
-            &file.header.samples,
-            default_tool_vcf_header_lines(parser, "Funcotator"),
-            &info,
-            &included,
-        );
-        let keep = variant_output_filter(parser, intervals.as_deref())?;
-        written.retain(|record| keep(record));
-        apply_sites_only(parser, &mut header, &mut written);
-        let rendered = write_vcf_honouring_lenient(parser, &header, &written)?;
-        write_variant_output(parser, &output, &rendered)?;
-    }
-    Ok(Some("true".to_string()))
 }
