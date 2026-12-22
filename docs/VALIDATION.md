@@ -31,19 +31,19 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | AnnotateIntervals | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 2269 probes (+54), 0/11 diverge | 4 | 0 | none | tests |
 | AnnotateVcfWithBamDepth | gatk-rs | oracle-backed | 54 suite | 0 suite | 23/23 (100.0%) | 2 | 2536 probes (+5), 0/11 diverge | 6 | 0 | none | tests |
 | AnnotateVcfWithExpectedAlleleFraction | gatk-rs | oracle-backed | 30 suite | 0 suite | 27/27 (100.0%) | 2 | 2568 probes (+0), 0/16 diverge | 6 | 0 | none | tests |
-| ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 21/21 (100.0%); t=3: 54/54 (100.0%) | 3 | 3129 probes (+8), 0/12 diverge | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
+| ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 20/20 (100.0%); t=3: 45/45 (100.0%) | 3 | 3129 probes (+8), 0/12 diverge | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | ApplyBQSRSpark | gatk-rs | oracle-backed | 8 | 3 | 24/24 (100.0%) | 2 | 3047 probes (+0), 0/11 diverge | 6 | 0 | none | tests |
-| ApplyVQSR | gatk-rs | oracle-backed | 395 suite | 0 suite | 23/23 (100.0%); t=3: 64/64 (100.0%) | 3 | 3061 probes (+7), 0/16 diverge | 9 | 0 | run_array:md5-of-compressed | tests, quarantine |
+| ApplyVQSR | gatk-rs | oracle-backed | 395 suite | 0 suite | 24/24 (100.0%); t=3: 65/65 (100.0%) | 3 | 3061 probes (+7), 0/16 diverge | 9 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | BQSRPipelineSpark | gatk-rs | oracle-backed | 8 | 3 | 22/22 (100.0%) | 2 | 3984 probes (+4), 0/15 diverge | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests |
 | BaitDesigner | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | BamIndexStats | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | BamToBfq | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| BaseRecalibrator | gatk-rs | oracle-backed | 12 suite | 0 suite | 19/19 (100.0%); t=3: 47/47 (100.0%) | 3 | 3799 probes (+2), 0/11 diverge | 8 | 0 | none | tests |
+| BaseRecalibrator | gatk-rs | oracle-backed | 12 suite | 0 suite | 19/19 (100.0%); t=3: 41/41 (100.0%) | 3 | 3799 probes (+2), 0/11 diverge | 8 | 0 | none | tests |
 | BaseRecalibratorSpark | gatk-rs | oracle-backed | 9 | 1 | 21/21 (100.0%) | 2 | 3891 probes (+4), 0/14 diverge | 8 | 0 | none | tests |
 | BedToIntervalList | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | BpmToNormalizationManifestCsv | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | BuildBamIndex | gatk-rs | oracle-backed | 16 suite | 0 suite | 18/18 (100.0%) | 2 | 872 probes (+13), 0/7 diverge | 7 | 0 | none | tests |
-| BwaAndMarkDuplicatesPipelineSpark | gatk-rs | oracle-backed | 30 | 12 | 17/17 (100.0%) | 2 | 497 probes (+0), 0/4 diverge | 5 | 0 | none | tests |
+| BwaAndMarkDuplicatesPipelineSpark | gatk-rs | oracle-backed | 30 | 12 | 19/19 (100.0%) | 2 | 497 probes (+0), 0/4 diverge | 5 | 0 | none | tests |
 | BwaMemIndexImageCreator | gatk-rs | oracle-backed | 37 suite | 0 suite | 15/15 (100.0%) | 2 | 1038 probes (+2), 0/8 diverge | 5 | 0 | none; limit [bwa-index-pointers](#bwa-index-pointers) | tests |
 | BwaSpark | gatk-rs | oracle-backed | 93 | 37 | 15/15 (100.0%) | 2 | 2205 probes (+2), 0/8 diverge | 6 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests |
 | CRAMIssue8768Detector | gatk-rs | oracle-backed | 54 suite | 0 suite | 11/11 (100.0%) | 2 | 1201 probes (+0), 0/7 diverge | 5 | 0 | none | tests |
@@ -104,13 +104,13 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CollectWgsMetricsWithNonZeroCoverage | picard-rs | oracle-backed | not vendored | not vendored | 23/23 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CombineGVCFs | gatk-rs | oracle-backed | 255 suite | 0 suite | 30/30 (100.0%) | 2 | 4324 probes (+4), 0/13 diverge | 11 | 0 | none | tests |
 | CombineGenotypingArrayVcfs | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| CombineSegmentBreakpoints | gatk-rs | oracle-backed | 12 suite | 0 suite | 28/28 (100.0%) | 2 | 2712 probes (+4), 0/14 diverge | 8 | 0 | none | tests |
+| CombineSegmentBreakpoints | gatk-rs | oracle-backed | 12 suite | 0 suite | 27/27 (100.0%) | 2 | 2712 probes (+4), 0/14 diverge | 8 | 0 | none | tests |
 | CompareBaseQualities | gatk-rs | oracle-backed | 31 suite | 0 suite | 11/11 (100.0%) | 2 | 1102 probes (+2), 0/4 diverge | 0 | 0 | none | tests |
 | CompareDuplicatesSpark | gatk-rs | oracle-backed | 48 | 6 | 21/21 (100.0%) | 2 | 2451 probes (+5), 0/15 diverge | 5 | 0 | none | tests |
 | CompareGtcFiles | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CompareIntervalLists | gatk-rs | oracle-backed | 14 suite | 0 suite | 7/7 (100.0%) | 2 | 1182 probes (+6), 0/6 diverge | 0 | 0 | none | tests |
 | CompareMetrics | picard-rs | oracle-backed | not vendored | not vendored | 32/32 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| CompareReferences | gatk-rs | oracle-backed | 34 suite | 0 suite | 21/21 (100.0%) | 2 | 2167 probes (+6), 0/14 diverge | 7 | 0 | none | tests |
+| CompareReferences | gatk-rs | oracle-backed | 34 suite | 0 suite | 24/24 (100.0%) | 2 | 2167 probes (+6), 0/14 diverge | 7 | 0 | none | tests |
 | CompareSAMs | picard-rs | oracle-backed | not vendored | not vendored | 11/11 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ComposeSTRTableFile | gatk-rs | oracle-backed | 12 suite | 0 suite | 23/23 (100.0%) | 2 | 2371 probes (+23), 0/15 diverge | 7 | 0 | none | tests |
 | Concordance | gatk-rs | oracle-backed | 84 suite | 0 suite | 16/16 (100.0%) | 2 | 2517 probes (+17), 0/7 diverge | 4 | 0 | none | tests |
@@ -176,7 +176,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | FlowPairHMMAlignReadsToHaplotypes | gatk-rs | oracle-backed | 16 suite | 0 suite | 38/38 (100.0%) | 2 | 2872 probes (+0), 0/13 diverge | 8 | 0 | none | tests |
 | FuncotateSegments | gatk-rs | oracle-backed | 11 suite | 0 suite | 25/25 (100.0%) | 2 | 6441 probes (+49), 0/18 diverge | 13 | 0 | run_array:start-time | tests, quarantine |
 | Funcotator | gatk-rs | oracle-backed | 15 suite | 0 suite | 32/32 (100.0%) | 2 | 6050 probes (+2), 0/19 diverge | 13 | 0 | run_array:md5-of-compressed, run_array:start-time | tests, quarantine |
-| FuncotatorDataSourceDownloader | gatk-rs | oracle-backed | 54 suite | 10 suite | 13/13 (100.0%) | 2 | 1287 probes (+0), 0/7 diverge | 2 | 0 | none | tests |
+| FuncotatorDataSourceDownloader | gatk-rs | oracle-backed | 54 suite | 10 suite | 18/18 (100.0%) | 2 | 1287 probes (+0), 0/7 diverge | 2 | 0 | none | tests |
 | GatherBQSRReports | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 1907 probes (+0), 0/3 diverge | 2 | 0 | none | tests |
 | GatherBamFiles | gatk-rs | oracle-backed | 28 suite | 0 suite | 11/11 (100.0%) | 2 | 871 probes (+13), 0/5 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | GatherNormalArtifactData | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1106 probes (+0), 0/3 diverge | 2 | 0 | none | tests |
@@ -240,12 +240,12 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | NonNFastaSize | picard-rs | oracle-backed | not vendored | not vendored | 7/7 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | NormalizeFasta | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | NuMTFilterTool | gatk-rs | oracle-backed | 35 suite | 0 suite | 26/26 (100.0%) | 2 | 2642 probes (+9), 0/15 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
-| ParallelCopyGCSDirectoryIntoHDFSSpark | gatk-rs | oracle-backed | 6 | 0 | 17/17 (100.0%) | 2 | 1505 probes (+5), 0/9 diverge | 3 | 0 | none | tests |
+| ParallelCopyGCSDirectoryIntoHDFSSpark | gatk-rs | oracle-backed | 6 | 0 | 15/15 (100.0%) | 2 | 1505 probes (+5), 0/9 diverge | 3 | 0 | none | tests |
 | PathSeqBuildKmers | gatk-rs | oracle-backed | 122 suite | 0 suite | 8/8 (100.0%) | 2 | 1256 probes (+17), 0/7 diverge | 2 | 1 | none | tests, held-out |
 | PathSeqBuildReferenceTaxonomy | gatk-rs | oracle-backed | 161 suite | 0 suite | 9/9 (100.0%) | 2 | 1296 probes (+7), 0/9 diverge | 6 | 0 | none | tests |
-| PathSeqBwaSpark | gatk-rs | oracle-backed | 92 | 32 | 23/23 (100.0%) | 2 | 1530 probes (+3), 0/8 diverge | 7 | 0 | none | tests |
+| PathSeqBwaSpark | gatk-rs | oracle-backed | 92 | 32 | 17/17 (100.0%) | 2 | 1530 probes (+3), 0/8 diverge | 7 | 0 | none | tests |
 | PathSeqFilterSpark | gatk-rs | oracle-backed | 188 | 109 | 22/22 (100.0%) | 2 | 2851 probes (+0), 0/13 diverge | 7 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
-| PathSeqPipelineSpark | gatk-rs | oracle-backed | 151 | 103 | 25/25 (100.0%) | 2 | 2839 probes (+2), 0/7 diverge | 7 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
+| PathSeqPipelineSpark | gatk-rs | oracle-backed | 151 | 103 | 21/21 (100.0%) | 2 | 2839 probes (+2), 0/7 diverge | 7 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | PathSeqScoreSpark | gatk-rs | oracle-backed | 110 | 56 | 18/18 (100.0%) | 2 | 2496 probes (+2), 0/9 diverge | 6 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | Pileup | gatk-rs | oracle-backed | 9 suite | 0 suite | 18/18 (100.0%) | 2 | 2702 probes (+8), 0/10 diverge | 4 | 0 | none | tests |
 | PileupSpark | gatk-rs | oracle-backed | 11 | 4 | 25/25 (100.0%) | 2 | 3013 probes (+4), 0/13 diverge | 6 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests |
@@ -281,7 +281,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | RevertSamSpark | gatk-rs | oracle-backed | 84 | 21 | 29/29 (100.0%) | 2 | 2677 probes (+44), 0/18 diverge | 5 | 0 | run_array:error-log-time, run_array:error-spark-task | tests, quarantine |
 | SVAnnotate | gatk-rs | oracle-backed | 15 suite | 0 suite | 22/22 (100.0%) | 2 | 3302 probes (+11), 0/11 diverge | 9 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | SVCluster | gatk-rs | oracle-backed | 257 suite | 0 suite | 24/24 (100.0%) | 2 | 4060 probes (+2), 0/14 diverge | 8 | 0 | run_array:md5-of-compressed | tests, quarantine |
-| SVConcordance | gatk-rs | oracle-backed | 10 suite | 0 suite | 41/41 (100.0%) | 2 | 3041 probes (+1), 0/9 diverge | 10 | 2 | none | tests, held-out |
+| SVConcordance | gatk-rs | oracle-backed | 10 suite | 0 suite | 23/23 (100.0%) | 2 | 3041 probes (+1), 0/9 diverge | 10 | 2 | run_array:md5-of-compressed | tests, held-out, quarantine |
 | SVStratify | gatk-rs | oracle-backed | 286 suite | 0 suite | 17/17 (100.0%) | 2 | 3093 probes (+0), 0/8 diverge | 11 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | SamFormatConverter | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | SamToFastq | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -321,7 +321,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | ValidateVariants | gatk-rs | oracle-backed | 25 suite | 0 suite | 35/35 (100.0%) | 2 | 2608 probes (+29), 0/16 diverge | 6 | 0 | none | tests |
 | VariantAnnotator | gatk-rs | oracle-backed | 13 suite | 0 suite | 131/131 (100.0%) | 2 | 5682 probes (+3), 0/37 diverge | 11 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | VariantEval | gatk-rs | oracle-backed | 258 suite | 0 suite | 83/83 (100.0%) | 2 | 4303 probes (+4), 0/35 diverge | 15 | 0 | none | tests |
-| VariantFiltration | gatk-rs | oracle-backed | 227 suite | 0 suite | 27/27 (100.0%); t=3: 74/74 (100.0%) | 3 | 2450 probes (+0), 0/11 diverge | 5 | 0 | none | tests |
+| VariantFiltration | gatk-rs | oracle-backed | 227 suite | 0 suite | 23/23 (100.0%); t=3: 71/71 (100.0%) | 3 | 2450 probes (+0), 0/11 diverge | 5 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | VariantRecalibrator | gatk-rs | oracle-backed | 285 suite | 0 suite | 27/27 (100.0%); t=3: 84/84 (100.0%) | 3 | 4323 probes (+0), 0/16 diverge | 8 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | VariantsToTable | gatk-rs | oracle-backed | 75 suite | 0 suite | 25/25 (100.0%) | 2 | 2513 probes (+11), 0/13 diverge | 4 | 0 | none | tests |
 | VcfFormatConverter | gatk-rs | oracle-backed | 13 suite | 0 suite | 31/31 (100.0%) | 2 | 884 probes (+13), 0/7 diverge | 8 | 0 | run_array:tribble-mtime | tests, quarantine |
