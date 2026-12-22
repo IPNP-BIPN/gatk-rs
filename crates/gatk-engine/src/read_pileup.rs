@@ -260,7 +260,7 @@ pub fn fix_pair_overlapping_qualities(
 pub fn pileup_from_reads<'a>(
     contig: &str,
     locus: i32,
-    reads: &'a [BamRecord],
+    reads: impl IntoIterator<Item = &'a BamRecord>,
     passes_vendor_quality_check: impl Fn(&BamRecord) -> bool,
     not_duplicate: impl Fn(&BamRecord) -> bool,
 ) -> ReadPileup<'a> {

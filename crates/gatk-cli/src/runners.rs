@@ -9194,24 +9194,6 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         ),
     };
 
-    // The reads of every `--input`, kept with the header they came from: the sample a read belongs
-    // to is its read group's, and the two names above pick which pileup a read lands in.
-    let resolved = resolve_read_filters(parser, "ValidateBasicSomaticShortMutations")?;
-    let mut reads: Vec<(String, htsjdk_bam::record::BamRecord)> = Vec::new();
-    for path in arguments(parser, "input") {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        let header = source.header().clone();
-        let filter = read_filter(parser, &resolved, &header)?;
-        for read in gatk_tools::read_walker::traverse(&source, &[], &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-        {
-            let sample = gatk_engine::read_pileup::sample_name(&read, &header).unwrap_or_default();
-            reads.push((sample, read));
-        }
-    }
-
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: "htsjdk.tribble.TribbleException",
@@ -9229,11 +9211,64 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         })
         .collect();
 
+    // The reads of every `--input`: the sample a read belongs to is its read group's, and the two
+    // names above pick which pileup a read lands in.
+    let resolved = resolve_read_filters(parser, "ValidateBasicSomaticShortMutations")?;
+    let unread = |error: gatk_engine::reads::ReadsError| Thrown::user(format!("{error:?}"));
+    let sites = gatk_engine::variant_source::traverse(&located, intervals.as_deref());
+    let mut spans: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
+    for site in &sites {
+        match spans.iter_mut().find(|span| span.contig == site.contig) {
+            Some(span) => {
+                span.start = span.start.min(site.start);
+                span.end = span.end.max(site.start);
+            }
+            None => spans.extend(gatk_engine::interval::SimpleInterval::new(
+                &site.contig,
+                site.start,
+                site.start,
+            )),
+        }
+    }
+    let mut sources = Vec::new();
+    for path in arguments(parser, "input") {
+        let path = std::path::Path::new(&path);
+        let mut source =
+            gatk_engine::reads::ReadsDataSource::open_unindexed(path).map_err(unread)?;
+        if let Some(index) = gatk_engine::reads::find_index(path) {
+            source.load_index(&index).map_err(unread)?;
+        }
+        let reached: Vec<_> = spans
+            .iter()
+            .filter(|span| {
+                source.has_index()
+                    && source
+                        .header()
+                        .sequences
+                        .iter()
+                        .any(|sequence| sequence.name == span.contig)
+            })
+            .cloned()
+            .collect();
+        let header = source.header().clone();
+        sources.push((source, header, reached));
+    }
+    let mut windows = Vec::new();
+    for (source, header, reached) in &sources {
+        let filter = std::rc::Rc::new(read_filter(parser, &resolved, header)?);
+        let window = crate::read_window::ReadWindow::new(source, move || {
+            let filter = std::rc::Rc::clone(&filter);
+            gatk_tools::read_walker::traverse_iter(source, reached, false, move |read| filter(read))
+                .map(|reads| Box::new(reads) as _)
+        });
+        windows.push((window, header));
+    }
+
     let mut table: Vec<gatk_engine::basic_somatic_short_mutation_validator::BasicValidationResult> =
         Vec::new();
     let mut summary = gatk_tools::concordance::Summary::default();
     let mut annotated: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for located in gatk_engine::variant_source::traverse(&located, intervals.as_deref()) {
+    for located in sites {
         let record = &file.records[located.index];
         let Some(genotype) = record
             .genotypes
@@ -9253,29 +9288,24 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
                 ad: genotype.ad.clone(),
                 filters: genotype.filters.clone(),
             };
-        // The pileup of one named sample at the record's START, which is the locus the validator
-        // counts at.
-        let pileup_of = |wanted: &str| -> Option<gatk_engine::read_pileup::ReadPileup<'_>> {
-            let elements: Vec<gatk_engine::pileup::PileupElement> = reads
-                .iter()
-                .filter(|(sample, _)| sample == wanted)
-                .filter_map(|(_, read)| {
-                    let offset = record.start as i32 - read.alignment_start;
-                    gatk_engine::pileup::PileupElement::for_read_and_offset(read, offset)
-                })
-                .collect();
-            if elements.is_empty() {
-                None
-            } else {
-                Some(gatk_engine::read_pileup::ReadPileup::new(
-                    &record.contig,
-                    record.start as i32,
-                    elements,
-                ))
+        // `new ReadPileup(variant, readsContext)` at the record's START, which is the locus the
+        // validator counts at, then `splitBySample(header, "__UNKNOWN__")`.
+        let locus = record.start as i32;
+        let (mut case, mut control) = (Vec::new(), Vec::new());
+        for (window, header) in &mut windows {
+            for read in window.over(&record.contig, locus).map_err(unread)? {
+                let sample = gatk_engine::read_pileup::sample_name(read, header);
+                let sample = sample.as_deref().unwrap_or("__UNKNOWN__");
+                if sample == options.validation_case_name {
+                    case.push(read);
+                }
+                if sample == options.validation_control_name {
+                    control.push(read);
+                }
             }
-        };
-        let case = pileup_of(&options.validation_case_name);
-        let control = pileup_of(&options.validation_control_name);
+        }
+        let case = pileup_of(&record.contig, locus, case);
+        let control = pileup_of(&record.contig, locus, control);
 
         let applied = validate::apply(
             &record.contig,
@@ -9410,6 +9440,22 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
     }
     // What `doWork` returns, which `handleResult` prints after `Tool returned:`.
     Ok(Some("SUCCESS".to_string()))
+}
+
+/// `new ReadPileup(loc, reads)`, or nothing where no read has a base at the locus.
+fn pileup_of<'a>(
+    contig: &str,
+    locus: i32,
+    reads: Vec<&'a htsjdk_bam::record::BamRecord>,
+) -> Option<gatk_engine::read_pileup::ReadPileup<'a>> {
+    let pileup = gatk_engine::read_pileup::pileup_from_reads(
+        contig,
+        locus,
+        reads,
+        |read| read.flags & 0x200 == 0,
+        |read| read.flags & 0x400 == 0,
+    );
+    (!pileup.is_empty()).then_some(pileup)
 }
 
 /// `PrintReadCounts.apply`: a depth-evidence or counts file rewritten for the CNV callers.
