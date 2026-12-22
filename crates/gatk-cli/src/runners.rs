@@ -31718,8 +31718,16 @@ pub fn bwa_mem_index_image_creator(parser: &Parser) -> Outcome {
     if !metadata.is_file() || metadata.len() == 0 {
         return Err(unreachable());
     }
-    let bytes = std::fs::read(&input).map_err(|_| unreachable())?;
-    if !tool::looks_like_fasta(&String::from_utf8_lossy(&bytes)) {
+    let mut fasta =
+        std::io::BufReader::new(std::fs::File::open(&input).map_err(|_| unreachable())?);
+    // The scan stops after 4092 characters, of four bytes at most.
+    use std::io::{Read, Write};
+    let mut start = Vec::new();
+    (&mut fasta)
+        .take(4 * 4092)
+        .read_to_end(&mut start)
+        .map_err(|_| unreachable())?;
+    if !tool::looks_like_fasta(&String::from_utf8_lossy(&start)) {
         return Err(Thrown::non_user(
             tool::INVALID_FILE_FORMAT,
             tool::invalid_format(&input),
@@ -31758,13 +31766,21 @@ pub fn bwa_mem_index_image_creator(parser: &Parser) -> Outcome {
         Err(error) => return Err(cannot_create(java_io_reason(&error))),
     }
 
-    let image = gatk_tools::bwa_index_image::build_image(&bytes).map_err(|_| {
-        Thrown::non_user(
+    use gatk_tools::bwa_index_image::{BuildError, Image};
+    let image = Image::build(start.as_slice().chain(fasta)).map_err(|error| match error {
+        BuildError::Unreadable(_) => unreachable(),
+        BuildError::AmbiguousBaseIsWhiteSpace => Thrown::non_user(
             PORT_FAILURE,
             "[bns_restore_core] Parse error reading the .amb file: an ambiguous base is white space",
-        )
+        ),
     })?;
-    std::fs::write(&output, image).map_err(|error| cannot_create(java_io_reason(&error)))?;
+    std::fs::File::create(&output)
+        .and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            image.write(&mut out)?;
+            out.flush()
+        })
+        .map_err(|error| cannot_create(java_io_reason(&error)))?;
     Ok(None)
 }
 
