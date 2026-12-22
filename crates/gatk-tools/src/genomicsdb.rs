@@ -2116,6 +2116,36 @@ fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
     })
 }
 
+/// [`zlib_deflate`] of a tile's column, or the answer a thread kept: the attributes no cell of a tile
+/// has give the bytes they gave for the tile before, and those always set together share their
+/// offsets.
+fn deflate_column(data: &[u8]) -> Vec<u8> {
+    /// More than a tile has columns.
+    const KEPT: usize = 64;
+    thread_local! {
+        /// Columns and their compressed bytes, the last used at the back.
+        static LAST: std::cell::RefCell<std::collections::VecDeque<(Vec<u8>, Vec<u8>)>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+    LAST.with_borrow_mut(|last| {
+        let column = match last.iter().position(|(raw, _)| raw == data) {
+            Some(at) => last.remove(at).expect("just found"),
+            None => {
+                let (mut raw, _) = (last.len() == KEPT)
+                    .then(|| last.pop_front())
+                    .flatten()
+                    .unwrap_or_default();
+                raw.clear();
+                raw.extend_from_slice(data);
+                (raw, zlib_deflate(data, 15))
+            }
+        };
+        let file = column.1.clone();
+        last.push_back(column);
+        file
+    })
+}
+
 /// A gzip stream (windowBits 15 + 16, the default level) deflated a megabyte at a time.
 struct Gzip {
     stream: Box<std::mem::MaybeUninit<libz_sys::z_stream>>,
@@ -2286,9 +2316,9 @@ impl Schema {
                     last = offset;
                     offset += bytes.len() as i64;
                 }
-                let var = (!data.is_empty()).then(|| zlib_deflate(&data, 15));
+                let var = (!data.is_empty()).then(|| deflate_column(&data));
                 columns.push(EncodedColumn {
-                    file: zlib_deflate(&offsets, 15),
+                    file: deflate_column(&offsets),
                     var: Some((data.len(), var)),
                 });
             } else {
@@ -2300,7 +2330,7 @@ impl Schema {
                     }
                 }
                 columns.push(EncodedColumn {
-                    file: zlib_deflate(&data, 15),
+                    file: deflate_column(&data),
                     var: None,
                 });
             }
@@ -2314,7 +2344,7 @@ impl Schema {
             (row, column) = (cell.row, cell.column);
         }
         columns.push(EncodedColumn {
-            file: zlib_deflate(&data, 15),
+            file: deflate_column(&data),
             var: None,
         });
         let rows = cells.iter().map(|cell| cell.row);
@@ -2590,6 +2620,23 @@ mod tests {
         }
         text.push_str("##contig=<ID=chr20,length=64444167>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n");
         text
+    }
+
+    /// Columns that come back soon, late or changed by a byte.
+    #[test]
+    fn a_kept_column_is_the_one_compressed() {
+        let column = |k: usize| vec![(k % 251) as u8; 100 + k % 90];
+        for k in (0..70).chain([69, 69, 3, 10, 10]).chain(0..70) {
+            assert_eq!(
+                deflate_column(&column(k)),
+                zlib_deflate(&column(k), 15),
+                "{k}"
+            );
+        }
+        let mut changed = column(69);
+        changed[99] ^= 1;
+        assert_eq!(deflate_column(&changed), zlib_deflate(&changed, 15));
+        assert_eq!(deflate_column(&[]), zlib_deflate(&[], 15));
     }
 
     /// A plain line's cell made from its text is the decoded record's cell; a line the plain path
