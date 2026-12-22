@@ -35,6 +35,7 @@ Reuses tools/conformance/run_suite.py (`--oracle-image`) and tools/coverage/run_
 """
 
 import argparse
+import itertools
 import json
 import os
 import re
@@ -56,6 +57,9 @@ UPSTREAM = {
     "picard": "https://github.com/broadinstitute/picard.git",
 }
 LABEL = "upstream-drift"
+# On a closed issue: the decision is written in it, and its keys stay known until the pins move.
+DECIDED = "drift-decided"
+PINS_MARK = "<!-- drift-pins: " + ",".join(f"{p}={v}" for p, v in PINS.items()) + " -->"
 
 
 def sh(cmd, cwd=None, env=None, check=True, capture=True):
@@ -80,11 +84,15 @@ def clone_dir(clones, project):
 
 
 def ensure_clones(clones):
-    """Full clones (blobs on demand) of the three upstreams, fetched to their default branch."""
+    """Full clones of the three upstreams, fetched to their default branch.
+
+    Not `--filter=blob:none`: each checkout then fetches its blobs, and GitHub answered 403 to a
+    night's worth of them, which the search read as commits that do not build.
+    """
     for project, url in UPSTREAM.items():
         path = clone_dir(clones, project)
         if not path.exists():
-            sh(["git", "clone", "--filter=blob:none", "--no-checkout", url, str(path)])
+            sh(["git", "clone", "--no-checkout", url, str(path)])
         git(path, "fetch", "--tags", "--force", "origin")
 
 
@@ -149,10 +157,10 @@ def build_component(clones, project, rev, cache):
     tree = checkout(clones, project, sha, Path(cache) / "trees")
     if project == "gatk":
         sh(["./gradlew", "--no-daemon", "-q", "localJar",
-            "-DversionOverride=4.7.0.0", "-Drelease=true"], cwd=tree, capture=False)
+            "-DversionOverride=4.7.0.0", "-Drelease=true"], cwd=tree)
         built = [p for p in (tree / "build/libs").glob("*-local.jar")]
     else:
-        sh(["./gradlew", "--no-daemon", "-q", "jar"], cwd=tree, capture=False)
+        sh(["./gradlew", "--no-daemon", "-q", "jar"], cwd=tree)
         built = [p for p in (tree / "build/libs").glob("*.jar")
                  if not re.search(r"-(sources|javadoc|tests)\.jar$", p.name)]
     if len(built) != 1:
@@ -222,8 +230,15 @@ def replay_suite(image, suite):
     kind = "harness" if re.search(r"\.java:\d+: error:|Exception in thread|could not build", text) \
         else "content"
     said = [line.strip() for line in text.splitlines()
-            if re.search(r"^FAIL|error:|Exception|first differ", line.strip())]
+            if re.search(r"^FAIL|error:|Exception|first diff|^(real|committed) *=", line.strip())]
     return kind, " / ".join(said)[:1500] or text[-1500:]
+
+
+def first_difference(base, head):
+    """The first line where two outcomes of an array row part, both sides."""
+    for a, b in itertools.zip_longest(base.split("\\n"), head.split("\\n"), fillvalue="(nothing)"):
+        if a != b:
+            return f"`{a[:200]}` became `{b[:200]}`"
 
 
 def array_corpus(image, tool, t, out):
@@ -256,13 +271,25 @@ def replay(image, suites, arrays, t=2, baseline=BASE_IMAGE):
             if rows:
                 found[f"array:{tool}"] = {
                     "kind": "content",
-                    "detail": "rows " + ", ".join(rows[:20]) + (" ..." if len(rows) > 20 else ""),
+                    "detail": "rows " + ", ".join(rows[:20]) + (" ..." if len(rows) > 20 else "")
+                    + f"; row {rows[0]}: "
+                    + first_difference(base[rows[0]].get("reference", ""),
+                                       head.get(rows[0], {}).get("reference", "")),
                     "rows": len(rows), "of": len(base),
                 }
     return found
 
 
 # --- bisect --------------------------------------------------------------------------------------
+
+class OutOfTime(Exception):
+    pass
+
+
+# What a refused or lost download says, from git, git-lfs, Gradle and Docker.
+NETWORK = re.compile(r"returned error: (403|429|5\d\d)|status code (403|429|5\d\d)|Could not (GET|HEAD)|"
+                     r"unable to access|Could not resolve host|[Tt]oo [Mm]any [Rr]equests|timed out")
+
 
 def diverges(clones, cache, seq, i, keys, t):
     """{key: bool} at state i, or None when that state does not build."""
@@ -271,7 +298,9 @@ def diverges(clones, cache, seq, i, keys, t):
     try:
         build_image(build_jar(clones, state, cache, Path(cache) / f"state-{i}.jar"), tag)
     except RuntimeError as error:
-        print(f"state {i} ({state_str(state)}) does not build: {str(error)[:300]}", flush=True)
+        if NETWORK.search(str(error)):
+            raise OutOfTime(f"state {i} ({state_str(state)}) could not be fetched: {str(error)[-300:]}")
+        print(f"state {i} ({state_str(state)}) does not build: {str(error)[-1500:]}", flush=True)
         return None
     plain = {k: k.removeprefix("heads:") for k in keys}
     suites = [v.split(":", 1)[1] for v in plain.values() if v.startswith("suite:")]
@@ -286,10 +315,6 @@ def signature(item):
         if re.search(r"Exception|Error\b|NoSuch", part) and not re.search(r"\.java:\d+: error:", part):
             return re.sub(r"\d+", "#", part)[:200]
     return None
-
-
-class OutOfTime(Exception):
-    pass
 
 
 def bisect(clones, cache, keys, t, details=None, budget=None):
@@ -318,7 +343,7 @@ def bisect(clones, cache, keys, t, details=None, budget=None):
         need = [k for k in todo if (i, k) not in memo]
         if need:
             if deadline is not None and time.monotonic() > deadline:
-                raise OutOfTime
+                raise OutOfTime("the budget is spent")
             answer = diverges(clones, cache, seq, i, need, t)
             for k in need:
                 memo[(i, k)] = None if answer is None else answer[k]
@@ -342,8 +367,8 @@ def bisect(clones, cache, keys, t, details=None, budget=None):
         result.update({k: {"verdict": "the good end does not build"} for k in keys if at_pins[k] is None})
         bounds = {k: list(span[k]) for k in keys if at_pins[k] is False}  # lo reproduces, hi diverges
         search(seq, bounds, at, result)
-    except OutOfTime:
-        print(f"out of time: {len(leads) - len(result)} search(es) left for the next run", flush=True)
+    except OutOfTime as why:
+        print(f"{why}: {len(leads) - len(result)} search(es) left for the next run", flush=True)
     for lead, members in leads.items():
         if lead in result:
             for k in members[1:]:
@@ -392,9 +417,15 @@ def gh(*args):
     return sh(["gh", *args]).stdout
 
 
-def open_issues(repo):
-    return json.loads(gh("issue", "list", "--repo", repo, "--label", LABEL, "--state", "open",
+def open_issues(repo, label=LABEL, state="open"):
+    return json.loads(gh("issue", "list", "--repo", repo, "--label", label, "--state", state,
                          "--limit", "500", "--json", "number,title,body"))
+
+
+def decided_keys(repo):
+    """The keys of the closed issues whose decision was taken at the present pins."""
+    return {key for issue in open_issues(repo, DECIDED, "closed") if PINS_MARK in (issue["body"] or "")
+            for key in marker_keys(issue["body"])}
 
 
 def marker_keys(body):
@@ -417,7 +448,7 @@ def issue_body(culprit, items, heads):
         lines += [f"Bisection gave no single commit: {culprit.get('verdict')}."]
     lines += ["", "| what diverges | kind | detail |", "|---|---|---|"]
     for key, item in sorted(items.items()):
-        detail = re.sub(r"\s+", " ", item.get("detail", ""))[:180].replace("|", "/")
+        detail = re.sub(r"\s+", " ", item.get("detail", ""))[:600].replace("|", "/").replace("`", "'")
         if item.get("via"):
             detail = f"same failure line as {item['via']}, not searched itself: {detail}"
         lines.append(f"| `{key}` | {item['kind']} | `{detail}` |")
@@ -429,8 +460,10 @@ def issue_body(culprit, items, heads):
         + culprit.get("state", "head")
         + " --out oracle.jar`, then `drift.py image` and `tools/conformance/run_suite.py "
         "--oracle-image <tag> --suites <id>`. A divergence here is a measurement of upstream, not a "
-        "failure of the port: decide whether the port follows, and record it.",
+        "failure of the port: decide whether the port follows, write it here, and close with the label "
+        f"`{DECIDED}`, which keeps these checks known until the pins move.",
         "",
+        PINS_MARK,
     ]
     lines += [f"<!-- drift-key: {k} -->" for k in sorted(items)]
     if culprit.get("sha"):
@@ -445,7 +478,7 @@ def report(repo, covered, results, bisected, heads, dry_run):
     dispatch with a few suites) never closes what it did not look at.
     """
     issues = [] if dry_run and not repo else open_issues(repo)
-    by_culprit, known = {}, {}
+    by_culprit, known = {}, {key: None for key in (decided_keys(repo) if repo else ())}
     for issue in issues:
         culprit = re.search(r"<!-- drift-culprit: (\w+) -->", issue["body"] or "")
         if culprit:
@@ -455,7 +488,7 @@ def report(repo, covered, results, bisected, heads, dry_run):
     groups = {}
     for key, item in results.items():
         if key in known:
-            continue  # already in an open issue, which stays as it is
+            continue  # in an open issue, which stays as it is, or decided
         verdict = bisected.get(key)
         if verdict is None:
             print(f"{key}: not bisected yet; searched on a later run, no issue", flush=True)
@@ -532,7 +565,7 @@ def main(argv):
     p.add_argument("--bisect")
     p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     p.add_argument("--dry-run", action="store_true")
-    p = sub.add_parser("known", help="print the keys open issues already hold")
+    p = sub.add_parser("known", help="print the keys open or decided issues hold")
     p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     args = ap.parse_args(argv)
     Path(args.cache).mkdir(parents=True, exist_ok=True)
@@ -587,9 +620,8 @@ def main(argv):
         heads = {p: head_of(args.clones, p) for p in ORDER} if Path(args.clones).exists() else {}
         report(args.repo, covered, results, bisected, heads, args.dry_run)
     elif args.command == "known":
-        for issue in open_issues(args.repo):
-            for key in sorted(marker_keys(issue["body"])):
-                print(key)
+        open_keys = {key for issue in open_issues(args.repo) for key in marker_keys(issue["body"])}
+        print("\n".join(sorted(open_keys | decided_keys(args.repo))))
     return 0
 
 

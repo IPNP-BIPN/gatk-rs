@@ -13,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import drift  # noqa: E402
 
+DIVERGES = drift.diverges    # the tests below replace it
 SEQ = [("gatk", f"g{i}", f"gatk commit {i}") for i in range(13)] + \
       [("htsjdk", f"h{i}", f"htsjdk commit {i}") for i in range(161)] + \
       [("picard", f"p{i}", f"picard commit {i}") for i in range(3)]
@@ -65,6 +66,19 @@ class Bisect(unittest.TestCase):
         drift.sequence, drift.diverges = (lambda clones: SEQ), diverges
         self.assertEqual(drift.bisect(None, None, ["suite:a"], 2, None, budget=-1), {})
 
+    def test_a_refused_download_is_not_a_commit_that_does_not_build(self):
+        real, drift.build_jar = drift.build_jar, None
+        self.addCleanup(setattr, drift, "build_jar", real)
+        for said, left in (("fatal: unable to access 'https://x/': The requested URL returned error: 403", True),
+                           ("X.java:3: error: cannot find symbol", False)):
+            def build_jar(*args, said=said):
+                raise RuntimeError(said)
+            drift.build_jar = build_jar
+            if left:
+                self.assertRaises(drift.OutOfTime, DIVERGES, "clones", "cache", SEQ, 1, ["suite:a"], 2)
+            else:
+                self.assertIsNone(DIVERGES("clones", "cache", SEQ, 1, ["suite:a"], 2))
+
     def test_a_flake_is_not_bisected(self):
         calls = []
 
@@ -105,9 +119,25 @@ class Overlay(unittest.TestCase):
                 self.assertNotIn("log4j2.xml", z.namelist())
 
 
+class Replay(unittest.TestCase):
+    def test_a_row_names_the_first_line_that_moved(self):
+        self.assertEqual(drift.first_difference("a\\nb\\nc", "a\\nB"), "`b` became `B`")
+        self.assertEqual(drift.first_difference("a", "a\\nb"), "`(nothing)` became `b`")
+
+
 class Report(unittest.TestCase):
+    def test_a_decided_key_opens_nothing_until_the_pins_move(self):
+        body = "<!-- drift-key: suite:a -->"
+        culprit = {"verdict": "culprit", "project": "gatk", "sha": "abc" * 10, "subject": "x"}
+        for closed, verbs in ((body + drift.PINS_MARK, []), (body + "<!-- drift-pins: gatk=4.6 -->", ["create"])):
+            drift.open_issues = lambda repo, label=None, state="open": \
+                [{"number": 9, "title": "", "body": closed}] if state == "closed" else []
+            actions = drift.report("o/r", {"suite:a"}, {"suite:a": {"kind": "content"}},
+                                   {"suite:a": culprit}, {}, dry_run=True)
+            self.assertEqual([a[0] for a in actions], verbs)
+
     def test_groups_by_culprit_and_closes_only_what_it_covered(self):
-        drift.open_issues = lambda repo: [
+        drift.open_issues = lambda repo, label=None, state="open": [] if state == "closed" else [
             {"number": 7, "title": "", "body": "<!-- drift-key: suite:old -->"},
             {"number": 8, "title": "", "body": "<!-- drift-key: suite:unreplayed -->"},
         ]

@@ -34,7 +34,14 @@ An issue names an upstream commit as a SHA and a subject in a code span. It neve
 a `#number`, so a nightly job never posts cross-references on another project's pull requests.
 
 A divergence measures upstream: it is not a failure of the port. When one appears, decide whether
-the port should follow, then record the decision in the issue.
+the port should follow, write the decision in the issue and close it with the label
+`drift-decided`. The checks it lists are then left alone until the pins move: the decision was
+taken at those pins, which the issue's body names.
+
+A download the network refuses is not a commit that does not build: the search stops there and
+goes on the next night. The clones are full ones for the same reason. With blobs fetched on demand,
+GitHub answered 403 in the middle of a night and 219 checks were reported as an "unbuildable
+range" (gatk-rs issue 1807).
 
 ## Locally
 
