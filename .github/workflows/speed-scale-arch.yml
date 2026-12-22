@@ -80,7 +80,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: IPNP-BIPN/picard-rs
-          ref: 2329bdc6eed68e17f9b894a21db11836e1652b4f
+          ref: fc1ee90b6e8b4286d4fc1c1eb7184ec6d349dd64
           path: picard-rs
 
       - name: picard-rs's MarkDuplicates, beside gatk-rs

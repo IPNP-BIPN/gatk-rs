@@ -114,7 +114,9 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
     source.timestamp = modified_millis(&input);
     // A `.gz` name read a line at a time, when nothing below would refuse it: the decoding and
     // the output name are checked on the way, and any refusal is left to the run below.
-    let level = index_tabix_level();
+    // A `.tbi` is deflated by flate2 whatever `--use-jdk-deflater` says: the deflater decides only
+    // the compressed bytes, not what the index holds.
+    let level = configured_level();
     if input.ends_with(".gz")
         && index_feature_file::index_kind(&input) == index_feature_file::IndexKind::Tabix
         && index_feature_file::check_output(&input, &name, &input).is_ok()
@@ -192,13 +194,12 @@ pub fn print_bgzf_block_information(parser: &Parser) -> Outcome {
     }
 }
 
-/// The level [`index_feature_file`] writes a `.tbi` at.
+/// The BGZF level of every file a run writes, unless a Picard tool is told its own.
 ///
-/// A `.tbi` is a BGZF file deflated by flate2 whatever `--use-jdk-deflater` says: the deflater
-/// decides only the compressed bytes, not what the index holds. The LEVEL is GATKConfig's, which
-/// is two rather than htsjdk's five: `Main` installs it as a system property before any tool runs,
-/// so every block-compressed file a real invocation writes uses it (#1032).
-fn index_tabix_level() -> u32 {
+/// It is GATKConfig's, which is two rather than htsjdk's five: `Main` installs it as a system
+/// property before any tool runs, so every block-compressed file a real invocation writes uses it
+/// (#1032).
+pub(crate) fn configured_level() -> u32 {
     gatk_tools::gatk_config::compression_level(
         std::env::var(gatk_tools::gatk_config::COMPRESSION_LEVEL)
             .ok()
@@ -2388,13 +2389,7 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
 /// on both (#1032).
 pub(crate) fn output_compression(parser: &Parser) -> (u32, htsjdk_bgzf::Deflater) {
     // A Picard tool's `COMPRESSION_LEVEL` and `USE_JDK_DEFLATER` are the same two settings.
-    let level = crate::picard::compression_level(parser).unwrap_or_else(|| {
-        gatk_tools::gatk_config::compression_level(
-            std::env::var(gatk_tools::gatk_config::COMPRESSION_LEVEL)
-                .ok()
-                .as_deref(),
-        )
-    });
+    let level = crate::picard::compression_level(parser).unwrap_or_else(configured_level);
     let deflater = if flag(parser, "use-jdk-deflater") || flag(parser, "USE_JDK_DEFLATER") {
         htsjdk_bgzf::Deflater::Jdk
     } else {

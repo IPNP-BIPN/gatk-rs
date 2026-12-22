@@ -115,7 +115,15 @@ pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
         status,
     };
     Some(
-        match std::process::Command::new(&program).args(args).status() {
+        match std::process::Command::new(&program)
+            .args(args)
+            // The level Picard's tools default to in GATK's JVM, where picard.jar's own is 5.
+            .env(
+                gatk_tools::gatk_config::COMPRESSION_LEVEL,
+                crate::runners::configured_level().to_string(),
+            )
+            .status()
+        {
             Ok(status) if status.success() => outcome(String::new(), 0),
             Ok(_) => outcome(
                 String::new(),

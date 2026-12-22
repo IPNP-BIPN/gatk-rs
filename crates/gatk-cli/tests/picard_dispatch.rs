@@ -2,8 +2,9 @@
 //! the port's own for the tools `picard::work` runs, picard-rs's binary for the rest.
 //!
 //! The list is `src/picard_tools.txt`, taken from the reference jar's `--list`; a bundled tool that
-//! ends in "this port does not carry yet" fails here. picard-rs itself is stood in for by shell
-//! scripts named after the tools, which record their arguments and exit with the status asked.
+//! ends in "this port does not carry yet" fails here. picard-rs itself is stood in for by scripts
+//! named after the tools, which record their arguments and the compression level they were given,
+//! and exit with the status asked. They are Perl's: a shell drops a variable with a dot in its name.
 
 #![cfg(unix)]
 
@@ -30,7 +31,9 @@ fn every_bundled_picard_tool_is_dispatched() {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho \"$@\" > \"{}/{name}.args\"\nexit ${{FAKE_STATUS:-0}}\n",
+                "#!/usr/bin/perl\nopen F, '>', '{}/{name}.args';\n\
+                 print F \"@ARGV $ENV{{'samjdk.compression_level'}}\";\n\
+                 exit($ENV{{FAKE_STATUS}} // 0);\n",
                 bin.display()
             ),
         )
@@ -47,7 +50,7 @@ fn every_bundled_picard_tool_is_dispatched() {
         let outcome = gatk_cli::run(&args(&[name, "--INPUT", "in.bam", "-O", "out.bam"]));
         assert_eq!(outcome.status, 0, "{name}: {}", outcome.stderr);
         let seen = std::fs::read_to_string(bin.join(format!("{name}.args"))).unwrap();
-        assert_eq!(seen.trim(), "--INPUT in.bam -O out.bam", "{name}");
+        assert_eq!(seen, "--INPUT in.bam -O out.bam 2", "{name}");
     }
 
     std::env::set_var("FAKE_STATUS", "1");
