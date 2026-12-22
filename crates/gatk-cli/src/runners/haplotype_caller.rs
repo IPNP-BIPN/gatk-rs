@@ -1135,7 +1135,13 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         // are held: the first, and the first longer than a shard.
         None if spark && source.has_index() => {
             let mut asked: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
-            super::for_each_prepared(&source, &prepare, |read| {
+            let reads = if has_user_intervals {
+                source.query_iter(&traversal)
+            } else {
+                source.records_all()
+            }
+            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            super::for_each_prepared(reads, &prepare, |read| {
                 let oversized = || {
                     !read.read_unmapped()
                         && read.alignment_end() - read.alignment_start + 1 > shard_size

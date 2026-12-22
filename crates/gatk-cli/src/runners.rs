@@ -471,20 +471,22 @@ fn prepare_reads(
     prepare: &PrepareRead<'_>,
 ) -> Result<Vec<BamRecord>, Thrown> {
     let mut kept = Vec::new();
-    for_each_prepared(source, prepare, |read| kept.push(read))?;
+    let reads = source
+        .records_all()
+        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    for_each_prepared(reads, prepare, |read| kept.push(read))?;
     Ok(kept)
 }
 
 /// [`prepare_reads`], each read handed to `keep` instead of held.
 fn for_each_prepared(
-    source: &ReadsDataSource,
+    reads: gatk_engine::reads::Records<'_>,
     prepare: &PrepareRead<'_>,
     mut keep: impl FnMut(BamRecord),
 ) -> Result<(), Thrown> {
-    let reads_error = |error: gatk_engine::reads::ReadsError| Thrown::user(format!("{error:?}"));
     let mut refused = None;
-    for read in source.records_all().map_err(reads_error)? {
-        let read = read.map_err(reads_error)?;
+    for read in reads {
+        let read = read.map_err(|error| Thrown::user(format!("{error:?}")))?;
         if refused.is_some() {
             continue;
         }
