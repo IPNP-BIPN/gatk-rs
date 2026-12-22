@@ -1801,9 +1801,7 @@ pub fn structural_variation_discovery_pipeline_spark(parser: &Parser) -> Outcome
         if variants_dir.ends_with('/') { "" } else { "/" }
     );
     let canonical = sv_canonical_chromosomes(argument(parser, "cross-contigs-to-ignore"), &header)?;
-    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference_path))
-        .map_err(|error| Thrown::user(error.message()))?;
-    let mut reference = SparkReference { fasta };
+    let mut reference = SparkReference::open(&reference_path)?;
 
     // `discoverVariantsFromChimeras`, whose order the links are used up in.
     let adjacencies = sv_discovery::adjacencies_of_contigs(&parsed, &header)
@@ -1997,9 +1995,7 @@ pub fn discover_variants_from_contig_alignments_sam_spark(parser: &Parser) -> Ou
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference_path))
-        .map_err(|error| Thrown::user(error.message()))?;
-    let mut reference = SparkReference { fasta };
+    let mut reference = SparkReference::open(&reference_path)?;
     let adjacencies = sv_discovery::adjacencies(&records, &header)
         .map_err(|message| evidence_task_failure(&message))?;
 
@@ -2179,9 +2175,7 @@ pub fn sv_discover_from_local_assembly_contig_alignments_spark(parser: &Parser) 
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference_path))
-        .map_err(|error| Thrown::user(error.message()))?;
-    let mut reference = SparkReference { fasta };
+    let mut reference = SparkReference::open(&reference_path)?;
     sv_assembly_interpretation(
         parser,
         tool,
@@ -2385,9 +2379,7 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference_path))
-        .map_err(|error| Thrown::user(error.message()))?;
-    let mut reference = SparkReference { fasta };
+    let mut reference = SparkReference::open(&reference_path)?;
     let in_task = |message: String| assembly_task_failure(parser, 32, &message);
 
     let complex = assembly::complex_calls_from_variants(variants).map_err(in_task)?;
@@ -2563,16 +2555,34 @@ fn load_cnv_calls(
     Ok(calls)
 }
 
-/// `ReferenceMultiSparkSource.getBases`.
-struct SparkReference {
-    fasta: htsjdk_bam::fasta_index::IndexedFasta<htsjdk_bam::fasta_index::PositionalFile>,
+/// `ReferenceMultiSparkSource`: a `.2bit` reference by its name, or a FASTA.
+enum SparkReference {
+    Fasta(htsjdk_bam::fasta_index::IndexedFasta<htsjdk_bam::fasta_index::PositionalFile>),
+    TwoBit(gatk_engine::two_bit::TwoBitReference),
+}
+
+impl SparkReference {
+    fn open(path: &str) -> Result<SparkReference, Thrown> {
+        let file = std::path::Path::new(path);
+        if path.ends_with(".2bit") {
+            return gatk_engine::two_bit::TwoBitReference::open(file)
+                .map(SparkReference::TwoBit)
+                .map_err(Thrown::user);
+        }
+        htsjdk_bam::fasta_index::IndexedFasta::open(file)
+            .map(SparkReference::Fasta)
+            .map_err(|error| Thrown::user(error.message()))
+    }
 }
 
 impl gatk_tools::sv_discovery::Reference for SparkReference {
     fn bases(&mut self, contig: &str, start: i32, end: i32) -> Result<Vec<u8>, String> {
-        self.fasta
-            .query(contig, i64::from(start), i64::from(end))
-            .map_err(|error| error.message())
+        match self {
+            SparkReference::Fasta(fasta) => fasta
+                .query(contig, i64::from(start), i64::from(end))
+                .map_err(|error| error.message()),
+            SparkReference::TwoBit(two_bit) => two_bit.query(contig, start, end),
+        }
     }
 }
 
