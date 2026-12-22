@@ -15,6 +15,7 @@ use gatk_corpus as corpus;
 use gatk_tools::print_sv_evidence::{
     check_types, run, sample_names, write, DepthEvidence, EvidenceFile, PrintError,
 };
+use gatk_tools::sv_evidence_text::MergeError;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -135,17 +136,15 @@ fn merging_the_same_sample_twice_is_refused() {
         .map(|name| parse(&input(&text, "same-sample-twice", name)))
         .collect();
     let error = run(&files, &walked(&files), &[]).expect_err("a refused run");
+    let MergeError::User(message) = error else {
+        panic!("{error:?}");
+    };
     assert_eq!(
-        error,
-        PrintError::MultipleSources {
-            sample: 1,
-            contig: "chr1".to_string(),
-            start: 1,
-            end: 100
-        }
+        message,
+        "Multiple sources for count of sample#1 at chr1:1-100"
     );
     assert_eq!(
-        format!("{}:{}", error.java_class(), error.message()),
+        format!("org.broadinstitute.hellbender.exceptions.UserException:{message}"),
         refusal(&text, "same-sample-twice")
     );
     // The file writes that same bin as `0 100`.
@@ -167,7 +166,8 @@ fn the_sample_list_is_alphabetical_not_file_order() {
             .collect::<Vec<String>>(),
         vec!["zulu", "alpha", "mike"]
     );
-    assert_eq!(sample_names(&[], &files), vec!["alpha", "mike", "zulu"]);
+    let headers: Vec<Vec<String>> = files.iter().map(|file| file.samples.clone()).collect();
+    assert_eq!(sample_names(&[], &headers), vec!["alpha", "mike", "zulu"]);
     assert!(merged(&text, "three-samples").starts_with("#Chr\tStart\tEnd\talpha\tmike\tzulu\n"));
 }
 

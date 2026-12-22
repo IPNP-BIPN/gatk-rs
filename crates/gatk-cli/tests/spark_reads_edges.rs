@@ -13,33 +13,49 @@ const BASES: &str = "ACGTTGCA";
 const SHORT: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n\
                      @RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n";
 
-/// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{bam}` and
-/// `{sam}` and `{vcf}` for one of that name, `{ref}` for a reference, `{sites}` and `{unindexed}` for
-/// no known site, with an index and without: the exit status, the standard error and the output,
-/// empty where there is none.
+/// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{bam}`, `{sam}`,
+/// `{cram}` and `{vcf}` for one of that name, `{ref}`, `{wide}` and `{turned}` for a reference of
+/// chr1, of chr1 and chr2, and of chr2 and chr1, `{sites}` and `{unindexed}` for no known site, with
+/// an index and without, and `{spoilt}` for one at chr2:5000 whose line the codec refuses: the exit
+/// status, the standard error and the output, empty where there is none.
 fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let dir = std::env::temp_dir().join(format!("gatk-cli-reads-{case}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let path = |name: &str| dir.join(name).to_string_lossy().to_string();
     let sites = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    let spoilt = format!("{sites}chr2\t5000\t.\tA\tC\t50\t.\t.\n");
     for (name, text) in [
         ("in.sam", sam),
-        ("ref.fasta", &format!(">chr1\n{}\n", BASES.repeat(75))),
-        ("ref.fasta.fai", "chr1\t600\t6\t600\t601\n"),
-        ("ref.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:600\n"),
         ("sites.vcf", sites),
+        ("spoilt.vcf", &spoilt),
     ] {
         std::fs::write(path(name), text).expect("an input");
     }
-    if args.contains(&"{sites}") {
-        let index = [
-            "IndexFeatureFile".to_string(),
-            "-I".into(),
-            path("sites.vcf"),
-        ];
-        assert_eq!(gatk_cli::run(&index).status, 0, "{case}");
+    for (name, contigs) in [
+        ("ref", &["chr1"][..]),
+        ("wide", &["chr1", "chr2"]),
+        ("turned", &["chr2", "chr1"]),
+    ] {
+        let (mut fasta, mut fai, mut dict) = <(String, String, String)>::default();
+        dict += "@HD\tVN:1.6\n";
+        for contig in contigs {
+            fasta += &format!(">{contig}\n");
+            fai += &format!("{contig}\t600\t{}\t600\t601\n", fasta.len());
+            fasta += &format!("{}\n", BASES.repeat(75));
+            dict += &format!("@SQ\tSN:{contig}\tLN:600\n");
+        }
+        for (extension, text) in [("fasta", fasta), ("fasta.fai", fai), ("dict", dict)] {
+            std::fs::write(path(&format!("{name}.{extension}")), text).expect("a reference");
+        }
     }
+    for (sites, name) in [("{sites}", "sites.vcf"), ("{spoilt}", "spoilt.vcf")] {
+        if args.contains(&sites) {
+            let index = ["IndexFeatureFile", "-I", &path(name)].map(String::from);
+            assert_eq!(gatk_cli::run(&index).status, 0, "{case}: the known sites");
+        }
+    }
+    std::fs::write(path("spoilt.vcf"), spoilt.replace("\t50\t", "\t5x\t")).expect("an input");
     let args: Vec<String> = args
         .iter()
         .map(|arg| match *arg {
@@ -47,9 +63,13 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
             "{out}" => path("out"),
             "{bam}" => path("out.bam"),
             "{sam}" => path("out.sam"),
-            "{ref}" => path("ref.fasta"),
-            "{sites}" | "{unindexed}" => path("sites.vcf"),
+            "{cram}" => path("out.cram"),
             "{vcf}" => path("out.vcf"),
+            "{ref}" => path("ref.fasta"),
+            "{wide}" => path("wide.fasta"),
+            "{turned}" => path("turned.fasta"),
+            "{sites}" | "{unindexed}" => path("sites.vcf"),
+            "{spoilt}" => path("spoilt.vcf"),
             arg => arg.to_string(),
         })
         .collect();
@@ -61,6 +81,9 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     };
     let output = std::fs::read_to_string(path("out"))
         .or_else(|_| std::fs::read_to_string(path("out.qualityYieldMetrics.txt")))
+        .or_else(|_| std::fs::read_to_string(path("out.insertSizeMetrics.txt")))
+        .or_else(|_| std::fs::read_to_string(path("out.sam")))
+        .or_else(|_| std::fs::read_to_string(path("out.vcf")))
         .or_else(|_| std::fs::read_to_string(path("out/g1.sam")))
         .or_else(|_| std::fs::read_to_string(path("out/part-00000")))
         .or_else(|_| bam())
@@ -68,9 +91,11 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let mut left = std::fs::read_dir(&dir).expect("the scratch directory");
     let partial = left.find(|entry| {
         let name = entry.as_ref().expect("an entry").file_name();
-        name.to_string_lossy().ends_with(".partial")
+        name.to_string_lossy().contains(".partial-")
     });
     assert!(partial.is_none(), "{case}: {partial:?}");
+    let part = dir.join("out").join("part-r-00000.bam");
+    assert!(outcome.status == 0 || !part.exists(), "{case}: a part");
     let _ = std::fs::remove_dir_all(&dir);
     (outcome.status, outcome.stderr, output)
 }
@@ -455,29 +480,468 @@ fn a_pileup_of_no_interval_is_empty() {
 }
 
 /// The shards of the Spark walkers are compared with the contig of each read, which an unmapped one
-/// does not have. Measured in the three tools.
+/// does not have, and `--shuffle` finds none for it. SAM text loses it to the intervals, which a
+/// caller always has.
 #[test]
 fn an_unmapped_read_stops_the_sharding() {
     let read = "b\t4\tchr1\t120\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
     let sam = matching(100, "10M", 10, "RG:Z:g1") + read;
-    let args = "-I {in} -R {ref} -O {out} --disable-tool-default-read-filters true";
-    for tool in [
-        "PileupSpark",
-        "CollectAllelicCountsSpark -L chr1:1-600",
-        "HaplotypeCallerSpark",
+    let inserted = read.replace("b\t4\tchr1\t120\t0\t*", "c\t0\tchr1\t120\t60\t10I");
+    let args = "-I {in} -R {ref} -O {vcf} --disable-tool-default-read-filters true";
+    let refusal =
+        "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+    for (tool, text) in [
+        ("PileupSpark", 3),
+        ("CollectAllelicCountsSpark -L chr1:1-600", 0),
+        ("HaplotypeCallerSpark", 0),
     ] {
         let args: Vec<_> = tool.split(' ').chain(args.split(' ')).collect();
         let (status, stderr, _) = run_bam("sharded", &sam, |_| {}, &args);
         assert_eq!(status, 3, "{tool}: {stderr}");
-        let refusal =
-            "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+        assert!(stderr.contains(refusal), "{tool}: {stderr}");
+        let shuffled = [&args[..], &["--shuffle", "true"]].concat();
+        let (status, stderr, _) = run_bam("sharded", &(sam.clone() + &inserted), |_| {}, &shuffled);
+        assert_eq!(status, 0, "{tool}: {stderr}");
+        let (status, stderr, _) = run("sharded", &sam, &args);
+        assert_eq!(status, text, "{tool}: {stderr}");
+    }
+}
+
+/// Disq reads every line of SAM text, and keeps the mapped reads that an interval overlaps and,
+/// under `unmapped`, the ones without a place. An index also gives the reads that its bins hold with
+/// no base on the reference.
+#[test]
+fn sam_text_is_read_whole_under_an_interval() {
+    let mapped = matching(100, "10M", 10, "RG:Z:g1");
+    let (header, read) = mapped.split_at(SHORT.len());
+    let as_read = |fields: &str| read.replace("a\t0\tchr1\t100\t60\t10M", fields);
+    let [placed, inserted, after] = [
+        "p\t4\tchr1\t100\t0\t*",
+        "i\t0\tchr1\t100\t60\t10I",
+        "o\t0\tchr1\t300\t60\t10M",
+    ]
+    .map(as_read);
+    let [early, late] = ["u\t4\t*\t0\t0\t*", "v\t4\t*\t0\t0\t*"].map(as_read);
+    let bam = format!("{header}{read}{placed}{inserted}{after}");
+    let text = format!("{header}{early}{read}{placed}{inserted}{after}{late}");
+    for (sam, intervals, expected) in [
+        (&text, &["-L", "chr1:95-105"][..], &["a"][..]),
+        (&text, &["-L", "unmapped"], &["u", "v"]),
+        (
+            &text,
+            &["-L", "chr1:95-105", "-L", "unmapped"],
+            &["u", "a", "v"],
+        ),
+        (&bam, &["-L", "chr1:95-105"], &["a", "p", "i"]),
+    ] {
+        let print = ["PrintReadsSpark", "-I", "{in}", "-O", "{sam}"];
+        let unfiltered = ["--disable-tool-default-read-filters", "true"];
+        let args = [&print[..], &unfiltered, intervals].concat();
+        let (status, stderr, printed) = if sam == &bam {
+            run_bam("scanned", sam, |_| {}, &args)
+        } else {
+            run("scanned", sam, &args)
+        };
+        assert_eq!(status, 0, "{intervals:?}: {stderr}");
+        let reads = printed.lines().filter(|line| !line.starts_with('@'));
+        let names: Vec<_> = reads.map(|line| &line[..1]).collect();
+        assert_eq!(names, expected, "{intervals:?}");
+    }
+}
+
+/// A header of chr1 and chr2 with a read of this length on each, or on chr1 alone.
+fn on_two_contigs(length: usize, chr2: bool) -> String {
+    let sam = matching(100, &format!("{length}M"), length, "RG:Z:g1");
+    let sam = sam.replace("@RG", "@SQ\tSN:chr2\tLN:600\n@RG");
+    let read = sam
+        .lines()
+        .last()
+        .expect("a read")
+        .replace("a\t0\tchr1", "b\t0\tchr2");
+    if chr2 {
+        sam + &read + "\n"
+    } else {
+        sam
+    }
+}
+
+/// Intervals and shards are the reference's, and a contig that the reads' header lacks, or that
+/// only it has, is met by a refusal of Disq's, of the sharder or of a task, or by none. SAM text is
+/// asked for no contig: it has no index.
+#[test]
+fn a_contig_one_side_lacks_is_refused_where_it_is_looked_up() {
+    let narrow = matching(100, "10M", 10, "RG:Z:g1");
+    let (one, both) = (on_two_contigs(10, false), on_two_contigs(10, true));
+    let unread = "Contig chr2 not present in reads sequence dictionary";
+    let unsharded = "Can't do comparison because Locatables' contigs not found in sequence \
+                     dictionary";
+    let unknown = "UserException$MissingContigInSequenceDictionary: Contig chr2 not present in \
+                   the sequence dictionary [chr1]";
+    let call = "HaplotypeCallerSpark -O {vcf}";
+    let pipeline = "ReadsPipelineSpark -O {vcf} --known-sites {sites}";
+    let recalibrate = "BaseRecalibratorSpark -O {out} --known-sites {sites}";
+    for (tool, more, sam, bam, expected, refusal) in [
+        (call, "-R {ref}", &both, true, 0, ""),
+        (call, "-R {wide}", &narrow, true, 3, unread),
+        (call, "-R {wide}", &narrow, false, 3, unsharded),
+        (call, "-R {wide} -XL chr2", &narrow, true, 0, ""),
+        (pipeline, "-R {ref}", &one, true, 0, ""),
+        (pipeline, "-R {ref}", &both, true, 3, unknown),
+        (pipeline, "-R {wide}", &narrow, true, 3, unsharded),
+        (pipeline, "-R {wide} -L chr2", &narrow, true, 3, unread),
+        (pipeline, "-R {wide} -XL chr2", &narrow, true, 0, ""),
+        (recalibrate, "-R {ref}", &both, true, 3, unknown),
+        (recalibrate, "-R {wide} -L chr2", &narrow, true, 3, unread),
+        (
+            "PrintReadsSpark -O {bam}",
+            "-R {wide} -L chr2",
+            &narrow,
+            true,
+            3,
+            unread,
+        ),
+        (
+            "PrintReadsSpark -O {bam}",
+            "-R {wide} -L chr2",
+            &narrow,
+            false,
+            0,
+            "",
+        ),
+        (
+            "PileupSpark -O {out}",
+            "-R {ref}",
+            &both,
+            true,
+            3,
+            unsharded,
+        ),
+        ("PileupSpark -O {out}", "-R {wide}", &narrow, true, 0, ""),
+        (
+            "CollectAllelicCountsSpark -O {out}",
+            "-R {wide} -L chr1:99-101 -L chr2:1-2",
+            &narrow,
+            false,
+            3,
+            unsharded,
+        ),
+    ] {
+        let args: Vec<_> = tool
+            .split(' ')
+            .chain(["-I", "{in}"])
+            .chain(more.split(' '))
+            .collect();
+        let (status, stderr, _) = if bam {
+            run_bam("contigs", sam, |_| {}, &args)
+        } else {
+            run("contigs", sam, &args)
+        };
+        assert_eq!(status, expected, "{args:?}: {stderr}");
+        assert!(stderr.contains(refusal), "{args:?}: {stderr}");
+    }
+}
+
+/// The sharder lets go of the shards before a read, in the reference's order, so where the reads
+/// come in another the contig that comes back to is lost. `--shuffle` loses none, and leaves the
+/// shards in the order of their hashes. The table of counts is sorted by the reads' own dictionary.
+#[test]
+fn reads_that_come_after_their_shards_are_lost() {
+    let pileup = "PileupSpark -I {in} -O {out} -R";
+    let counts = "CollectAllelicCountsSpark -I {in} -O {out} -L chr1:100-109 -L chr2:100-109 -R";
+    for (command, reference, covered) in [
+        (pileup, "{wide}", &["chr1", "chr2"][..]),
+        (pileup, "{turned}", &["chr1"]),
+        (pileup, "{turned} --shuffle", &["chr1", "chr2"]),
+        (counts, "{wide}", &["chr1", "chr2"]),
+        (counts, "{turned}", &["chr1"]),
+        (counts, "{turned} --shuffle", &["chr1", "chr2"]),
+    ] {
+        let args: Vec<_> = command.split(' ').chain(reference.split(' ')).collect();
+        let (status, stderr, output) = run_bam("turned", &on_two_contigs(10, true), |_| {}, &args);
+        assert_eq!(status, 0, "{args:?}: {stderr}");
+        let rows: Vec<Vec<_>> = (output.lines())
+            .filter(|line| line.starts_with("chr"))
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        let mut contigs: Vec<_> = rows.iter().map(|row| row[0]).collect();
+        contigs.dedup();
+        if command == counts {
+            assert_eq!(contigs, ["chr1", "chr2"], "{args:?}");
+        }
+        let mut seen: Vec<_> = (rows.iter())
+            .filter(|row| command == pileup || row[2..4] != ["0", "0"])
+            .map(|row| row[0])
+            .collect();
+        seen.sort_unstable();
+        let expected: Vec<_> = covered.iter().flat_map(|contig| [*contig; 10]).collect();
+        assert_eq!(seen, expected, "{args:?}: {output}");
+    }
+}
+
+/// The caller loses the same reads, and still writes the blocks of their contig, but for `--strict`,
+/// which goes over the reads' own contigs. The depth of a block is the median of its places', and
+/// here a contig is one block, so its read has to cover most of it.
+#[test]
+fn a_caller_goes_over_the_references_contigs() {
+    let args = "HaplotypeCallerSpark -I {in} -R {turned} -O {vcf} -ERC GVCF --strict";
+    for (strict, expected) in [
+        ("false", [("chr2", 0), ("chr1", 1)]),
+        ("true", [("chr1", 1), ("chr2", 1)]),
+    ] {
+        let args: Vec<_> = args.split(' ').chain([strict]).collect();
+        let (status, stderr, output) = run_bam("called", &on_two_contigs(400, true), |_| {}, &args);
+        assert_eq!(status, 0, "{strict}: {stderr}");
+        let mut depths: Vec<(&str, i32)> = Vec::new();
+        for line in output.lines().filter(|line| line.starts_with("chr")) {
+            let contig = line.split('\t').next().expect("a contig");
+            let depth = line.rsplit(':').nth(3).expect("GT:DP:GQ:MIN_DP:PL");
+            let depth = depth.parse().expect("a depth");
+            match depths.last_mut() {
+                Some((last, deepest)) if *last == contig => *deepest = (*deepest).max(depth),
+                _ => depths.push((contig, depth)),
+            }
+        }
+        assert_eq!(depths, expected, "{strict}: {output}");
+    }
+}
+
+/// A forward read's mate ends where the read's `MC` says, and where its insert size does without
+/// it: the pair at 4200 is FR and the one at 5200 RF, as two of `SparkWalkersDump`'s seven are.
+#[test]
+fn the_metrics_read_where_a_mate_ends_from_its_cigar() {
+    let mut sam = HEADER.to_string();
+    for (at, mate_cigar) in [(4200, "\tMC:Z:10M"), (5200, "")] {
+        let mate = at - 5;
+        let read = format!("ACGTACGTAC\tIIIIIIIIII\tRG:Z:g1{mate_cigar}");
+        sam += &format!("p{at}\t147\tchr1\t{mate}\t60\t10M\t=\t{at}\t15\t{read}\n");
+        sam += &format!("p{at}\t99\tchr1\t{at}\t60\t10M\t=\t{mate}\t-15\t{read}\n");
+    }
+    for tool in [
+        "CollectInsertSizeMetricsSpark -I {in} -O {out} -H unused.pdf",
+        "CollectMultipleMetricsSpark -I {in} -O {out} --collectors CollectInsertSizeMetrics",
+    ] {
+        let args: Vec<_> = tool.split(' ').collect();
+        let (status, stderr, output) = run("mate_end", &sam, &args);
+        assert_eq!(status, 0, "{tool}: {stderr}");
+        let each = output.contains("\t1\tFR\t") && output.contains("\t1\tRF\t");
+        assert!(each, "{tool}: {output}");
+    }
+}
+
+/// A record decoded for one of the `Fields` holds the tags they name, and nothing says of another
+/// that it was in the file: each tag that these modules read is named by one of them. That it is
+/// the one of the tool at hand is for that tool's own test.
+#[test]
+fn the_tags_the_spark_tools_read_are_named_by_their_fields() {
+    let runners = include_str!("../src/runners_spark.rs");
+    for module in [
+        include_str!("../../gatk-tools/src/mark_duplicates_spark.rs"),
+        include_str!("../../gatk-tools/src/read_metadata.rs"),
+        include_str!("../../gatk-tools/src/spark_metrics.rs"),
+    ] {
+        let code = module.split("#[cfg(test)]").next().expect("the code");
+        for read in code.split("Tag::new(b\"").skip(1) {
+            let tag = &read[..2];
+            let named = runners.contains(&format!("*b\"{tag}\""));
+            assert!(
+                named,
+                "{tag} is read, and no `Fields` of runners_spark.rs names it"
+            );
+        }
+    }
+}
+
+/// A known site whose line the codec refuses is met by the first read of its contig that is no
+/// further from it than a query reads: a thousand bases in the walker, a hundred thousand on Spark.
+/// Each file is asked in the order given, so one without an index is refused first or never.
+#[test]
+fn a_spoilt_known_site_is_met_by_a_read_that_asks_for_it() {
+    let spoilt = "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing";
+    let unindexed = "must support random access to enable queries by interval";
+    let walker = "BaseRecalibrator -O {out} --known-sites";
+    for (args, elsewhere, further) in [
+        (format!("{walker} {{spoilt}}"), None, None),
+        (
+            format!("{walker} {{spoilt}} --known-sites {{unindexed}}"),
+            Some((2, unindexed)),
+            Some((2, unindexed)),
+        ),
+        (
+            "BaseRecalibratorSpark -O {out} --known-sites {spoilt}".to_string(),
+            None,
+            Some((3, spoilt)),
+        ),
+        (
+            "ReadsPipelineSpark -O {vcf} --known-sites {spoilt}".to_string(),
+            None,
+            Some((3, spoilt)),
+        ),
+    ] {
+        for (chr2, refusal) in [(false, elsewhere), (true, further)] {
+            let args: Vec<_> = (args.split(' '))
+                .chain(["-I", "{in}", "-R", "{wide}"])
+                .collect();
+            let (status, stderr, output) = run("spoilt", &on_two_contigs(10, chr2), &args);
+            let (expected, message) = refusal.unwrap_or((0, ""));
+            assert_eq!(status, expected, "{args:?} {chr2}: {stderr}");
+            assert!(stderr.contains(message), "{args:?} {chr2}: {stderr}");
+            assert_eq!(output.is_empty(), status != 0, "{args:?} {chr2}: {output}");
+        }
+    }
+}
+
+/// The size of the shards is looked at as they are cut, the GQ bands and the name of the VCF as it
+/// is about to be written, once the pipeline has written its reads.
+#[test]
+fn what_no_shard_and_no_vcf_can_be_made_of_is_refused() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let name = "Path does not end in VCF extension, and format not specified.";
+    let size = "shardSize must be >= 1";
+    for (args, refusal, written) in [
+        ("HaplotypeCallerSpark -O {out}", name, false),
+        (
+            "HaplotypeCallerSpark -O {out} -ERC GVCF -GQB 20 -GQB 10",
+            "The list of GQ partitions is out of order. Previous value is 20 but the next is 10.",
+            false,
+        ),
+        (
+            "ReadsPipelineSpark -O {out} --known-sites {sites} --output-bam {bam}",
+            name,
+            true,
+        ),
+        (
+            "HaplotypeCallerSpark -O {vcf} --read-shard-size 0",
+            size,
+            false,
+        ),
+        (
+            "HaplotypeCallerSpark -O {vcf} --read-shard-padding -1",
+            "shardPadding must be >= 0",
+            false,
+        ),
+        ("PileupSpark -O {vcf} --read-shard-size 0", size, false),
+        (
+            "CollectAllelicCountsSpark -O {vcf} -L chr1 --read-shard-size 0",
+            size,
+            false,
+        ),
+    ] {
+        let args: Vec<_> = (args.split(' '))
+            .chain(["-I", "{in}", "-R", "{ref}"])
+            .collect();
+        let (status, stderr, output) = run("refused", &sam, &args);
+        assert_eq!(status, 3, "{args:?}: {stderr}");
+        let refusal = format!("java.lang.IllegalArgumentException: {refusal}");
+        assert!(stderr.contains(&refusal), "{args:?}: {stderr}");
+        assert_eq!(!output.is_empty(), written, "{args:?}: {output}");
+    }
+}
+
+/// CRAM 3.0 is refused by its number, before a read is asked for: the last of these is cut short.
+#[test]
+fn cram_3_0_is_refused_before_the_reads() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let (header, records) = htsjdk_bam::sam_file::read_sam(&sam).expect("the SAM text");
+    let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header).expect("a writer");
+    for _ in 0..5000 {
+        writer.write(&records[0]).expect("a record");
+    }
+    let bytes = writer.finish().expect("the BAM");
+    let bam = std::env::temp_dir().join(format!("gatk-cli-reads-cut-{}.bam", std::process::id()));
+    let bam = bam.to_string_lossy().to_string();
+    std::fs::write(&bam, &bytes[..bytes.len() * 6 / 10]).expect("the BAM file");
+    let refusal = "CRAM 3.0 output is not supported by GATK Spark tools.";
+    for tool in ["PrintReadsSpark", "SortSamSpark"] {
+        let args = [tool, "-I", &bam, "-R", "{ref}", "-O", "{cram}"];
+        let (status, stderr, _) = run("cut", &sam, &args);
+        assert_eq!(status, 3, "{tool}: {stderr}");
+        let version = ["--output-cram-version", "3.0"];
+        let (status, stderr, _) = run("cut", &sam, &[&args[..], &version].concat());
+        assert_eq!(status, 2, "{tool}: {stderr}");
         assert!(stderr.contains(refusal), "{tool}: {stderr}");
     }
-    // Among the lines of a SAM it overlaps no contig, and is not loaded.
-    let args = "HaplotypeCallerSpark -I {in} -R {ref} -O {vcf}";
-    let args = format!("{args} --disable-tool-default-read-filters true");
-    let (status, stderr, _) = run("lines", &sam, &args.split(' ').collect::<Vec<_>>());
-    assert_eq!(status, 0, "{stderr}");
+    let _ = std::fs::remove_file(&bam);
+}
+
+/// A write that sorts its reads to the header knows two orders, and refuses htsjdk's third before
+/// it asks for a read. The tools that write the reads as they come take any.
+#[test]
+fn a_sorted_write_refuses_the_duplicate_order() {
+    let coordinate = matching(100, "10M", 10, "RG:Z:g1");
+    let duplicate = coordinate.replace("SO:coordinate", "SO:duplicate");
+    let unsorted =
+        "USER ERROR has occurred: The sort order \"duplicate\" is not supported in Spark.";
+    let unwritten = "CRAM 3.0 output is not supported by GATK Spark tools.";
+    let recalibrate = "BQSRPipelineSpark -I {in} -R {ref} --known-sites {sites}";
+    let pipeline = "ReadsPipelineSpark -I {in} -R {ref} --known-sites {sites} -O {vcf}";
+    let compare = "CompareDuplicatesSpark -I {in} -I2 {in} -R {ref}";
+    let cram = "-O {cram} -O2 {bam} --output-cram-version 3.0";
+    for (command, more, sam, expected, refusal) in [
+        ("PrintReadsSpark -I {in}", "-O {bam}", &duplicate, 0, ""),
+        ("MarkDuplicatesSpark -I {in}", "-O {bam}", &duplicate, 0, ""),
+        ("SortSamSpark -I {in}", "-O {bam}", &duplicate, 0, ""),
+        (
+            "SortSamSpark -I {in}",
+            "-O {bam} -SO duplicate",
+            &duplicate,
+            1,
+            "Argument sort-order has a bad value: duplicate.",
+        ),
+        (
+            "RevertSamSpark -I {in}",
+            "-O {bam} -SO duplicate",
+            &duplicate,
+            0,
+            "",
+        ),
+        (recalibrate, "-O {bam}", &duplicate, 2, unsorted),
+        (
+            recalibrate,
+            "-O {out} --sharded-output true",
+            &duplicate,
+            2,
+            unsorted,
+        ),
+        (pipeline, "--read-shard-size 600", &duplicate, 0, ""),
+        (pipeline, "--output-bam {bam}", &duplicate, 2, unsorted),
+        (compare, "--verbosity INFO", &duplicate, 0, ""),
+        (compare, "-O {bam} -O2 {sam}", &duplicate, 2, unsorted),
+        (compare, cram, &duplicate, 2, unwritten),
+        (compare, cram, &coordinate, 2, unwritten),
+    ] {
+        let args: Vec<_> = command.split(' ').chain(more.split(' ')).collect();
+        let (status, stderr, _) = run_bam("duplicate", sam, |_| {}, &args);
+        assert_eq!(status, expected, "{args:?}: {stderr}");
+        assert!(stderr.contains(refusal), "{args:?}: {stderr}");
+    }
+}
+
+/// Each part of a sharded output is written by a writer that holds its reads to the header's order,
+/// as the writer of the parts of a single file does not.
+#[test]
+fn a_sharded_output_is_held_to_its_order() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let after = sam
+        .lines()
+        .last()
+        .expect("a read")
+        .replace("\t100\t", "\t200\t");
+    let refusal = "java.lang.IllegalArgumentException: Alignments added out of order in \
+                   SAMFileWriterImpl.addAlignment for null. Sort order is queryname. Offending \
+                   records are at [a] and [a]";
+    let revert = &["RevertSamSpark", "-I", "{in}", "-O"][..];
+    let sharded = &["{out}", "--sharded-output", "true"][..];
+    for (first, output, expected) in [
+        ("b", sharded, 3),
+        ("b", &["{bam}"][..], 0),
+        ("a", sharded, 0),
+    ] {
+        let sam = sam.replace("\na\t", &format!("\n{first}\t")) + &after + "\n";
+        let args = [revert, output].concat();
+        let (status, stderr, _) = run_bam("shards", &sam, |_| {}, &args);
+        assert_eq!(status, expected, "{first} {output:?}: {stderr}");
+        assert_eq!(stderr.contains(refusal), expected == 3, "{stderr}");
+    }
 }
 
 /// The writer of a single BAM asks for the references in order, for its index, and no more.
@@ -570,6 +1034,7 @@ fn a_read_without_qualities_is_refused_where_one_is_asked_for() {
         (status, stderr)
     };
     let written = &["-R", "{ref}", "-O", "{out}"][..];
+    let called = &["-R", "{ref}", "-O", "{vcf}"][..];
     let loci = &["-L", "chr1:1-600"][..];
     for (tool, more, refusal) in [
         ("PileupSpark", &[][..], first),
@@ -590,7 +1055,12 @@ fn a_read_without_qualities_is_refused_where_one_is_asked_for() {
         ("ClipReads", &["-QT", "10"], last),
     ] {
         for qualities in [&[][..], &[0xff, 30, 30, 30, 30, 30, 30, 30, 30, 30]] {
-            let (status, stderr) = run(&[&[tool][..], written, more].concat(), &sam, qualities);
+            let output = if tool.starts_with("HaplotypeCaller") {
+                called
+            } else {
+                written
+            };
+            let (status, stderr) = run(&[&[tool][..], output, more].concat(), &sam, qualities);
             assert_eq!(status, 3, "{tool} {qualities:?}: {stderr}");
             assert!(stderr.contains(refusal), "{tool} {qualities:?}: {stderr}");
         }
@@ -664,6 +1134,26 @@ fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
     assert_eq!(status, 0, "{stderr}");
 }
 
+/// A read with no base on the reference has no interval to ask the known sites for, and is refused
+/// for itself before their index is missed.
+#[test]
+fn a_read_without_an_interval_asks_for_no_known_site() {
+    let args = "BaseRecalibrator -I {in} -R {ref} --known-sites {unindexed} -O {out}";
+    let args: Vec<_> = args.split(' ').collect();
+    for (cigar, expected, refusal) in [
+        (
+            "10M",
+            2,
+            "must support random access to enable queries by interval",
+        ),
+        ("10S", 3, "cigar is completely soft-clipped"),
+    ] {
+        let (status, stderr, _) = run("no-site", &matching(9, cigar, 10, "RG:Z:g1"), &args);
+        assert_eq!(status, expected, "{cigar}: {stderr}");
+        assert!(stderr.contains(refusal), "{cigar}: {stderr}");
+    }
+}
+
 /// Known sites are queried, which takes their index. The Spark tools ask for it in a task, so its
 /// lack is no error of the user's, and with no read to query for it is not missed.
 #[test]
@@ -728,6 +1218,18 @@ fn a_negative_quality_is_not_counted_and_not_given_to_a_read() {
     assert_eq!(status, 0, "{stderr}");
     let row = quality_row(&table);
     assert_eq!((row[1], row[4]), ("30", "9"), "{row:?}");
+
+    // The base alignment quality looks every quality up, once a read has a mismatch.
+    let baq = "BaseRecalibrator -I {in} -R {ref} --known-sites {sites} -O {out} --enable-baq true";
+    let baq: Vec<_> = baq.split(' ').collect();
+    assert_eq!(run(&baq).0, 0);
+    let mismatched = sam.replace("\tACGTTGCAAC\t", "\tACTTTGNAAC\t");
+    assert_ne!(mismatched, sam);
+    let high = |read: &mut htsjdk_bam::record::BamRecord| read.base_qualities[6] = 200;
+    let (status, stderr, _) = run_bam("negative", &mismatched, high, &baq);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = "ArrayIndexOutOfBoundsException: Index -56 out of bounds for length 94";
+    assert!(stderr.contains(refusal), "{stderr}");
 
     for tool in ["CollectAllelicCounts", "CollectAllelicCountsSpark"] {
         let args = "-I {in} -R {ref} -O {out} -L chr1:13-14";
@@ -804,6 +1306,26 @@ fn a_quality_no_character_stands_for_is_not_written_as_text() {
         let (status, stderr, _) = run_bam("text", &sam, high, &args);
         assert_eq!(status, 3, "{tool}: {stderr}");
         assert!(stderr.contains(refusal), "{tool}: {stderr}");
+    }
+}
+
+/// A name of 255 characters, one more than a BAM record holds, is written as SAM text; a tool that
+/// has to shuffle its reads to sort them refuses it.
+#[test]
+fn a_name_too_long_for_a_record_is_not_shuffled() {
+    let refusal = "Value (256) to large to be written as ubyte.";
+    for (tool, length, expected) in [
+        ("PrintReadsSpark", 255, 0),
+        ("RevertSamSpark", 255, 0),
+        ("SortSamSpark", 254, 0),
+        ("SortSamSpark", 255, 3),
+        ("MarkDuplicatesSpark", 254, 0),
+        ("MarkDuplicatesSpark", 255, 3),
+    ] {
+        let sam = format!("{HEADER}{}\t0\t{READ}\n", "n".repeat(length));
+        let (status, stderr, _) = run("long", &sam, &[tool, "-I", "{in}", "-O", "{sam}"]);
+        assert_eq!(status, expected, "{tool} {length}: {stderr}");
+        assert_eq!(stderr.contains(refusal), expected == 3, "{tool}: {stderr}");
     }
 }
 
@@ -903,32 +1425,35 @@ fn a_reverted_read_is_not_written_with_the_tags_as_they_were_read() {
     }
 }
 
-/// An output that is a link stays one, and the file it leads to holds the reads. Not measured: Java
-/// opens the output by its name, and so writes through the link.
+/// An output that is a link is replaced by what a Spark tool writes, and the file it leads to is
+/// left alone, where a walker writes through the link, over whatever the file held.
 #[test]
-fn reads_are_written_through_a_link() {
+fn a_link_is_replaced_by_a_spark_tools_output() {
     let dir = std::env::temp_dir().join(format!("gatk-cli-links-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let sam = matching(9, "10M", 10, "RG:Z:g1");
-    for kind in ["sam", "bam", "cram"] {
+    for (tool, kind) in [
+        ("PrintReadsSpark", "sam"),
+        ("PrintReadsSpark", "bam"),
+        ("PrintReadsSpark", "cram"),
+        ("HaplotypeCallerSpark", "vcf"),
+        ("HaplotypeCallerSpark", "vcf.gz"),
+        ("HaplotypeCaller", "vcf"),
+        ("HaplotypeCaller", "vcf.gz"),
+    ] {
         let (file, link) = (dir.join(kind), dir.join(format!("link.{kind}")));
         std::fs::write(&file, "before").expect("a file");
+        let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&file, &link).expect("a link");
         let output = link.to_string_lossy();
-        let args = [
-            "PrintReadsSpark",
-            "-I",
-            "{in}",
-            "-R",
-            "{ref}",
-            "-O",
-            &output,
-        ];
-        let (status, stderr, _) = run("link", &sam, &args);
-        assert_eq!(status, 0, "{kind}: {stderr}");
-        assert!(link.is_symlink(), "{kind}");
-        let written = std::fs::read(&file).expect("the file");
-        assert_ne!(written, b"before", "{kind}");
+        let args = [tool, "-I", "{in}", "-R", "{ref}", "-O", &output];
+        let (status, stderr, _) = run_bam("link", &sam, |_| {}, &args);
+        assert_eq!(status, 0, "{tool} {kind}: {stderr}");
+        let spark = tool.ends_with("Spark");
+        assert_eq!(link.is_symlink(), !spark, "{tool} {kind}");
+        assert_ne!(std::fs::read(&link).expect("the output"), b"before");
+        let kept = std::fs::read(&file).expect("the file") == b"before";
+        assert_eq!(kept, spark, "{tool} {kind}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

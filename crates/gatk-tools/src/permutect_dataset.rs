@@ -571,7 +571,7 @@ fn read_vectors(
             let Some(haplotype) = best.allele.clone() else {
                 continue;
             };
-            for read in &evidence[best.evidence_index].reads {
+            for read in evidence[best.evidence_index].reads.iter() {
                 match best_haplotypes.iter_mut().find(|(r, _)| r == read) {
                     Some(entry) => entry.1 = haplotype.clone(),
                     None => best_haplotypes.push((read.clone(), haplotype.clone())),

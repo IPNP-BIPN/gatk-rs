@@ -360,7 +360,8 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         }
     }
     // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // FASTEST_AVAILABLE stays on the Java kernel.
+    // LOGLESS_CACHING is the Java-order kernel; FASTEST_AVAILABLE (the default) puts fgkl's ahead of
+    // it, for the same calls (`pairhmm_fgkl`).
     match scalar(parser, "pair-hmm-implementation").as_deref() {
         None
         | Some("LOGLESS_CACHING")
@@ -441,31 +442,25 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
     // reference over a genome (3 GB), and two, not one, because the clipper runs on the reads a
     // window ahead of the regions, so at a contig boundary the two ask for adjacent contigs.
     // A contig asked for again after eviction is read again: the same bases, so the same bytes.
-    let reference = std::cell::RefCell::new(reference);
-    let bases_of: std::cell::RefCell<Vec<(String, std::rc::Rc<Vec<u8>>)>> = Default::default();
-    let shared_bases = |contig: &str| -> Result<std::rc::Rc<Vec<u8>>, String> {
-        {
-            let mut kept = bases_of.borrow_mut();
-            if let Some(at) = kept.iter().position(|(name, _)| name == contig) {
-                let hit = kept.remove(at);
-                let bases = hit.1.clone();
-                kept.insert(0, hit);
-                return Ok(bases);
-            }
+    let kept_bases: Vec<(String, std::sync::Arc<Vec<u8>>)> = Vec::new();
+    let reference = std::sync::Mutex::new((reference, kept_bases));
+    let shared_bases = |contig: &str| -> Result<std::sync::Arc<Vec<u8>>, String> {
+        let (reference, kept) = &mut *reference.lock().expect("no reader panics");
+        if let Some(at) = kept.iter().position(|(name, _)| name == contig) {
+            kept[..=at].rotate_right(1);
+            return Ok(kept[0].1.clone());
         }
-        let mut reference = reference.borrow_mut();
         let length = reference
             .sequences()
             .iter()
             .find(|(name, _)| name == contig)
             .map(|(_, length)| *length as i32)
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
-        let bases = std::rc::Rc::new(
+        let bases = std::sync::Arc::new(
             reference
                 .query(contig, 1, length)
                 .map_err(|error| format!("{error:?}"))?,
         );
-        let mut kept = bases_of.borrow_mut();
         kept.insert(0, (contig.to_string(), bases.clone()));
         kept.truncate(2);
         Ok(bases)
@@ -496,25 +491,11 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             .map(Some)
             .map_err(|e| Thrown::non_user(PORT_FAILURE, e))
     };
-    // With an index each shard is queried, and a read the filters or the clipper refuse refuses
-    // when the traversal reaches it. The clipper can move a read's start past the next one's, and
+    // Each shard is queried, and a read the filters or the clipper refuse refuses when the
+    // traversal reaches it. The clipper can move a read's start past the next one's, and
     // a window needs the reads in order: with it the order is checked, and a shard it breaks is
     // walked again whole (`mutect2::call_variants`).
     let refused = std::cell::RefCell::new(None);
-    let (reads, queried) = super::assembly_region_reads(&source, &prepare)?;
-    let walker_reads = if queried {
-        let mut walker_reads = super::queried_reads(
-            &source,
-            &header,
-            &prepare,
-            &refused,
-            Some(gatk_engine::assembly_region_walker::WINDOW),
-        );
-        walker_reads.strict_order = clip_itr;
-        walker_reads
-    } else {
-        gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
-    };
 
     let region = AssemblyRegionArgs {
         min_assembly_region_size: number_or(parser, "min-assembly-region-size", 50),
@@ -619,7 +600,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             gap_continuation_penalty: number_or(parser, "pair-hmm-gap-continuation-penalty", 10)
                 as i8,
             log10_global_read_mismapping_rate: if mismapping < 0.0 {
-                -f64::MAX
+                f64::NEG_INFINITY
             } else {
                 mismapping / -10.0
             },
@@ -652,6 +633,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             dragstr_params: pair_hmm_dragstr.clone(),
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
             native_pair_hmm: native_pair_hmm(parser),
+            fgkl_pair_hmm: fgkl_pair_hmm(parser),
         },
         normal_samples: normal_samples.clone(),
         initial_log_odds: if emit_reference_confidence {
@@ -892,26 +874,50 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         None
     };
     apply_sites_only(parser, &mut vcf_header, &mut []);
+    // `createVCFWriter` indexes with `getBestAvailableSequenceDictionary()`: the master, then the
+    // reference, then the reads, not the output header's contig lines. Measured on the replay of
+    // Mutect2IntegrationTest, whose `.idx` lists every contig of the b37 reference.
+    let dictionary: Vec<(String, i32)> = master_dictionary(parser)?
+        .or(reference_dictionary(parser)?)
+        .unwrap_or_else(|| header.clone())
+        .sequences
+        .iter()
+        .map(|s| (s.name.clone(), s.length))
+        .collect();
     let mut calls = CallWriter {
         combiner,
         // `--max-variants-per-shard` splits the whole text.
-        sink: (stream && number_or(parser, "max-variants-per-shard", 0) <= 0)
-            .then(|| RecordSink::open(parser, &output, &vcf_header)),
+        sink: (stream && number_or(parser, "max-variants-per-shard", 0) <= 0).then(|| {
+            let mut sink = RecordSink::open(parser, &output, &vcf_header);
+            if let Some(out) = &mut sink.out {
+                out.index_by(dictionary.clone());
+            }
+            sink
+        }),
+        dictionary,
         held: Vec::new(),
         stopped: None,
     };
-    let called = m2::call_variants(
-        &walker_reads,
-        &header,
-        &traversal,
-        &arguments,
-        &resources,
-        &annotator,
-        &mut contig_bases,
-        &mut random,
-        assembly_variants.as_ref().map(|(_, queue)| queue),
-        &mut |region| calls.take(region),
-    );
+    let call = |reads: &gatk_engine::assembly_region_walker::WalkerReads<'_>| {
+        gatk_tools::in_order::write_behind(
+            |region| calls.take(region),
+            |emit| {
+                m2::call_variants(
+                    reads,
+                    &header,
+                    &traversal,
+                    &arguments,
+                    &resources,
+                    &annotator,
+                    &mut contig_bases,
+                    &mut random,
+                    assembly_variants.as_ref().map(|(_, queue)| queue),
+                    emit,
+                )
+            },
+        )
+    };
+    let called = super::walk_queried(parser, &source, &header, &prepare, &refused, clip_itr, call);
     // `--debug-assembly-variants-out`: an empty header, the queue, indexed on the fly.
     if let Some((path, queue)) = &assembly_variants {
         let empty = htsjdk_vcf::header::VcfHeader {
@@ -1017,6 +1023,8 @@ struct CallWriter<'h> {
     combiner: Option<gatk_tools::gvcf_blocks::SomaticBlockCombiner>,
     /// `None` when the output needs the calls whole: they go to `held`.
     sink: Option<RecordSink<'h>>,
+    /// What the output's `.idx` lists.
+    dictionary: Vec<(String, i32)>,
     held: Vec<htsjdk_vcf::variant::VariantContext>,
     /// Why nothing more is taken, reported once the traversal is over.
     stopped: Option<Thrown>,
@@ -1066,13 +1074,13 @@ impl CallWriter<'_> {
         }
         apply_sites_only(parser, &mut header.clone(), &mut self.held);
         let text = write_vcf_honouring_lenient(parser, header, &self.held)?;
-        write_variant_output(parser, output, &text)
+        super::write_variant_output_indexed_by(parser, output, &text, Some(self.dictionary))
     }
 }
 
 /// Whether a read overlaps a shard's padded intervals, which is all `ReadShard`'s query hands the
 /// walker. A read none of them reaches is never seen, filtered or clipped by the reference, and
-/// holding it held the whole BAM, which `traverse_with_pileups` then scanned once per shard. A
+/// holding it held the whole BAM, which the traversal then scanned once per shard. A
 /// padding `validate()` will refuse keeps every read, as before.
 fn shard_reach(
     traversal: &[gatk_engine::interval::SimpleInterval],
@@ -1146,8 +1154,10 @@ fn resource(
     traversal: &[gatk_engine::interval::SimpleInterval],
     near: bool,
 ) -> Result<m2::Resource, Thrown> {
-    if let Some(indexed) = near.then(|| IndexedResource::open(path)).flatten() {
-        return Ok(m2::Resource::near(Box::new(indexed)));
+    // Opened twice: once for the loci's activity, once for the regions called behind them.
+    let indexed = || near.then(|| IndexedResource::open(path)).flatten();
+    if let (Some(first), Some(second)) = (indexed(), indexed()) {
+        return Ok(m2::Resource::near([Box::new(first), Box::new(second)]));
     }
     Ok(m2::Resource::held(match resource_near(path, traversal) {
         Some(records) => records,
@@ -1304,20 +1314,8 @@ fn line_span(line: &[u8]) -> Option<(&[u8], i32, i32)> {
     Some((contig, start, end))
 }
 
-/// A feature input the engine queries, read whole: a path that is not there is refused as
-/// `GATKTool` refuses it, by its URI.
+/// A feature input the engine queries, read whole.
 fn resource_records(path: &str) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
-    if std::fs::metadata(path).is_err() {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception:
-                "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
-            message: Some(format!(
-                "Couldn't read file file://{}. Error was: It doesn't exist.",
-                java_absolute_path(path)
-            )),
-        });
-    }
     Ok(feature_variants(path)?.0)
 }
 
@@ -1371,6 +1369,14 @@ fn permutect_datasets(
             .map(|s| s.name)
             .collect(),
     }))
+}
+
+/// fgkl's kernel: `FASTEST_AVAILABLE`, the default.
+fn fgkl_pair_hmm(parser: &Parser) -> bool {
+    matches!(
+        scalar(parser, "pair-hmm-implementation").as_deref(),
+        None | Some("FASTEST_AVAILABLE")
+    )
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.

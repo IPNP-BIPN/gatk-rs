@@ -22,6 +22,7 @@
 //! which is why [`report`] takes the name and [`Refusal`] takes the path.
 
 use gatk_engine::bgzf::EOF_BLOCK as EMPTY_GZIP_BLOCK;
+use std::io::{self, BufRead, Write};
 
 /// `BlockCompressedStreamConstants.BLOCK_HEADER_LENGTH` and `MAX_COMPRESSED_BLOCK_SIZE`, which the
 /// tool's own parser reads blocks by (SAM spec 4.1).
@@ -29,13 +30,11 @@ const BLOCK_HEADER_LENGTH: usize = 18;
 const MAX_COMPRESSED_BLOCK_SIZE: usize = 1 << 16;
 
 /// One block, as the tool's own parser reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Block {
-    pub offset: u64,
+struct Block {
     /// The framed length, `BSIZE + 1`.
-    pub compressed_size: usize,
+    compressed_size: usize,
     /// The `ISIZE` trailer, which a terminator block leaves at 0.
-    pub uncompressed_size: i32,
+    uncompressed_size: i32,
 }
 
 /// What the run refuses, all of them `UserException.CouldNotReadInputFile`.
@@ -108,171 +107,124 @@ pub fn is_block_compressed(file: &[u8]) -> bool {
     false
 }
 
-/// `processNextBlock` run to exhaustion: every block's frame, or the refusal the walk earned.
-pub fn blocks(file: &[u8], path: &str) -> Result<Vec<Block>, Refusal> {
-    let mut blocks = Vec::new();
-    let mut offset = 0usize;
-    while offset < file.len() {
-        let available = file.len() - offset;
-        if available < BLOCK_HEADER_LENGTH {
-            // `readBytes` returned something short of a header, which is not EOF.
-            return Err(Refusal::IncorrectHeaderSize {
-                path: path.to_string(),
-            });
+/// `readBytes`: `into` filled as far as the file goes, and how far that was.
+fn read_up_to(file: &mut dyn BufRead, into: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < into.len() {
+        match file.read(&mut into[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
-        let block_length = u16::from_le_bytes([file[offset + 16], file[offset + 17]]) as usize + 1;
-        if !(BLOCK_HEADER_LENGTH..=MAX_COMPRESSED_BLOCK_SIZE).contains(&block_length) {
-            return Err(Refusal::UnexpectedBlockLength {
-                length: block_length,
-                path: path.to_string(),
-            });
-        }
-        if available < block_length {
-            return Err(Refusal::PrematureEndOfFile {
-                path: path.to_string(),
-            });
-        }
-        let trailer = offset + block_length - 4;
-        let uncompressed_size = i32::from_le_bytes([
-            file[trailer],
-            file[trailer + 1],
-            file[trailer + 2],
-            file[trailer + 3],
-        ]);
-        blocks.push(Block {
-            offset: offset as u64,
-            compressed_size: block_length,
-            uncompressed_size,
-        });
-        offset += block_length;
     }
-    Ok(blocks)
+    Ok(filled)
 }
 
-/// `doWork()`: the whole report, given the file's own name as the first line quotes it.
-pub fn report(file: &[u8], file_name: &str, path: &str) -> (String, Option<Refusal>) {
-    let mut text = format!("BGZF block information for file: {file_name}\n\n");
+/// `processNextBlock`: the next block's frame, `None` at the end of the file, or the refusal the
+/// walk earned. `block` is room for one.
+fn next_block(
+    file: &mut dyn BufRead,
+    path: &str,
+    block: &mut [u8; MAX_COMPRESSED_BLOCK_SIZE],
+) -> io::Result<Result<Option<Block>, Refusal>> {
+    let path = || path.to_string();
+    match read_up_to(file, &mut block[..BLOCK_HEADER_LENGTH])? {
+        0 => return Ok(Ok(None)),
+        BLOCK_HEADER_LENGTH => {}
+        // Something short of a header, which is not EOF.
+        _ => return Ok(Err(Refusal::IncorrectHeaderSize { path: path() })),
+    }
+    let length = u16::from_le_bytes([block[16], block[17]]) as usize + 1;
+    if length < BLOCK_HEADER_LENGTH {
+        return Ok(Err(Refusal::UnexpectedBlockLength {
+            length,
+            path: path(),
+        }));
+    }
+    let body = &mut block[BLOCK_HEADER_LENGTH..length];
+    if read_up_to(file, body)? < body.len() {
+        return Ok(Err(Refusal::PrematureEndOfFile { path: path() }));
+    }
+    let trailer = block[..length].last_chunk().expect("a header's length");
+    Ok(Ok(Some(Block {
+        compressed_size: length,
+        uncompressed_size: i32::from_le_bytes(*trailer),
+    })))
+}
+
+/// `doWork()`: the whole report, written as the blocks are read, given the file's own name as the
+/// first line quotes it. A refusal comes after the blocks already printed, and those stay.
+pub fn report(
+    file: &mut dyn BufRead,
+    file_name: &str,
+    path: &str,
+    out: &mut dyn Write,
+) -> io::Result<Option<Refusal>> {
+    writeln!(out, "BGZF block information for file: {file_name}\n")?;
     // `doWork` asks `BlockCompressedInputStream.isValidFile` BEFORE it walks anything, so a file
     // that is not block compressed is refused for what it is rather than for how its first bytes
     // frame: a long plain file has enough bytes for a header and frames as a premature end, which
     // is the refusal the walk earns and not the one the tool gives.
-    //
-    // The check was in this module and nothing called it: the suite asked it directly and the
-    // walk did not, so the two disagreed the moment a caller ran the tool rather than the suite.
-    // A covering array run against the binary is what found that.
-    if !is_block_compressed(file) {
-        return (
-            text,
-            Some(Refusal::NotBlockCompressed {
-                path: path.to_string(),
-            }),
-        );
+    if !is_block_compressed(file.fill_buf()?) {
+        return Ok(Some(Refusal::NotBlockCompressed {
+            path: path.to_string(),
+        }));
     }
-    let (found, refusal) = match blocks(file, path) {
-        Ok(found) => (found, None),
-        // The refusal comes after the blocks already printed, and those stay on disk.
-        Err(refusal) => (blocks_before_failure(file), Some(refusal)),
-    };
 
-    let mut premature: Vec<usize> = Vec::new();
-    let mut previous: Option<Block> = None;
-    for (index, block) in found.iter().enumerate() {
-        let number = index + 1;
+    let mut room = Box::new([0u8; MAX_COMPRESSED_BLOCK_SIZE]);
+    let mut premature: Vec<String> = Vec::new();
+    let mut last_was_empty = false;
+    let mut number = 0;
+    let mut offset = 0;
+    loop {
+        let block = match next_block(file, path, &mut room)? {
+            Ok(Some(block)) => block,
+            Ok(None) => break,
+            // A run that failed mid-file never reaches the banners: the exception leaves doWork.
+            Err(refusal) => return Ok(Some(refusal)),
+        };
         // The check runs while printing the block AFTER the terminator, and names that one's
         // predecessor.
-        if let Some(previous) = previous {
-            if previous.uncompressed_size == 0 {
-                premature.push(number - 1);
-                text.push_str("*******************************************************\n");
-                text.push_str("ERROR: Premature BGZF 0-byte terminator block was found\n");
-                text.push_str(&format!("at block number: {}\n", number - 1));
-                text.push_str("*******************************************************\n");
-                text.push('\n');
-            }
+        if last_was_empty {
+            premature.push(number.to_string());
+            out.write_all(b"*******************************************************\n")?;
+            out.write_all(b"ERROR: Premature BGZF 0-byte terminator block was found\n")?;
+            writeln!(out, "at block number: {number}")?;
+            out.write_all(b"*******************************************************\n\n")?;
         }
-        text.push_str(&format!(
-            "Block #{number} at file offset {}\n",
-            block.offset
-        ));
-        text.push_str(&format!("\t- compressed size: {}\n", block.compressed_size));
-        text.push_str(&format!(
-            "\t- uncompressed size: {}\n",
-            block.uncompressed_size
-        ));
-        text.push('\n');
-        previous = Some(*block);
+        number += 1;
+        writeln!(out, "Block #{number} at file offset {offset}")?;
+        writeln!(out, "\t- compressed size: {}", block.compressed_size)?;
+        writeln!(out, "\t- uncompressed size: {}\n", block.uncompressed_size)?;
+        last_was_empty = block.uncompressed_size == 0;
+        offset += block.compressed_size as u64;
     }
 
-    // A run that failed mid-file never reaches the banners: the exception leaves doWork.
-    if refusal.is_some() {
-        return (text, refusal);
+    if last_was_empty {
+        let stars = "*".repeat(75);
+        writeln!(
+            out,
+            "{stars}\nFinal BGZF 0-byte terminator block FOUND as expected at block number \
+             {number}\n{stars}\n"
+        )?;
+    } else {
+        let stars = "*".repeat(54);
+        writeln!(
+            out,
+            "{stars}\nERROR: Final BGZF 0-byte terminator block was MISSING!\n{stars}\n"
+        )?;
     }
-
-    match previous {
-        Some(block) if block.uncompressed_size == 0 => {
-            text.push_str(
-                "***************************************************************************\n",
-            );
-            text.push_str(&format!(
-                "Final BGZF 0-byte terminator block FOUND as expected at block number {}\n",
-                found.len()
-            ));
-            text.push_str(
-                "***************************************************************************\n",
-            );
-            text.push('\n');
-        }
-        _ => {
-            text.push_str("******************************************************\n");
-            text.push_str("ERROR: Final BGZF 0-byte terminator block was MISSING!\n");
-            text.push_str("******************************************************\n");
-            text.push('\n');
-        }
-    }
-
     if !premature.is_empty() {
-        text.push_str("***********************************************************\n");
-        text.push_str("ERROR: Premature BGZF 0-byte terminator block(s) were found\n");
-        text.push_str(&format!(
-            "at block number(s): {}\n",
-            premature
-                .iter()
-                .map(|number| number.to_string())
-                .collect::<Vec<String>>()
-                .join(",")
-        ));
-        text.push_str("***********************************************************\n");
-        text.push('\n');
+        let stars = "*".repeat(59);
+        writeln!(
+            out,
+            "{stars}\nERROR: Premature BGZF 0-byte terminator block(s) were found\n\
+             at block number(s): {}\n{stars}\n",
+            premature.join(",")
+        )?;
     }
-
-    (text, refusal)
-}
-
-/// The blocks the walk managed to print before it ran out of file.
-fn blocks_before_failure(file: &[u8]) -> Vec<Block> {
-    let mut blocks = Vec::new();
-    let mut offset = 0usize;
-    while offset + BLOCK_HEADER_LENGTH <= file.len() {
-        let block_length = u16::from_le_bytes([file[offset + 16], file[offset + 17]]) as usize + 1;
-        if !(BLOCK_HEADER_LENGTH..=MAX_COMPRESSED_BLOCK_SIZE).contains(&block_length)
-            || offset + block_length > file.len()
-        {
-            break;
-        }
-        let trailer = offset + block_length - 4;
-        blocks.push(Block {
-            offset: offset as u64,
-            compressed_size: block_length,
-            uncompressed_size: i32::from_le_bytes([
-                file[trailer],
-                file[trailer + 1],
-                file[trailer + 2],
-                file[trailer + 3],
-            ]),
-        });
-        offset += block_length;
-    }
-    blocks
+    Ok(None)
 }
 
 /// The terminator block's own length, which the report prints as a compressed size of 28.

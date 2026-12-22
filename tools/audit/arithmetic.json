@@ -33,6 +33,7 @@
  "crates/gatk-tools/src/call_copy_ratio_segments.rs": 1,
  "crates/gatk-tools/src/denoise_read_counts.rs": 1,
  "crates/gatk-tools/src/family_priors.rs": 1,
+ "crates/gatk-tools/src/pathseq_filter.rs": 4,
  "crates/gatk-tools/src/series_stats.rs": 1,
  "crates/gatk-tools/src/split_intervals.rs": 2,
  "crates/gatk-tools/src/sv_contig_alignments.rs": 1,

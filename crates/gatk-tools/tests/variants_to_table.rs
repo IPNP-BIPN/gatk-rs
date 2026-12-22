@@ -10,9 +10,9 @@
 //!  * **and a missing field is the string `NA`**.
 
 use gatk_corpus as corpus;
-use gatk_tools::variants_to_table::{
-    extract_fields, header, Arguments, CountTypes, Record, Refusal, Value,
-};
+use gatk_tools::variants_to_table::{extract_fields, header, Arguments, CountTypes, Refusal, Row};
+use htsjdk_vcf::reader::read_vcf;
+use htsjdk_vcf::variant::VariantContext;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -61,7 +61,7 @@ struct Declarations {
 fn declarations(whole: &str) -> Declarations {
     let mut info = Vec::new();
     let mut format = Vec::new();
-    let mut per_allele = CountTypes::new();
+    let mut per_allele = CountTypes::default();
     for line in whole.lines() {
         let kind = if line.starts_with("##INFO=<") {
             "INFO"
@@ -75,10 +75,12 @@ fn declarations(whole: &str) -> Declarations {
             .and_then(|(_, rest)| rest.split(',').next())
             .expect("an ID")
             .to_string();
-        per_allele.insert(id.clone(), line.contains("Number=R,"));
+        let r_type = line.contains("Number=R,");
         if kind == "INFO" {
+            per_allele.info.insert(id.clone(), r_type);
             info.push(id);
         } else {
+            per_allele.format.insert(id.clone(), r_type);
             format.push(id);
         }
     }
@@ -89,72 +91,24 @@ fn declarations(whole: &str) -> Declarations {
     }
 }
 
-/// A value as the table sees it: a list where the file wrote commas AND the header says so.
-fn value(text: &str, is_list: bool) -> Value {
-    if is_list && text.contains(',') {
-        Value::Many(text.split(',').map(|part| part.to_string()).collect())
-    } else {
-        Value::One(text.to_string())
-    }
-}
-
-fn input(text: &str) -> (Vec<String>, Vec<Record>, Declarations) {
+fn input(text: &str) -> (Vec<String>, Vec<VariantContext>, Declarations) {
     let whole = unescape(rows(text, "input").first().expect("an input")[1]);
     let declared = declarations(&whole);
-    let samples: Vec<String> = whole
-        .lines()
-        .find(|line| line.starts_with("#CHROM"))
-        .expect("a header")
-        .split('\t')
-        .skip(9)
-        .map(|name| name.to_string())
-        .collect();
-    // Every INFO and FORMAT field of this file whose number is not 1 is a list.
-    let is_list = |key: &str| -> bool {
-        whole
-            .lines()
-            .any(|line| line.contains(&format!("ID={key},")) && !line.contains("Number=1,"))
-    };
-    let records = whole
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .map(|line| {
-            let field: Vec<&str> = line.split('\t').collect();
-            let info = field[7]
-                .split(';')
-                .filter_map(|entry| entry.split_once('='))
-                .map(|(key, text)| (key.to_string(), value(text, is_list(key))))
-                .collect();
-            let keys: Vec<&str> = field[8].split(':').collect();
-            let genotypes = (0..samples.len())
-                .map(|index| {
-                    field[9 + index]
-                        .split(':')
-                        .enumerate()
-                        .map(|(at, text)| {
-                            let key = keys[at];
-                            (key.to_string(), value(text, is_list(key)))
-                        })
-                        .collect()
-                })
-                .collect();
-            Record {
-                contig: field[0].to_string(),
-                start: field[1].parse().expect("a position"),
-                id: field[2].to_string(),
-                reference: field[3].to_string(),
-                alternates: field[4].split(',').map(|alt| alt.to_string()).collect(),
-                qual: field[5].parse().ok(),
-                filters: match field[6] {
-                    "." | "PASS" => Vec::new(),
-                    names => names.split(';').map(|name| name.to_string()).collect(),
-                },
-                info,
-                genotypes,
-            }
-        })
-        .collect();
-    (samples, records, declared)
+    let file = read_vcf(&whole).expect("a VCF");
+    (file.header.samples, file.records, declared)
+}
+
+/// The rows of one record, each as its line.
+fn extracted(
+    record: &VariantContext,
+    samples: &[usize],
+    arguments: &Arguments,
+    counts: &CountTypes,
+) -> Result<Vec<String>, Refusal> {
+    let mut rows = vec![Row::default(); 3];
+    extract_fields(record, samples, arguments, counts, &mut rows)?;
+    let line = |row: &Row| row.cells().collect::<Vec<_>>().join("\t");
+    Ok(rows.iter().map(line).collect())
 }
 
 fn names(values: &[&str]) -> Vec<String> {
@@ -288,7 +242,7 @@ fn table(text: &str, run: &str) -> Vec<String> {
 
 /// One whole run, header line included.
 fn produced(
-    records: &[Record],
+    records: &[VariantContext],
     samples: &[String],
     declared: &Declarations,
     run: &str,
@@ -305,14 +259,14 @@ fn produced(
 
     let mut lines = vec![header(&samples, &arguments).join("\t")];
     for record in records {
-        if !arguments.show_filtered && !record.filters.is_empty() {
+        if !arguments.show_filtered && record.is_filtered() {
             continue;
         }
-        let rows = extract_fields(record, &samples, &arguments, &declared.per_allele)
-            .expect("no missing field");
-        for row in rows {
-            lines.push(row.join("\t"));
-        }
+        let samples: Vec<usize> = (0..samples.len()).collect();
+        lines.extend(
+            extracted(record, &samples, &arguments, &declared.per_allele)
+                .expect("no missing field"),
+        );
     }
     lines
 }
@@ -380,49 +334,108 @@ fn a_missing_field_is_na_and_an_unfiltered_record_is_pass() {
     assert!(!without.iter().any(|line| line.starts_with("chr1\t300")));
 }
 
+const CALLS: &str = "##fileformat=VCFv4.2
+##INFO=<ID=DB,Number=0,Type=Flag,Description=\"x\">
+##INFO=<ID=AC,Number=A,Type=Integer,Description=\"x\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"x\">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"x\">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"x\">
+##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"x\">
+##FORMAT=<ID=FT,Number=.,Type=String,Description=\"x\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tzed\tann
+chr1\t10\t.\tA\tC\t30.5\tq10;a5;zz\tDB;AC=1;UN=3,4\tGT:AD:GQ:PL:FT\t1|0:03,4:.:10,0,20:q10\t./1:.:12:.:PASS
+chr1\t20\t.\tAT\tA,<DEL>,*\t.\t.\tAC=1,2,3;DB=0\tGT:AD\t0/1:1,2,3,4\t2/3:0,0,1,1
+chr1\t30\t.\tA\t.\t0\tPASS\tEND=40\tGT\t0/0\t0
+";
+
+/// The lines of [`CALLS`] under these fields, its samples in the order of their names.
+fn called(arguments: &Arguments) -> Vec<Result<Vec<String>, Refusal>> {
+    let file = read_vcf(CALLS).expect("a VCF");
+    let counts = declarations(CALLS).per_allele;
+    let line = |record| extracted(record, &[1, 0], arguments, &counts);
+    file.records.iter().map(line).collect()
+}
+
 /// `-ASGF GT` with `-SMA` is the reference's `NullPointerException` (`GT` is not an extended
 /// attribute), measured on fuzz run 49776438188; `-ASGF AD` keeps its own rule and `GT` without
-/// the split prints the call.
+/// the split prints the alleles as a list.
 #[test]
 fn an_inline_genotype_field_split_as_allele_specific_is_the_reference_s_npe() {
-    let record = Record {
-        contig: "chr1".to_string(),
-        start: 100,
-        id: ".".to_string(),
-        reference: "A".to_string(),
-        alternates: vec!["C".to_string()],
-        qual: None,
-        filters: Vec::new(),
-        info: Vec::new(),
-        genotypes: vec![vec![
-            ("GT".to_string(), Value::One("0/1".to_string())),
-            ("GQ".to_string(), Value::One(".".to_string())),
-            (
-                "AD".to_string(),
-                Value::Many(vec!["3".to_string(), "4".to_string()]),
-            ),
-        ]],
-    };
-    let samples = vec!["sample1".to_string()];
     let run = |field: &str, split: bool| {
-        let arguments = Arguments {
-            allele_specific_genotype_fields: vec![field.to_string()],
+        called(&Arguments {
+            allele_specific_genotype_fields: names(&[field]),
             split_multi_allelic: split,
             ..Arguments::default()
-        };
-        extract_fields(&record, &samples, &arguments, &CountTypes::new())
+        })
+        .remove(0)
     };
-    for field in ["GT", "FT", "DP"] {
-        let expected = if field == "DP" {
-            // No DP in the FORMAT: `hasDP()` is false and the cell is NA.
-            Ok(vec![vec!["NA".to_string()]])
-        } else {
-            Err(Refusal::NullExtendedAttribute)
-        };
-        assert_eq!(run(field, true), expected, "{field}");
+    for field in ["GT", "FT", "GQ", "PL"] {
+        assert_eq!(
+            run(field, true),
+            Err(Refusal::EXTENDED_ATTRIBUTE),
+            "{field}"
+        );
     }
-    // A missing GQ is not `hasGQ()`, so it does not reach the dereference.
-    assert!(run("GQ", true).is_ok());
-    assert_eq!(run("AD", true), Ok(vec![vec!["3,4".to_string()]]));
-    assert_eq!(run("GT", false), Ok(vec![vec!["0/1".to_string()]]));
+    // No DP in the FORMAT: `hasDP()` is false and the cell is NA.
+    assert_eq!(run("DP", true), Ok(names(&["NA\tNA"])));
+    assert_eq!(run("AD", true), Ok(names(&["NA\t3,4"])));
+    assert_eq!(run("AD", false), Ok(names(&["NA\t3,4"])));
+    assert_eq!(run("GT", false), Ok(names(&["[., C]\t[C, A*]"])));
+    assert_eq!(run("PL", false), Ok(names(&["NA\t[10, 0, 20]"])));
+    // `ann` passes, so its filters are null where the record has the field.
+    assert_eq!(run("FT", false), Err(Refusal::ANY_ATTRIBUTE));
+}
+
+/// Every line below is GATK 4.7.0.0's own for the same records: a flag is `true`, a missing QUAL
+/// is `-10.0`, the filters are in their set's order, a genotype is its own sample's whatever the
+/// order of the columns, and a phased one keeps its bar.
+#[test]
+fn the_records_are_read_as_the_reference_reads_them() {
+    let lines = |fields: &[&str], genotype_fields: &[&str]| -> Vec<String> {
+        called(&Arguments {
+            fields: names(fields),
+            genotype_fields: names(genotype_fields),
+            ..Arguments::default()
+        })
+        .into_iter()
+        .map(|rows| rows.expect("no refusal").join("\n"))
+        .collect()
+    };
+    assert_eq!(
+        lines(&["QUAL", "FILTER", "DB", "UN", "VAR", "SAMPLE_NAME"], &[]),
+        [
+            "30.5\tzz,q10,a5\ttrue\t3,4\t1\tzed",
+            "-10.0\tPASS\tNA\tNA\t2\tzed",
+            "0.0\tPASS\tNA\tNA\t0\tzed",
+        ]
+    );
+    assert_eq!(
+        lines(&["ALT", "TYPE", "EVENTLENGTH", "NCALLED"], &[]),
+        [
+            "C\tSNP\t0\t2",
+            "A,<DEL>,*\tMIXED\t-2\t2",
+            ".\tNO_VARIATION\t0\t2"
+        ]
+    );
+    // A `.` value is no attribute at all, nor is the FT of a genotype that passes.
+    assert_eq!(
+        lines(&[], &["GT", "GQ", "AD", "FT"]),
+        [
+            "./C\t12\tNA\tNA\tC|A\tNA\t3,4\tq10",
+            "/*\tNA\t0,0,1,1\tNA\tAT/A\tNA\t1,2,3,4\tNA",
+            "A\tNA\tNA\tNA\tA/A\tNA\tNA\tNA",
+        ]
+    );
+}
+
+/// `--split-multi-allelic` writes a row for each alternate, so none for a record without one.
+#[test]
+fn a_record_with_no_alternate_splits_into_no_row() {
+    let lines = called(&Arguments {
+        fields: names(&["POS", "AC"]),
+        split_multi_allelic: true,
+        ..Arguments::default()
+    });
+    assert_eq!(lines[1], Ok(names(&["20\t1", "20\t2", "20\t3"])));
+    assert_eq!(lines[2], Ok(Vec::new()));
 }

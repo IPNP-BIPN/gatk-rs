@@ -20,7 +20,6 @@
 //! is the only rendering there is, and the fields are what the port owns.
 
 use gatk_corpus as corpus;
-use gatk_engine::interval::SimpleInterval;
 use gatk_engine::overhang_fixing_manager::{self as ofm, OverhangArguments, OverhangFixingManager};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
@@ -252,15 +251,14 @@ fn every_span_decision_is_the_reference() {
 #[test]
 fn every_overhang_verdict_is_the_reference() {
     let text = golden();
-    let splice = SimpleInterval::new("chr1", 50, 60).expect("a valid splice");
+    let splice = (50, 60);
 
     for row in rows(&text, "overhang") {
         let (start, end) = row[0].split_once('-').expect("a start and an end");
-        let loc = SimpleInterval::new("chr1", start.parse().unwrap(), end.parse().unwrap())
-            .expect("a valid read location");
-        let ours = if ofm::is_left_overhang(&loc, &splice) {
+        let loc = (start.parse().unwrap(), end.parse().unwrap());
+        let ours = if ofm::is_left_overhang(loc, splice) {
             "left"
-        } else if ofm::is_right_overhang(&loc, &splice) {
+        } else if ofm::is_right_overhang(loc, splice) {
             "right"
         } else {
             "neither"
@@ -432,11 +430,13 @@ fn run(label: &str, chr1: &str, header: &SamHeader) -> (usize, Vec<Vec<String>>)
     }
 
     if family.len() > 1 && family[0].read_name == family[1].read_name {
-        manager.add_read_group(&family).expect("a non-empty family");
+        manager
+            .add_read_group(family.clone())
+            .expect("a non-empty family");
     } else {
         for record in &family {
             manager
-                .add_read_group(std::slice::from_ref(record))
+                .add_read_group(vec![record.clone()])
                 .expect("a non-empty family");
         }
     }
@@ -504,7 +504,7 @@ fn the_mate_repair_is_the_reference() {
         .add_splice_position("chr1", 50, 60, &mut source)
         .expect("the reference is readable");
     manager
-        .add_read_group(std::slice::from_ref(&clipped))
+        .add_read_group(vec![clipped.clone()])
         .expect("a non-empty family");
     manager.flush().expect("the flush");
 

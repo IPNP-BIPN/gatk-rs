@@ -20,8 +20,8 @@
 use gatk_corpus as corpus;
 use gatk_engine::overhang_fixing_manager::OverhangArguments;
 use gatk_engine::reads::ReadsDataSource;
-use gatk_tools::sam_output::{Options, RewriteError};
-use gatk_tools::split_n_cigar_reads::{self, refactor_ndn_to_n, SplitArguments, SplitError};
+use gatk_tools::sam_output::Options;
+use gatk_tools::split_n_cigar_reads::{self, refactor_ndn_to_n, SplitArguments, SplitToolError};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::record::BamRecord;
 
@@ -148,14 +148,12 @@ fn configuration(label: &str) -> (&str, SplitArguments) {
     }
 }
 
-type Refused = RewriteError<SplitError>;
-
 /// One labelled run of the tool over its fixture.
 fn run(
     dir: &std::path::Path,
     label: &str,
     chr1: &str,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), Refused> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>), SplitToolError> {
     let (fixture, arguments) = configuration(label);
     let bam = dir.join(format!("{fixture}.bam"));
     let bai = dir.join(format!("{fixture}.bai"));
@@ -175,20 +173,7 @@ fn run(
         Ok(chr1.as_bytes()[(start - 1) as usize..end as usize].to_vec())
     };
 
-    let path = dir.join(format!("{label}.out.bam"));
-    let written = split_n_cigar_reads::split_n_cigar_reads_to(
-        &path,
-        &source,
-        &arguments,
-        &options,
-        &filter,
-        &std::env::temp_dir(),
-        &mut reference,
-        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
-        htsjdk_bgzf::Deflater::Jdk,
-        false,
-    )?;
-    Ok((std::fs::read(&path).expect("the output"), written.index))
+    split_n_cigar_reads::split_n_cigar_reads(&source, &arguments, &options, &filter, &mut reference)
 }
 
 /// The `@PG` command line the reference recorded, taken from the golden rather than rebuilt.
@@ -275,9 +260,9 @@ fn the_empty_section_is_refused_by_name() {
     }
 }
 
-fn error_message(error: &Refused) -> String {
+fn error_message(error: &SplitToolError) -> String {
     match error {
-        RewriteError::Refusal(split) => split.message(),
-        error => format!("{error:?}"),
+        SplitToolError::Split(split) => split.message(),
+        SplitToolError::Reads(reads) => format!("{reads:?}"),
     }
 }

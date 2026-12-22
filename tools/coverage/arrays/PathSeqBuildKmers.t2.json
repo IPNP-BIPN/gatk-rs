@@ -4,20 +4,13 @@
   "t": 2,
   "numeric_policy": "strict",
   "arguments_total": 18,
-  "arguments_in_array": 7,
-  "arguments_excluded": 11,
+  "arguments_in_array": 8,
+  "arguments_excluded": 10,
   "excluded": [
     {
       "argument": "--arguments_file",
       "type": "List[File]",
       "reason": "excluded by the repository: expands into the command line itself, which is measured by the barclay-arguments-file suite instead",
-      "held_at": null,
-      "source": "none"
-    },
-    {
-      "argument": "--bloom-false-positive-probability",
-      "type": "double",
-      "reason": "excluded by the repository: no value is declared for this tool",
       "held_at": null,
       "source": "none"
     },
@@ -85,9 +78,9 @@
       "source": "none"
     }
   ],
-  "rows": 8,
-  "tuples_total": 84,
-  "tuples_covered": 84,
+  "rows": 9,
+  "tuples_total": 112,
+  "tuples_covered": 112,
   "tuples_forbidden": 0,
   "constraint_notes": [],
   "coverage": 1.0,
@@ -95,6 +88,7 @@
     {
       "row": 0,
       "labels": {
+        "--bloom-false-positive-probability": "fixture[0]",
         "--kmer-mask": "fixture[0]",
         "--kmer-size": "fixture[0]",
         "--kmer-spacing": "fixture[0]",
@@ -104,6 +98,7 @@
         "--use-jdk-deflater": "true"
       },
       "arguments": [
+        "--bloom-false-positive-probability=0",
         "--kmer-mask=",
         "--kmer-size=31",
         "--kmer-spacing=1",
@@ -116,7 +111,8 @@
     {
       "row": 1,
       "labels": {
-        "--kmer-mask": "fixture[0]",
+        "--bloom-false-positive-probability": "fixture[0]",
+        "--kmer-mask": "fixture[1]",
         "--kmer-size": "fixture[1]",
         "--kmer-spacing": "fixture[1]",
         "--output": "fixture[1]",
@@ -125,7 +121,8 @@
         "--use-jdk-deflater": "false"
       },
       "arguments": [
-        "--kmer-mask=",
+        "--bloom-false-positive-probability=0",
+        "--kmer-mask=5,6",
         "--kmer-size=11",
         "--kmer-spacing=3",
         "--output=/work/out/kmers",
@@ -137,28 +134,8 @@
     {
       "row": 2,
       "labels": {
-        "--kmer-mask": "fixture[1]",
-        "--kmer-size": "fixture[0]",
-        "--kmer-spacing": "fixture[1]",
-        "--output": "fixture[0]",
-        "--reference": "fixture[1]",
-        "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "false"
-      },
-      "arguments": [
-        "--kmer-mask=5,6",
-        "--kmer-size=31",
-        "--kmer-spacing=3",
-        "--output=/work/out/kmers.hss",
-        "--reference=/work/fixtures/pathseq.fasta",
-        "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=false"
-      ]
-    },
-    {
-      "row": 3,
-      "labels": {
-        "--kmer-mask": "fixture[1]",
+        "--bloom-false-positive-probability": "fixture[1]",
+        "--kmer-mask": "fixture[0]",
         "--kmer-size": "fixture[1]",
         "--kmer-spacing": "fixture[0]",
         "--output": "fixture[1]",
@@ -167,7 +144,8 @@
         "--use-jdk-deflater": "true"
       },
       "arguments": [
-        "--kmer-mask=5,6",
+        "--bloom-false-positive-probability=0.01",
+        "--kmer-mask=",
         "--kmer-size=11",
         "--kmer-spacing=1",
         "--output=/work/out/kmers",
@@ -177,8 +155,78 @@
       ]
     },
     {
+      "row": 3,
+      "labels": {
+        "--bloom-false-positive-probability": "fixture[1]",
+        "--kmer-mask": "fixture[1]",
+        "--kmer-size": "fixture[0]",
+        "--kmer-spacing": "fixture[1]",
+        "--output": "fixture[0]",
+        "--reference": "fixture[1]",
+        "--tmp-dir": "fixture[0]",
+        "--use-jdk-deflater": "false"
+      },
+      "arguments": [
+        "--bloom-false-positive-probability=0.01",
+        "--kmer-mask=5,6",
+        "--kmer-size=31",
+        "--kmer-spacing=3",
+        "--output=/work/out/kmers.hss",
+        "--reference=/work/fixtures/pathseq.fasta",
+        "--tmp-dir=/work/tmp",
+        "--use-jdk-deflater=false"
+      ]
+    },
+    {
       "row": 4,
       "labels": {
+        "--bloom-false-positive-probability": "fixture[0]",
+        "--kmer-mask": "fixture[0]",
+        "--kmer-size": "fixture[1]",
+        "--kmer-spacing": "fixture[1]",
+        "--output": "fixture[0]",
+        "--reference": "fixture[0]",
+        "--tmp-dir": "fixture[0]",
+        "--use-jdk-deflater": "false"
+      },
+      "arguments": [
+        "--bloom-false-positive-probability=0",
+        "--kmer-mask=",
+        "--kmer-size=11",
+        "--kmer-spacing=3",
+        "--output=/work/out/kmers.hss",
+        "--reference=/work/fixtures/pathseq_kmers.fasta",
+        "--tmp-dir=/work/tmp",
+        "--use-jdk-deflater=false"
+      ]
+    },
+    {
+      "row": 5,
+      "labels": {
+        "--bloom-false-positive-probability": "fixture[0]",
+        "--kmer-mask": "fixture[1]",
+        "--kmer-size": "fixture[0]",
+        "--kmer-spacing": "fixture[0]",
+        "--output": "fixture[0]",
+        "--reference": "fixture[0]",
+        "--tmp-dir": "fixture[1]",
+        "--use-jdk-deflater": "true"
+      },
+      "arguments": [
+        "--bloom-false-positive-probability=0",
+        "--kmer-mask=5,6",
+        "--kmer-size=31",
+        "--kmer-spacing=1",
+        "--output=/work/out/kmers.hss",
+        "--reference=/work/fixtures/pathseq_kmers.fasta",
+        "--tmp-dir=/work/tmp2",
+        "--use-jdk-deflater=true"
+      ]
+    },
+    {
+      "row": 6,
+      "labels": {
+        "--bloom-false-positive-probability": "fixture[0]",
         "--kmer-mask": "fixture[0]",
         "--kmer-size": "fixture[0]",
         "--kmer-spacing": "fixture[1]",
@@ -188,53 +236,12 @@
         "--use-jdk-deflater": "true"
       },
       "arguments": [
+        "--bloom-false-positive-probability=0",
         "--kmer-mask=",
         "--kmer-size=31",
         "--kmer-spacing=3",
         "--output=/work/out/kmers",
         "--reference=/work/fixtures/pathseq_kmers.fasta",
-        "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
-      ]
-    },
-    {
-      "row": 5,
-      "labels": {
-        "--kmer-mask": "fixture[0]",
-        "--kmer-size": "fixture[1]",
-        "--kmer-spacing": "fixture[0]",
-        "--output": "fixture[0]",
-        "--reference": "fixture[0]",
-        "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "false"
-      },
-      "arguments": [
-        "--kmer-mask=",
-        "--kmer-size=11",
-        "--kmer-spacing=1",
-        "--output=/work/out/kmers.hss",
-        "--reference=/work/fixtures/pathseq_kmers.fasta",
-        "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=false"
-      ]
-    },
-    {
-      "row": 6,
-      "labels": {
-        "--kmer-mask": "fixture[0]",
-        "--kmer-size": "fixture[0]",
-        "--kmer-spacing": "fixture[0]",
-        "--output": "fixture[0]",
-        "--reference": "fixture[1]",
-        "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
-      },
-      "arguments": [
-        "--kmer-mask=",
-        "--kmer-size=31",
-        "--kmer-spacing=1",
-        "--output=/work/out/kmers.hss",
-        "--reference=/work/fixtures/pathseq.fasta",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true"
       ]
@@ -242,22 +249,47 @@
     {
       "row": 7,
       "labels": {
+        "--bloom-false-positive-probability": "fixture[0]",
+        "--kmer-mask": "fixture[0]",
+        "--kmer-size": "fixture[0]",
+        "--kmer-spacing": "fixture[0]",
+        "--output": "fixture[0]",
+        "--reference": "fixture[1]",
+        "--tmp-dir": "fixture[0]",
+        "--use-jdk-deflater": "true"
+      },
+      "arguments": [
+        "--bloom-false-positive-probability=0",
+        "--kmer-mask=",
+        "--kmer-size=31",
+        "--kmer-spacing=1",
+        "--output=/work/out/kmers.hss",
+        "--reference=/work/fixtures/pathseq.fasta",
+        "--tmp-dir=/work/tmp",
+        "--use-jdk-deflater=true"
+      ]
+    },
+    {
+      "row": 8,
+      "labels": {
+        "--bloom-false-positive-probability": "fixture[0]",
         "--kmer-mask": "fixture[0]",
         "--kmer-size": "fixture[0]",
         "--kmer-spacing": "fixture[0]",
         "--output": "fixture[0]",
         "--reference": "fixture[0]",
-        "--tmp-dir": "fixture[1]",
-        "--use-jdk-deflater": "true"
+        "--tmp-dir": "fixture[0]",
+        "--use-jdk-deflater": "false"
       },
       "arguments": [
+        "--bloom-false-positive-probability=0",
         "--kmer-mask=",
         "--kmer-size=31",
         "--kmer-spacing=1",
         "--output=/work/out/kmers.hss",
         "--reference=/work/fixtures/pathseq_kmers.fasta",
-        "--tmp-dir=/work/tmp2",
-        "--use-jdk-deflater=true"
+        "--tmp-dir=/work/tmp",
+        "--use-jdk-deflater=false"
       ]
     }
   ]

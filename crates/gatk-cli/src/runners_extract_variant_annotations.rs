@@ -17,25 +17,27 @@
 //! * **`afterNthPass`**: the labelled matrix (skipped with a warning when nothing was labelled),
 //!   then the reservoir's, which refuses an empty reservoir AFTER the first file is written.
 use super::*;
+use gatk_tools::create_read_count_panel_of_normals::{write_chunked_matrix, MAXIMUM_CHUNK_SIZE};
 use gatk_tools::extract_variant_annotations as extract;
-use gatk_tools::hdf5_writer::Hdf5File;
-use std::collections::{BTreeSet, HashMap};
+use gatk_tools::hdf5_writer::{Data, Hdf5File};
+use std::collections::BTreeSet;
 
 /// One extracted record: its alternates, type and labels, as `Triple`s per datum.
 pub(super) type Metadata = Vec<extract::Extracted>;
 
-/// A resource: its labels and its records, each with the genotype facts the polymorphism check
-/// reads.
-pub(super) struct Resource {
-    /// The path as given, where no index stands beside it to answer a query.
-    unindexed: Option<String>,
+/// A `--resource`, opened, and the labels it gives.
+pub(super) struct OpenedResource {
+    input: VcfInput,
     labels: BTreeSet<String>,
-    /// By where they start, which is all a match compares first; in file order within a start.
-    records: HashMap<(String, i32), Vec<ResourceRecord>>,
 }
 
-/// A resource record, with `hasGenotypes` and `isPolymorphicInSamples`.
-type ResourceRecord = (extract::Record, bool, bool);
+/// An [`OpenedResource`] as a traversal looks its records up.
+pub(super) struct Resource<'a> {
+    /// The path as given, where no index stands beside it to answer a query.
+    unindexed: Option<String>,
+    labels: &'a BTreeSet<String>,
+    records: FeatureLookup<'a>,
+}
 
 /// The port's reduced record, from a decoded one.
 pub(super) fn reduced(record: &htsjdk_vcf::variant::VariantContext) -> extract::Record {
@@ -61,6 +63,14 @@ pub(super) fn reduced(record: &htsjdk_vcf::variant::VariantContext) -> extract::
         })
         .collect();
     extract::Record {
+        attributes,
+        ..site(record)
+    }
+}
+
+/// [`reduced`] without its INFO, which is never read of a resource.
+fn site(record: &htsjdk_vcf::variant::VariantContext) -> extract::Record {
+    extract::Record {
         contig: record.contig.clone(),
         start: record.start as i32,
         reference: record.reference().base_string(),
@@ -70,7 +80,7 @@ pub(super) fn reduced(record: &htsjdk_vcf::variant::VariantContext) -> extract::
             .map(|allele| allele.display_string())
             .collect(),
         filters: record.filters.clone().unwrap_or_default(),
-        attributes,
+        attributes: Vec::new(),
     }
 }
 
@@ -94,9 +104,10 @@ fn genotype_facts(record: &htsjdk_vcf::variant::VariantContext) -> (bool, bool) 
 
 /// The labels the resources give one record, or one of its alternates.
 fn matching_labels(
+    variant: &htsjdk_vcf::variant::VariantContext,
     record: &extract::Record,
     alternate: Option<&str>,
-    resources: &[Resource],
+    resources: &mut [Resource],
     arguments: &extract::Arguments,
 ) -> Result<BTreeSet<String>, Thrown> {
     let mut labels = BTreeSet::new();
@@ -108,28 +119,31 @@ fn matching_labels(
                  file, please index it using the bundled tool IndexFeatureFile"
             )));
         }
-        let at = resource.records.get(&(record.contig.clone(), record.start));
-        for (candidate, has_genotypes, polymorphic) in at.into_iter().flatten() {
-            if extract::is_matching_variant(
+        resource.records.reach(variant)?;
+        let matched = (resource.records.starting_at(variant).into_iter()).any(|candidate| {
+            let (has_genotypes, polymorphic) = genotype_facts(candidate);
+            extract::is_matching_variant(
                 record,
-                candidate,
+                &site(candidate),
                 alternate,
                 arguments.trust_all_polymorphic,
-                *polymorphic,
-                *has_genotypes,
+                polymorphic,
+                has_genotypes,
                 arguments.strategy,
-            ) {
-                labels.extend(resource.labels.iter().cloned());
-            }
+            )
+        });
+        if matched {
+            labels.extend(resource.labels.iter().cloned());
         }
     }
     Ok(labels)
 }
 
-/// `extractVariantMetadata`.
+/// `extractVariantMetadata`, over `variant` and its [`reduced`] record.
 pub(super) fn metadata(
+    variant: &htsjdk_vcf::variant::VariantContext,
     record: &extract::Record,
-    resources: &[Resource],
+    resources: &mut [Resource],
     arguments: &extract::Arguments,
     extract_unlabeled: bool,
 ) -> Result<Metadata, Thrown> {
@@ -144,7 +158,7 @@ pub(super) fn metadata(
             ));
         };
         if arguments.modes.contains(&kind) {
-            let labels = matching_labels(record, None, resources, arguments)?;
+            let labels = matching_labels(variant, record, None, resources, arguments)?;
             if extract_unlabeled || !labels.is_empty() {
                 return Ok(vec![extract::Extracted {
                     alternates: record.alternates.clone(),
@@ -171,7 +185,7 @@ pub(super) fn metadata(
             Ok(extract::Extracted {
                 alternates: vec![alternate.clone()],
                 variant_type: extract::allele_specific_variant_type(&record.reference, alternate),
-                labels: matching_labels(record, Some(alternate), resources, arguments)?,
+                labels: matching_labels(variant, record, Some(alternate), resources, arguments)?,
             })
         })
         .collect();
@@ -181,93 +195,108 @@ pub(super) fn metadata(
         .collect())
 }
 
-/// `LabeledVariantAnnotationsData.writeHDF5`: the rows of every record, flattened in order.
-pub(super) fn matrix(
-    records: &[Vec<extract::Row>],
-    names: &[String],
-    labels: &[String],
+/// `LabeledVariantAnnotationsData`: the rows of the records, a column at a time.
+pub(super) struct Columns {
     allele_specific: bool,
     omit_alleles: bool,
-) -> Vec<u8> {
-    let rows: Vec<&extract::Row> = records.iter().flatten().collect();
-    let mut file = Hdf5File::new();
-    // `writeIntervals`: contigs indexed in the order they first appear.
-    let mut contigs: Vec<String> = Vec::new();
-    let mut index = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let at = match contigs.iter().position(|contig| *contig == row.contig) {
-            Some(at) => at,
-            None => {
-                contigs.push(row.contig.clone());
-                contigs.len() - 1
-            }
-        };
-        index.push(at as f64);
+    /// Indexed in the order they first appear.
+    contigs: Vec<String>,
+    contig: Vec<f64>,
+    start: Vec<f64>,
+    end: Vec<f64>,
+    reference: Vec<String>,
+    alternate: Vec<String>,
+    annotations: Vec<f64>,
+    snp: Vec<f64>,
+    /// Each label, and whether each row has it.
+    pub(super) labels: Vec<(String, Vec<bool>)>,
+}
+
+impl Columns {
+    pub(super) fn new(labels: &[String], allele_specific: bool, omit_alleles: bool) -> Columns {
+        Columns {
+            allele_specific,
+            omit_alleles,
+            contigs: Vec::new(),
+            contig: Vec::new(),
+            start: Vec::new(),
+            end: Vec::new(),
+            reference: Vec::new(),
+            alternate: Vec::new(),
+            annotations: Vec::new(),
+            snp: Vec::new(),
+            labels: (labels.iter().map(|label| (label.clone(), Vec::new()))).collect(),
+        }
     }
-    file.double_matrix(
-        "/intervals/transposed_index_start_end",
-        &[
-            index,
-            rows.iter().map(|row| row.start as f64).collect(),
-            rows.iter().map(|row| row.end as f64).collect(),
-        ],
-    );
-    file.string_array("/intervals/indexed_contig_names", &contigs);
-    if !omit_alleles {
-        file.string_array(
-            "/alleles/ref",
-            &rows
-                .iter()
-                .map(|row| row.reference.clone())
-                .collect::<Vec<_>>(),
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.contig.is_empty()
+    }
+
+    pub(super) fn push(&mut self, row: extract::Row) {
+        let at = (self.contigs.iter().position(|contig| *contig == row.contig))
+            .unwrap_or(self.contigs.len());
+        if at == self.contigs.len() {
+            self.contigs.push(row.contig);
+        }
+        self.contig.push(at as f64);
+        self.start.push(f64::from(row.start));
+        self.end.push(f64::from(row.end));
+        if !self.omit_alleles {
+            self.reference.push(row.reference);
+            self.alternate.push(if self.allele_specific {
+                row.alternates[0].clone()
+            } else {
+                row.alternates.join(",")
+            });
+        }
+        self.annotations.extend(row.annotations);
+        let is_snp = row.variant_type == extract::VariantType::Snp;
+        self.snp.push(f64::from(is_snp));
+        for (label, rows) in &mut self.labels {
+            rows.push(row.labels.contains(label));
+        }
+    }
+
+    /// `writeHDF5`.
+    pub(super) fn into_hdf5(self, names: &[String]) -> Vec<u8> {
+        let mut file = Hdf5File::new();
+        // `writeIntervals`.
+        file.double_matrix(
+            "/intervals/transposed_index_start_end",
+            &[self.contig, self.start, self.end],
         );
-        let alternates: Vec<String> = rows
-            .iter()
-            .map(|row| {
-                if allele_specific {
-                    row.alternates[0].clone()
-                } else {
-                    row.alternates.join(",")
-                }
-            })
-            .collect();
-        file.string_array("/alleles/alt", &alternates);
+        file.string_array("/intervals/indexed_contig_names", &self.contigs);
+        if !self.omit_alleles {
+            file.dataset("/alleles/ref", Data::Strings(self.reference));
+            file.dataset("/alleles/alt", Data::Strings(self.alternate));
+        }
+        write_annotations(&mut file, names, self.annotations, MAXIMUM_CHUNK_SIZE);
+        file.double_array("/labels/snp", &self.snp);
+        for (label, rows) in &self.labels {
+            let rows: Vec<f64> = rows.iter().map(|has| f64::from(*has)).collect();
+            file.double_array(&format!("/labels/{label}"), &rows);
+        }
+        file.to_bytes()
     }
+}
+
+/// `/annotations` in every file of `LabeledVariantAnnotationsData`: the names, and the rows, which
+/// `values` holds one after another.
+pub(super) fn write_annotations(
+    file: &mut Hdf5File,
+    names: &[String],
+    values: Vec<f64>,
+    maximum_chunk_size: i64,
+) {
     file.string_array("/annotations/names", names);
-    // `writeChunkedDoubleMatrix`, which needs one chunk for any matrix this corpus makes.
-    file.double_array("/annotations/num_rows", &[rows.len() as f64]);
-    file.double_array("/annotations/num_columns", &[names.len() as f64]);
-    file.double_array("/annotations/num_chunks", &[1.0]);
-    file.double_matrix(
-        "/annotations/chunk_0",
-        &rows
-            .iter()
-            .map(|row| row.annotations.clone())
-            .collect::<Vec<_>>(),
+    write_chunked_matrix(
+        file,
+        "/annotations",
+        names.len(),
+        values,
+        maximum_chunk_size,
     );
-    file.double_array(
-        "/labels/snp",
-        &rows
-            .iter()
-            .map(|row| {
-                if row.variant_type == extract::VariantType::Snp {
-                    1.0
-                } else {
-                    0.0
-                }
-            })
-            .collect::<Vec<_>>(),
-    );
-    for label in labels {
-        file.double_array(
-            &format!("/labels/{label}"),
-            &rows
-                .iter()
-                .map(|row| if row.labels.contains(label) { 1.0 } else { 0.0 })
-                .collect::<Vec<_>>(),
-        );
-    }
-    file.to_bytes()
 }
 
 /// `CopyNumberArgumentValidationUtils.validateOutputFiles`: a file that does not exist needs a
@@ -292,20 +321,15 @@ pub(super) fn validate_output_files(paths: &[&str]) -> Result<(), Thrown> {
 pub(super) struct LabelledStart {
     pub(super) annotations_path: String,
     pub(super) vcf_path: String,
-    pub(super) resources: Vec<Resource>,
     pub(super) arguments: extract::Arguments,
     pub(super) allele_specific: bool,
     pub(super) names: Vec<String>,
     pub(super) sorted_labels: Vec<String>,
 }
 
-/// `LabeledVariantAnnotationsWalker.onTraversalStart`, up to the VCF's header.
-pub(super) fn labelled_walker_start(
-    parser: &Parser,
-    prefix: &str,
-    header_lines: &[htsjdk_vcf::header::HeaderLine],
-) -> Result<LabelledStart, Thrown> {
-    // The resources are feature inputs, opened at startup.
+/// The `--resource`s, feature inputs opened at startup: their records left to read when `stream`,
+/// for a callset read a record at a time.
+pub(super) fn open_resources(parser: &Parser, stream: bool) -> Result<Vec<OpenedResource>, Thrown> {
     let resource_values: Vec<(String, Vec<(String, String)>)> = parser
         .definitions()
         .iter()
@@ -324,19 +348,57 @@ pub(super) fn labelled_walker_start(
             }
         })
         .unwrap_or_default();
-    let mut resources = Vec::new();
-    for (path, attributes) in &resource_values {
-        let (_, resource_text) = open_feature_input(path)?;
-        let resource_file =
-            htsjdk_vcf::reader::read_vcf(&resource_text).map_err(|failure| Thrown {
-                failure: Failure::User,
-                exception: "htsjdk.tribble.TribbleException",
-                message: Some(failure.error.message()),
+    (resource_values.into_iter())
+        .map(|(path, attributes)| {
+            let input = VcfInput::open(&path, stream, |path| {
+                let (_, text) = open_feature_input(path)?;
+                let file = parsed_vcf(path, &text)?;
+                Ok((text, file))
             })?;
-        resources.push((path.clone(), attributes.clone(), resource_file));
-    }
+            let labels = attributes.into_iter().filter(|(_, value)| value == "true");
+            Ok(OpenedResource {
+                input,
+                labels: labels.map(|(key, _)| key).collect(),
+            })
+        })
+        .collect()
+}
 
-    // `onTraversalStart`.
+/// The resources as the traversal of the callset under `driving` looks them up.
+pub(super) fn looked_up<'a>(
+    resources: &'a mut [OpenedResource],
+    driving: &'a htsjdk_vcf::VcfHeader,
+    arguments: &extract::Arguments,
+) -> Result<Vec<Resource<'a>>, Thrown> {
+    // Only `isPolymorphicInSamples` looks at a resource's genotypes.
+    let calls = if arguments.trust_all_polymorphic {
+        Calls::Skipped
+    } else {
+        Calls::Read
+    };
+    (resources.iter_mut())
+        .map(|OpenedResource { input, labels }| {
+            Ok(Resource {
+                unindexed: (!has_feature_index(&input.path)).then(|| input.path.clone()),
+                labels,
+                records: FeatureLookup::new(input, driving, calls)?,
+            })
+        })
+        .collect()
+}
+
+/// [`FeatureLookup::finish`] of each resource, once the traversal is over.
+pub(super) fn looked_through(resources: Vec<Resource>) -> Result<(), Thrown> {
+    (resources.into_iter()).try_for_each(|resource| resource.records.finish())
+}
+
+/// `LabeledVariantAnnotationsWalker.onTraversalStart`, up to the VCF's header.
+pub(super) fn labelled_walker_start(
+    parser: &Parser,
+    prefix: &str,
+    header_lines: &[htsjdk_vcf::header::HeaderLine],
+    resources: &[OpenedResource],
+) -> Result<LabelledStart, Thrown> {
     let mut ignored: BTreeSet<String> = arguments(parser, "ignore-filter").into_iter().collect();
     ignored.remove("null");
     let modes: BTreeSet<extract::VariantType> = {
@@ -366,35 +428,9 @@ pub(super) fn labelled_walker_start(
     let annotations_path = format!("{prefix}{}", extract::ANNOTATIONS_HDF5_SUFFIX);
     let vcf_path = format!("{prefix}{}", if gzip { ".vcf.gz" } else { ".vcf" });
     validate_output_files(&[&annotations_path, &vcf_path])?;
-    let mut labels: BTreeSet<String> = BTreeSet::new();
-    let mut loaded = Vec::new();
-    for (path, attributes, resource_file) in resources {
-        let own: BTreeSet<String> = attributes
-            .iter()
-            .filter(|(_, value)| value == "true")
-            .map(|(key, _)| key.clone())
-            .collect();
-        labels.extend(own.iter().cloned());
-        let indexed = std::path::Path::new(&index_feature_file::default_output(&path)).is_file();
-        loaded.push(Resource {
-            unindexed: (!indexed).then_some(path),
-            labels: own,
-            records: resource_file
-                .records
-                .iter()
-                .fold(HashMap::new(), |mut by_start, record| {
-                    let (has, polymorphic) = genotype_facts(record);
-                    let mut reduced = reduced(record);
-                    // A resource is matched on its site, alleles and filters; its INFO is never read.
-                    reduced.attributes = Vec::new();
-                    by_start
-                        .entry((reduced.contig.clone(), reduced.start))
-                        .or_insert_with(Vec::new)
-                        .push((reduced, has, polymorphic));
-                    by_start
-                }),
-        });
-    }
+    let labels: BTreeSet<String> = (resources.iter())
+        .flat_map(|resource| resource.labels.iter().cloned())
+        .collect();
     extract::check_resource_labels(&labels).map_err(|message| Thrown {
         failure: Failure::User,
         exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
@@ -460,7 +496,6 @@ pub(super) fn labelled_walker_start(
     Ok(LabelledStart {
         annotations_path,
         vcf_path,
-        resources: loaded,
         arguments,
         allele_specific,
         names,
@@ -469,6 +504,9 @@ pub(super) fn labelled_walker_start(
 }
 
 pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
+    if let Some(outcome) = extract_streamed(parser) {
+        return outcome;
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -478,26 +516,50 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
     let prefix = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(failure.error.message()),
+    let file = parsed_vcf(&input, &text)?;
+    let mut opened = open_resources(parser, false)?;
+    let start = labelled_walker_start(parser, &prefix, &file.header.lines, &opened)?;
+    let header = labels_header(parser, &start, vcf_dictionary(&text))?;
+    let vcf_path = start.vcf_path.clone();
+    let mut resources = looked_up(&mut opened, &file.header, &start.arguments)?;
+    let mut extraction = Extraction::new(parser, start);
+    let mut written = Vec::new();
+    for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
+        written.extend(extraction.of(record, &mut resources)?);
+    }
+    let text = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
+        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    extraction.finish(&prefix, || write_variant_output(parser, &vcf_path, &text))
+}
+
+/// The tool with its callset read and its sites written one at a time; `None` where that cannot be
+/// done, and on any refusal.
+fn extract_streamed(parser: &Parser) -> Option<Outcome> {
+    let prefix = argument(parser, "output")?;
+    let input = StreamedVariants::open(parser, "ExtractVariantAnnotations")?;
+    let mut opened = open_resources(parser, true).ok()?;
+    let file = &input.file;
+    let start = labelled_walker_start(parser, &prefix, &file.header.lines, &opened).ok()?;
+    let header = labels_header(parser, &start, vcf_dictionary(&input.walker.text)).ok()?;
+    let vcf_path = start.vcf_path.clone();
+    let mut resources = looked_up(&mut opened, &file.header, &start.arguments).ok()?;
+    let mut extraction = Extraction::new(parser, start);
+    let writer = write_streamed(parser, &input, &vcf_path, false, header, |record| {
+        extraction.of(&record, &mut resources).ok()
     })?;
+    looked_through(resources).ok()?;
+    let written = put_in_place(parser, writer)?;
+    Some(extraction.finish(&prefix, || written))
+}
 
-    let LabelledStart {
-        annotations_path,
-        vcf_path,
-        resources: loaded,
-        arguments,
-        allele_specific,
-        names,
-        sorted_labels,
-    } = labelled_walker_start(parser, &prefix, &file.header.lines)?;
-
-    // The VCF's header, written before the first record.
+/// The header of the sites labelled, written before the first record.
+fn labels_header(
+    parser: &Parser,
+    start: &LabelledStart,
+    dictionary: htsjdk_bam::header::SamHeader,
+) -> Result<htsjdk_vcf::VcfHeader, Thrown> {
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
-    let mut lines: Vec<HeaderLine> = sorted_labels
-        .iter()
+    let mut lines: Vec<HeaderLine> = (start.sorted_labels.iter())
         .map(|label| HeaderLine::Compound {
             key: "INFO".to_string(),
             id: label.clone(),
@@ -511,7 +573,6 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
         id: "PASS".to_string(),
         description: "Site contains at least one allele that passes filters".to_string(),
     });
-    let dictionary = vcf_dictionary(&text);
     for (index, sequence) in dictionary.sequences.iter().enumerate() {
         lines.push(HeaderLine::Contig {
             index: index as i32,
@@ -521,119 +582,178 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
             ],
         });
     }
-    let header = update_header_contig_lines_best_available(
+    let mut header = update_header_contig_lines_best_available(
         parser,
         VcfHeader {
             lines,
             samples: Vec::new(),
         },
     )?;
-    let mut header = header;
     header.lines.extend(default_tool_vcf_header_lines(
         parser,
         "ExtractVariantAnnotations",
     ));
+    Ok(header)
+}
 
-    let maximum = number_or(parser, "maximum-number-of-unlabeled-variants", 0).max(0) as usize;
-    let seed = number_or(parser, "reservoir-sampling-random-seed", 0) as i64;
-    let mut random = gatk_engine::java_random::JavaRandom::new(seed);
+/// The traversal: the rows of the labelled sites, and those of a reservoir of the unlabelled ones.
+struct Extraction {
+    start: LabelledStart,
+    /// `--maximum-number-of-unlabeled-variants`.
+    maximum: usize,
+    random: gatk_engine::java_random::JavaRandom,
+    labeled: Columns,
+    unlabeled: Columns,
+    reservoir: Vec<Vec<extract::Row>>,
+    unlabeled_index: usize,
+}
 
-    // The traversal.
-    let traversed = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut labeled: Vec<Vec<extract::Row>> = Vec::new();
-    let mut reservoir: Vec<Vec<extract::Row>> = Vec::new();
-    let mut unlabeled_index = 0usize;
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for record in traversed {
-        let reduced_record = reduced(record);
-        let found = metadata(&reduced_record, &loaded, &arguments, maximum > 0)?;
-        if found.is_empty() {
-            continue;
+impl Extraction {
+    fn new(parser: &Parser, start: LabelledStart) -> Extraction {
+        let seed = number_or(parser, "reservoir-sampling-random-seed", 0) as i64;
+        let omit = flag(parser, "omit-alleles-in-hdf5");
+        let columns = || Columns::new(&start.sorted_labels, start.allele_specific, omit);
+        Extraction {
+            labeled: columns(),
+            unlabeled: columns(),
+            start,
+            maximum: number_or(parser, "maximum-number-of-unlabeled-variants", 0).max(0) as usize,
+            random: gatk_engine::java_random::JavaRandom::new(seed),
+            reservoir: Vec::new(),
+            unlabeled_index: 0,
         }
-        let labeled_found: Vec<&extract::Extracted> =
-            found.iter().filter(|e| !e.labels.is_empty()).collect();
-        if !labeled_found.is_empty() {
-            labeled.push(
-                labeled_found
-                    .iter()
-                    .map(|e| extract::row(&reduced_record, e, &names, allele_specific))
-                    .collect(),
-            );
-            // `writeExtractedVariantToVCF`: the reference and the labelled alternates, flagged
-            // with the union of their labels.
+    }
+
+    /// `extractVariantMetadata` of one record, and the record `writeExtractedVariantToVCF` makes of
+    /// a labelled one: the reference and the labelled alternates, flagged with the union of their
+    /// labels.
+    fn of(
+        &mut self,
+        record: &htsjdk_vcf::variant::VariantContext,
+        resources: &mut [Resource],
+    ) -> Result<Option<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        let LabelledStart {
+            arguments,
+            allele_specific,
+            names,
+            ..
+        } = &self.start;
+        let reduced_record = reduced(record);
+        let unlabeled = self.maximum > 0;
+        let found = metadata(record, &reduced_record, resources, arguments, unlabeled)?;
+        let rows = |labeled: bool| -> Vec<extract::Row> {
+            (found.iter())
+                .filter(|e| e.labels.is_empty() != labeled)
+                .map(|e| extract::row(&reduced_record, e, names, *allele_specific))
+                .collect()
+        };
+        let labeled = rows(true);
+        let mut written = None;
+        if !labeled.is_empty() {
+            labeled.into_iter().for_each(|row| self.labeled.push(row));
+            let labeled_found = || found.iter().filter(|e| !e.labels.is_empty());
             let mut alleles = vec![record.reference().clone()];
-            for extracted in &labeled_found {
-                for alternate in &extracted.alternates {
-                    if let Some(allele) = record
-                        .alternate_alleles()
-                        .iter()
-                        .find(|allele| allele.display_string() == *alternate)
-                    {
-                        alleles.push(allele.clone());
-                    }
+            for alternate in labeled_found().flat_map(|e| &e.alternates) {
+                if let Some(allele) = record
+                    .alternate_alleles()
+                    .iter()
+                    .find(|allele| allele.display_string() == *alternate)
+                {
+                    alleles.push(allele.clone());
                 }
             }
             let mut out =
                 htsjdk_vcf::variant::VariantContext::new(&record.contig, record.start, alleles);
             out.stop = record.stop;
-            let union: BTreeSet<&String> = labeled_found.iter().flat_map(|e| &e.labels).collect();
+            let union: BTreeSet<&String> = labeled_found().flat_map(|e| &e.labels).collect();
             for label in union {
                 out.attributes
                     .push((label.clone(), htsjdk_vcf::variant::Value::Bool(true)));
             }
-            written.push(out);
+            written = Some(out);
         }
-        if maximum > 0 {
-            let unlabeled: Vec<extract::Row> = found
-                .iter()
-                .filter(|e| e.labels.is_empty())
-                .map(|e| extract::row(&reduced_record, e, &names, allele_specific))
-                .collect();
+        if self.maximum > 0 {
+            let unlabeled = rows(false);
             if !unlabeled.is_empty() {
-                if unlabeled_index < maximum {
-                    reservoir.push(unlabeled);
+                if self.unlabeled_index < self.maximum {
+                    self.reservoir.push(unlabeled);
                 } else {
-                    let j = random.next_int_bound(unlabeled_index as i32) as usize;
-                    if j < maximum {
-                        reservoir[j] = unlabeled;
+                    let j = self.random.next_int_bound(self.unlabeled_index as i32) as usize;
+                    if j < self.maximum {
+                        self.reservoir[j] = unlabeled;
                     }
                 }
-                unlabeled_index += 1;
+                self.unlabeled_index += 1;
             }
         }
+        Ok(written)
     }
 
-    // `afterNthPass`: the labelled matrix, the reservoir's, and the VCF closed.
-    let omit = flag(parser, "omit-alleles-in-hdf5");
-    if !labeled.is_empty() {
-        write_file(
-            &annotations_path,
-            &matrix(&labeled, &names, &sorted_labels, allele_specific, omit),
-        )?;
-    }
-    let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
-        let text = htsjdk_vcf::vcf_file::write_vcf(&header, written)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        write_variant_output(parser, &vcf_path, &text)
-    };
-    if maximum > 0 {
-        if reservoir.is_empty() {
-            finish(&written)?;
+    /// `afterNthPass`: the labelled matrix, the VCF that `write_sites` writes or has written, and the
+    /// reservoir's matrix, where one was asked for.
+    fn finish(mut self, prefix: &str, write_sites: impl FnOnce() -> Result<(), Thrown>) -> Outcome {
+        let names = &self.start.names;
+        if !self.labeled.is_empty() {
+            write_file(&self.start.annotations_path, &self.labeled.into_hdf5(names))?;
+        }
+        write_sites()?;
+        if self.maximum == 0 {
+            return Ok(None);
+        }
+        if self.reservoir.is_empty() {
             return Err(Thrown::non_user(
                 "org.broadinstitute.hellbender.exceptions.GATKException",
                 "No unlabeled variants were present in the input VCF. Consider setting the \
                  maximum-number-of-unlabeled-variants argument to 0.",
             ));
         }
-        write_file(
-            &format!(
-                "{prefix}{}{}",
-                extract::UNLABELED_TAG,
-                extract::ANNOTATIONS_HDF5_SUFFIX
-            ),
-            &matrix(&reservoir, &names, &sorted_labels, allele_specific, omit),
-        )?;
+        for row in self.reservoir.into_iter().flatten() {
+            self.unlabeled.push(row);
+        }
+        let path = format!(
+            "{prefix}{}{}",
+            extract::UNLABELED_TAG,
+            extract::ANNOTATIONS_HDF5_SUFFIX
+        );
+        write_file(&path, &self.unlabeled.into_hdf5(names))?;
+        Ok(None)
     }
-    finish(&written)?;
-    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gatk_tools::create_read_count_panel_of_normals::read_chunked_matrix;
+    use gatk_tools::hdf5_reader::Hdf5Reader;
+
+    /// `HDF5Utils.writeChunkedDoubleMatrix`: whole rows, as many as the limit holds.
+    #[test]
+    fn annotations_past_the_limit_are_cut_into_chunks() {
+        let names = ["DP", "QD"].map(String::from);
+        let rows: Vec<Vec<f64>> = (0..6).map(|i| vec![f64::from(i), 0.5]).collect();
+        for (limit, chunks) in [
+            (2, vec![1; 6]),
+            (5, vec![2, 2, 2]),
+            (8, vec![4, 2]),
+            (11, vec![5, 1]),
+            (12, vec![6]),
+            (MAXIMUM_CHUNK_SIZE, vec![6]),
+        ] {
+            let mut file = Hdf5File::new();
+            write_annotations(&mut file, &names, rows.concat(), limit);
+            let file = Hdf5Reader::open(file.to_bytes()).unwrap();
+            let scalar = |name: &str| file.doubles(&format!("/annotations/{name}")).unwrap().1;
+            assert_eq!(scalar("num_rows"), [6.0]);
+            assert_eq!(scalar("num_columns"), [2.0]);
+            assert_eq!(scalar("num_chunks"), [chunks.len() as f64], "{limit}");
+            for (chunk, rows) in chunks.iter().enumerate() {
+                let shape = file
+                    .doubles(&format!("/annotations/chunk_{chunk}"))
+                    .unwrap()
+                    .0;
+                assert_eq!(shape, [*rows, 2], "chunk {chunk} of {limit}");
+            }
+            assert_eq!(read_chunked_matrix(&file, "/annotations").unwrap(), rows);
+        }
+    }
 }

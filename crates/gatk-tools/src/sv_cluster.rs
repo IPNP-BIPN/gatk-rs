@@ -359,6 +359,15 @@ impl Linkage {
         cluster_together_with(a, b, &parameters)
     }
 
+    /// The same linkage with the sample overlap left to the caller: `computeSampleOverlap` compares
+    /// copy states when either side is a CNV, which carrier sets cannot express.
+    pub fn without_samples(mut self) -> Linkage {
+        for parameters in [&mut self.depth, &mut self.mixed, &mut self.pesr] {
+            parameters.sample_overlap = 0.0;
+        }
+        self
+    }
+
     /// The parameter set a pair is tested under. The order is PESR, then mixed, then depth: the
     /// first set the pair is valid for wins.
     pub fn parameters_for(&self, a: &CallRecord, b: &CallRecord) -> Option<ClusteringParameters> {

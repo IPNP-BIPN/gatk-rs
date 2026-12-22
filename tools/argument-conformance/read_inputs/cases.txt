@@ -47,6 +47,8 @@ order-anonymize-unsorted|ReadAnonymizer -I inputs/ties_unsorted.sam -R inputs/r.
 order-mates-names|PrintDistantMates -I inputs/mates_names.sam -O {out}/o.sam
 order-split-names|SplitNCigarReads -I inputs/spliced_names.sam -R inputs/r.fasta -O {out}/o.sam
 order-split-unsorted|SplitNCigarReads -I inputs/spliced_unsorted.sam -R inputs/r.fasta -O {out}/o.sam
+overhang-past-start|SplitNCigarReads -I inputs/overhang_past_start.sam -R inputs/r.fasta -O {out}/o.sam
+overhang-past-start-unsorted|SplitNCigarReads -I inputs/overhang_past_start_unsorted.sam -R inputs/r.fasta -O {out}/o.sam
 order-split-reads|SplitReads -I inputs/unsorted.sam --split-read-group true -O {out}
 order-split-reads-sam|SplitReads -I inputs/ties.sam --split-read-group true -O {out}
 order-rsem|PostProcessReadsForRSEM -I inputs/pairs_names.sam -O {out}/o.sam
@@ -110,6 +112,10 @@ bam-reference-count|PrintReads -I inputs/bam_reference_count.bam -O {out}/o.sam
 bam-reference-name|PrintReads -I inputs/bam_reference_name.bam -O {out}/o.sam
 bam-reference-length|PrintReads -I inputs/bam_reference_length.bam -O {out}/o.sam
 bam-header-cut|PrintReads -I inputs/bam_header_cut.bam -O {out}/o.sam
+bam-name-cut|PrintReads -I inputs/bam_name_cut.bam -O {out}/o.sam
+bam-count-negative|PrintReads -I inputs/bam_count_negative.bam -O {out}/o.sam
+bam-sequence-twice|PrintReads -I inputs/bam_sequence_twice.bam -O {out}/o.sam
+bam-sequence-unnamed|PrintReads -I inputs/bam_sequence_unnamed.bam -O {out}/o.sam
 bam-text-negative|PrintReads -I inputs/bam_text_negative.bam -O {out}/o.sam
 bam-length-cut|PrintReads -I inputs/bam_length_cut.bam -O {out}/o.sam
 bam-length-negative|PrintReads -I inputs/bam_length_negative.bam -O {out}/o.sam

@@ -7,17 +7,14 @@
 //! windows each field is cut from, the order the transcripts are sorted into and the other
 //! transcripts each one names.
 //!
-//! Substitutions (a SNP or an equal-length ONP) and symbolic alleles are ported; an insertion or a
-//! deletion is refused as the port's limitation by [`EngineError::Limitation`], because the
-//! reference's indel branches are not.
-//!
 //! Ported from `org.broadinstitute.hellbender.tools.funcotator.dataSources.gencode.GencodeFuncotationFactory`,
 //! `GencodeFuncotation`, `FuncotatorUtils`, `ProteinChangeInfo`, `TranscriptSelectionMode`,
 //! `SegmentExonUtils` and `org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfCodec` in
 //! GATK 4.6.2.0.
 
 use crate::funcotator as fu;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 
 // ================================================================================================
 // The GTF.
@@ -99,84 +96,190 @@ pub struct Gene {
     pub transcripts: Vec<Transcript>,
 }
 
-/// One GTF line, as the codec's base data reads it.
-#[derive(Debug, Clone)]
-struct GtfLine {
-    contig: String,
-    feature: String,
+impl gatk_engine::variant_source::Located for Gene {
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+    fn start(&self) -> i32 {
+        self.span.start
+    }
+    fn stop(&self) -> i32 {
+        self.span.end
+    }
+}
+
+/// One GTF line, as `GencodeGtfFeatureBaseData` holds it.
+struct GtfLine<'a> {
+    contig: &'a str,
+    source: &'a str,
+    /// The feature's type, in lower case.
+    feature: &'static str,
     span: Span,
     strand: Strand,
-    attributes: Vec<(String, String)>,
+    attributes: Vec<(&'a str, Cow<'a, str>)>,
 }
 
-impl GtfLine {
+impl GtfLine<'_> {
+    /// The last value given for a key, or for one Ensembl's files have in its place.
     fn attribute(&self, key: &str) -> Option<&str> {
-        self.attributes
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.as_str())
+        let ensembl = match key {
+            "gene_type" => "gene_biotype",
+            "transcript_type" => "transcript_biotype",
+            _ => key,
+        };
+        let mut attributes = self.attributes.iter().rev();
+        attributes
+            .find(|(name, _)| *name == key || *name == ensembl)
+            .map(|(_, value)| &**value)
+    }
+
+    fn text(&self, key: &str) -> String {
+        self.attribute(key).unwrap_or_default().to_string()
     }
 }
 
-/// What reading a GENCODE GTF can go wrong with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GtfError(pub String);
+fn malformed_gtf(message: String) -> EngineError {
+    EngineError {
+        class: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
+        message: format!("Unknown file is malformed: {message}"),
+    }
+}
 
-fn parse_gtf_line(line: &str) -> Result<GtfLine, GtfError> {
+/// `GencodeGtfFeature`'s constructor.
+fn parse_gtf_line(line: &str, line_number: usize) -> Result<GtfLine<'_>, EngineError> {
+    let unexpected = |value: &str| EngineError {
+        class: "java.lang.IllegalArgumentException",
+        message: format!("Unexpected value: {value}"),
+    };
     let fields: Vec<&str> = line.split('\t').collect();
     if fields.len() != 9 {
-        return Err(GtfError(format!(
-            "Found an invalid number of columns in the given GTF file: {line}"
+        return Err(malformed_gtf(format!(
+            "Found an invalid number of columns in the given GTF file on line {line_number} - Given: {} Expected: 9 : {line}",
+            fields.len()
         )));
     }
-    let number = |text: &str| {
-        text.parse::<i32>()
-            .map_err(|_| GtfError(format!("Could not parse a position: {line}")))
+    let features = [
+        "gene",
+        "transcript",
+        "selenocysteine",
+        "exon",
+        "cds",
+        "start_codon",
+        "stop_codon",
+        "utr",
+    ];
+    let feature = (features.into_iter()).find(|known| known.eq_ignore_ascii_case(fields[2]));
+    let feature = feature.ok_or_else(|| unexpected(fields[2]))?;
+    let position = |text: &str| {
+        text.parse::<i32>().map_err(|_| {
+            malformed_gtf("Cannot read integer value for start/end position!".to_string())
+        })
     };
+    let span = Span::new(position(fields[3])?, position(fields[4])?);
     let strand = match fields[6] {
         "+" => Strand::Positive,
         "-" => Strand::Negative,
-        _ => return Err(GtfError(format!("Unsupported strand: {line}"))),
+        other => return Err(unexpected(other)),
     };
-    let mut attributes = Vec::new();
+    if !matches!(fields[7], "0" | "1" | "2" | ".") {
+        return Err(unexpected(fields[7]));
+    }
+    let mut attributes = Vec::with_capacity(16);
     for part in fields[8].split(';') {
-        let part = part.trim();
-        if part.is_empty() {
+        if part.trim().is_empty() {
             continue;
         }
-        let (key, value) = part.split_once(' ').unwrap_or((part, ""));
-        attributes.push((key.to_string(), value.trim().trim_matches('"').to_string()));
+        let (key, value) = part.trim().split_once(' ').ok_or_else(|| {
+            malformed_gtf(format!(
+                "Extraneous optional field data - not in a key/value pair: {part}"
+            ))
+        })?;
+        let value = value.trim().trim_matches('"');
+        let value: Cow<str> = if value.contains('"') {
+            value.replace('"', "").into()
+        } else {
+            value.into()
+        };
+        if value.contains(' ') {
+            return Err(EngineError {
+                class: "org.broadinstitute.hellbender.exceptions.UserException",
+                message: format!(
+                    "Expected a key/value pair but found several values {key}/{value}"
+                ),
+            });
+        }
+        if key == "exon_number" && value.parse::<i32>().is_err() {
+            return Err(malformed_gtf(format!(
+                "Could not convert field value into integer: {value}"
+            )));
+        }
+        attributes.push((key, value));
     }
     Ok(GtfLine {
-        contig: fields[0].to_string(),
-        feature: fields[2].to_string(),
-        span: Span::new(number(fields[3])?, number(fields[4])?),
+        contig: fields[0],
+        source: fields[1],
+        feature,
+        span,
         strand,
         attributes,
     })
 }
 
-/// A transcript still being read: itself, its exons, and the leaf features not yet attached.
-type OpenTranscript = (Transcript, Vec<Exon>, Vec<GtfLine>);
+/// The version of a GTF that `GencodeGtfCodec` takes, by its name and its header of five lines.
+/// `EnsemblGtfCodec` takes any other.
+pub fn gencode_version(
+    file_name: &str,
+    lines: impl Iterator<Item = impl AsRef<str>>,
+) -> Option<i32> {
+    let header = [
+        "description:",
+        "provider: GENCODE",
+        "contact: gencode",
+        "format: gtf",
+        "date:",
+    ];
+    let lines: Vec<String> = lines
+        .map_while(|line| line.as_ref().strip_prefix("##").map(str::to_string))
+        .take(header.len() + 1)
+        .collect();
+    let sound = lines.len() == header.len()
+        && (lines.iter().zip(header)).all(|(line, start)| line.starts_with(start));
+    if !sound || !file_name.to_lowercase().starts_with("gencode") {
+        return None;
+    }
+    lines[0].split("version ").skip(1).find_map(|rest| {
+        let digits = rest.find(|c: char| !c.is_ascii_digit());
+        rest[..digits.unwrap_or(rest.len())].parse().ok()
+    })
+}
 
-/// `GencodeGtfCodec.decode` over a whole file: the five header lines, then each gene with its
+/// A transcript still being read: itself, its exons, and the leaf features not yet attached.
+type OpenTranscript = (Transcript, Vec<Exon>, Vec<(&'static str, Span)>);
+
+/// `AbstractGtfCodec.decode` over a whole file, of a GENCODE version or of Ensembl: each gene with its
 /// transcripts, each transcript with its exons, and each CDS, codon and UTR attached to the exon
 /// that CONTAINS it (a UTR goes to the transcript).
-pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
+///
+/// What the codec refuses is refused here whichever gene it is in: an index, without which GATK reads
+/// no gene, is made by that codec over them all.
+pub fn parse_gtf(
+    lines: impl Iterator<Item = impl AsRef<str>>,
+    gencode: Option<i32>,
+) -> Result<Vec<Gene>, EngineError> {
     let mut genes: Vec<Gene> = Vec::new();
     let mut current: Option<(Gene, Option<OpenTranscript>)> = None;
     let flush_transcript = |gene: &mut Gene, transcript: Option<OpenTranscript>| {
         if let Some((mut transcript, exons, mut leaves)) = transcript {
             for mut exon in exons {
-                leaves.retain(|leaf| {
-                    if !exon.span.contains(&leaf.span) {
+                leaves.retain(|(feature, span)| {
+                    if !exon.span.contains(span) {
                         return true;
                     }
-                    match leaf.feature.as_str() {
-                        "CDS" => exon.cds = Some(leaf.span),
-                        "start_codon" => exon.start_codon = Some(leaf.span),
-                        "stop_codon" => exon.stop_codon = Some(leaf.span),
-                        "UTR" => transcript.utrs.push(leaf.span),
+                    match *feature {
+                        "cds" => exon.cds = Some(*span),
+                        "start_codon" => exon.start_codon = Some(*span),
+                        "stop_codon" => exon.stop_codon = Some(*span),
+                        "utr" => transcript.utrs.push(*span),
                         _ => {}
                     }
                     false
@@ -186,20 +289,36 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
             gene.transcripts.push(transcript);
         }
     };
-    for line in text.lines() {
-        if line.starts_with('#') || line.is_empty() {
+    for (at, line) in lines.enumerate() {
+        let line = line.as_ref();
+        if line.starts_with("##") || gencode.is_none() && line.starts_with("#!") {
+            // The codec answers a comment with nothing, and what it had read is gone.
+            current = None;
             continue;
         }
-        let parsed = parse_gtf_line(line)?;
-        match parsed.feature.as_str() {
+        let parsed = parse_gtf_line(line, at + 1)?;
+        match parsed.feature {
             "gene" => {
+                // `validateFeature`, which only the gene goes through.
+                let has = |keys: &[&str]| keys.iter().all(|key| parsed.attribute(key).is_some());
+                let valid = has(&["gene_id", "gene_type", "gene_name"])
+                    && gencode.is_none_or(|version| {
+                        matches!(parsed.source, "ENSEMBL" | "HAVANA")
+                            && (version >= 26 || has(&["gene_status", "transcript_status"]))
+                            && (version >= 21
+                                || has(&["transcript_id", "transcript_type", "transcript_name"]))
+                    });
+                if !valid {
+                    let gene = format!("Decoded feature is not valid: {line}");
+                    return Err(malformed_gtf(gene));
+                }
                 if let Some((mut gene, transcript)) = current.take() {
                     flush_transcript(&mut gene, transcript);
                     genes.push(gene);
                 }
                 current = Some((
                     Gene {
-                        contig: parsed.contig.clone(),
+                        contig: parsed.contig.to_string(),
                         span: parsed.span,
                         transcripts: Vec::new(),
                     },
@@ -208,27 +327,26 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
             }
             "transcript" => {
                 let Some((gene, transcript)) = current.as_mut() else {
-                    return Err(GtfError(format!("A transcript before any gene: {line}")));
+                    return Err(malformed_gtf(format!(
+                        "A transcript before any gene: {line}"
+                    )));
                 };
                 flush_transcript(gene, transcript.take());
                 let tags = parsed
                     .attributes
                     .iter()
-                    .filter(|(key, _)| key == "tag")
-                    .map(|(_, value)| value.clone())
+                    .filter(|(key, _)| *key == "tag")
+                    .map(|(_, value)| value.to_string())
                     .collect();
                 *transcript = Some((
                     Transcript {
-                        contig: parsed.contig.clone(),
+                        contig: parsed.contig.to_string(),
                         span: parsed.span,
                         strand: parsed.strand,
-                        transcript_id: parsed.attribute("transcript_id").unwrap_or("").to_string(),
-                        transcript_type: parsed
-                            .attribute("transcript_type")
-                            .unwrap_or("")
-                            .to_string(),
-                        gene_name: parsed.attribute("gene_name").unwrap_or("").to_string(),
-                        gene_type: parsed.attribute("gene_type").unwrap_or("").to_string(),
+                        transcript_id: parsed.text("transcript_id"),
+                        transcript_type: parsed.text("transcript_type"),
+                        gene_name: parsed.text("gene_name"),
+                        gene_type: parsed.text("gene_type"),
                         level: parsed.attribute("level").and_then(|v| v.parse().ok()),
                         tags,
                         exons: Vec::new(),
@@ -240,7 +358,9 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
             }
             "exon" => {
                 let Some((_, Some((_, exons, _)))) = current.as_mut() else {
-                    return Err(GtfError(format!("An exon before any transcript: {line}")));
+                    return Err(malformed_gtf(format!(
+                        "An exon before any transcript: {line}"
+                    )));
                 };
                 exons.push(Exon {
                     span: parsed.span,
@@ -248,7 +368,7 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
                         .attribute("exon_number")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(-1),
-                    gene_type: parsed.attribute("gene_type").unwrap_or("").to_string(),
+                    gene_type: parsed.text("gene_type"),
                     cds: None,
                     start_codon: None,
                     stop_codon: None,
@@ -256,9 +376,11 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
             }
             _ => {
                 let Some((_, Some((_, _, leaves)))) = current.as_mut() else {
-                    return Err(GtfError(format!("A feature before any transcript: {line}")));
+                    return Err(malformed_gtf(format!(
+                        "A feature before any transcript: {line}"
+                    )));
                 };
-                leaves.push(parsed);
+                leaves.push((parsed.feature, parsed.span));
             }
         }
     }
@@ -294,7 +416,7 @@ pub struct TranscriptFasta {
 impl TranscriptFasta {
     /// `createTranscriptIdMap` over a FASTA's records: each record's name split at `|`, every
     /// piece mapped to the record's coordinates. A later record claiming a piece wins it.
-    pub fn parse(text: &str) -> TranscriptFasta {
+    pub fn parse(lines: impl Iterator<Item = String>) -> TranscriptFasta {
         let mut out = TranscriptFasta::default();
         let mut name: Option<String> = None;
         let mut bases: Vec<u8> = Vec::new();
@@ -339,12 +461,12 @@ impl TranscriptFasta {
                 out.sequences.insert(name, std::mem::take(bases));
             }
         };
-        for line in text.lines() {
+        for line in lines {
             if let Some(header) = line.strip_prefix('>') {
                 finish(name.take(), &mut bases, &mut out);
                 name = Some(header.split_whitespace().next().unwrap_or("").to_string());
             } else {
-                bases.extend(line.trim_end().bytes());
+                bases.extend_from_slice(line.trim_end().as_bytes());
             }
         }
         finish(name.take(), &mut bases, &mut out);
@@ -409,13 +531,18 @@ fn reverse_complement(bases: &str) -> String {
 // The variant.
 // ================================================================================================
 
-/// An allele as the funcotations key on it: bases, or a symbolic name such as `<INS>`.
+/// An allele as the funcotations key on it: bases, `*`, or a symbolic name such as `<INS>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Allele(pub String);
 
 impl Allele {
+    /// `Allele.wouldBeSymbolicAllele`: a bracketed name or a breakend. A `*` is not one: it is an
+    /// allele of one base.
     pub fn is_symbolic(&self) -> bool {
-        self.0.starts_with('<') || self.0.contains('[') || self.0.contains(']') || self.0 == "*"
+        self.0.len() > 1
+            && (self.0.starts_with(['<', '.'])
+                || self.0.ends_with(['>', '.'])
+                || self.0.contains(['[', ']']))
     }
     pub fn len(&self) -> usize {
         if self.is_symbolic() {
@@ -453,16 +580,11 @@ impl Variant {
     }
 }
 
-/// What the factory refuses.
+/// An exception the reference throws, by its Java class.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EngineError {
-    /// A shape of variant whose branches are not ported.
-    Limitation(String),
-    /// A `UserException` the reference throws.
-    User {
-        class: &'static str,
-        message: String,
-    },
+pub struct EngineError {
+    pub class: &'static str,
+    pub message: String,
 }
 
 /// `FuncotatorUtils.TranscriptCodingSequenceException`, which the factory catches and turns into
@@ -479,10 +601,34 @@ impl From<EngineError> for Failure {
     }
 }
 
-/// A real insertion or deletion: two base alleles of different lengths, which is the shape whose
-/// branches are not ported.
-fn is_base_indel(reference: &Allele, alternate: &Allele) -> bool {
-    !reference.is_symbolic() && !alternate.is_symbolic() && reference.len() != alternate.len()
+/// `String.substring(begin, end)`. GATK catches nothing here: a window past its text ends the run
+/// in Java's own exception, which this words as Java 17 does.
+fn substring(text: &str, begin: i32, end: i32) -> Result<&str, Failure> {
+    check_substring(text.len() as i32, begin, end)?;
+    Ok(&text[begin as usize..end as usize])
+}
+
+fn check_substring(length: i32, begin: i32, end: i32) -> Result<(), Failure> {
+    if begin < 0 || begin > end || end > length {
+        return Err(string_index(format!(
+            "begin {begin}, end {end}, length {length}"
+        )));
+    }
+    Ok(())
+}
+
+/// `text.charAt(text.length() - 1)`.
+fn last_char(text: &str) -> Result<char, Failure> {
+    text.chars()
+        .last()
+        .ok_or_else(|| string_index("String index out of range: -1".to_string()))
+}
+
+fn string_index(message: String) -> Failure {
+    Failure::Engine(EngineError {
+        class: "java.lang.StringIndexOutOfBoundsException",
+        message,
+    })
 }
 
 /// `GATKVariantContextUtils.isIndel(Allele, Allele)`: the lengths differ, a symbolic allele
@@ -740,7 +886,7 @@ pub struct GencodeFuncotation {
 }
 
 impl GencodeFuncotation {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         GencodeFuncotation {
             hugo_symbol: None,
             ncbi_build: None,
@@ -806,34 +952,35 @@ impl GencodeFuncotation {
     pub fn field(&self, name: &str) -> Option<String> {
         let prefix = self.prefix();
         let short = name.strip_prefix(&prefix).unwrap_or(name);
-        if !GENCODE_FIELDS.contains(&short) {
-            return None;
-        }
+        (GENCODE_FIELDS.contains(&short)).then(|| self.value(short).into_owned())
+    }
+
+    /// The value of one of [`GENCODE_FIELDS`].
+    fn value(&self, short: &str) -> Cow<'_, str> {
         if let Some(value) = self.overrides.get(short) {
-            return Some(value.clone());
+            return value.into();
         }
-        let text = |value: &Option<String>| value.clone().unwrap_or_default();
-        Some(match short {
+        fn text(value: &Option<String>) -> Cow<'_, str> {
+            value.as_deref().unwrap_or_default().into()
+        }
+        match short {
             "hugoSymbol" => match &self.hugo_symbol {
-                Some(symbol) if !symbol.is_empty() => symbol.clone(),
-                _ => fu::UNKNOWN_GENE.to_string(),
+                Some(symbol) if !symbol.is_empty() => symbol.into(),
+                _ => fu::UNKNOWN_GENE.into(),
             },
             "ncbiBuild" => text(&self.ncbi_build),
             "chromosome" => text(&self.chromosome),
-            "start" => self.start.to_string(),
-            "end" => self.end.to_string(),
+            "start" => self.start.to_string().into(),
+            "end" => self.end.to_string().into(),
             "variantClassification" => self
                 .variant_classification
-                .map(|vc| vc.name().to_string())
-                .unwrap_or_default(),
+                .map_or("", |vc| vc.name())
+                .into(),
             "secondaryVariantClassification" => self
                 .secondary_variant_classification
-                .map(|vc| vc.name().to_string())
-                .unwrap_or_default(),
-            "variantType" => self
-                .variant_type
-                .map(|vt| vt.name().to_string())
-                .unwrap_or_default(),
+                .map_or("", |vc| vc.name())
+                .into(),
+            "variantType" => self.variant_type.map_or("", |vt| vt.name()).into(),
             "refAllele" | "tumorSeqAllele1" => text(&self.ref_allele),
             "tumorSeqAllele2" => text(&self.tumor_seq_allele2),
             "genomeChange" => text(&self.genome_change),
@@ -842,23 +989,48 @@ impl GencodeFuncotation {
             "transcriptExon" => self
                 .transcript_exon
                 .map(|exon| exon.to_string())
-                .unwrap_or_default(),
-            "transcriptPos" => self.transcript_pos_string(),
+                .unwrap_or_default()
+                .into(),
+            "transcriptPos" => self.transcript_pos_string().into(),
             "cDnaChange" => text(&self.cdna_change),
             "codonChange" => text(&self.codon_change),
             "proteinChange" => text(&self.protein_change),
             "gcContent" => self
                 .gc_content
                 .map(gatk_engine::tsv_table::java_double_to_string)
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into(),
             "referenceContext" => text(&self.reference_context),
             "otherTranscripts" => self
                 .other_transcripts
                 .as_ref()
                 .map(|others| others.join("/"))
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into(),
             _ => unreachable!("the field list is closed"),
-        })
+        }
+    }
+
+    /// `VcfOutputRenderer.adjustIndelAlleleInformation`: an insertion or a deletion without the
+    /// bases both alleles start with, and `-` for the allele that has no others.
+    fn without_context_base(&self) -> Cow<'_, GencodeFuncotation> {
+        if !matches!(self.variant_type, Some(VariantType::Ins | VariantType::Del)) {
+            return Cow::Borrowed(self);
+        }
+        let mut out = self.clone();
+        let text = |allele: &Option<String>| allele.clone().unwrap_or_default();
+        let (reference, alternate) = (text(&self.ref_allele), text(&self.tumor_seq_allele2));
+        if reference.len() < alternate.len() {
+            out.tumor_seq_allele2 = Some(alternate[reference.len()..].to_string());
+            out.ref_allele = Some("-".to_string());
+            out.end = self.start + 1;
+        } else if reference.len() > alternate.len() {
+            out.ref_allele = Some(reference[alternate.len()..].to_string());
+            out.tumor_seq_allele2 = Some("-".to_string());
+            out.start = self.start + 1;
+            out.end = self.start + reference.len() as i32 - 1;
+        }
+        Cow::Owned(out)
     }
 
     /// `setFieldSerializationOverrideValue`, which strips the prefix from the given name.
@@ -866,7 +1038,7 @@ impl GencodeFuncotation {
         let prefix = self.prefix();
         let short = name.strip_prefix(&prefix).unwrap_or(name);
         if !GENCODE_FIELDS.contains(&short) {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "org.broadinstitute.hellbender.exceptions.UserException",
                 message: format!(
                     "Attempted to override invalid field in this GencodeFuncotation: {name} (value was: {value})"
@@ -1003,7 +1175,7 @@ fn compare_funcotations(
 }
 
 /// `String.compareTo`, by UTF-16 code unit.
-fn java_string_compare(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn java_string_compare(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
@@ -1024,6 +1196,8 @@ pub struct Factory {
     pub three_prime_flank: i32,
     pub splice_site_window: i32,
     pub prefer_mane: bool,
+    /// Its GTF is Ensembl's, whose transcripts are all taken, `basic` or not.
+    pub ensembl: bool,
     pub segment_funcotation: bool,
     pub min_bases_for_segment: i32,
     /// The overrides this factory supports, by full field name.
@@ -1070,6 +1244,23 @@ impl Funcotation {
             Funcotation::Table(t) => t.fields.iter().map(|(name, _)| name.clone()).collect(),
         }
     }
+    /// Every field, under its name.
+    fn fields(&self) -> Vec<(Cow<'_, str>, Cow<'_, str>)> {
+        match self {
+            Funcotation::Gencode(g) => {
+                let prefix = g.prefix();
+                (GENCODE_FIELDS.iter())
+                    .map(|field| (format!("{prefix}{field}").into(), g.value(field)))
+                    .collect()
+            }
+            Funcotation::Table(t) => (t.fields.iter())
+                .map(|(name, _)| {
+                    let first = t.fields.iter().find(|(field, _)| field == name);
+                    (name.into(), (&first.expect("the field itself").1).into())
+                })
+                .collect(),
+        }
+    }
     pub fn field(&self, name: &str) -> Option<String> {
         match self {
             Funcotation::Gencode(g) => g.field(name),
@@ -1084,6 +1275,36 @@ impl Funcotation {
         match self {
             Funcotation::Gencode(g) => g.alt_allele(),
             Funcotation::Table(t) => t.alt_allele.clone(),
+        }
+    }
+    /// Whether [`Self::alt_allele`] is `allele`.
+    fn is_of(&self, allele: &Allele) -> bool {
+        match self {
+            Funcotation::Gencode(g) => g.tumor_seq_allele2.as_deref().unwrap_or("") == allele.0,
+            Funcotation::Table(t) => t.alt_allele == *allele,
+        }
+    }
+    /// `renderSanitizedFuncotationForVcf` onto the end of `out`.
+    fn render_for_vcf(&self, included: &[String], out: &mut String) {
+        let g = match self {
+            Funcotation::Gencode(g) => g.without_context_base(),
+            Funcotation::Table(t) => {
+                out.push_str(&fu::render_sanitized_funcotation_for_vcf(
+                    &t.fields, included,
+                ));
+                return;
+            }
+        };
+        let prefix = g.prefix();
+        let included: Vec<&str> = included
+            .iter()
+            .filter_map(|name| name.strip_prefix(&prefix))
+            .collect();
+        let mut separator = "";
+        for field in GENCODE_FIELDS.iter().filter(|f| included.contains(f)) {
+            out.push_str(separator);
+            separator = "|";
+            fu::push_sanitized_for_vcf(&g.value(field), out);
         }
     }
     pub fn data_source_name(&self) -> &str {
@@ -1138,14 +1359,6 @@ impl Factory {
         reference: &dyn Reference,
         genes: &[&Gene],
     ) -> Result<Vec<Funcotation>, EngineError> {
-        for alternate in &variant.alternates {
-            if is_base_indel(&variant.reference, alternate) {
-                return Err(EngineError::Limitation(format!(
-                    "the variant at {}:{} is an insertion or a deletion, whose GENCODE branches this port does not carry.",
-                    variant.contig, variant.start
-                )));
-            }
-        }
         if genes.is_empty() {
             return self.default_funcotations(variant, reference);
         }
@@ -1169,7 +1382,7 @@ impl Factory {
                         if let Some(slot) = t.fields.iter_mut().find(|(field, _)| field == name) {
                             slot.1 = value.clone();
                         } else {
-                            return Err(EngineError::User {
+                            return Err(EngineError {
                                 class: "org.broadinstitute.hellbender.exceptions.GATKException",
                                 message: format!(
                                     "Attempted to override a field that is not contained in this TableFuncotation: {name} is not one of [{}]",
@@ -1250,7 +1463,8 @@ impl Factory {
             let transcripts: Vec<&Transcript> = if self.prefer_mane {
                 mane_and_basic_transcripts(variant, &gene.transcripts)
             } else {
-                gene.transcripts.iter().filter(|t| is_basic(t)).collect()
+                let taken = |t: &&Transcript| self.ensembl || is_basic(t);
+                gene.transcripts.iter().filter(taken).collect()
             };
             list.extend(self.helper(variant, alternate, reference, &transcripts)?);
         }
@@ -1299,7 +1513,7 @@ impl Factory {
                 Ok(Some(f)) => out.push(f),
                 Ok(None) => continue,
                 Err(Failure::Coding) => {
-                    out.push(self.problem(variant, alternate, reference, transcript))
+                    out.push(self.problem(variant, alternate, reference, transcript)?)
                 }
                 Err(Failure::Engine(error)) => return Err(error),
             }
@@ -1311,14 +1525,21 @@ impl Factory {
         Ok(out)
     }
 
-    /// `createDefaultFuncotationsOnProblemVariant`.
+    /// `createDefaultFuncotationsOnProblemVariant`. A symbolic allele comes here too, when it
+    /// overlaps the end of a transcript, and its genome change reads the first of no bases.
     fn problem(
         &self,
         variant: &Variant,
         alternate: &Allele,
         reference: &dyn Reference,
         transcript: &Transcript,
-    ) -> GencodeFuncotation {
+    ) -> Result<GencodeFuncotation, EngineError> {
+        if alternate.is_symbolic() {
+            return Err(EngineError {
+                class: "java.lang.ArrayIndexOutOfBoundsException",
+                message: "Index 0 out of bounds for length 0".to_string(),
+            });
+        }
         let mut f = self.trivial(variant, alternate, transcript);
         f.version = self.version.clone();
         let snippet = reference_snippet(variant, alternate, reference, transcript.strand);
@@ -1326,7 +1547,7 @@ impl Factory {
         f.gc_content = Some(gc_content(variant, alternate, reference));
         f.variant_classification = Some(VariantClassification::CouldNotDetermine);
         f.data_source_name = self.name.clone();
-        f
+        Ok(f)
     }
 
     /// `createGencodeFuncotationBuilderWithTrivialFieldsPopulated`.
@@ -1453,20 +1674,16 @@ impl Factory {
         set_transcript_position(variant, alternate, start, &mut f);
         let snippet = reference_snippet(variant, alternate, reference, transcript.strand);
         f.reference_context = Some(snippet.positive());
-        let overlap = overlapping_exon_positions(variant, &positions);
         f.gc_content = Some(gc_content(variant, alternate, reference));
-        let (ref_bases, alt_bases) = match transcript.strand {
-            Strand::Positive => (variant.reference.0.clone(), alternate.0.clone()),
-            Strand::Negative => (
-                reverse_complement(&variant.reference.0),
-                reverse_complement(&alternate.0),
-            ),
-        };
-        let _ = overlap;
-        f.cdna_change = Some(fu::coding_sequence_change_string_for_xnp(
+        // The exon's start is given for its end as well.
+        let exon_start = overlapping_exon_positions(variant, &positions).map(|e| e.start);
+        f.cdna_change = Some(fu::coding_sequence_change_string(
             start_position_in_transcript(&variant.span(), &positions, transcript.strand),
-            &ref_bases,
-            &alt_bases,
+            &strand_corrected(&variant.reference, transcript.strand),
+            &strand_corrected(alternate, transcript.strand),
+            transcript.strand == Strand::Negative,
+            exon_start.map(|start| (start, start)),
+            variant.start,
         ));
         f.variant_classification = Some(lincrna_or_rna(&exon.gene_type));
         f.data_source_name = self.name.clone();
@@ -1506,24 +1723,21 @@ impl Factory {
             Strand::Negative => reverse_complement(&comparison.reference_bases),
         });
         f.gc_content = Some(comparison.gc_content);
-        f.cdna_change = Some(fu::coding_sequence_change_string_for_xnp(
+        f.cdna_change = Some(fu::coding_sequence_change_string(
             comparison.coding_sequence_allele_start,
             &comparison.reference_allele,
             &comparison.alternate_allele,
+            comparison.strand == Strand::Negative,
+            overlapping_exon_positions(variant, &positions).map(|e| (e.start, e.end)),
+            variant.start,
         ));
         match &comparison.sequence {
             Some(sequence) => {
-                f.codon_change = Some(fu::codon_change_string_for_onp(
-                    &sequence.aligned_coding_reference,
-                    &sequence.aligned_coding_alternate,
-                    comparison.aligned_coding_sequence_allele_start,
-                    comparison.aligned_reference_allele_stop,
-                ));
-                f.protein_change = Some(fu::protein_change_string_for_onp(
-                    &sequence.protein.ref_aa,
-                    &sequence.protein.alt_aa,
-                    sequence.protein.start,
-                    sequence.protein.end,
+                f.codon_change = Some(codon_change(&comparison, sequence, exon.start_codon)?);
+                f.protein_change = Some(protein_change_string(
+                    &comparison,
+                    &sequence.protein,
+                    exon.start_codon,
                 ));
                 let class = classification(
                     variant,
@@ -1537,7 +1751,7 @@ impl Factory {
                 f.variant_classification = Some(class);
                 if class == VariantClassification::SpliceSite {
                     f.secondary_variant_classification =
-                        Some(coding_region_classification(&comparison));
+                        Some(coding_region_classification(kind, &comparison));
                 }
             }
             None => f.variant_classification = Some(lincrna_or_rna(&exon.gene_type)),
@@ -1561,10 +1775,7 @@ impl Factory {
         }
         f.gc_content = Some(gc_content(variant, alternate, reference));
         let strand = transcript.strand;
-        let corrected_alt = match strand {
-            Strand::Positive => alternate.0.clone(),
-            Strand::Negative => reverse_complement(&alternate.0),
-        };
+        let corrected_alt = strand_corrected(alternate, strand);
         let snippet = reference_snippet(variant, alternate, reference, strand);
         f.reference_context = Some(snippet.positive());
         if is_five_prime_utr(utr, transcript) {
@@ -1605,22 +1816,16 @@ impl Factory {
                 } else {
                     0
                 };
-                let bases = snippet.bases.as_str();
-                let cut = |from: i32, to: i32| -> Result<&str, Failure> {
-                    bases.get(from as usize..to as usize).ok_or(Failure::Engine(
-                        EngineError::Limitation(
-                            "a 5' UTR window past the reference snippet".to_string(),
-                        ),
-                    ))
-                };
                 let raw = format!(
                     "{}{}{}",
-                    cut(
+                    substring(
+                        &snippet.bases,
                         REFERENCE_WINDOW - LEADING_UTR_BASES + front,
                         REFERENCE_WINDOW
                     )?,
                     corrected_alt,
-                    cut(
+                    substring(
+                        &snippet.bases,
                         REFERENCE_WINDOW + reference_length,
                         REFERENCE_WINDOW + trailing + back
                     )?
@@ -1665,13 +1870,6 @@ impl Factory {
         reference: &dyn Reference,
         transcript: &Transcript,
     ) -> GencodeFuncotation {
-        let (corrected_ref, corrected_alt) = match transcript.strand {
-            Strand::Positive => (variant.reference.0.clone(), alternate.0.clone()),
-            Strand::Negative => (
-                reverse_complement(&variant.reference.0),
-                reverse_complement(&alternate.0),
-            ),
-        };
         let mut f = self.trivial(variant, alternate, transcript);
         let snippet = reference_snippet(variant, alternate, reference, transcript.strand);
         f.reference_context = Some(snippet.positive());
@@ -1681,7 +1879,9 @@ impl Factory {
             lincrna_or_rna(&transcript.gene_type)
         });
         f.gc_content = Some(gc_content(variant, alternate, reference));
-        if let Some(exon) = splice_site_exon(variant, transcript, self.splice_site_window) {
+        if let Some(exon) =
+            splice_site_exon(variant, alternate, transcript, self.splice_site_window)
+        {
             f.variant_classification = Some(VariantClassification::SpliceSite);
             f.secondary_variant_classification = Some(VariantClassification::Intron);
             f.codon_change = Some(splice_site_codon_change(
@@ -1690,7 +1890,7 @@ impl Factory {
                 exon.span.start,
                 exon.span.end,
                 transcript.strand,
-                0,
+                i32::from(is_deletion(&variant.reference, alternate)),
             ));
         }
         let exons: Vec<(i32, i32)> = transcript
@@ -1701,8 +1901,8 @@ impl Factory {
         f.cdna_change = Some(fu::intronic_cdna_string(
             variant.start,
             &exons,
-            &corrected_ref,
-            &corrected_alt,
+            &strand_corrected(&variant.reference, transcript.strand),
+            &strand_corrected(alternate, transcript.strand),
         ));
         f.version = self.version.clone();
         f.data_source_name = self.name.clone();
@@ -1842,7 +2042,7 @@ impl Factory {
         genes: &[&Gene],
     ) -> Result<Vec<Funcotation>, EngineError> {
         if self.mode == TranscriptSelectionMode::All {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "java.lang.IllegalArgumentException",
                 message: "Cannot create funcotations on segments if the selection mode is ALL"
                     .to_string(),
@@ -2167,14 +2367,22 @@ fn overlapping_exon_positions(variant: &Variant, pieces: &[Span]) -> Option<Span
     pieces.iter().rev().find(|p| span.overlaps(p)).copied()
 }
 
-/// `getGenomeChangeString`'s substitution branches.
+/// `getGenomeChangeString`.
 fn genome_change(variant: &Variant, alternate: &Allele) -> String {
-    fu::genome_change_string_for_xnp(
+    fu::genome_change_string(
         &variant.contig,
         variant.start,
         variant.reference.bases(),
         alternate.bases(),
     )
+}
+
+/// `getStrandCorrectedAllele`, for an allele that has bases.
+fn strand_corrected(allele: &Allele, strand: Strand) -> String {
+    match strand {
+        Strand::Positive => allele.0.clone(),
+        Strand::Negative => reverse_complement(&allele.0),
+    }
 }
 
 /// `StrandCorrectedReferenceBases`: the bases as stored, and the strand they were stored for.
@@ -2287,16 +2495,59 @@ fn right_flank(variant: &Variant, transcript: &Transcript, size: i32) -> bool {
         && variant.start - transcript.span.end <= size
 }
 
-/// `getExonWithinSpliceSiteWindow`, for a substitution, whose changed bases are the variant's own.
+/// `getBasesChangedIntervalIgnoringLeadingVcfContextBase`: an indel without the bases its alleles
+/// start with, unless each has bases of its own past the first; an insertion is as long as its
+/// inserted bases.
+fn changed_bases(variant: &Variant, alternate: &Allele) -> Span {
+    let (reference, bases) = (variant.reference.bases(), alternate.bases());
+    if reference.len() == bases.len() {
+        return variant.span();
+    }
+    let shorter = reference.len().min(bases.len());
+    let mut shared = reference
+        .bytes()
+        .zip(bases.bytes())
+        .take_while(|(r, a)| r == a)
+        .count();
+    if shorter > 1 && shared < shorter {
+        shared = 0;
+    }
+    let start = variant.start + shared as i32;
+    let end = if reference.len() < bases.len() {
+        variant.end + (bases.len() - shared) as i32
+    } else {
+        variant.end
+    };
+    Span::new(start, end)
+}
+
+/// `adjustLocusForInsertion`: a position past an insertion's start, moved by its length.
+fn adjusted_for_insertion(
+    position: i32,
+    variant: &Variant,
+    alternate: &Allele,
+    changed: Span,
+) -> i32 {
+    if is_insertion(&variant.reference, alternate) && position > changed.start {
+        position + changed.length()
+    } else {
+        position
+    }
+}
+
+/// `getExonWithinSpliceSiteWindow`.
 fn splice_site_exon<'a>(
     variant: &Variant,
+    alternate: &Allele,
     transcript: &'a Transcript,
     window: i32,
 ) -> Option<&'a Exon> {
-    let changed = variant.span();
+    let changed = changed_bases(variant, alternate);
     transcript.exons.iter().find(|exon| {
-        let near =
-            |position: i32| changed.start - window <= position && position <= changed.end + window;
+        let near = |position: i32| {
+            let position = adjusted_for_insertion(position, variant, alternate, changed);
+            changed.start - window <= position && position <= changed.end + window
+        };
         near(exon.span.start) || near(exon.span.end)
     })
 }
@@ -2410,6 +2661,8 @@ struct ProteinChange {
 }
 
 struct SequenceInfo {
+    /// The transcript's coding sequence, with the variant's own reference allele in it.
+    coding: String,
     aligned_coding_reference: String,
     aligned_coding_alternate: String,
     protein: ProteinChange,
@@ -2419,8 +2672,11 @@ struct SequenceComparison {
     strand: Strand,
     reference_bases: String,
     gc_content: f64,
+    allele_start: i32,
     reference_allele: String,
     alternate_allele: String,
+    /// The alternate in its codons as the genome has them, not the transcript.
+    aligned_alternate_allele: String,
     transcript_allele_start: i32,
     coding_sequence_allele_start: i32,
     aligned_coding_sequence_allele_start: i32,
@@ -2428,7 +2684,47 @@ struct SequenceComparison {
     sequence: Option<SequenceInfo>,
 }
 
-/// `createSequenceComparison` for a substitution.
+impl SequenceComparison {
+    /// `isIndelBetweenCodons`.
+    fn between_codons(&self) -> bool {
+        between_codons(
+            self.coding_sequence_allele_start,
+            self.aligned_coding_sequence_allele_start,
+            self.reference_allele.len() as i32,
+            self.strand,
+        )
+    }
+
+    /// `isStartCodonIndel`.
+    fn start_codon_indel(&self, start_codon: Option<Span>) -> bool {
+        let length = self.reference_allele.len() as i32;
+        self.reference_allele.len() != self.alternate_allele.len()
+            && start_codon.is_some_and(|codon| {
+                codon.overlaps(&Span::new(
+                    self.allele_start + 1,
+                    self.allele_start + length,
+                ))
+            })
+    }
+
+    /// `isFrameshift` over the two alleles.
+    fn frame_shift(&self) -> bool {
+        !self
+            .reference_allele
+            .len()
+            .abs_diff(self.alternate_allele.len())
+            .is_multiple_of(3)
+    }
+}
+
+fn between_codons(coding_start: i32, aligned_start: i32, length: i32, strand: Strand) -> bool {
+    match strand {
+        Strand::Positive => (coding_start - aligned_start + length) % 3 == 0,
+        Strand::Negative => coding_start == aligned_start,
+    }
+}
+
+/// `createSequenceComparison`.
 fn sequence_comparison(
     variant: &Variant,
     alternate: &Allele,
@@ -2438,57 +2734,50 @@ fn sequence_comparison(
     transcripts: &TranscriptFasta,
 ) -> Result<SequenceComparison, Failure> {
     let strand = transcript.strand;
-    let (ref_allele, alt_allele) = match strand {
-        Strand::Positive => (variant.reference.0.clone(), alternate.0.clone()),
-        Strand::Negative => (
-            reverse_complement(&variant.reference.0),
-            reverse_complement(&alternate.0),
-        ),
-    };
+    let ref_allele = strand_corrected(&variant.reference, strand);
+    let alt_allele = strand_corrected(alternate, strand);
     let snippet = reference_snippet(variant, alternate, reference, strand);
-    let gc = gc_content(variant, &Allele(alt_allele.clone()), reference);
+    let gc = gc_content(variant, alternate, reference);
     let transcript_allele_start = transcript_allele_start(variant, &transcript.exons, strand);
     let coding_start = start_position_in_transcript(&variant.span(), positions, strand);
     let aligned_start = fu::aligned_position(coding_start);
     let aligned_ref_stop = fu::aligned_end_position(coding_start + ref_allele.len() as i32 - 1);
     let aligned_ref = aligned_ref_allele(
         &snippet.bases,
-        REFERENCE_WINDOW,
         &ref_allele,
+        &alt_allele,
         coding_start,
         aligned_start,
+        strand,
     )?;
     let aligned_ref_start = coding_start - aligned_start + 1;
-    // `getAlternateSequence` over the aligned reference, which is computed for its refusal.
-    alternate_sequence(&aligned_ref, aligned_ref_start, &ref_allele, &alt_allele)?;
+    let aligned_alternate_allele =
+        alternate_sequence(&aligned_ref, aligned_ref_start, &ref_allele, &alt_allele)?;
 
     let mut sequence = None;
     if let Some(mapped) = transcripts.ids.get(&transcript.transcript_id) {
-        // No tail padding: that is for an indel near the transcript's end.
-        let raw = transcripts.query(
+        let mut raw = transcripts.query(
             &mapped.map_key,
             mapped.coding_sequence_start,
             mapped.coding_sequence_end,
         );
+        raw.push_str(&transcript_end_padding(
+            variant, alternate, positions, reference,
+        ));
         if (coding_start - 1 + ref_allele.len() as i32) > raw.len() as i32 {
             return Err(Failure::Coding);
         }
         let from = (coding_start - 1) as usize;
-        let corrected = format!(
+        let coding = format!(
             "{}{}{}",
             &raw[..from],
             ref_allele,
             &raw[from + ref_allele.len()..]
         );
-        let aligned_coding_ref = aligned_coding_sequence_allele(
-            &corrected,
-            aligned_start,
-            aligned_ref_stop,
-            &ref_allele,
-            coding_start,
-        )?;
-        let aligned_coding_alt = alternate_sequence(
-            &aligned_coding_ref,
+        let aligned_coding_reference =
+            aligned_coding_sequence_allele(&coding, aligned_start, aligned_ref_stop)?;
+        let aligned_coding_alternate = alternate_sequence(
+            &aligned_coding_reference,
             aligned_ref_start,
             &ref_allele,
             &alt_allele,
@@ -2498,11 +2787,15 @@ fn sequence_comparison(
             &alt_allele,
             coding_start,
             aligned_start,
-            &corrected,
-        );
+            &coding,
+            strand,
+            // `FuncotatorConstants.MITOCHONDRIAL_CONTIG_NAMES`.
+            matches!(variant.contig.as_str(), "MT" | "chrM"),
+        )?;
         sequence = Some(SequenceInfo {
-            aligned_coding_reference: aligned_coding_ref,
-            aligned_coding_alternate: aligned_coding_alt,
+            coding,
+            aligned_coding_reference,
+            aligned_coding_alternate,
             protein,
         });
     }
@@ -2510,8 +2803,10 @@ fn sequence_comparison(
         strand,
         reference_bases: snippet.bases,
         gc_content: gc,
+        allele_start: variant.start,
         reference_allele: ref_allele,
         alternate_allele: alt_allele,
+        aligned_alternate_allele,
         transcript_allele_start,
         coding_sequence_allele_start: coding_start,
         aligned_coding_sequence_allele_start: aligned_start,
@@ -2520,32 +2815,60 @@ fn sequence_comparison(
     })
 }
 
-/// `getAlignedRefAllele` for a substitution: the codon-aligned reference bases out of the snippet,
-/// with the given reference allele substituted in when the snippet disagrees with it.
+/// `getTranscriptEndPaddingBases`: the genome's bases past the last coding piece, for an indel
+/// that starts fewer than ten bases before its end, so that the last codon can be read shifted.
+///
+/// The last piece of a reverse-strand transcript is its LEFTMOST one, and the bases are the
+/// forward strand's all the same: nearly every indel of such a transcript is padded.
+fn transcript_end_padding(
+    variant: &Variant,
+    alternate: &Allele,
+    pieces: &[Span],
+    reference: &dyn Reference,
+) -> String {
+    let length = variant.reference.len();
+    // `VariantContext.getType()` is INDEL: every alternate is one.
+    let indel = variant
+        .alternates
+        .iter()
+        .all(|a| !a.is_symbolic() && a.len() != length);
+    match pieces.last() {
+        Some(last) if indel && last.end - variant.start + 1 < 10 => {
+            let codons = length.abs_diff(alternate.len()).div_ceil(3) + 1;
+            let bases = reference.bases(
+                &variant.contig,
+                i64::from(last.end) + 1,
+                i64::from(last.end) + 3 * codons as i64,
+            );
+            String::from_utf8_lossy(&bases).into_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+/// `getAlignedRefAllele`: the codon-aligned reference bases out of the snippet, with the given
+/// reference allele substituted in when the snippet disagrees with it.
 fn aligned_ref_allele(
     snippet: &str,
-    padding: i32,
     ref_allele: &str,
+    alt_allele: &str,
     coding_start: i32,
     aligned_start: i32,
+    strand: Strand,
 ) -> Result<String, Failure> {
+    let length = ref_allele.len() as i32;
     let extra = coding_start - aligned_start;
-    let start = (padding - extra).max(0);
-    let end = start + ((f64::from(extra + ref_allele.len() as i32) / 3.0).ceil() as i32) * 3;
-    let cut = |text: &str, from: i32, to: i32| -> Result<String, Failure> {
-        text.get(from as usize..to as usize)
-            .map(str::to_string)
-            .ok_or(Failure::Engine(EngineError::Limitation(
-                "a codon window past the reference snippet".to_string(),
-            )))
-    };
-    let aligned = cut(snippet, start, end)?;
-    let computed = cut(&aligned, extra, extra + ref_allele.len() as i32)?;
-    if computed != ref_allele {
-        let substituted = alternate_sequence(snippet, padding + 1, ref_allele, ref_allele)?;
-        return cut(&substituted, start, end);
+    // An indel's snippet starts one base later, at the end a forward-strand transcript reads first.
+    let indel = i32::from(strand == Strand::Positive && ref_allele.len() != alt_allele.len());
+    let start = (REFERENCE_WINDOW - extra - indel).max(0);
+    let end = start + (extra + length + 2) / 3 * 3;
+    let aligned = substring(snippet, start, end)?;
+    if substring(aligned, extra, extra + length)? != ref_allele {
+        let substituted =
+            alternate_sequence(snippet, REFERENCE_WINDOW + 1, ref_allele, ref_allele)?;
+        return Ok(substring(&substituted, start, end)?.to_string());
     }
-    Ok(aligned)
+    Ok(aligned.to_string())
 }
 
 /// `getAlternateSequence`.
@@ -2555,108 +2878,341 @@ fn alternate_sequence(
     ref_allele: &str,
     alt_allele: &str,
 ) -> Result<String, Failure> {
-    let index = (allele_start - 1).unsigned_abs() as usize;
-    let end = index + ref_allele.len();
-    if end > sequence.len() {
-        return Err(Failure::Engine(EngineError::Limitation(
-            "an allele past the end of its sequence".to_string(),
-        )));
-    }
-    Ok(format!(
-        "{}{}{}",
-        &sequence[..index],
-        alt_allele,
-        &sequence[end..]
-    ))
+    let index = (allele_start - 1).abs();
+    let before = substring(sequence, 0, index)?;
+    let after = substring(
+        sequence,
+        index + ref_allele.len() as i32,
+        sequence.len() as i32,
+    )?;
+    Ok(format!("{before}{alt_allele}{after}"))
 }
 
-/// `getAlignedCodingSequenceAllele` over the POSITIVE-strand coding sequence.
+/// `getAlignedCodingSequenceAllele` over the POSITIVE-strand coding sequence, which already holds
+/// the variant's own reference allele.
 fn aligned_coding_sequence_allele(
     coding: &str,
     aligned_start: i32,
     aligned_stop: i32,
-    ref_allele: &str,
-    ref_start: i32,
 ) -> Result<String, Failure> {
-    let slice = |text: &str| -> Result<String, Failure> {
-        let start = (aligned_start - 1) as usize;
-        let end = aligned_stop as usize;
-        if end > text.len() {
-            return Err(Failure::Coding);
-        }
-        Ok(text[start..end].to_string())
-    };
-    let aligned = slice(coding)?;
-    let from = (ref_start - 1) as usize;
-    let expected = coding.get(from..from + ref_allele.len()).unwrap_or("");
-    if expected != ref_allele {
-        let substituted = alternate_sequence(coding, ref_start, ref_allele, ref_allele)?;
-        return slice(&substituted);
+    if aligned_stop > coding.len() as i32 {
+        return Err(Failure::Coding);
     }
-    Ok(aligned)
+    Ok(substring(coding, aligned_start - 1, aligned_stop)?.to_string())
 }
 
-/// `createAminoAcidSequence`.
-fn amino_acids(coding: &str) -> String {
-    let max = coding.len() - coding.len() % 3;
-    let mut out = String::new();
-    let mut i = 0;
-    while i < max {
-        out.push_str(fu::eukaryotic_amino_acid_by_codon(&coding[i..i + 3]).unwrap_or("?"));
-        i += 3;
-    }
-    out
+/// `createAminoAcidSequence` or `createMitochondrialAminoAcidSequence` of a coding sequence, whose
+/// codons are translated as they are asked for.
+struct Protein<'a> {
+    coding: &'a str,
+    mitochondrial: bool,
 }
 
-/// `ProteinChangeInfo` for a substitution.
+impl Protein<'_> {
+    fn len(&self) -> i32 {
+        self.coding.len() as i32 / 3
+    }
+
+    fn codon(&self, at: i32) -> &str {
+        let from = 3 * at as usize;
+        &self.coding[from..from + 3]
+    }
+
+    fn amino_acid(&self, at: i32) -> &'static str {
+        let by_codon = if self.mitochondrial {
+            fu::mitochondrial_amino_acid_by_codon
+        } else {
+            fu::eukaryotic_amino_acid_by_codon
+        };
+        by_codon(self.codon(at)).unwrap_or("?")
+    }
+
+    /// [`substring`] of the amino acids, a letter each.
+    fn substring(&self, begin: i32, end: i32) -> Result<String, Failure> {
+        check_substring(self.len(), begin, end)?;
+        Ok((begin..end).map(|at| self.amino_acid(at)).collect())
+    }
+}
+
+/// `ProteinChangeInfo`: the first and last amino acids that change, one-based, and what they are.
 fn protein_change(
     ref_allele: &str,
     alt_allele: &str,
     coding_start: i32,
     aligned_start: i32,
     coding: &str,
-) -> ProteinChange {
-    let from = (coding_start - 1) as usize;
-    let alt_coding = format!(
-        "{}{}{}",
-        &coding[..from],
-        alt_allele,
-        &coding[from + ref_allele.len()..]
-    );
-    let reference_protein = amino_acids(coding);
-    let alternate_protein = amino_acids(&alt_coding);
-    let r: Vec<char> = reference_protein.chars().collect();
-    let a: Vec<char> = alternate_protein.chars().collect();
-    let mut start = ((aligned_start - 1) / 3) as usize;
-    for i in 0..r.len().max(a.len()) {
-        if i >= r.len() || i >= a.len() || r[i] != a[i] {
-            start = i;
-            break;
-        }
+    strand: Strand,
+    mitochondrial: bool,
+) -> Result<ProteinChange, Failure> {
+    let alt_coding = alternate_sequence(coding, coding_start, ref_allele, alt_allele)?;
+    let protein = |coding| Protein {
+        coding,
+        mitochondrial,
+    };
+    let (reference, alternate) = (protein(coding), protein(&alt_coding));
+    let (r_len, a_len) = (reference.len(), alternate.len());
+    let differ = |at: i32| {
+        reference.codon(at) != alternate.codon(at)
+            && reference.amino_acid(at) != alternate.amino_acid(at)
+    };
+    let codon = (aligned_start - 1) / 3;
+    // The two are the same up to the codon the allele starts in.
+    let first = ((coding_start - 1).abs() / 3..r_len.max(a_len))
+        .find(|&at| at >= r_len || at >= a_len || differ(at))
+        .unwrap_or(codon);
+    let (ref_length, alt_length) = (ref_allele.len() as i32, alt_allele.len() as i32);
+    // `ceil((length - 1) / 3.0)`: the amino acids of an allele without its context base.
+    let (ref_acids, alt_acids) = ((ref_length + 1) / 3, (alt_length + 1) / 3);
+    let between = between_codons(coding_start, aligned_start, ref_length, strand);
+    let forward = i32::from(strand == Strand::Positive);
+
+    if (ref_length - alt_length) % 3 != 0 {
+        let index = first.min(r_len - 1);
+        return Ok(ProteinChange {
+            start: first + 1,
+            end: first + 1,
+            ref_aa: reference.substring(index, index + 1)?,
+            alt_aa: String::new(),
+        });
     }
-    let mut i = start;
-    while i < r.len() && i < a.len() && r[i] != a[i] {
-        i += 1;
-    }
-    if start == i {
-        let aa: String = r.get(start).map(|c| c.to_string()).unwrap_or_default();
-        ProteinChange {
-            start: start as i32 + 1,
-            end: start as i32 + 1,
-            ref_aa: aa.clone(),
-            alt_aa: aa,
+    if ref_length < alt_length {
+        if between {
+            let end = (first + alt_acids).min(a_len);
+            return Ok(ProteinChange {
+                start: codon + forward,
+                end: codon + forward + 1,
+                ref_aa: String::new(),
+                alt_aa: alternate.substring(first, end)?,
+            });
         }
+        let start = codon + 1;
+        let end = start + ref_acids;
+        let mut change = ProteinChange {
+            start,
+            end,
+            ref_aa: reference.substring(codon, end)?,
+            alt_aa: alternate.substring(codon, (start + alt_acids).min(a_len))?,
+        };
+        trim(&mut change, true)?;
+        return Ok(change);
+    }
+    if ref_length > alt_length {
+        let mut change = if between {
+            let index = codon + forward;
+            let end = index + ref_acids;
+            ProteinChange {
+                start: index + 1,
+                end,
+                ref_aa: reference.substring(index, end.min(r_len))?,
+                alt_aa: String::new(),
+            }
+        } else {
+            let start = codon + 1;
+            let end = start + ref_acids + forward;
+            let alt_end = (start + alt_acids + forward).min(a_len);
+            let mut change = ProteinChange {
+                start,
+                end,
+                ref_aa: reference.substring(codon, end.min(r_len))?,
+                alt_aa: alternate.substring(codon, alt_end)?,
+            };
+            trim(&mut change, false)?;
+            change
+        };
+        if change.alt_aa.is_empty() {
+            change.end = change.start;
+        }
+        return Ok(change);
+    }
+    let mut end = first;
+    while end < r_len && end < a_len && differ(end) {
+        end += 1;
+    }
+    if first == end {
+        let same = reference.substring(first, first + 1)?;
+        return Ok(ProteinChange {
+            start: first + 1,
+            end: first + 1,
+            ref_aa: same.clone(),
+            alt_aa: same,
+        });
+    }
+    Ok(ProteinChange {
+        start: first + 1,
+        end,
+        ref_aa: reference.substring(first, end)?,
+        alt_aa: alternate.substring(first, end)?,
+    })
+}
+
+/// `trimInsertionProteinChangeVariables` and `trimDeletionProteinChangeVariables`: the amino acids
+/// the two sides share, dropped from both ends. The two differ in how the positions follow.
+fn trim(change: &mut ProteinChange, insertion: bool) -> Result<(), Failure> {
+    let alike = |c: &ProteinChange| {
+        c.ref_aa
+            .chars()
+            .next()
+            .is_some_and(|first| c.alt_aa.starts_with(first))
+    };
+    let mut front = alike(change);
+    let mut back = true;
+    while front || back {
+        if front {
+            if insertion {
+                change.end += 1;
+            } else {
+                change.start += 1;
+                change.end = change.start;
+            }
+            change.ref_aa.remove(0);
+            change.alt_aa.remove(0);
+        }
+        let tested = if insertion {
+            &change.ref_aa
+        } else {
+            &change.alt_aa
+        };
+        back = !tested.is_empty() && last_char(&change.ref_aa)? == last_char(&change.alt_aa)?;
+        if back {
+            if insertion && change.start == change.end {
+                change.start -= 1;
+            } else {
+                change.end -= 1;
+            }
+            change.ref_aa.pop();
+            change.alt_aa.pop();
+        }
+        front = alike(change);
+    }
+    Ok(())
+}
+
+/// `getCodonChangeString`.
+fn codon_change(
+    comparison: &SequenceComparison,
+    sequence: &SequenceInfo,
+    start_codon: Option<Span>,
+) -> Result<String, Failure> {
+    let reference = &sequence.aligned_coding_reference;
+    let alternate = &sequence.aligned_coding_alternate;
+    let mut start = comparison.aligned_coding_sequence_allele_start;
+    let stop = comparison.aligned_reference_allele_stop;
+    if reference.len() == alternate.len() {
+        return Ok(fu::codon_change_string_for_onp(
+            reference, alternate, start, stop,
+        ));
+    }
+    if comparison.start_codon_indel(start_codon) {
+        return Ok(String::new());
+    }
+    let mut end = start + reference.len() as i32 - 1;
+    let mut codon = reference.to_lowercase();
+    let positive = comparison.strand == Strand::Positive;
+    let insertion = reference.len() < alternate.len();
+    let without_first = |codon: &str| substring(codon, 3, codon.len() as i32).map(str::to_string);
+    let without_last =
+        |codon: &str| substring(codon, 0, codon.len() as i32 - 3).map(str::to_string);
+
+    if comparison.frame_shift() {
+        // At a codon's last base the change is in the NEXT codon.
+        if comparison.coding_sequence_allele_start % 3 == 0 {
+            if positive {
+                start += 3;
+            }
+            match (insertion, positive) {
+                (true, true) => {
+                    end += 3;
+                    codon = substring(&sequence.coding, start - 1, end)?.to_lowercase();
+                }
+                (true, false) => {}
+                (false, true) => codon = without_first(&codon)?,
+                (false, false) => {
+                    end -= 3;
+                    codon = without_last(&codon)?;
+                }
+            }
+        }
+        return Ok(format!("c.({start}-{end}){codon}fs"));
+    }
+    let between = comparison.between_codons();
+    if !insertion {
+        if !between {
+            let alternate = alternate.to_lowercase();
+            return Ok(format!("c.({start}-{end}){codon}>{alternate}"));
+        }
+        if positive {
+            start += 3;
+            codon = without_first(&codon)?;
+        } else {
+            end -= 3;
+            codon = without_last(&codon)?;
+        }
+        return Ok(format!("c.({start}-{end}){codon}del"));
+    }
+    // `getAdjacentReferenceCodon`: the codon after this one, or before it on the reverse strand.
+    let coding_length = sequence.coding.len() as i32;
+    let adjacent =
+        if !between || (positive && stop + 3 >= coding_length) || (!positive && start == 1) {
+            String::new()
+        } else if positive {
+            substring(&sequence.coding, stop, stop + 3)?.to_lowercase()
+        } else {
+            substring(&sequence.coding, start - 4, start - 1)?.to_lowercase()
+        };
+    let inserted = &comparison.aligned_alternate_allele;
+    if adjacent.is_empty() {
+        // `createCapitalizedAlternateAlleleInsertionCodonChangeString`.
+        let from = comparison.coding_sequence_allele_start - start + i32::from(positive);
+        let to = from + comparison.alternate_allele.len() as i32 - 1;
+        Ok(format!(
+            "c.({start}-{end}){codon}>{}{}{}",
+            substring(alternate, 0, from)?.to_lowercase(),
+            substring(alternate, from, to)?.to_uppercase(),
+            substring(alternate, to, alternate.len() as i32)?.to_lowercase()
+        ))
+    } else if positive {
+        let (from, to) = (start + 3, start + 5);
+        let inserted = without_first(inserted)?;
+        Ok(format!("c.({from}-{to}){adjacent}>{inserted}{adjacent}"))
     } else {
-        ProteinChange {
-            start: start as i32 + 1,
-            end: i as i32,
-            ref_aa: r[start..i].iter().collect(),
-            alt_aa: a[start..i].iter().collect(),
-        }
+        let from = start - 3;
+        let inserted = without_last(inserted)?.to_uppercase();
+        Ok(format!(
+            "c.({from}-{end}){adjacent}{codon}>{adjacent}{inserted}{codon}"
+        ))
     }
 }
 
-/// `createVariantClassification` for a substitution.
+/// `renderProteinChangeString`.
+fn protein_change_string(
+    comparison: &SequenceComparison,
+    protein: &ProteinChange,
+    start_codon: Option<Span>,
+) -> String {
+    let (reference, alternate) = (
+        comparison.reference_allele.len(),
+        comparison.alternate_allele.len(),
+    );
+    let ProteinChange {
+        start,
+        end,
+        ref_aa,
+        alt_aa,
+    } = protein;
+    if comparison.start_codon_indel(start_codon) {
+        String::new()
+    } else if comparison.frame_shift() {
+        format!("p.{ref_aa}{start}fs")
+    } else if reference < alternate && start != end && ref_aa.is_empty() {
+        format!("p.{start}_{end}ins{alt_aa}")
+    } else if reference > alternate && start == end {
+        format!("p.{ref_aa}{start}del")
+    } else {
+        fu::protein_change_string_for_onp(ref_aa, alt_aa, *start, *end)
+    }
+}
+
+/// `createVariantClassification`.
 fn classification(
     variant: &Variant,
     alternate: &Allele,
@@ -2666,8 +3222,7 @@ fn classification(
     comparison: &SequenceComparison,
     window: i32,
 ) -> VariantClassification {
-    let _ = alternate;
-    let changed = variant.span();
+    let changed = changed_bases(variant, alternate);
     if let Some(stop) = exon.stop_codon {
         if stop.overlaps(&changed) {
             let aligned = &comparison
@@ -2698,18 +3253,12 @@ fn classification(
         || (strand == Strand::Positive && exon.number == 1)
         || (strand == Strand::Negative && exon.number == exon_count as i32);
     let adjuster = if window > 0 { 1 } else { 0 };
+    let exon_start = adjusted_for_insertion(exon.span.start, variant, alternate, changed);
+    let exon_end = adjusted_for_insertion(exon.span.end, variant, alternate, changed);
     let left = left_check
-        && Span::new(
-            exon.span.start - window,
-            exon.span.start + (window - adjuster),
-        )
-        .overlaps(&changed);
+        && Span::new(exon_start - window, exon_start + (window - adjuster)).overlaps(&changed);
     let right = right_check
-        && Span::new(
-            exon.span.end - window + 1,
-            exon.span.end + (window - adjuster) + 1,
-        )
-        .overlaps(&changed);
+        && Span::new(exon_end - window + 1, exon_end + (window - adjuster) + 1).overlaps(&changed);
     if left || right {
         VariantClassification::SpliceSite
     } else if exon.start_codon.is_some_and(|c| c.overlaps(&changed)) {
@@ -2719,12 +3268,23 @@ fn classification(
             _ => VariantClassification::StartCodonSnp,
         }
     } else {
-        coding_region_classification(comparison)
+        coding_region_classification(kind, comparison)
     }
 }
 
-/// `getVarClassFromEqualLengthCodingRegions`.
-fn coding_region_classification(comparison: &SequenceComparison) -> VariantClassification {
+/// `getVariantClassificationForCodingRegion`: an indel by whether it shifts the frame, anything
+/// else by `getVarClassFromEqualLengthCodingRegions`.
+fn coding_region_classification(
+    kind: VariantType,
+    comparison: &SequenceComparison,
+) -> VariantClassification {
+    match (kind, comparison.frame_shift()) {
+        (VariantType::Ins, true) => return VariantClassification::FrameShiftIns,
+        (VariantType::Ins, false) => return VariantClassification::InFrameIns,
+        (VariantType::Del, true) => return VariantClassification::FrameShiftDel,
+        (VariantType::Del, false) => return VariantClassification::InFrameDel,
+        _ => {}
+    }
     let protein = &comparison
         .sequence
         .as_ref()
@@ -2758,16 +3318,28 @@ pub struct FuncotationMap {
 
 impl FuncotationMap {
     /// `createFromGencodeFuncotations`: each under its own transcript.
-    pub fn from_gencode(list: &[Funcotation]) -> FuncotationMap {
+    pub fn from_gencode(list: Vec<Funcotation>) -> FuncotationMap {
         let mut map = FuncotationMap::default();
         for f in list {
-            let key = match f {
+            let key = match &f {
                 Funcotation::Gencode(g) => g.annotation_transcript.clone().unwrap_or_default(),
                 Funcotation::Table(_) => NO_TRANSCRIPT_KEY.to_string(),
             };
-            map.add(&key, std::slice::from_ref(f));
+            let list = map.list_of(&key);
+            if !list.contains(&f) {
+                list.push(f);
+            }
         }
         map
+    }
+
+    fn list_of(&mut self, transcript: &str) -> &mut Vec<Funcotation> {
+        let known = self.entries.iter().position(|(key, _)| key == transcript);
+        let index = known.unwrap_or_else(|| {
+            self.entries.push((transcript.to_string(), Vec::new()));
+            self.entries.len() - 1
+        });
+        &mut self.entries[index].1
     }
 
     /// `createNoTranscriptInfo`.
@@ -2778,16 +3350,10 @@ impl FuncotationMap {
     }
 
     pub fn add(&mut self, transcript: &str, list: &[Funcotation]) {
-        let index = match self.entries.iter().position(|(key, _)| key == transcript) {
-            Some(index) => index,
-            None => {
-                self.entries.push((transcript.to_string(), Vec::new()));
-                self.entries.len() - 1
-            }
-        };
+        let held = self.list_of(transcript);
         for f in list {
-            if !self.entries[index].1.contains(f) {
-                self.entries[index].1.push(f.clone());
+            if !held.contains(f) {
+                held.push(f.clone());
             }
         }
     }
@@ -2839,7 +3405,7 @@ impl FuncotationMap {
     ) -> Result<Option<String>, EngineError> {
         let mut values: Vec<String> = Vec::new();
         for f in self.get(transcript) {
-            if f.alt_allele() != *allele {
+            if !f.is_of(allele) {
                 continue;
             }
             if let Some(value) = f.field(field) {
@@ -2849,7 +3415,7 @@ impl FuncotationMap {
             }
         }
         if values.len() > 1 {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
                 message: format!(
                     "Bad input: Found more than one unique value for the tuple {{{transcript}, {}, {field}}}: {}",
@@ -2916,38 +3482,28 @@ pub fn vcf_funcotation(
     manual: &[(String, String)],
     included: &[String],
 ) -> String {
-    let existing: Vec<&str> = existing
-        .map(|text| text.split(',').collect())
-        .unwrap_or_default();
+    let existing = existing.map(|text| crate::funcotator_data_sources::split(text, ","));
+    let existing = existing.unwrap_or_default();
     let mut out = String::new();
     for (index, alternate) in alternates.iter().enumerate() {
         if let Some(previous) = existing.get(index) {
             out.push_str(previous);
             out.push('|');
         }
-        for transcript in map.transcripts() {
+        let manual_f = table(manual, alternate, "UnaccountedManualAnnotations");
+        for (_, funcotations) in &map.entries {
             out.push('[');
-            let manual_f = table(manual, alternate, "UnaccountedManualAnnotations");
-            let rendered: Vec<String> = map
-                .get(&transcript)
+            let rendered = funcotations
                 .iter()
                 .chain(std::iter::once(&manual_f))
-                .filter(|f| f.alt_allele() == *alternate)
-                .filter(|f| !f.field_names().is_empty())
-                .filter(|f| f.data_source_name() != "INPUT_VCF")
-                .map(|f| {
-                    let fields: Vec<(String, String)> = f
-                        .field_names()
-                        .into_iter()
-                        .map(|name| {
-                            let value = f.field(&name).unwrap_or_default();
-                            (name, value)
-                        })
-                        .collect();
-                    fu::render_sanitized_funcotation_for_vcf(&fields, included)
-                })
-                .collect();
-            out.push_str(&rendered.join("|"));
+                .filter(|f| f.is_of(alternate) && f.data_source_name() != "INPUT_VCF")
+                .filter(|f| !matches!(f, Funcotation::Table(t) if t.fields.is_empty()));
+            for (at, f) in rendered.enumerate() {
+                if at > 0 {
+                    out.push('|');
+                }
+                f.render_for_vcf(included, &mut out);
+            }
             out.push_str("]#");
         }
         out.pop();
@@ -3724,10 +4280,7 @@ pub fn is_b37_dictionary(sequences: &[htsjdk_bam::header::SequenceRecord]) -> bo
 }
 
 /// `FuncotatorUtils.convertB37ContigToHg19Contig`: `3` is `chr3` and `MT` is `chrM`; any other
-/// name is kept.
-///
-/// shortcut: the map's unplaced `GL...` contigs (`chrUn_gl...`, `chr1_gl..._random`) are kept as
-/// written; port them when a data source keyed on them is used.
+/// name is kept, the unplaced `GL...` ones too.
 pub fn b37_to_hg19_contig(contig: &str) -> String {
     match contig {
         "MT" => "chrM".to_string(),
@@ -3736,17 +4289,24 @@ pub fn b37_to_hg19_contig(contig: &str) -> String {
     }
 }
 
+/// `FuncotatorUtils.convertHG19ContigToB37Contig`, the way back.
+pub fn hg19_to_b37_contig(contig: &str) -> String {
+    let b37 = B37_SEQUENCES.iter().map(|(name, _)| *name);
+    let mut back = b37.filter(|name| b37_to_hg19_contig(name) == contig);
+    back.next().unwrap_or(contig).to_string()
+}
+
 /// `mafTransform`.
-fn maf_transform(key: &str, value: &str, reference_version: &str) -> String {
+fn maf_transform<'a>(key: &str, value: Cow<'a, str>, reference_version: &str) -> Cow<'a, str> {
     match key {
         "Variant_Classification" => {
-            if let Some(mapped) = maf_variant_classification(value) {
-                return mapped.to_string();
+            if let Some(mapped) = maf_variant_classification(&value) {
+                return mapped.to_string().into();
             }
         }
         "Chromosome" => {
             if value == "chrM" {
-                return "MT".to_string();
+                return "MT".into();
             }
             let version = reference_version.to_lowercase();
             if value.to_lowercase().starts_with("chr") && (version == "hg19" || version == "b37") {
@@ -3756,14 +4316,52 @@ fn maf_transform(key: &str, value: &str, reference_version: &str) -> String {
                         .parse::<u32>()
                         .is_ok_and(|n| (1..=22).contains(&n) && trimmed == n.to_string());
                 if numbered {
-                    return trimmed.to_string();
+                    return trimmed.to_string().into();
                 }
             }
         }
-        "Other_Transcripts" => return replace_classifications(value),
+        "Other_Transcripts" if !value.is_empty() => {
+            return replace_classifications(&value).replace('/', "|").into()
+        }
         _ => {}
     }
-    value.to_string()
+    value
+}
+
+/// `adjustIndelAlleleInformationForMafOutput`: a MAF writes an insertion or a deletion without the
+/// bases the VCF's alleles start with, and `-` for the allele that has no others.
+fn drop_context_base(columns: &mut Vec<(Cow<str>, Cow<str>)>) {
+    let get = |key: &str| {
+        let found = columns.iter().find(|(column, _)| column == key);
+        found.map_or("", |(_, value)| value)
+    };
+    if !matches!(get("Variant_Type"), "INS" | "DEL") {
+        return;
+    }
+    let reference = get("Reference_Allele").to_string();
+    let first = get("Tumor_Seq_Allele1").to_string();
+    let second = get("Tumor_Seq_Allele2").to_string();
+    let Ok(start) = get("Start_Position").parse::<i32>() else {
+        return;
+    };
+    let empty = || "-".into();
+    let rest = |allele: &str, length: usize| -> Cow<str> {
+        let rest = allele.get(length..).unwrap_or_default();
+        rest.to_string().into()
+    };
+    if reference.len() < second.len() {
+        put(columns, "Tumor_Seq_Allele2", rest(&second, reference.len()));
+        put(columns, "Reference_Allele", empty());
+        put(columns, "Tumor_Seq_Allele1", empty());
+        put(columns, "End_Position", (start + 1).to_string().into());
+    } else if reference.len() > second.len() {
+        let end = start + 1 + reference.len() as i32 - 2;
+        put(columns, "Reference_Allele", rest(&reference, second.len()));
+        put(columns, "Tumor_Seq_Allele1", rest(&first, second.len()));
+        put(columns, "Tumor_Seq_Allele2", empty());
+        put(columns, "Start_Position", (start + 1).to_string().into());
+        put(columns, "End_Position", end.to_string().into());
+    }
 }
 
 /// The MAF renderer's state: the default map, the aliases, and whether the header is out.
@@ -3776,12 +4374,18 @@ pub struct MafRenderer {
     pub excluded: Vec<String>,
     pub reference_version: String,
     pub header_written: bool,
+    /// Where each name is in `default_map`, whose first columns are those of [`MAF_ALIASES`].
+    places: HashMap<String, usize>,
+    /// The columns each alias may fill, with its rank among the column's aliases.
+    aliases: HashMap<&'static str, Vec<(usize, usize)>>,
 }
 
-fn put(map: &mut Vec<(String, String)>, key: &str, value: String) {
-    match map.iter_mut().find(|(k, _)| k == key) {
+/// `Map.put` on a `LinkedHashMap`.
+pub fn put<K: PartialEq, V>(map: &mut Vec<(K, V)>, key: impl Into<K>, value: V) {
+    let key = key.into();
+    match map.iter_mut().find(|(k, _)| *k == key) {
         Some(slot) => slot.1 = value,
-        None => map.push((key.to_string(), value)),
+        None => map.push((key, value)),
     }
 }
 
@@ -3827,7 +4431,7 @@ impl MafRenderer {
             for (column, aliases) in MAF_ALIASES {
                 if aliases.contains(&key.as_str()) {
                     aliased = true;
-                    put(&mut default_map, column, value.clone());
+                    put(&mut default_map, *column, value.clone());
                 }
             }
             if !aliased {
@@ -3836,7 +4440,17 @@ impl MafRenderer {
         }
         put(&mut default_map, "Score", "NA".to_string());
         put(&mut default_map, "BAM_File", "NA".to_string());
+        let mut aliases: HashMap<&'static str, Vec<(usize, usize)>> = HashMap::new();
+        for (column, (_, names)) in MAF_ALIASES.iter().enumerate() {
+            for (rank, name) in names.iter().enumerate() {
+                aliases.entry(name).or_default().push((column, rank));
+            }
+        }
         MafRenderer {
+            places: (default_map.iter().enumerate().rev())
+                .map(|(place, (name, _))| (name.clone(), place))
+                .collect(),
+            aliases,
             default_map,
             manual,
             overrides: overrides.to_vec(),
@@ -3847,50 +4461,59 @@ impl MafRenderer {
     }
 
     /// `createMafCompliantOutputMap`.
-    pub fn row(&self, alternate: &Allele, funcotations: &[Funcotation]) -> Vec<(String, String)> {
-        let mut output = self.default_map.clone();
-        let mut extra: Vec<(String, String)> = Vec::new();
-        for f in funcotations {
-            if f.alt_allele() == *alternate {
-                for name in f.field_names() {
-                    let value = f.field(&name).unwrap_or_else(|| "__UNKNOWN__".to_string());
-                    put(&mut extra, &name, value);
-                }
+    pub fn row<'a>(
+        &'a self,
+        alternate: &Allele,
+        funcotations: &'a [Funcotation],
+    ) -> Vec<(Cow<'a, str>, Cow<'a, str>)> {
+        let mut extra: Vec<(Cow<str>, Cow<str>)> = Vec::new();
+        for f in funcotations.iter().filter(|f| f.is_of(alternate)) {
+            // The names of one GENCODE funcotation are all different.
+            if extra.is_empty() && matches!(f, Funcotation::Gencode(_)) {
+                extra = f.fields();
+                continue;
+            }
+            for (name, value) in f.fields() {
+                put(&mut extra, name, value);
             }
         }
         for (key, value) in &self.overrides {
-            put(&mut extra, key, value.clone());
+            put(&mut extra, key, value.into());
         }
-        for (column, aliases) in MAF_ALIASES {
-            for alias in *aliases {
-                if let Some(index) = extra.iter().position(|(k, _)| k == alias) {
-                    let (_, value) = extra.remove(index);
-                    put(&mut output, column, value);
-                    break;
-                }
+        // Each column takes the first of its aliases there is, and no two take the same one.
+        let mut fits: Vec<((usize, usize), usize)> = Vec::new();
+        for (at, (name, _)) in extra.iter().enumerate() {
+            let columns = self.aliases.get(&**name).into_iter().flatten();
+            fits.extend(columns.map(|fit| (*fit, at)));
+        }
+        fits.sort_unstable();
+        let mut output: Vec<(Cow<str>, Cow<str>)> = (self.default_map.iter())
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
+        let mut extra: Vec<Option<(Cow<str>, Cow<str>)>> = extra.into_iter().map(Some).collect();
+        let mut filled = None;
+        for ((column, _), at) in fits {
+            if filled == Some(column) {
+                continue;
+            }
+            if let Some((_, value)) = extra[at].take() {
+                output[column].1 = value;
+                filled = Some(column);
             }
         }
-        for (key, value) in extra {
-            put(&mut output, &key, value);
+        for (name, value) in extra.into_iter().flatten() {
+            match self.places.get(&*name) {
+                Some(place) => output[*place].1 = value,
+                None => put(&mut output, name, value),
+            }
         }
-        let mut transformed: Vec<(String, String)> = output
-            .into_iter()
-            .map(|(key, value)| {
-                let value = maf_transform(&key, &value, &self.reference_version);
-                (key, value)
-            })
-            .collect();
-        if let Some(slot) = transformed
-            .iter_mut()
-            .find(|(k, _)| k == "Other_Transcripts")
-        {
-            slot.1 = slot.1.replace('/', "|");
+        drop_context_base(&mut output);
+        output.retain(|(name, _)| !self.excluded.iter().any(|excluded| excluded == name));
+        for (name, value) in &mut output {
+            let transformed = maf_transform(name, std::mem::take(value), &self.reference_version);
+            *value = fu::sanitize_funcotation_field_for_maf(transformed);
         }
-        transformed
-            .into_iter()
-            .filter(|(key, _)| !self.excluded.contains(key))
-            .map(|(key, value)| (key, fu::sanitize_funcotation_field_for_maf(&value)))
-            .collect()
+        output
     }
 
     /// `writeHeader`.
@@ -4280,7 +4903,7 @@ impl SimpleTsv {
 
     fn initialize(&mut self, columns: Vec<(String, String)>) -> Result<(), EngineError> {
         if columns.is_empty() {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "java.lang.IllegalArgumentException",
                 message: "TSV output renderer has been configured to produce a blank file.  This is usually a user error.  Please check excluded columns.".to_string(),
             });
@@ -4306,7 +4929,7 @@ impl SimpleTsv {
         map: &mut FuncotationMap,
     ) -> Result<(), EngineError> {
         if !map.same_fields_everywhere() {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException",
                 message: "The funcotation map cannot be written by this simple output renderer.  The fields in the funcotation map do not match across transcript-allele combinations.  This is almost certainly an issue for the GATK development team.".to_string(),
             });
@@ -4415,7 +5038,7 @@ impl GeneList {
         vc_string: &str,
         map: &FuncotationMap,
     ) -> Result<(), EngineError> {
-        let bad = |message: String| EngineError::User {
+        let bad = |message: String| EngineError {
             class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
             message: format!("Bad input: {message}"),
         };
@@ -4519,7 +5142,7 @@ impl GeneList {
 
 #[cfg(test)]
 mod b37_tests {
-    use super::{b37_to_hg19_contig, is_b37_dictionary, B37_SEQUENCES};
+    use super::{b37_to_hg19_contig, hg19_to_b37_contig, is_b37_dictionary, B37_SEQUENCES};
     use htsjdk_bam::header::SequenceRecord;
 
     #[test]
@@ -4535,5 +5158,213 @@ mod b37_tests {
         assert_eq!(b37_to_hg19_contig("3"), "chr3");
         assert_eq!(b37_to_hg19_contig("MT"), "chrM");
         assert_eq!(b37_to_hg19_contig("GL000191.1"), "GL000191.1");
+        for (hg19, b37) in [
+            ("chr3", "3"),
+            ("chrM", "MT"),
+            ("3", "3"),
+            ("chrUn_1", "chrUn_1"),
+        ] {
+            assert_eq!(hg19_to_b37_contig(hg19), b37);
+        }
+    }
+}
+
+#[cfg(test)]
+mod gtf_tests {
+    use super::{gencode_version, parse_gtf};
+
+    /// A gene's lines, in the keys of GENCODE's files or of Ensembl's.
+    fn gene(kind: &str, extra: &str) -> String {
+        let ids = format!("gene_id \"g\"; gene_name \"G\"; gene_{kind} \"lincRNA\";{extra}");
+        let transcript = format!("transcript_{kind} \"antisense\"; transcript_id \"t\";");
+        [
+            ("gene", ""),
+            ("transcript", &*transcript),
+            ("exon", "exon_number \"2\";"),
+        ]
+        .map(|(feature, more)| format!("1\tHAVANA\t{feature}\t5\t9\t.\t-\t.\t{ids} {more}\n"))
+        .concat()
+    }
+
+    #[test]
+    fn a_gtf_is_gencode_s_by_its_name_and_header_or_ensembl_s() {
+        let header = "##description: evidence-based (version 28), mapped\n##provider: GENCODE\n\
+                      ##contact: gencode-help@ebi.ac.uk\n##format: gtf\n##date: 2018-03-23\n";
+        assert_eq!(gencode_version("Gencode.v28.gtf", header.lines()), Some(28));
+        assert_eq!(gencode_version("v28.gtf", header.lines()), None);
+        let short = header[..60].lines();
+        assert_eq!(gencode_version("gencode.v28.gtf", short), None);
+
+        let ensembl = format!("#!genome-build x\n{}", gene("biotype", ""));
+        let genes = parse_gtf(ensembl.lines(), None).unwrap();
+        let transcript = &genes[0].transcripts[0];
+        assert_eq!(transcript.gene_type, "lincRNA");
+        assert_eq!(transcript.transcript_type, "antisense");
+        assert_eq!(transcript.exons[0].number, 2);
+        // `#!` begins no comment of GENCODE's, whose old genes also have a status.
+        let refusal = |text: &str, version| parse_gtf(text.lines(), version).unwrap_err();
+        assert!(refusal(&ensembl, Some(28)).message.contains("columns"));
+        let gencode = gene("type", "");
+        assert_eq!(parse_gtf(gencode.lines(), Some(28)).unwrap(), genes);
+        assert!(refusal(&gencode, Some(19)).message.contains("not valid"));
+        // The gene a comment follows is lost, and Ensembl's untranslated regions are refused.
+        let commented = format!("{gencode}##\n");
+        assert_eq!(parse_gtf(commented.lines(), None).unwrap(), []);
+        let region = gencode.replace("\texon\t", "\tfive_prime_utr\t");
+        assert_eq!(
+            refusal(&region, None).message,
+            "Unexpected value: five_prime_utr"
+        );
+    }
+}
+
+/// Rows of GATK's own `FuncotatorUtilsUnitTest` and `ProteinChangeInfoUnitTest`.
+#[cfg(test)]
+mod indel_tests {
+    use super::*;
+
+    /// A coding sequence of adenines that holds these bases from this one-based position on.
+    fn coding(start: usize, bases: &str) -> String {
+        format!("{}{bases}{}", "A".repeat(start - 1), "A".repeat(60))
+    }
+
+    #[test]
+    fn a_codon_change_is_the_reference_s_for_an_indel() {
+        use Strand::{Negative, Positive};
+        let pik3ca = (coding(985, "GTTATAAATAGTGCACTCAGAATA"), 178916614);
+        let muc16 = (coding(1, "ATGCTGAAACCCTCAGGCCTTCCTGGGTCATCT"), 9091812);
+        // The alleles, the variant's start, its position in the coding sequence and its codon's,
+        // the codons of each allele, and the last base of the reference's.
+        #[rustfmt::skip]
+        let rows = [
+            ("A", "AT", 178916614, 1, 1, "ATG", "ATTG", 3, Positive, ""),
+            ("G", "GC", 178921515, 997, 997, "GCA", "GCCA", 999, Positive, "c.(997-999)gcafs"),
+            ("A", "TGTA", 9091814, 1, 1, "ATG", "TGTATG", 3, Negative, "c.(1-3)atg>TGTatg"),
+            ("A", "AGCG", 178921515, 999, 997, "GCA", "GCAGCG", 999, Positive, "c.(1000-1002)ctc>GCGctc"),
+            ("T", "TTCG", 9091794, 21, 19, "CTT", "CTCGTT", 21, Negative, "c.(19-21)ctt>ctCGTt"),
+            ("G", "GCAG", 178921515, 997, 997, "GCA", "GCAGCA", 999, Positive, "c.(997-999)gca>gCAGca"),
+            ("C", "CG", 9091793, 22, 22, "CCT", "CGCT", 24, Negative, "c.(22-24)cctfs"),
+            ("TGCA", "T", 178921514, 996, 994, "AGTGCA", "AGT", 996, Positive, "c.(997-999)gcadel"),
+            ("TCCT", "T", 9091794, 21, 19, "CTTCCT", "CTT", 21, Negative, "c.(19-24)cttcct>ctt"),
+            ("GCAC", "G", 178921515, 997, 997, "GCACTC", "GTC", 999, Positive, "c.(997-1002)gcactc>gtc"),
+        ];
+        for (
+            reference,
+            alternate,
+            start,
+            position,
+            aligned,
+            codons,
+            changed,
+            stop,
+            strand,
+            expected,
+        ) in rows
+        {
+            let (coding, codon) = if strand == Positive { &pik3ca } else { &muc16 };
+            let comparison = SequenceComparison {
+                strand,
+                reference_bases: String::new(),
+                gc_content: 0.0,
+                allele_start: start,
+                reference_allele: reference.to_string(),
+                alternate_allele: alternate.to_string(),
+                aligned_alternate_allele: changed.to_string(),
+                transcript_allele_start: 0,
+                coding_sequence_allele_start: position,
+                aligned_coding_sequence_allele_start: aligned,
+                aligned_reference_allele_stop: stop,
+                sequence: None,
+            };
+            let sequence = SequenceInfo {
+                coding: coding.clone(),
+                aligned_coding_reference: codons.to_string(),
+                aligned_coding_alternate: changed.to_string(),
+                protein: ProteinChange {
+                    start: 0,
+                    end: 0,
+                    ref_aa: String::new(),
+                    alt_aa: String::new(),
+                },
+            };
+            let start_codon = Some(Span::new(*codon, codon + 2));
+            let change = codon_change(&comparison, &sequence, start_codon);
+            assert_eq!(change.unwrap(), expected, "{reference}>{alternate}");
+        }
+    }
+
+    #[test]
+    fn the_vcf_names_an_indel_without_its_context_base() {
+        for (kind, reference, alternate, expected) in [
+            (VariantType::Ins, "A", "ATG", ("-", "TG", 100, 101)),
+            (VariantType::Del, "ATGC", "A", ("TGC", "-", 101, 103)),
+            (VariantType::Dnp, "AT", "GC", ("AT", "GC", 100, 101)),
+        ] {
+            let mut funcotation = GencodeFuncotation::empty();
+            funcotation.variant_type = Some(kind);
+            funcotation.ref_allele = Some(reference.to_string());
+            funcotation.tumor_seq_allele2 = Some(alternate.to_string());
+            (funcotation.start, funcotation.end) = (100, 99 + reference.len() as i32);
+            let out = funcotation.without_context_base().into_owned();
+            let alleles = (out.ref_allele.unwrap(), out.tumor_seq_allele2.unwrap());
+            let found = (&*alleles.0, &*alleles.1, out.start, out.end);
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[test]
+    fn a_protein_change_is_the_reference_s_for_an_indel() {
+        use Strand::{Negative, Positive};
+        let pik3ca = coding(1618, "CTCTCTGAAATCACTGAGCAGGAGAAAGATTTT");
+        let muc16 = coding(10072, "ACACATGTCTCTCTGAGCACATCTTCCAAT");
+        let rows = [
+            ("C", "CG", 1629, 1627, Positive, (544, 544, "T", "")),
+            ("C", "CGGA", 1629, 1627, Positive, (543, 544, "", "G")),
+            ("T", "TTGG", 10083, 10081, Negative, (3361, 3362, "", "W")),
+            ("A", "ACTG", 1630, 1630, Positive, (544, 545, "", "A")),
+            ("A", "ATCG", 1630, 1630, Positive, (544, 544, "T", "IA")),
+            ("CA", "C", 1629, 1627, Positive, (544, 544, "T", "")),
+            ("CACT", "C", 1629, 1627, Positive, (544, 544, "T", "")),
+            ("TCTG", "T", 10083, 10081, Negative, (3362, 3362, "L", "")),
+            (
+                "TCTGAGC",
+                "T",
+                10083,
+                10081,
+                Negative,
+                (3362, 3362, "LS", ""),
+            ),
+            ("ACTG", "A", 1630, 1630, Positive, (544, 545, "TE", "K")),
+            ("CTGA", "C", 1631, 1630, Positive, (545, 545, "E", "")),
+            ("CTGAGCA", "C", 1631, 1630, Positive, (545, 545, "EQ", "")),
+            ("ACTGAGC", "A", 1630, 1630, Positive, (544, 546, "TEQ", "K")),
+            ("CTCT", "C", 10082, 10081, Negative, (3362, 3362, "L", "")),
+            ("TCTC", "T", 10081, 10081, Negative, (3361, 3361, "S", "")),
+            (
+                "CTCTGAG",
+                "C",
+                10082,
+                10081,
+                Negative,
+                (3362, 3362, "LS", ""),
+            ),
+        ];
+        for (reference, alternate, position, aligned, strand, expected) in rows {
+            let coding = if strand == Positive { &pik3ca } else { &muc16 };
+            let change = protein_change(
+                reference, alternate, position, aligned, coding, strand, false,
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    change.start,
+                    change.end,
+                    change.ref_aa.as_str(),
+                    change.alt_aa.as_str()
+                ),
+                expected,
+                "{reference}>{alternate} at {position}"
+            );
+        }
     }
 }

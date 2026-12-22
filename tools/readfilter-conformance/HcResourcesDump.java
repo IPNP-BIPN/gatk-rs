@@ -11,7 +11,8 @@
  * Read set: HcEndToEndDump's. The resources are written from a first plain run's calls: a dbSNP
  * file with every other call under an rsID and the rest with another alternate, a comparison with
  * every third call, and a population callset with counts at every call and at a few reference
- * positions. Each is indexed. Runs in ONE JVM, in this order.
+ * positions. Then callsets of one record each, over a base of the reference: the counts it may
+ * carry, and the exception of those it may not. Each is indexed. Runs in ONE JVM, in this order.
  *
  * Output:
  *
@@ -125,6 +126,36 @@ public class HcResourcesDump {
         HcAllAnnotationsDump.run(dir, "ramped-resources", ramped, e2eBam, e2eFasta,
                 List.of("--dbsnp", db, "--comparison:truth", co, "--population-callset", po,
                         "-ERC", "GVCF", "--sample-name", "s1", "-L", "chr1"));
+
+        final String base = references[0].substring(299, 300);
+        final String[] others = "ACGT".replace(base, "").split("");
+        final String one = others[0];
+        final String two = others[0] + "," + others[1];
+        for (final String[] record : new String[][]{
+                {"two-counts-for-two", base, two, "AC=4,2;AN=40"},
+                {"one-count-for-two", base, two, "AC=4;AN=40"},
+                {"two-counts-for-one", base, one, "AC=4,2;AN=40"},
+                {"one-count-for-none", base, ".", "AC=4;AN=40"},
+                {"mleac-before-ac", base, one, "MLEAC=4,2;AC=4;AN=40"},
+                {"ac-of-a-dot", base, one, "AC=.;AN=40"},
+                {"ac-of-a-count-and-a-dot", base, two, "AC=4,.;AN=40"},
+                {"ac-of-a-decimal", base, one, "AC=4.0;AN=40"},
+                {"ac-without-a-value", base, one, "AC;AN=40"},
+                {"an-alone", base, one, "AN=40"},
+                {"an-of-zero", base, one, "AC=4;AN=0"},
+                {"an-of-a-dot", base, one, "AC=4;AN=."},
+                {"an-without-a-value", base, one, "AC=4;AN"},
+                {"an-of-two", base, one, "AC=4;AN=40,41"},
+                {"ac-alone", base, one, "AC=4"},
+                {"af-alone", base, one, "AF=0.1"},
+                {"no-info", base, one, "."},
+                {"another-reference", others[0], others[1], "AC=4;AN=40"}}) {
+            final String callset = resource(dir, record[0], header + String.join("\t",
+                    "chr1", "300", ".", record[1], record[2], ".", ".", record[3]) + "\n").toString();
+            HcAllAnnotationsDump.run(dir, "hc-population-" + record[0], hc, e2eBam, e2eFasta,
+                    List.of("--population-callset", callset, "-ERC", "BP_RESOLUTION",
+                            "--sample-name", "s1", "-L", "chr1:299-301"));
+        }
     }
 
     /** A resource VCF, printed and indexed beside itself. */

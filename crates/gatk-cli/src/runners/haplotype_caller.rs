@@ -16,10 +16,12 @@ use gatk_engine::assembly_region_trimmer::TrimmerArguments;
 use gatk_engine::pair_hmm_likelihood_engine::{LikelihoodEngineArguments, PcrErrorModel};
 use gatk_engine::read_threading_assembler::AssemblerSettings;
 use gatk_tools::genotyping_engine::{Configuration, SubsetMethod};
+use gatk_tools::gvcf_blocks::{BlockCombiner, Folded, RecordLines};
 use gatk_tools::haplotype_caller::{self as hc, HaplotypeCallerArguments};
 use gatk_tools::haplotype_caller_engine::IsActiveArguments;
 use gatk_tools::hc_genotyping::HcGenotypingArguments;
 use gatk_tools::hc_region::{AssemblerArguments, RegionAssemblyArguments};
+use gatk_tools::reference_confidence_model::RefRecord;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 
 /// The tool's arguments this port reads. Any other argument the tool declares, apart from the
@@ -504,26 +506,15 @@ fn ploidy_regions(
     let (_, text) = open_feature_input(&path)?;
     let mut regions = Vec::new();
     for line in text.lines() {
-        if line.trim().is_empty()
-            || line.starts_with('#')
-            || line.starts_with("track")
-            || line.starts_with("browser")
+        let feature = match htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One)
         {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        let contig = fields[0].to_string();
-        let start = fields
-            .get(1)
-            .and_then(|f| f.trim().parse::<i32>().ok())
-            .unwrap_or(0)
-            + 1;
-        let end = fields
-            .get(2)
-            .and_then(|f| f.trim().parse::<i32>().ok())
-            .unwrap_or(0);
+            Ok(Some(feature)) => feature,
+            Ok(None) => continue,
+            Err(error) => return Err(refuse(Thrown::non_user(error.class(), error.message()))),
+        };
+        let (contig, start, end) = (feature.contig, feature.start, feature.end);
         let place = format!("{contig}:{start}-{end}");
-        let count = match fields.get(3).and_then(|f| f.trim().parse::<i64>().ok()) {
+        let count = match feature.name.parse::<i64>().ok() {
             Some(count) if count <= i64::from(i32::MAX) && count >= i64::from(i32::MIN) => count,
             _ => {
                 return Err(refuse(Thrown::non_user(
@@ -661,19 +652,6 @@ fn limitation(what: &str) -> Thrown {
     )
 }
 
-/// The refusal of any declared argument the port does not read.
-fn unimplemented_bcf() -> Thrown {
-    Thrown {
-        failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException$UnimplementedFeature",
-        message: Some(
-            "It is currently not possible to write a BCF file on spark.  See \
-             https://github.com/broadinstitute/gatk/issues/4303 for more details ."
-                .to_string(),
-        ),
-    }
-}
-
 /// `HaplotypeCallerSpark.runTool`'s own checks, in its order.
 /// The engine's debug files on Spark: its executor never calls `shutdown`, so what they hold is
 /// whatever their buffers happened to flush, and the port does not pretend to reproduce that.
@@ -716,9 +694,7 @@ fn annotation_broadcast_refusal(parser: &Parser) -> Result<(), Thrown> {
 
 fn spark_refusals(parser: &Parser, header: &SamHeader) -> Result<(), Thrown> {
     let output = argument(parser, "output").unwrap_or_default();
-    if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
-        return Err(unimplemented_bcf());
-    }
+    super::spark_runners::refuse_spark_bcf(&output)?;
     let illegal =
         |message: &str| Thrown::non_user("java.lang.IllegalArgumentException", message.to_string());
     if argument(parser, "dbsnp").is_some() {
@@ -836,7 +812,7 @@ fn refuse_unported(parser: &Parser, tool: &str) -> Result<(), Thrown> {
     Ok(())
 }
 
-fn pcr_model(parser: &Parser) -> PcrErrorModel {
+pub(crate) fn pcr_model(parser: &Parser) -> PcrErrorModel {
     match scalar(parser, "pcr-indel-model").as_deref() {
         Some("NONE") => PcrErrorModel::None,
         Some("HOSTILE") => PcrErrorModel::Hostile,
@@ -876,9 +852,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let pipeline = tool == "ReadsPipelineSpark";
     let spark = pipeline || tool == "HaplotypeCallerSpark";
     refuse_unported(parser, tool)?;
-    // The kernels this port carries: the Java LOGLESS_CACHING PairHMM behind the PairHMM engine.
-    // FASTEST_AVAILABLE resolves to it wherever GKL's native kernel does not load, which is the
-    // reference container; a kernel named outright is refused.
+    // The likelihood engines this port carries; the PairHMM kernels are below.
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
         None | Some("PairHMM") | Some("FlowBased") | Some("FlowBasedHMM") => {}
         Some(other) => {
@@ -888,7 +862,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
     }
     // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // FASTEST_AVAILABLE stays on the Java kernel.
+    // LOGLESS_CACHING is the Java-order kernel; FASTEST_AVAILABLE (the default) puts fgkl's ahead of
+    // it, for the same calls (`pairhmm_fgkl`).
     match scalar(parser, "pair-hmm-implementation").as_deref() {
         None
         | Some("LOGLESS_CACHING")
@@ -1076,21 +1051,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
 
     // `getAllIntervalsForReference` when no `-L` was given: over the reads' dictionary for a walker,
     // over the best available one, which is the reference's, on Spark.
-    let contigs: Vec<gatk_engine::interval::SimpleInterval> = if spark {
-        let sequences = reference.sequences().iter();
-        sequences
-            .filter_map(|(name, length)| {
-                gatk_engine::interval::SimpleInterval::new(name, 1, *length as i32)
-            })
-            .collect()
-    } else {
-        let sequences = header.sequences.iter();
-        sequences
-            .filter_map(|sequence| {
-                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-            })
-            .collect()
-    };
+    let contigs = super::spark_runners::all_contigs(spark.then_some(&reference), &header);
     let contig_length = |name: &str| {
         let contig = contigs.iter().find(|contig| contig.contig == name);
         contig.map_or(i32::MAX, |contig| contig.end)
@@ -1101,8 +1062,14 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     } else {
         intervals
     };
-    let shard_size = number_or(parser, "read-shard-size", 5000).max(1);
-    let shard_padding = number_or(parser, "read-shard-padding", 100).max(0);
+    let shard_size = super::spark_runners::shard_size(parser, "read-shard-size", 5000)?;
+    let shard_padding = number_or(parser, "read-shard-padding", 100);
+    if shard_padding < 0 {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "shardPadding must be >= 0",
+        ));
+    }
     // `AssemblyRegionWalkerSpark.editIntervals`: the reads are loaded over the intervals, given or
     // not, with a shard's padding.
     let loaded: Vec<gatk_engine::interval::SimpleInterval> = traversal
@@ -1120,17 +1087,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         read_filter(parser, &filters, &header)?
     };
     let transform_mapping_quality = flag(parser, "transform-dragen-mapping-quality");
-    // `getReads`; the pipeline has done its own. An index gives an unmapped read where its mate put
-    // it; among the lines of a SAM, each looked at for itself, it overlaps nothing.
-    let lines = arguments(parser, "input")
-        .concat()
-        .to_lowercase()
-        .ends_with(".sam");
+    let strict = spark && flag(parser, "strict");
+    let shuffle = spark && flag(parser, "shuffle");
+    // What `load` below gives, for the strict traversal, which asks the index region by region.
     let is_loaded = |read: &htsjdk_bam::record::BamRecord| {
-        let end = match read.read_unmapped() && !lines {
-            true => read.alignment_start,
-            false => read.alignment_end(),
-        };
         pipeline
             || loaded.iter().any(|interval| {
                 header
@@ -1138,7 +1098,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                     .get(read.reference_index.max(0) as usize)
                     .is_some_and(|sequence| sequence.name == interval.contig)
                     && read.alignment_start <= interval.end
-                    && end >= interval.start
+                    && read.alignment_end() >= interval.start
             })
     };
     let prepare = |mut read: htsjdk_bam::record::BamRecord| -> Result<_, Thrown> {
@@ -1158,32 +1118,23 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
         Ok(Some(read))
     };
-    // With an index each shard is queried, and a read the transformers refuse refuses when the
-    // traversal reaches it, its class kept here.
+    // Each shard is queried, and a read the transformers refuse refuses when the traversal reaches
+    // it, its class kept here.
     let refused = std::cell::RefCell::new(None);
+    // Disq needs an index for anything but SAM text: with no `-L` the intervals are the contigs.
+    if spark && !pipeline && !source.has_index() && !source.scans() {
+        return Err(super::spark_runners::no_spark_index(
+            &arguments(parser, "input")[0],
+        ));
+    }
+    // `getReads`; the pipeline has done its own.
     let load = || {
-        let reads = if pipeline {
-            source.records_all()
-        } else {
-            source.query_iter(&loaded)
-        };
-        reads.map_err(|error| Thrown::user(format!("{error:?}")))
-    };
-    let (reads, queried) = if !spark {
-        super::assembly_region_reads(&source, &prepare)?
-    } else if source.has_index() {
-        // With an index the shards are queried, and only the reads the refusals below ask about
-        // are held: the first, and the first that no shard takes.
-        let mut asked: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
-        super::for_each_prepared(load()?, &prepare, |read| {
-            let unshardable = || super::spark_runners::is_unshardable(&read, shard_size);
-            if asked.is_empty() || (asked.len() == 1 && unshardable()) {
-                asked.push(read);
-            }
-        })?;
-        (asked, true)
-    } else {
-        (super::prepare_reads(&source, &prepare)?, false)
+        let intervals = if pipeline { &[][..] } else { &loaded };
+        let kept = |read: &htsjdk_bam::record::BamRecord| filter(read);
+        let refused = super::spark_runners::reads_traversal_error;
+        gatk_tools::read_walker::traverse_iter(&source, intervals, false, kept)
+            .map(|reads| reads.map(move |read| read.map_err(refused)))
+            .map_err(refused)
     };
 
     // `DragstrParamUtils.parse(hcArgs.likelihoodArgs.dragstrParams)`.
@@ -1261,7 +1212,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
         priors
     });
-    let arguments = HaplotypeCallerArguments {
+    let mut arguments = HaplotypeCallerArguments {
+        intervals_apart: spark && !strict,
         trimmer: TrimmerArguments {
             assembly_region_padding: region.assembly_region_padding,
             indel_padding_for_genotyping: region.indel_padding_for_genotyping,
@@ -1276,6 +1228,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         region,
         assembler: assembler_arguments(parser, flag(parser, "adaptive-pruning")),
         pileup_detection: super::pileup_detection_arguments(parser),
+        track_pileups: !spark || (pipeline && !flag(parser, "strict")),
         // The pipeline hands its regions no features, so the file is read and then has nothing to say.
         given_alleles: super::given_alleles(parser)?.filter(|_| !pipeline),
         assembly_region_out: argument(parser, "assembly-region-out").map(std::path::PathBuf::from),
@@ -1378,7 +1331,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             gap_continuation_penalty: number_or(parser, "pair-hmm-gap-continuation-penalty", 10)
                 as i8,
             log10_global_read_mismapping_rate: if mismapping < 0.0 {
-                -f64::MAX
+                f64::NEG_INFINITY
             } else {
                 mismapping / -10.0
             },
@@ -1415,6 +1368,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             },
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
             native_pair_hmm: native_pair_hmm(parser),
+            fgkl_pair_hmm: fgkl_pair_hmm(parser),
         },
         genotyping: HcGenotypingArguments {
             contamination: contamination.clone(),
@@ -1491,6 +1445,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         priors,
         sample_name: sample_name.clone(),
         disable_optimizations: flag(parser, "disable-optimizations"),
+        shards_without_reads: Vec::new(),
         flow_collapse_hmer_size: number_or(parser, "flow-assembly-collapse-hmer-size", 0),
         flow_collapse_partial_mode: flag(parser, "flow-assembly-collapse-partial-mode"),
         ramps_debug_post_assembler_on: flag(parser, "ramps-debug-post-assembler-on"),
@@ -1529,8 +1484,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     };
 
     // The contig asked for last is kept: a Spark run asks for it again at every shard.
-    let mut last_contig: Option<(String, std::rc::Rc<Vec<u8>>)> = None;
-    let mut contig_bases = |contig: &str| -> Result<std::rc::Rc<Vec<u8>>, String> {
+    let mut last_contig: Option<(String, std::sync::Arc<Vec<u8>>)> = None;
+    let mut contig_bases = |contig: &str| -> Result<std::sync::Arc<Vec<u8>>, String> {
         if let Some((_, bases)) = last_contig.as_ref().filter(|(name, _)| name == contig) {
             return Ok(bases.clone());
         }
@@ -1540,7 +1495,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             .find(|(name, _)| name == contig)
             .map(|(_, length)| *length as i32)
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
-        let bases = std::rc::Rc::new(
+        let bases = std::sync::Arc::new(
             reference
                 .query(contig, 1, length)
                 .map_err(|error| format!("{error:?}"))?,
@@ -1558,9 +1513,42 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             )),
         )
     });
+    // The iterator over a shard's loci, in a task, which `--shuffle` runs for no shard without reads.
+    let refuse_unknown_contigs = || match super::spark_runners::header_knows(&header, &traversal) {
+        true => Ok(()),
+        false => Err(super::spark_runners::evidence_task_failure(
+            super::spark_runners::NO_COMPARISON,
+        )),
+    };
+    let sizes = (shard_size, shard_padding);
+    let mut unindexed = Vec::new();
     if spark {
-        super::spark_runners::no_reads_refusal(parser, &reads, &traversal, shard_size)?;
-        super::spark_runners::unshardable_read_refusal(parser, &reads, &header, shard_size)?;
+        use super::spark_runners as spark;
+        let places = spark::contig_places(&contigs, &header);
+        let mut reads = load()?;
+        let first = reads.next().transpose()?;
+        let found = (first.as_ref()).map(|read| spark::place_of(read, &places, &header));
+        spark::first_refusal(parser, found, &traversal, shard_size)?;
+        if strict {
+            // shortcut: `--shuffle` leaves the activity of the shards in the order of their hashes,
+            // so that regions end where two of them do not follow each other, and none for a shard
+            // without a read. Here it is as without it.
+            if !shuffle {
+                refuse_unknown_contigs()?;
+                let reads = first.into_iter().map(Ok).chain(reads);
+                let sharded =
+                    spark::reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads);
+                for shard in sharded {
+                    let (shard, reads) = shard?;
+                    if reads.is_empty() && !spark::in_order(&places) {
+                        arguments.shards_without_reads.push(shard);
+                    }
+                }
+            }
+            if !source.has_index() {
+                unindexed = load()?.collect::<Result<_, _>>()?;
+            }
+        }
     }
     // `makeVCFHeader`.
     let compound =
@@ -1725,103 +1713,156 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     };
     // The calls go to the VCF as the regions make them.
     let mut final_header = vcf_header.clone();
-    let combiner = gvcf_combiner(parser, &emit_mode, spark, &mut final_header);
+    let mut combiner = gvcf_combiner(parser, &emit_mode, spark, &mut final_header);
+    if spark {
+        // `VariantsSparkSink`, before any task but the strict mode's.
+        combiner = Ok(combiner?);
+        super::spark_runners::refuse_vcf_name(&output)?;
+        if !strict && !shuffle {
+            refuse_unknown_contigs()?;
+        }
+    }
     if flag(parser, "sites-only-vcf-output") {
         final_header.samples.clear();
     }
-    let mut streamed = StreamedVcf::new(parser, &output, &final_header, combiner, spark);
-    let called = if spark && !flag(parser, "strict") {
-        // Sorted, as anything with an index is: each shard's reads are what is left of the last
-        // shard's and what starts before this one's end.
-        let stream: gatk_engine::assembly_region_walker::ReadStream<'_> = if queried {
-            Box::new(load()?.map(|read| read.map_err(|error| format!("{error:?}"))))
-        } else {
-            Box::new(std::iter::empty())
-        };
-        let mut stream = stream.peekable();
-        let mut held: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
-        let mut outcome = Ok(());
-        'shards: for interval in &traversal {
-            let contig_index = header
-                .sequences
-                .iter()
-                .position(|sequence| sequence.name == interval.contig)
-                .map_or(-1, |index| index as i32);
-            for start in (interval.start..=interval.end).step_by(shard_size as usize) {
-                let shard = gatk_engine::interval::SimpleInterval {
-                    contig: interval.contig.clone(),
-                    start,
-                    end: (start + shard_size - 1).min(interval.end),
-                };
-                let padded_start = (shard.start - shard_padding).max(1);
-                let padded_end = (shard.end + shard_padding).min(contig_length(&shard.contig));
-                let in_shard = |read: &htsjdk_bam::record::BamRecord| {
-                    read.reference_index == contig_index
-                        && read.alignment_start <= padded_end
-                        && read.alignment_end() >= padded_start
-                };
-                if queried {
-                    held.retain(in_shard);
-                    while let Some(read) = stream.next_if(|read| {
-                        !read.as_ref().is_ok_and(|read| {
-                            (read.reference_index, read.alignment_start)
-                                > (contig_index, padded_end)
-                        })
-                    }) {
-                        let read = read.map_err(Thrown::user)?;
-                        held.extend(prepare(read)?.filter(in_shard));
-                    }
-                } else {
-                    held = reads
-                        .iter()
-                        .filter(|read| in_shard(read))
-                        .cloned()
-                        .collect();
-                }
-                let shard_reads =
-                    gatk_engine::assembly_region_walker::WalkerReads::held(&held, &header);
-                outcome = hc::call_variants_to(
-                    &shard_reads,
-                    &header,
-                    std::slice::from_ref(&shard),
-                    &arguments,
-                    &annotator,
-                    &resources,
-                    &mut contig_bases,
-                    &mut random,
-                    assembly_variants.as_ref().map(|(_, queue)| queue),
-                    &mut |calls| streamed.take(calls),
-                );
-                if outcome.is_err() {
-                    break 'shards;
-                }
-            }
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&final_header)
+        .with_missing_fields(htsjdk_vcf::encoder::MissingFields::Refuse);
+    let sites_only = flag(parser, "sites-only-vcf-output");
+    let add_line = |mut record: htsjdk_vcf::variant::VariantContext, lines: &mut String| {
+        if sites_only {
+            record.genotypes = Vec::new().into();
         }
-        outcome
-    } else {
-        let walker_reads = if queried {
-            super::queried_reads(
-                &source,
-                &header,
-                &prepare,
-                &refused,
-                Some(gatk_engine::assembly_region_walker::WINDOW),
-            )
-        } else {
-            gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
+        (encoder.encode_into(&record, lines)).map_err(super::encode_refusal)?;
+        lines.push('\n');
+        Ok(())
+    };
+    let lines = RecordLines::new(&final_header, &add_line);
+    let apart = combiner.as_ref().ok().cloned().flatten();
+    // On any thread; what it leaves to the output's hangs on the regions before.
+    let digest = |calls: Vec<RefRecord>| match &apart {
+        Some(combiner) => (combiner.fold(calls, &lines))
+            .map_or_else(Made::InTurn, |folded| Made::Folded(Box::new(folded))),
+        None => {
+            let mut text = String::new();
+            let mut records = RefRecord::build(calls).into_iter();
+            let added = records.try_for_each(|record| add_line(record, &mut text));
+            Made::Lines(added.map(|()| text))
+        }
+    };
+    let mut streamed = StreamedVcf::new(parser, &output, &final_header, combiner, &lines, spark);
+    use gatk_engine::assembly_region_walker::WalkerReads;
+    let called = if spark && !strict {
+        use super::spark_runners as spark;
+        type Read = Result<htsjdk_bam::record::BamRecord, Thrown>;
+        let read = |_: &()| -> Box<dyn Iterator<Item = Read> + '_> {
+            match load() {
+                Ok(reads) => Box::new(reads),
+                Err(refusal) => Box::new(std::iter::once(Err(refusal))),
+            }
         };
-        hc::call_variants_to(
-            &walker_reads,
-            &header,
-            &traversal,
-            &arguments,
-            &annotator,
-            &resources,
-            &mut contig_bases,
-            &mut random,
-            assembly_variants.as_ref().map(|(_, queue)| queue),
-            &mut |calls| streamed.take(calls),
-        )
+        gatk_tools::in_order::read_ahead(read, |stream| {
+            let reads = stream(&());
+            let sharded =
+                spark::reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads);
+            // `--shuffle` gives the shards that have a read, in an order of its own.
+            let (shards, sharded): (Vec<_>, spark::Shards<'_, _>) = if shuffle {
+                let sharded = sharded.collect::<Result<Vec<_>, _>>()?;
+                let shards = sharded.iter().map(|(shard, _)| shard.clone()).collect();
+                (shards, Box::new(sharded.into_iter().map(Ok)))
+            } else {
+                (spark::shards_of(&traversal, shard_size).collect(), sharded)
+            };
+            let sharded = std::cell::RefCell::new(sharded);
+            let stopped = std::cell::RefCell::new(None);
+            let shard_reads = WalkerReads {
+                // The shards are asked for in their order, each once.
+                query: Box::new(|shard| {
+                    let own = sharded.borrow_mut().next().expect("each shard is given");
+                    match own {
+                        Ok((_, reads)) => {
+                            let (shard, header) = (shard.clone(), &header);
+                            let overlaps = gatk_engine::assembly_region_walker::overlaps_shard;
+                            Box::new(
+                                (reads.into_iter())
+                                    .filter(move |read| overlaps(read, &shard, header))
+                                    .map(Ok),
+                            )
+                        }
+                        Err(refusal) => {
+                            stopped.borrow_mut().get_or_insert(refusal);
+                            Box::new(std::iter::once(Err(String::new())))
+                        }
+                    }
+                }),
+                window: None,
+                strict_order: false,
+            };
+            // A file beside the calls is each shard's own, as are the loci and the reads pileup
+            // detection gathers. Regions told apart by their intervals need these in order.
+            let apart = shuffle
+                || arguments.leaves_files()
+                || arguments.pileup_detection.use_pileup_detection;
+            let at_once = if apart { 1 } else { shards.len().max(1) };
+            let outcome = gatk_tools::in_order::write_behind(
+                |made| streamed.take(made),
+                |emit| {
+                    shards.chunks(at_once).try_for_each(|shards| {
+                        hc::call_variants_to(
+                            &shard_reads,
+                            &header,
+                            shards,
+                            &arguments,
+                            &annotator,
+                            &resources,
+                            &mut contig_bases,
+                            &mut random,
+                            assembly_variants.as_ref().map(|(_, queue)| queue),
+                            &digest,
+                            emit,
+                        )
+                    })
+                },
+            );
+            drop(shard_reads);
+            match (stopped.into_inner(), outcome) {
+                (Some(refusal), Err(error)) if error.message.is_empty() => Err(refusal),
+                // A region before the refusal failed, and the run ended there.
+                (_, outcome) => Ok(outcome),
+            }
+        })?
+    } else {
+        let mut traversal = traversal.clone();
+        if strict {
+            // The regions take their reads in the order of the reads' own dictionary.
+            traversal.sort_by_cached_key(|interval| {
+                (header.sequences.iter()).position(|known| known.name == interval.contig)
+            });
+        }
+        let mut call = |reads: &WalkerReads<'_>| {
+            gatk_tools::in_order::write_behind(
+                |made| streamed.take(made),
+                |emit| {
+                    hc::call_variants_to(
+                        reads,
+                        &header,
+                        &traversal,
+                        &arguments,
+                        &annotator,
+                        &resources,
+                        &mut contig_bases,
+                        &mut random,
+                        assembly_variants.as_ref().map(|(_, queue)| queue),
+                        &digest,
+                        emit,
+                    )
+                },
+            )
+        };
+        if !spark || source.has_index() {
+            super::walk_queried(parser, &source, &header, &prepare, &refused, false, call)
+        } else {
+            call(&WalkerReads::held(&unindexed, &header))
+        }
     };
     drop(random);
     // A failure mid-traversal still writes what came before it, and the writer's own refusal of
@@ -1835,7 +1876,17 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 error.message,
             ));
         }
-        Err(error) if spark_task_failure(spark, &error.message) => {
+        // On Spark a GVCF goes through `GVCFBlockCombiningIterator`, whose constructor pulls calls
+        // until a first record is finished, inside `mapPartitions` and outside the Hadoop writer's
+        // abort handler: a failure there fails the executor task first. Elsewhere the writer logs
+        // the exception itself.
+        Err(error)
+            if spark_task_failure(spark, &error.message)
+                || (spark
+                    && emit_mode == "GVCF"
+                    && !error.at_startup
+                    && streamed.stream.is_none()) =>
+        {
             eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
             return Err(Thrown::non_user(
                 "org.apache.spark.SparkException",
@@ -1893,9 +1944,6 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         if let Some(failure) = failure {
             return Err(failure);
         }
-        if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
-            return Err(unimplemented_bcf());
-        }
         if let Some(path) = argument(parser, "bam-output") {
             std::fs::write(&path, b"").map_err(|error| {
                 Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
@@ -1915,18 +1963,21 @@ fn gvcf_combiner(
     emit_mode: &str,
     spark: bool,
     vcf_header: &mut VcfHeader,
-) -> Result<Option<gatk_tools::gvcf_blocks::BlockCombiner>, Thrown> {
+) -> Result<Option<BlockCombiner>, Thrown> {
     if emit_mode != "GVCF" {
         return Ok(None);
     }
     let bands: Vec<i32> = arguments_or_default_bands(parser);
     let partitions = gatk_tools::gvcf_blocks::parse_partitions(&bands).map_err(|message| {
+        if spark {
+            return Thrown::non_user("java.lang.IllegalArgumentException", message);
+        }
         Thrown::command_line(format!(
             "Argument GQBands has a bad value: are malformed: {message}"
         ))
     })?;
     gatk_tools::gvcf_blocks::add_ranges_to_header(vcf_header, &partitions);
-    Ok(Some(gatk_tools::gvcf_blocks::BlockCombiner::new(
+    Ok(Some(BlockCombiner::new(
         partitions,
         // `VariantsSparkSink` builds its `GVCFWriter` without the argument.
         !spark && flag(parser, "floor-blocks"),
@@ -1939,21 +1990,27 @@ fn gvcf_combiner(
 /// the combiner's, then the encoder's, and a refusal leaves the output untouched, as when the
 /// held text was refused before it was written.
 struct StreamedVcf<'a> {
-    parser: &'a Parser,
+    opening: super::vcf_stream::Opening,
     output: &'a str,
     header: &'a VcfHeader,
-    encoder: htsjdk_vcf::encoder::VcfEncoder<'a>,
-    sites_only: bool,
+    lines: &'a RecordLines<'a, Thrown>,
     /// `Err` is the GQ bands' refusal.
-    combiner: Result<Option<gatk_tools::gvcf_blocks::BlockCombiner>, Thrown>,
+    combiner: Result<Option<BlockCombiner>, Thrown>,
     combining: Option<Thrown>,
     /// The encoder's refusal; the combiner still sees every record, as it saw them all first.
     encoding: Option<Thrown>,
     /// Opened at the first record, so a run that fails before any writes nothing.
     stream: Option<super::vcf_stream::VcfStream>,
-    line: String,
-    /// `VariantsSparkSink`'s file: see [`super::vcf_stream::VcfStream::open_spark`].
-    spark: bool,
+}
+
+/// What a region's calls are made into on the thread that called it.
+enum Made {
+    /// Their lines, or the encoder's refusal.
+    Lines(Result<String, Thrown>),
+    /// With `-ERC GVCF`, their blocks.
+    Folded(Box<Folded>),
+    /// With `-ERC GVCF`, calls whose blocks hang on more than the block before them.
+    InTurn(Vec<RefRecord>),
 }
 
 impl<'a> StreamedVcf<'a> {
@@ -1961,94 +2018,81 @@ impl<'a> StreamedVcf<'a> {
         parser: &'a Parser,
         output: &'a str,
         header: &'a VcfHeader,
-        combiner: Result<Option<gatk_tools::gvcf_blocks::BlockCombiner>, Thrown>,
+        combiner: Result<Option<BlockCombiner>, Thrown>,
+        lines: &'a RecordLines<'a, Thrown>,
         spark: bool,
     ) -> Self {
         StreamedVcf {
-            parser,
+            opening: super::vcf_stream::Opening::of(parser, &header.write(), spark),
             output,
             header,
-            encoder: htsjdk_vcf::encoder::VcfEncoder::new(header)
-                .with_missing_fields(htsjdk_vcf::encoder::MissingFields::Refuse),
-            sites_only: flag(parser, "sites-only-vcf-output"),
+            lines,
             combiner,
             combining: None,
             encoding: None,
             stream: None,
-            line: String::new(),
-            spark,
         }
     }
 
-    /// A region's calls, its hom-ref sites folded into blocks without building their records.
-    fn take(&mut self, calls: Vec<gatk_tools::reference_confidence_model::RefRecord>) {
-        use gatk_tools::reference_confidence_model::RefRecord;
+    /// A region's calls.
+    fn take(&mut self, made: Made) {
         if self.combining.is_some() {
             return;
         }
-        let ready = match &mut self.combiner {
-            Err(_) => return,
-            Ok(None) => calls
-                .into_iter()
-                .map(RefRecord::into_variant_context)
-                .collect(),
-            Ok(Some(combiner)) => {
-                let mut ready = Vec::new();
-                for record in calls {
-                    let submitted = match record {
-                        RefRecord::Site(site) => combiner.submit_site(site),
-                        RefRecord::Call(vc) => combiner.submit(vc),
-                    };
-                    if let Err(error) = submitted {
-                        self.combining = Some(Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
-                        return;
-                    }
-                    ready.extend(combiner.drain());
-                }
-                ready
-            }
+        let combined = match (&mut self.combiner, made) {
+            (Err(_), _) => return,
+            (_, Made::Lines(lines)) => return self.write(lines),
+            (Ok(None), _) => unreachable!("blocks are a combiner's"),
+            (Ok(Some(combiner)), Made::Folded(folded)) => combiner.append(*folded),
+            (Ok(Some(combiner)), Made::InTurn(calls)) => (calls.iter())
+                .try_for_each(|call| combiner.submit_from_model(call))
+                .map(|()| String::new()),
         };
-        self.write(ready);
+        match combined {
+            Ok(after) => {
+                self.write_blocks();
+                self.write(Ok(after));
+            }
+            Err(error) => {
+                self.combining = Some(Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+            }
+        }
     }
 
-    fn write(&mut self, records: Vec<htsjdk_vcf::variant::VariantContext>) {
+    /// What the combiner is done with.
+    fn write_blocks(&mut self) {
+        if let Ok(Some(combiner)) = &mut self.combiner {
+            let mut lines = String::new();
+            let drained = combiner.drain_lines(self.lines, &mut lines);
+            self.write(drained.map(|()| lines));
+        }
+    }
+
+    fn write(&mut self, lines: Result<String, Thrown>) {
         if self.encoding.is_some() {
             return;
         }
-        for mut record in records {
-            if self.sites_only {
-                record.genotypes = Vec::new().into();
+        match lines {
+            Ok(lines) => {
+                for line in lines.split_inclusive('\n') {
+                    self.open().write_line(line);
+                }
             }
-            if let Err(error) = self.encoder.encode_into(&record, &mut self.line) {
-                self.encoding = Some(super::encode_refusal(error));
-                return;
-            }
-            self.line.push('\n');
-            let line = std::mem::take(&mut self.line);
-            self.open().write_line(&line);
-            self.line = line;
-            self.line.clear();
+            Err(refusal) => self.encoding = Some(refusal),
         }
     }
 
     /// The file, opened with its header at the first use.
     fn open(&mut self) -> &mut super::vcf_stream::VcfStream {
-        let (parser, output, header, spark) = (self.parser, self.output, self.header, self.spark);
+        let (opening, output, header) = (&self.opening, self.output, self.header);
         self.stream.get_or_insert_with(|| {
-            let open = if spark {
-                super::vcf_stream::VcfStream::open_spark
-            } else {
-                super::vcf_stream::VcfStream::open
-            };
-            open(parser, output, &header.write())
+            super::vcf_stream::VcfStream::open_as(opening, output, &header.write())
         })
     }
 
     /// What was written goes, as if no call had been made.
     fn discard(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            stream.abandon();
-        }
+        self.stream = None;
         if let Ok(combiner) = &mut self.combiner {
             *combiner = None;
         }
@@ -2059,8 +2103,7 @@ impl<'a> StreamedVcf<'a> {
     fn close(&mut self) -> Result<(), Thrown> {
         if let (Ok(Some(combiner)), None) = (&mut self.combiner, &self.combining) {
             combiner.end_of_input();
-            let rest = combiner.drain();
-            self.write(rest);
+            self.write_blocks();
         }
         let bands = std::mem::replace(&mut self.combiner, Ok(None)).err();
         match bands.or(self.combining.take()).or(self.encoding.take()) {
@@ -2073,15 +2116,6 @@ impl<'a> StreamedVcf<'a> {
         self.close()?;
         self.open();
         self.stream.take().expect("just opened").finish()
-    }
-}
-
-/// A run that ends early leaves no partial file behind.
-impl Drop for StreamedVcf<'_> {
-    fn drop(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            stream.abandon();
-        }
     }
 }
 
@@ -2269,8 +2303,16 @@ pub(crate) fn dragstr_params(
     ))
 }
 
+/// fgkl's kernel: `FASTEST_AVAILABLE`, the default.
+fn fgkl_pair_hmm(parser: &Parser) -> bool {
+    matches!(
+        scalar(parser, "pair-hmm-implementation").as_deref(),
+        None | Some("FASTEST_AVAILABLE")
+    )
+}
+
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
+pub(crate) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
     matches!(
         scalar(parser, "pair-hmm-implementation").as_deref(),
         Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")

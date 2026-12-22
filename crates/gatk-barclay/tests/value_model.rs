@@ -526,6 +526,13 @@ fn a_mode_sets_only_what_the_command_line_did_not() {
         parser.value_of("defaulted-required"),
         Some(&Value::Str("mode".to_string()))
     );
+    // `getCommandLine()` is rendered before the mode is applied, so it shows the default as one.
+    let parsed = parser
+        .definitions_as_parsed()
+        .iter()
+        .find(|definition| definition.long_name() == "defaulted-required")
+        .expect("a declared argument");
+    assert!(!parsed.has_been_set());
     let unknown = parser
         .set_mode_values(&[("no-such-argument", "x")])
         .expect_err("not declared");

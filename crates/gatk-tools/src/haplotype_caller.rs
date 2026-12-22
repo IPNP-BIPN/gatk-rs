@@ -21,26 +21,33 @@
 //! command line.
 
 use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
-use gatk_engine::assembly_region_iterator::{group_intervals_by_contig, AssemblyRegionArgs};
+use gatk_engine::assembly_region_iterator::{
+    group_intervals_by_contig, ActivityAnswer, AssemblyRegionArgs, TraversedRegion,
+};
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArguments};
 use gatk_engine::assembly_region_walker::{
-    make_read_shards, needs_downsampler, Downsampler, ShardWalk, WalkerReads,
+    make_read_shards, needs_downsampler, Downsampler, RegionWalk, WalkerError, WalkerReads, Window,
+    WINDOW,
 };
 use gatk_engine::downsampling::positional_downsample_with;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
+use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineArguments;
 use gatk_engine::smith_waterman::SmithWatermanJavaAligner;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
-use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
+use crate::haplotype_caller_engine::{
+    ActiveRegionEvaluator, ActivityState, ActivityType, IsActiveArguments,
+};
 use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments, VariantResources};
 use crate::hc_region::{
-    assembler_from, genotype_region, prepare_region, AssemblerArguments, CallRegionContext,
-    RegionAssemblyArguments, RegionAssemblyError,
+    assembler_from, genotype_ahead, genotype_region, prepare_region, Ahead, AssemblerArguments,
+    CallRegionContext, Prepared, RegionAssemblyArguments, RegionAssemblyError,
 };
+use crate::in_order::{call_regions, threads, Stages};
 use crate::reference_confidence_model::RefRecord;
 use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 
@@ -48,11 +55,17 @@ use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 #[derive(Debug, Clone)]
 pub struct HaplotypeCallerArguments {
     pub region: AssemblyRegionArgs,
+    /// Each traversal interval is a shard of its own, called as if the others were not there, as
+    /// HaplotypeCallerSpark cuts them; else a contig's intervals are one shard.
+    pub intervals_apart: bool,
     pub is_active: IsActiveArguments,
     /// `--ploidy-regions`: each interval with the ploidy its name gives.
     pub ploidy_regions: Vec<PloidyRegion>,
     /// `PileupDetectionArgumentCollection`.
     pub pileup_detection: crate::pileup_based_alleles::PileupDetectionArguments,
+    /// `trackPileups`: whether a region keeps the pileups the detection reads, which
+    /// HaplotypeCallerSpark's never do.
+    pub track_pileups: bool,
     /// `--use-pdhmm` and its switches.
     pub pdhmm: Option<PdhmmArguments>,
     /// `--alleles`' records, and `--force-call-filtered-alleles`.
@@ -97,6 +110,9 @@ pub struct HaplotypeCallerArguments {
     pub sample_name: Option<String>,
     /// `--disable-optimizations`.
     pub disable_optimizations: bool,
+    /// What HaplotypeCallerSpark `--strict` cut its activity from and found no read for: their loci
+    /// are inactive whatever the regions find there.
+    pub shards_without_reads: Vec<SimpleInterval>,
     /// `--flow-assembly-collapse-hmer-size` (-1 asks the read groups) and
     /// `--flow-assembly-collapse-partial-mode`.
     pub flow_collapse_hmer_size: i32,
@@ -115,6 +131,24 @@ pub struct HaplotypeCallerArguments {
     pub on_ramp: Option<(crate::ramp_files::OnRampType, std::path::PathBuf)>,
     /// The BGZF level and deflater the run writes block-compressed files with.
     pub compression: (u32, htsjdk_bgzf::Deflater),
+}
+
+impl HaplotypeCallerArguments {
+    /// Whether a run leaves more than its calls: every [`call_variants_to`] writes these files
+    /// anew.
+    pub fn leaves_files(&self) -> bool {
+        self.bamout.is_some()
+            || self.assembly_region_out.is_some()
+            || self.haplotype_histogram_output.is_some()
+            || self.alm.is_some()
+            || self.assembly_state_output.is_some()
+            || self.genotyper_debug_output.is_some()
+            || self.off_ramp.is_some()
+            || self.likelihoods.results_file.is_some()
+            || (self.pdhmm.as_ref()).is_some_and(|pdhmm| pdhmm.results_file.is_some())
+            || self.assembler.graph_output.is_some()
+            || self.assembly.capture_assembly_failure_bam.is_some()
+    }
 }
 
 /// What a run refuses, with the Java class it would be thrown as.
@@ -143,6 +177,12 @@ impl HaplotypeCallerError {
             closing: true,
             ..HaplotypeCallerError::new("UserException.CouldNotCreateOutputFile", message)
         }
+    }
+}
+
+impl From<WalkerError> for HaplotypeCallerError {
+    fn from(error: WalkerError) -> Self {
+        HaplotypeCallerError::new(error.class(), error.message())
     }
 }
 
@@ -211,12 +251,13 @@ fn thrown_class(message: &str) -> Option<&str> {
 }
 
 /// The run: `reads` already filtered and in coordinate order, `intervals` the traversal
-/// intervals, and `contig_bases` a contig's whole sequence by name. Each region's calls go to
-/// `sink` as they are made, so that a writer can take them without the run's calls ever being
-/// held together (#1452). Hom-ref sites come as [`RefRecord::Site`], for the GVCF block combiner
-/// to fold without building their records.
+/// intervals, and `contig_bases` a contig's whole sequence by name. What `digest` makes of each
+/// region's calls, on any thread, goes to `sink` in the regions' order as they are made, so that a
+/// writer can take them without the run's calls ever being held together (#1452). Hom-ref sites
+/// come as [`RefRecord::Sites`], for the GVCF block combiner to fold without building their
+/// records.
 #[allow(clippy::too_many_arguments)]
-pub fn call_variants_to(
+pub fn call_variants_to<T: Send>(
     reads: &WalkerReads<'_>,
     header: &SamHeader,
     intervals: &[SimpleInterval],
@@ -226,7 +267,8 @@ pub fn call_variants_to(
     contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
-    sink: &mut dyn FnMut(Vec<RefRecord>),
+    digest: &(dyn Fn(Vec<RefRecord>) -> T + Sync),
+    sink: &mut dyn FnMut(T),
 ) -> Result<(), HaplotypeCallerError> {
     // `HaplotypeCallerGenotypingDebugger.initialize`, as the engine starts: its stream is never
     // closed, but writes through, so the file holds what was printed before any failure.
@@ -307,6 +349,7 @@ pub fn call_variants_to(
         assembly_variants,
         alm.as_ref(),
         assembly_state.as_ref(),
+        digest,
         sink,
     );
     if let (Some(path), Some(state)) = (&arguments.assembly_state_output, assembly_state) {
@@ -336,9 +379,10 @@ pub fn call_variants_to(
     outcome
 }
 
-/// [`call_variants_to`]'s traversal, handing each region's calls to `calls` as it goes.
+/// [`call_variants_to`]'s traversal, handing what is made of each region's calls to `sink` as it
+/// goes.
 #[allow(clippy::too_many_arguments)]
-fn call_variants_into(
+fn call_variants_into<T: Send>(
     reads: &WalkerReads<'_>,
     header: &SamHeader,
     intervals: &[SimpleInterval],
@@ -354,7 +398,8 @@ fn call_variants_into(
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     alm: Option<&std::sync::Mutex<crate::allele_likelihood_writer::AlleleLikelihoodWriter>>,
     assembly_state: Option<&std::sync::Mutex<String>>,
-    calls: &mut dyn FnMut(Vec<RefRecord>),
+    digest: &(dyn Fn(Vec<RefRecord>) -> T + Sync),
+    sink: &mut dyn FnMut(T),
 ) -> Result<(), HaplotypeCallerError> {
     let header_samples = samples_from_header(header);
     let partition: Vec<Option<String>> = header_samples.iter().cloned().map(Some).collect();
@@ -449,6 +494,7 @@ fn call_variants_into(
                 expected_error_rate_per_base: arguments.likelihoods.expected_error_rate_per_base,
                 dynamic_disqualification: arguments.likelihoods.dynamic_disqualification,
                 read_disqualification_scale: arguments.likelihoods.read_disqualification_scale,
+                filter_poorly_modeled: true,
             },
         )
     });
@@ -501,83 +547,124 @@ fn call_variants_into(
         let contig = group[0].contig.clone();
         let bases = contig_bases(&contig)
             .map_err(|message| HaplotypeCallerError::new("UserException", message))?;
-        let failure: std::cell::RefCell<Option<HaplotypeCallerError>> = Default::default();
-        // `region.getAlignmentData()`: every locus walked, kept only with pileup detection.
+        let bases = bases.as_slice();
         let detection = &arguments.pileup_detection;
+        // `region.getAlignmentData()`: every locus walked and not behind the regions, and the
+        // reads `isActive` gives `MZ`: every read of a non-empty pileup it examines. Both are kept
+        // only with pileup detection.
+        let track_pileups = detection.use_pileup_detection && arguments.track_pileups;
         let loci: std::cell::RefCell<Vec<crate::pileup_based_alleles::LocusSummary>> =
             Default::default();
-        // The reads `isActive` gives `MZ`: every read of a non-empty pileup it examines.
+        let without_reads: Vec<&SimpleInterval> = (arguments.shards_without_reads.iter())
+            .filter(|shard| shard.contig == contig)
+            .collect();
         let seen: std::cell::RefCell<crate::pileup_based_alleles::SeenReads> = Default::default();
-        let is_active: &mut dyn FnMut(
-            &SimpleInterval,
-            Option<&gatk_engine::locus_iterator::AlignmentContext<'_>>,
-        )
-            -> gatk_engine::assembly_region_iterator::ActivityAnswer = &mut |locus, context| {
-            let ref_base = bases[locus.start as usize - 1];
-            // A locus a usable given record overlaps is active, before anything else.
-            if let Some(alleles) = &arguments.given_alleles {
-                if alleles.forced_at(&locus.contig, locus.start) {
-                    if detection.use_pileup_detection {
-                        loci.borrow_mut().extend(context.and_then(|context| {
-                            crate::pileup_based_alleles::LocusSummary::new(
-                                context,
-                                0.0,
-                                ref_base,
-                                &bases,
-                                i32::from(arguments.assembly.min_base_quality_score),
-                                detection,
-                            )
-                        }));
+        /// What a window's loci leave behind beside their activity.
+        struct Looked {
+            loci: Vec<crate::pileup_based_alleles::LocusSummary>,
+            seen: crate::pileup_based_alleles::SeenReads,
+            failure: Option<HaplotypeCallerError>,
+        }
+        // A locus a usable given record overlaps is active, before anything else.
+        let forced = |contig: &str, position: i32| {
+            (arguments.given_alleles.as_ref())
+                .is_some_and(|alleles| alleles.forced_at(contig, position))
+        };
+        let activity = |state: &ActivityState| -> ActivityAnswer {
+            let soft_clips = state.kind == ActivityType::HighQualitySoftClips;
+            (state.prob, state.result_value.filter(|_| soft_clips))
+        };
+        // Only the activity looks at the pileups, and by one evaluator: no pileup is made.
+        let by_read = samples.len() == 1
+            && arguments.ploidy_regions.is_empty()
+            && without_reads.is_empty()
+            && !detection.use_pileup_detection;
+        let look = |window: Window| {
+            let (mut evaluator, mut custom_evaluators) =
+                (evaluator.clone(), custom_evaluators.clone());
+            let mut looked = Looked {
+                loci: Vec::new(),
+                seen: Default::default(),
+                failure: None,
+            };
+            let summary = |context: &AlignmentContext<'_>, score: f64, ref_base: u8| {
+                crate::pileup_based_alleles::LocusSummary::new(
+                    context,
+                    score,
+                    ref_base,
+                    bases,
+                    i32::from(arguments.assembly.min_base_quality_score),
+                    detection,
+                )
+            };
+            let reads = by_read.then(|| window.reads_as_piled_up(&partition, header));
+            let answers = reads.flatten().and_then(|reads| {
+                let mut answers = Vec::new();
+                for interval in window.loci() {
+                    // The walk below stops where a read is malformed.
+                    let states = evaluator.are_active(&reads, interval, bases).ok()?;
+                    answers.extend((interval.start..).zip(states).map(|(position, state)| {
+                        let answer = if forced(&interval.contig, position) {
+                            (1.0, None)
+                        } else {
+                            state.as_ref().map_or((0.0, None), activity)
+                        };
+                        (state.is_some(), answer)
+                    }));
+                }
+                Some(answers)
+            });
+            if let Some(answers) = answers {
+                return (window.answered(answers), looked);
+            }
+            let walked = window.walk(&partition, header, &mut |locus, context| {
+                let ref_base = bases[locus.start as usize - 1];
+                if forced(&locus.contig, locus.start) {
+                    if track_pileups {
+                        (looked.loci)
+                            .extend(context.and_then(|context| summary(context, 0.0, ref_base)));
                     }
                     return (1.0, None);
                 }
-            }
-            let Some(context) = context else {
-                return (0.0, None);
-            };
-            // `getLocalActiveGenotyper(ref)`: the activity engine of the locus's ploidy.
-            let local = match ploidy_at(
-                &arguments.ploidy_regions,
-                &locus.contig,
-                locus.start,
-                locus.start,
-            ) {
-                Some(ploidy) => custom_evaluators
-                    .get_mut(&ploidy)
-                    .expect("an evaluator per custom ploidy"),
-                None => &mut evaluator,
-            };
-            let state = local.is_active(context, ref_base, header);
-            if detection.use_pileup_detection {
-                seen.borrow_mut().see(context);
-                let score = state.as_ref().map_or(0.0, |s| s.original_active_prob);
-                loci.borrow_mut()
-                    .extend(crate::pileup_based_alleles::LocusSummary::new(
-                        context,
-                        score,
-                        ref_base,
-                        &bases,
-                        i32::from(arguments.assembly.min_base_quality_score),
-                        detection,
-                    ));
-            }
-            match state {
-                Ok(state) => (
-                    state.prob,
-                    (state.kind == ActivityType::HighQualitySoftClips)
-                        .then_some(state.result_value)
-                        .flatten(),
-                ),
-                Err(error) => {
-                    failure
-                        .borrow_mut()
-                        .get_or_insert(HaplotypeCallerError::new(
-                            "IllegalStateException",
-                            format!("{error:?}"),
-                        ));
-                    (0.0, None)
+                let Some(context) = context.filter(|_| {
+                    let after = without_reads.partition_point(|shard| shard.end < locus.start);
+                    without_reads
+                        .get(after)
+                        .is_none_or(|shard| locus.start < shard.start)
+                }) else {
+                    return (0.0, None);
+                };
+                // `getLocalActiveGenotyper(ref)`: the activity engine of the locus's ploidy.
+                let local = match ploidy_at(
+                    &arguments.ploidy_regions,
+                    &locus.contig,
+                    locus.start,
+                    locus.start,
+                ) {
+                    Some(ploidy) => custom_evaluators
+                        .get_mut(&ploidy)
+                        .expect("an evaluator per custom ploidy"),
+                    None => &mut evaluator,
+                };
+                let state = local.is_active(context, ref_base, header);
+                if detection.use_pileup_detection {
+                    looked.seen.see(context);
                 }
-            }
+                if track_pileups {
+                    let score = state.as_ref().map_or(0.0, |s| s.original_active_prob);
+                    looked.loci.extend(summary(context, score, ref_base));
+                }
+                match state {
+                    Ok(state) => activity(&state),
+                    Err(error) => {
+                        looked.failure.get_or_insert_with(|| {
+                            HaplotypeCallerError::new("IllegalStateException", format!("{error:?}"))
+                        });
+                        (0.0, None)
+                    }
+                }
+            });
+            (walked, looked)
         };
         // An inactive region is read only for its reference model, its rows or its pileups.
         let needs_reads = |active: bool| {
@@ -601,7 +688,7 @@ fn call_variants_into(
         let context = CallRegionContext {
             header,
             samples: &samples,
-            contig_bases: &bases,
+            contig_bases: bases,
             assembly: &arguments.assembly,
             assembler: &assembler,
             aligner: &SmithWatermanJavaAligner,
@@ -619,8 +706,7 @@ fn call_variants_into(
                 partial: arguments.flow_collapse_partial_mode,
             },
             ramps_debug_post_assembler_on: arguments.ramps_debug_post_assembler_on,
-            // RampedHaplotypeCallerEngine reads no pileup events.
-            // Given the loci walked so far, before each part of the shard is called.
+            // Given with each region, but for RampedHaplotypeCallerEngine, which reads none.
             pileup: None,
             // RampedHaplotypeCallerEngine makes no PD haplotypes.
             bamout,
@@ -673,126 +759,194 @@ fn call_variants_into(
                 .filter_alleles
                 .as_ref()
                 .is_some_and(|filter| filter.write_filtering_graphs);
-        let threads = if sequential {
-            1
-        } else {
-            crate::in_order::threads()
+        let threads = if sequential { 1 } else { threads() };
+        // A region is genotyped on the thread that prepared it, unless its calls hang on those
+        // before it; a bamout, the contamination's generator and an annotation's memory make them
+        // all hang so.
+        let ahead = threads > 1
+            && bamout.is_none()
+            && arguments.genotyping.contamination.is_none()
+            && !annotator.remembers();
+        let apart = engine.apart();
+        let custom_apart: std::collections::BTreeMap<_, _> = (custom_engines.iter())
+            .map(|(ploidy, engine)| (*ploidy, engine.apart()))
+            .collect();
+        let for_ploidy = |local: Option<usize>| CallRegionContext {
+            genotyping: match local {
+                Some(ploidy) => &custom_genotyping[&ploidy],
+                None => &genotyping,
+            },
+            ..context.clone()
         };
-        let shards = make_read_shards(&group, arguments.region.assembly_region_padding, header)
-            .expect("a padding validate() has already accepted");
-        for shard in shards {
-            // The walk stops before each draw the downsampler makes, until the regions the
-            // reference calls before it are called: their `QD` draws come from the same generator.
-            let mut walk = ShardWalk::new(
-                reads,
-                shard,
-                &partition,
-                &arguments.region,
-                header,
-                downsampler,
-                true,
-                random,
-            );
-            loop {
-                let more = walk
-                    .advance(random, is_active, &needs_reads)
-                    .map_err(|error| HaplotypeCallerError::new(error.class(), error.message()))?;
-                if let Some(failure) = failure.borrow_mut().take() {
-                    return Err(failure);
-                }
-                let walked = loci.borrow();
-                let context = CallRegionContext {
-                    pileup: (detection.use_pileup_detection && !genotyping.ramped_engine)
-                        .then_some((detection, walked.as_slice())),
-                    ..context.clone()
-                };
-                let mut called_to = 0;
-                let items = std::iter::from_fn(|| walk.next_region()).map(|traversed| {
-                    let mut traversed = traversed.map_err(|error| {
-                        HaplotypeCallerError::new(error.class(), error.message())
-                    })?;
+        let padding = arguments.region.assembly_region_padding;
+        let shards_of = |intervals: &[SimpleInterval]| {
+            make_read_shards(intervals, padding, header)
+                .expect("a padding validate() has already accepted")
+        };
+        let shards = if arguments.intervals_apart {
+            group.chunks(1).flat_map(shards_of).collect()
+        } else {
+            shards_of(&group)
+        };
+        // With the intervals apart, the one the last region is in.
+        let mut interval = 0;
+        // How far the loci and the reads seen were last dropped.
+        let mut forgotten = 0;
+        // The walk stops before each draw the downsampler makes, until the regions the reference
+        // calls before it are called: their `QD` draws come from the same generator.
+        let mut walk = RegionWalk::new(reads, shards, &arguments.region, header, downsampler, true);
+        call_regions(
+            &mut walk,
+            threads,
+            random,
+            Stages {
+                look,
+                take_back: |walk: &mut RegionWalk<'_, '_>, walked, looked: Looked| {
+                    if let Some(failure) = looked.failure {
+                        return Err(failure);
+                    }
+                    loci.borrow_mut().extend(looked.loci);
+                    seen.borrow_mut().append(looked.seen);
+                    Ok(walk.take_back(walked, &mut |_, answer| answer)?)
+                },
+                next: |walk: &mut RegionWalk<'_, '_>| {
+                    let mut traversed = match walk.next_region(&needs_reads)? {
+                        Ok(traversed) => traversed,
+                        Err(error) => return Some(Err(HaplotypeCallerError::from(error))),
+                    };
+                    // A thread fills it, unless its reads are looked at here.
+                    if detection.use_pileup_detection
+                        || region_out.is_some()
+                        || arguments.sample_name.is_some()
+                    {
+                        if let Err(error) = traversed.fill(header) {
+                            return Some(Err(WalkerError::from(error).into()));
+                        }
+                    }
+                    let region = &mut traversed.region;
+                    let span = region.span().clone();
+                    let mut region_loci = None;
                     if detection.use_pileup_detection {
-                        crate::pileup_based_alleles::tag_mismatch_percentage(
-                            &mut traversed.region,
-                            &seen.borrow(),
-                            &bases,
-                        );
+                        let (mut loci, mut seen) = (loci.borrow_mut(), seen.borrow_mut());
+                        crate::pileup_based_alleles::tag_mismatch_percentage(region, &seen, bases);
+                        region_loci = (!genotyping.ramped_engine).then(|| {
+                            crate::pileup_based_alleles::region_loci(&loci, region).to_vec()
+                        });
+                        // The next region starts after this one, its reads up to a padding before.
+                        if span.end - forgotten >= WINDOW {
+                            let done = loci.partition_point(|locus| locus.position <= span.end);
+                            loci.drain(..done);
+                            seen.forget_before(span.end - padding);
+                            forgotten = span.end;
+                        }
                     }
                     // Written when the region's turn comes.
-                    let rows = region_out
-                        .map(|_| crate::hc_region::assembly_region_rows(&traversed.region));
+                    let rows = region_out.map(|_| crate::hc_region::assembly_region_rows(region));
                     // `removeReadsFromAllSamplesExcept`.
                     if let Some(name) = &arguments.sample_name {
-                        traversed.region.retain_reads(|read| {
+                        region.retain_reads(|read| {
                             gatk_engine::read_pileup::sample_name(read, header).as_deref()
                                 == Some(name)
                         });
                     }
                     // `getLocalGenotypingEngine(region)`: the engine, and the arguments, of the span's
                     // ploidy.
-                    let span = traversed.region.span().clone();
-                    called_to = span.end;
                     let local = ploidy_at(
                         &arguments.ploidy_regions,
                         &span.contig,
                         span.start,
                         span.end,
                     );
-                    Ok((traversed.region, local, rows))
-                });
-                let for_ploidy = |local: Option<usize>| CallRegionContext {
-                    genotyping: match local {
-                        Some(ploidy) => &custom_genotyping[&ploidy],
-                        None => &genotyping,
-                    },
-                    ..context.clone()
-                };
-                crate::in_order::map_in_order(
-                    items,
-                    threads,
-                    |(region, local, rows)| {
-                        (prepare_region(region, &for_ploidy(local)), local, rows)
-                    },
-                    |(prepared, local, rows)| {
-                        if let (Some(out), Some(rows)) = (region_out, rows) {
-                            out.lock().expect("a sink").push_str(&rows);
-                        }
-                        let local_engine = match local {
-                            Some(ploidy) => custom_engines
-                                .get_mut(&ploidy)
-                                .expect("an engine per custom ploidy"),
-                            None => &mut engine,
+                    let mut first = false;
+                    while arguments.intervals_apart && group[interval].end < span.start {
+                        (interval, first) = (interval + 1, true);
+                    }
+                    let records = resources.of(&span);
+                    Some(Ok((traversed, region_loci, local, records, (rows, first))))
+                },
+                prepare: |(mut traversed, region_loci, local, records, rows): (
+                    TraversedRegion,
+                    Option<Vec<_>>,
+                    _,
+                    _,
+                    _,
+                )| {
+                    let context = CallRegionContext {
+                        pileup: region_loci.as_deref().map(|loci| (detection, loci)),
+                        ..for_ploidy(local)
+                    };
+                    let filled = traversed.fill(header).map_err(WalkerError::from);
+                    let prepared = filled.map_err(HaplotypeCallerError::from).and_then(|()| {
+                        let prepared =
+                            prepare_region(traversed.region, &context).map_err(region_failure)?;
+                        let prepared = if ahead {
+                            let engine = match local {
+                                Some(ploidy) => &custom_apart[&ploidy],
+                                None => &apart,
+                            };
+                            genotype_ahead(prepared, &context, engine, annotator, &records)
+                                .map_err(region_failure)?
+                        } else {
+                            Ahead::InTurn(prepared)
                         };
-                        let region_calls = prepared
-                            .and_then(|prepared| {
-                                genotype_region(
-                                    prepared,
-                                    &for_ploidy(local),
-                                    local_engine,
-                                    Some(CallAnnotator {
-                                        engine: annotator,
-                                        resources,
-                                        random: &mut *random,
-                                    }),
-                                )
-                            })
-                            .map_err(region_failure)?;
-                        calls(region_calls);
-                        Ok(())
-                    },
-                )?;
-                if !more {
-                    break;
-                }
-                drop(walked);
-                // The next region starts after those called, its reads up to a padding before.
-                let mut loci = loci.borrow_mut();
-                let done = loci.partition_point(|locus| locus.position <= called_to);
-                loci.drain(..done);
-                seen.borrow_mut()
-                    .forget_before(called_to - arguments.region.assembly_region_padding);
-            }
-        }
+                        Ok(match prepared {
+                            Ahead::Called(calls, next) => {
+                                Called::Digested(digest(calls), Some(next))
+                            }
+                            Ahead::InTurn(Prepared::Done(calls)) => {
+                                Called::Digested(digest(calls), None)
+                            }
+                            Ahead::InTurn(prepared) => Called::InTurn(prepared),
+                        })
+                    });
+                    (prepared, local, records, rows)
+                },
+                finish: |(prepared, local, records, (rows, first)): (
+                    Result<_, HaplotypeCallerError>,
+                    _,
+                    _,
+                    (Option<String>, bool),
+                ),
+                         random: &mut JavaRandom| {
+                    if let (Some(out), Some(rows)) = (region_out, rows) {
+                        out.lock().expect("a sink").push_str(&rows);
+                    }
+                    if first {
+                        // Another shard's engine: it has emitted no deletion.
+                        engine = engine.apart();
+                        custom_engines.values_mut().for_each(|e| *e = e.apart());
+                    }
+                    let local_engine = match local {
+                        Some(ploidy) => custom_engines
+                            .get_mut(&ploidy)
+                            .expect("an engine per custom ploidy"),
+                        None => &mut engine,
+                    };
+                    sink(match prepared? {
+                        Called::Digested(made, next) => {
+                            if let Some(next) = next {
+                                local_engine.follow(*next);
+                            }
+                            made
+                        }
+                        Called::InTurn(prepared) => digest(
+                            genotype_region(
+                                prepared,
+                                &for_ploidy(local),
+                                local_engine,
+                                Some(CallAnnotator {
+                                    engine: annotator,
+                                    resources: &records,
+                                    random,
+                                }),
+                            )
+                            .map_err(region_failure)?,
+                        ),
+                    });
+                    Ok(())
+                },
+            },
+        )?;
     }
     // `tearRamps`: the zip is written as the engine shuts down.
     if let (Some(ramp), Some((_, path))) = (&off_ramp, &arguments.off_ramp) {
@@ -802,6 +956,13 @@ fn call_variants_into(
             .map_err(|message| HaplotypeCallerError::new("GATKException", message))?;
     }
     Ok(())
+}
+
+/// A region as a thread leaves it.
+enum Called<T> {
+    /// What was made of its calls, and the engine they left if they were genotyped there.
+    Digested(T, Option<Box<GenotypingEngine>>),
+    InTurn(Prepared),
 }
 
 /// A region's failure as the reference reports it.

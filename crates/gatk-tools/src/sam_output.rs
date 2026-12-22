@@ -42,6 +42,7 @@ use htsjdk_bgzf::BgzfWriter;
 use gatk_engine::interval::SimpleInterval;
 
 use crate::external_sort::{ExternalSorter, SortedRead};
+use crate::output_file::Scratch;
 use crate::read_walker::{parts, traverse_iter};
 
 /// The arguments a read-writing tool has in common. Only those that change the output bytes.
@@ -135,19 +136,33 @@ pub fn sort_as_written(header: &SamHeader, records: &mut [BamRecord]) {
     }
 }
 
-/// [`sort_as_written`] over reads that are not held: runs of them go to `tmp_dir`.
+type Compare = fn(&SortedRead, &SortedRead) -> Ordering;
+
+/// [`sort_as_written`] over reads that are not held: runs of them go to `directory`. A header of
+/// no order gives them back as they came.
+pub fn sorter_as_written(
+    header: &SamHeader,
+    directory: &std::path::Path,
+) -> ExternalSorter<SortedRead, Compare> {
+    let sorter = |compare: Compare| ExternalSorter::new(compare, SORT_BUDGET, directory);
+    match header.attributes.get("SO") {
+        Some("coordinate") => sorter(SortedRead::by_coordinate),
+        Some("queryname") => sorter(SortedRead::by_query_name).with_keys(SortedRead::name_keys),
+        _ => sorter(|_, _| Ordering::Equal),
+    }
+}
+
+/// The reads in the order [`sorter_as_written`] gives them.
 pub fn sorted_as_written<'a>(
     header: &SamHeader,
     mut records: impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a,
-    tmp_dir: &std::path::Path,
+    directory: &std::path::Path,
 ) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>, ReadsError> {
     let io = |error: std::io::Error| ReadsError::Io(error.to_string());
-    let compare: fn(&SortedRead, &SortedRead) -> Ordering = match header.attributes.get("SO") {
-        Some("coordinate") => SortedRead::by_coordinate,
-        Some("queryname") => SortedRead::by_query_name,
-        _ => return Ok(Box::new(records)),
-    };
-    let mut sorter = ExternalSorter::new(compare, SORT_BUDGET, tmp_dir);
+    if sort_order(header).is_none() {
+        return Ok(Box::new(records));
+    }
+    let mut sorter = sorter_as_written(header, directory);
     records.try_for_each(|record| sorter.push(SortedRead::new(record?)).map_err(io))?;
     let sorted = sorter.finish().map_err(io)?;
     Ok(Box::new(sorted.map(move |read| {
@@ -190,12 +205,6 @@ impl SortCheck {
                 _ => Previous::Unchecked,
             },
         }
-    }
-
-    /// The check of a writer over a stream, which has no name.
-    pub fn unnamed(self) -> Self {
-        let file = "null".to_string();
-        SortCheck { file, ..self }
     }
 
     pub fn check(&mut self, record: &BamRecord) -> Result<(), ReadsError> {
@@ -539,6 +548,9 @@ fn ascii(text: &str) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
+/// Reads on their way to a writer, one at a time.
+pub type Reads<'a> = dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a;
+
 /// The records handed to the writing thread at once: this many, or fewer of this many bases.
 const BATCH: usize = 1024;
 const BATCH_BASES: usize = 1 << 18;
@@ -550,9 +562,9 @@ pub struct Written {
     pub md5: Option<String>,
 }
 
-/// [`write_stream`] to `path`, through a scratch file beside it that is renamed over `path` only
-/// once everything is written: a refusal partway leaves `path` as it was, which is what writing
-/// the bytes only after the traversal had finished did. A read out of the header's order is refused.
+/// [`write_stream`] to `path`, through a scratch file put in place only once everything is written:
+/// a refusal partway leaves `path` as it was, which is what writing the bytes only after the
+/// traversal had finished did. A read out of the header's order is refused.
 /// For a `.sam` name it is [`write_text`], as `SAMFileWriterFactory.makeWriter` chooses.
 pub fn write_bam_file(
     path: &std::path::Path,
@@ -785,7 +797,7 @@ fn write_hashed(
     md5: bool,
     write: impl FnOnce(Out<'_>) -> Result<(Out<'_>, Option<Vec<u8>>), ReadsError>,
 ) -> Result<Result<Written, std::io::Error>, ReadsError> {
-    let written = write_file(path, |out| {
+    let written = write_file(path, Scratch::put_in_place, |out| {
         let (out, index) = write(Md5Writer {
             inner: out,
             // Hashing every byte costs as much as a tenth of the deflate, so only when asked.
@@ -802,48 +814,32 @@ fn write_hashed(
     Ok(written.map(|(index, md5)| Written { index, md5 }))
 }
 
-/// `write` given a stream to `path` through a scratch file beside it, renamed over `path` only
-/// once `write` has succeeded. A refusal from `write` leaves `path` as it was; an error of the
-/// file's own is the inner one.
+/// `write` given a stream to `path` through a scratch file, given to `place` only once `write` has
+/// succeeded. A refusal from `write` leaves `path` as it was; an error of the file's own is the
+/// inner one. A device or a pipe has nothing to keep, and is written as the bytes come.
 pub fn write_file<T, E>(
     path: &std::path::Path,
+    place: fn(Scratch, &std::path::Path) -> std::io::Result<()>,
     write: impl FnOnce(&mut (dyn std::io::Write + Send)) -> Result<T, E>,
 ) -> Result<Result<T, std::io::Error>, E> {
-    // A link is written through, as `Files.newOutputStream` does, where a rename would replace it.
-    let target = std::fs::canonicalize(path);
-    let path = target.as_deref().unwrap_or(path);
-    // A device, a pipe or a directory is written, or refused, where it is: there is nothing to
-    // rename over it.
-    let in_place = std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file());
-    let scratch = if in_place {
-        path.to_path_buf()
+    use crate::output_file::{open, special};
+    let made = if special(path) {
+        open(path).map(|out| (None, out))
     } else {
-        scratch_beside(path)
+        Scratch::create(path).map(|(scratch, file)| {
+            let out: Box<dyn std::io::Write + Send> = Box::new(file);
+            (Some(scratch), out)
+        })
     };
-    let file = match std::fs::File::create(&scratch) {
-        Ok(file) => file,
+    let (scratch, out) = match made {
+        Ok(made) => made,
         Err(error) => return Ok(Err(error)),
     };
-    let partial = (!in_place).then(|| PartialFile(scratch));
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, out);
     let value = write(&mut out)?;
-    let finished = out
-        .into_inner()
-        .map_err(|error| error.into_error())
-        .and_then(|_| match &partial {
-            Some(partial) => std::fs::rename(&partial.0, path),
-            None => Ok(()),
-        });
+    let finished = std::io::Write::flush(&mut out)
+        .and_then(|()| scratch.map_or(Ok(()), |scratch| place(scratch, path)));
     Ok(finished.map(|()| value))
-}
-
-/// A file removed when it is dropped, which after the rename onto the output is a no-op.
-pub struct PartialFile(pub std::path::PathBuf);
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 /// A read walker whose `apply` rewrites a read and hands it to the writer: each read of `records`
@@ -904,46 +900,6 @@ pub fn rewrite_some_to<E>(
     rewritten(written, refusal)
 }
 
-/// [`write_bam_file`] for a tool that makes its reads some at a time: `next` gives the next ones,
-/// `None` once there are no more. They come in the header's order, or are sorted into it through
-/// the folder `unsorted` names.
-#[allow(clippy::too_many_arguments)]
-pub fn write_groups_to<E>(
-    path: &std::path::Path,
-    header: &SamHeader,
-    unsorted: Option<&std::path::Path>,
-    mut next: impl FnMut() -> Result<Option<Vec<BamRecord>>, RewriteError<E>>,
-    create_index: bool,
-    level: u32,
-    deflater: htsjdk_bgzf::Deflater,
-    md5: bool,
-) -> Result<Written, RewriteError<E>> {
-    let mut refusal = None;
-    let mut group = Vec::new().into_iter();
-    let reads = std::iter::from_fn(|| loop {
-        if let Some(read) = group.next() {
-            return Some(Ok(read));
-        }
-        match next() {
-            Ok(Some(reads)) => group = reads.into_iter(),
-            Ok(None) => return None,
-            Err(RewriteError::Traversal(error)) => return Some(Err(error)),
-            Err(RewriteError::Io(error)) => return Some(Err(ReadsError::Io(error.to_string()))),
-            Err(RewriteError::Refusal(error)) => {
-                refusal = Some(error);
-                return Some(Err(refused()));
-            }
-        }
-    });
-    let written = match unsorted {
-        None => write_bam_file(path, header, reads, create_index, level, deflater, md5),
-        Some(tmp_dir) => sorted_as_written(header, reads, tmp_dir).and_then(|reads| {
-            write_bam_file(path, header, reads, create_index, level, deflater, md5)
-        }),
-    };
-    rewritten(written, refusal)
-}
-
 /// What came of [`write_bam_file`] over reads that a tool may have refused one of. The writer's own
 /// error is about a read before the one refused, which is why it is told apart by [`refused`].
 pub fn rewritten<E>(
@@ -980,15 +936,6 @@ pub fn indexes(header: &SamHeader) -> bool {
     header.attributes.get("SO") == Some("coordinate")
 }
 
-/// A name in `path`'s directory that no other writer uses.
-pub fn scratch_beside(path: &std::path::Path) -> std::path::PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    path.with_file_name(format!(".{name}.{}.partial", std::process::id()))
-}
-
 /// The bytes on their way to the file, hashed as they pass.
 struct Md5Writer<W> {
     inner: W,
@@ -1021,6 +968,40 @@ mod tests {
                 ..BamRecord::default()
             })
             .collect()
+    }
+
+    /// The reads that tie are told apart by their length, which no order looks at.
+    #[test]
+    fn a_sort_to_disk_is_the_one_in_memory_whatever_the_header_says() {
+        let places = [("b", 5), ("a", 9), ("b", 5), ("a", 5), ("c", 1), ("a", 9)];
+        let reads: Vec<BamRecord> = (1..)
+            .zip(places)
+            .map(|(length, (name, start))| BamRecord {
+                read_name: name.to_string(),
+                reference_index: 0,
+                alignment_start: start,
+                read_bases: vec![b'A'; length],
+                base_qualities: vec![30; length],
+                ..BamRecord::default()
+            })
+            .collect();
+        let lengths = |reads: Vec<BamRecord>| -> Vec<usize> {
+            reads.iter().map(|read| read.read_bases.len()).collect()
+        };
+        for (order, expected) in [
+            ("coordinate", [5, 4, 1, 3, 2, 6]),
+            ("queryname", [2, 4, 6, 1, 3, 5]),
+            ("unsorted", [1, 2, 3, 4, 5, 6]),
+        ] {
+            let mut header = SamHeader::default();
+            header.set_sort_order(order);
+            let mut held = reads.clone();
+            sort_as_written(&header, &mut held);
+            assert_eq!(lengths(held), expected, "{order}");
+            let given = reads.iter().cloned().map(Ok);
+            let sorted = sorted_as_written(&header, given, &std::env::temp_dir()).unwrap();
+            assert_eq!(lengths(sorted.map(Result::unwrap).collect()), expected);
+        }
     }
 
     #[test]
