@@ -787,7 +787,7 @@ pub fn clip_reads_to(
             Err(error) => {
                 refusal = Some(error);
                 // Only stops the writer; the refusal itself is the one kept above.
-                return Some(Err(ReadsError::Malformed(String::new())));
+                return Some(Err(crate::sam_output::refused()));
             }
         };
         accumulator.n_total_reads += 1;
@@ -817,12 +817,8 @@ pub fn clip_reads_to(
             Err(error) => Err(error),
         }
     };
-    match (written, refusal) {
-        (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
-        (Err(error), None) => Err(RewriteError::Traversal(error)),
-        (Ok(Err(error)), _) => Err(RewriteError::Io(error)),
-        (Ok(Ok(written)), _) => Ok((written, accumulator.to_text(arguments.clip_adapter))),
-    }
+    let written = crate::sam_output::rewritten(written, refusal)?;
+    Ok((written, accumulator.to_text(arguments.clip_adapter)))
 }
 
 #[cfg(test)]

@@ -140,10 +140,14 @@ pub fn write_records_with(
 /// The same, a record at a time into `out`: the BAM is written as the reads arrive and the `.bai`
 /// is built beside it, so neither the reads nor the output are held.
 ///
+/// This thread makes the records and another writes them, in their order. That one deflates each
+/// block itself: handing blocks to rayon's pool, as [`BamWriter`] does by default, cost ApplyBQSR
+/// and PrintReads a tenth of their CPU in wake-ups for a file no sooner written.
+///
 /// A refusal from the traversal stops the writing where it came, and `out` holds what came
 /// before it; a caller that must leave no file behind writes to a scratch path, as
 /// [`write_bam_file`] does.
-pub fn write_stream<W: std::io::Write>(
+pub fn write_stream<W: std::io::Write + Send>(
     out: W,
     header: &SamHeader,
     records: impl IntoIterator<Item = Result<BamRecord, ReadsError>>,
@@ -151,28 +155,91 @@ pub fn write_stream<W: std::io::Write>(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<(W, Option<Vec<u8>>), ReadsError> {
+    use std::sync::mpsc;
     let create_index = create_index && indexes(header);
-    let writer = BamWriter::with_compression(out, header, level, deflater)
+    let (to_writer, batches) = mpsc::sync_channel::<Vec<BamRecord>>(2);
+    // Written batches come back, so that the records are freed by the thread that made them.
+    let (to_refill, written) = mpsc::channel::<Vec<BamRecord>>();
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(move || {
+            let mut writer = serial_writer(out, header, level, deflater)?;
+            if create_index {
+                writer = writer.with_index();
+            }
+            for batch in batches {
+                for record in &batch {
+                    writer
+                        .write(record)
+                        .map_err(|e| ReadsError::Malformed(format!("{e:?}")))?;
+                }
+                // Refused only once the records are all made.
+                let _ = to_refill.send(batch);
+            }
+            if create_index {
+                let (bam, bai) = writer
+                    .finish_with_index()
+                    .map_err(|e| ReadsError::Io(e.to_string()))?;
+                Ok((bam, Some(bai)))
+            } else {
+                let bam = writer.finish().map_err(|e| ReadsError::Io(e.to_string()))?;
+                Ok((bam, None))
+            }
+        });
+
+        let mut refusal = None;
+        let (mut batch, mut bases) = (Vec::new(), 0);
+        for record in records {
+            match record {
+                Ok(record) => {
+                    bases += record.read_bases.len();
+                    batch.push(record);
+                }
+                Err(error) => {
+                    refusal = Some(error);
+                    break;
+                }
+            }
+            if batch.len() == BATCH || bases >= BATCH_BASES {
+                let mut next = written.try_recv().unwrap_or_default();
+                next.clear();
+                bases = 0;
+                if to_writer.send(std::mem::replace(&mut batch, next)).is_err() {
+                    // The writer has stopped, and says why below.
+                    break;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            let _ = to_writer.send(batch);
+        }
+        drop(to_writer);
+        // The writer's error first: it is about a record that came before the refusal.
+        let written = writing
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        refusal.map_or(Ok(written), Err)
+    })
+}
+
+/// The records handed to the writing thread at once: this many, or fewer of this many bases.
+const BATCH: usize = 1024;
+const BATCH_BASES: usize = 1 << 18;
+
+/// A [`BamWriter`] that deflates on the thread that writes: it asks rayon how many threads there
+/// are, and this one is made the only one of a pool of its own.
+fn serial_writer<W: std::io::Write>(
+    out: W,
+    header: &SamHeader,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<BamWriter<W>, ReadsError> {
+    let _pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .use_current_thread()
+        .build()
         .map_err(|e| ReadsError::Io(e.to_string()))?;
-    let mut writer = if create_index {
-        writer.with_index()
-    } else {
-        writer
-    };
-    for record in records {
-        writer
-            .write(&record?)
-            .map_err(|e| ReadsError::Malformed(format!("{e:?}")))?;
-    }
-    if create_index {
-        let (bam, bai) = writer
-            .finish_with_index()
-            .map_err(|e| ReadsError::Io(e.to_string()))?;
-        Ok((bam, Some(bai)))
-    } else {
-        let bam = writer.finish().map_err(|e| ReadsError::Io(e.to_string()))?;
-        Ok((bam, None))
-    }
+    BamWriter::with_compression(out, header, level, deflater)
+        .map_err(|e| ReadsError::Io(e.to_string()))
 }
 
 /// What a BAM written to disk leaves: its `.bai` when one was asked for, and the MD5 of its bytes
@@ -217,7 +284,7 @@ pub fn write_bam_file(
 /// file's own is the inner one.
 pub fn write_file<T, E>(
     path: &std::path::Path,
-    write: impl FnOnce(&mut dyn std::io::Write) -> Result<T, E>,
+    write: impl FnOnce(&mut (dyn std::io::Write + Send)) -> Result<T, E>,
 ) -> Result<Result<T, std::io::Error>, E> {
     // A device, a pipe or a directory is written, or refused, where it is: there is nothing to
     // rename over it.
@@ -300,7 +367,7 @@ pub fn rewrite_some_to<E>(
     md5: bool,
 ) -> Result<Written, RewriteError<E>> {
     let mut refusal = None;
-    let rewritten = records.into_iter().filter_map(|record| {
+    let kept = records.into_iter().filter_map(|record| {
         let mut read = match record {
             Ok(read) => read,
             Err(error) => return Some(Err(error)),
@@ -310,18 +377,32 @@ pub fn rewrite_some_to<E>(
             Ok(false) => None,
             Err(error) => {
                 refusal = Some(error);
-                // Only stops the writer; the refusal itself is the one kept above.
-                Some(Err(ReadsError::Malformed(String::new())))
+                Some(Err(refused()))
             }
         }
     });
-    let written = write_bam_file(path, header, rewritten, create_index, level, deflater, md5);
+    let written = write_bam_file(path, header, kept, create_index, level, deflater, md5);
+    rewritten(written, refusal)
+}
+
+/// What came of [`write_bam_file`] over reads that a tool may have refused one of. The writer's own
+/// error is about a read before the one refused, which is why it is told apart by [`refused`].
+pub fn rewritten<E>(
+    written: Result<Result<Written, std::io::Error>, ReadsError>,
+    refusal: Option<E>,
+) -> Result<Written, RewriteError<E>> {
     match (written, refusal) {
-        (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
-        (Err(error), None) => Err(RewriteError::Traversal(error)),
+        (Err(stopped), Some(error)) if stopped == refused() => Err(RewriteError::Refusal(error)),
+        (Err(error), _) => Err(RewriteError::Traversal(error)),
         (Ok(Err(error)), _) => Err(RewriteError::Io(error)),
         (Ok(Ok(written)), _) => Ok(written),
     }
+}
+
+/// What stops the writer when a tool refuses a read, whose refusal is kept beside: no record is
+/// malformed without a word.
+pub fn refused() -> ReadsError {
+    ReadsError::Malformed(String::new())
 }
 
 /// Why a read-at-a-time rewrite stopped: the traversal refused a read, the tool's own `apply`
@@ -472,5 +553,71 @@ mod tests {
         header.set_sort_order("coordinate");
         assert!(write_records(&header, &[], true).unwrap().1.is_some());
         assert!(write_records(&header, &[], false).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_written_is_refused_before_a_later_refusal() {
+        let unwritable = BamRecord {
+            read_name: "r".repeat(300),
+            ..BamRecord::default()
+        };
+        let refuses_last = |records: Vec<BamRecord>| {
+            let dir = tempfile::tempdir().unwrap();
+            let count = records.len();
+            let mut seen = 0;
+            rewrite_to(
+                &dir.path().join("out.bam"),
+                &SamHeader::default(),
+                records.into_iter().map(Ok),
+                |_| {
+                    seen += 1;
+                    if seen == count {
+                        Err("refused")
+                    } else {
+                        Ok(())
+                    }
+                },
+                false,
+                2,
+                htsjdk_bgzf::Deflater::Jdk,
+                false,
+            )
+        };
+        assert!(matches!(
+            refuses_last(reads()),
+            Err(RewriteError::Refusal("refused"))
+        ));
+        for after in [1, 5 * BATCH] {
+            let mut records = vec![unwritable.clone()];
+            records.resize(1 + after, BamRecord::default());
+            assert!(matches!(
+                refuses_last(records),
+                Err(RewriteError::Traversal(ReadsError::Malformed(error))) if error.contains("ReadNameTooLong")
+            ));
+        }
+    }
+
+    #[test]
+    fn a_bam_of_many_batches_is_the_one_a_single_writer_makes() {
+        let mut header = SamHeader::new();
+        header.set_sort_order("coordinate");
+        let records: Vec<BamRecord> = (0..3 * BATCH + 7)
+            .map(|i| BamRecord {
+                read_name: format!("r{i}"),
+                flags: 4,
+                read_bases: vec![b'A'; if i % 1000 == 0 { BATCH_BASES } else { 50 }],
+                ..BamRecord::default()
+            })
+            .collect();
+        let deflater = htsjdk_bgzf::Deflater::Jdk;
+        let (bam, bai) = write_records_with(&header, &records, true, 1, deflater).unwrap();
+        let mut writer = BamWriter::with_compression(Vec::new(), &header, 1, deflater)
+            .unwrap()
+            .with_index();
+        for record in &records {
+            writer.write(record).unwrap();
+        }
+        let (expected, expected_bai) = writer.finish_with_index().unwrap();
+        assert!(bam == expected && bai == Some(expected_bai));
     }
 }

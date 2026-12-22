@@ -217,7 +217,7 @@ pub fn revert_base_quality_scores_to(
         if let Err(error) = revert(&mut read) {
             refusal = Some(error);
             // Only stops the writer; the refusal itself is the one kept above.
-            return Err(ReadsError::Malformed(String::new()));
+            return Err(crate::sam_output::refused());
         }
         Ok(read)
     });
@@ -231,12 +231,7 @@ pub fn revert_base_quality_scores_to(
         deflater,
         md5,
     );
-    match (written, refusal) {
-        (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
-        (Err(error), None) => Err(RewriteError::Traversal(error)),
-        (Ok(Err(error)), _) => Err(RewriteError::Io(error)),
-        (Ok(Ok(written)), _) => Ok(written),
-    }
+    crate::sam_output::rewritten(written, refusal)
 }
 
 #[cfg(test)]

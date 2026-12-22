@@ -178,7 +178,7 @@ pub fn apply_bqsr_to(
     let recalibrated = records.map(|record| {
         transformer.apply_owned(record?).map_err(|error| {
             refused = Some(error);
-            ReadsError::Malformed(String::new())
+            crate::sam_output::refused()
         })
     });
     let written = crate::sam_output::write_bam_file(
@@ -191,8 +191,10 @@ pub fn apply_bqsr_to(
         digest,
     );
     match (written, refused) {
-        (_, Some(error)) => Err(ApplyBqsrError::Transform(error)),
-        (written, None) => written.map_err(ApplyBqsrError::Reads),
+        (Err(stopped), Some(error)) if stopped == crate::sam_output::refused() => {
+            Err(ApplyBqsrError::Transform(error))
+        }
+        (written, _) => written.map_err(ApplyBqsrError::Reads),
     }
 }
 
