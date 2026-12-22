@@ -108,3 +108,22 @@ fn the_reference_refuses_these_inputs() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `VCFHeader.setSequenceDictionary`: a source VCF hands over the assembly of its contigs too.
+#[test]
+fn an_updated_dictionary_keeps_its_assembly() {
+    let dir = std::env::temp_dir().join(format!("replay-assembly-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let (vcf, source, out) = (at("in.vcf"), at("source.vcf"), at("out.vcf"));
+    std::fs::write(&vcf, VCF).unwrap();
+    let contig = "##contig=<ID=chr2,length=20,assembly=b37>\n";
+    let with_contig = VCF.replacen("##FORMAT", &format!("{contig}##FORMAT"), 1);
+    std::fs::write(&source, with_contig).unwrap();
+    let tool = "UpdateVCFSequenceDictionary";
+    let arguments = [tool, "-V", &vcf, "--source-dictionary", &source, "-O", &out];
+    assert_eq!(refusal(&arguments), (0, String::new()));
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert!(written.contains(contig), "{written}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
