@@ -75,6 +75,11 @@ pub enum ReadsError {
         received: usize,
         file: String,
     },
+    /// Any other exception the reference throws, by its class and its message.
+    Thrown {
+        class: &'static str,
+        message: String,
+    },
 }
 
 /// `htsjdk.samtools.QueryInterval`: a reference *index*, not a name, and a 1-based closed span.

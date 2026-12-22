@@ -60,7 +60,7 @@ use htsjdk_bam::record::BamRecord;
 use gatk_engine::read;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 
-use crate::sam_output::{header_for_sam_writer, write_records_with, Options};
+use crate::sam_output::{header_for_sam_writer, write_records_with, Options, SortCheck};
 
 /// `GATKTool.getToolName()` for this tool.
 pub const TOOL_NAME: &str = "GATK PostProcessReadsForRSEM";
@@ -296,6 +296,7 @@ pub type RunResult = Result<Result<(Vec<u8>, Option<Vec<u8>>), RsemError>, Reads
 /// `PostProcessReadsForRSEM`: the query-name groups that survive, reordered for RSEM.
 pub fn post_process_reads_for_rsem(source: &ReadsDataSource, options: &Options) -> RunResult {
     post_process_reads_for_rsem_with(
+        std::path::Path::new("out.bam"),
         source,
         options,
         &default_read_filter,
@@ -309,8 +310,10 @@ pub fn post_process_reads_for_rsem(source: &ReadsDataSource, options: &Options) 
 ///
 /// The filter is a parameter and not this module's own, because `traverse()` calls
 /// `makeReadFilter()`: the single default filter is what a command line ADDS to, inverts or
-/// disables, and a run whose chain kept no read writes a header and nothing else.
+/// disables, and a run whose chain kept no read writes a header and nothing else. `output` is only
+/// named, by the writer's refusal of reads that are not in the header's order.
 pub fn post_process_reads_for_rsem_with(
+    output: &std::path::Path,
     source: &ReadsDataSource,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
@@ -321,15 +324,17 @@ pub fn post_process_reads_for_rsem_with(
         return Ok(Err(RsemError::NotQueryNameSorted));
     }
 
-    let reads: Vec<BamRecord> = source
-        .iter_all()?
-        .into_iter()
-        .filter(|record| filter(record))
-        .collect();
-
+    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    // `createSAMWriter(outSam, true)`: presorted, so nothing is re-ordered on the way out, and a
+    // queryname header has no index.
+    let mut order = SortCheck::new(&header, output);
     let mut records = Vec::new();
     let mut current: Option<ReadPair> = None;
-    for read in &reads {
+    for read in source.records_all()? {
+        let read = &read?;
+        if !filter(read) {
+            continue;
+        }
         match &mut current {
             None => {
                 current = match ReadPair::new(read) {
@@ -339,7 +344,10 @@ pub fn post_process_reads_for_rsem_with(
             }
             Some(pair) if pair.query_name != read.read_name => {
                 match write_reads(pair) {
-                    Ok(written) => records.extend(written),
+                    Ok(written) => {
+                        written.iter().try_for_each(|read| order.check(read))?;
+                        records.extend(written);
+                    }
                     Err(error) => return Ok(Err(error)),
                 }
                 current = match ReadPair::new(read) {
@@ -356,14 +364,14 @@ pub fn post_process_reads_for_rsem_with(
     }
     if let Some(pair) = &current {
         match write_reads(pair) {
-            Ok(written) => records.extend(written),
+            Ok(written) => {
+                written.iter().try_for_each(|read| order.check(read))?;
+                records.extend(written);
+            }
             Err(error) => return Ok(Err(error)),
         }
     }
 
-    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
-    // `createSAMWriter(outSam, true)`: presorted, so nothing is re-ordered on the way out, and a
-    // queryname header has no index.
     Ok(Ok(write_records_with(
         &header, &records, false, level, deflater,
     )?))

@@ -169,37 +169,12 @@ fn write_cram_stream(
 
 /// The records of `source` as SAM text, a line at a time.
 fn write_sam_stream(output: &str, source: &ReadsDataSource) -> Result<(), Thrown> {
-    let mut header = source.header().clone();
-    // `SAMTextHeaderCodec.encode(.., false)`: the text writer prints the current version.
-    header.attributes.set(
-        htsjdk_bam::header::VERSION_TAG,
-        htsjdk_bam::header::CURRENT_VERSION,
-    );
-    let name_of = |index: i32| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|index| header.sequences.get(index))
-            .map_or("*", |sequence| sequence.name.as_str())
-    };
-    let mut out = OutputFile::create(output)?;
-    out.write(header.encode().as_bytes())?;
-    let mut line = String::new();
-    for record in source.records_all().map_err(reads_traversal_error)? {
-        let record = record.map_err(reads_traversal_error)?;
-        line.clear();
-        htsjdk_bam::text::write_alignment_into(
-            &record,
-            name_of(record.reference_index),
-            name_of(record.mate_reference_index),
-            &mut line,
-        )
-        .ok_or_else(|| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {output} as SAM"))
-        })?;
-        line.push('\n');
-        out.write(line.as_bytes())?;
-    }
-    out.finish()
+    let file = std::fs::File::create(output).map_err(|error| could_not_write(output, error))?;
+    let out = std::io::BufWriter::with_capacity(1 << 20, file);
+    let records = source.records_all().map_err(reads_traversal_error)?;
+    let mut out = gatk_tools::sam_output::write_text(out, source.header(), records)
+        .map_err(reads_traversal_error)?;
+    std::io::Write::flush(&mut out).map_err(|error| could_not_write(output, error))
 }
 
 /// An output written as it is made, refused in [`write_file`]'s words.
@@ -231,8 +206,8 @@ impl<'a> OutputFile<'a> {
 /// and digest beside it, so that neither the reads nor the output are held.
 ///
 /// `write` writes the BAM to the path it is given, at the level and with the deflater given, digested
-/// when the last says so. For a `.sam` or `.cram` output that BAM is a scratch file, and the text or
-/// the CRAM is made from it a record at a time.
+/// when the last says so, or the text of a `.sam` path. For a `.cram` output that BAM is a scratch
+/// file, and the CRAM is made from it a record at a time.
 pub(super) fn write_walked(
     parser: &Parser,
     output: &str,
@@ -245,9 +220,18 @@ pub(super) fn write_walked(
 ) -> Result<Option<String>, Thrown> {
     // `createSAMWriter` checks these before the file exists, and the version for a BAM too.
     cram_arguments(parser, output)?;
-    if is_transcoded(output) {
+    if output.ends_with(".cram") {
         let scratch = reads_input::Scratch::new();
-        let written = write(&scratch.0, 1, htsjdk_bgzf::Deflater::Gkl, false)?;
+        let written = write(&scratch.0, 1, htsjdk_bgzf::Deflater::Gkl, false).map_err(|error| {
+            // The writer's refusal names its file, which is the output and not the scratch.
+            let scratch = file_id(&scratch.0.to_string_lossy());
+            Thrown {
+                message: error
+                    .message
+                    .map(|message| message.replace(&scratch, &file_id(output))),
+                ..error
+            }
+        })?;
         let source = ReadsDataSource::open_unindexed(&scratch.0).map_err(reads_traversal_error)?;
         drop(scratch);
         return write_transcoded(parser, output, &source, written.index.is_some());
@@ -259,13 +243,16 @@ pub(super) fn write_walked(
 }
 
 /// Whether `output` is text or CRAM, made from a finished BAM.
-fn is_transcoded(output: &str) -> bool {
+pub(super) fn is_transcoded(output: &str) -> bool {
     output.ends_with(".sam") || output.ends_with(".cram")
 }
 
 /// The reference and minor version of a `.cram` output, none for another; refused as
 /// `createSAMWriter` refuses them, before any file exists.
-fn cram_arguments(parser: &Parser, output: &str) -> Result<Option<(String, u8)>, Thrown> {
+pub(super) fn cram_arguments(
+    parser: &Parser,
+    output: &str,
+) -> Result<Option<(String, u8)>, Thrown> {
     let reference = output
         .ends_with(".cram")
         .then(|| {
@@ -278,7 +265,7 @@ fn cram_arguments(parser: &Parser, output: &str) -> Result<Option<(String, u8)>,
 }
 
 /// The records of `source`, a finished BAM, as the SAM text or CRAM that `output` names.
-fn write_transcoded(
+pub(super) fn write_transcoded(
     parser: &Parser,
     output: &str,
     source: &ReadsDataSource,

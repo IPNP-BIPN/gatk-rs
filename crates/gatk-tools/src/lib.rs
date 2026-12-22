@@ -103,6 +103,7 @@ pub mod gather_bqsr_reports;
 pub mod gather_tranches;
 pub mod gather_vcfs;
 pub mod gatk_config;
+pub mod gatk_path;
 pub mod gcnv_ploidy;
 pub mod gcnv_ploidy_io;
 pub mod gcnv_segments;

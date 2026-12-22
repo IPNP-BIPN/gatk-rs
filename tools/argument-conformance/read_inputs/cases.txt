@@ -22,3 +22,23 @@ bqsr-baq|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inp
 bqsr-baq-gap-open|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf --enable-baq --bqsr-baq-gap-open-penalty 5 -O {out}/o.table
 bqsr-unindexed-sites|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/unindexed.vcf -O {out}/o.table
 covariates-differ|AnalyzeCovariates -before read-inputs/bqsr-table/o.table -after read-inputs/bqsr-default-qualities/o.table -csv {out}/o.csv
+order-sam|PrintReads -I inputs/unsorted.sam -O {out}/o.sam
+order-bam|PrintReads -I inputs/unsorted.sam -O {out}/o.bam
+order-cram|PrintReads -I inputs/unsorted.sam -R inputs/r.fasta -O {out}/o.cram
+order-unmapped-first|PrintReads -I inputs/unmapped_first.sam -O {out}/o.sam
+order-names|PrintReads -I inputs/names_unsorted.sam -O {out}/o.sam
+order-apply-bqsr|ApplyBQSR -I inputs/unsorted.sam -bqsr read-inputs/bqsr-table/o.table -O {out}/o.bam
+order-clip|ClipReads -I inputs/unsorted.sam -CT 1-2 -CR WRITE_NS -O {out}/o.sam
+order-clip-sorted|ClipReads -I inputs/unsorted.sam -CT 1-2 -CR SOFTCLIP_BASES -O {out}/o.sam
+order-clip-names|ClipReads -I inputs/ties_names.sam -CT 1-2 -CR SOFTCLIP_BASES -O {out}/o.sam
+order-clip-unsorted|ClipReads -I inputs/ties_unsorted.sam -CT 1-2 -CR SOFTCLIP_BASES -O {out}/o.sam
+order-anonymize-ties|ReadAnonymizer -I inputs/ties.sam -R inputs/r.fasta -O {out}/o.sam
+order-anonymize-coordinate|ReadAnonymizer -I inputs/unsorted.sam -R inputs/r.fasta -O {out}/o.sam
+order-anonymize-names|ReadAnonymizer -I inputs/ties_names.sam -R inputs/r.fasta -O {out}/o.sam
+order-anonymize-unsorted|ReadAnonymizer -I inputs/ties_unsorted.sam -R inputs/r.fasta -O {out}/o.sam
+order-mates-names|PrintDistantMates -I inputs/mates_names.sam -O {out}/o.sam
+order-split-names|SplitNCigarReads -I inputs/spliced_names.sam -R inputs/r.fasta -O {out}/o.sam
+order-split-unsorted|SplitNCigarReads -I inputs/spliced_unsorted.sam -R inputs/r.fasta -O {out}/o.sam
+order-split-reads|SplitReads -I inputs/unsorted.sam --split-read-group true -O {out}
+order-split-reads-sam|SplitReads -I inputs/ties.sam --split-read-group true -O {out}
+order-rsem|PostProcessReadsForRSEM -I inputs/pairs_names.sam -O {out}/o.sam

@@ -352,10 +352,10 @@ pub fn split_n_cigar_reads_with(
 
     let mut written = std::mem::take(&mut manager.written);
     // `createSAMWriter(OUTPUT, false)`: the writer is told the reads are NOT sorted, so htsjdk's
-    // sorting collection puts them in coordinate order before they reach the file. The manager
+    // sorting collection puts them in the header's order before they reach the file. The manager
     // hands over whole families at once, so without this the second piece of a family comes out
     // beside the first instead of where its own coordinate puts it.
-    written.sort_by(htsjdk_bam::coordinate::compare);
+    crate::sam_output::sort_as_written(source.header(), &mut written);
     // TWO @PG records, not one. `onTraversalStart` keeps `getHeaderForSAMWriter()` in a field and
     // then calls `createSAMWriter`, which asks for the header again; each call appends a program
     // record and makes its ID unique, so the output header carries `GATK SplitNCigarReads` and

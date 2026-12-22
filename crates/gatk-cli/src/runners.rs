@@ -973,23 +973,7 @@ fn master_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
 }
 
-/// `File.getAbsolutePath`: the working directory in front of a relative name, and nothing else.
-///
-/// Java does not normalise here, and the empty path is the working directory ITSELF rather than a
-/// trailing separator on it, which is what makes `--annotated-intervals=` print `/work`.
-pub(crate) fn java_absolute_path(path: &str) -> String {
-    if path.starts_with('/') {
-        return path.to_string();
-    }
-    let working = std::env::current_dir()
-        .map(|directory| directory.display().to_string())
-        .unwrap_or_default();
-    if path.is_empty() {
-        working
-    } else {
-        format!("{working}/{path}")
-    }
-}
+pub(crate) use gatk_tools::gatk_path::absolute_path as java_absolute_path;
 
 /// `IOUtils.canReadFile`, which every copy-number input passes through before it is opened.
 ///
@@ -2530,7 +2514,7 @@ fn print_reads_from(
         gatk_tools::print_reads::print_reads_to(
             path, &source, &options, &filter, level, deflater, md5,
         )
-        .map_err(|error| Thrown::user(format!("{error:?}")))?
+        .map_err(reads_traversal_error)?
         .map_err(|error| could_not_write(output, error))
     })
 }
@@ -14341,14 +14325,7 @@ pub fn fix_misencoded_base_quality_reads(parser: &Parser) -> Outcome {
         gatk_tools::fix_misencoded_base_quality_reads::fix_misencoded_base_quality_reads_to(
             path, &source, &options, &filter, level, deflater, md5,
         )
-        .map_err(|error| {
-            rewrite_failure(
-                &output,
-                error,
-                |error| Thrown::user(format!("{error:?}")),
-                refused,
-            )
-        })
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, refused))
     })
 }
 
@@ -16178,6 +16155,7 @@ pub fn split_reads(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
+    reads_output::cram_arguments(parser, &file_name)?;
     let files = match gatk_tools::split_reads::split_reads_to(
         std::path::Path::new(&directory),
         &source,
@@ -16204,9 +16182,15 @@ pub fn split_reads(parser: &Parser) -> Outcome {
         }
     };
     for (path, index) in &files {
+        let name = path.to_string_lossy();
+        if reads_output::is_transcoded(&name) {
+            let bam = ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?;
+            std::fs::remove_file(path).map_err(|error| could_not_write(&name, error))?;
+            reads_output::write_transcoded(parser, &name, &bam, index.is_some())?;
+            continue;
+        }
         if let Some(index) = index {
-            let companion =
-                std::path::PathBuf::from(reads_output::bam_index_path(&path.to_string_lossy()));
+            let companion = std::path::PathBuf::from(reads_output::bam_index_path(&name));
             std::fs::write(&companion, index).map_err(|error| {
                 Thrown::non_user(
                     PORT_FAILURE,
@@ -16930,6 +16914,9 @@ fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
                  BinaryCodec in readmode; file: {file}"
             ),
         ),
+        gatk_engine::reads::ReadsError::Thrown { class, message } => {
+            Thrown::of_class(class, message.clone())
+        }
         other => Thrown::user(format!("{other:?}")),
     }
 }
@@ -18043,7 +18030,12 @@ pub fn post_process_reads_for_rsem(parser: &Parser) -> Outcome {
     };
     let (level, deflater) = output_compression(parser);
     let run = gatk_tools::post_process_reads_for_rsem::post_process_reads_for_rsem_with(
-        &source, &options, &filter, level, deflater,
+        std::path::Path::new(&output),
+        &source,
+        &options,
+        &filter,
+        level,
+        deflater,
     )
     .map_err(reads_traversal_error)?;
     match run {

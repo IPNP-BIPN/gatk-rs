@@ -8887,9 +8887,16 @@
       "title": "reads and reads files at the edges of the formats",
       "harness": "tools/argument-conformance",
       "tools": [
-        "ApplyBQSR",
         "AnalyzeCovariates",
-        "BaseRecalibrator"
+        "ApplyBQSR",
+        "BaseRecalibrator",
+        "ClipReads",
+        "PostProcessReadsForRSEM",
+        "PrintDistantMates",
+        "PrintReads",
+        "ReadAnonymizer",
+        "SplitNCigarReads",
+        "SplitReads"
       ],
       "compare": {
         "mode": "lines"

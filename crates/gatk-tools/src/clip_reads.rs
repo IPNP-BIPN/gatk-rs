@@ -79,7 +79,6 @@
 //! `String.format("%.2f", 0.0 / 0)` prints in Java and what
 //! [`gatk_engine::java_format::format_decimals`] prints here.
 
-use htsjdk_bam::coordinate;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
@@ -727,7 +726,7 @@ pub fn clip_reads_with(
     if !presorted(arguments.clipping_representation) {
         // htsjdk's sorting collection, which is stable: two records that compare equal keep the
         // order they were written in.
-        records.sort_by(coordinate::compare);
+        crate::sam_output::sort_as_written(source_header, &mut records);
     }
 
     let header = header_for_sam_writer(source_header, TOOL_NAME, options);
@@ -742,7 +741,7 @@ pub fn clip_reads_with(
 }
 
 /// [`clip_reads_with`] written to `path` as the reads come, which holds neither the traversal nor
-/// the BAM; a representation that can move a read still holds the clipped reads, to sort them.
+/// the BAM; the reads of a representation that can move one are sorted.
 /// The first refusal, the traversal's or a clip's, leaves `path` as it was. Returns what was
 /// written and the statistics file's text.
 #[allow(clippy::too_many_arguments)]
@@ -804,18 +803,9 @@ pub fn clip_reads_to(
     let written = if presorted(arguments.clipping_representation) {
         crate::sam_output::write_bam_file(path, &header, clipped, index, level, deflater, md5)
     } else {
-        // htsjdk's sorting collection, which is stable: two records that compare equal keep the
-        // order they were written in.
-        match clipped.collect::<Result<Vec<BamRecord>, ReadsError>>() {
-            Ok(mut records) => {
-                records.sort_by(coordinate::compare);
-                let records = records.into_iter().map(Ok);
-                crate::sam_output::write_bam_file(
-                    path, &header, records, index, level, deflater, md5,
-                )
-            }
-            Err(error) => Err(error),
-        }
+        crate::sam_output::sorted_as_written(&header, clipped).and_then(|records| {
+            crate::sam_output::write_bam_file(path, &header, records, index, level, deflater, md5)
+        })
     };
     let written = crate::sam_output::rewritten(written, refusal)?;
     Ok((written, accumulator.to_text(arguments.clip_adapter)))
