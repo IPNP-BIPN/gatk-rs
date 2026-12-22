@@ -21,6 +21,14 @@ bqsr-default-qualities|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --k
 bqsr-baq|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf --enable-baq -O {out}/o.table
 bqsr-baq-gap-open|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf --enable-baq --bqsr-baq-gap-open-penalty 5 -O {out}/o.table
 bqsr-unindexed-sites|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/unindexed.vcf -O {out}/o.table
+bqsr-sites-on|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_on.vcf -O {out}/o.table
+bqsr-sites-ahead|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_ahead.vcf -O {out}/o.table
+bqsr-sites-ahead-gz|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_ahead.vcf.gz -O {out}/o.table
+bqsr-sites-past|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_past.vcf -O {out}/o.table
+bqsr-sites-past-gz|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_past.vcf.gz -O {out}/o.table
+bqsr-sites-far|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_far.vcf -O {out}/o.table
+bqsr-sites-header|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_header.vcf -O {out}/o.table
+bqsr-sites-index|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_index.vcf -O {out}/o.table
 covariates-differ|AnalyzeCovariates -before read-inputs/bqsr-table/o.table -after read-inputs/bqsr-default-qualities/o.table -csv {out}/o.csv
 order-sam|PrintReads -I inputs/unsorted.sam -O {out}/o.sam
 order-bam|PrintReads -I inputs/unsorted.sam -O {out}/o.bam
@@ -139,6 +147,7 @@ flow-snv-no-group|AddFlowSNVQuality -I inputs/flow_no_group.sam -R inputs/r.fast
 pileup-columns|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_columns.pileup -O {out}/o.txt
 pileup-four|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_four.pileup -O {out}/o.txt
 pileup-coverage|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_coverage.pileup -O {out}/o.txt
+pileup-twice|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_twice.pileup --continue-after-error -O {out}/o.txt
 pileup-no-samples|CheckPileup -I inputs/bam_no_text.bam -R inputs/r.fasta --pileup inputs/pile_four.pileup -O {out}/o.txt
 pileup-unindexed|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_unindexed.pileup -O {out}/o.txt
 pileup-tool-no-samples|Pileup -I inputs/bam_no_text.bam -O {out}/o.txt

@@ -3918,12 +3918,12 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     // `featureContext.getValues(mpileup)`, which is every feature OVERLAPPING the locus and of
     // which the tool takes the first. A samtools pileup feature is one base wide, so the overlap
     // is an equality.
-    let feature_at = |contig: &str, position: i32| {
-        truth
-            .iter()
-            .flatten()
-            .find(|feature| feature.contig == contig && feature.position == position)
-    };
+    let mut first = std::collections::HashMap::new();
+    for feature in truth.iter().flatten() {
+        let locus = (feature.contig.as_str(), feature.position);
+        first.entry(locus).or_insert(feature);
+    }
+    let feature_at = |contig: &str, position: i32| first.get(&(contig, position)).copied();
 
     // A locus at a time. Anything but a clean run, a refusal or an unknown contig included, is
     // answered again from the whole traversal below, which refuses where it always did.
@@ -15560,155 +15560,6 @@ fn java_float_to_string(value: f32) -> String {
     jmath::to_string::float_to_string(value)
 }
 
-/// The span `decode_line` gives a site line that it can be shown to accept, without building the
-/// record: decoding every INFO field of dbSNP's 1.4 million lines at chr20 was most of the CPU
-/// spent before counting. `None` for any line this cannot vouch for, which `decode_line` then
-/// decodes or refuses with its own message.
-///
-/// Vouched for, check by check against `decode_line` on a file without samples: exactly eight
-/// non-empty columns (so the splitter's condensing never applies), a `POS` that parses, any `ID`,
-/// a `QUAL` that is `.` or parses, a `FILTER` other than `0`, an INFO without a space and without
-/// an `END` key (the one key that moves the stop), a reference of `ACGTN` in either case and
-/// alternates of upper-case `ACGTN`, none equal to the reference or to another. The stop is then
-/// the record's: the start plus the reference's length, less one.
-fn plain_site_span(line: &str) -> Option<(&str, i64, i64)> {
-    let plain = |allele: &[u8], any_case: bool| {
-        !allele.is_empty()
-            && allele.iter().all(|&base| {
-                let base = if any_case {
-                    base.to_ascii_uppercase()
-                } else {
-                    base
-                };
-                matches!(base, b'A' | b'C' | b'G' | b'T' | b'N')
-            })
-    };
-    if line.starts_with('#') {
-        return None;
-    }
-    let mut columns = line.split('\t');
-    let mut next = || columns.next().filter(|column| !column.is_empty());
-    let (contig, pos, _id, reference, alternates, qual, filter, info) = (
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-    );
-    if columns.next().is_some() {
-        return None;
-    }
-    let start: i64 = pos.parse().ok()?;
-    if qual != "." && qual.parse::<f64>().is_err() {
-        return None;
-    }
-    if filter == "0" || info.contains(' ') {
-        return None;
-    }
-    if info
-        .split(';')
-        .any(|field| field.split('=').next() == Some("END"))
-    {
-        return None;
-    }
-    if !plain(reference.as_bytes(), true) {
-        return None;
-    }
-    let mut seen: Vec<&[u8]> = Vec::new();
-    for alternate in alternates.split(',') {
-        let alternate = alternate.as_bytes();
-        if !plain(alternate, false)
-            || alternate.eq_ignore_ascii_case(reference.as_bytes())
-            || seen.contains(&alternate)
-        {
-            return None;
-        }
-        seen.push(alternate);
-    }
-    Some((contig, start, start + reference.len() as i64 - 1))
-}
-
-#[cfg(test)]
-mod plain_site_span_tests {
-    use super::plain_site_span;
-
-    /// Every line the fast path vouches for, `decode_line` decodes to the same span. The lines are
-    /// the cases each check is there for; `GATK_RS_KNOWN_SITES_CHECK` names a real VCF (dbSNP, say)
-    /// to hold every one of its lines to the same rule.
-    #[test]
-    fn a_span_vouched_for_is_the_decoded_records() {
-        const HEADER: &str = "##fileformat=VCFv4.2\n\
-            ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
-            ##INFO=<ID=F,Number=0,Type=Flag,Description=\"Flag\">\n\
-            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        let crafted = [
-            ("chr20\t100\trs1\tA\tC\t.\tPASS\tF;X=1", true),
-            ("chr20\t100\t.\tACGT\tA,AC\t30.5\t.\t.", true),
-            ("chr20\t100\t.\tacgn\tA\t1e3\tq10;s50\tX=a,b", true),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tXEND=5", true),
-            ("chr20\t100\t.\tA\ta\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tEND=500", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tF;END", false),
-            ("chr20\t100\t.\tA\t.\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tA\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC,C\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\t<DEL>\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\t*\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\t0\t.", false),
-            ("chr20\t100\t.\tA\tC\tabc\tPASS\t.", false),
-            ("chr20\tx\t.\tA\tC\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\t.\textra", false),
-            ("chr20\t100\t\tA\tC\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tX=a b", false),
-            ("#chr20\t100\t.\tA\tC\t.\tPASS\t.", false),
-        ];
-        let file = htsjdk_vcf::reader::read_vcf(HEADER).expect("the header parses");
-        for (line, vouched) in crafted {
-            assert_eq!(plain_site_span(line).is_some(), vouched, "{line}");
-            agrees(line, &file);
-        }
-        if let Ok(path) = std::env::var("GATK_RS_KNOWN_SITES_CHECK") {
-            let text = std::fs::read_to_string(&path).expect("the file reads");
-            let file = htsjdk_vcf::reader::read_vcf(
-                &text
-                    .lines()
-                    .take_while(|line| line.starts_with('#'))
-                    .map(|line| format!("{line}\n"))
-                    .collect::<String>(),
-            )
-            .expect("the header parses");
-            let (mut lines, mut vouched) = (0, 0);
-            for line in text.lines().filter(|line| !line.starts_with('#')) {
-                lines += 1;
-                vouched += usize::from(agrees(line, &file));
-            }
-            println!("{path}: {vouched} of {lines} lines vouched for, every one as decoded");
-        }
-    }
-
-    /// Whether the fast path vouched for `line`; panics if it did and `decode_line` disagrees.
-    fn agrees(line: &str, file: &htsjdk_vcf::reader::VcfFile) -> bool {
-        let Some((contig, start, stop)) = plain_site_span(line) else {
-            return false;
-        };
-        let decoded =
-            htsjdk_vcf::record_parse::decode_line(line, &file.header, 1, file.codec_version)
-                .unwrap_or_else(|error| panic!("{line}: vouched for, refused with {error:?}"))
-                .unwrap_or_else(|| panic!("{line}: vouched for, skipped"));
-        let record = decoded.variant;
-        assert_eq!(
-            (record.contig.as_str(), record.start, record.stop),
-            (contig, start, stop),
-            "{line}"
-        );
-        true
-    }
-}
-
 /// A flow read the reference throws on, or one the port does not read.
 fn flow_refusal(refusal: gatk_tools::flow_based_read::FlowReadError) -> Thrown {
     if refusal.port_limitation {
@@ -16350,7 +16201,13 @@ pub fn base_recalibrator(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let table = recalibration_table(parser, &source, &header, &intervals, &filters)?;
+    let reads = RecalibrationReads::Traversal {
+        source: &source,
+        intervals: &intervals,
+        filters: &filters,
+        walker: true,
+    };
+    let table = recalibration_table_over(parser, &header, reads)?;
     std::fs::write(&output, table).map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
@@ -16358,7 +16215,7 @@ pub fn base_recalibrator(parser: &Parser) -> Outcome {
     Ok(Some("SUCCESS".to_string()))
 }
 
-/// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
+/// The recalibration table's text, from the reads a Spark startup produced: `BaseRecalibrator`'s
 /// traversal and `BaseRecalibratorSparkFn`'s one partition are the same engine over the same
 /// known sites, each read joined with the sites overlapping its own span.
 pub(crate) fn recalibration_table(
@@ -16375,148 +16232,21 @@ pub(crate) fn recalibration_table(
             source,
             intervals,
             filters,
+            walker: false,
         },
     )
 }
 
-/// What the counting pass reads: the walker's own traversal, or what a pipeline already chose.
+/// What the counting pass reads: a traversal, or what a pipeline already chose.
 pub(crate) enum RecalibrationReads<'a> {
     Traversal {
         source: &'a ReadsDataSource,
         intervals: &'a [gatk_engine::interval::SimpleInterval],
         filters: &'a [gatk_tools::filter_resolution::ResolvedFilter],
+        /// `BaseRecalibrator`'s own, and not a Spark tool's.
+        walker: bool,
     },
     Chosen(&'a [BamRecord]),
-}
-
-/// One `--known-sites` file's loci, streamed: a bgzipped one (`Mills.vcf.gz`, dbSNP, the
-/// best-practices form) is inflated as it is read rather than held whole (#1453).
-///
-/// The codec is chosen by the file's NAME, which is what `FeatureManager` does. Neither is read as
-/// an interval argument: these are features, so they are not checked against the reference's
-/// dictionary and a site on a contig the reference does not carry is simply a site no read is at.
-///
-/// Only each record's span is kept, in [`gatk_tools::base_recalibrator::KnownSites`]: holding every
-/// record with its INFO was 3 GB at chr20 for dbSNP's 1.4 million spans.
-fn read_known_sites(
-    path: &str,
-    known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
-) -> Result<(), Thrown> {
-    use std::io::BufRead;
-    let cannot_read = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
-    let refused = |error: &htsjdk_vcf::reader::ReadError| Thrown::user(format!("{error:?}"));
-    // The Spark tools' `JoinReadsWithVariants` opens each one untagged; `BaseRecalibrator`'s are
-    // `FeatureInput`s, already refused by the dispatcher with their tags.
-    feature_index_refusal(&absolute_path(path), path)?;
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
-    let mut input: Box<dyn BufRead> = if gatk_tools::read_walker_refusal::is_block_compressed(
-        file.fill_buf().map_err(|_| cannot_read())?,
-    ) {
-        Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(
-            file,
-        )))
-    } else {
-        Box::new(file)
-    };
-    // One line as `str::lines` yields it: a non-UTF-8 byte fails the read, which is the refusal the
-    // whole-file read gave.
-    let mut next_line = |line: &mut String| -> Result<bool, Thrown> {
-        line.clear();
-        if input.read_line(line).map_err(|_| cannot_read())? == 0 {
-            return Ok(false);
-        }
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
-        Ok(true)
-    };
-    let mut line = String::new();
-
-    if path.ends_with(".bed") || path.ends_with(".bed.gz") {
-        while next_line(&mut line)? {
-            // `BEDCodec` with `StartOffset.ONE`: the file is half-open and zero-based and the
-            // locus it decodes to is neither.
-            if let Ok(Some(feature)) =
-                htsjdk_tribble::bed::decode(&line, htsjdk_tribble::bed::StartOffset::One)
-            {
-                known_sites.push(&feature.contig, feature.start, feature.end);
-            }
-        }
-        return Ok(());
-    }
-
-    let mut push =
-        |contig: &str, start: i64, stop: i64| known_sites.push(contig, start as i32, stop as i32);
-    // The header is every line up to `#CHROM`, which is where the VCF reader starts the body: a
-    // record's INFO is decoded against the declarations above it, and a reader given an empty
-    // header answers nothing at all.
-    let mut head = String::new();
-    let mut header_lines = 0;
-    while next_line(&mut line)? {
-        header_lines += 1;
-        head.push_str(&line);
-        head.push('\n');
-        if line.starts_with("#CHROM") {
-            break;
-        }
-    }
-    let file = htsjdk_vcf::reader::read_vcf(&head).map_err(|failure| refused(&failure.error))?;
-    if !file.header.samples.is_empty() {
-        // shortcut: a known-sites file with genotype columns is read whole, so `read_vcf` refuses a
-        // bad genotype as it would; stream it too if one that large ever turns up.
-        while next_line(&mut line)? {
-            head.push_str(&line);
-            head.push('\n');
-        }
-        let file =
-            htsjdk_vcf::reader::read_vcf(&head).map_err(|failure| refused(&failure.error))?;
-        file.records
-            .iter()
-            .for_each(|record| push(&record.contig, record.start, record.stop));
-        return Ok(());
-    }
-    // With no `#CHROM` line the header read above was the whole file.
-    file.records
-        .iter()
-        .for_each(|record| push(&record.contig, record.start, record.stop));
-
-    // The body, decoded as `read_vcf` decodes it, against the same header and line counter. A file
-    // that is not UTF-8 anywhere is refused as unreadable even after a bad record, because the
-    // whole-file read refused it before decoding anything.
-    let mut line_number = header_lines;
-    let mut failed = None;
-    while next_line(&mut line)? {
-        if failed.is_some() {
-            continue;
-        }
-        if let Some((contig, start, stop)) = plain_site_span(&line) {
-            line_number += 1;
-            push(contig, start, stop);
-            continue;
-        }
-        match htsjdk_vcf::record_parse::decode_line(
-            &line,
-            &file.header,
-            line_number,
-            file.codec_version,
-        ) {
-            Ok(Some(decoded)) => {
-                line_number += 1;
-                let record = &decoded.variant;
-                push(&record.contig, record.start, record.stop);
-            }
-            // A `#` line: no record, no refusal, and no increment of the counter.
-            Ok(None) => {}
-            Err(error) => failed = Some(htsjdk_vcf::reader::ReadError::Record(error)),
-        }
-    }
-    match failed {
-        Some(error) => Err(refused(&error)),
-        None => Ok(()),
-    }
 }
 
 pub(crate) fn recalibration_table_over(
@@ -16538,19 +16268,9 @@ pub(crate) fn recalibration_table_over(
             "Argument known-sites was missing: Argument 'known-sites' is required",
         ));
     }
-    let mut known_sites = gatk_tools::base_recalibrator::KnownSites::default();
-    for path in &sites_paths {
-        read_known_sites(path, &mut known_sites)?;
-    }
-    known_sites.sort();
-    // `FeatureDataSource` asks for the index at the first query, which is the walker's first read;
-    // the Spark tools read the sites whole.
-    let unindexed = match reads {
-        RecalibrationReads::Traversal { .. } => {
-            sites_paths.iter().find(|path| !has_feature_index(path))
-        }
-        RecalibrationReads::Chosen(_) => None,
-    };
+    let known_sites = known_sites::IndexedSites::open(&sites_paths)?;
+    // `FeatureDataSource` asks for the index at the first query, which is the first read's.
+    let unindexed = known_sites.unindexed();
 
     // The contig each READ is on, whole: the counting pass compares a read's bases against the
     // reference, so the contig it needs is its own and not whichever the reference lists first.
@@ -16568,7 +16288,7 @@ pub(crate) fn recalibration_table_over(
         (Vec<u8>, usize),
         gatk_tools::base_recalibrator::BaseRecalibratorError,
     > {
-        if let Some(path) = unindexed {
+        if let Some(path) = &unindexed {
             return Err(
                 gatk_tools::base_recalibrator::BaseRecalibratorError::UnindexedSites(path.clone()),
             );
@@ -16601,6 +16321,7 @@ pub(crate) fn recalibration_table_over(
     let byte = |name: &str, default: i8| {
         i8::try_from(number_or(parser, name, default.into())).unwrap_or(default)
     };
+    let walker = matches!(reads, RecalibrationReads::Traversal { walker: true, .. });
     let arguments_for_engine = gatk_engine::base_recalibration_engine::EngineArguments {
         covariates: gatk_engine::covariates::RecalibrationArguments {
             mismatches_context_size: number_or(parser, "mismatches-context-size", 2),
@@ -16613,7 +16334,7 @@ pub(crate) fn recalibration_table_over(
             // `BaseRecalibrator.onTraversalStart` makes a forced platform the default one too; the
             // Spark tools do not.
             default_platform: argument(parser, "force-platform")
-                .filter(|_| matches!(reads, RecalibrationReads::Traversal { .. }))
+                .filter(|_| walker)
                 .or_else(|| argument(parser, "default-platform")),
             force_platform: argument(parser, "force-platform"),
             binary_tag_name: argument(parser, "binary-tag-name"),
@@ -16630,33 +16351,62 @@ pub(crate) fn recalibration_table_over(
         use_original_base_qualities: flag(parser, "use-original-qualities"),
     };
     let quantizing_levels = number_or(parser, "quantizing-levels", 16);
-    match reads {
-        RecalibrationReads::Traversal {
-            source,
-            intervals,
-            filters,
-        } => {
-            let filter = read_filter(parser, filters, header)?;
-            gatk_tools::base_recalibrator::base_recalibrator(
+    use gatk_tools::base_recalibrator as bqsr;
+    let mut count = |known_sites: &bqsr::SitesIn<'_>| -> Result<_, Thrown> {
+        Ok(match &reads {
+            RecalibrationReads::Traversal {
+                source,
+                intervals,
+                filters,
+                ..
+            } => bqsr::base_recalibrator(
                 source,
                 &mut bases,
-                &known_sites,
+                known_sites,
                 &arguments_for_engine,
                 quantizing_levels,
-                &filter,
+                &read_filter(parser, filters, header)?,
                 intervals,
-            )
-        }
-        RecalibrationReads::Chosen(records) => gatk_tools::base_recalibrator::table_of_reads(
-            header,
-            records,
-            &mut bases,
-            &known_sites,
-            &arguments_for_engine,
-            quantizing_levels,
-        ),
+            ),
+            RecalibrationReads::Chosen(records) => bqsr::table_of_reads(
+                header,
+                records,
+                &mut bases,
+                known_sites,
+                &arguments_for_engine,
+                quantizing_levels,
+            ),
+        })
+    };
+    let window = |contig: &str, start: i32, end: i32| known_sites.window(contig, start, end);
+    let mut table = count(&window)?;
+    if table.is_ok() && known_sites.damaged() {
+        let span = |record: &BamRecord| {
+            let (contig, start, end) = bqsr::span(record, header)?;
+            Some((contig.to_string(), start, end))
+        };
+        // `FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES`, and `JoinReadsWithVariants`' own.
+        let ahead = if walker { 1000 } else { 100_000 };
+        let sites = match &reads {
+            RecalibrationReads::Traversal {
+                source,
+                intervals,
+                filters,
+                ..
+            } => {
+                let filter = read_filter(parser, filters, header)?;
+                let reads =
+                    gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
+                        .map_err(reads_traversal_error)?;
+                known_sites.as_gatk_asks(reads.filter_map(|read| span(&read.ok()?)), ahead)?
+            }
+            RecalibrationReads::Chosen(records) => {
+                known_sites.as_gatk_asks(records.iter().filter_map(span), ahead)?
+            }
+        };
+        table = count(&|_: &str, _, _| sites.clone())?;
     }
-    .map_err(|error| match error {
+    table.map_err(|error| match error {
         // A read failure is the reference's own exception, class and all: the EOF on a record body
         // is `RuntimeEOFException` at status three, not a user banner carrying a Rust debug string.
         gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
@@ -28340,7 +28090,7 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
 /// not `BAM\1` is read as SAM text, like an uncompressed one, and SAM text's header is its leading
 /// `@` lines, so a VCF, an empty file and a bare word all give the empty header.
 fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
-    use std::io::Read;
+    use std::io::{BufRead, BufReader, Read};
 
     let unreadable = |reason: &str| {
         Thrown::non_user(
@@ -28352,33 +28102,38 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
     if path.is_dir() {
         return Err(unreadable("Is a directory"));
     }
-    let bytes = std::fs::read(path).map_err(|_| unreadable("No such file or directory"))?;
-    if bytes.starts_with(b"CRAM") {
+    let file = std::fs::File::open(path).map_err(|_| unreadable("No such file or directory"))?;
+    let failed =
+        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error}"));
+    // Only as far as the header ends, whatever the size of the file.
+    let mut input: Box<dyn BufRead> = Box::new(BufReader::new(file));
+    let start = input.fill_buf().map_err(failed)?;
+    if start.starts_with(b"CRAM") {
         // The header container is all `getFileHeader` reads, so no reference is asked for.
-        return htsjdk_cram::reader::CramReader::new(&bytes)
+        return htsjdk_cram::reader::CramReader::from_read(input)
             .map(|reader| reader.header)
             .map_err(|error| Thrown::non_user(error.java_exception(), error.message()));
     }
-    let content = if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut plain = Vec::new();
-        flate2::read::MultiGzDecoder::new(bytes.as_slice())
-            .read_to_end(&mut plain)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error}")))?;
-        plain
-    } else {
-        bytes
-    };
-    if content.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC) {
-        return htsjdk_bam::reader::BamReader::new(&content)
+    if start.starts_with(&[0x1f, 0x8b]) {
+        input = Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(input)));
+    }
+    let mut magic = Vec::new();
+    input
+        .by_ref()
+        .take(4)
+        .read_to_end(&mut magic)
+        .map_err(failed)?;
+    let mut input = std::io::Cursor::new(&magic).chain(input);
+    if magic == gatk_tools::read_walker_refusal::BAM_MAGIC {
+        return htsjdk_bam::reader::BamStreamReader::new(input)
             .map(|reader| reader.header.text)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error:?}")));
     }
-    let text = String::from_utf8_lossy(&content);
-    let leading: String = text
-        .lines()
-        .take_while(|line| line.starts_with('@'))
-        .map(|line| format!("{line}\n"))
-        .collect();
+    let mut leading = Vec::new();
+    while input.fill_buf().map_err(failed)?.starts_with(b"@") {
+        input.read_until(b'\n', &mut leading).map_err(failed)?;
+    }
+    let leading = String::from_utf8_lossy(&leading);
     // `SAMTextHeaderCodec.decode` fills a `new SAMFileHeader()`, whose constructor has already set
     // `VN:1.6`: a text with no `@HD` keeps that line, and one with an `@HD` overwrites it in place.
     let parsed = htsjdk_bam::reader::parse_header_text(&leading);
@@ -31557,6 +31312,8 @@ mod cram_decode;
 /// `FilterAlignmentArtifacts`, whose realignment is not ported and whose walker is.
 #[path = "runners_filter_alignment_artifacts.rs"]
 mod filter_alignment_artifacts_runner;
+#[path = "runners_known_sites.rs"]
+mod known_sites;
 #[path = "runners_reads_input.rs"]
 pub(crate) mod reads_input;
 pub use filter_alignment_artifacts_runner::filter_alignment_artifacts;

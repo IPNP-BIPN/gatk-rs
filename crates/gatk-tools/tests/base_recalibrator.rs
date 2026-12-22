@@ -167,6 +167,7 @@ fn every_recalibration_table_is_the_reference_line_for_line() {
     assert_eq!(tables.len(), 7, "seven runs");
 
     let mut compared = 0;
+    let sites = std::sync::Arc::new(base_recalibrator::KnownSites::new(&known_sites()));
     // One thread, then three, four and six counting threads handed one read at a time, the finest
     // split there is: the counts are added across threads, and the table must not show it. Each
     // against the default reference window and a one-base window, which refetches for nearly
@@ -195,7 +196,7 @@ fn every_recalibration_table_is_the_reference_line_for_line() {
                     let end = end.min(whole.len());
                     Ok((whole[start.min(end)..end].to_vec(), whole.len()))
                 },
-                &base_recalibrator::KnownSites::new(&known_sites()),
+                &|_, _, _| sites.clone(),
                 &engine_arguments,
                 levels,
                 &filter,
