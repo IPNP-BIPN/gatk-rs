@@ -39,8 +39,9 @@
 //! status byte a bucket, which its heap holds or does not. Here the entries live elsewhere and a
 //! bucket holds a number with 0 for empty, so the two arrays are zeroed pages that only what is
 //! touched ever occupies. Entries that few are on a page each, though, so a caller that knows them
-//! beforehand asks for [`Hopscotch::for_these`], which leaves the empty buckets out. At the top of the legal sizes `bucket + offset` passes `Integer.MAX_VALUE`
-//! and comes back negative, which [`Hopscotch::index`] does as Java does.
+//! beforehand asks for [`Hopscotch::for_these`], which leaves the empty buckets out. At the top of
+//! the legal sizes `bucket + offset` passes `Integer.MAX_VALUE` and comes back negative, which
+//! [`Hopscotch::index`] does as Java does.
 
 /// `SetSizeUtils.legalSizes`.
 const LEGAL_SIZES: [i32; 47] = [
@@ -152,7 +153,8 @@ impl Kept {
                 runs,
                 first,
             },
-            size + 1,
+            // The search for what to move goes back as far as an offset does, around the end once.
+            (size + 1).max(i32::from(i8::MAX) + 1),
         ))
     }
 
@@ -727,7 +729,7 @@ impl<T: HopscotchEntry> Hopscotch<T> {
         let start: usize = start;
         let closest = from_to_empty.min(WINDOW + 1) as u8;
         let mut offset = WINDOW;
-        for block in self.status[start..empty as usize].chunks_exact(16) {
+        for block in self.status[start..empty as usize].as_chunks::<16>().0 {
             let mut found = false;
             for (at, status) in block.iter().enumerate() {
                 let link = (status & i8::MAX) as u8;
@@ -914,14 +916,16 @@ mod tests {
             state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             (state >> 8) as i32 % below
         };
-        for size in [9_000, 60_000, 300_000] {
+        // Many of a few, whose buckets are fewer than an offset can cross.
+        let few = (0..200).map(|clusters| (9_000, clusters % 4 + 1));
+        for (size, clusters) in few.chain([(9_000, 45), (60_000, 300), (300_000, 1_500)]) {
             let mut whole = Hopscotch::new(size);
             let capacity = whole.capacity();
             // The hash that goes to bucket 1.
             let one = (1..capacity).find(|hash| spread(*hash, capacity) == 1);
             let one = i64::from(one.expect("a prime capacity"));
             let mut keys: Vec<i32> = Vec::new();
-            for _ in 0..size / 200 {
+            for _ in 0..clusters {
                 let near = random(capacity - 200);
                 for _ in 0..random(9) + 1 {
                     let hash = i64::from(near + random(9)) * one % i64::from(capacity);
@@ -939,7 +943,7 @@ mod tests {
             let elsewhere = |bucket: &i32| {
                 (whole.entry(*bucket)).is_some_and(|key| spread(key.0, capacity) != *bucket)
             };
-            assert!((0..capacity).filter(elsewhere).count() > keys.len() / 10);
+            assert!(clusters < 45 || (0..capacity).filter(elsewhere).count() > keys.len() / 10);
             assert!(whole.iter().eq(some.iter()));
             for key in keys.iter().step_by(3) {
                 assert_eq!(some.find_each(*key, |held| held.0 == *key), [&Key(*key)]);
