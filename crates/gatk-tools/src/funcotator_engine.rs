@@ -7,10 +7,6 @@
 //! windows each field is cut from, the order the transcripts are sorted into and the other
 //! transcripts each one names.
 //!
-//! Substitutions (a SNP or an equal-length ONP) and symbolic alleles are ported; an insertion or a
-//! deletion is refused as the port's limitation by [`EngineError::Limitation`], because the
-//! reference's indel branches are not.
-//!
 //! Ported from `org.broadinstitute.hellbender.tools.funcotator.dataSources.gencode.GencodeFuncotationFactory`,
 //! `GencodeFuncotation`, `FuncotatorUtils`, `ProteinChangeInfo`, `TranscriptSelectionMode`,
 //! `SegmentExonUtils` and `org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfCodec` in
@@ -409,13 +405,18 @@ fn reverse_complement(bases: &str) -> String {
 // The variant.
 // ================================================================================================
 
-/// An allele as the funcotations key on it: bases, or a symbolic name such as `<INS>`.
+/// An allele as the funcotations key on it: bases, `*`, or a symbolic name such as `<INS>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Allele(pub String);
 
 impl Allele {
+    /// `Allele.wouldBeSymbolicAllele`: a bracketed name or a breakend. A `*` is not one: it is an
+    /// allele of one base.
     pub fn is_symbolic(&self) -> bool {
-        self.0.starts_with('<') || self.0.contains('[') || self.0.contains(']') || self.0 == "*"
+        self.0.len() > 1
+            && (self.0.starts_with(['<', '.'])
+                || self.0.ends_with(['>', '.'])
+                || self.0.contains(['[', ']']))
     }
     pub fn len(&self) -> usize {
         if self.is_symbolic() {
@@ -453,16 +454,11 @@ impl Variant {
     }
 }
 
-/// What the factory refuses.
+/// An exception the reference throws, by its Java class.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EngineError {
-    /// A shape of variant whose branches are not ported.
-    Limitation(String),
-    /// A `UserException` the reference throws.
-    User {
-        class: &'static str,
-        message: String,
-    },
+pub struct EngineError {
+    pub class: &'static str,
+    pub message: String,
 }
 
 /// `FuncotatorUtils.TranscriptCodingSequenceException`, which the factory catches and turns into
@@ -479,10 +475,30 @@ impl From<EngineError> for Failure {
     }
 }
 
-/// A real insertion or deletion: two base alleles of different lengths, which is the shape whose
-/// branches are not ported.
-fn is_base_indel(reference: &Allele, alternate: &Allele) -> bool {
-    !reference.is_symbolic() && !alternate.is_symbolic() && reference.len() != alternate.len()
+/// `String.substring(begin, end)`. GATK catches nothing here: a window past its text ends the run
+/// in Java's own exception, which this words as Java 17 does.
+fn substring(text: &str, begin: i32, end: i32) -> Result<&str, Failure> {
+    let length = text.len() as i32;
+    if begin < 0 || begin > end || end > length {
+        return Err(string_index(format!(
+            "begin {begin}, end {end}, length {length}"
+        )));
+    }
+    Ok(&text[begin as usize..end as usize])
+}
+
+/// `text.charAt(text.length() - 1)`.
+fn last_char(text: &str) -> Result<char, Failure> {
+    text.chars()
+        .last()
+        .ok_or_else(|| string_index("String index out of range: -1".to_string()))
+}
+
+fn string_index(message: String) -> Failure {
+    Failure::Engine(EngineError {
+        class: "java.lang.StringIndexOutOfBoundsException",
+        message,
+    })
 }
 
 /// `GATKVariantContextUtils.isIndel(Allele, Allele)`: the lengths differ, a symbolic allele
@@ -866,7 +882,7 @@ impl GencodeFuncotation {
         let prefix = self.prefix();
         let short = name.strip_prefix(&prefix).unwrap_or(name);
         if !GENCODE_FIELDS.contains(&short) {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "org.broadinstitute.hellbender.exceptions.UserException",
                 message: format!(
                     "Attempted to override invalid field in this GencodeFuncotation: {name} (value was: {value})"
@@ -1138,14 +1154,6 @@ impl Factory {
         reference: &dyn Reference,
         genes: &[&Gene],
     ) -> Result<Vec<Funcotation>, EngineError> {
-        for alternate in &variant.alternates {
-            if is_base_indel(&variant.reference, alternate) {
-                return Err(EngineError::Limitation(format!(
-                    "the variant at {}:{} is an insertion or a deletion, whose GENCODE branches this port does not carry.",
-                    variant.contig, variant.start
-                )));
-            }
-        }
         if genes.is_empty() {
             return self.default_funcotations(variant, reference);
         }
@@ -1169,7 +1177,7 @@ impl Factory {
                         if let Some(slot) = t.fields.iter_mut().find(|(field, _)| field == name) {
                             slot.1 = value.clone();
                         } else {
-                            return Err(EngineError::User {
+                            return Err(EngineError {
                                 class: "org.broadinstitute.hellbender.exceptions.GATKException",
                                 message: format!(
                                     "Attempted to override a field that is not contained in this TableFuncotation: {name} is not one of [{}]",
@@ -1299,7 +1307,7 @@ impl Factory {
                 Ok(Some(f)) => out.push(f),
                 Ok(None) => continue,
                 Err(Failure::Coding) => {
-                    out.push(self.problem(variant, alternate, reference, transcript))
+                    out.push(self.problem(variant, alternate, reference, transcript)?)
                 }
                 Err(Failure::Engine(error)) => return Err(error),
             }
@@ -1311,14 +1319,21 @@ impl Factory {
         Ok(out)
     }
 
-    /// `createDefaultFuncotationsOnProblemVariant`.
+    /// `createDefaultFuncotationsOnProblemVariant`. A symbolic allele comes here too, when it
+    /// overlaps the end of a transcript, and its genome change reads the first of no bases.
     fn problem(
         &self,
         variant: &Variant,
         alternate: &Allele,
         reference: &dyn Reference,
         transcript: &Transcript,
-    ) -> GencodeFuncotation {
+    ) -> Result<GencodeFuncotation, EngineError> {
+        if alternate.is_symbolic() {
+            return Err(EngineError {
+                class: "java.lang.ArrayIndexOutOfBoundsException",
+                message: "Index 0 out of bounds for length 0".to_string(),
+            });
+        }
         let mut f = self.trivial(variant, alternate, transcript);
         f.version = self.version.clone();
         let snippet = reference_snippet(variant, alternate, reference, transcript.strand);
@@ -1326,7 +1341,7 @@ impl Factory {
         f.gc_content = Some(gc_content(variant, alternate, reference));
         f.variant_classification = Some(VariantClassification::CouldNotDetermine);
         f.data_source_name = self.name.clone();
-        f
+        Ok(f)
     }
 
     /// `createGencodeFuncotationBuilderWithTrivialFieldsPopulated`.
@@ -1453,20 +1468,16 @@ impl Factory {
         set_transcript_position(variant, alternate, start, &mut f);
         let snippet = reference_snippet(variant, alternate, reference, transcript.strand);
         f.reference_context = Some(snippet.positive());
-        let overlap = overlapping_exon_positions(variant, &positions);
         f.gc_content = Some(gc_content(variant, alternate, reference));
-        let (ref_bases, alt_bases) = match transcript.strand {
-            Strand::Positive => (variant.reference.0.clone(), alternate.0.clone()),
-            Strand::Negative => (
-                reverse_complement(&variant.reference.0),
-                reverse_complement(&alternate.0),
-            ),
-        };
-        let _ = overlap;
-        f.cdna_change = Some(fu::coding_sequence_change_string_for_xnp(
+        // The exon's start is given for its end as well.
+        let exon_start = overlapping_exon_positions(variant, &positions).map(|e| e.start);
+        f.cdna_change = Some(fu::coding_sequence_change_string(
             start_position_in_transcript(&variant.span(), &positions, transcript.strand),
-            &ref_bases,
-            &alt_bases,
+            &strand_corrected(&variant.reference, transcript.strand),
+            &strand_corrected(alternate, transcript.strand),
+            transcript.strand == Strand::Negative,
+            exon_start.map(|start| (start, start)),
+            variant.start,
         ));
         f.variant_classification = Some(lincrna_or_rna(&exon.gene_type));
         f.data_source_name = self.name.clone();
@@ -1506,24 +1517,21 @@ impl Factory {
             Strand::Negative => reverse_complement(&comparison.reference_bases),
         });
         f.gc_content = Some(comparison.gc_content);
-        f.cdna_change = Some(fu::coding_sequence_change_string_for_xnp(
+        f.cdna_change = Some(fu::coding_sequence_change_string(
             comparison.coding_sequence_allele_start,
             &comparison.reference_allele,
             &comparison.alternate_allele,
+            comparison.strand == Strand::Negative,
+            overlapping_exon_positions(variant, &positions).map(|e| (e.start, e.end)),
+            variant.start,
         ));
         match &comparison.sequence {
             Some(sequence) => {
-                f.codon_change = Some(fu::codon_change_string_for_onp(
-                    &sequence.aligned_coding_reference,
-                    &sequence.aligned_coding_alternate,
-                    comparison.aligned_coding_sequence_allele_start,
-                    comparison.aligned_reference_allele_stop,
-                ));
-                f.protein_change = Some(fu::protein_change_string_for_onp(
-                    &sequence.protein.ref_aa,
-                    &sequence.protein.alt_aa,
-                    sequence.protein.start,
-                    sequence.protein.end,
+                f.codon_change = Some(codon_change(&comparison, sequence, exon.start_codon)?);
+                f.protein_change = Some(protein_change_string(
+                    &comparison,
+                    &sequence.protein,
+                    exon.start_codon,
                 ));
                 let class = classification(
                     variant,
@@ -1537,7 +1545,7 @@ impl Factory {
                 f.variant_classification = Some(class);
                 if class == VariantClassification::SpliceSite {
                     f.secondary_variant_classification =
-                        Some(coding_region_classification(&comparison));
+                        Some(coding_region_classification(kind, &comparison));
                 }
             }
             None => f.variant_classification = Some(lincrna_or_rna(&exon.gene_type)),
@@ -1561,10 +1569,7 @@ impl Factory {
         }
         f.gc_content = Some(gc_content(variant, alternate, reference));
         let strand = transcript.strand;
-        let corrected_alt = match strand {
-            Strand::Positive => alternate.0.clone(),
-            Strand::Negative => reverse_complement(&alternate.0),
-        };
+        let corrected_alt = strand_corrected(alternate, strand);
         let snippet = reference_snippet(variant, alternate, reference, strand);
         f.reference_context = Some(snippet.positive());
         if is_five_prime_utr(utr, transcript) {
@@ -1605,22 +1610,16 @@ impl Factory {
                 } else {
                     0
                 };
-                let bases = snippet.bases.as_str();
-                let cut = |from: i32, to: i32| -> Result<&str, Failure> {
-                    bases.get(from as usize..to as usize).ok_or(Failure::Engine(
-                        EngineError::Limitation(
-                            "a 5' UTR window past the reference snippet".to_string(),
-                        ),
-                    ))
-                };
                 let raw = format!(
                     "{}{}{}",
-                    cut(
+                    substring(
+                        &snippet.bases,
                         REFERENCE_WINDOW - LEADING_UTR_BASES + front,
                         REFERENCE_WINDOW
                     )?,
                     corrected_alt,
-                    cut(
+                    substring(
+                        &snippet.bases,
                         REFERENCE_WINDOW + reference_length,
                         REFERENCE_WINDOW + trailing + back
                     )?
@@ -1665,13 +1664,6 @@ impl Factory {
         reference: &dyn Reference,
         transcript: &Transcript,
     ) -> GencodeFuncotation {
-        let (corrected_ref, corrected_alt) = match transcript.strand {
-            Strand::Positive => (variant.reference.0.clone(), alternate.0.clone()),
-            Strand::Negative => (
-                reverse_complement(&variant.reference.0),
-                reverse_complement(&alternate.0),
-            ),
-        };
         let mut f = self.trivial(variant, alternate, transcript);
         let snippet = reference_snippet(variant, alternate, reference, transcript.strand);
         f.reference_context = Some(snippet.positive());
@@ -1681,7 +1673,9 @@ impl Factory {
             lincrna_or_rna(&transcript.gene_type)
         });
         f.gc_content = Some(gc_content(variant, alternate, reference));
-        if let Some(exon) = splice_site_exon(variant, transcript, self.splice_site_window) {
+        if let Some(exon) =
+            splice_site_exon(variant, alternate, transcript, self.splice_site_window)
+        {
             f.variant_classification = Some(VariantClassification::SpliceSite);
             f.secondary_variant_classification = Some(VariantClassification::Intron);
             f.codon_change = Some(splice_site_codon_change(
@@ -1690,7 +1684,7 @@ impl Factory {
                 exon.span.start,
                 exon.span.end,
                 transcript.strand,
-                0,
+                i32::from(is_deletion(&variant.reference, alternate)),
             ));
         }
         let exons: Vec<(i32, i32)> = transcript
@@ -1701,8 +1695,8 @@ impl Factory {
         f.cdna_change = Some(fu::intronic_cdna_string(
             variant.start,
             &exons,
-            &corrected_ref,
-            &corrected_alt,
+            &strand_corrected(&variant.reference, transcript.strand),
+            &strand_corrected(alternate, transcript.strand),
         ));
         f.version = self.version.clone();
         f.data_source_name = self.name.clone();
@@ -1842,7 +1836,7 @@ impl Factory {
         genes: &[&Gene],
     ) -> Result<Vec<Funcotation>, EngineError> {
         if self.mode == TranscriptSelectionMode::All {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "java.lang.IllegalArgumentException",
                 message: "Cannot create funcotations on segments if the selection mode is ALL"
                     .to_string(),
@@ -2167,14 +2161,22 @@ fn overlapping_exon_positions(variant: &Variant, pieces: &[Span]) -> Option<Span
     pieces.iter().rev().find(|p| span.overlaps(p)).copied()
 }
 
-/// `getGenomeChangeString`'s substitution branches.
+/// `getGenomeChangeString`.
 fn genome_change(variant: &Variant, alternate: &Allele) -> String {
-    fu::genome_change_string_for_xnp(
+    fu::genome_change_string(
         &variant.contig,
         variant.start,
         variant.reference.bases(),
         alternate.bases(),
     )
+}
+
+/// `getStrandCorrectedAllele`, for an allele that has bases.
+fn strand_corrected(allele: &Allele, strand: Strand) -> String {
+    match strand {
+        Strand::Positive => allele.0.clone(),
+        Strand::Negative => reverse_complement(&allele.0),
+    }
 }
 
 /// `StrandCorrectedReferenceBases`: the bases as stored, and the strand they were stored for.
@@ -2287,16 +2289,59 @@ fn right_flank(variant: &Variant, transcript: &Transcript, size: i32) -> bool {
         && variant.start - transcript.span.end <= size
 }
 
-/// `getExonWithinSpliceSiteWindow`, for a substitution, whose changed bases are the variant's own.
+/// `getBasesChangedIntervalIgnoringLeadingVcfContextBase`: an indel without the bases its alleles
+/// start with, unless each has bases of its own past the first; an insertion is as long as its
+/// inserted bases.
+fn changed_bases(variant: &Variant, alternate: &Allele) -> Span {
+    let (reference, bases) = (variant.reference.bases(), alternate.bases());
+    if reference.len() == bases.len() {
+        return variant.span();
+    }
+    let shorter = reference.len().min(bases.len());
+    let mut shared = reference
+        .bytes()
+        .zip(bases.bytes())
+        .take_while(|(r, a)| r == a)
+        .count();
+    if shorter > 1 && shared < shorter {
+        shared = 0;
+    }
+    let start = variant.start + shared as i32;
+    let end = if reference.len() < bases.len() {
+        variant.end + (bases.len() - shared) as i32
+    } else {
+        variant.end
+    };
+    Span::new(start, end)
+}
+
+/// `adjustLocusForInsertion`: a position past an insertion's start, moved by its length.
+fn adjusted_for_insertion(
+    position: i32,
+    variant: &Variant,
+    alternate: &Allele,
+    changed: Span,
+) -> i32 {
+    if is_insertion(&variant.reference, alternate) && position > changed.start {
+        position + changed.length()
+    } else {
+        position
+    }
+}
+
+/// `getExonWithinSpliceSiteWindow`.
 fn splice_site_exon<'a>(
     variant: &Variant,
+    alternate: &Allele,
     transcript: &'a Transcript,
     window: i32,
 ) -> Option<&'a Exon> {
-    let changed = variant.span();
+    let changed = changed_bases(variant, alternate);
     transcript.exons.iter().find(|exon| {
-        let near =
-            |position: i32| changed.start - window <= position && position <= changed.end + window;
+        let near = |position: i32| {
+            let position = adjusted_for_insertion(position, variant, alternate, changed);
+            changed.start - window <= position && position <= changed.end + window
+        };
         near(exon.span.start) || near(exon.span.end)
     })
 }
@@ -2410,6 +2455,8 @@ struct ProteinChange {
 }
 
 struct SequenceInfo {
+    /// The transcript's coding sequence, with the variant's own reference allele in it.
+    coding: String,
     aligned_coding_reference: String,
     aligned_coding_alternate: String,
     protein: ProteinChange,
@@ -2419,8 +2466,11 @@ struct SequenceComparison {
     strand: Strand,
     reference_bases: String,
     gc_content: f64,
+    allele_start: i32,
     reference_allele: String,
     alternate_allele: String,
+    /// The alternate in its codons as the genome has them, not the transcript.
+    aligned_alternate_allele: String,
     transcript_allele_start: i32,
     coding_sequence_allele_start: i32,
     aligned_coding_sequence_allele_start: i32,
@@ -2428,7 +2478,47 @@ struct SequenceComparison {
     sequence: Option<SequenceInfo>,
 }
 
-/// `createSequenceComparison` for a substitution.
+impl SequenceComparison {
+    /// `isIndelBetweenCodons`.
+    fn between_codons(&self) -> bool {
+        between_codons(
+            self.coding_sequence_allele_start,
+            self.aligned_coding_sequence_allele_start,
+            self.reference_allele.len() as i32,
+            self.strand,
+        )
+    }
+
+    /// `isStartCodonIndel`.
+    fn start_codon_indel(&self, start_codon: Option<Span>) -> bool {
+        let length = self.reference_allele.len() as i32;
+        self.reference_allele.len() != self.alternate_allele.len()
+            && start_codon.is_some_and(|codon| {
+                codon.overlaps(&Span::new(
+                    self.allele_start + 1,
+                    self.allele_start + length,
+                ))
+            })
+    }
+
+    /// `isFrameshift` over the two alleles.
+    fn frame_shift(&self) -> bool {
+        self.reference_allele
+            .len()
+            .abs_diff(self.alternate_allele.len())
+            % 3
+            != 0
+    }
+}
+
+fn between_codons(coding_start: i32, aligned_start: i32, length: i32, strand: Strand) -> bool {
+    match strand {
+        Strand::Positive => (coding_start - aligned_start + length) % 3 == 0,
+        Strand::Negative => coding_start == aligned_start,
+    }
+}
+
+/// `createSequenceComparison`.
 fn sequence_comparison(
     variant: &Variant,
     alternate: &Allele,
@@ -2438,57 +2528,50 @@ fn sequence_comparison(
     transcripts: &TranscriptFasta,
 ) -> Result<SequenceComparison, Failure> {
     let strand = transcript.strand;
-    let (ref_allele, alt_allele) = match strand {
-        Strand::Positive => (variant.reference.0.clone(), alternate.0.clone()),
-        Strand::Negative => (
-            reverse_complement(&variant.reference.0),
-            reverse_complement(&alternate.0),
-        ),
-    };
+    let ref_allele = strand_corrected(&variant.reference, strand);
+    let alt_allele = strand_corrected(alternate, strand);
     let snippet = reference_snippet(variant, alternate, reference, strand);
-    let gc = gc_content(variant, &Allele(alt_allele.clone()), reference);
+    let gc = gc_content(variant, alternate, reference);
     let transcript_allele_start = transcript_allele_start(variant, &transcript.exons, strand);
     let coding_start = start_position_in_transcript(&variant.span(), positions, strand);
     let aligned_start = fu::aligned_position(coding_start);
     let aligned_ref_stop = fu::aligned_end_position(coding_start + ref_allele.len() as i32 - 1);
     let aligned_ref = aligned_ref_allele(
         &snippet.bases,
-        REFERENCE_WINDOW,
         &ref_allele,
+        &alt_allele,
         coding_start,
         aligned_start,
+        strand,
     )?;
     let aligned_ref_start = coding_start - aligned_start + 1;
-    // `getAlternateSequence` over the aligned reference, which is computed for its refusal.
-    alternate_sequence(&aligned_ref, aligned_ref_start, &ref_allele, &alt_allele)?;
+    let aligned_alternate_allele =
+        alternate_sequence(&aligned_ref, aligned_ref_start, &ref_allele, &alt_allele)?;
 
     let mut sequence = None;
     if let Some(mapped) = transcripts.ids.get(&transcript.transcript_id) {
-        // No tail padding: that is for an indel near the transcript's end.
-        let raw = transcripts.query(
+        let mut raw = transcripts.query(
             &mapped.map_key,
             mapped.coding_sequence_start,
             mapped.coding_sequence_end,
         );
+        raw.push_str(&transcript_end_padding(
+            variant, alternate, positions, reference,
+        ));
         if (coding_start - 1 + ref_allele.len() as i32) > raw.len() as i32 {
             return Err(Failure::Coding);
         }
         let from = (coding_start - 1) as usize;
-        let corrected = format!(
+        let coding = format!(
             "{}{}{}",
             &raw[..from],
             ref_allele,
             &raw[from + ref_allele.len()..]
         );
-        let aligned_coding_ref = aligned_coding_sequence_allele(
-            &corrected,
-            aligned_start,
-            aligned_ref_stop,
-            &ref_allele,
-            coding_start,
-        )?;
-        let aligned_coding_alt = alternate_sequence(
-            &aligned_coding_ref,
+        let aligned_coding_reference =
+            aligned_coding_sequence_allele(&coding, aligned_start, aligned_ref_stop)?;
+        let aligned_coding_alternate = alternate_sequence(
+            &aligned_coding_reference,
             aligned_ref_start,
             &ref_allele,
             &alt_allele,
@@ -2498,11 +2581,15 @@ fn sequence_comparison(
             &alt_allele,
             coding_start,
             aligned_start,
-            &corrected,
-        );
+            &coding,
+            strand,
+            // `FuncotatorConstants.MITOCHONDRIAL_CONTIG_NAMES`.
+            matches!(variant.contig.as_str(), "MT" | "chrM"),
+        )?;
         sequence = Some(SequenceInfo {
-            aligned_coding_reference: aligned_coding_ref,
-            aligned_coding_alternate: aligned_coding_alt,
+            coding,
+            aligned_coding_reference,
+            aligned_coding_alternate,
             protein,
         });
     }
@@ -2510,8 +2597,10 @@ fn sequence_comparison(
         strand,
         reference_bases: snippet.bases,
         gc_content: gc,
+        allele_start: variant.start,
         reference_allele: ref_allele,
         alternate_allele: alt_allele,
+        aligned_alternate_allele,
         transcript_allele_start,
         coding_sequence_allele_start: coding_start,
         aligned_coding_sequence_allele_start: aligned_start,
@@ -2520,32 +2609,60 @@ fn sequence_comparison(
     })
 }
 
-/// `getAlignedRefAllele` for a substitution: the codon-aligned reference bases out of the snippet,
-/// with the given reference allele substituted in when the snippet disagrees with it.
+/// `getTranscriptEndPaddingBases`: the genome's bases past the last coding piece, for an indel
+/// that starts fewer than ten bases before its end, so that the last codon can be read shifted.
+///
+/// The last piece of a reverse-strand transcript is its LEFTMOST one, and the bases are the
+/// forward strand's all the same: nearly every indel of such a transcript is padded.
+fn transcript_end_padding(
+    variant: &Variant,
+    alternate: &Allele,
+    pieces: &[Span],
+    reference: &dyn Reference,
+) -> String {
+    let length = variant.reference.len();
+    // `VariantContext.getType()` is INDEL: every alternate is one.
+    let indel = variant
+        .alternates
+        .iter()
+        .all(|a| !a.is_symbolic() && a.len() != length);
+    match pieces.last() {
+        Some(last) if indel && last.end - variant.start + 1 < 10 => {
+            let codons = length.abs_diff(alternate.len()).div_ceil(3) + 1;
+            let bases = reference.bases(
+                &variant.contig,
+                i64::from(last.end) + 1,
+                i64::from(last.end) + 3 * codons as i64,
+            );
+            String::from_utf8_lossy(&bases).into_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+/// `getAlignedRefAllele`: the codon-aligned reference bases out of the snippet, with the given
+/// reference allele substituted in when the snippet disagrees with it.
 fn aligned_ref_allele(
     snippet: &str,
-    padding: i32,
     ref_allele: &str,
+    alt_allele: &str,
     coding_start: i32,
     aligned_start: i32,
+    strand: Strand,
 ) -> Result<String, Failure> {
+    let length = ref_allele.len() as i32;
     let extra = coding_start - aligned_start;
-    let start = (padding - extra).max(0);
-    let end = start + ((f64::from(extra + ref_allele.len() as i32) / 3.0).ceil() as i32) * 3;
-    let cut = |text: &str, from: i32, to: i32| -> Result<String, Failure> {
-        text.get(from as usize..to as usize)
-            .map(str::to_string)
-            .ok_or(Failure::Engine(EngineError::Limitation(
-                "a codon window past the reference snippet".to_string(),
-            )))
-    };
-    let aligned = cut(snippet, start, end)?;
-    let computed = cut(&aligned, extra, extra + ref_allele.len() as i32)?;
-    if computed != ref_allele {
-        let substituted = alternate_sequence(snippet, padding + 1, ref_allele, ref_allele)?;
-        return cut(&substituted, start, end);
+    // An indel's snippet starts one base later, at the end a forward-strand transcript reads first.
+    let indel = i32::from(strand == Strand::Positive && ref_allele.len() != alt_allele.len());
+    let start = (REFERENCE_WINDOW - extra - indel).max(0);
+    let end = start + (extra + length + 2) / 3 * 3;
+    let aligned = substring(snippet, start, end)?;
+    if substring(aligned, extra, extra + length)? != ref_allele {
+        let substituted =
+            alternate_sequence(snippet, REFERENCE_WINDOW + 1, ref_allele, ref_allele)?;
+        return Ok(substring(&substituted, start, end)?.to_string());
     }
-    Ok(aligned)
+    Ok(aligned.to_string())
 }
 
 /// `getAlternateSequence`.
@@ -2555,108 +2672,313 @@ fn alternate_sequence(
     ref_allele: &str,
     alt_allele: &str,
 ) -> Result<String, Failure> {
-    let index = (allele_start - 1).unsigned_abs() as usize;
-    let end = index + ref_allele.len();
-    if end > sequence.len() {
-        return Err(Failure::Engine(EngineError::Limitation(
-            "an allele past the end of its sequence".to_string(),
-        )));
-    }
-    Ok(format!(
-        "{}{}{}",
-        &sequence[..index],
-        alt_allele,
-        &sequence[end..]
-    ))
+    let index = (allele_start - 1).abs();
+    let before = substring(sequence, 0, index)?;
+    let after = substring(
+        sequence,
+        index + ref_allele.len() as i32,
+        sequence.len() as i32,
+    )?;
+    Ok(format!("{before}{alt_allele}{after}"))
 }
 
-/// `getAlignedCodingSequenceAllele` over the POSITIVE-strand coding sequence.
+/// `getAlignedCodingSequenceAllele` over the POSITIVE-strand coding sequence, which already holds
+/// the variant's own reference allele.
 fn aligned_coding_sequence_allele(
     coding: &str,
     aligned_start: i32,
     aligned_stop: i32,
-    ref_allele: &str,
-    ref_start: i32,
 ) -> Result<String, Failure> {
-    let slice = |text: &str| -> Result<String, Failure> {
-        let start = (aligned_start - 1) as usize;
-        let end = aligned_stop as usize;
-        if end > text.len() {
-            return Err(Failure::Coding);
-        }
-        Ok(text[start..end].to_string())
+    if aligned_stop > coding.len() as i32 {
+        return Err(Failure::Coding);
+    }
+    Ok(substring(coding, aligned_start - 1, aligned_stop)?.to_string())
+}
+
+/// `createAminoAcidSequence`, or `createMitochondrialAminoAcidSequence`.
+fn amino_acids(coding: &str, mitochondrial: bool) -> String {
+    let amino_acid = if mitochondrial {
+        fu::mitochondrial_amino_acid_by_codon
+    } else {
+        fu::eukaryotic_amino_acid_by_codon
     };
-    let aligned = slice(coding)?;
-    let from = (ref_start - 1) as usize;
-    let expected = coding.get(from..from + ref_allele.len()).unwrap_or("");
-    if expected != ref_allele {
-        let substituted = alternate_sequence(coding, ref_start, ref_allele, ref_allele)?;
-        return slice(&substituted);
-    }
-    Ok(aligned)
+    (0..coding.len() / 3)
+        .map(|i| amino_acid(&coding[3 * i..3 * i + 3]).unwrap_or("?"))
+        .collect()
 }
 
-/// `createAminoAcidSequence`.
-fn amino_acids(coding: &str) -> String {
-    let max = coding.len() - coding.len() % 3;
-    let mut out = String::new();
-    let mut i = 0;
-    while i < max {
-        out.push_str(fu::eukaryotic_amino_acid_by_codon(&coding[i..i + 3]).unwrap_or("?"));
-        i += 3;
-    }
-    out
-}
-
-/// `ProteinChangeInfo` for a substitution.
+/// `ProteinChangeInfo`: the first and last amino acids that change, one-based, and what they are.
 fn protein_change(
     ref_allele: &str,
     alt_allele: &str,
     coding_start: i32,
     aligned_start: i32,
     coding: &str,
-) -> ProteinChange {
-    let from = (coding_start - 1) as usize;
-    let alt_coding = format!(
-        "{}{}{}",
-        &coding[..from],
-        alt_allele,
-        &coding[from + ref_allele.len()..]
-    );
-    let reference_protein = amino_acids(coding);
-    let alternate_protein = amino_acids(&alt_coding);
-    let r: Vec<char> = reference_protein.chars().collect();
-    let a: Vec<char> = alternate_protein.chars().collect();
-    let mut start = ((aligned_start - 1) / 3) as usize;
-    for i in 0..r.len().max(a.len()) {
-        if i >= r.len() || i >= a.len() || r[i] != a[i] {
-            start = i;
-            break;
-        }
+    strand: Strand,
+    mitochondrial: bool,
+) -> Result<ProteinChange, Failure> {
+    let alt_coding = alternate_sequence(coding, coding_start, ref_allele, alt_allele)?;
+    let reference = amino_acids(coding, mitochondrial);
+    let alternate = amino_acids(&alt_coding, mitochondrial);
+    let (r, a) = (reference.as_bytes(), alternate.as_bytes());
+    let (r_len, a_len) = (r.len() as i32, a.len() as i32);
+    let codon = (aligned_start - 1) / 3;
+    let first = (0..r.len().max(a.len()))
+        .find(|&i| i >= r.len() || i >= a.len() || r[i] != a[i])
+        .map_or(codon, |i| i as i32);
+    let (ref_length, alt_length) = (ref_allele.len() as i32, alt_allele.len() as i32);
+    // `ceil((length - 1) / 3.0)`: the amino acids of an allele without its context base.
+    let (ref_acids, alt_acids) = ((ref_length + 1) / 3, (alt_length + 1) / 3);
+    let between = between_codons(coding_start, aligned_start, ref_length, strand);
+    let forward = i32::from(strand == Strand::Positive);
+
+    if (ref_length - alt_length) % 3 != 0 {
+        let index = first.min(r_len - 1);
+        return Ok(ProteinChange {
+            start: first + 1,
+            end: first + 1,
+            ref_aa: substring(&reference, index, index + 1)?.to_string(),
+            alt_aa: String::new(),
+        });
     }
-    let mut i = start;
-    while i < r.len() && i < a.len() && r[i] != a[i] {
-        i += 1;
-    }
-    if start == i {
-        let aa: String = r.get(start).map(|c| c.to_string()).unwrap_or_default();
-        ProteinChange {
-            start: start as i32 + 1,
-            end: start as i32 + 1,
-            ref_aa: aa.clone(),
-            alt_aa: aa,
+    if ref_length < alt_length {
+        if between {
+            let end = (first + alt_acids).min(a_len);
+            return Ok(ProteinChange {
+                start: codon + forward,
+                end: codon + forward + 1,
+                ref_aa: String::new(),
+                alt_aa: substring(&alternate, first, end)?.to_string(),
+            });
         }
+        let start = codon + 1;
+        let end = start + ref_acids;
+        let mut change = ProteinChange {
+            start,
+            end,
+            ref_aa: substring(&reference, codon, end)?.to_string(),
+            alt_aa: substring(&alternate, codon, (start + alt_acids).min(a_len))?.to_string(),
+        };
+        trim(&mut change, true)?;
+        return Ok(change);
+    }
+    if ref_length > alt_length {
+        let mut change = if between {
+            let index = codon + forward;
+            let end = index + ref_acids;
+            ProteinChange {
+                start: index + 1,
+                end,
+                ref_aa: substring(&reference, index, end.min(r_len))?.to_string(),
+                alt_aa: String::new(),
+            }
+        } else {
+            let start = codon + 1;
+            let end = start + ref_acids + forward;
+            let alt_end = (start + alt_acids + forward).min(a_len);
+            let mut change = ProteinChange {
+                start,
+                end,
+                ref_aa: substring(&reference, codon, end.min(r_len))?.to_string(),
+                alt_aa: substring(&alternate, codon, alt_end)?.to_string(),
+            };
+            trim(&mut change, false)?;
+            change
+        };
+        if change.alt_aa.is_empty() {
+            change.end = change.start;
+        }
+        return Ok(change);
+    }
+    let mut end = first;
+    while end < r_len && end < a_len && r[end as usize] != a[end as usize] {
+        end += 1;
+    }
+    if first == end {
+        let same = substring(&reference, first, first + 1)?.to_string();
+        return Ok(ProteinChange {
+            start: first + 1,
+            end: first + 1,
+            ref_aa: same.clone(),
+            alt_aa: same,
+        });
+    }
+    Ok(ProteinChange {
+        start: first + 1,
+        end,
+        ref_aa: substring(&reference, first, end)?.to_string(),
+        alt_aa: substring(&alternate, first, end)?.to_string(),
+    })
+}
+
+/// `trimInsertionProteinChangeVariables` and `trimDeletionProteinChangeVariables`: the amino acids
+/// the two sides share, dropped from both ends. The two differ in how the positions follow.
+fn trim(change: &mut ProteinChange, insertion: bool) -> Result<(), Failure> {
+    let alike = |c: &ProteinChange| {
+        c.ref_aa
+            .chars()
+            .next()
+            .is_some_and(|first| c.alt_aa.starts_with(first))
+    };
+    let mut front = alike(change);
+    let mut back = true;
+    while front || back {
+        if front {
+            if insertion {
+                change.end += 1;
+            } else {
+                change.start += 1;
+                change.end = change.start;
+            }
+            change.ref_aa.remove(0);
+            change.alt_aa.remove(0);
+        }
+        let tested = if insertion {
+            &change.ref_aa
+        } else {
+            &change.alt_aa
+        };
+        back = !tested.is_empty() && last_char(&change.ref_aa)? == last_char(&change.alt_aa)?;
+        if back {
+            if insertion && change.start == change.end {
+                change.start -= 1;
+            } else {
+                change.end -= 1;
+            }
+            change.ref_aa.pop();
+            change.alt_aa.pop();
+        }
+        front = alike(change);
+    }
+    Ok(())
+}
+
+/// `getCodonChangeString`.
+fn codon_change(
+    comparison: &SequenceComparison,
+    sequence: &SequenceInfo,
+    start_codon: Option<Span>,
+) -> Result<String, Failure> {
+    let reference = &sequence.aligned_coding_reference;
+    let alternate = &sequence.aligned_coding_alternate;
+    let mut start = comparison.aligned_coding_sequence_allele_start;
+    let stop = comparison.aligned_reference_allele_stop;
+    if reference.len() == alternate.len() {
+        return Ok(fu::codon_change_string_for_onp(
+            reference, alternate, start, stop,
+        ));
+    }
+    if comparison.start_codon_indel(start_codon) {
+        return Ok(String::new());
+    }
+    let mut end = start + reference.len() as i32 - 1;
+    let mut codon = reference.to_lowercase();
+    let positive = comparison.strand == Strand::Positive;
+    let insertion = reference.len() < alternate.len();
+    let without_first = |codon: &str| substring(codon, 3, codon.len() as i32).map(str::to_string);
+    let without_last =
+        |codon: &str| substring(codon, 0, codon.len() as i32 - 3).map(str::to_string);
+
+    if comparison.frame_shift() {
+        // At a codon's last base the change is in the NEXT codon.
+        if comparison.coding_sequence_allele_start % 3 == 0 {
+            if positive {
+                start += 3;
+            }
+            match (insertion, positive) {
+                (true, true) => {
+                    end += 3;
+                    codon = substring(&sequence.coding, start - 1, end)?.to_lowercase();
+                }
+                (true, false) => {}
+                (false, true) => codon = without_first(&codon)?,
+                (false, false) => {
+                    end -= 3;
+                    codon = without_last(&codon)?;
+                }
+            }
+        }
+        return Ok(format!("c.({start}-{end}){codon}fs"));
+    }
+    let between = comparison.between_codons();
+    if !insertion {
+        if !between {
+            let alternate = alternate.to_lowercase();
+            return Ok(format!("c.({start}-{end}){codon}>{alternate}"));
+        }
+        if positive {
+            start += 3;
+            codon = without_first(&codon)?;
+        } else {
+            end -= 3;
+            codon = without_last(&codon)?;
+        }
+        return Ok(format!("c.({start}-{end}){codon}del"));
+    }
+    // `getAdjacentReferenceCodon`: the codon after this one, or before it on the reverse strand.
+    let coding_length = sequence.coding.len() as i32;
+    let adjacent =
+        if !between || (positive && stop + 3 >= coding_length) || (!positive && start == 1) {
+            String::new()
+        } else if positive {
+            substring(&sequence.coding, stop, stop + 3)?.to_lowercase()
+        } else {
+            substring(&sequence.coding, start - 4, start - 1)?.to_lowercase()
+        };
+    let inserted = &comparison.aligned_alternate_allele;
+    if adjacent.is_empty() {
+        // `createCapitalizedAlternateAlleleInsertionCodonChangeString`.
+        let from = comparison.coding_sequence_allele_start - start + i32::from(positive);
+        let to = from + comparison.alternate_allele.len() as i32 - 1;
+        Ok(format!(
+            "c.({start}-{end}){codon}>{}{}{}",
+            substring(alternate, 0, from)?.to_lowercase(),
+            substring(alternate, from, to)?.to_uppercase(),
+            substring(alternate, to, alternate.len() as i32)?.to_lowercase()
+        ))
+    } else if positive {
+        let (from, to) = (start + 3, start + 5);
+        let inserted = without_first(inserted)?;
+        Ok(format!("c.({from}-{to}){adjacent}>{inserted}{adjacent}"))
     } else {
-        ProteinChange {
-            start: start as i32 + 1,
-            end: i as i32,
-            ref_aa: r[start..i].iter().collect(),
-            alt_aa: a[start..i].iter().collect(),
-        }
+        let from = start - 3;
+        let inserted = without_last(inserted)?.to_uppercase();
+        Ok(format!(
+            "c.({from}-{end}){adjacent}{codon}>{adjacent}{inserted}{codon}"
+        ))
     }
 }
 
-/// `createVariantClassification` for a substitution.
+/// `renderProteinChangeString`.
+fn protein_change_string(
+    comparison: &SequenceComparison,
+    protein: &ProteinChange,
+    start_codon: Option<Span>,
+) -> String {
+    let (reference, alternate) = (
+        comparison.reference_allele.len(),
+        comparison.alternate_allele.len(),
+    );
+    let ProteinChange {
+        start,
+        end,
+        ref_aa,
+        alt_aa,
+    } = protein;
+    if comparison.start_codon_indel(start_codon) {
+        String::new()
+    } else if comparison.frame_shift() {
+        format!("p.{ref_aa}{start}fs")
+    } else if reference < alternate && start != end && ref_aa.is_empty() {
+        format!("p.{start}_{end}ins{alt_aa}")
+    } else if reference > alternate && start == end {
+        format!("p.{ref_aa}{start}del")
+    } else {
+        fu::protein_change_string_for_onp(ref_aa, alt_aa, *start, *end)
+    }
+}
+
+/// `createVariantClassification`.
 fn classification(
     variant: &Variant,
     alternate: &Allele,
@@ -2666,8 +2988,7 @@ fn classification(
     comparison: &SequenceComparison,
     window: i32,
 ) -> VariantClassification {
-    let _ = alternate;
-    let changed = variant.span();
+    let changed = changed_bases(variant, alternate);
     if let Some(stop) = exon.stop_codon {
         if stop.overlaps(&changed) {
             let aligned = &comparison
@@ -2698,18 +3019,12 @@ fn classification(
         || (strand == Strand::Positive && exon.number == 1)
         || (strand == Strand::Negative && exon.number == exon_count as i32);
     let adjuster = if window > 0 { 1 } else { 0 };
+    let exon_start = adjusted_for_insertion(exon.span.start, variant, alternate, changed);
+    let exon_end = adjusted_for_insertion(exon.span.end, variant, alternate, changed);
     let left = left_check
-        && Span::new(
-            exon.span.start - window,
-            exon.span.start + (window - adjuster),
-        )
-        .overlaps(&changed);
+        && Span::new(exon_start - window, exon_start + (window - adjuster)).overlaps(&changed);
     let right = right_check
-        && Span::new(
-            exon.span.end - window + 1,
-            exon.span.end + (window - adjuster) + 1,
-        )
-        .overlaps(&changed);
+        && Span::new(exon_end - window + 1, exon_end + (window - adjuster) + 1).overlaps(&changed);
     if left || right {
         VariantClassification::SpliceSite
     } else if exon.start_codon.is_some_and(|c| c.overlaps(&changed)) {
@@ -2719,12 +3034,23 @@ fn classification(
             _ => VariantClassification::StartCodonSnp,
         }
     } else {
-        coding_region_classification(comparison)
+        coding_region_classification(kind, comparison)
     }
 }
 
-/// `getVarClassFromEqualLengthCodingRegions`.
-fn coding_region_classification(comparison: &SequenceComparison) -> VariantClassification {
+/// `getVariantClassificationForCodingRegion`: an indel by whether it shifts the frame, anything
+/// else by `getVarClassFromEqualLengthCodingRegions`.
+fn coding_region_classification(
+    kind: VariantType,
+    comparison: &SequenceComparison,
+) -> VariantClassification {
+    match (kind, comparison.frame_shift()) {
+        (VariantType::Ins, true) => return VariantClassification::FrameShiftIns,
+        (VariantType::Ins, false) => return VariantClassification::InFrameIns,
+        (VariantType::Del, true) => return VariantClassification::FrameShiftDel,
+        (VariantType::Del, false) => return VariantClassification::InFrameDel,
+        _ => {}
+    }
     let protein = &comparison
         .sequence
         .as_ref()
@@ -2849,7 +3175,7 @@ impl FuncotationMap {
             }
         }
         if values.len() > 1 {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
                 message: format!(
                     "Bad input: Found more than one unique value for the tuple {{{transcript}, {}, {field}}}: {}",
@@ -3766,6 +4092,39 @@ fn maf_transform(key: &str, value: &str, reference_version: &str) -> String {
     value.to_string()
 }
 
+/// `adjustIndelAlleleInformationForMafOutput`: a MAF writes an insertion or a deletion without the
+/// bases the VCF's alleles start with, and `-` for the allele that has no others.
+fn drop_context_base(columns: &mut Vec<(String, String)>) {
+    let get = |key: &str| {
+        let found = columns.iter().find(|(column, _)| column == key);
+        found.map(|(_, value)| value.clone()).unwrap_or_default()
+    };
+    if !matches!(get("Variant_Type").as_str(), "INS" | "DEL") {
+        return;
+    }
+    let reference = get("Reference_Allele");
+    let first = get("Tumor_Seq_Allele1");
+    let second = get("Tumor_Seq_Allele2");
+    let Ok(start) = get("Start_Position").parse::<i32>() else {
+        return;
+    };
+    let empty = || "-".to_string();
+    let rest = |allele: &str, length: usize| allele.get(length..).unwrap_or_default().to_string();
+    if reference.len() < second.len() {
+        put(columns, "Tumor_Seq_Allele2", rest(&second, reference.len()));
+        put(columns, "Reference_Allele", empty());
+        put(columns, "Tumor_Seq_Allele1", empty());
+        put(columns, "End_Position", (start + 1).to_string());
+    } else if reference.len() > second.len() {
+        let end = start + 1 + reference.len() as i32 - 2;
+        put(columns, "Reference_Allele", rest(&reference, second.len()));
+        put(columns, "Tumor_Seq_Allele1", rest(&first, second.len()));
+        put(columns, "Tumor_Seq_Allele2", empty());
+        put(columns, "Start_Position", (start + 1).to_string());
+        put(columns, "End_Position", end.to_string());
+    }
+}
+
 /// The MAF renderer's state: the default map, the aliases, and whether the header is out.
 #[derive(Debug, Clone)]
 pub struct MafRenderer {
@@ -3886,6 +4245,7 @@ impl MafRenderer {
         {
             slot.1 = slot.1.replace('/', "|");
         }
+        drop_context_base(&mut transformed);
         transformed
             .into_iter()
             .filter(|(key, _)| !self.excluded.contains(key))
@@ -4280,7 +4640,7 @@ impl SimpleTsv {
 
     fn initialize(&mut self, columns: Vec<(String, String)>) -> Result<(), EngineError> {
         if columns.is_empty() {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "java.lang.IllegalArgumentException",
                 message: "TSV output renderer has been configured to produce a blank file.  This is usually a user error.  Please check excluded columns.".to_string(),
             });
@@ -4306,7 +4666,7 @@ impl SimpleTsv {
         map: &mut FuncotationMap,
     ) -> Result<(), EngineError> {
         if !map.same_fields_everywhere() {
-            return Err(EngineError::User {
+            return Err(EngineError {
                 class: "org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException",
                 message: "The funcotation map cannot be written by this simple output renderer.  The fields in the funcotation map do not match across transcript-allele combinations.  This is almost certainly an issue for the GATK development team.".to_string(),
             });
@@ -4415,7 +4775,7 @@ impl GeneList {
         vc_string: &str,
         map: &FuncotationMap,
     ) -> Result<(), EngineError> {
-        let bad = |message: String| EngineError::User {
+        let bad = |message: String| EngineError {
             class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
             message: format!("Bad input: {message}"),
         };
@@ -4535,5 +4895,137 @@ mod b37_tests {
         assert_eq!(b37_to_hg19_contig("3"), "chr3");
         assert_eq!(b37_to_hg19_contig("MT"), "chrM");
         assert_eq!(b37_to_hg19_contig("GL000191.1"), "GL000191.1");
+    }
+}
+
+/// Rows of GATK's own `FuncotatorUtilsUnitTest` and `ProteinChangeInfoUnitTest`.
+#[cfg(test)]
+mod indel_tests {
+    use super::*;
+
+    /// A coding sequence of adenines that holds these bases from this one-based position on.
+    fn coding(start: usize, bases: &str) -> String {
+        format!("{}{bases}{}", "A".repeat(start - 1), "A".repeat(60))
+    }
+
+    #[test]
+    fn a_codon_change_is_the_reference_s_for_an_indel() {
+        use Strand::{Negative, Positive};
+        let pik3ca = (coding(985, "GTTATAAATAGTGCACTCAGAATA"), 178916614);
+        let muc16 = (coding(1, "ATGCTGAAACCCTCAGGCCTTCCTGGGTCATCT"), 9091812);
+        // The alleles, the variant's start, its position in the coding sequence and its codon's,
+        // the codons of each allele, and the last base of the reference's.
+        #[rustfmt::skip]
+        let rows = [
+            ("A", "AT", 178916614, 1, 1, "ATG", "ATTG", 3, Positive, ""),
+            ("G", "GC", 178921515, 997, 997, "GCA", "GCCA", 999, Positive, "c.(997-999)gcafs"),
+            ("A", "TGTA", 9091814, 1, 1, "ATG", "TGTATG", 3, Negative, "c.(1-3)atg>TGTatg"),
+            ("A", "AGCG", 178921515, 999, 997, "GCA", "GCAGCG", 999, Positive, "c.(1000-1002)ctc>GCGctc"),
+            ("T", "TTCG", 9091794, 21, 19, "CTT", "CTCGTT", 21, Negative, "c.(19-21)ctt>ctCGTt"),
+            ("G", "GCAG", 178921515, 997, 997, "GCA", "GCAGCA", 999, Positive, "c.(997-999)gca>gCAGca"),
+            ("C", "CG", 9091793, 22, 22, "CCT", "CGCT", 24, Negative, "c.(22-24)cctfs"),
+            ("TGCA", "T", 178921514, 996, 994, "AGTGCA", "AGT", 996, Positive, "c.(997-999)gcadel"),
+            ("TCCT", "T", 9091794, 21, 19, "CTTCCT", "CTT", 21, Negative, "c.(19-24)cttcct>ctt"),
+            ("GCAC", "G", 178921515, 997, 997, "GCACTC", "GTC", 999, Positive, "c.(997-1002)gcactc>gtc"),
+        ];
+        for (
+            reference,
+            alternate,
+            start,
+            position,
+            aligned,
+            codons,
+            changed,
+            stop,
+            strand,
+            expected,
+        ) in rows
+        {
+            let (coding, codon) = if strand == Positive { &pik3ca } else { &muc16 };
+            let comparison = SequenceComparison {
+                strand,
+                reference_bases: String::new(),
+                gc_content: 0.0,
+                allele_start: start,
+                reference_allele: reference.to_string(),
+                alternate_allele: alternate.to_string(),
+                aligned_alternate_allele: changed.to_string(),
+                transcript_allele_start: 0,
+                coding_sequence_allele_start: position,
+                aligned_coding_sequence_allele_start: aligned,
+                aligned_reference_allele_stop: stop,
+                sequence: None,
+            };
+            let sequence = SequenceInfo {
+                coding: coding.clone(),
+                aligned_coding_reference: codons.to_string(),
+                aligned_coding_alternate: changed.to_string(),
+                protein: ProteinChange {
+                    start: 0,
+                    end: 0,
+                    ref_aa: String::new(),
+                    alt_aa: String::new(),
+                },
+            };
+            let start_codon = Some(Span::new(*codon, codon + 2));
+            let change = codon_change(&comparison, &sequence, start_codon);
+            assert_eq!(change.unwrap(), expected, "{reference}>{alternate}");
+        }
+    }
+
+    #[test]
+    fn a_protein_change_is_the_reference_s_for_an_indel() {
+        use Strand::{Negative, Positive};
+        let pik3ca = coding(1618, "CTCTCTGAAATCACTGAGCAGGAGAAAGATTTT");
+        let muc16 = coding(10072, "ACACATGTCTCTCTGAGCACATCTTCCAAT");
+        let rows = [
+            ("C", "CG", 1629, 1627, Positive, (544, 544, "T", "")),
+            ("C", "CGGA", 1629, 1627, Positive, (543, 544, "", "G")),
+            ("T", "TTGG", 10083, 10081, Negative, (3361, 3362, "", "W")),
+            ("A", "ACTG", 1630, 1630, Positive, (544, 545, "", "A")),
+            ("A", "ATCG", 1630, 1630, Positive, (544, 544, "T", "IA")),
+            ("CA", "C", 1629, 1627, Positive, (544, 544, "T", "")),
+            ("CACT", "C", 1629, 1627, Positive, (544, 544, "T", "")),
+            ("TCTG", "T", 10083, 10081, Negative, (3362, 3362, "L", "")),
+            (
+                "TCTGAGC",
+                "T",
+                10083,
+                10081,
+                Negative,
+                (3362, 3362, "LS", ""),
+            ),
+            ("ACTG", "A", 1630, 1630, Positive, (544, 545, "TE", "K")),
+            ("CTGA", "C", 1631, 1630, Positive, (545, 545, "E", "")),
+            ("CTGAGCA", "C", 1631, 1630, Positive, (545, 545, "EQ", "")),
+            ("ACTGAGC", "A", 1630, 1630, Positive, (544, 546, "TEQ", "K")),
+            ("CTCT", "C", 10082, 10081, Negative, (3362, 3362, "L", "")),
+            ("TCTC", "T", 10081, 10081, Negative, (3361, 3361, "S", "")),
+            (
+                "CTCTGAG",
+                "C",
+                10082,
+                10081,
+                Negative,
+                (3362, 3362, "LS", ""),
+            ),
+        ];
+        for (reference, alternate, position, aligned, strand, expected) in rows {
+            let coding = if strand == Positive { &pik3ca } else { &muc16 };
+            let change = protein_change(
+                reference, alternate, position, aligned, coding, strand, false,
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    change.start,
+                    change.end,
+                    change.ref_aa.as_str(),
+                    change.alt_aa.as_str()
+                ),
+                expected,
+                "{reference}>{alternate} at {position}"
+            );
+        }
     }
 }

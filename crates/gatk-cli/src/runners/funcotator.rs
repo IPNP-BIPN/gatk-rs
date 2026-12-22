@@ -693,23 +693,15 @@ impl fe::Reference for LoadedReference {
     }
 }
 
-fn engine_thrown(error: fe::EngineError) -> Thrown {
-    match error {
-        fe::EngineError::Limitation(what) => Thrown::non_user(
-            PORT_LIMITATION,
-            format!("Funcotator: {what} This message is the port's own and not GATK's."),
-        ),
-        fe::EngineError::User { class, message } => {
-            if class.starts_with("org.broadinstitute.hellbender.exceptions.UserException") {
-                Thrown {
-                    failure: Failure::User,
-                    exception: class,
-                    message: Some(message),
-                }
-            } else {
-                Thrown::non_user(class, message)
-            }
+fn engine_thrown(fe::EngineError { class, message }: fe::EngineError) -> Thrown {
+    if class.starts_with("org.broadinstitute.hellbender.exceptions.UserException") {
+        Thrown {
+            failure: Failure::User,
+            exception: class,
+            message: Some(message),
         }
+    } else {
+        Thrown::non_user(class, message)
     }
 }
 
@@ -803,6 +795,29 @@ impl MafOutput {
     }
 }
 
+/// A `Match_Norm_Seq_Allele` column. In a record that is an indel, a deletion's is `-`, and where
+/// the normal carries the REFERENCE an insertion's is what the alternate inserts.
+fn match_norm_allele(
+    record: &htsjdk_vcf::variant::VariantContext,
+    alternate: &fe::Allele,
+    allele: &htsjdk_vcf::allele::Allele,
+) -> String {
+    let reference = record.reference().base_string();
+    // `VariantContext.isIndel()`: every alternate is one.
+    let indel = record
+        .alternate_alleles()
+        .iter()
+        .all(|a| !a.is_symbolic() && a.base_string().len() != reference.len());
+    if indel && alternate.len() < reference.len() {
+        "-".to_string()
+    } else if indel && alternate.len() > reference.len() && allele.base_string() == reference {
+        let bases = alternate.bases();
+        bases.strip_prefix(&reference).unwrap_or(bases).to_string()
+    } else {
+        allele.base_string()
+    }
+}
+
 /// `CustomMafFuncotationCreator.createCustomMafCountFields`: the count columns from the tumor's
 /// and the normal's genotypes, or their empty defaults when there is no pair.
 fn maf_count_fields(
@@ -849,7 +864,10 @@ fn maf_count_fields(
                     Some(g) if g.alleles.len() < 2 => {
                         ("__UNKNOWN__".to_string(), "__UNKNOWN__".to_string())
                     }
-                    Some(g) => (g.alleles[0].base_string(), g.alleles[1].base_string()),
+                    Some(g) => {
+                        let bases = |i: usize| match_norm_allele(record, alternate, &g.alleles[i]);
+                        (bases(0), bases(1))
+                    }
                 };
                 vec![
                     m1,
