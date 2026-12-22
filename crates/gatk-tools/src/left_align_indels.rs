@@ -195,7 +195,7 @@ pub fn left_align_indels_to(
     reference: &mut ReferenceFileSource,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
-    lean: bool,
+    lean: Option<&'static [[u8; 2]]>,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,

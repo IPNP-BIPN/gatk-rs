@@ -98,7 +98,8 @@ fn set_length(bytes: &mut [u8]) {
 pub struct Fields {
     /// Whether the bases are decoded. If not there are as many, each an `N`.
     pub bases: bool,
-    /// The tags kept. The record holds no other.
+    /// The tags kept. The record holds no other. With none to keep they are not read at all, so that
+    /// a damaged one is not refused: htsjdk decodes them the first time that one is asked for.
     pub tags: &'static [[u8; 2]],
 }
 
@@ -143,7 +144,10 @@ impl Lean {
         self.wanted.clear();
         self.wanted.extend_from_slice(&[0; NAME + 1]);
         self.wanted[12] = 1;
-        let mut rest = tags;
+        let mut rest = match self.fields.tags {
+            [] => &[],
+            _ => tags,
+        };
         while !rest.is_empty() {
             let (tag, after) = next_tag(rest)?;
             if self.fields.tags.iter().any(|name| tag[..2] == *name) {
@@ -319,6 +323,19 @@ mod tests {
         assert_eq!(place(&bytes), None);
         bytes.truncate(NAME + 3);
         assert_eq!(place(&bytes), None);
+    }
+
+    #[test]
+    fn tags_that_are_not_asked_for_are_not_read() {
+        let mut lean = Lean::new(Fields {
+            bases: false,
+            tags: &[],
+        });
+        for tags in TAGS {
+            let bytes = read("r1", &[3 << 4], b"ACG", 30, tags);
+            let bare = BamRecord::decode(&read("r1", &[3 << 4], b"NNN", 30, b""));
+            assert_eq!(**lean.decode(&bytes).unwrap(), bare.unwrap().unwrap().0);
+        }
     }
 
     #[test]

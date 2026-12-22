@@ -577,8 +577,8 @@ pub(crate) fn pedigree_thrown(error: gatk_engine::sample_db::PedigreeError) -> T
     }
 }
 
-/// Whether `filters`, as the tools' own do, look at no more of a read than
-/// `gatk_tools::sam_output::copy_to` decodes for a filter that is `lean`.
+/// Whether `filters`, as the tools' own do, look at no more of a read than its fields, its cigar,
+/// its qualities, its length and its read group.
 fn looks_at_no_more(filters: &[gatk_tools::filter_resolution::ResolvedFilter]) -> bool {
     const LEAN: [&str; 11] = [
         "AllowAllReadsReadFilter",
@@ -596,6 +596,24 @@ fn looks_at_no_more(filters: &[gatk_tools::filter_resolution::ResolvedFilter]) -
     filters
         .iter()
         .all(|filter| LEAN.contains(&filter.name.as_str()))
+}
+
+/// What `filters` are to `gatk_tools::sam_output::copy_to` as `lean`. Only `WellformedReadFilter` asks
+/// for a tag, and so does the validation of every read when it is not SILENT.
+fn lean(
+    parser: &Parser,
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+) -> Option<&'static [[u8; 2]]> {
+    const GROUP: &[[u8; 2]] = &[*b"RG"];
+    let silent = argument(parser, "read-validation-stringency").is_none_or(|it| it == "SILENT");
+    let asks = |filter: &gatk_tools::filter_resolution::ResolvedFilter| {
+        filter.name == "WellformedReadFilter"
+    };
+    let tags = match silent && !filters.iter().any(asks) {
+        true => &[],
+        false => GROUP,
+    };
+    looks_at_no_more(filters).then_some(tags)
 }
 
 /// Tells the source of a tool that only counts its reads so, unless a filter looks at more of them.
@@ -2437,7 +2455,7 @@ pub fn print_reads(parser: &Parser) -> Outcome {
             &source,
             &options,
             &filter,
-            looks_at_no_more(&filters),
+            lean(parser, &filters),
             level,
             deflater,
             md5,
@@ -14233,7 +14251,7 @@ pub fn unmark_duplicates(parser: &Parser) -> Outcome {
             &source,
             &options,
             &filter,
-            looks_at_no_more(&filters),
+            lean(parser, &filters),
             level,
             deflater,
             md5,
@@ -15821,7 +15839,7 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
             &mut reference,
             &options,
             &filter,
-            looks_at_no_more(&filters),
+            lean(parser, &filters),
             level,
             deflater,
             md5,
