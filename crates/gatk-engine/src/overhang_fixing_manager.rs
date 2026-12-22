@@ -39,7 +39,9 @@
 //! up. A read stores the key its **mate** will search for, and the position in it is the read's
 //! **old** start, so a mate already pointing at the clipped read's new position misses.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use htsjdk_bam::cigar::Cigar;
 use htsjdk_bam::header::SamHeader;
@@ -131,57 +133,143 @@ pub struct Splice {
 /// `OverhangFixingManager.SplitRead`: a read with its soft-clip-included location, and what it
 /// looked like when it arrived.
 #[derive(Debug, Clone)]
-pub struct SplitRead {
-    pub read: BamRecord,
-    /// None when the read is unmapped or consumes no reference bases.
-    pub unclipped_loc: Option<SimpleInterval>,
+struct SplitRead {
+    read: BamRecord,
+    /// The unclipped start and end, on the read's own contig. None when the read is unmapped or
+    /// consumes no reference bases.
+    unclipped: Option<(i32, i32)>,
     old_cigar: Cigar,
     old_start: i32,
+    /// Its place among the reads [`Waiting`] holds.
+    number: u64,
 }
 
 impl SplitRead {
     /// `new SplitRead(read)`.
-    pub fn new(record: &BamRecord, header: &SamHeader) -> SplitRead {
-        let mut split = SplitRead {
+    fn new(record: BamRecord, header: &SamHeader, number: u64) -> SplitRead {
+        SplitRead {
             old_cigar: record.cigar.clone(),
             old_start: record.alignment_start,
-            read: record.clone(),
-            unclipped_loc: None,
-        };
-        split.set_read(record.clone(), header);
-        split
-    }
-
-    /// `setRead`: the location is only assigned when the read is mapped **and** its soft start is
-    /// strictly before its soft end, so a read consuming no reference is left without one.
-    pub fn set_read(&mut self, record: BamRecord, header: &SamHeader) {
-        let soft_start = read_utils::soft_start(&record);
-        let soft_end = read_utils::soft_end(&record);
-        self.unclipped_loc = if !read::is_unmapped(&record) && soft_start < soft_end {
-            contig_of(&record, header)
-                .and_then(|contig| SimpleInterval::new(contig, soft_start, soft_end))
-        } else {
-            None
-        };
-        self.read = record;
+            unclipped: unclipped(&record, header),
+            read: record,
+            number,
+        }
     }
 
     /// `hasBeenOverhangClipped`: either the cigar or the start changed.
-    pub fn has_been_overhang_clipped(&self) -> bool {
+    fn has_been_overhang_clipped(&self) -> bool {
         self.old_cigar != self.read.cigar || self.old_start != self.read.alignment_start
+    }
+}
+
+/// `setRead`'s location: only when the read is mapped **and** its soft start is strictly before its
+/// soft end, so a read consuming no reference is left without one.
+fn unclipped(record: &BamRecord, header: &SamHeader) -> Option<(i32, i32)> {
+    let (start, end) = (read_utils::soft_start(record), read_utils::soft_end(record));
+    (!read::is_unmapped(record) && start < end && start > 0 && contig_of(record, header).is_some())
+        .then_some((start, end))
+}
+
+/// A family of pieces, held by the queue and by the index of its reads.
+type Family = Rc<RefCell<Vec<SplitRead>>>;
+
+/// `waitingReadGroups`, and where each read's unclipped span begins, so that a new splice is tried
+/// on the reads around it and not on the whole queue.
+struct Waiting {
+    families: PriorityQueue<Family, FamilyOrder>,
+    /// `waitingReads`.
+    reads: usize,
+    /// The reads with a span, by contig, unclipped start and arrival.
+    by_start: BTreeMap<(i32, i32, u64), (Family, usize)>,
+    /// No span held is longer than this.
+    longest: i32,
+}
+
+impl Waiting {
+    fn new() -> Self {
+        Waiting {
+            families: PriorityQueue::new(compare),
+            reads: 0,
+            by_start: BTreeMap::new(),
+            longest: 0,
+        }
+    }
+
+    fn index(&mut self, family: &Family, member: usize, split: &SplitRead) {
+        if let Some((start, end)) = split.unclipped {
+            self.longest = self.longest.max(end - start);
+            let key = (split.read.reference_index, start, split.number);
+            self.by_start.insert(key, (Rc::clone(family), member));
+        }
+    }
+
+    fn forget(&mut self, split: &SplitRead) {
+        if let Some((start, _)) = split.unclipped {
+            self.by_start
+                .remove(&(split.read.reference_index, start, split.number));
+        }
+    }
+
+    fn push(&mut self, family: Vec<SplitRead>) {
+        self.reads += family.len();
+        let family = Rc::new(RefCell::new(family));
+        for (member, split) in family.borrow().iter().enumerate() {
+            self.index(&family, member, split);
+        }
+        self.families.push(family);
+    }
+
+    fn pop(&mut self) -> Option<Vec<SplitRead>> {
+        let family = self.families.pop()?;
+        for split in family.borrow().iter() {
+            self.forget(split);
+        }
+        let family = Rc::into_inner(family)
+            .expect("the index has let go of the family")
+            .into_inner();
+        self.reads -= family.len();
+        if self.reads == 0 {
+            self.longest = 0;
+        }
+        Some(family)
+    }
+
+    /// The reads one of whose ends may overhang the splice: those that cross its last base, and
+    /// those that cross its first.
+    fn around(&self, contig: i32, start: i32, end: i32) -> Vec<(Family, usize)> {
+        let reach = |edge: i32| {
+            let first = edge.saturating_sub(self.longest);
+            self.by_start
+                .range((contig, first, 0)..=(contig, edge, u64::MAX))
+                .map(|(_, (family, member))| (Rc::clone(family), *member))
+        };
+        if end - start <= self.longest {
+            // The two stretches meet, and a read in both is tried once.
+            let first = start.saturating_sub(self.longest);
+            return self
+                .by_start
+                .range((contig, first, 0)..=(contig, end, u64::MAX))
+                .map(|(_, (family, member))| (Rc::clone(family), *member))
+                .collect();
+        }
+        reach(start).chain(reach(end)).collect()
     }
 }
 
 /// `OverhangFixingManager`.
 ///
-/// The writer is a `Vec` here rather than a trait object: the only caller collects the reads and
-/// writes one BAM at the end, and a collected list is what a suite can compare.
+/// The writer is a `Vec` here rather than a trait object: the caller empties it as it fills, and a
+/// collected list is what a suite can compare.
 pub struct OverhangFixingManager {
     header: SamHeader,
     arguments: OverhangArguments,
+    /// The `TreeSet`: one contig's splices at a time, by start and then by end.
     splices: Vec<Splice>,
-    waiting_read_groups: PriorityQueue<Vec<SplitRead>, GroupOrder>,
-    waiting_reads: usize,
+    /// The furthest end among each splice and those before it.
+    reach: Vec<i32>,
+    waiting: Waiting,
+    /// How many reads have joined the queue.
+    arrived: u64,
     output_to_file: bool,
     mate_changed_reads: HashMap<String, (i32, String)>,
     /// What the reference hands to `writer.addRead`, in the order it hands it over.
@@ -194,8 +282,9 @@ impl OverhangFixingManager {
             header: header.clone(),
             arguments,
             splices: Vec::new(),
-            waiting_read_groups: PriorityQueue::new(compare),
-            waiting_reads: 0,
+            reach: Vec::new(),
+            waiting: Waiting::new(),
+            arrived: 0,
             output_to_file: false,
             mate_changed_reads: HashMap::new(),
             written: Vec::new(),
@@ -204,7 +293,7 @@ impl OverhangFixingManager {
 
     /// `getNReadsInQueue`.
     pub fn reads_in_queue(&self) -> usize {
-        self.waiting_reads
+        self.waiting.reads
     }
 
     /// `getSplicesForTesting`, which the suite compares against.
@@ -231,67 +320,70 @@ impl OverhangFixingManager {
             return Ok(None);
         }
 
-        let Some(loc) = SimpleInterval::new(contig, start, end) else {
-            return Ok(None);
-        };
-        if self.splices.iter().any(|splice| splice.loc == loc) {
-            return Ok(None);
-        }
-
-        let bases = reference(contig, start, end).map_err(OverhangError::Reference)?;
-        let splice = Splice {
-            loc: loc.clone(),
-            reference: bases,
-        };
-
         // The contig is compared against the FIRST splice of the sorted set, not the last one
         // added, which is the same thing only because the set holds one contig at a time.
         let same_contig = self
             .splices
             .first()
-            .map(|first| first.loc.contig == contig)
-            .unwrap_or(true);
+            .is_none_or(|first| first.loc.contig == contig);
+        let place = self
+            .splices
+            .binary_search_by_key(&(start, end), |held| (held.loc.start, held.loc.end));
+        if same_contig && place.is_ok() {
+            return Ok(None);
+        }
+        let Some(loc) = SimpleInterval::new(contig, start, end) else {
+            return Ok(None);
+        };
+
+        let bases = reference(contig, start, end).map_err(OverhangError::Reference)?;
+        let splice = Splice {
+            loc,
+            reference: bases,
+        };
         if !same_contig {
             self.splices.clear();
+            self.reach.clear();
         }
 
-        let arguments = self.arguments.clone();
-        let header = self.header.clone();
-        for group in self.waiting_read_groups.iter_mut() {
-            for split in group.iter_mut() {
-                fix_split(split, &splice, &arguments, &header)?;
-            }
-        }
-
-        self.insert_splice(splice.clone());
-
-        if self.splices.len() > MAX_SPLICES_TO_KEEP {
-            self.clean_splices();
-        }
-        Ok(Some(splice))
-    }
-
-    /// The `TreeSet` insertion: ordered by `GenomeLoc.compareTo`, which is contig index, then start,
-    /// then stop.
-    fn insert_splice(&mut self, splice: Splice) {
-        let key = self.loc_key(&splice.loc);
-        let position = self
-            .splices
-            .iter()
-            .position(|held| self.loc_key(&held.loc) > key)
-            .unwrap_or(self.splices.len());
-        self.splices.insert(position, splice);
-    }
-
-    fn loc_key(&self, loc: &SimpleInterval) -> (i32, i32, i32) {
         let index = self
             .header
             .sequences
             .iter()
-            .position(|sequence| sequence.name == loc.contig)
-            .map(|index| index as i32)
-            .unwrap_or(-1);
-        (index, loc.start, loc.end)
+            .position(|sequence| sequence.name == contig)
+            .map_or(-1, |index| index as i32);
+        for (family, member) in self.waiting.around(index, start, end) {
+            let mut members = family.borrow_mut();
+            let split = &mut members[member];
+            let before = split.unclipped;
+            if let Some(clipped) = fix_split(split, &splice, &self.arguments, &self.header)? {
+                let after = unclipped(&clipped, &self.header);
+                if after != before {
+                    self.waiting.forget(split);
+                }
+                split.read = clipped;
+                split.unclipped = after;
+                if after != before {
+                    self.waiting.index(&family, member, split);
+                }
+            }
+        }
+
+        let place = match place {
+            Err(place) if same_contig => place,
+            _ => 0,
+        };
+        self.splices.insert(place, splice.clone());
+        if self.splices.len() > MAX_SPLICES_TO_KEEP {
+            self.clean_splices();
+        }
+        self.reach.clear();
+        let mut furthest = i32::MIN;
+        self.reach.extend(self.splices.iter().map(|held| {
+            furthest = furthest.max(held.loc.end);
+            furthest
+        }));
+        Ok(Some(splice))
     }
 
     /// `cleanSplices`: the lowest half of the set, dropped.
@@ -301,27 +393,20 @@ impl OverhangFixingManager {
     }
 
     /// `addReadGroup`.
-    pub fn add_read_group(&mut self, group: &[BamRecord]) -> Result<(), OverhangError> {
+    pub fn add_read_group(&mut self, group: Vec<BamRecord>) -> Result<(), OverhangError> {
         if group.is_empty() {
             return Err(OverhangError::EmptyReadGroup);
         }
 
         // The flush decision is taken from the queue BEFORE the new family joins it.
-        let too_many_reads = self.waiting_reads >= self.arguments.max_records_in_memory;
-        let top_contig = self
-            .waiting_read_groups
-            .peek()
-            .map(|group| group[0].read.clone());
+        let too_many_reads = self.waiting.reads >= self.arguments.max_records_in_memory;
         let first_new = &group[0];
-        let encountered_new_contig = match &top_contig {
-            Some(top) => {
-                self.waiting_reads > 0
-                    && !read::is_unmapped(top)
-                    && !read::is_unmapped(first_new)
-                    && contig_of(top, &self.header) != contig_of(first_new, &self.header)
-            }
-            None => false,
-        };
+        let encountered_new_contig = self.waiting.families.peek().is_some_and(|top| {
+            let top = &top.borrow()[0].read;
+            !read::is_unmapped(top)
+                && !read::is_unmapped(first_new)
+                && contig_of(top, &self.header) != contig_of(first_new, &self.header)
+        });
 
         if too_many_reads || encountered_new_contig {
             // A new contig empties the queue; pressure alone empties half of it.
@@ -333,19 +418,34 @@ impl OverhangFixingManager {
             self.write_reads(target)?;
         }
 
-        let mut new_group: Vec<SplitRead> = group
-            .iter()
-            .map(|record| SplitRead::new(record, &self.header))
-            .collect();
-
-        for splice in &self.splices {
-            for split in new_group.iter_mut() {
-                fix_split(split, splice, &self.arguments, &self.header)?;
+        let mut family = Vec::with_capacity(group.len());
+        for record in group {
+            self.arrived += 1;
+            let mut split = SplitRead::new(record, &self.header, self.arrived);
+            let on_contig = self.splices.first().is_some_and(|first| {
+                contig_of(&split.read, &self.header) == Some(first.loc.contig.as_str())
+            });
+            if let (true, Some((start, _))) = (on_contig, split.unclipped) {
+                // Those that end before the read, and those that start after it, are passed over.
+                let first = self.reach.partition_point(|reach| *reach < start);
+                for splice in &self.splices[first..] {
+                    // Asked each time: a clip through an insertion moves the end outwards.
+                    if split
+                        .unclipped
+                        .is_none_or(|(_, end)| splice.loc.start > end)
+                    {
+                        break;
+                    }
+                    if let Some(clipped) = fix_split(&split, splice, &self.arguments, &self.header)?
+                    {
+                        split.unclipped = unclipped(&clipped, &self.header);
+                        split.read = clipped;
+                    }
+                }
             }
+            family.push(split);
         }
-
-        self.waiting_reads += new_group.len();
-        self.waiting_read_groups.push(new_group);
+        self.waiting.push(family);
         Ok(())
     }
 
@@ -359,15 +459,14 @@ impl OverhangFixingManager {
     /// Before writing is active this records nothing but the mate repairs, and only for a family
     /// whose **first** read is not secondary and has actually been clipped.
     fn write_reads(&mut self, target: usize) -> Result<(), OverhangError> {
-        while self.waiting_reads > target {
-            let Some(group) = self.waiting_read_groups.pop() else {
+        while self.waiting.reads > target {
+            let Some(group) = self.waiting.pop() else {
                 break;
             };
-            self.waiting_reads -= group.len();
 
             if self.output_to_file {
                 let mut family: Vec<BamRecord> =
-                    group.iter().map(|split| split.read.clone()).collect();
+                    group.into_iter().map(|split| split.read).collect();
                 repair_supplementary_tags(&mut family, &self.header)?;
                 self.written.extend(family);
             } else if !read::is_secondary_alignment(&group[0].read)
@@ -402,6 +501,7 @@ impl OverhangFixingManager {
         }
         self.flush()?;
         self.splices.clear();
+        self.reach.clear();
         self.output_to_file = true;
         Ok(())
     }
@@ -457,24 +557,28 @@ pub fn repair_supplementary_tags(
     Ok(())
 }
 
-/// `fixSplit`: clip the overhang this read leaves across this splice, if its bases disagree.
-pub fn fix_split(
-    split: &mut SplitRead,
+/// `fixSplit`: the read without the overhang it leaves across this splice, if its bases disagree.
+///
+/// The caller has seen that the two are on one contig.
+fn fix_split(
+    split: &SplitRead,
     splice: &Splice,
     arguments: &OverhangArguments,
     header: &SamHeader,
-) -> Result<(), OverhangError> {
-    let Some(read_loc) = split.unclipped_loc.clone() else {
-        return Ok(());
+) -> Result<Option<BamRecord>, OverhangError> {
+    let Some(read_loc) = split.unclipped else {
+        return Ok(None);
     };
-    if !overlaps(&splice.loc, &read_loc) {
-        return Ok(());
+    let splice_loc = (splice.loc.start, splice.loc.end);
+    let left = is_left_overhang(read_loc, splice_loc);
+    if !left && !is_right_overhang(read_loc, splice_loc) {
+        return Ok(None);
     }
-    if !arguments.process_secondary_reads && read::is_secondary_alignment(&split.read) {
-        return Ok(());
+    let record = &split.read;
+    if !arguments.process_secondary_reads && read::is_secondary_alignment(record) {
+        return Ok(None);
     }
 
-    let record = split.read.clone();
     // The bases the cigar consumes that are not clipping, which is what stops a soft-clipped read
     // from being clipped again on the strength of bases it no longer aligns.
     let read_bases_length: i32 = record
@@ -485,63 +589,47 @@ pub fn fix_split(
         .map(|element| element.length as i32)
         .sum();
 
-    if is_left_overhang(&read_loc, &splice.loc) {
+    let clip = if left {
         let overhang = splice.loc.end - record.alignment_start + 1;
-        if overhanging_bases_mismatch(
+        overhanging_bases_mismatch(
             &record.read_bases,
-            record.alignment_start - read_loc.start,
+            record.alignment_start - read_loc.0,
             read_bases_length,
             &splice.reference,
             splice.reference.len() as i32 - overhang,
             overhang,
             arguments,
-        ) {
-            let clipped = clipping::soft_clip_by_read_coordinates(
-                &record,
-                Some(header),
-                0,
-                splice.loc.end - read_loc.start,
-            )
-            .map_err(OverhangError::Clip)?;
-            split.set_read(clipped, header);
-        }
-    } else if is_right_overhang(&read_loc, &splice.loc) {
-        let overhang = read_loc.end - splice.loc.start + 1;
+        )
+        .then_some((0, splice.loc.end - read_loc.0))
+    } else {
+        let overhang = read_loc.1 - splice.loc.start + 1;
         let length = record.read_bases.len() as i32;
-        if overhanging_bases_mismatch(
+        overhanging_bases_mismatch(
             &record.read_bases,
             length - overhang,
             read_bases_length,
             &splice.reference,
             0,
-            read_utils::end(&record) - splice.loc.start + 1,
+            read_utils::end(record) - splice.loc.start + 1,
             arguments,
-        ) {
-            let clipped = clipping::soft_clip_by_read_coordinates(
-                &record,
-                Some(header),
-                length - overhang,
-                length - 1,
-            )
-            .map_err(OverhangError::Clip)?;
-            split.set_read(clipped, header);
-        }
-    }
-    Ok(())
+        )
+        .then_some((length - overhang, length - 1))
+    };
+    clip.map(|(first, last)| {
+        clipping::soft_clip_by_read_coordinates(record, Some(header), first, last)
+            .map_err(OverhangError::Clip)
+    })
+    .transpose()
 }
 
 /// `isLeftOverhang`: starts inside the splice, past its start, and runs beyond its end.
-pub fn is_left_overhang(read_loc: &SimpleInterval, splice_loc: &SimpleInterval) -> bool {
-    read_loc.start <= splice_loc.end
-        && read_loc.start > splice_loc.start
-        && read_loc.end > splice_loc.end
+pub fn is_left_overhang(read_loc: (i32, i32), splice_loc: (i32, i32)) -> bool {
+    read_loc.0 <= splice_loc.1 && read_loc.0 > splice_loc.0 && read_loc.1 > splice_loc.1
 }
 
 /// `isRightOverhang`: ends inside the splice, before its end, and starts before its start.
-pub fn is_right_overhang(read_loc: &SimpleInterval, splice_loc: &SimpleInterval) -> bool {
-    read_loc.end >= splice_loc.start
-        && read_loc.end < splice_loc.end
-        && read_loc.start < splice_loc.start
+pub fn is_right_overhang(read_loc: (i32, i32), splice_loc: (i32, i32)) -> bool {
+    read_loc.1 >= splice_loc.0 && read_loc.1 < splice_loc.1 && read_loc.0 < splice_loc.0
 }
 
 /// `overhangingBasesMismatch`.
@@ -598,11 +686,6 @@ pub fn make_key(name: &str, first_of_pair: bool, mate_start: i32) -> String {
     format!("{name}@{}@{mate_start}", if first_of_pair { 1 } else { 0 })
 }
 
-/// `GenomeLoc.overlapsP`, for two locations already known to be on some contig.
-fn overlaps(first: &SimpleInterval, second: &SimpleInterval) -> bool {
-    first.contig == second.contig && first.start <= second.end && second.start <= first.end
-}
-
 /// `CigarOperator.isClipping`.
 fn is_clipping(op: htsjdk_bam::cigar::Op) -> bool {
     use htsjdk_bam::cigar::Op;
@@ -617,12 +700,11 @@ fn contig_of<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a str> {
 }
 
 /// The queue's comparator as a plain function pointer, so the field's type can be written down.
-type GroupOrder = fn(&Vec<SplitRead>, &Vec<SplitRead>) -> std::cmp::Ordering;
+type FamilyOrder = fn(&Family, &Family) -> std::cmp::Ordering;
 
 /// `SplitReadComparator`: the first read of each family, through `ReadCoordinateComparator`.
-#[allow(clippy::ptr_arg)]
-fn compare(first: &Vec<SplitRead>, second: &Vec<SplitRead>) -> std::cmp::Ordering {
-    read_utils::compare_read_coordinate(&first[0].read, &second[0].read)
+fn compare(first: &Family, second: &Family) -> std::cmp::Ordering {
+    read_utils::compare_read_coordinate(&first.borrow()[0].read, &second.borrow()[0].read)
 }
 
 #[cfg(test)]

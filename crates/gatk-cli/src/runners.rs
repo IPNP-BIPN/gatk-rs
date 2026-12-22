@@ -16736,38 +16736,56 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
             .map_err(|error| format!("{error:?}"))
     };
     let (level, deflater) = output_compression(parser);
-    let produced = gatk_tools::split_n_cigar_reads::split_n_cigar_reads_with(
+    let directory = temporary_directory(parser);
+    let refused = |error: gatk_tools::split_n_cigar_reads::SplitToolError| match error {
+        gatk_tools::split_n_cigar_reads::SplitToolError::Reads(
+            gatk_engine::reads::ReadsError::ContigNotInDictionary(contig),
+        ) => Thrown::user(format!(
+            "Contig {contig} not present in the sequence dictionary {}\n",
+            gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
+        )),
+        gatk_tools::split_n_cigar_reads::SplitToolError::Reads(error) => {
+            reads_traversal_error(error)
+        }
+        // `splitReadBasedOnCigar` and the manager both raise GATK's own unchecked exception, so the
+        // class is printed and the run ends at three.
+        gatk_tools::split_n_cigar_reads::SplitToolError::Split(error) => Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            error.message(),
+        ),
+    };
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
+        let (bytes, bai) = gatk_tools::split_n_cigar_reads::split_n_cigar_reads_with(
+            &source,
+            &arguments_for_split,
+            &options,
+            &filter,
+            &mut query,
+            &directory,
+            level,
+            deflater,
+        )
+        .map_err(refused)?;
+        return write_bam(parser, &output, &bytes, bai);
+    }
+    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+    reads_output::cram_minor_version(parser)?;
+    let written = gatk_tools::split_n_cigar_reads::split_n_cigar_reads_to(
+        std::path::Path::new(&output),
         &source,
         &arguments_for_split,
         &options,
         &filter,
         &mut query,
+        &directory,
         level,
         deflater,
-    );
-    let (bytes, bai) = match produced {
-        Ok(produced) => produced,
-        Err(gatk_tools::split_n_cigar_reads::SplitToolError::Reads(error)) => {
-            return Err(match error {
-                gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
-                    Thrown::user(format!(
-                        "Contig {contig} not present in the sequence dictionary {}\n",
-                        gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
-                    ))
-                }
-                other => reads_traversal_error(other),
-            })
-        }
-        // `splitReadBasedOnCigar` and the manager both raise GATK's own unchecked exception, so the
-        // class is printed and the run ends at three.
-        Err(gatk_tools::split_n_cigar_reads::SplitToolError::Split(error)) => {
-            return Err(Thrown::non_user(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                error.message(),
-            ))
-        }
-    };
-    write_bam(parser, &output, &bytes, bai)
+        flag(parser, "create-output-bam-md5"),
+    )
+    .map_err(refused)?
+    .map_err(|error| could_not_write(&output, error))?;
+    write_bam_companions(parser, &output, written)
 }
 
 /// `MethylationTypeCaller`, the first declared read walker that writes a VCF.
