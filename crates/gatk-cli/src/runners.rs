@@ -2913,15 +2913,12 @@ pub(crate) fn tribble_on_the_fly(
 
 /// One input VCF, read as far as the gather looks at it.
 ///
-/// The gather compares dictionaries, sample lists and record positions, and copies lines: nothing
-/// it decides needs an allele parsed, so the file is read as text and the header kept whole.
+/// The gather compares dictionaries, sample lists and record positions: nothing it decides needs
+/// an allele parsed.
 ///
 /// `leading` reads a block compressed shard only as far as its first record: a block copy looks
 /// at no more, as `getHeader` and the validation's first records do, so the rest is never inflated.
-fn gather_shard(
-    name: &str,
-    leading: bool,
-) -> Result<(gatk_tools::gather_vcfs::Shard, Vec<String>, bool), Thrown> {
+fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Shard, Thrown> {
     let unreadable = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(name, false));
     let not_bgzf = || {
         Thrown::non_user(
@@ -2929,11 +2926,9 @@ fn gather_shard(
             format!("{name} is not a block compressed file"),
         )
     };
-    let (text, compressed) = if crate::bcf::is_bcf(name) {
+    let text = if crate::bcf::is_bcf(name) {
         // A BCF is decoded whole, never read as text a block at a time.
-        let bytes = std::fs::read(name).map_err(|_| unreadable())?;
-        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
-        (crate::bcf::read_as_text(name)?, compressed)
+        crate::bcf::read_as_text(name)?
     } else if leading {
         let file = std::fs::File::open(name).map_err(|_| unreadable())?;
         let mut reader = gatk_engine::bgzf::Reader::new(std::io::BufReader::new(file));
@@ -2951,29 +2946,24 @@ fn gather_shard(
                 break;
             }
         }
-        (String::from_utf8(text).map_err(|_| not_bgzf())?, true)
+        String::from_utf8(text).map_err(|_| not_bgzf())?
     } else {
         let bytes = std::fs::read(name).map_err(|_| unreadable())?;
-        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
-        let text = if compressed {
+        if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
             gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(not_bgzf)?
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
-        };
-        (text, compressed)
+        }
     };
 
-    let mut header = Vec::new();
     let mut dictionary = Vec::new();
     let mut samples = Vec::new();
     let mut records = Vec::new();
-    let text = gatk_tools::feature_codec::declare_pl(text);
     for line in text.lines() {
         if line.starts_with("##") {
-            header.push(line.to_string());
             if let Some(body) = line.strip_prefix("##contig=<") {
                 if let Some(id) = body
                     .trim_end_matches('>')
@@ -2984,7 +2974,6 @@ fn gather_shard(
                 }
             }
         } else if line.starts_with("#CHROM") {
-            header.push(line.to_string());
             // The samples are every column past FORMAT, which is the ninth.
             samples = line.split('\t').skip(9).map(str::to_string).collect();
             // Java's `split` drops trailing empty strings, so a trailing tab names no sample.
@@ -2994,29 +2983,32 @@ fn gather_shard(
         } else if !line.is_empty() {
             let mut fields = line.split('\t');
             let contig = fields.next().unwrap_or_default().to_string();
-            let position = fields
-                .next()
-                .and_then(|text| text.parse::<i32>().ok())
-                .unwrap_or(0);
-            records.push((contig, position));
+            let position = fields.next().and_then(|text| text.parse::<i32>().ok());
+            if position.is_none() {
+                gathered_shard(name, &text)?;
+            }
+            records.push((contig, position.unwrap_or(0)));
         }
     }
-    Ok((
-        gatk_tools::gather_vcfs::Shard {
-            // `Path.toUri()`, which is how the reference names a file in its messages.
-            name: format!(
-                "file://{}",
-                std::path::absolute(name)
-                    .unwrap_or_else(|_| name.into())
-                    .display()
-            ),
-            dictionary,
-            samples,
-            records,
-        },
-        header,
-        compressed,
-    ))
+    Ok(gatk_tools::gather_vcfs::Shard {
+        // `Path.toUri()`, which is how the reference names a file in its messages.
+        name: format!(
+            "file://{}",
+            std::path::absolute(name)
+                .unwrap_or_else(|_| name.into())
+                .display()
+        ),
+        dictionary,
+        samples,
+        records,
+    })
+}
+
+/// A shard's records as the codec reads them, refused under the shard's URI.
+fn gathered_shard(name: &str, text: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
+    read_driving_vcf(&java_path_uri(name), text, false).map_err(|bad| match bad {
+        BadRecord::Line(thrown) | BadRecord::Genotypes(_, thrown) => thrown,
+    })
 }
 
 /// The length of `text` through the end of its first record line, once that line has ended: the
@@ -3130,10 +3122,7 @@ fn gather_blocks(inputs: &[String], output: &str) -> Result<(), Thrown> {
 
 /// `GatherVcfsCloud.doWork`: the shards' records, in order, under the first shard's header.
 ///
-/// The tool has two paths and this carries one. CONVENTIONAL re-reads and re-writes the records;
-/// BLOCK copies the compressed BLOCKS of each input, which is a different set of bytes for the
-/// same records and is not something a text writer can produce. The port refuses that path in its
-/// own words rather than writing the conventional bytes under its name.
+/// CONVENTIONAL decodes and encodes the records again; BLOCK copies the compressed blocks.
 pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     use gatk_tools::gather_vcfs::{Arguments, GatherType};
 
@@ -3162,7 +3151,6 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         }
     }
 
-    let output_is_block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     let gather_type = match scalar(parser, "gather-type").as_deref() {
         Some("BLOCK") => GatherType::Block,
         Some("CONVENTIONAL") => GatherType::Conventional,
@@ -3197,11 +3185,8 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     let leading = block_arguments.copies_blocks() && inputs.iter().all(starts_block_compressed);
 
     let mut shards = Vec::new();
-    let mut lines = Vec::new();
     for input in &inputs {
-        let (shard, header, _) = gather_shard(input, leading)?;
-        lines.push((header, input.clone()));
-        shards.push(shard);
+        shards.push(gather_shard(input, leading)?);
     }
     let arguments_for_gather = Arguments {
         gather_type,
@@ -3210,27 +3195,26 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         ..block_arguments
     };
 
-    let written =
-        gatk_tools::gather_vcfs::gather(&shards, &arguments_for_gather).map_err(|error| {
-            let class = error.java_class();
-            Thrown {
-                // The order checks are `IllegalArgumentException`/`IllegalStateException`, which
-                // are not user exceptions.
-                failure: if class.starts_with("org.broadinstitute.hellbender.exceptions.User") {
-                    Failure::User
-                } else {
-                    Failure::Other
-                },
-                exception: class,
-                // `UserException$BadInput`'s constructor puts `Bad input: ` in front of whatever
-                // it is handed, and the port's message is what it was handed.
-                message: Some(if class.ends_with("$BadInput") {
-                    format!("Bad input: {}", error.message())
-                } else {
-                    error.message()
-                }),
-            }
-        })?;
+    gatk_tools::gather_vcfs::gather(&shards, &arguments_for_gather).map_err(|error| {
+        let class = error.java_class();
+        Thrown {
+            // The order checks are `IllegalArgumentException`/`IllegalStateException`, which
+            // are not user exceptions.
+            failure: if class.starts_with("org.broadinstitute.hellbender.exceptions.User") {
+                Failure::User
+            } else {
+                Failure::Other
+            },
+            exception: class,
+            // `UserException$BadInput`'s constructor puts `Bad input: ` in front of whatever
+            // it is handed, and the port's message is what it was handed.
+            message: Some(if class.ends_with("$BadInput") {
+                format!("Bad input: {}", error.message())
+            } else {
+                error.message()
+            }),
+        }
+    })?;
 
     // `AUTOMATIC` resolves to BLOCK when everything in sight is block compressed, and BLOCK copies
     // bytes rather than records, with no index.
@@ -3245,105 +3229,26 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         return Ok(None);
     }
 
-    // The dictionary with its LENGTHS, which the writer's index carries as properties where the
-    // gather only needed the names.
-    let dictionary_lengths: Vec<(String, i32)> = lines[0]
-        .0
-        .iter()
-        .filter_map(|line| line.strip_prefix("##contig=<"))
-        .filter_map(|body| {
-            let body = body.trim_end_matches('>');
-            let name = body.split(',').find_map(|f| f.strip_prefix("ID="))?;
-            let length = body
-                .split(',')
-                .find_map(|f| f.strip_prefix("length="))
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0);
-            Some((name.to_string(), length))
-        })
-        .collect();
-
-    // The header is the FIRST shard's, whole, and then every record the gather selected.
-    let mut text = String::new();
-    for line in &lines[0].0 {
-        text.push_str(line);
-        text.push('\n');
-    }
-    let bodies: Vec<Vec<String>> = inputs
-        .iter()
-        .map(|input| {
-            std::fs::read(input)
-                .ok()
-                .map(|bytes| {
-                    let text = if crate::bcf::is_bcf(input) {
-                        crate::bcf::read_as_text(input)
-                            .map(String::into_bytes)
-                            .unwrap_or_default()
-                    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-                        gatk_engine::bgzf::decompress_all(&bytes).unwrap_or_default()
-                    } else {
-                        bytes
-                    };
-                    String::from_utf8_lossy(&text)
-                        .lines()
-                        .filter(|line| !line.starts_with('#') && !line.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-        .collect();
-    for (shard, record) in &written {
-        text.push_str(&bodies[*shard][*record]);
-        text.push('\n');
-    }
-
-    // The bytes on disk, which for a plain output are the text itself and for a `.gz` are that
-    // text block compressed.
-    let bytes = if output_is_block_compressed {
-        let (level, _) = output_compression(parser);
-        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-        std::io::Write::write_all(&mut writer, text.as_bytes())
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
-        writer
-            .finish()
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?
-    } else {
-        text.clone().into_bytes()
-    };
-    std::fs::write(&output, &bytes).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })?;
-
-    if flag(parser, "create-output-variant-index") {
-        vcf_stream::index_can_follow(&output)?;
-        // The index a feature file's name implies: a `.tbi` for a block compressed output and a
-        // Tribble `.idx` for a plain one, both APPENDED to the whole name.
-        //
-        // The Tribble header records the file's URI, its SIZE and its lastModified, so an index
-        // built with the zero `Source` defaults to differs from the reference's in bytes it never
-        // looks at again. The file has just been written, so its mtime is there to be read.
-        let mut source = index_feature_file::Source::new(&output);
-        source.timestamp = modified_millis(&output);
-        let index = match index_feature_file::index_kind(&output) {
-            index_feature_file::IndexKind::Tabix => {
-                let (level, _) = output_compression(parser);
-                index_feature_file::build_vcf_tabix(&bytes, &source, level)
-                    .map_err(|refusal| Thrown::user(refusal.message()))?
+    // Each shard decoded and encoded again, one shard in memory at a time, under the first header.
+    let mut first = None;
+    for input in &inputs {
+        let file = gathered_shard(input, &crate::picard::vcf_text(input)?)?;
+        let (header, writer) = match &mut first {
+            Some(first) => first,
+            None => {
+                let text = file.header.write();
+                let index = flag(parser, "create-output-variant-index");
+                let writer = VariantStreamWriter::create_as(parser, &output, &text, index, false)?;
+                first.insert((file.header.clone(), writer))
             }
-            // A writer's `.idx` is not the one `IndexFeatureFile` builds from the same file.
-            _ => on_the_fly_index(
-                &text,
-                &dictionary_lengths,
-                &output,
-                bytes.len() as i64,
-                modified_millis(&output),
-            ),
         };
-        let name = index_feature_file::default_output(&output);
-        std::fs::write(&name, index).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {name}: {error}"))
-        })?;
+        let encoder = htsjdk_vcf::encoder::VcfEncoder::new(header);
+        for record in &file.records {
+            writer.write(&encoder, record)?;
+        }
+    }
+    if let Some((_, writer)) = first {
+        writer.finish(parser)?;
     }
     Ok(None)
 }
