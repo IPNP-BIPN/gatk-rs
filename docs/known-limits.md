@@ -193,6 +193,10 @@ genome (2.63 G bases) its `CompareBaseQualities` writes `-156.2881` as the `%tot
 qualities; the port writes the percentage, and the same counts. `DepthOfCoverage` takes its quartiles
 with the same sum. Fix open upstream: broadinstitute/gatk#9146.
 
+**Funcotator, on two odd inputs.** Whether a VCF is on b37 goes by the names and the lengths of its
+contigs; GATK also compares the MD5s where the VCF's contig lines carry them. A gzipped table of a
+`locatableXSV` source is refused when the sources are opened, where GATK fails at its first query.
+
 ## 6. Covering arrays that compare refusals only
 
 An array row the reference refuses is compared like any other, so a tool can stand at share 1.000

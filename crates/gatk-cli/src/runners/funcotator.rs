@@ -398,7 +398,7 @@ fn named_file(
     Err(bad_input(format!(
         "ERROR in config file: {} - {problem}: {}",
         java_file_uri(&config.display().to_string()),
-        path.display()
+        java_absolute_path(&path.display().to_string())
     )))
 }
 
@@ -745,10 +745,16 @@ fn create_factories(
             &source.properties,
             "gencode_fasta_path",
         )?;
-        let gtf_text = std::fs::read_to_string(gtf_path)
-            .map_err(|_| Thrown::user(format!("Couldn't read file {}", gtf_path.display())))?;
         let file_name = gtf_path.file_name().unwrap_or_default().to_string_lossy();
         let gtf_uri = java_file_uri(&gtf_path.display().to_string());
+        // Both GTF codecs look at the name first, so a compressed file has none.
+        if !file_name.to_lowercase().ends_with(".gtf") {
+            return Err(Thrown::user(format!(
+                "Cannot read {gtf_uri} because no suitable codecs found"
+            )));
+        }
+        let gtf_text = std::fs::read_to_string(gtf_path)
+            .map_err(|_| Thrown::user(format!("Couldn't read file {}", gtf_path.display())))?;
         let gencode = fe::gencode_version(&file_name, &gtf_text);
         // `GENCODE_GTF_MIN_VERSION_NUM_INCLUSIVE`: an older header stops the codec that took the file.
         if gencode.is_some_and(|version| version < 19) {
@@ -929,7 +935,7 @@ fn custom_severities(path: &str) -> Result<fe::Severities, Thrown> {
     let malformed = |message: String| Thrown {
         failure: Failure::User,
         exception: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
-        message: Some(format!("The input file is malformed: {message}")),
+        message: Some(format!("Unknown file is malformed: {message}")),
     };
     let mut severities = fe::Severities::default();
     let mut line_number = 1;
@@ -1269,6 +1275,16 @@ fn match_norm_allele(
     }
 }
 
+/// `values[index]`, with what Java throws past the end.
+fn value_at<T: ToString>(values: &[T], index: usize) -> Result<String, Thrown> {
+    values.get(index).map(T::to_string).ok_or_else(|| {
+        Thrown::non_user(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            format!("Index {index} out of bounds for length {}", values.len()),
+        )
+    })
+}
+
 /// `CustomMafFuncotationCreator.createCustomMafCountFields`: the count columns from the tumor's
 /// and the normal's genotypes, or their empty defaults when there is no pair.
 fn maf_count_fields(
@@ -1310,6 +1326,20 @@ fn maf_count_fields(
                 });
                 let normal_g = record.genotypes.iter().find(|g| g.sample_name == normal);
                 let normal_ad = normal_g.and_then(|g| g.ad.clone());
+                let count = |ad: &Option<Vec<i32>>, at: usize| match ad {
+                    Some(ad) => value_at(ad, at),
+                    None => Ok(String::new()),
+                };
+                let (t_alt, t_ref) = (count(&tumor_ad, index + 1)?, count(&tumor_ad, 0)?);
+                // `StringUtils.split`, which gives no empty piece.
+                let tumor_f = match &tumor_af {
+                    Some(af) => {
+                        let values = af.split(',').filter(|value| !value.is_empty());
+                        value_at(&values.collect::<Vec<_>>(), index)?
+                    }
+                    None => String::new(),
+                };
+                let (n_alt, n_ref) = (count(&normal_ad, index + 1)?, count(&normal_ad, 0)?);
                 let (m1, m2) = match normal_g {
                     None => ("__UNKNOWN__".to_string(), "__UNKNOWN__".to_string()),
                     Some(g) if g.alleles.len() < 2 => {
@@ -1320,29 +1350,7 @@ fn maf_count_fields(
                         (bases(0), bases(1))
                     }
                 };
-                vec![
-                    m1,
-                    m2,
-                    tumor_ad
-                        .as_ref()
-                        .map(|ad| ad[index + 1].to_string())
-                        .unwrap_or_default(),
-                    tumor_ad
-                        .as_ref()
-                        .map(|ad| ad[0].to_string())
-                        .unwrap_or_default(),
-                    normal_ad
-                        .as_ref()
-                        .map(|ad| ad[index + 1].to_string())
-                        .unwrap_or_default(),
-                    normal_ad
-                        .as_ref()
-                        .map(|ad| ad[0].to_string())
-                        .unwrap_or_default(),
-                    tumor_af
-                        .map(|af| af.split(',').nth(index).unwrap_or("").to_string())
-                        .unwrap_or_default(),
-                ]
+                vec![m1, m2, t_alt, t_ref, n_alt, n_ref, tumor_f]
             }
             _ => {
                 let mut v = vec!["__UNKNOWN__".to_string(), "__UNKNOWN__".to_string()];
@@ -2051,7 +2059,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
                 failure: Failure::User,
                 exception: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
                 message: Some(format!(
-                    "The input file is malformed: Not all attributes in the variant context appear in the metadata: {} .... Please add these attributes to the input metadata (e.g. VCF Header).",
+                    "Unknown file is malformed: Not all attributes in the variant context appear in the metadata: {} .... Please add these attributes to the input metadata (e.g. VCF Header).",
                     undeclared.join(", ")
                 )),
             });
@@ -2196,8 +2204,8 @@ mod data_source_tests {
         assert!(in_hash_set_order(Vec::new()).is_empty());
     }
 
-    /// Too old a version and transcripts without an index or a dictionary stop the start; a GTF
-    /// without an index stops the first query.
+    /// Too old a version, transcripts without an index or a dictionary, and a name that is not a
+    /// GTF's stop the start; a GTF without an index stops the first query.
     #[test]
     fn a_gencode_source_is_refused_for_what_it_lacks() {
         let dir = std::env::temp_dir().join(format!("gatk-rs-gencode-{}", std::process::id()));
@@ -2216,11 +2224,11 @@ mod data_source_tests {
             ("ncbi_build_version", "hg19"),
             ("gencode_fasta_path", "t.fasta"),
         ];
-        let source = FoundSource {
+        let source = |file: &str| FoundSource {
             config_path: dir.join("gencode.config"),
             properties: properties.map(|(k, v)| (k.into(), v.into())).into(),
             kind: fs::SourceType::Gencode,
-            file: dir.join("gencode.gtf"),
+            file: dir.join(file),
         };
         let settings = FactorySettings {
             mode: fe::TranscriptSelectionMode::All,
@@ -2235,9 +2243,11 @@ mod data_source_tests {
             severities: fe::Severities::default(),
             lookahead: 0,
         };
-        let created = || create_factories(std::slice::from_ref(&source), &settings);
+        let created = |file: &str| create_factories(&[source(file)], &settings);
         let refused = |start: &str| {
-            let message = created().err().and_then(|thrown| thrown.message);
+            let message = created("gencode.gtf")
+                .err()
+                .and_then(|thrown| thrown.message);
             assert!(
                 message.as_ref().is_some_and(|m| m.starts_with(start)),
                 "{message:?}"
@@ -2252,7 +2262,7 @@ mod data_source_tests {
         refused("Fasta dict file ");
         write("t.dict", "");
         let indexed = || {
-            created().ok().unwrap()[0]
+            created("gencode.gtf").ok().unwrap()[0]
                 .gencode()
                 .unwrap()
                 .unindexed
@@ -2261,6 +2271,10 @@ mod data_source_tests {
         assert!(!indexed());
         write("gencode.gtf.idx", "");
         assert!(indexed());
+        let compressed = created("gencode.gtf.gz").err().unwrap().message;
+        assert!(compressed
+            .unwrap()
+            .ends_with("/gencode.gtf.gz because no suitable codecs found"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
