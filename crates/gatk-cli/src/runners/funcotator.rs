@@ -138,15 +138,11 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
             "Could not copy file: {source_uri} -> {destination_uri}"
         ))
     };
-    // The source is opened before the destination, so a missing source leaves nothing behind.
-    // shortcut: the archive is held in memory, as the local copy above always was; stream it to the
-    // destination and hash it as it goes if a data-source archive outgrows the task's memory.
-    let bytes = htsjdk_nio::read(&source).map_err(|_| copy_refusal())?;
-    std::fs::write(&destination, &bytes).map_err(|_| copy_refusal())?;
+    // The source is opened before the destination, so a missing source leaves nothing behind, and a
+    // destination that cannot be written refuses before the archive (16 GB) is fetched.
+    let checksum = copy_hashed(&source, &destination).map_err(|_| copy_refusal())?;
 
     if let Some(expected) = expected {
-        use sha2::Digest;
-        let checksum = dl::print_hex_binary(&sha2::Sha256::digest(&bytes));
         dl::validate_integrity(&checksum, &expected)
             .map_err(|error| Thrown::user(error.message()))?;
     }
@@ -161,6 +157,26 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
     Ok(Some("true".to_string()))
 }
 
+/// `source` copied to `destination` a buffer at a time, and its SHA-256 in upper-case hexadecimal.
+fn copy_hashed(source: &str, destination: &str) -> std::io::Result<String> {
+    use sha2::Digest;
+    use std::io::{Read, Write};
+
+    let mut input = htsjdk_nio::open(source)?;
+    let mut output = std::fs::File::create(destination)?;
+    let mut hash = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        output.write_all(&buffer[..read])?;
+    }
+    Ok(gatk_tools::funcotator_data_source_downloader::print_hex_binary(&hash.finalize()))
+}
+
 /// `Files.lines(path).findFirst()`: the first line, which is ABSENT for an empty file and empty
 /// for a file that starts with a line break.
 fn java_first_line(text: &str) -> String {
@@ -171,116 +187,88 @@ fn java_first_line(text: &str) -> String {
 }
 
 /// `IOUtils.extractTarGz(tarGz, destination, overwrite)`: every entry resolved against the
-/// destination, an existing path refused unless overwriting, a directory created, a file written.
+/// destination, an existing path refused unless overwriting, a directory, a link or a file created.
+/// The archive is streamed (16 GB), as GATK streams it, so a refusal leaves the entries before it on
+/// disk.
+///
+/// Two entries GATK gets wrong are not reproduced. One that leads out of the destination (`../x`, or
+/// a link to it) is written there by GATK and refused here. A hard link names a member of the
+/// archive; GATK looks for it in the working directory. A FIFO, which GATK makes, is refused too.
 fn extract_tar_gz(
     archive: &str,
     destination: &std::path::Path,
     overwrite: bool,
 ) -> Result<(), Thrown> {
-    use std::io::Read;
+    use std::path::{Component, Path, PathBuf};
 
     let archive_uri = java_file_uri(archive);
-    let refusal = || Thrown::user(format!("Could not extract data from: {archive_uri}"));
-    let compressed = std::fs::read(archive).map_err(|_| refusal())?;
-    let mut tar = Vec::new();
-    flate2::read::MultiGzDecoder::new(&compressed[..])
-        .read_to_end(&mut tar)
-        .map_err(|_| refusal())?;
-    for entry in tar_entries(&tar) {
-        let path = normalized_join(destination, &entry.name);
-        let shown = path.display().to_string();
+    let refusal =
+        |_: std::io::Error| Thrown::user(format!("Could not extract data from: {archive_uri}"));
+    let refused = || refusal(std::io::ErrorKind::InvalidData.into());
+    let stays_inside = |path: &Path| {
+        path.components()
+            .all(|part| matches!(part, Component::CurDir | Component::Normal(_)))
+    };
+    let file = std::fs::File::open(archive).map_err(refusal)?;
+    let gunzipped = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file));
+    for entry in tar::Archive::new(gunzipped).entries().map_err(refusal)? {
+        let mut entry = entry.map_err(refusal)?;
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if kind.is_fifo() || !stays_inside(Path::new(&name)) {
+            return Err(refused());
+        }
+        // `resolve(name).normalize()`: the components without the `.`s.
+        let path: PathBuf = destination.join(&name).components().collect();
         if path.exists() && !overwrite {
             return Err(Thrown::user(format!(
                 "Output destination already exists: {}",
-                java_file_uri(&shown)
+                java_file_uri(&path.display().to_string())
             )));
         }
-        if entry.directory {
-            std::fs::create_dir_all(&path).map_err(|_| refusal())?;
-        } else {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|_| refusal())?;
-            }
-            std::fs::write(&path, &entry.data).map_err(|_| refusal())?;
+        // A pre-POSIX archive marks a directory by its trailing slash alone.
+        if kind.is_dir() || name.ends_with('/') {
+            std::fs::create_dir_all(&path).map_err(refusal)?;
+            continue;
         }
+        let parent = path.parent().unwrap_or(destination);
+        std::fs::create_dir_all(parent).map_err(refusal)?;
+        if !kind.is_symlink() && !kind.is_hard_link() {
+            let mut file = std::fs::File::create(&path).map_err(refusal)?;
+            std::io::copy(&mut entry, &mut file).map_err(refusal)?;
+            continue;
+        }
+        let link = entry.link_name().map_err(refusal)?.ok_or_else(refused)?;
+        if path.symlink_metadata().is_ok() {
+            std::fs::remove_file(&path).map_err(refusal)?;
+        }
+        if kind.is_hard_link() {
+            if !stays_inside(&link) {
+                return Err(refused());
+            }
+            std::fs::hard_link(destination.join(&link), &path).map_err(refusal)?;
+            continue;
+        }
+        // Up only at the start, and from the link's real directory: no link made here leads out.
+        let depth = |path: &Path| {
+            path.join(".")
+                .canonicalize()
+                .map(|p| p.components().count())
+        };
+        let depth = depth(parent)
+            .map_err(refusal)?
+            .saturating_sub(depth(destination).map_err(refusal)?);
+        let up = |part: &Component| *part == Component::ParentDir;
+        let climb = link.components().take_while(up).count();
+        if climb > depth || !stays_inside(&link.components().skip(climb).collect::<PathBuf>()) {
+            return Err(refused());
+        }
+        std::os::unix::fs::symlink(&link, &path).map_err(refusal)?;
     }
     Ok(())
-}
-
-/// One entry of a tar stream.
-struct TarEntry {
-    name: String,
-    directory: bool,
-    data: Vec<u8>,
-}
-
-/// The directory and regular entries of an uncompressed tar stream, GNU long names followed.
-fn tar_entries(tar: &[u8]) -> Vec<TarEntry> {
-    let field = |block: &[u8], from: usize, to: usize| -> String {
-        let raw = &block[from..to];
-        let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
-        String::from_utf8_lossy(&raw[..end]).into_owned()
-    };
-    let mut out = Vec::new();
-    let mut offset = 0;
-    let mut long_name: Option<String> = None;
-    while offset + 512 <= tar.len() {
-        let block = &tar[offset..offset + 512];
-        if block.iter().all(|byte| *byte == 0) {
-            break;
-        }
-        let size = usize::from_str_radix(field(block, 124, 136).trim(), 8).unwrap_or(0);
-        let data_start = offset + 512;
-        let data = &tar[data_start..(data_start + size).min(tar.len())];
-        let mut name = || {
-            long_name.take().unwrap_or_else(|| {
-                let prefix = field(block, 345, 500);
-                let name = field(block, 0, 100);
-                if prefix.is_empty() {
-                    name
-                } else {
-                    format!("{prefix}/{name}")
-                }
-            })
-        };
-        match block[156] {
-            b'L' => long_name = Some(field(data, 0, data.len())),
-            b'5' => out.push(TarEntry {
-                name: name(),
-                directory: true,
-                data: Vec::new(),
-            }),
-            b'0' | 0 => {
-                let name = name();
-                // A pre-POSIX archive marks a directory by its trailing slash alone.
-                let directory = name.ends_with('/');
-                out.push(TarEntry {
-                    name,
-                    directory,
-                    data: data.to_vec(),
-                });
-            }
-            _ => {}
-        }
-        offset = data_start + size.div_ceil(512) * 512;
-    }
-    out
-}
-
-/// `destination.resolve(name).normalize()`: `.` dropped and `..` taken back, lexically.
-fn normalized_join(destination: &std::path::Path, name: &str) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for component in destination.join(name).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 // ================================================================================================
@@ -1075,8 +1063,8 @@ fn funcotator_header(
 /// ends placed on their transcripts as one-base variants carrying the START's reference base.
 /// The runner is the `FeatureWalker` around it:
 ///
-/// * **the segments are read in file order**, and `-L` over them is refused because a segment
-///   file has no index;
+/// * **the segments are read in file order**, and `-L` keeps those it overlaps, given the file's
+///   index;
 /// * **each segment becomes a symbolic variant**: `<DEL>`, `<INS>`, `<COPY_NEUTRAL>` or `<*>` from
 ///   its call, its annotations renamed through `--alias-to-key-mapping`;
 /// * **SEG output is two files**, the segments and `<output>.gene_list.txt`, and a segment at or
@@ -1096,11 +1084,9 @@ pub fn funcotate_segments(parser: &Parser) -> Outcome {
         ))
     })?;
     let reference_header = reference_dictionary(parser)?.unwrap_or_default();
-    if interval_arguments(parser, &reference_header)?.is_some() {
-        return Err(Thrown::user(format!(
-            "Input {segments_path} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile"
-        )));
-    }
+    let features: Vec<_> = index_dictionary(&segments_path).into_iter().collect();
+    let intervals = feature_tool_startup(parser, &features, None)?;
+    require_feature_index(&segments_path, intervals.as_deref())?;
 
     // `onTraversalStart`.
     if scalar(parser, "transcript-selection-mode").as_deref() == Some("ALL") {
@@ -1190,7 +1176,15 @@ pub fn funcotate_segments(parser: &Parser) -> Outcome {
         .filter(|f| !excluded.contains(f))
         .collect();
 
-    let parsed = parse_segments(&segments_text, &segments_path)?;
+    let mut parsed = parse_segments(&segments_text, &segments_path)?;
+    parsed.retain(|segment| {
+        in_traversal(
+            intervals.as_deref(),
+            &segment.contig,
+            segment.start,
+            segment.end,
+        )
+    });
     // `determineReferenceAndDatasourceCompatibility`: an hg19 run on a b37 dictionary (the best
     // available one, the reference's here) queries its data sources under hg19 contig names.
     let to_hg19 = flag(parser, "force-b37-to-hg19-reference-contig-conversion")
@@ -1558,16 +1552,15 @@ pub fn funcotator(parser: &Parser) -> Outcome {
     let streamed = if is_maf {
         funcotator_maf_streamed(parser, &output)
     } else {
-        variants_streamed(parser, "Funcotator", |file| {
-            let input = argument(parser, "variant")?;
-            let (text, _) = open_feature_stream(&input).ok()?.1.read_header().ok()?;
-            let run = FuncotatorRun::start(parser, &input, &text, &file.header).ok()?;
-            let header = run.header(parser, &file.header);
+        variants_streamed(parser, "Funcotator", |input| {
+            let (walker, header) = (&input.walker, &input.file.header);
+            let run = FuncotatorRun::start(parser, &walker.input, &walker.text, header).ok()?;
+            let header = run.header(parser, header);
             Some((header, move |record| run.annotated(record).ok()))
         })
     };
-    if streamed.is_some() {
-        return Ok(Some("true".to_string()));
+    if let Some(written) = streamed {
+        return written.map(|()| Some("true".to_string()));
     }
     let VariantWalkerStart {
         input,
@@ -1575,11 +1568,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
         intervals,
         ..
     } = variant_walker_startup(parser, "Funcotator")?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: failure.error.class(),
-        message: Some(failure.error.message()),
-    })?;
+    let file = parsed_vcf(&input, &text)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let mut run = FuncotatorRun::start(parser, &input, &text, &file.header)?;
     if is_maf {
@@ -1602,35 +1591,26 @@ pub fn funcotator(parser: &Parser) -> Outcome {
     Ok(Some("true".to_string()))
 }
 
-/// A MAF of the records as they are read; `None` for whatever stops it, nothing written.
-fn funcotator_maf_streamed(parser: &Parser, output: &str) -> Option<()> {
+/// A MAF of the records as they are read, as [`variants_streamed`] answers.
+fn funcotator_maf_streamed(parser: &Parser, output: &str) -> Option<Result<(), Thrown>> {
     use std::io::Write as _;
-    if std::fs::metadata(output).is_ok_and(|meta| !meta.is_file()) {
-        return None;
-    }
-    let (walker, stream) = variant_walker_startup_streamed(parser, "Funcotator").ok()?;
-    let (lines, header_lines) = stream.filter(|_| walker.intervals.is_none())?;
-    let file = htsjdk_vcf::reader::read_vcf(&walker.text).ok()?;
-    let mut run = FuncotatorRun::start(parser, &walker.input, &walker.text, &file.header).ok()?;
-    let partial = format!("{output}.partial-{}", std::process::id());
-    let mut out = std::fs::File::create(&partial).ok()?;
-    let write = || {
-        let body = crate::vcf_stream::Body::Stream(lines);
-        for record in crate::vcf_stream::Records::new(body, &file, header_lines) {
-            run.write_maf(&record.ok()?).ok()?;
-            if run.maf.text.len() > 1 << 20 {
-                out.write_all(run.maf.text.as_bytes()).ok()?;
-                run.maf.text.clear();
-            }
+    let input = StreamedVariants::open(parser, "Funcotator")?;
+    let walker = &input.walker;
+    let mut run =
+        FuncotatorRun::start(parser, &walker.input, &walker.text, &input.file.header).ok()?;
+    let path = std::path::Path::new(output);
+    let (scratch, mut out) = Scratch::create(path).ok()?;
+    input.each(|record| {
+        run.write_maf(&record).ok()?;
+        if run.maf.text.len() > 1 << 20 {
+            out.write_all(run.maf.text.as_bytes()).ok()?;
+            run.maf.text.clear();
         }
-        out.write_all(run.maf.close().as_bytes()).ok()?;
-        std::fs::rename(&partial, output).ok()
-    };
-    let written = write();
-    if written.is_none() {
-        let _ = std::fs::remove_file(&partial);
-    }
-    written
+        Some(())
+    })?;
+    out.write_all(run.maf.close().as_bytes()).ok()?;
+    let placed = scratch.put_in_place(path);
+    Some(placed.map_err(|error| could_not_write(output, error)))
 }
 
 /// `Funcotator` from its `onTraversalStart` on: what `apply` needs of the arguments, the data
@@ -1921,5 +1901,113 @@ impl FuncotatorRun {
         let counts = maf_count_fields(&variant.alternates, Some(record), pair)?;
         self.maf.write(&variant.alternates, counts, &mut map);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod copy_hashed_tests {
+    use super::{copy_hashed, extract_tar_gz};
+
+    /// A copy longer than one buffer is the source and carries its digest; a destination that cannot
+    /// be created refuses.
+    #[test]
+    fn the_copy_is_the_source_and_its_digest() {
+        use sha2::Digest;
+        let dir = std::env::temp_dir().join(format!("gatk-rs-copy-hashed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let source = dir.join("source").display().to_string();
+        let copy = dir.join("copy").display().to_string();
+        std::fs::write(&source, &bytes).unwrap();
+        let expected: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        assert_eq!(copy_hashed(&source, &copy).unwrap(), expected);
+        assert!(std::fs::read(&copy).unwrap() == bytes);
+        let nowhere = dir.join("missing/copy").display().to_string();
+        assert!(copy_hashed(&source, &nowhere).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A name too long for its header, as GNU tar and as pax spell it, a link and a hard link; then
+    /// an archive cut inside a file, and entries that lead out of the destination.
+    #[test]
+    fn the_archive_is_unpacked_from_its_stream() {
+        use std::io::Write;
+        use tar::EntryType;
+        let root = std::env::temp_dir().join(format!("gatk-rs-extract-{}", std::process::id()));
+        let dir = root.join("in");
+        std::fs::create_dir_all(&dir).unwrap();
+        let unpack = |bytes: &[u8], overwrite: bool| {
+            let path = root.join("archive.tar.gz").display().to_string();
+            let file = std::fs::File::create(&path).unwrap();
+            let mut out = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            out.write_all(bytes).unwrap();
+            out.finish().unwrap();
+            extract_tar_gz(&path, &dir, overwrite)
+        };
+        let header = |kind: EntryType, size: usize| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(size as u64);
+            header
+        };
+        let data: Vec<u8> = (0..700u32).map(|i| (i % 251) as u8).collect();
+        let long = format!("ds/hg19/{}", "n".repeat(150));
+        let mut tar = tar::Builder::new(Vec::new());
+        let file = |name: &str, tar: &mut tar::Builder<Vec<u8>>| {
+            tar.append_data(&mut header(EntryType::Regular, 700), name, &data[..])
+                .unwrap()
+        };
+        file(&long, &mut tar);
+        tar.append_pax_extensions([("path", "ds/hg19/pax".as_bytes())])
+            .unwrap();
+        file("cut-short", &mut tar);
+        for (kind, name, target) in [
+            (EntryType::Symlink, "ds/hg38", "hg19"),
+            (EntryType::Link, "ds/hard", "ds/hg19/pax"),
+        ] {
+            tar.append_link(&mut header(kind, 0), name, target).unwrap();
+        }
+        let whole = tar.into_inner().unwrap();
+        assert!(unpack(&whole, false).is_ok());
+        for name in [long.as_str(), "ds/hg19/pax", "ds/hg38/pax", "ds/hard"] {
+            assert!(std::fs::read(dir.join(name)).unwrap() == data, "{name}");
+        }
+        assert!(!dir.join("cut-short").exists());
+        assert!(unpack(&whole, false).is_err());
+        assert!(unpack(&whole, true).is_ok());
+        assert!(unpack(&whole[..whole.len() - 3000], true).is_err());
+
+        // `tar::Builder` writes none of these names itself.
+        let entry = |kind: EntryType, name: &str, target: &str| {
+            let mut header = header(kind, 0);
+            let raw = header.as_gnu_mut().unwrap();
+            raw.name[..name.len()].copy_from_slice(name.as_bytes());
+            raw.linkname[..target.len()].copy_from_slice(target.as_bytes());
+            header.set_cksum();
+            header.as_bytes().to_vec()
+        };
+        let (file, link) = (EntryType::Regular, EntryType::Symlink);
+        let outside = root.join("out");
+        for entries in [
+            vec![entry(file, "../out", "")],
+            vec![entry(file, &outside.display().to_string(), "")],
+            vec![entry(EntryType::Link, "a", "../archive.tar.gz")],
+            vec![entry(link, "b", ".."), entry(file, "b/out", "")],
+            vec![entry(link, "c", "ds/../.."), entry(file, "c/out", "")],
+            // `d/up` is the destination itself, so `d/up/e` starts there and not two levels down.
+            vec![
+                entry(link, "d/up", ".."),
+                entry(link, "d/up/e", "../"),
+                entry(file, "e/out", ""),
+            ],
+            vec![entry(EntryType::Fifo, "f", "")],
+        ] {
+            assert!(unpack(&entries.concat(), true).is_err());
+            assert!(!outside.exists());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

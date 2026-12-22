@@ -1,57 +1,380 @@
 //! `BwaSparkEngine.ReadAligner`: one partition of reads through BWA-MEM and back into records.
 //!
 //! GATK calls BWA through `gatk-bwamem-jni` and builds each record itself in
-//! `BwaMemAlignmentUtils.applyAlignment`. Here the aligning is `bwa-mem4`, which answers with SAM,
-//! so the alignment's own fields are read from its lines and what `applyAlignment` takes from the
-//! input (the name, the bases as stored, the qualities, the read group) comes from the input.
-//! Measured against the JNI on 6000 paired and 6205 single-end records, those fields agree
-//! exactly, except that `bwa-mem4` adds an `MC` tag the JNI has no field for.
+//! `BwaMemAlignmentUtils.applyAlignment`. Here the aligning is bwa-mem3 (`bwa-mem3-rs`), which
+//! answers with packed BAM records, so the alignment's own fields are read from those and what
+//! `applyAlignment` takes from the input (the name, the bases as stored, the qualities, the read
+//! group) comes from the input. On 200,000 NA12878 chr20 pairs (400,666 records), bwa-mem3's records
+//! equal bwa 0.7.19's in every field `applyAlignment` keeps: flag, position, MAPQ, CIGAR, mate,
+//! insert size, `NM`, `AS`, `XS`, `MD`, `XA` and `SA`.
 //!
-//! The batch is the partition, as the JNI's is: `-K` is set past anything a partition can hold,
-//! because a batch's insert-size statistics decide the pairs in it.
+//! The batch is the call, as the JNI's is: one insert-size model is inferred over every pair of
+//! the call, because a batch's statistics decide the pairs in it.
 
 use std::io::{BufRead, BufReader, Write};
+use std::sync::Mutex;
 
-use clap::Parser;
+use bwa_mem3_rs::{
+    AlignScratch, AlnRegs, BwaIndex, IdBases, MemOpts, MemPeStat, ReadBatch, ReadPair, RecordBody,
+    RecordOrigin, RecordSink, SingleRead,
+};
+#[cfg(target_arch = "x86_64")]
+use gatk_engine::pair_hmm::Kernel;
 use htsjdk_bam::cigar::Cigar;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue, Tags};
 
-/// `bwa-mem4 mem`, whose arguments its own binary parses as a subcommand.
-#[derive(Parser)]
-struct MemCommand {
-    #[command(flatten)]
-    args: bwa_mem4::cmd_mem::MemArgs,
-}
+use crate::in_order::map_in_order;
 
-/// The index `bwa-mem4` loads, which it takes from files under a prefix, and an image's is.
-pub fn write_index(image: &[u8], prefix: &std::path::Path) -> Result<(), String> {
+/// The files both aligners load an index from, which an image's is written out as.
+fn write_index(image: &[u8], prefix: &std::path::Path) -> Result<(), String> {
     let image = crate::bwa_index_files::Image::new(image)?;
     image.write(prefix).map_err(|error| error.to_string())
 }
 
-/// Where a header has each of its contigs, by name.
-type Contigs = std::rc::Rc<std::collections::HashMap<String, i32>>;
-
-/// The index of an image and how `bwa mem` is asked to use it: `options` are the aligner's setters as
-/// it spells them, and `header` names the contigs of the answers. The index is built once, when the
-/// first batch that holds a read is aligned.
-pub struct Bwa<'a> {
-    image: &'a [u8],
-    options: &'a [String],
-    threads: usize,
-    contigs: Contigs,
-    index: Option<tempfile::TempDir>,
+/// The reference an image holds, loaded into bwa-mem3, which has no more use for the files then.
+pub struct ImageIndex {
+    index: BwaIndex,
+    /// bwa-mem3's working memory, some 24 MB for each worker, kept for the calls to come.
+    scratches: Mutex<Vec<AlignScratch>>,
 }
 
-impl<'a> Bwa<'a> {
-    pub fn new(
-        image: &'a [u8],
-        options: &'a [String],
+impl ImageIndex {
+    pub fn from_image(image: &[u8]) -> Result<ImageIndex, String> {
+        // bwa-mem3-sys is compiled for SSE4.2 at least, a SIGILL and not an error without it, and AVX2
+        // is the narrowest CPU this port asks about.
+        #[cfg(target_arch = "x86_64")]
+        if !Kernel::available().contains(&Kernel::Avx2) {
+            return Err("BWA needs an x86-64 CPU with AVX2".to_string());
+        }
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let prefix = directory.path().join("reference");
+        write_index(image, &prefix)?;
+        quiet();
+        let index = BwaIndex::load(&prefix).map_err(|error| error.to_string())?;
+        Ok(ImageIndex {
+            index,
+            scratches: Mutex::default(),
+        })
+    }
+
+    /// The contigs, as the image numbers them.
+    pub fn contigs(&self) -> Vec<String> {
+        let name = |contig| self.index.contig_name(contig).to_string();
+        (0..self.index.n_contigs()).map(name).collect()
+    }
+
+    /// Every record of each of `sequences`, aligned as one batch, with the contigs numbered as the
+    /// image numbers them. A pair is two consecutive sequences.
+    pub fn align_sequences(
+        &self,
+        opts: &mut MemOpts,
+        sequences: &[Vec<u8>],
+        paired: bool,
         threads: usize,
-        header: &SamHeader,
-    ) -> Bwa<'a> {
+    ) -> Result<Vec<Vec<BamRecord>>, String> {
+        let mut batch = Batch::new(paired);
+        sequences.iter().for_each(|bases| batch.push(bases));
+        let mut answers = vec![Vec::new(); sequences.len()];
+        self.align(batch, opts, threads, |records| {
+            let (mut records, mut packed) = (records.bytes.as_slice(), Vec::new());
+            while let Some((read, record)) = next_record(&mut records, &mut packed)? {
+                answers[read].push(record);
+            }
+            Ok(())
+        })?;
+        Ok(answers)
+    }
+
+    /// bwa-mem3 over a batch, whose records are handed to `give` in the order of its reads.
+    ///
+    /// The batch is cut in pieces for seeding and for pairing, with one insert-size model inferred
+    /// over all of it in between, and the batch's own read numbers throughout, which is what makes
+    /// the answer the same for any thread count. Reads that are no pairs wait for no model.
+    fn align(
+        &self,
+        batch: Batch,
+        opts: &mut MemOpts,
+        threads: usize,
+        mut give: impl FnMut(Records) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let paired = batch.paired;
+        if paired && !batch.count.is_multiple_of(2) {
+            return Err("paired alignment of an odd number of sequences".to_string());
+        }
+        let opts = &*opts.set_pe(paired);
+        let seed = |piece: Piece| -> Result<AlnRegs, String> {
+            let reads = piece.reads();
+            // A name only labels a record, and bwa-mem3 numbers reads itself: no name is needed.
+            let (mut pairs, mut singles) = (Vec::new(), Vec::new());
+            if paired {
+                pairs.extend(reads.chunks(2).map(|pair| ReadPair {
+                    name_r1: b"",
+                    seq_r1: pair[0],
+                    qual_r1: None,
+                    name_r2: b"",
+                    seq_r2: pair[1],
+                    qual_r2: None,
+                }));
+            } else {
+                singles.extend(reads.iter().map(|seq| SingleRead {
+                    name: b"",
+                    seq,
+                    qual: None,
+                }));
+            }
+            let reads = ReadBatch {
+                pairs: &pairs,
+                singles: &singles,
+            };
+            self.working(|scratch| bwa_mem3_rs::seed_extend(&self.index, opts, scratch, &reads))
+        };
+        let emit = |at: usize, regs: AlnRegs, pestat: Option<&MemPeStat>| {
+            let first = at * PIECE;
+            let bytes = Vec::new();
+            let mut records = Records { first, bytes };
+            let ids = IdBases {
+                first_single_id: first as u64,
+                first_pair_id: first as u64 / 2,
+            };
+            let index = &self.index;
+            self.working(|scratch| {
+                bwa_mem3_rs::pair_emit(index, opts, scratch, regs, pestat, ids, &mut records)
+            })?;
+            Ok::<_, String>(records)
+        };
+        let pieces = batch.pieces.into_iter();
+        if !paired {
+            let work = |(at, piece)| emit(at, seed(piece)?, None);
+            return map_in_order(pieces.enumerate().map(Ok), threads, work, |records| {
+                give(records?)
+            });
+        }
+        let mut regs = Vec::with_capacity(pieces.len());
+        map_in_order(pieces.map(Ok), threads, seed, |seeded| {
+            regs.push(seeded?);
+            Ok::<_, String>(())
+        })?;
+        let pestat = MemPeStat::infer_cohort(&self.index, opts, &regs);
+        let pestat = pestat.map_err(|error| error.to_string())?;
+        let work = |(at, regs)| emit(at, regs, Some(&pestat));
+        let regs = regs.into_iter().enumerate().map(Ok);
+        map_in_order(regs, threads, work, |records| give(records?))
+    }
+
+    fn working<T>(
+        &self,
+        work: impl FnOnce(&mut AlignScratch) -> bwa_mem3_rs::Result<T>,
+    ) -> Result<T, String> {
+        let scratches = || self.scratches.lock().expect("no worker panics holding it");
+        let kept = scratches().pop();
+        let mut scratch = match kept {
+            Some(scratch) => scratch,
+            None => AlignScratch::new().map_err(|error| error.to_string())?,
+        };
+        let done = work(&mut scratch).map_err(|error| error.to_string());
+        scratches().push(scratch);
+        done
+    }
+}
+
+/// `bwa mem -v 0`: GATK's JNI prints nothing of BWA's progress.
+fn quiet() {
+    // SAFETY: sets a C `int` bwa-mem3 only reads.
+    unsafe { bwa_mem3_sys::bwa_shim_set_verbosity(0) };
+}
+
+/// The `BwaMemAligner` setters GATK's tools call, over `mem_opt_init`'s defaults.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AlignerOptions {
+    /// `setMaxXAHitsOption` and `setMaxXAHitsAltOption`, which every caller sets together.
+    pub max_xa_hits: Option<i32>,
+    /// `setMinSeedLengthOption`.
+    pub min_seed_length: Option<i32>,
+    /// `setOutputScoreThresholdOption`.
+    pub score_threshold: Option<i32>,
+}
+
+impl AlignerOptions {
+    pub fn mem_opts(&self) -> Result<MemOpts, String> {
+        let mut opts = MemOpts::new().map_err(|error| error.to_string())?;
+        if let Some(hits) = self.max_xa_hits {
+            opts.set_xa_max_hits(hits, hits);
+        }
+        if let Some(length) = self.min_seed_length {
+            opts.set_min_seed_len(length);
+        }
+        if let Some(score) = self.score_threshold {
+            opts.set_minimum_score(score);
+        }
+        Ok(opts)
+    }
+}
+
+/// How many reads a worker takes at a time: a multiple of the ones bwa-mem3's kernels do.
+const PIECE: usize = 2048;
+
+/// The reads `BwaMemAligner.alignSeqs` takes in one call. Paired, each two are a pair.
+pub struct Batch {
+    paired: bool,
+    count: usize,
+    pieces: Vec<Piece>,
+}
+
+/// The bases of some reads, end to end, and where those of each end.
+#[derive(Default)]
+struct Piece {
+    bases: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Piece {
+    fn reads(&self) -> Vec<&[u8]> {
+        let mut start = 0;
+        let read = |&end| &self.bases[std::mem::replace(&mut start, end)..end];
+        self.ends.iter().map(read).collect()
+    }
+}
+
+impl Batch {
+    pub fn new(paired: bool) -> Batch {
+        Batch {
+            paired,
+            count: 0,
+            pieces: Vec::new(),
+        }
+    }
+
+    /// How many reads the batch holds.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Adds a read, of which BWA looks at the bases alone.
+    pub fn push(&mut self, bases: &[u8]) {
+        if self.count.is_multiple_of(PIECE) {
+            self.pieces.push(Piece::default());
+        }
+        self.count += 1;
+        let piece = self.pieces.last_mut().expect("just pushed");
+        piece.bases.extend_from_slice(bases);
+        piece.ends.push(piece.bases.len());
+    }
+
+    /// `alignSeqs` itself.
+    pub fn align(self, bwa: &mut Bwa) -> Result<Answers, String> {
+        let mut answers = Answers::default();
+        if self.count == 0 {
+            return Ok(answers);
+        }
+        let error = |error: std::io::Error| error.to_string();
+        let mut opts = bwa.options.mem_opts()?;
+        let threads = bwa.threads;
+        let (index, places) = bwa.index()?;
+        let mut seen = vec![false; places.len()];
+        let mut file = tempfile::NamedTempFile::new().map_err(error)?;
+        index.align(self, &mut opts, threads, |mut records| {
+            for body in records.bodies() {
+                let primary = RecordBody::new(body).flags() & (0x4 | 0x100 | 0x800) == 0;
+                for (at, own) in [(REFERENCE, true), (MATE_REFERENCE, false)] {
+                    let number = &mut body[at..at + 4];
+                    let contig = i32::from_le_bytes(number.try_into().expect("four bytes"));
+                    let Ok(contig) = usize::try_from(contig) else {
+                        continue;
+                    };
+                    let place = places[contig].clone()?;
+                    number.copy_from_slice(&place.to_le_bytes());
+                    if own && primary && !std::mem::replace(&mut seen[contig], true) {
+                        answers.landed.push(place);
+                    }
+                }
+            }
+            file.write_all(&records.bytes).map_err(error)
+        })?;
+        answers.path = Some(file.into_temp_path());
+        Ok(answers)
+    }
+}
+
+/// Where a packed record has the numbers of its contig and of its mate's.
+const REFERENCE: usize = 0;
+const MATE_REFERENCE: usize = 20;
+
+/// The records of a piece as bwa-mem3 gives them, packed as BAM packs them, each after the number of
+/// its read in the batch. `first` is the piece's first read.
+struct Records {
+    first: usize,
+    bytes: Vec<u8>,
+}
+
+impl RecordSink for Records {
+    fn emit(&mut self, origin: RecordOrigin, body: &[u8]) {
+        let read = match origin {
+            RecordOrigin::Pair(pair) => {
+                2 * pair + usize::from(RecordBody::new(body).flags() & 0x80 != 0)
+            }
+            RecordOrigin::Single(read) => read,
+        };
+        let read = (self.first + read) as u64;
+        self.bytes.extend_from_slice(&read.to_le_bytes());
+        self.bytes
+            .extend_from_slice(&(body.len() as u32).to_le_bytes());
+        self.bytes.extend_from_slice(body);
+    }
+}
+
+impl Records {
+    /// Each record, past its length.
+    fn bodies(&mut self) -> impl Iterator<Item = &mut [u8]> {
+        let mut rest = self.bytes.as_mut_slice();
+        std::iter::from_fn(move || {
+            let (head, tail) = std::mem::take(&mut rest).split_at_mut_checked(12)?;
+            let length = u32::from_le_bytes(head[8..].try_into().expect("four bytes"));
+            let (body, tail) = tail.split_at_mut(length as usize);
+            rest = tail;
+            Some(body)
+        })
+    }
+}
+
+/// The next of `records` and the number of its read, or nothing past the last.
+fn next_record(
+    records: &mut impl BufRead,
+    packed: &mut Vec<u8>,
+) -> Result<Option<(usize, BamRecord)>, String> {
+    let error = |error: std::io::Error| error.to_string();
+    if records.fill_buf().map_err(error)?.is_empty() {
+        return Ok(None);
+    }
+    let (mut read, mut length) = ([0; 8], [0; 4]);
+    records.read_exact(&mut read).map_err(error)?;
+    records.read_exact(&mut length).map_err(error)?;
+    packed.clear();
+    packed.extend_from_slice(&length);
+    packed.resize(4 + u32::from_le_bytes(length) as usize, 0);
+    records.read_exact(&mut packed[4..]).map_err(error)?;
+    let (record, _) = BamRecord::decode(packed)
+        .map_err(|error| format!("{error:?}"))?
+        .ok_or("bwa-mem3 answered with a truncated record")?;
+    Ok(Some((u64::from_le_bytes(read) as usize, record)))
+}
+
+/// An index, with where the header has each of its contigs or the refusal of a record that is on it.
+type PlacedIndex = (ImageIndex, Vec<Result<i32, String>>);
+
+/// An image and how a tool asks BWA to use it, with the contigs of the answers numbered as `header`
+/// numbers them. The index is loaded once, when the first batch that holds a read is aligned.
+pub struct Bwa {
+    image: Vec<u8>,
+    options: AlignerOptions,
+    threads: usize,
+    contigs: std::collections::HashMap<String, i32>,
+    index: Option<PlacedIndex>,
+}
+
+impl Bwa {
+    pub fn new(image: Vec<u8>, options: AlignerOptions, threads: usize, header: &SamHeader) -> Bwa {
         let mut contigs = std::collections::HashMap::new();
         for (sequence, index) in header.sequences.iter().zip(0..) {
             contigs.entry(sequence.name.clone()).or_insert(index);
@@ -60,203 +383,77 @@ impl<'a> Bwa<'a> {
             image,
             options,
             threads,
-            contigs: contigs.into(),
+            contigs,
             index: None,
         }
     }
 
-    fn index(&mut self) -> Result<std::path::PathBuf, String> {
-        const PREFIX: &str = "reference";
-        if let Some(directory) = &self.index {
-            return Ok(directory.path().join(PREFIX));
+    fn index(&mut self) -> Result<&PlacedIndex, String> {
+        if self.index.is_none() {
+            // The image has said all it has to once it is loaded.
+            let index = ImageIndex::from_image(&std::mem::take(&mut self.image))?;
+            // `applyAlignment` looks the contig up by its name, whatever the header holds.
+            let place = |name: String| {
+                self.contigs.get(&name).copied().ok_or_else(|| {
+                    format!("Reference index for '{name}' not found in sequence dictionary.")
+                })
+            };
+            let places = index.contigs().into_iter().map(place).collect();
+            self.index = Some((index, places));
         }
-        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let prefix = directory.path().join(PREFIX);
-        write_index(self.image, &prefix)?;
-        self.index = Some(directory);
-        Ok(prefix)
+        Ok(self.index.as_ref().expect("just loaded"))
     }
 }
-
-/// The reads `BwaMemAligner.alignSeqs` takes in one call, on their way to BWA through a file.
-pub struct Batch {
-    directory: tempfile::TempDir,
-    reads: std::io::BufWriter<std::fs::File>,
-    count: usize,
-    paired: bool,
-}
-
-impl Batch {
-    pub fn new(paired: bool) -> Result<Batch, String> {
-        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let reads = std::fs::File::create(directory.path().join("reads.fa"))
-            .map_err(|error| error.to_string())?;
-        Ok(Batch {
-            directory,
-            reads: std::io::BufWriter::new(reads),
-            count: 0,
-            paired,
-        })
-    }
-
-    /// How many reads the batch holds.
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
-    /// Adds a read by its position: a real name could lose a `/1` to BWA's reader, and a pair's two
-    /// reads need one name. The qualities stay behind, since BWA looks at none.
-    pub fn push(&mut self, read: &BamRecord) -> Result<(), String> {
-        let name = if self.paired {
-            self.count / 2 * 2
-        } else {
-            self.count
-        };
-        self.count += 1;
-        writeln!(self.reads, ">{name}")
-            .and_then(|()| self.reads.write_all(&read.read_bases))
-            .and_then(|()| self.reads.write_all(b"\n"))
-            .map_err(|error| error.to_string())
-    }
-
-    /// `alignSeqs` itself.
-    pub fn align(mut self, bwa: &mut Bwa) -> Result<Answers, String> {
-        if self.count > 0 {
-            self.reads.flush().map_err(|error| error.to_string())?;
-            let path = |name: &str| self.directory.path().join(name).display().to_string();
-            let (reads, sam) = (path("reads.fa"), path(SAM));
-            let index = bwa.index()?.display().to_string();
-            let threads = bwa.threads.max(1).to_string();
-            let mut argv = vec!["mem", "-v", "0", "-t", &threads];
-            argv.extend(["-K", "1000000000000", "-o", &sam]);
-            if self.paired {
-                argv.push("-p");
-            }
-            argv.extend(bwa.options.iter().map(String::as_str));
-            argv.extend([index.as_str(), reads.as_str()]);
-            let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
-            let mem = MemCommand::try_parse_from(&argv).map_err(|error| error.to_string())?;
-            bwa_mem4::cmd_mem::run(mem.args, &argv).map_err(|error| error.to_string())?;
-            std::fs::remove_file(reads).map_err(|error| error.to_string())?;
-        }
-        Ok(Answers {
-            directory: self.directory,
-            lines: None,
-            line: String::new(),
-            contigs: bwa.contigs.clone(),
-            count: self.count,
-            paired: self.paired,
-            read: 0,
-            next: None,
-        })
-    }
-}
-
-/// The file of a batch's directory BWA writes.
-const SAM: &str = "out.sam";
 
 /// What BWA said of each read of a batch, in the reads' order, read back as it is asked for.
+#[derive(Default)]
 pub struct Answers {
-    directory: tempfile::TempDir,
-    /// Open from the first line asked for: a tool may hold more batches than it may open files.
-    lines: Option<BufReader<std::fs::File>>,
-    line: String,
-    contigs: Contigs,
-    count: usize,
-    paired: bool,
-    /// The read whose lines come next.
+    /// Where the records are, if there was a read to have any. Open from the first one asked for: a
+    /// tool may hold more batches than it may open files.
+    path: Option<tempfile::TempPath>,
+    records: Option<BufReader<std::fs::File>>,
+    packed: Vec<u8>,
+    landed: Vec<i32>,
+    /// The read whose records come next.
     read: usize,
-    /// The first line of a later read, taken to see where the lines of the one before end.
+    /// The first record of a later read, taken to see where those of the one before end.
     next: Option<(usize, BamRecord)>,
 }
 
 impl Answers {
-    /// The next line that is a record's, or `false` past the last.
-    fn advance(&mut self) -> Result<bool, String> {
-        if self.count == 0 {
-            return Ok(false);
-        }
-        if self.lines.is_none() {
-            let sam = std::fs::File::open(self.directory.path().join(SAM));
-            self.lines = Some(BufReader::new(sam.map_err(|error| error.to_string())?));
-        }
-        let lines = self.lines.as_mut().expect("just opened");
-        loop {
-            self.line.clear();
-            let length = lines.read_line(&mut self.line);
-            if length.map_err(|error| error.to_string())? == 0 {
-                return Ok(false);
-            }
-            if !self.line.starts_with('@') {
-                self.line.truncate(self.line.trim_end_matches('\n').len());
-                return Ok(true);
-            }
-        }
-    }
-
     /// The contigs the reads' primary lines landed on, by where the header has them, in the order
-    /// they first come up. Asked before the first read is, and a refusal if a line names another.
-    pub fn used_contigs(&mut self) -> Result<Vec<i32>, String> {
-        let mut used = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        while self.advance()? {
-            let mut fields = self.line.split('\t').skip(1);
-            let flags: u16 = (fields.next().and_then(|flags| flags.parse().ok()))
-                .ok_or("BWA answered with a line of no flags")?;
-            let Some(index) = self.contig(fields.next())? else {
-                continue;
+    /// they first come up.
+    pub fn landed(&self) -> &[i32] {
+        &self.landed
+    }
+
+    fn record(&mut self) -> Result<Option<(usize, BamRecord)>, String> {
+        if self.next.is_some() {
+            return Ok(self.next.take());
+        }
+        if self.records.is_none() {
+            let Some(path) = &self.path else {
+                return Ok(None);
             };
-            if flags & (0x4 | 0x100 | 0x800) == 0 && seen.insert(index) {
-                used.push(index);
-            }
+            let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+            self.records = Some(BufReader::new(file));
         }
-        self.lines = None;
-        Ok(used)
-    }
-
-    /// `applyAlignment` looks the contig up by its name, whatever the header holds.
-    fn contig(&self, name: Option<&str>) -> Result<Option<i32>, String> {
-        match name {
-            None | Some("*") => Ok(None),
-            Some(name) => self.contigs.get(name).copied().map(Some).ok_or_else(|| {
-                format!("Reference index for '{name}' not found in sequence dictionary.")
-            }),
-        }
-    }
-
-    fn parse(&self) -> Result<(usize, BamRecord), String> {
-        let mut fields: Vec<&str> = self.line.split('\t').collect();
-        self.contig(fields.get(2).copied())?;
-        // A read of no bases is answered with nothing between the tabs.
-        for field in [9, 10] {
-            if let Some(value) = fields.get_mut(field).filter(|value| value.is_empty()) {
-                *value = "*";
-            }
-        }
-        let record = htsjdk_bam::text_parse::parse_line(&fields.join("\t"), |name| {
-            self.contigs.get(name).copied()
-        })
-        .map_err(|error| format!("{error:?}"))?;
-        Ok((record_index(&record, self.paired)?, record))
+        let records = self.records.as_mut().expect("just opened");
+        next_record(records, &mut self.packed)
     }
 
     /// The lines of the next read. BWA answers in the order it was asked.
     pub fn next_read(&mut self) -> Result<Vec<BamRecord>, String> {
         let mut lines = Vec::new();
-        loop {
-            let (index, line) = match self.next.take() {
-                Some(next) => next,
-                None if self.advance()? => self.parse()?,
-                None => break,
-            };
-            if index >= self.count || index < self.read {
+        while let Some((read, line)) = self.record()? {
+            if read < self.read {
                 return Err(format!(
-                    "BWA answered for read {index} of {} in the place of {}",
-                    self.count, self.read
+                    "BWA answered for read {read} in the place of {}",
+                    self.read
                 ));
             }
-            if index > self.read {
-                self.next = Some((index, line));
+            if read > self.read {
+                self.next = Some((read, line));
                 break;
             }
             lines.push(line);
@@ -304,53 +501,31 @@ pub const ODD_READS: &str =
 /// `PSBwaFilter.apply`: the reads no line of which is a good enough match to the host. `keeps` is
 /// `HostAlignmentReadFilter.test` over a line's CIGAR and `NM`.
 pub fn host_filter(
-    reads: Vec<BamRecord>,
+    mut reads: Vec<BamRecord>,
     image: &[u8],
-    header: &SamHeader,
     min_seed_length: i32,
     keeps: impl Fn(&BamRecord) -> bool,
     threads: usize,
 ) -> Result<Vec<BamRecord>, String> {
-    let options = [
-        "-h".to_string(),
-        "0,0".to_string(),
-        "-k".to_string(),
-        min_seed_length.to_string(),
-        "-T".to_string(),
-        "0".to_string(),
-    ];
-    let mut batch = Batch::new(false)?;
-    for read in &reads {
-        batch.push(read)?;
-    }
-    let mut answers = batch.align(&mut Bwa::new(image, &options, threads, header))?;
-    let mut kept = Vec::new();
-    for read in reads {
-        let lines = answers.next_read()?;
-        if lines
-            .iter()
-            .all(|line| line.cigar.is_empty() || keeps(line))
-        {
-            kept.push(read);
+    let options = AlignerOptions {
+        max_xa_hits: Some(0),
+        min_seed_length: Some(min_seed_length),
+        score_threshold: Some(0),
+    };
+    let mut batch = Batch::new(false);
+    reads.iter().for_each(|read| batch.push(&read.read_bases));
+    let mut kept = vec![true; reads.len()];
+    let index = ImageIndex::from_image(image)?;
+    index.align(batch, &mut options.mem_opts()?, threads, |records| {
+        let (mut records, mut packed) = (records.bytes.as_slice(), Vec::new());
+        while let Some((read, line)) = next_record(&mut records, &mut packed)? {
+            kept[read] &= line.cigar.is_empty() || keeps(&line);
         }
-    }
-    Ok(kept)
-}
-
-/// Which input read a line answers: the names handed to BWA are positions. A pair's name is its
-/// first read's, and the flag says which.
-fn record_index(record: &BamRecord, paired: bool) -> Result<usize, String> {
-    let position: usize = record.read_name.parse().map_err(|_| {
-        format!(
-            "BWA answered for a read it was not asked about: {}",
-            record.read_name
-        )
+        Ok(())
     })?;
-    Ok(if paired && record.flags & 0x80 != 0 {
-        position + 1
-    } else {
-        position
-    })
+    let mut kept = kept.into_iter();
+    reads.retain(|_| kept.next().expect("one for each read"));
+    Ok(reads)
 }
 
 /// `applyAlignment` over one line: the bases and qualities are the input's, turned round for a
@@ -446,6 +621,9 @@ pub struct ContigAlignment {
 /// the matrix says, 4, while `b` is 9 for what reads it directly, the MAPQ's identity and the
 /// near-tie window. `bwa mem -B 9` refills the matrix and could not give this, which is why this is
 /// the library and not the command.
+///
+/// This is the one aligner still on bwa-mem4: `bwa-mem3-rs` 0.6.3 has no setter for the Z-dropoff,
+/// and no way to set `b` without refilling the matrix (`docs/bwa-mem3.md`).
 pub struct ContigAligner {
     fm: bwa_index::FmIndex,
     bns: bwa_index::BntSeq,
@@ -550,12 +728,10 @@ impl ContigAligner {
 mod tests {
     use super::*;
 
-    /// Two batches through one index: a read of no bases first, among and after the others, one that
-    /// aligns nowhere, and a contig the header does not name.
-    #[test]
-    fn the_answers_come_back_in_the_order_of_the_reads() {
+    /// Contigs of random bases, and their image.
+    fn reference(names: &[&str], length: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
         let mut state = 7u32;
-        let mut random = |length: usize| -> Vec<u8> {
+        let mut random = || -> Vec<u8> {
             (0..length)
                 .map(|_| {
                     state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -563,15 +739,23 @@ mod tests {
                 })
                 .collect()
         };
-        let contigs = [random(2_000), random(2_000)];
-        let elsewhere = random(100);
+        let contigs: Vec<Vec<u8>> = names.iter().map(|_| random()).collect();
         let mut fasta = Vec::new();
-        for (name, bases) in ["one", "two"].iter().zip(&contigs) {
+        for (name, bases) in names.iter().zip(&contigs) {
             fasta.extend_from_slice(format!(">{name}\n").as_bytes());
             fasta.extend_from_slice(bases);
             fasta.push(b'\n');
         }
         let image = crate::bwa_index_image::build_image(&fasta).expect("an image");
+        (contigs, image)
+    }
+
+    /// Two batches through one index: a read of no bases first, among and after the others, one that
+    /// aligns nowhere, and a contig the header does not name.
+    #[test]
+    fn the_answers_come_back_in_the_order_of_the_reads() {
+        let (contigs, image) = reference(&["one", "two"], 2_000);
+        let elsewhere = b"ACCAGTTTGC".repeat(10);
         let named = |names: &[&str]| SamHeader {
             sequences: (names.iter())
                 .map(|name| htsjdk_bam::header::SequenceRecord::new(name, 2_000))
@@ -591,15 +775,15 @@ mod tests {
             read(&contigs[0][100..200]),
             read(b""),
         ];
+        let options = AlignerOptions::default();
         // The header has the contigs the other way round.
-        let header = named(&["two", "one"]);
-        let mut bwa = Bwa::new(&image, &[], 2, &header);
+        let mut bwa = Bwa::new(image.clone(), options, 2, &named(&["two", "one"]));
         for paired in [false, true] {
-            let mut batch = Batch::new(paired).unwrap();
-            reads.iter().for_each(|read| batch.push(read).unwrap());
+            let mut batch = Batch::new(paired);
+            reads.iter().for_each(|read| batch.push(&read.read_bases));
             assert_eq!(batch.count(), 6);
             let mut answers = batch.align(&mut bwa).unwrap();
-            assert_eq!(answers.used_contigs().unwrap(), [0, 1]);
+            assert_eq!(answers.landed(), [0, 1]);
             let places: Vec<(i32, i32)> = (reads.iter())
                 .map(|read| answers.primary(read.clone()).unwrap())
                 .map(|read| match read.flags & 0x4 {
@@ -610,13 +794,52 @@ mod tests {
             let none = (-1, 0);
             assert_eq!(places, [none, (0, 501), none, none, (1, 101), none]);
         }
-        let empty = Batch::new(false).unwrap().align(&mut bwa).unwrap();
-        assert_eq!(empty.count, 0);
-        let mut batch = Batch::new(false).unwrap();
-        batch.push(&reads[1]).unwrap();
-        let mut answers = batch
-            .align(&mut Bwa::new(&image, &[], 1, &named(&["one"])))
-            .unwrap();
-        assert!(answers.used_contigs().unwrap_err().contains("'two'"));
+        let empty = Batch::new(false).align(&mut bwa).unwrap();
+        assert!(empty.landed().is_empty());
+        let mut batch = Batch::new(false);
+        batch.push(&reads[1].read_bases);
+        let refusal = batch.align(&mut Bwa::new(image, options, 1, &named(&["one"])));
+        assert!(refusal.err().expect("a refusal").contains("'two'"));
+    }
+
+    /// Batches of more than one piece, whose reads are to find their own alignments on any number of
+    /// threads.
+    #[test]
+    fn a_batch_of_many_pieces_is_numbered_throughout() {
+        assert!(PIECE.is_multiple_of(bwa_mem3_rs::kernel_batch_size()));
+        let (contigs, image) = reference(&["one"], 9_000);
+        let index = ImageIndex::from_image(&image).unwrap();
+        let mut opts = AlignerOptions::default().mem_opts().unwrap();
+        let starts: Vec<usize> = (0..2 * PIECE + 100)
+            .map(|read| read / 2 + read % 2 * 200)
+            .collect();
+        let reads: Vec<Vec<u8>> = (starts.iter().enumerate())
+            .map(|(read, &start)| {
+                let bases = &contigs[0][start..start + 70];
+                match read % 2 {
+                    0 => bases.to_vec(),
+                    // The far read of a pair, on the other strand.
+                    _ => (bases.iter().rev())
+                        .map(|base| b"TGAC"[b"ACTG".iter().position(|of| of == base).unwrap()])
+                        .collect(),
+                }
+            })
+            .collect();
+        for paired in [false, true] {
+            let mut align = |threads| {
+                let answers = index.align_sequences(&mut opts, &reads, paired, threads);
+                answers.unwrap()
+            };
+            let one = align(1);
+            for (start, lines) in starts.iter().zip(&one) {
+                let found: Vec<i32> = lines.iter().map(|line| line.alignment_start).collect();
+                assert_eq!(found, [*start as i32 + 1]);
+                assert_eq!(lines[0].flags & 0x2 != 0, paired);
+            }
+            assert!(one == align(3));
+        }
+        assert!(index
+            .align_sequences(&mut opts, &reads[1..], true, 1)
+            .is_err());
     }
 }

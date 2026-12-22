@@ -61,7 +61,8 @@ fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thro
         return Err(Thrown::non_user(
             "htsjdk.tribble.TribbleException$MalformedFeatureFile",
             format!(
-                "Unable to parse header with error: {absolute}, for input source: file://{absolute}"
+                "Unable to parse header with error: {absolute}, for input source: {}",
+                java_path_uri(path)
             ),
         ));
     }
@@ -298,20 +299,24 @@ fn workspace_intervals(workspace: &Path) -> Vec<gatk_engine::interval::SimpleInt
         .collect()
 }
 
-/// The sample names of a `callset.json` this port would have written, in row order; `None` for
-/// any other file.
-fn existing_callsets(text: &str) -> Option<Vec<String>> {
-    let names: Vec<String> = text
-        .lines()
-        .filter_map(|line| line.trim_start().strip_prefix("\"sample_name\": \""))
-        .map(|rest| {
-            rest.trim_end_matches(',')
-                .trim_end_matches('"')
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-        })
-        .collect();
-    (gdb::callset_json(&names) == text).then_some(names)
+/// The samples and streams of a `callset.json` this port would have written, in row order; `None`
+/// for any other file.
+fn existing_callsets(text: &str) -> Option<Vec<(String, String)>> {
+    let values = |key: &str| -> Vec<String> {
+        let prefix = format!("\"{key}\": \"");
+        text.lines()
+            .filter_map(|line| line.trim_start().strip_prefix(&prefix))
+            .map(|rest| {
+                rest.trim_end_matches(',')
+                    .trim_end_matches('"')
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\")
+            })
+            .collect()
+    };
+    let streams = values("stream_name").into_iter();
+    let callsets: Vec<_> = values("sample_name").into_iter().zip(streams).collect();
+    (gdb::callset_json(&callsets) == text).then_some(callsets)
 }
 
 /// `VariantArrayInfo::get_max_valid_row_idx` and the lowest `lb_row_idx`, over an array's
@@ -458,23 +463,6 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                     version: version.as_deref(),
                 })
                 .collect();
-            let contigs = |file: &htsjdk_vcf::reader::VcfFile| -> Vec<HeaderLine> {
-                file.header
-                    .lines
-                    .iter()
-                    .filter(|line| matches!(line, HeaderLine::Contig { .. }))
-                    .cloned()
-                    .collect()
-            };
-            if headers
-                .iter()
-                .any(|file| contigs(file) != contigs(&headers[0]))
-            {
-                return Err(limitation(
-                    "Inputs whose sequence dictionaries differ leave contigs out of vcfheader.vcf \
-                     in a way this port has not measured.",
-                ));
-            }
             merged = htsjdk_vcf::merge::smart_merge_headers(&sources, true)
                 .map_err(|error| Thrown::non_user(error.class(), error.message()))?
                 .0;
@@ -613,14 +601,26 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         }
     }
 
-    // What the native library does for these, this port has not carried.
-    if bypass {
-        return Err(limitation(
-            "--bypass-feature-reader has the native library read the inputs itself, through \
-             htslib's parser rather than htsjdk's, which this port does not carry.",
-        ));
-    }
-    if number(parser, "merge-contigs-into-num-partitions") != 0 {
+    if !incremental && number(parser, "merge-contigs-into-num-partitions") != 0 {
+        // `assertIntervalsCoverEntireContigs`.
+        for interval in &intervals {
+            let length = dictionary
+                .sequences
+                .iter()
+                .find(|sequence| sequence.name == interval.contig)
+                .map_or(0, |sequence| sequence.length);
+            if interval.start != 1 || interval.end < length {
+                return Err(Thrown::user(format!(
+                    "--merge-contigs-into-num-partitions requires that entire contigs be \
+                     specified for input intervals. Input interval contained: Contig:{contig}, \
+                     Start:{}, End:{} while reference contig was: Contig:{contig}, Start:1, \
+                     End:{length}",
+                    interval.start,
+                    interval.end,
+                    contig = interval.contig
+                )));
+            }
+        }
         return Err(limitation(
             "--merge-contigs-into-num-partitions lays several contigs into one array, which this \
              port has not measured.",
@@ -649,7 +649,16 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     // workspace's own, read back rather than rewritten.
     let mut first_row = 0i64;
     let mut lowest_bound = 0i64;
-    let mut existing: Vec<String> = Vec::new();
+    let mut existing: Vec<(String, String)> = Vec::new();
+    // Under `--bypass-feature-reader` the native library reads the file itself and names it.
+    let callsets = samples.iter().map(|sample| {
+        let stream = if bypass {
+            sample.path.clone()
+        } else {
+            format!("{}_stream", sample.name)
+        };
+        (sample.name.clone(), stream)
+    });
     let mut original_callset = Vec::new();
     if let Some(path) = &update_path {
         check_uri(update_workspace.as_deref().unwrap_or_default())?;
@@ -685,7 +694,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 limitation("An existing callset.json this port would not have written is not read.")
             })?;
         // `checkDuplicateCallsetsForIncrementalImport`.
-        for name in &existing {
+        for (name, _) in &existing {
             if let Some(sample) = samples.iter().find(|sample| &sample.name == name) {
                 return Err(Thrown::non_user(
                     "org.genomicsdb.exception.GenomicsDBException",
@@ -729,8 +738,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 "A vidmap.json that is not the one its vcfheader.vcf makes is not updated.",
             ));
         }
-        let mut names = existing.clone();
-        names.extend(samples.iter().map(|sample| sample.name.clone()));
+        existing.extend(callsets);
         let workspace = Workspace {
             path: path.clone(),
             finished: false,
@@ -741,7 +749,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         };
         write_file(
             &path.join("callset.json"),
-            gdb::callset_json(&names).as_bytes(),
+            gdb::callset_json(&existing).as_bytes(),
         )?;
         (path.clone(), workspace)
     } else {
@@ -758,10 +766,9 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         };
         write_file(&workspace_path.join("__tiledb_workspace.tdb"), &[])?;
 
-        let names: Vec<String> = samples.iter().map(|sample| sample.name.clone()).collect();
         write_file(
             &workspace_path.join("callset.json"),
-            gdb::callset_json(&names).as_bytes(),
+            gdb::callset_json(&callsets.collect::<Vec<_>>()).as_bytes(),
         )?;
         write_file(
             &workspace_path.join("vidmap.json"),
@@ -835,6 +842,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                     interval,
                     first_row + row as i64,
                     contig.offset,
+                    bypass,
                     &failure,
                 )?);
             }
@@ -994,20 +1002,35 @@ fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<S
         .map(|(key, _)| key.to_string())
 }
 
+/// The contigs the `.tbi` at `index` lists, in the file's order: htsjdk and htslib both name a
+/// contig when they meet its first record.
+pub(crate) fn tabix_contigs(index: &str) -> Option<Vec<String>> {
+    let contigs = linear_index(index)?;
+    Some(contigs.into_iter().map(|(name, _)| name).collect())
+}
+
 /// A reader of `path` from the first record tabix's linear index at `index` says can overlap
 /// `contig:start`; `None` when there is no index or it does not say, and the read starts at the
 /// header. The records before the interval that it still reads are filtered as any others.
-///
-/// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, since
-/// the htsjdk-rs pin has neither a tabix reader nor a BGZF seek; htsjdk-rs #327 (perf/sprint-io)
-/// has both, and the pin bump replaces this.
-fn seek_to(
+pub(crate) fn seek_to(
     path: &str,
     index: &str,
     contig: &str,
     start: i32,
 ) -> Option<crate::vcf_stream::LineReader> {
-    use std::io::{Read, Seek};
+    let contigs = linear_index(index)?;
+    let (_, offsets) = contigs.iter().find(|(name, _)| name == contig)?;
+    open_at(path, offsets, start)
+}
+
+/// The contigs of the `.tbi` at `index`, in the order its file holds them, each with where the
+/// first record overlapping each of its 16,384-base windows is (0 for an empty window).
+///
+/// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, since
+/// the htsjdk-rs pin has neither a tabix reader nor a BGZF seek; htsjdk-rs #327 (perf/sprint-io)
+/// has both, and the pin bump replaces this.
+pub(crate) fn linear_index(index: &str) -> Option<Vec<(String, Vec<u64>)>> {
+    use std::io::Read;
     let mut bytes = Vec::new();
     htsjdk_bgzf::read::BgzfReader::new(std::fs::File::open(index).ok()?)
         .read_to_end(&mut bytes)
@@ -1031,12 +1054,11 @@ fn seek_to(
         .split('\0')
         .filter(|name| !name.is_empty())
         .collect();
-    let wanted = names.iter().position(|name| *name == contig)?;
-    let names = names.len();
-    if usize::try_from(references).ok()? != names {
+    if usize::try_from(references).ok()? != names.len() {
         return None;
     }
-    for reference in 0..names {
+    let mut contigs = Vec::with_capacity(names.len());
+    for name in names {
         let bins = int(take(4)?);
         for _ in 0..bins {
             take(4)?;
@@ -1044,32 +1066,42 @@ fn seek_to(
             take(chunks * 16)?;
         }
         let windows = usize::try_from(int(take(4)?)).ok()?;
-        let offsets = take(windows * 8)?;
-        if reference != wanted {
-            continue;
-        }
-        let window = (usize::try_from(start.max(1) - 1).ok()? >> 14).min(windows.checked_sub(1)?);
-        // An empty window may hold 0: the last earlier one that is not.
-        let offset = (0..=window)
-            .rev()
-            .map(|w| u64::from_le_bytes(offsets[w * 8..w * 8 + 8].try_into().expect("eight")))
-            .find(|offset| *offset != 0)?;
-        let mut file = std::fs::File::open(path).ok()?;
-        file.seek(std::io::SeekFrom::Start(offset >> 16)).ok()?;
-        let mut reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
-        std::io::copy(
-            &mut (&mut reader).take(offset & 0xffff),
-            &mut std::io::sink(),
-        )
-        .ok()?;
-        return Some(crate::vcf_stream::LineReader::new(Box::new(reader), true));
+        let (offsets, _) = take(windows * 8)?.as_chunks();
+        let offsets = offsets.iter().copied().map(u64::from_le_bytes).collect();
+        contigs.push((name.to_string(), offsets));
     }
-    None
+    Some(contigs)
 }
 
-/// `reader.query(contig, start, end)` through the `NoMnpIterator`, then the conversion: the
-/// sample's cells in the interval, read from its file a record at a time. A refusal is set in
-/// `failure` and ends the cells with an `Err` the loader passes back.
+/// A reader of `path` from the first record that can overlap `start`, by its contig's `offsets`.
+pub(crate) fn open_at(
+    path: &str,
+    offsets: &[u64],
+    start: i32,
+) -> Option<crate::vcf_stream::LineReader> {
+    use std::io::{Read, Seek};
+    let window = (usize::try_from(start.max(1) - 1).ok()? >> 14).min(offsets.len().checked_sub(1)?);
+    // htsjdk leaves 0 in an empty window: the last earlier one that is not, or, ahead of the
+    // contig's first record, that record's.
+    let (before, after) = offsets.split_at(window + 1);
+    let offset = *(before.iter().rev())
+        .chain(after)
+        .find(|offset| **offset != 0)?;
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(std::io::SeekFrom::Start(offset >> 16)).ok()?;
+    let mut reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
+    std::io::copy(
+        &mut (&mut reader).take(offset & 0xffff),
+        &mut std::io::sink(),
+    )
+    .ok()?;
+    Some(crate::vcf_stream::LineReader::new(Box::new(reader), true))
+}
+
+/// `reader.query(contig, start, end)` through the `NoMnpIterator`, which `bypass` goes without as
+/// the native reader does, then the conversion: the sample's cells in the interval, read from its
+/// file a record at a time. A refusal is set in `failure` and ends the cells with an `Err` the
+/// loader passes back.
 ///
 /// A record line on another contig or past the interval is never decoded, as the reference's
 /// index query never reads it; every line is checked for a value the reader loses, as the
@@ -1082,6 +1114,7 @@ fn sample_cells<'a>(
     interval: &'a gatk_engine::interval::SimpleInterval,
     row: i64,
     contig_offset: i64,
+    bypass: bool,
     failure: &'a std::cell::RefCell<Option<Thrown>>,
 ) -> Result<Box<dyn Iterator<Item = Result<gdb::Cell, String>> + 'a>, Thrown> {
     let (file, strings) = opened;
@@ -1196,7 +1229,9 @@ fn sample_cells<'a>(
                 continue;
             }
             restore_written_ft(&mut record);
-            if gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(&record) {
+            if !bypass
+                && gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(&record)
+            {
                 done = true;
                 return refuse(Thrown::user(format!(
                     "Bad input: GenomicsDBImport does not support GVCFs with MNPs. MNP found at \
@@ -1205,6 +1240,11 @@ fn sample_cells<'a>(
                     record.start,
                     java_absolute_path(&sample.path)
                 )));
+            }
+            // htsjdk hands the library a set of filters, which its encoder writes sorted.
+            if let (false, Some(filters)) = (bypass, &mut record.filters) {
+                filters.sort();
+                filters.dedup();
             }
             let cell = schema.cell(&record, row, contig_offset);
             done = cell.is_err();
@@ -1229,6 +1269,7 @@ mod tests {
         let mut text = String::from(
             "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=400000>\n\
              ##contig=<ID=chr2,length=400000>\n\
+             ##contig=<ID=chr3,length=400000>\n\
              ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
         );
@@ -1244,6 +1285,8 @@ mod tests {
                 step += 1;
             }
         }
+        // Its first windows are empty, and htsjdk leaves 0 for them.
+        records.push(("chr3".to_string(), 100_000, 100_000));
         for (contig, start, end) in &records {
             text.push_str(&format!(
                 "{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\n"
@@ -1267,7 +1310,7 @@ mod tests {
             })
             .collect();
         let mut seeked_somewhere = false;
-        for contig in ["chr1", "chr2"] {
+        for contig in ["chr1", "chr2", "chr3"] {
             for start in [
                 1, 2, 16_384, 16_385, 40_000, 99_999, 250_000, 299_999, 350_000,
             ] {
@@ -1293,6 +1336,7 @@ mod tests {
             }
         }
         assert!(seeked_somewhere);
+        assert!(seek_to(&path, &format!("{path}.tbi"), "chr3", 1).is_some());
         assert!(seek_to(&path, &format!("{path}.tbi"), "chrX", 1).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

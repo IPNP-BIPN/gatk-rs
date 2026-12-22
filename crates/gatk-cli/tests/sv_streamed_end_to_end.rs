@@ -1,11 +1,12 @@
 //! The SV call tools read, cluster and write a record at a time where the whole input used to be
-//! held. A run under `-L` still holds it, so the two are compared over intervals that keep every
-//! record. The input is longer than the batches the streamed runs write in, its calls overlap, and
-//! two of the clusters stay open across a batch.
+//! held. A run into a pipe still holds it, so the others are compared with that one, over all the
+//! input and under intervals that keep every record. The input is longer than the batches the
+//! streamed runs write in, its calls overlap, and two of the clusters stay open across a batch.
 
 use std::path::Path;
 
-fn gatk(arguments: &str) {
+/// What the tool wrote on its standard output.
+fn gatk(arguments: &str) -> Vec<u8> {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
         .args(arguments.split_whitespace())
         .output()
@@ -15,6 +16,7 @@ fn gatk(arguments: &str) {
         "{arguments}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    output.stdout
 }
 
 /// Calls on two contigs, a few hundred bases apart, `shift` moving where each one ends.
@@ -106,12 +108,16 @@ fn a_streamed_run_writes_what_a_whole_one_does() {
         ),
     ] {
         let arguments = format!("{arguments} --add-output-vcf-command-line false");
-        let (streamed, whole) = (at(&format!("{name}.vcf")), at(&format!("{name}.whole.vcf")));
-        gatk(&format!("{arguments} -O {streamed}"));
-        gatk(&format!("{arguments} -O {whole} -L chr1 -L chr2"));
-        let read = |path: &str| std::fs::read_to_string(path).expect("an output");
-        assert!(read(&streamed) == read(&whole), "{name}");
-        assert!(read(&streamed).lines().count() > 1200, "{name}");
+        let whole = gatk(&format!(
+            "{arguments} -O /dev/stdout --create-output-variant-index false"
+        ));
+        assert!(whole.split(|byte| *byte == b'\n').count() > 1200, "{name}");
+        let streamed = at(&format!("{name}.vcf"));
+        for intervals in ["", "-L chr1 -L chr2"] {
+            gatk(&format!("{arguments} -O {streamed} {intervals}"));
+            let written = std::fs::read(&streamed).expect("an output");
+            assert!(written == whole, "{name} {intervals}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

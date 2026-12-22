@@ -76,7 +76,7 @@ impl Default for AnonymizerArguments {
 /// `reference_bases` is the read's own span, which is what `referenceContext.getBases(readInterval)`
 /// hands over.
 pub fn anonymize_read(
-    record: &BamRecord,
+    mut record: BamRecord,
     reference_bases: &[u8],
     arguments: &AnonymizerArguments,
 ) -> BamRecord {
@@ -86,8 +86,8 @@ pub fn anonymize_read(
         Op::Eq
     };
 
-    let mut new_bases: Vec<u8> = Vec::new();
-    let mut new_quals: Vec<u8> = Vec::new();
+    let mut new_bases: Vec<u8> = Vec::with_capacity(record.read_bases.len());
+    let mut new_quals: Vec<u8> = Vec::with_capacity(record.base_qualities.len());
     let mut new_cigar: Vec<CigarElement> = Vec::new();
 
     let mut read_index = 0usize;
@@ -104,31 +104,32 @@ pub fn anonymize_read(
             Op::H | Op::N | Op::P => (Some(element.op), element.length),
             // Kept as they are, bases and qualities both.
             Op::S | Op::Eq => {
-                for i in 0..length {
-                    new_bases.push(record.read_bases[read_index + i]);
-                    new_quals.push(record.base_qualities[read_index + i]);
-                }
+                new_bases.extend_from_slice(&record.read_bases[read_index..][..length]);
+                new_quals.extend_from_slice(&record.base_qualities[read_index..][..length]);
                 (Some(element.op), element.length)
             }
             Op::M => {
-                for i in 0..length {
-                    new_bases.push(reference_bases[ref_index + i]);
-                    // A base that already agreed keeps its own quality; one that was replaced takes
-                    // the reference quality.
-                    if record.read_bases[read_index + i] == reference_bases[ref_index + i] {
-                        new_quals.push(record.base_qualities[read_index + i]);
-                    } else {
-                        new_quals.push(arguments.ref_base_quality);
-                    }
-                }
+                let theirs = &reference_bases[ref_index..][..length];
+                let bases = &record.read_bases[read_index..][..length];
+                let quals = &record.base_qualities[read_index..][..length];
+                new_bases.extend_from_slice(theirs);
+                // A base that already agreed keeps its own quality; one that was replaced takes
+                // the reference quality.
+                new_quals.extend(theirs.iter().zip(bases).zip(quals).map(
+                    |((theirs, base), qual)| {
+                        if theirs == base {
+                            *qual
+                        } else {
+                            arguments.ref_base_quality
+                        }
+                    },
+                ));
                 (Some(replacement), element.length)
             }
             // A deletion's reference bases are put INTO the read, so it grows.
             Op::X | Op::D => {
-                for i in 0..length {
-                    new_bases.push(reference_bases[ref_index + i]);
-                    new_quals.push(arguments.ref_base_quality);
-                }
+                new_bases.extend_from_slice(&reference_bases[ref_index..][..length]);
+                new_quals.resize(new_quals.len() + length, arguments.ref_base_quality);
                 (Some(replacement), element.length)
             }
             // Dropped, and contributing a zero-length element under the operator already in hand.
@@ -164,18 +165,18 @@ pub fn anonymize_read(
         });
     }
 
-    let mut out = record.clone();
-    out.cigar = Cigar::new(new_cigar);
-    out.read_bases = new_bases;
-    out.base_qualities = new_quals;
+    record.cigar = Cigar::new(new_cigar);
+    record.read_bases = new_bases;
+    record.base_qualities = new_quals;
 
     // `clearAttributes()` then `setReadGroup(readGroup)`: everything else goes.
-    let read_group = out.tags.get(htsjdk_bam::tag::Tag::new(b"RG")).cloned();
-    out.tags = htsjdk_bam::tag::Tags::new();
-    if let Some(value) = read_group {
-        out.tags.insert(htsjdk_bam::tag::Tag::new(b"RG"), value);
+    let read_group = htsjdk_bam::tag::Tag::new(b"RG");
+    let value = record.tags.find(read_group).map(|value| value.into_owned());
+    record.tags = htsjdk_bam::tag::Tags::new();
+    if let Some(value) = value {
+        record.tags.insert(read_group, value);
     }
-    out
+    record
 }
 
 /// `ReadAnonymizer`: every read that survives the filters, anonymised and written back out.
@@ -191,10 +192,10 @@ pub fn read_anonymizer(
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), ReadsError> {
     let records = crate::read_walker::traverse(source, &options.intervals, filter)?;
     let anonymised: Vec<BamRecord> = records
-        .iter()
+        .into_iter()
         .map(|record| {
-            let start = gatk_engine::read_utils::start(record).max(1) as usize - 1;
-            let end = (gatk_engine::read_utils::end(record) as usize).min(contig_bases.len());
+            let start = gatk_engine::read_utils::start(&record).max(1) as usize - 1;
+            let end = (gatk_engine::read_utils::end(&record) as usize).min(contig_bases.len());
             anonymize_read(record, &contig_bases[start..end], arguments)
         })
         .collect();
@@ -236,8 +237,7 @@ pub fn read_anonymizer_with(
                 ) => ReadsError::ContigNotInDictionary(contig),
                 other => ReadsError::Malformed(format!("{other:?}")),
             })?;
-        entry.read = anonymize_read(&entry.read, &bases, arguments);
-        anonymised.push(entry.read);
+        anonymised.push(anonymize_read(entry.read, &bases, arguments));
     }
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
     crate::sam_output::write_records_with(
@@ -269,15 +269,17 @@ pub fn read_anonymizer_to(
         let read = record?;
         // `traverse_with_reference`'s windowless context: the read's own span.
         let interval = crate::read_walker::read_interval(&read, source_header);
-        let mut context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
+        let context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
             .unwrap_or_else(|_| gatk_engine::context::ReferenceContext::empty());
-        let bases = context.bases(reference).map_err(|error| match error {
-            gatk_engine::context::ContextError::Reference(
-                gatk_engine::reference::ReferenceError::UnknownContig(contig),
-            ) => ReadsError::ContigNotInDictionary(contig),
-            other => ReadsError::Malformed(format!("{other:?}")),
-        })?;
-        Ok(anonymize_read(&read, &bases, arguments))
+        let bases = context
+            .bases_ahead(reference)
+            .map_err(|error| match error {
+                gatk_engine::context::ContextError::Reference(
+                    gatk_engine::reference::ReferenceError::UnknownContig(contig),
+                ) => ReadsError::ContigNotInDictionary(contig),
+                other => ReadsError::Malformed(format!("{other:?}")),
+            })?;
+        Ok(anonymize_read(read, &bases, arguments))
     });
     let header = header_for_sam_writer(source_header, TOOL_NAME, options);
     crate::sam_output::write_bam_file(
@@ -319,7 +321,7 @@ mod tests {
     #[test]
     fn a_deletion_lengthens_the_read() {
         let record = read(&[(4, Op::M), (2, Op::D), (6, Op::M)], b"ACGTACGTAC");
-        let out = anonymize_read(&record, b"ACGTACGTACGT", &AnonymizerArguments::default());
+        let out = anonymize_read(record, b"ACGTACGTACGT", &AnonymizerArguments::default());
         assert_eq!(out.read_bases.len(), 12);
         assert_eq!(out.base_qualities.len(), 12);
         // And the three elements collapse into one, because M and D both become `=`.
@@ -331,7 +333,7 @@ mod tests {
     #[test]
     fn an_insertion_shortens_it_and_merges_into_the_element_before() {
         let record = read(&[(4, Op::M), (2, Op::I), (4, Op::M)], b"ACGTACGTAC");
-        let out = anonymize_read(&record, b"ACGTACGT", &AnonymizerArguments::default());
+        let out = anonymize_read(record, b"ACGTACGT", &AnonymizerArguments::default());
         assert_eq!(out.read_bases.len(), 8);
         assert_eq!(out.cigar.elements.len(), 1);
         assert_eq!(out.cigar.elements[0].length, 8);
@@ -341,7 +343,7 @@ mod tests {
     fn a_matching_base_keeps_its_quality_and_a_replaced_one_does_not() {
         let record = read(&[(4, Op::M)], b"ACGT");
         // Two agree, two do not.
-        let out = anonymize_read(&record, b"ACTT", &AnonymizerArguments::default());
+        let out = anonymize_read(record, b"ACTT", &AnonymizerArguments::default());
         assert_eq!(out.read_bases, b"ACTT".to_vec());
         assert_eq!(out.base_qualities, vec![10, 13, 60, 19]);
     }
@@ -357,7 +359,7 @@ mod tests {
             htsjdk_bam::tag::Tag::new(b"NM"),
             htsjdk_bam::tag::TagValue::Int(3),
         );
-        let out = anonymize_read(&record, b"ACGT", &AnonymizerArguments::default());
+        let out = anonymize_read(record, b"ACGT", &AnonymizerArguments::default());
         assert_eq!(out.tags.len(), 1);
         assert!(out.tags.get(htsjdk_bam::tag::Tag::new(b"RG")).is_some());
     }

@@ -7,9 +7,6 @@
 //!   reference runs it, then its segments table read back and composed
 //!   (`GermlineCNVSegmentVariantComposer`).
 //!
-//! Not ported, each refused in the port's words once the script has run: the composer's
-//! `--clustered-breakpoints` (each segment matched against the joint call set and filtered), and a
-//! `--reference`, whose only use is the REF base of each segment.
 
 use super::*;
 use gatk_tools::model_segments_models::Span;
@@ -107,8 +104,18 @@ fn on_traversal_start(parser: &Parser, dictionary: &[SequenceRecord]) -> Result<
     };
     let call_spans = read(&calls)?;
     let model_spans = read(&models)?;
+    // `getShardedCollectionSortOrder` validates the shards put together in that order, calls then
+    // models, so a shard given twice is refused as unsorted before the two lists are compared.
+    let assembled = |spans: &[Vec<Span>], order: &[usize]| -> Result<(), Thrown> {
+        let all: Vec<Span> = order.iter().flat_map(|&i| spans[i].clone()).collect();
+        gatk_tools::model_segments_tool::validate_intervals(dictionary, &all, |at| {
+            format!("{}:{}-{}", all[at].contig, all[at].start, all[at].end)
+        })
+    };
     let call_order = shard_order(&call_spans, dictionary);
+    assembled(&call_spans, &call_order)?;
     let model_order = shard_order(&model_spans, dictionary);
+    assembled(&model_spans, &model_order)?;
     let sorted_calls: Vec<Vec<Span>> = call_order.iter().map(|&i| call_spans[i].clone()).collect();
     let sorted_models: Vec<Vec<Span>> = model_order
         .iter()
@@ -463,28 +470,26 @@ fn segment(parser: &Parser, start: &Start) -> Result<Vec<Segment>, Thrown> {
 /// `generateSegmentsVCFFileFromAllShards`.
 fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
     let segments = segment(parser, start)?;
-    if argument(parser, "clustered-breakpoints").is_some() {
-        return Err(port_limit(
-            "Composing segments against --clustered-breakpoints",
-        ));
-    }
-    if let Some(dictionary) = reference_dictionary(parser)? {
-        // `MissingContigInSequenceDictionary`, from the composer's REF-base query of the first
-        // segment on a contig the reference lacks (row 18 of this tool's t=2 array).
-        if let Some(missing) = segments
-            .iter()
-            .find(|s| !dictionary.sequences.iter().any(|q| q.name == s.contig))
-        {
-            return Err(Thrown::user(format!(
-                "Contig {} not present in the sequence dictionary {}\n",
-                missing.contig,
-                gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
-            )));
-        }
-        return Err(port_limit(
-            "Reading each segment's REF base from --reference",
-        ));
-    }
+    let cohort = match argument(parser, "clustered-breakpoints") {
+        Some(path) => Some(clustered_cohort(&path)?),
+        None => None,
+    };
+    let thresholds = Thresholds {
+        duplication: number_or(parser, "duplication-qs-threshold", 50),
+        het_deletion: number_or(parser, "het-deletion-qs-threshold", 100),
+        hom_deletion: number_or(parser, "hom-deletion-qs-threshold", 400),
+        site_frequency: scalar(parser, "site-frequency-threshold")
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(0.01),
+    };
+    // `ReferenceUtils.createReferenceReader`: with a reference each segment's REF is its first base.
+    let mut fasta = match argument(parser, "reference") {
+        Some(path) => Some(
+            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
+                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+        ),
+        None => None,
+    };
 
     let mut header = VcfHeader::new();
     header.samples = vec![start.sample.clone()];
@@ -529,7 +534,35 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
         } else {
             start.autosomal_ref
         };
-        let refa = ref_allele();
+        let refa = match fasta.as_mut() {
+            // `getRefBaseAtPosition`: `getSubsequenceAt(contig, start, start)`.
+            Some(fasta) => {
+                let start_base = segment.start as i32;
+                let base = match fasta.query(&segment.contig, start_base, start_base) {
+                    Ok(base) => base,
+                    // `MissingContigInSequenceDictionary` (row 18 of this tool's t=2 array).
+                    Err(error) => {
+                        let sequences = reference_dictionary(parser)?
+                            .map(|dictionary| dictionary.sequences)
+                            .unwrap_or_default();
+                        let message = if sequences.iter().any(|q| q.name == segment.contig) {
+                            format!("{error:?}")
+                        } else {
+                            format!(
+                                "Contig {} not present in the sequence dictionary {}\n",
+                                segment.contig,
+                                gatk_tools::sequence_dictionary::pretty_print(&sequences)
+                            )
+                        };
+                        return Err(Thrown::user(message));
+                    }
+                };
+                Allele::from_str(&String::from_utf8_lossy(&base), true).map_err(|error| {
+                    Thrown::non_user(PORT_FAILURE, format!("REF base: {error:?}"))
+                })?
+            }
+            None => ref_allele(),
+        };
         let mut alleles = vec![refa.clone()];
         if call > reference {
             alleles.push(super::joint_germline_cnv::dup_allele());
@@ -556,11 +589,180 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
         record.attributes = vec![("END".to_string(), Value::Int(segment.end))];
         record.genotypes = vec![genotype].into();
         record.log10_p_error = qs / -10.0;
+        if let Some(cohort) = &cohort {
+            let frequencies = match_cohort(cohort, &segment, &start.sample, &mut record);
+            record.filters = Some(info_filters(&segment, &frequencies, &thresholds));
+        }
         records.push(record);
     }
     // `--sites-only-vcf-output` is the writer's: `createVCFWriter` drops the genotypes.
     apply_sites_only(parser, &mut header, &mut records);
     write_vcf_honouring_lenient(parser, &header, &records)
+}
+
+/// The QS thresholds and the site frequency `getInfoFilters` applies against a cohort VCF.
+struct Thresholds {
+    duplication: i32,
+    het_deletion: i32,
+    hom_deletion: i32,
+    site_frequency: f64,
+}
+
+/// The `--clustered-breakpoints` VCF's records, in file order.
+///
+/// shortcut: read whole rather than queried through its index, so a cohort VCF without one is
+/// accepted where GATK's `query` would refuse it; upgrade when a row gives one.
+fn clustered_cohort(path: &str) -> Result<Vec<VariantContext>, Thrown> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            format!("Error - IO problem with file {path}: {error}"),
+        )
+    })?;
+    let text = if path.ends_with(".gz") {
+        gatk_engine::bgzf::decompress_all(&bytes).map_err(|error| {
+            Thrown::non_user(
+                PORT_FAILURE,
+                format!("could not decompress {path}: {error}"),
+            )
+        })?
+    } else {
+        bytes
+    };
+    htsjdk_vcf::reader::read_vcf(&String::from_utf8_lossy(&text))
+        .map(|file| file.records)
+        .map_err(|error| {
+            Thrown::non_user(PORT_FAILURE, format!("could not read {path}: {error:?}"))
+        })
+}
+
+/// The cohort part of `composeVariantContext`: the first cohort record with the segment's exact
+/// span gives its annotations, renamed, and the sample's genotype. Returns its `AF` as doubles,
+/// empty when nothing matched.
+fn match_cohort(
+    cohort: &[VariantContext],
+    segment: &Segment,
+    sample: &str,
+    record: &mut VariantContext,
+) -> Vec<f64> {
+    let Some(cohort_vc) = cohort.iter().find(|vc| {
+        vc.contig == segment.contig && vc.start == segment.start && vc.stop == segment.end
+    }) else {
+        // `logger.warn("No matching cohort VC at ...")`, which `--verbosity ERROR` hides.
+        return Vec::new();
+    };
+    let attribute = |key: &str| {
+        cohort_vc
+            .attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    };
+    let mut frequencies = Vec::new();
+    for (from, to) in [
+        ("AC", "AC_Orig"),
+        ("AF", "AF_Orig"),
+        ("AN", "AN_Orig"),
+        ("SVTYPE", "SVTYPE"),
+        ("SVLEN", "SVLEN"),
+    ] {
+        if let Some(value) = attribute(from) {
+            if from == "AF" {
+                frequencies = af_as_doubles(&value);
+            }
+            record.attributes.push((to.to_string(), value));
+        }
+    }
+    let Some(genotype) = cohort_vc.genotype(sample) else {
+        return frequencies;
+    };
+    // `uniquifiedAlleles` is a HashSet: the ref is swapped for the cohort's if it is not there
+    // already, and a called genotype's alleles are added.
+    let mut alleles = record.alleles.clone();
+    if let Some(cohort_ref) = cohort_vc.alleles.first() {
+        if !alleles.contains(cohort_ref) {
+            alleles.retain(|allele| *allele != ref_allele());
+            alleles.push(cohort_ref.clone());
+        }
+    }
+    if !genotype.alleles.iter().all(Allele::is_no_call) {
+        for allele in &genotype.alleles {
+            if !alleles.contains(allele) {
+                alleles.push(allele.clone());
+            }
+        }
+    }
+    record.alleles = java_hash_set_order(alleles);
+    if let Some(ours) = record.genotypes.iter_mut().next() {
+        ours.alleles = genotype.alleles.clone();
+    }
+    frequencies
+}
+
+/// `getAttributeAsDoubleList(AF, 0.0)`: each value as a double, an unparseable one as zero.
+fn af_as_doubles(value: &Value) -> Vec<f64> {
+    let one = |value: &Value| match value {
+        Value::Double(number) => *number,
+        Value::Int(number) => *number as f64,
+        Value::Str(text) => text.parse().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    match value {
+        Value::List(values) => values.iter().map(one).collect(),
+        Value::Str(text) => text
+            .split(',')
+            .map(|part| part.parse().unwrap_or(0.0))
+            .collect(),
+        other => vec![one(other)],
+    }
+}
+
+/// A `HashSet<Allele>` of a few alleles as `VariantContext.makeAlleles` lists it: the reference
+/// first, the rest in the set's iteration order, which is the bucket of
+/// `Arrays.hashCode(bases) * 31 + Boolean.hashCode(isRef)` in a 16-bucket table.
+fn java_hash_set_order(alleles: Vec<Allele>) -> Vec<Allele> {
+    let bucket = |allele: &Allele| {
+        let bases = allele.display_string();
+        let mut hash: i32 = 1;
+        for byte in bases.bytes() {
+            hash = hash.wrapping_mul(31).wrapping_add(i32::from(byte as i8));
+        }
+        let hash = hash
+            .wrapping_mul(31)
+            .wrapping_add(if allele.is_reference() { 1231 } else { 1237 });
+        ((hash ^ ((hash as u32) >> 16) as i32) & 15) as usize
+    };
+    let (mut reference, mut others): (Vec<Allele>, Vec<Allele>) =
+        alleles.into_iter().partition(Allele::is_reference);
+    // A stable sort keeps insertion order within a bucket, as the bucket's list does.
+    others.sort_by_key(|allele| bucket(allele));
+    reference.extend(others);
+    reference
+}
+
+/// `getInfoFilters`: `LOW_QS` under the event type's threshold, and `FREQ` when every cohort
+/// frequency reaches the site threshold, which an empty list (no matching record) also does.
+fn info_filters(segment: &Segment, frequencies: &[f64], thresholds: &Thresholds) -> Vec<String> {
+    let threshold = if segment.call == 0 {
+        thresholds.hom_deletion
+    } else if segment.call > segment.baseline {
+        thresholds.duplication
+    } else if segment.call < segment.baseline {
+        thresholds.het_deletion
+    } else {
+        0
+    };
+    let mut filters = Vec::new();
+    if segment.qualities[0] < f64::from(threshold) {
+        filters.push("LOW_QS".to_string());
+    }
+    if frequencies
+        .iter()
+        .all(|af| *af >= thresholds.site_frequency)
+    {
+        filters.push("FREQ".to_string());
+    }
+    filters
 }
 
 /// `concatenateDenoisedCopyRatioFiles`.
@@ -621,4 +823,58 @@ pub(super) fn run(parser: &Parser, dictionary: &[SequenceRecord]) -> Outcome {
         denoised.as_bytes(),
     )?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod clustered_tests {
+    use super::*;
+
+    fn allele(text: &str) -> Allele {
+        let reference = text.ends_with('*');
+        Allele::from_str(text.trim_end_matches('*'), reference).expect("an allele")
+    }
+
+    /// The orders htsjdk 5.0.0 gave these `HashSet`s, through `VariantContextBuilder.make()`.
+    #[test]
+    fn alleles_come_in_the_hash_sets_order() {
+        for (given, expected) in [
+            ("N* <DEL> <DUP>", "N* <DEL> <DUP>"),
+            ("N* <DUP> <DEL>", "N* <DEL> <DUP>"),
+            ("N* <DUP>", "N* <DUP>"),
+            ("A* <DEL> <DUP> N", "A* <DEL> <DUP> N"),
+            ("C* <DUP> <DEL>", "C* <DEL> <DUP>"),
+        ] {
+            let ordered = java_hash_set_order(given.split(' ').map(allele).collect());
+            assert_eq!(
+                ordered,
+                expected.split(' ').map(allele).collect::<Vec<_>>(),
+                "{given}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_follow_the_event_type_and_the_cohort_frequency() {
+        let thresholds = Thresholds {
+            duplication: 50,
+            het_deletion: 100,
+            hom_deletion: 400,
+            site_frequency: 0.01,
+        };
+        let segment = |call, qs| Segment {
+            contig: "1".to_string(),
+            start: 1,
+            end: 2,
+            num_points: 1,
+            call,
+            baseline: 2,
+            qualities: [qs, 0.0, 0.0, 0.0],
+        };
+        let filters = |call, qs, af: &[f64]| info_filters(&segment(call, qs), af, &thresholds);
+        assert_eq!(filters(0, 399.0, &[0.001]), vec!["LOW_QS"]);
+        assert_eq!(filters(1, 399.0, &[0.001]), Vec::<String>::new());
+        assert_eq!(filters(3, 49.0, &[0.5]), vec!["LOW_QS", "FREQ"]);
+        // No matching cohort record: `allMatch` over nothing is true.
+        assert_eq!(filters(2, 0.0, &[]), vec!["FREQ"]);
+    }
 }

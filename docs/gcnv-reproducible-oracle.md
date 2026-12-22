@@ -219,6 +219,9 @@ Measured, for #545, #547 and #549.
   given, it computes what GATK computes in that same environment on the same machine. Byte identity is
   claimed and measured only under `gcnv_frozen_env.sh`: the `gcnv-frozen` suite, and the arrays'
   `$environment`.
+* **Superseded tool by tool by [gcnv-native.md](gcnv-native.md)** (decision 0056): a tool whose
+  scripts are ported runs them natively and computes the frozen reference's numbers on every host.
+  `DetermineGermlineContigPloidy` is the first.
 
 ## Reproducing
 

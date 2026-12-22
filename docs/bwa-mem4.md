@@ -1,5 +1,8 @@
 # BWA through bwa-mem4, against the JNI GATK runs
 
+**Superseded for alignment by [bwa-mem3.md](bwa-mem3.md)** (2026-12-16). bwa-mem4 still aligns the SV
+pipeline's contigs, and builds the JNI's index, as that page says.
+
 Issue #1390.
 
 **Verdict: adopted, and already landed in #1397.** bwa-mem4 at rev 41b4612 (MIT) replaced
@@ -32,7 +35,7 @@ contig alignment of the SV pipeline. Both are separate work that would call the 
 - **The `.img` index.** The port reads the reference's image directly. The image holds the same
   FM-index as bwa-mem4's files, laid out otherwise, so `bwa_index_files` writes the files out of it,
   into a temporary directory that does not outlive the run. Nothing is sorted. Building the index
-  again from the image's bases, as this did at first, took 4.3 GB for chr20 alone.
+  again from the image's bases, as this did at first, took 2.7 GB for chr20 alone.
 - **Which API.** bwa-mem4's `mem` command is called as a library, through its own clap argument
   types, and gives SAM. The alignment's own fields are read from that SAM. Everything
   `applyAlignment` takes from the input (the name, the bases as stored, the qualities, the read
@@ -48,11 +51,8 @@ contig alignment of the SV pipeline. Both are separate work that would call the 
 - bwa-mem4 does not extend a seed that lies in a longer one of its chain, taking the longer one to
   have been extended first. From some 690 bases on, bwa scores the seeds again and extends them by
   that score, so the longer one may come second and the answer differ. `ContigAligner`, which aligns
-  assembled contigs, turns this off (`BWA4_NO_SKIP_CONTAINED`); the tools that align reads do not.
+  assembled contigs, turns this off (`BWA4_NO_SKIP_CONTAINED`).
 - `MC` is dropped. Only bwa-mem4's CLI emits it, and the JNI has no field for it.
 - An image that is not an image kills the reference's JVM, so no row measures that refusal.
-- `PathSeqPipelineSpark` adds scores one partition per input. Past
-  `--pipeline-reads-per-partition`, a score could differ in its last bit, and the `psp-batches` rows
-  measure that.
 - No speed comparison with the JNI was made. The criterion was byte identity, and the JNI runs only
   inside the oracle's container.

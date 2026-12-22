@@ -21,6 +21,7 @@ Two modes, and the difference is the whole point of Milestone C:
 """
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -89,9 +90,11 @@ NORMALISATIONS = {
     "tribble-mtime": ("mask", "a Tribble index's last-modified time of the indexed file"),
     "r-exports-skipped": ("mask", "files the rewritten plot scripts add (#807) and the reference does not write"),
     "png-shape": ("mask", "a PNG compared by pixel size and resolution only (#807)"),
+    "pdf-shape": ("mask", "a PDF compared by its page count and page sizes only (#807)"),
+    "match-type-order": ("mask", "the order of CompareDuplicatesSpark's MatchType counts, a HashSet of enums"),
     "scorer-pickle": ("mask", "a scorer pickle's frames and its script's temporary-file digits"),
     "bwa-image-addresses": ("mask", "a BWA-MEM index image's pointers and structure padding"),
-    "start-time": ("mask", "a metrics file's `# Started on` value and a MAF header's date"),
+    "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's ##GATKCommandLine Date"),
     "identity-hashes": ("mask", "JVM identity hashes in HaplotypeCaller's debug files, and their line order"),
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
     "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
@@ -101,6 +104,8 @@ NORMALISATIONS = {
     "r-missing-skipped": ("mask", "a refusal for a missing Rscript after the outputs, read as the skipped plot (#1732)"),
     "pairhmm-log10-ulp": ("mask", "HaplotypeBasedVariantRecaller's likelihood matrix rounded to 12 decimals: "
                                   "x86-64 Java's Math.log10 and the port's (arm64 Java's fdlibm) differ by an ulp"),
+    "as-mq-missing-element": ("mask", "an empty element of INFO `AS_MQ` read as the `.` the port writes for it, "
+                                      "and the .md5 of that VCF taken over the text so read"),
 }
 FIRED = set()
 
@@ -372,7 +377,7 @@ def clear(out_dir):
             pass
 
 
-def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
+def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
     """Run one row in the container. Returns (exit code, output as text or digest, error line)."""
     out_dir = workdir / "out"
     out_dir.mkdir(exist_ok=True)
@@ -383,7 +388,7 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
     # `gatk <Tool> <args>`: the tool name is the first token, which is the shape the bit-identity
     # claim is defined against, and the wrapper is what fixes the parser to Barclay.
     trust = f" {TRUST}" if SERVER else ""
-    command = f'{ENVIRONMENT if environment(tool) else ""}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}java {JAVA_OPENS}{trust} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc'
+    command = f'{ENVIRONMENT if environment(tool) else ""}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}java {JAVA_OPENS}{trust} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc'
     image = [IMAGE, command]
     if past_the_interpreter(tool):
         image = [
@@ -402,6 +407,7 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
         capture_output=True,
         text=True,
     )
+    container_ran(result)
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
@@ -409,6 +415,18 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
         # accepted row's log would report a rewrite of a line nothing compares.
         first_error(result.stderr or result.stdout) if result.returncode else "",
     )
+
+
+def container_ran(result):
+    """Refuse a row whose container never started, rather than measure docker's refusal.
+
+    `docker run` exits 125 when docker itself fails (an image it cannot pull, a disk with no room
+    for it, a bad flag), and its last line, `Run 'docker run --help'`, then became the row's answer
+    on both sides: V.12's replay of 16 Dec measured every R and python tool's reference that way,
+    and counted a match where the port's container failed alike. No tool exits 125.
+    """
+    if result.returncode == 125:
+        raise SystemExit(f"docker could not run the container:\n{(result.stderr or result.stdout)[-2000:]}")
 
 
 def read_output(out_dir, row_args=()):
@@ -461,8 +479,19 @@ def read_output(out_dir, row_args=()):
             # ones, and AlleleFrequencyQC's combined figure. The same list as r_plots_end_to_end.rs.
             note("r-exports-skipped")
             continue
+        if name.endswith((".vcf.gz", ".vcf.bgz")) and raw[:2] == b"\x1f\x8b":
+            # A block compressed VCF whose header holds the run's wall clock: its blocks cannot be
+            # compared, so the text is, with the date masked. One without a date stays binary.
+            text = gzip.decompress(raw).decode("utf-8", "replace")
+            if COMMAND_LINE_DATE.search(text) and note("start-time"):
+                digest = hashlib.sha256(without_start_time(text).encode()).hexdigest()
+                parts.append(f"{name}: BGZF TEXT sha256={digest} (command line date masked)")
+                continue
         if name.endswith(".png") and note("png-shape"):
             parts.append(f"{name}: {png_shape(raw)}")
+            continue
+        if name.endswith(".pdf") and raw[:5] == b"%PDF-" and note("pdf-shape"):
+            parts.append(f"{name}: {pdf_shape(raw)}")
             continue
         if name.endswith(".scorer.pkl"):
             # The masked length: the script's random digits are not always the same count.
@@ -484,10 +513,15 @@ def read_output(out_dir, row_args=()):
         if name == likelihood_matrix(row_args) and note("pairhmm-log10-ulp"):
             parts.append(f"{name}: {log10_ulp_rounded(raw.decode('utf-8'))}")
             continue
+        if name.endswith(".md5") and as_mq_md5(path, raw) is not None and note("as-mq-missing-element"):
+            parts.append(f"{name}: {as_mq_md5(path, raw)}")
+            continue
         judged = bgzf_content(path, raw)
         if judged is not None:
             parts.append(f"{name}: {judged}")
             continue
+        if as_mq_filled(raw) != raw and note("as-mq-missing-element"):
+            raw = as_mq_filled(raw)
         try:
             text = without_start_time(raw.decode("utf-8"))
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
@@ -495,6 +529,36 @@ def read_output(out_dir, row_args=()):
             digest = hashlib.sha256(raw).hexdigest()
             parts.append(f"{name}: BINARY sha256={digest} bytes={len(raw)}")
     return "\n".join(parts)
+
+
+AS_MQ = re.compile(rb"(?m)^((?:[^#\t\n][^\t\n]*\t)(?:[^\t\n]*\t){6}(?:[^\t\n]*;)?AS_MQ=)([0-9.,NaInfity-]*)(?=[;\t\n])")
+
+
+def as_mq_filled(raw):
+    """A VCF's bytes with `AS_MQ=57.52,` read as `AS_MQ=57.52,.`, anything else as it is.
+
+    GATK leaves the element of an allele without data empty; the port writes the `.` that VCF 4.5
+    section 1 asks for (decision 0056, 2026-12-09; `limits.json`'s `as-mq-missing-element`).
+    """
+    if not raw.startswith(b"##fileformat=VCF"):
+        return raw
+    return AS_MQ.sub(lambda m: m[1] + b",".join(e or b"." for e in m[2].split(b",")) if b"," in m[2] else m[0], raw)
+
+
+def as_mq_md5(path, raw):
+    """The `.md5` of a VCF whose `AS_MQ` was filled, as the digest of the filled text, or None.
+
+    None too when nothing was filled, or when it is not the digest of the file beside it: then it is
+    compared as written.
+    """
+    hashed = path.with_name(path.name[: -len(".md5")])
+    if not hashed.is_file():
+        return None
+    body = hashed.read_bytes()
+    filled = as_mq_filled(body)
+    if filled == body or raw[:32] != hashlib.md5(body).hexdigest().encode():
+        return None
+    return hashlib.md5(filled).hexdigest() + raw[32:].decode("utf-8", "replace")
 
 
 BGZF_MAGIC = b"\x1f\x8b\x08\x04"
@@ -553,8 +617,9 @@ def bgzf_content(path, raw):
             body = gzip.decompress(raw) if raw[:4] == BGZF_MAGIC else raw
             if indexed is None:
                 return f"INDEX CONTENT sha256={hashlib.sha256(body).hexdigest()} (inflated; indexes an input)"
-            starts = bgzf_block_starts(indexed.read_bytes())
-            text = resolved_index(extension, body, starts)
+            whole = indexed.read_bytes()
+            dates = command_line_dates(whole) if extension == ".tbi" else []
+            text = resolved_index(extension, body, bgzf_block_starts(whole), dates)
             return f"INDEX CONTENT sha256={hashlib.sha256(text.encode()).hexdigest()} (virtual offsets resolved)"
     if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
         # Streamed: a chr20 BAM inflates to 7.4 GB, which held whole swapped a 16 GiB runner for hours.
@@ -579,7 +644,18 @@ def bgzf_content(path, raw):
     return None
 
 
-def resolved_index(extension, body, starts):
+def command_line_dates(raw):
+    """Where each `##GATKCommandLine` date of a BGZF VCF ends in its text, and how long it is.
+
+    The date is the run's wall clock, one character wider from ten o'clock on, so every position
+    after it moves with it; `resolved_index` takes the date's own length out.
+    """
+    dates = [(m.end(2) - 1, m.end(2) - 1 - m.end(1)) for m in COMMAND_LINE_DATE.finditer(
+        gzip.decompress(raw).decode("latin-1"))]
+    return dates if dates and note("start-time") else []
+
+
+def resolved_index(extension, body, starts, dates=()):
     """An index's fields as text, each virtual offset replaced by its position in the indexed text."""
     at = 0
 
@@ -592,7 +668,10 @@ def resolved_index(extension, body, starts):
     def offset():
         pointer = take(8)
         address, within = pointer >> 16, pointer & 0xFFFF
-        return str(starts[address] + within) if address in starts else f"UNRESOLVED {pointer}"
+        if address not in starts:
+            return f"UNRESOLVED {pointer}"
+        position = starts[address] + within
+        return str(position - sum(length for end, length in dates if end <= position))
 
     if extension == ".sbi":
         # magic, file length (the compressed size: left out), md5, uuid, records, granularity.
@@ -797,6 +876,8 @@ def traversals_unordered(raw):
 
 
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)
+# `##GATKCommandLine=<...,Date="<now>">`, which every VCF written with its command line carries.
+COMMAND_LINE_DATE = re.compile(r'^(##GATKCommandLine=<.*?Date=")[^"]*(")', re.MULTILINE)
 # `MafOutputRenderer.writeHeader` stamps the header with `new Date()` through the pattern
 # `yyyymmdd'T'hhmmss`, which is the wall clock again (the `mm` is minutes, not the month).
 MAF_DATE = re.compile(r"^(##  Funcotator \S+ \| Date )\d{8}T\d{6}( \| )", re.MULTILINE)
@@ -878,6 +959,18 @@ def png_shape(raw):
         x, y, unit = int.from_bytes(raw[at + 4 : at + 8], "big"), int.from_bytes(raw[at + 8 : at + 12], "big"), raw[at + 12]
         density = f"{x}x{y} per {'metre' if unit == 1 else 'unit'}"
     return f"PNG {width}x{height}, {density}"
+
+
+def pdf_shape(raw):
+    """A PDF as its page count and page sizes, which is all of it a port can claim.
+
+    As for a PNG (#807), the port draws through its own plot scripts, so no stroke is comparable,
+    and R's `pdf()` dates every file; the page size is the tool's arguments to `pdf()`.
+    """
+    pages = re.findall(rb"/Type\s*/Page\b(?!s)", raw)
+    boxes = re.findall(rb"/MediaBox\s*\[([^\]]*)\]", raw)
+    sizes = sorted({b" ".join(box.split()).decode("latin-1") for box in boxes})
+    return f"PDF {len(pages)} page(s), MediaBox {' | '.join(sizes) or 'none'}"
 
 
 def scorer_masked(raw):
@@ -1145,14 +1238,16 @@ def histogram_columns_sorted(text):
 
 
 def without_start_time(text):
-    """A metrics file with the one line that is the wall clock taken out, and a MAF's too.
+    """A metrics file with its wall-clock line taken out, and a MAF's and a VCF header's dates.
 
     `CommandLineProgram.getMetricsFile` heads every metrics file with the command line and then
     `# Started on: <now>`, so two runs of the reference already differ there. The line is kept and
     its value replaced, which still measures that both sides write it, where, and that everything
     around it is the same; only the time of day is not compared.
     """
-    masked = MAF_DATE.sub(r"\g<1><date>\g<2>", STARTED_ON.sub("# Started on: <start time>", text))
+    masked = STARTED_ON.sub("# Started on: <start time>", text)
+    masked = COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", masked)
+    masked = MAF_DATE.sub(r"\g<1><date>\g<2>", masked)
     if masked != text:
         note("start-time")
     return masked
@@ -1215,7 +1310,7 @@ def error_line_masked(line, picard=False):
     return line
 
 
-def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()):
+def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
     """Run the port binary on the same row, IN THE CONTAINER, at the same paths.
 
     Not on the host, and the reason is the output itself: a Tribble index records the file it was
@@ -1238,7 +1333,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
     python = past_the_interpreter(tool) == "python"
     loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if python else ""
-    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}{loader}/work/port-binary/{binary.name} {tool} {cli}"
+    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{loader}/work/port-binary/{binary.name} {tool} {cli}"
     broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else IMAGE, command]
     if python:
         broad = [
@@ -1260,6 +1355,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
         capture_output=True,
         text=True,
     )
+    container_ran(result)
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
@@ -1296,8 +1392,27 @@ def with_stdout(text, stdout):
     """
     if not stdout:
         return text
-    printed = f"stdout: {stdout}"
+    printed = f"stdout: {match_types_sorted(stdout)}"
     return f"{text}\n{printed}" if text else printed
+
+
+MATCH_TYPES = {"EQUAL", "SIZE_UNEQUAL", "READ_MISMATCH", "DIFF_NUM_DUPES", "DIFFERENT_REPRESENTATIVE_READ"}
+
+
+def match_types_sorted(stdout):
+    """CompareDuplicatesSpark's summary with its MatchType lines in one order.
+
+    `Sets.newLinkedHashSet(Sets.newHashSet(MatchType.values()))` orders them by the enums' identity
+    hashes, so the reference prints them in a new order on every JVM; the counts are compared.
+    """
+    lines = stdout.split("\n")
+    for at, line in enumerate(lines):
+        block = lines[at + 1 : at + 1 + len(MATCH_TYPES)]
+        if line == "#" * 30 and {entry.split(": ")[0] for entry in block} == MATCH_TYPES:
+            if block != sorted(block):
+                note("match-type-order")
+            lines[at + 1 : at + 1 + len(MATCH_TYPES)] = sorted(block)
+    return "\n".join(lines)
 
 
 def outcome(code, text, error, keep_output=False):

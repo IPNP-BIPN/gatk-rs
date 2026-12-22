@@ -172,7 +172,7 @@ pub fn expanded(class_name: &str, parser: &Parser) -> String {
         }
     };
 
-    for definition in parser.definitions() {
+    for definition in parser.definitions_as_parsed() {
         if definition.has_been_set() && has_tag(&definition.value) {
             for (name, value) in tagged_pairs(definition) {
                 push(&mut line, &name, vec![value]);
@@ -191,7 +191,7 @@ pub fn expanded(class_name: &str, parser: &Parser) -> String {
             }
         }
     }
-    for definition in parser.definitions() {
+    for definition in parser.definitions_as_parsed() {
         if definition.has_been_set() {
             continue;
         }

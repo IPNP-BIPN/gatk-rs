@@ -1,4 +1,5 @@
-//! The files `bwa-mem4` loads an index from, written out of the image GATK's tools are given.
+//! The files `bwa-mem3` and `bwa-mem4` load an index from, written out of the image GATK's tools are
+//! given.
 //!
 //! Both hold the FM-index of the reference followed by its reverse complement, and differ in how. The
 //! image leaves the row of the whole text out of the transform, and has the place in the text of every
@@ -6,8 +7,8 @@
 //! nothing is to be sorted: the transform is copied, and the places between those of the image come
 //! from following it, a base back in the text at a time.
 //!
-//! These are the files `bwa-mem4 index` writes for the reference, less the `.0123`, which it does not
-//! load, and with the holes under their own letters.
+//! These are the files `bwa-mem4 index` writes for the reference, less the `.0123`, which neither
+//! loads, and with the holes under their own letters.
 
 use std::io::{BufWriter, Write};
 use std::path::Path;

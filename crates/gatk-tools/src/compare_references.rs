@@ -32,6 +32,7 @@
 //! `USE_DICT` refuses a dictionary with no `M5` and TRUSTS one that lies, which produces a table
 //! with a row per lie. `ALWAYS_RECALCULATE` ignores what the dictionary says.
 
+use gatk_engine::java_hash::{hash_map_order, string_hash_code};
 use std::collections::BTreeSet;
 
 /// `ReferenceSequenceTable.MISSING_ENTRY_DISPLAY_STRING`.
@@ -333,16 +334,9 @@ pub fn write_table(table: &Table) -> String {
 ///
 /// The names come out in the order the table met them, which is `tableBySequenceName`'s: a
 /// `LinkedHashMap`, so insertion order, and the insertion runs reference by reference and, inside
-/// one reference, in the dictionary's own order. What is under each name is a `HashSet<TableRow>`,
-/// and there this port stops short of the reference: `TableRow.hashCode` is `Objects.hash(md5)`,
-/// so the set's iteration order is a `java.util.HashSet`'s over a hash this repository has not
-/// measured. A name that reaches more than one row is therefore printed here in the TABLE's row
-/// order, which is the reference's answer only when the set holds one row.
-///
-/// That case is the whole of `--only-display-differing-sequences`, which prints exactly the names
-/// with more than one row, so the flag's `true` value is where the gap lives. It is declared
-/// rather than guessed: no row of this tool's covering array reaches it, because the corpus's two
-/// references share no sequence name.
+/// one reference, in the dictionary's own order. What is under each name is a `HashSet<TableRow>`
+/// filled reference by reference, and `TableRow.hashCode` is `Objects.hash(md5)`: a name with two
+/// MD5s prints them in that set's order, not the table's.
 pub fn write_by_sequence_name(
     table: &Table,
     references: &[Reference],
@@ -351,15 +345,25 @@ pub fn write_by_sequence_name(
     let mut out = String::from("*********************************************************\n");
     out.push_str("Name \tMD5 \tReference\n");
     for name in sequence_names(references) {
-        let rows: Vec<&Row> = table
+        let mut rows: Vec<(usize, &Row)> = table
             .rows
             .iter()
-            .filter(|row| {
-                row.cells
+            .filter_map(|row| {
+                let first = row
+                    .cells
                     .iter()
-                    .any(|cell| cell.as_deref() == Some(name.as_str()))
+                    .position(|cell| cell.as_deref() == Some(name.as_str()))?;
+                Some((first, row))
             })
             .collect();
+        rows.sort_by_key(|(first, _)| *first);
+        let hashed: Vec<(&Row, i32)> = rows
+            .iter()
+            .map(|(_, row)| (*row, 31i32.wrapping_add(string_hash_code(&row.md5))))
+            .collect();
+        // Refused only past eight of one name's MD5s in one bucket of 64 or more.
+        let rows = hash_map_order(&hashed)
+            .unwrap_or_else(|_| hashed.iter().map(|(row, _)| *row).collect());
         if only_differing && rows.len() <= 1 {
             continue;
         }
@@ -445,16 +449,16 @@ pub fn sequence_names(references: &[Reference]) -> Vec<String> {
     names
 }
 
-/// `ReferenceUtils.calculateMD5`: every base upper-cased, and the digest printed as a
+/// `ReferenceUtils.calculateMD5` of a sequence read in `pieces`: every base upper-cased, and the digest printed as a
 /// `BigInteger` left-padded to thirty-two characters rather than as fixed-width hex.
 ///
 /// The two agree on every digest whose leading bytes are non-zero and differ on the rest, which is
 /// why the padding is written out rather than left to a formatter.
-pub fn calculate_md5(bases: &[u8]) -> String {
+pub fn calculate_md5<E>(pieces: impl Iterator<Item = Result<Vec<u8>, E>>) -> Result<String, E> {
     use md5::Digest;
     let mut digest = md5::Md5::new();
-    for base in bases {
-        digest.update([base.to_ascii_uppercase()]);
+    for piece in pieces {
+        digest.update(piece?.to_ascii_uppercase());
     }
     let bytes = digest.finalize();
     let hash = bytes
@@ -462,5 +466,5 @@ pub fn calculate_md5(bases: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let trimmed = hash.trim_start_matches('0');
-    format!("{:0>32}", trimmed)
+    Ok(format!("{:0>32}", trimmed))
 }

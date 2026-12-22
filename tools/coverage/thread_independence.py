@@ -4,8 +4,8 @@ N, which must be the same bytes (#72, #1467).
 
 A parallel path that is only concordant is not a claim this programme makes. This takes rows of each
 Spark tool's covering array and runs the port twice on each, with `RAYON_NUM_THREADS=1` and
-`RAYON_NUM_THREADS=N`, which governs bwa-mem4's pool and, through `bwa_threads`, the `-t` it is
-given. What is compared is the exit code, stdout and the sha256 of every file written.
+`RAYON_NUM_THREADS=N`, which governs, through `bwa_threads`, how many threads bwa-mem3's batch is
+split over. What is compared is the exit code, stdout and the sha256 of every file written.
 
 A tool with a parallel path runs every row of its array; the others, which spawn no thread to vary,
 run a sample, so that a thread added later cannot arrive unobserved.

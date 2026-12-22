@@ -32,7 +32,7 @@ const MAX_CATASTROPHIC_ERRORS_FOR_READ_CAP: f64 = 2.0;
 /// `ALIGNMENT_UNCERTAINTY`.
 const ALIGNMENT_UNCERTAINTY: i32 = 4;
 /// `FlowBasedRead.MINIMAL_READ_LENGTH`.
-pub const MINIMAL_READ_LENGTH: i32 = 10;
+const MINIMAL_READ_LENGTH: i32 = 10;
 
 /// `FlowBasedAlignmentArgumentCollection`: the matrix's arguments and the engine's own.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +68,8 @@ pub struct FlowLikelihoodEngine {
     pub expected_error_rate_per_base: f64,
     pub dynamic_disqualification: bool,
     pub read_disqualification_scale: f64,
+    /// `filterPoorly`.
+    pub filter_poorly_modeled: bool,
 }
 
 /// Why the engine stopped: the reference's exception, or a layout the port does not read.
@@ -116,8 +118,8 @@ struct ScoredHaplotype {
 }
 
 impl FlowLikelihoodEngine {
-    /// `computeReadLikelihoods(haplotypes, header, samples, perSampleReadList, true)`, normalized
-    /// and filtered.
+    /// `computeReadLikelihoods(haplotypes, header, samples, perSampleReadList, filterPoorly)`,
+    /// normalized and filtered.
     pub fn compute_read_likelihoods(
         &self,
         haplotypes: &[Haplotype],
@@ -125,7 +127,23 @@ impl FlowLikelihoodEngine {
         samples: &[String],
         reads: &[Vec<BamRecord>],
     ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, FlowEngineError> {
-        let mut result = self.unfiltered_read_likelihoods(haplotypes, header, samples, reads)?;
+        let mut values = Vec::with_capacity(samples.len());
+        for sample_reads in reads {
+            values.push(self.sample_matrix(haplotypes, header, sample_reads)?);
+        }
+        let mut result = AlleleLikelihoods::new(
+            SampleList::new(samples),
+            AlleleList::new(haplotypes),
+            reads.to_vec(),
+            values,
+        )
+        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        result
+            .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
+            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        if !self.filter_poorly_modeled {
+            return Ok(result);
+        }
         let expected = self.expected_error_rate_per_base;
         let filling = self.arguments.flow.filling_value;
         let dynamic = self.dynamic_disqualification;
@@ -147,31 +165,6 @@ impl FlowLikelihoodEngine {
                     fixed(true)
                 }
             })
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
-        Ok(result)
-    }
-
-    /// `computeReadLikelihoods` with `filterPoorly` false: normalized, every read kept.
-    pub fn unfiltered_read_likelihoods(
-        &self,
-        haplotypes: &[Haplotype],
-        header: &SamHeader,
-        samples: &[String],
-        reads: &[Vec<BamRecord>],
-    ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, FlowEngineError> {
-        let mut values = Vec::with_capacity(samples.len());
-        for sample_reads in reads {
-            values.push(self.sample_matrix(haplotypes, header, sample_reads)?);
-        }
-        let mut result = AlleleLikelihoods::new(
-            SampleList::new(samples),
-            AlleleList::new(haplotypes),
-            reads.to_vec(),
-            values,
-        )
-        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
-        result
-            .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
             .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
         Ok(result)
     }
@@ -423,6 +416,32 @@ impl ReadLikelihoodEngine {
         }
     }
 
+    /// [`Self::compute_read_likelihoods`], keeping the reads it is given where the engine can.
+    pub fn compute_read_likelihoods_owned(
+        &self,
+        haplotypes: &[Haplotype],
+        header: &SamHeader,
+        samples: &[String],
+        reads: Vec<Vec<BamRecord>>,
+    ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, String> {
+        match self {
+            ReadLikelihoodEngine::PairHmm(engine) => engine
+                .compute_read_likelihoods_owned(haplotypes, samples, reads)
+                .map_err(|e| format!("{e:?}")),
+            _ => self.compute_read_likelihoods(haplotypes, header, samples, &reads),
+        }
+    }
+
+    /// The engine called with `filterPoorly` off, which the PairHMM does not heed.
+    pub fn keeping_poorly_modeled_reads(mut self) -> Self {
+        match &mut self {
+            ReadLikelihoodEngine::PairHmm(_) => {}
+            ReadLikelihoodEngine::FlowBased(engine) => engine.filter_poorly_modeled = false,
+            ReadLikelihoodEngine::FlowBasedHmm(engine) => engine.filter_poorly_modeled = false,
+        }
+        self
+    }
+
     /// Whether it is the `FlowBased` engine, which Mutect2's reference model asks.
     pub fn is_flow_based(&self) -> bool {
         matches!(self, ReadLikelihoodEngine::FlowBased(_))
@@ -442,6 +461,7 @@ impl ReadLikelihoodEngine {
                 expected_error_rate_per_base: likelihoods.expected_error_rate_per_base,
                 dynamic_disqualification: likelihoods.dynamic_disqualification,
                 read_disqualification_scale: likelihoods.read_disqualification_scale,
+                filter_poorly_modeled: true,
             };
             engine.check().map_err(|e| match e {
                 FlowEngineError::Thrown(class, message) => (class.to_string(), message),
@@ -456,6 +476,7 @@ impl ReadLikelihoodEngine {
                 expected_error_rate_per_base: likelihoods.expected_error_rate_per_base,
                 dynamic_disqualification: likelihoods.dynamic_disqualification,
                 read_disqualification_scale: likelihoods.read_disqualification_scale,
+                filter_poorly_modeled: true,
             }));
         }
         gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine::new(likelihoods.clone())
@@ -485,6 +506,8 @@ pub struct FlowHmmEngine {
     pub expected_error_rate_per_base: f64,
     pub dynamic_disqualification: bool,
     pub read_disqualification_scale: f64,
+    /// `filterPoorly`.
+    pub filter_poorly_modeled: bool,
 }
 
 /// `FlowBasedPairHMM.FLOW_SIZE`.
@@ -528,6 +551,9 @@ impl FlowHmmEngine {
         result
             .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
             .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        if !self.filter_poorly_modeled {
+            return Ok(result);
+        }
         let expected = self.expected_error_rate_per_base;
         let dynamic = self.dynamic_disqualification;
         let scale = self.read_disqualification_scale;

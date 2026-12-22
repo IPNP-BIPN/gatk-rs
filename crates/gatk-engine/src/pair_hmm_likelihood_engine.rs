@@ -31,10 +31,10 @@ use htsjdk_bam::record::BamRecord;
 
 use crate::allele_likelihoods::{AlleleLikelihoods, LikelihoodsError};
 use crate::allele_list::{AlleleList, SampleList};
-use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
+use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
 use crate::haplotype::Haplotype;
-use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotype_log10, HmmRead};
+use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotypes_log10, HmmRead};
 use crate::read_utils::{base_deletion_qualities, base_insertion_qualities};
 use crate::tsv_table::java_double_to_string;
 
@@ -209,9 +209,9 @@ impl PairHmmLikelihoodEngine {
             let maybe_unclipped = if self.arguments.modify_soft_clipped_bases {
                 read
             } else {
-                clipped = hard_clip_soft_clipped_bases(read, None, 0)
+                clipped = hard_clip_soft_clipped_bases_cow(read, None, 0)
                     .map_err(LikelihoodEngineError::Clip)?;
-                &clipped
+                &*clipped
             };
             let bases = maybe_unclipped.read_bases.clone();
             let mut qualities = maybe_unclipped.base_qualities.clone();
@@ -240,12 +240,11 @@ impl PairHmmLikelihoodEngine {
         if self.arguments.pcr_error_model == PcrErrorModel::None {
             return;
         }
-        for i in 1..bases.len() {
-            let (_, repeat_length) = find_tandem_repeat_units(bases, i - 1);
+        for_each_tandem_repeat_length(bases, |offset, repeat_length| {
             let cap = self.pcr_indel_error_model_cache[repeat_length as usize];
-            insertion[i - 1] = insertion[i - 1].min(cap);
-            deletion[i - 1] = deletion[i - 1].min(cap);
-        }
+            insertion[offset] = insertion[offset].min(cap);
+            deletion[offset] = deletion[offset].min(cap);
+        });
     }
 
     /// `capMinimumReadQualities`; `setToFixedValueIfTooLow` compares signed bytes.
@@ -281,6 +280,17 @@ impl PairHmmLikelihoodEngine {
         samples: &[String],
         reads: &[Vec<BamRecord>],
     ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, LikelihoodEngineError> {
+        self.compute_read_likelihoods_owned(haplotypes, samples, reads.to_vec())
+    }
+
+    /// [`Self::compute_read_likelihoods`], the result keeping the reads it is given rather than
+    /// copies of them.
+    pub fn compute_read_likelihoods_owned(
+        &self,
+        haplotypes: &[Haplotype],
+        samples: &[String],
+        reads: Vec<Vec<BamRecord>>,
+    ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, LikelihoodEngineError> {
         // `initializePairHMM`: refused for haplotypes with no bases, before any read is looked at.
         let haplotype_max_length = haplotypes
             .iter()
@@ -296,7 +306,7 @@ impl PairHmmLikelihoodEngine {
         // The length of each read's `HMMQuals`, which the fixed threshold reads, and the qualities,
         // which the dynamic one reads.
         let mut hmm_qualities: Vec<Vec<Vec<u8>>> = Vec::with_capacity(samples.len());
-        for sample_reads in reads {
+        for sample_reads in &reads {
             let processed = self.modify_read_qualities(sample_reads)?;
             Self::print_processed(&processed, sample_reads, None);
             let mut sample_values = vec![vec![0.0; processed.len()]; haplotypes.len()];
@@ -351,13 +361,15 @@ impl PairHmmLikelihoodEngine {
                 {
                     values[..hmm_reads.len()].copy_from_slice(answers);
                 }
-            } else {
-                for (a, haplotype) in haplotype_bases.iter().enumerate() {
-                    reads_likelihoods_given_haplotype_log10(
-                        haplotype,
-                        &hmm_reads,
-                        &mut sample_values[a][..hmm_reads.len()],
-                    );
+            } else if !hmm_reads.is_empty() {
+                // Every haplotype against the reads, each resuming from the columns of the earlier
+                // haplotype it shares the longest prefix with: the same bits as one pair at a time.
+                let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
+                let mut flat = vec![0.0; views.len() * hmm_reads.len()];
+                reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat);
+                for (values, answers) in sample_values.iter_mut().zip(flat.chunks(hmm_reads.len()))
+                {
+                    values[..hmm_reads.len()].copy_from_slice(answers);
                 }
             }
             // The checks and the results file in the reference's order: read by read.
@@ -398,7 +410,7 @@ impl PairHmmLikelihoodEngine {
         let mut result = AlleleLikelihoods::new(
             SampleList::new(samples),
             AlleleList::new(haplotypes),
-            reads.to_vec(),
+            reads,
             values,
         )
         .map_err(LikelihoodEngineError::Likelihoods)?;
@@ -545,33 +557,63 @@ impl PairHmmLikelihoodEngine {
             let processed = self.modify_read_qualities(sample_reads)?;
             Self::print_processed(&processed, sample_reads, Some(overlap_range));
             let mut sample_values = vec![vec![0.0; processed.len()]; haplotypes.len()];
-            for (r, read) in processed.iter().enumerate() {
-                let (insertion, deletion, gap_continuation) = self.impute(read)?;
-                // `UNCLIPPED_ORIGINAL_SPAN_ATTR`: the original read's unclipped span.
-                let original = &sample_reads[r];
-                let span = (
-                    crate::read_utils::unclipped_start(original),
-                    crate::read_utils::unclipped_end(original),
+            // Each haplotype against its reads at once; what is refused is reported below, in the
+            // reference's order, read by read.
+            let mut imputed = Vec::with_capacity(processed.len());
+            let mut refused = None;
+            for read in &processed {
+                match self.impute(read) {
+                    Ok(penalties) => imputed.push(penalties),
+                    Err(error) => {
+                        refused = Some(error);
+                        break;
+                    }
+                }
+            }
+            let hmm_reads: Vec<HmmRead<'_>> = (processed.iter().zip(&imputed))
+                .map(|(read, (insertion, deletion, gap_continuation))| HmmRead {
+                    bases: &read.bases,
+                    quals: &read.qualities,
+                    insertion_quals: insertion,
+                    deletion_quals: deletion,
+                    gap_continuation,
+                })
+                .collect();
+            // `UNCLIPPED_ORIGINAL_SPAN_ATTR`: the original read's unclipped span.
+            let spans: Vec<(i32, i32)> = (sample_reads.iter())
+                .map(|original| {
+                    (
+                        crate::read_utils::unclipped_start(original),
+                        crate::read_utils::unclipped_end(original),
+                    )
+                })
+                .collect();
+            let mut answers = Vec::with_capacity(haplotypes.len());
+            for (haplotype, pd) in haplotype_bases.iter().zip(&pd) {
+                let extent = &pd.determined_extent;
+                let margin = overlap_range + 1;
+                let near: Vec<usize> = (0..hmm_reads.len())
+                    .filter(|&r| {
+                        let span = spans[r];
+                        overlap_range < 0
+                            || (extent.start <= span.1 + margin && span.0 - margin <= extent.end)
+                    })
+                    .collect();
+                let scored = crate::pd_pair_hmm::pd_reads_likelihoods_given_haplotype_log10(
+                    haplotype,
+                    &pd.alternate_bases,
+                    &near.iter().map(|&r| hmm_reads[r]).collect::<Vec<_>>(),
                 );
+                let mut row = vec![Ok(f64::NEG_INFINITY); hmm_reads.len()];
+                for (r, answer) in near.into_iter().zip(scored) {
+                    row[r] = answer;
+                }
+                answers.push(row);
+            }
+            for (r, read) in hmm_reads.iter().enumerate() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
-                    let extent = &pd[a].determined_extent;
-                    let margin = overlap_range + 1;
-                    let likelihood = if overlap_range < 0
-                        || (extent.start <= span.1 + margin && span.0 - margin <= extent.end)
-                    {
-                        crate::pd_pair_hmm::pd_read_likelihood_given_haplotype_log10(
-                            haplotype,
-                            &pd[a].alternate_bases,
-                            &read.bases,
-                            &read.qualities,
-                            &insertion,
-                            &deletion,
-                            &gap_continuation,
-                        )
-                        .map_err(LikelihoodEngineError::Thrown)?
-                    } else {
-                        f64::NEG_INFINITY
-                    };
+                    let likelihood = std::mem::replace(&mut answers[a][r], Ok(0.0))
+                        .map_err(LikelihoodEngineError::Thrown)?;
                     sample_values[a][r] = likelihood;
                     if let Some(text) = results.as_deref_mut() {
                         let fastq =
@@ -585,15 +627,18 @@ impl PairHmmLikelihoodEngine {
                             "\n{}\t[{}]\t{}\t{}\t{}\t{}\t{}\t{}",
                             String::from_utf8_lossy(haplotype),
                             flags.join(", "),
-                            String::from_utf8_lossy(&read.bases),
-                            fastq(&read.qualities),
-                            fastq(&insertion),
-                            fastq(&deletion),
-                            fastq(&gap_continuation),
+                            String::from_utf8_lossy(read.bases),
+                            fastq(read.quals),
+                            fastq(read.insertion_quals),
+                            fastq(read.deletion_quals),
+                            fastq(read.gap_continuation),
                             java_scientific(likelihood),
                         ));
                     }
                 }
+            }
+            if let Some(error) = refused {
+                return Err(error);
             }
             hmm_qualities.push(processed.into_iter().map(|p| p.qualities).collect());
             values.push(sample_values);
@@ -710,33 +755,32 @@ fn find_number_of_repetitions(
 
 /// `ReadLikelihoodCalculationEngine.findTandemRepeatUnits(readBases, offset)`: the repeat unit
 /// around `offset` and its length in units, capped at `MAX_REPEAT_LENGTH`.
-pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
-    let mut max_bw = 0;
-    let mut best_bw_unit = vec![bases[offset]];
-    for str_len in 1..=MAX_STR_UNIT_LENGTH {
-        if offset + 1 < str_len {
-            break;
-        }
-        let unit = &bases[offset + 1 - str_len..offset + 1];
-        max_bw = find_number_of_repetitions(unit, &bases[..offset + 1], false);
-        if max_bw > 1 {
-            best_bw_unit = unit.to_vec();
+pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (&[u8], i32) {
+    // A unit found twice has its first (or last) base again one unit away, which settles most
+    // lengths without comparing units.
+    let (before, after) = bases.split_at(offset + 1);
+    let mut max_bw = 1;
+    let mut best_bw_unit = &before[offset..];
+    for str_len in 1..=MAX_STR_UNIT_LENGTH.min(before.len() / 2) {
+        let unit = &before[before.len() - str_len..];
+        if before[offset] == before[offset - str_len]
+            && *unit == before[before.len() - 2 * str_len..before.len() - str_len]
+        {
+            max_bw = find_number_of_repetitions(unit, before, false);
+            best_bw_unit = unit;
             break;
         }
     }
-    let mut best_unit = best_bw_unit.clone();
+    let mut best_unit = best_bw_unit;
     let mut max_rl = max_bw;
-    if offset < bases.len() - 1 {
-        let mut best_fw_unit = vec![bases[offset + 1]];
-        let mut max_fw = 0;
-        for str_len in 1..=MAX_STR_UNIT_LENGTH {
-            if offset + str_len + 1 > bases.len() {
-                break;
-            }
-            let unit = &bases[offset + 1..offset + str_len + 1];
-            max_fw = find_number_of_repetitions(unit, &bases[offset + 1..], true);
-            if max_fw > 1 {
-                best_fw_unit = unit.to_vec();
+    if !after.is_empty() {
+        let mut best_fw_unit = &after[..1];
+        let mut max_fw = 1;
+        for str_len in 1..=MAX_STR_UNIT_LENGTH.min(after.len() / 2) {
+            let unit = &after[..str_len];
+            if after[0] == after[str_len] && *unit == after[str_len..2 * str_len] {
+                max_fw = find_number_of_repetitions(unit, after, true);
+                best_fw_unit = unit;
                 break;
             }
         }
@@ -745,10 +789,94 @@ pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
         } else {
             // The backward unit may still be part of the forward one: `TTCTT(C) CCC` at (C) is
             // `(TTC)2` backwards and `(C)3` forwards, and is `(C)4`.
-            let backwards = find_number_of_repetitions(&best_fw_unit, &bases[..offset + 1], false);
+            let backwards = find_number_of_repetitions(best_fw_unit, before, false);
             max_rl = max_fw + backwards;
         }
         best_unit = best_fw_unit;
     }
     (best_unit, max_rl.min(MAX_REPEAT_LENGTH))
+}
+
+/// The length [`find_tandem_repeat_units`] gives at every offset but the last, from the last back.
+///
+/// Where a base follows, the unit is the one of the bases after the offset, and its length is how
+/// often it comes there and, going back, before. A unit of `n` bases comes twice where `n` bases in
+/// a row equal the one `n` further on, and `k + 1` times where `k * n` do. Those runs are carried
+/// from base to base for every `n` at once, instead of comparing units at each offset.
+fn for_each_tandem_repeat_length(bases: &[u8], mut each: impl FnMut(usize, i32)) {
+    // `runs[n - 1]`: the bases from `at` on that equal the one `n` further on. At 255 a run is past
+    // `MAX_REPEAT_LENGTH` units of any length.
+    let mut runs = [0u8; MAX_STR_UNIT_LENGTH];
+    for at in (1..bases.len()).rev() {
+        let base = bases[at];
+        // Past the last base there is none equal.
+        let mut further = [!base; MAX_STR_UNIT_LENGTH];
+        match bases.get(at + 1..=at + MAX_STR_UNIT_LENGTH) {
+            Some(next) => further.copy_from_slice(next),
+            None => further[..bases.len() - at - 1].copy_from_slice(&bases[at + 1..]),
+        }
+        let mut twice = [0u8; MAX_STR_UNIT_LENGTH];
+        for n in 0..MAX_STR_UNIT_LENGTH {
+            runs[n] = if further[n] == base {
+                runs[n].saturating_add(1)
+            } else {
+                0
+            };
+            twice[n] = u8::from(runs[n] > n as u8);
+        }
+        // The shortest unit that comes twice, or the base alone.
+        let shortest = u64::from_le_bytes(twice).trailing_zeros() as usize / 8;
+        let (unit, forwards) = match runs.get(shortest) {
+            Some(run) => (shortest + 1, 1 + usize::from(*run) / (shortest + 1)),
+            None => (1, 1),
+        };
+        let offset = at - 1;
+        let backwards = if bases[offset] == bases[offset + unit] {
+            find_number_of_repetitions(&bases[at..at + unit], &bases[..at], false)
+        } else {
+            0
+        };
+        each(offset, (forwards as i32 + backwards).min(MAX_REPEAT_LENGTH));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_offset_has_the_repeat_length_found_there() {
+        let mut state = 1u32;
+        let mut draw = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % below
+        };
+        let mut longest = 0;
+        for length in 0..600 {
+            // Repeats of drawn units, the odd base wrong, in an alphabet of one to four letters.
+            let letters = 1 + draw(4);
+            let mut bases = Vec::new();
+            while bases.len() < length {
+                let unit: Vec<u8> = (0..1 + draw(10))
+                    .map(|_| b"ACGT"[draw(letters) as usize])
+                    .collect();
+                for _ in 0..1 + draw(30) {
+                    bases.extend(&unit);
+                }
+                if draw(3) == 0 {
+                    bases.push(b'N');
+                }
+            }
+            bases.truncate(length);
+            let mut offsets = (0..length.saturating_sub(1)).rev();
+            for_each_tandem_repeat_length(&bases, |offset, found| {
+                assert_eq!(Some(offset), offsets.next());
+                let expected = find_tandem_repeat_units(&bases, offset).1;
+                assert_eq!(found, expected, "{offset} of {bases:?}");
+                longest = longest.max(found);
+            });
+            assert_eq!(offsets.next(), None);
+        }
+        assert_eq!(longest, MAX_REPEAT_LENGTH);
+    }
 }

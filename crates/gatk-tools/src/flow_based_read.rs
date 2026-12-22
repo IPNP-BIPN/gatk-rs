@@ -185,6 +185,16 @@ pub fn read_group_info(
     }
 }
 
+/// `FlowBasedReadUtils.isFlowPlatform`: flow tags, and a read group of a flow platform. The Ultima
+/// group with no flow order, which GATK refuses here, is [`read_group_info`]'s refusal.
+pub fn is_flow_platform(read: &BamRecord, header: &SamHeader) -> bool {
+    has_flow_tags(read)
+        && gatk_engine::read_group::resolve(read, header)
+            .and_then(|group| group.attributes.get("PL"))
+            .and_then(platform)
+            .is_some()
+}
+
 /// `FlowBasedReadUtils.hasFlowTags`.
 pub fn has_flow_tags(read: &BamRecord) -> bool {
     [FLOW_MATRIX_TAG, OLD_TAG_KR, OLD_TAG_TI]

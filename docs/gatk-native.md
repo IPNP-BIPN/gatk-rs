@@ -31,7 +31,7 @@ Identical means the same bytes once decompressed.
 
 ## Known limits
 
-- **BWA-MEM index.** `bwa-mem4` loads its index from files, so the library writes the image's FM-index out as those files, once per JVM and image, in a temporary directory: about 1.6 bytes a base of both strands.
+- **BWA-MEM index.** `bwa-mem3` loads its index from files, so the library writes the image's FM-index out as those files when it opens the image, in a temporary directory: about 1.6 bytes a base of both strands.
 - **BWA-MEM options.** `mem_opt_t` fields that `bwa mem` cannot express are refused with an exception, not ignored: `XA_drop_ratio`, `mask_level_redun` and `max_ins`.
 - **fermi-lite options.** Only the defaults and the "clean" flag are supported.
 - **Deflater on a Spark cluster.** GATK sets the deflater only on the driver. This is true of GKL as well: on a cluster, executors use the JDK deflater.

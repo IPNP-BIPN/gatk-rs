@@ -22,6 +22,7 @@
 
 use crate::sv_cluster::{CallRecord, Linkage, LinkageResult};
 use crate::sv_stratify::SvType;
+use htsjdk_vcf::allele::Allele;
 
 /// `GenotypeConcordanceStates.TruthState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,6 +596,10 @@ pub struct Genotype {
     pub sample: String,
     pub alleles: Vec<Option<i32>>,
     pub copy_number: Option<i32>,
+    /// `getCopyState`: `CN`, or `RD_CN`, or -1.
+    pub copy_state: i32,
+    /// `ECN`, or -1.
+    pub expected_copy_number: i32,
 }
 
 impl Genotype {
@@ -624,13 +629,15 @@ impl Genotype {
             && self.alleles.windows(2).any(|pair| pair[0] != pair[1])
     }
 
-    /// `Genotype.sameGenotype`, which compares the allele multiset.
-    pub fn same_genotype(&self, other: &Genotype) -> bool {
-        if self.alleles == other.alleles {
-            return true;
-        }
+    /// `Genotype.sameGenotype`, which compares the allele multiset, the other's alleles read
+    /// through [`alleles_within`].
+    fn same_genotype(&self, other: &Genotype, within: &[i32]) -> bool {
         let mut mine: Vec<Option<i32>> = self.alleles.clone();
-        let mut theirs: Vec<Option<i32>> = other.alleles.clone();
+        let mut theirs: Vec<Option<i32>> = other
+            .alleles
+            .iter()
+            .map(|allele| allele.map(|index| within[index as usize]))
+            .collect();
         mine.sort();
         theirs.sort();
         mine == theirs
@@ -686,15 +693,22 @@ pub struct AlleleCounts {
 /// `SVAlleleCounter`: AN counts every CALLED allele, reference ones included, and AF is NaN when
 /// there are none.
 pub fn count_alleles(alternate_count: usize, genotypes: &[Genotype]) -> AlleleCounts {
+    count_called(
+        alternate_count,
+        genotypes
+            .iter()
+            .flat_map(|genotype| genotype.alleles.iter().flatten().copied()),
+    )
+}
+
+fn count_called(alternate_count: usize, called: impl Iterator<Item = i32>) -> AlleleCounts {
     let mut number = 0;
     let mut count = vec![0; alternate_count];
-    for genotype in genotypes {
-        for allele in genotype.alleles.iter().flatten() {
-            number += 1;
-            // Allele 0 is the reference, and alternate `n` is index `n - 1` of the count array.
-            if *allele > 0 && (*allele as usize) <= alternate_count {
-                count[*allele as usize - 1] += 1;
-            }
+    for allele in called {
+        number += 1;
+        // Allele 0 is the reference, and alternate `n` is index `n - 1` of the count array.
+        if allele > 0 && (allele as usize) <= alternate_count {
+            count[allele as usize - 1] += 1;
         }
     }
     let frequency = if number == 0 {
@@ -717,6 +731,8 @@ pub fn count_alleles(alternate_count: usize, genotypes: &[Genotype]) -> AlleleCo
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
     pub call: CallRecord,
+    /// What the genotypes' indices name, the reference first.
+    pub alleles: Vec<Allele>,
     pub genotypes: Vec<Genotype>,
     /// The counts the VCF already carried, if it carried all three.
     pub allele_counts: Option<AlleleCounts>,
@@ -747,13 +763,43 @@ impl Record {
 /// `(aType == CNV || bType != CNV) && aType != bType`, only refuses the pair when the CNV is the
 /// EVAL record: with a non-CNV eval and a CNV truth both halves of the disjunction are false, and
 /// the pair falls through to the base linkage. The asymmetry is the behaviour, not the comment.
-pub fn are_clusterable(linkage: &Linkage, eval: &CallRecord, truth: &CallRecord) -> LinkageResult {
-    if (eval.sv_type == SvType::Cnv || truth.sv_type != SvType::Cnv)
-        && eval.sv_type != truth.sv_type
-    {
+pub fn are_clusterable(linkage: &Linkage, eval: &Record, truth: &Record) -> LinkageResult {
+    let (a, b) = (&eval.call, &truth.call);
+    if (eval.is_cnv() || !truth.is_cnv()) && a.sv_type != b.sv_type {
         return LinkageResult::default();
     }
-    linkage.linkage(eval, truth)
+    if !eval.is_cnv() && !truth.is_cnv() {
+        return linkage.linkage(a, b);
+    }
+    let threshold = linkage
+        .parameters_for(a, b)
+        .map_or(0.0, |parameters| parameters.sample_overlap);
+    let mut result = linkage.without_samples().linkage(a, b);
+    result.result = result.result
+        && (threshold <= 0.0
+            || copy_state_overlap(eval, truth).is_none_or(|overlap| overlap >= threshold));
+    result
+}
+
+/// `computeSampleOverlap` when either side is a CNV: the samples of both whose copy states match,
+/// a sample one side lacks being at the copy number the other expects.
+fn copy_state_overlap(a: &Record, b: &Record) -> Option<f64> {
+    let matched = |genotype: &Genotype, other: Option<&Genotype>| {
+        genotype.copy_state == other.map_or(genotype.expected_copy_number, |g| g.copy_state)
+    };
+    let of_b_alone: Vec<&Genotype> = b
+        .genotypes
+        .iter()
+        .filter(|genotype| a.genotype(&genotype.sample).is_none())
+        .collect();
+    let samples = a.genotypes.len() + of_b_alone.len();
+    let matches = a
+        .genotypes
+        .iter()
+        .filter(|genotype| matched(genotype, b.genotype(&genotype.sample)))
+        .count()
+        + of_b_alone.iter().filter(|g| matched(g, None)).count();
+    (samples > 0).then(|| matches as f64 / samples as f64)
 }
 
 /// `totalDistance`: the sum of both ends.
@@ -768,12 +814,28 @@ pub fn min_distance(a: &CallRecord, b: &CallRecord) -> i32 {
         .min((a.position_b - b.position_b).abs())
 }
 
+/// Where each of the truth's alleles stands among the eval record's. The two are compared as
+/// alleles and not as indices: `<INS>` against `<INS:ME:ALU>`, or two reference bases, are not the
+/// same one, and an allele the eval record lacks is numbered past its own.
+fn alleles_within(eval: &Record, truth: &Record) -> Vec<i32> {
+    truth
+        .alleles
+        .iter()
+        .enumerate()
+        .map(|(index, allele)| {
+            let found = eval.alleles.iter().position(|own| own == allele);
+            found.unwrap_or(eval.alleles.len() + index) as i32
+        })
+        .collect()
+}
+
 /// `genotypeDistance`: the NEGATIVE number of matching genotypes, so more matches sorts first.
 pub fn genotype_distance(a: &Record, b: &Record) -> i32 {
+    let within = alleles_within(a, b);
     let mut matches = 0;
     for (at, genotype) in a.genotypes.iter().enumerate() {
         if let Some(other) = b.genotype_near(at, &genotype.sample) {
-            if genotype.same_genotype(other) {
+            if genotype.same_genotype(other, &within) {
                 matches += 1;
             }
         }
@@ -802,13 +864,7 @@ pub fn closest<'a, K>(
 ) -> Option<(K, LinkageResult)> {
     candidates
         .into_iter()
-        .map(|(key, truth)| {
-            (
-                key,
-                truth,
-                are_clusterable(linkage, &eval.call, &truth.call),
-            )
-        })
+        .map(|(key, truth)| (key, truth, are_clusterable(linkage, eval, truth)))
         .filter(|(_, _, result)| result.result)
         .min_by(|left, right| closer(eval, left.1, right.1))
         .map(|(key, _, result)| (key, result))
@@ -917,7 +973,14 @@ pub fn annotate(
             Some(existing) => existing.clone(),
             // Absent: recounted over the TRUTH genotypes but against the EVAL record's alternate
             // alleles, which is the eval record's arity rather than the truth record's.
-            None => count_alleles(alternate_count, &record.genotypes),
+            None => {
+                let within = alleles_within(eval, record);
+                let called = record
+                    .genotypes
+                    .iter()
+                    .flat_map(|g| g.alleles.iter().flatten());
+                count_called(alternate_count, called.map(|index| within[*index as usize]))
+            }
         });
         (own, theirs)
     };
@@ -1078,7 +1141,7 @@ impl Finder {
             self.truth.insert(id, reach);
             for (eval_id, active) in &mut self.active.entries {
                 let eval = &items[eval_id];
-                let result = are_clusterable(&self.linkage, &eval.call, &item.call);
+                let result = are_clusterable(&self.linkage, eval, item);
                 if result.result {
                     // `update`: the new one only when it is strictly closer.
                     let replaces = active

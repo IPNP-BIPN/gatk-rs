@@ -33,13 +33,14 @@
 //! reference's answer on such a machine. What the script does not get is the temporary name of
 //! its own file, so the pickle holds zeros where the reference's holds a random number.
 //!
-//! The gCNV tools hand gcnvkernel GATK's own five scripts (`src/python/`, verbatim), as the
-//! reference does: `runners_gcnv.rs` is `DetermineGermlineContigPloidy`'s and `GermlineCNVCaller`'s
-//! Java, `runners_postprocess_gcnv.rs` `PostprocessGermlineCNVCalls`'. The native ports of the
-//! ploidy model and of the segmenter (`gatk_tools::gcnv_ploidy`, `gcnv_segments`) stay a library,
-//! checked against the frozen reference (docs/python-tools.md).
+//! `runners_gcnv.rs` is `DetermineGermlineContigPloidy`'s and `GermlineCNVCaller`'s Java,
+//! `runners_postprocess_gcnv.rs` `PostprocessGermlineCNVCalls`'. `DetermineGermlineContigPloidy`
+//! runs its scripts natively (`gatk_tools::gcnv_ploidy`, docs/gcnv-native.md); the other two hand
+//! gcnvkernel GATK's own scripts (`src/python/`, verbatim), as the reference does, and the
+//! segmenter's native port (`gatk_tools::gcnv_segments`) stays a library for now.
 use super::extract_variant_annotations_runner::{
-    labelled_walker_start, metadata, reduced, validate_output_files, Columns, LabelledStart,
+    labelled_walker_start, looked_through, looked_up, metadata, open_resources, reduced,
+    validate_output_files, Columns, LabelledStart, Resource,
 };
 use super::*;
 use gatk_tools::empirical_distribution::EmpiricalDistribution;
@@ -868,9 +869,9 @@ pub fn plot_modeled_segments(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// `DetermineGermlineContigPloidy`: `onStartup`'s import, then `doWork`.
+/// `DetermineGermlineContigPloidy`: `doWork`. The ploidy model is native, so `onStartup`'s import
+/// of gcnvkernel has nothing to check (docs/gcnv-native.md).
 pub fn determine_germline_contig_ploidy(parser: &Parser) -> Outcome {
-    check_python_packages(&["gcnvkernel"])?;
     gcnv::ploidy(parser)
 }
 
@@ -1629,12 +1630,13 @@ struct Rescorer<'a> {
 
 /// The first pass over one record: the rows of its alleles that are extracted.
 fn extract_rows(
-    record: &htsjdk_vcf::variant::VariantContext,
+    variant: &htsjdk_vcf::variant::VariantContext,
     start: &LabelledStart,
+    resources: &mut [Resource],
     rows: &mut Columns,
 ) -> Result<(), Thrown> {
-    let record = reduced(record);
-    for found in metadata(&record, &start.resources, &start.arguments, true)? {
+    let record = reduced(variant);
+    for found in metadata(variant, &record, resources, &start.arguments, true)? {
         rows.push(extract::row(
             &record,
             &found,
@@ -1658,9 +1660,13 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     let first_pass = || {
         let input = StreamedVariants::open(parser, tool)?;
         drop(variant_output_filter(parser, input.walker.intervals.as_deref()).ok()?);
-        let start = labelled_walker_start(parser, &prefix, &input.file.header.lines, true).ok()?;
+        let mut opened = open_resources(parser, true).ok()?;
+        let header = &input.file.header;
+        let start = labelled_walker_start(parser, &prefix, &header.lines, &opened).ok()?;
+        let mut resources = looked_up(&mut opened, header, &start.arguments).ok()?;
         let mut extracted = columns(&start);
-        input.each(|record| extract_rows(&record, &start, &mut extracted).ok())?;
+        input.each(|record| extract_rows(&record, &start, &mut resources, &mut extracted).ok())?;
+        looked_through(resources).ok()?;
         Some((input.file.header, start, extracted))
     };
     if let Some((header, start, extracted)) = first_pass() {
@@ -1672,11 +1678,13 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
             |header, rescorer| {
                 let streamed = StreamedVariants::open(parser, tool).and_then(|input| {
                     let mut rescorer = rescorer.clone();
+                    let (output, header) = (&start.vcf_path, header.clone());
                     let of = |record| rescorer.of(record).ok().map(Some);
-                    write_streamed(parser, &input, &start.vcf_path, false, header.clone(), of)
+                    let writer = write_streamed(parser, &input, output, false, header, of)?;
+                    put_in_place(parser, writer)
                 });
-                if streamed.is_some() {
-                    return Ok(());
+                if let Some(written) = streamed {
+                    return written;
                 }
                 let whole = WholeVariants::read(parser, tool)?;
                 whole.write_rescored(parser, &start.vcf_path, header, rescorer)
@@ -1684,15 +1692,17 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         );
     }
     let whole = WholeVariants::read(parser, tool)?;
-    let start = labelled_walker_start(parser, &prefix, &whole.file.header.lines, false)?;
+    let mut opened = open_resources(parser, false)?;
+    let start = labelled_walker_start(parser, &prefix, &whole.file.header.lines, &opened)?;
     score_annotations(
         parser,
         &whole.file.header,
         &start,
         || {
+            let mut resources = looked_up(&mut opened, &whole.file.header, &start.arguments)?;
             let mut extracted = columns(&start);
             for record in whole.traversed()? {
-                extract_rows(record, &start, &mut extracted)?;
+                extract_rows(record, &start, &mut resources, &mut extracted)?;
             }
             Ok(extracted)
         },
@@ -1710,11 +1720,7 @@ impl WholeVariants {
     fn read(parser: &Parser, tool: &str) -> Result<WholeVariants, Thrown> {
         let walker = variant_walker_startup(parser, tool)?;
         drop(variant_output_filter(parser, walker.intervals.as_deref())?);
-        let file = htsjdk_vcf::reader::read_vcf(&walker.text).map_err(|failure| Thrown {
-            failure: Failure::User,
-            exception: "htsjdk.tribble.TribbleException",
-            message: Some(failure.error.message()),
-        })?;
+        let file = parsed_vcf(&walker.input, &walker.text)?;
         Ok(WholeVariants { walker, file })
     }
 
@@ -1753,7 +1759,8 @@ impl Rescorer<'_> {
     ) -> Result<htsjdk_vcf::variant::VariantContext, Thrown> {
         use htsjdk_vcf::variant::Value;
         // What is extracted does not depend on the resources, and what they said is in the labels.
-        let found = metadata(&reduced(&out), &[], &self.start.arguments, true)?;
+        let arguments = &self.start.arguments;
+        let found = metadata(&out, &reduced(&out), &mut [], arguments, true)?;
         if found.is_empty() {
             return Ok(out);
         }

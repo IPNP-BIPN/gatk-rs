@@ -1,5 +1,5 @@
-//! A `gendb://` workspace as the driving variants of `GenotypeGVCFs`, `GnarlyGenotyper` and
-//! `SelectVariants`: `FeatureDataSource.getGenomicsDBFeatureReader` with the VCF codec.
+//! A `gendb://` workspace as the driving variants of a variant walker, or as a track of
+//! `SelectVariants`: `FeatureDataSource.getGenomicsDBFeatureReader`.
 //!
 //! The text the native query streams is [`gatk_tools::genomicsdb_query`]'s; what is here is the
 //! startup around it, in `GATKTool.onStartup`'s order (the reference, then the reader, then the
@@ -26,7 +26,7 @@ pub(super) fn genomicsdb_path(input: &str) -> Option<String> {
     }
 }
 
-/// `getGenomicsDBOptions` as each of the three tools overrides it.
+/// `getGenomicsDBOptions` as the tool overrides it.
 fn export_options(parser: &Parser, tool: &str) -> Result<ExportOptions, Thrown> {
     let max_alternate_alleles = number_or(parser, "max-alternate-alleles", 6);
     let max_genotype_count = number_or(parser, "max-genotype-count", 1024);
@@ -81,6 +81,7 @@ pub(super) fn genomicsdb_startup(
         traversal,
         options,
         mut source,
+        bcf,
     } = genomicsdb_open(parser, tool, input)?;
     let mut bases = ReferenceBases(&mut source);
     let mut records = String::new();
@@ -93,7 +94,7 @@ pub(super) fn genomicsdb_startup(
         &mut |_| Ok(()),
     )
     .map_err(limitation)?;
-    start.text.push_str(&records);
+    start.text.push_str(&decoded(bcf.as_deref(), records));
     Ok(start)
 }
 
@@ -118,6 +119,7 @@ pub(super) fn genomicsdb_startup_streamed(
         traversal,
         mut options,
         source,
+        bcf,
     } = genomicsdb_open(parser, tool, input)?;
     drop(source);
     let reference = argument(parser, "reference").expect("a reference, checked at the open");
@@ -140,11 +142,9 @@ pub(super) fn genomicsdb_startup_streamed(
                 &mut records,
                 &mut |text| {
                     let capacity = text.capacity();
+                    let records = std::mem::replace(text, String::with_capacity(capacity));
                     sender
-                        .send(Message::Text(std::mem::replace(
-                            text,
-                            String::with_capacity(capacity),
-                        )))
+                        .send(Message::Text(decoded(bcf.as_deref(), records)))
                         .map_err(|_| "the reader of the query stopped.".to_string())
                 },
             )
@@ -236,6 +236,16 @@ struct Opened {
     traversal: Option<Vec<gatk_engine::interval::SimpleInterval>>,
     options: ExportOptions,
     source: gatk_engine::reference::ReferenceFileSource,
+    /// The workspace's header, when `--genomicsdb-use-bcf-codec` has `BCF2Codec` read the records.
+    bcf: Option<String>,
+}
+
+/// The query's records as the codec asked for decodes them.
+fn decoded(bcf: Option<&str>, records: String) -> String {
+    match bcf {
+        Some(header) => gatk_tools::genomicsdb_query::as_bcf2_decoded(header, &records),
+        None => records,
+    }
 }
 
 /// The query: every array over its whole span, or each interval's arrays clipped to it.
@@ -286,20 +296,28 @@ fn query_all(
     Ok(())
 }
 
-fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened, Thrown> {
-    let path = genomicsdb_path(&input).expect("a GenomicsDB URI");
+/// A workspace opened with its header: the reference, then the workspace, each refused in turn.
+/// `display` is the feature input's name as a message carries it.
+fn workspace_open(
+    parser: &Parser,
+    tool: &str,
+    input: &str,
+    display: &str,
+) -> Result<
+    (
+        Workspace,
+        String,
+        ExportOptions,
+        gatk_engine::reference::ReferenceFileSource,
+    ),
+    Thrown,
+> {
+    let path = genomicsdb_path(input).expect("a GenomicsDB URI");
     if path.contains("://") {
         return Err(limitation(format!(
             "GenomicsDB workspace {input} is not on a local file system, which this port's \
              GenomicsDB reader does not read."
         )));
-    }
-    if flag(parser, "genomicsdb-use-bcf-codec") {
-        return Err(limitation(
-            "--genomicsdb-use-bcf-codec streams the workspace through BCF2Codec, whose records \
-             this port's GenomicsDB reader has not measured."
-                .to_string(),
-        ));
     }
     // `initializeReference` runs before `initializeFeatures` opens the reader.
     let _ = reference_dictionary(parser)?;
@@ -315,13 +333,45 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
     };
     let directory = java_absolute_path(&path);
     if !std::path::Path::new(&directory).exists() {
-        // The `FeatureInput` is named, its path made an absolute `gendb://` URI.
         return Err(Thrown::user(format!(
-            "GenomicsDB workspace drivingVariantFile:gendb://{directory} does not exist"
+            "GenomicsDB workspace {display}gendb://{directory} does not exist"
         )));
     }
     let workspace = Workspace::open(std::path::Path::new(&directory)).map_err(limitation)?;
     let header = workspace.header().map_err(limitation)?;
+    let source =
+        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
+            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    Ok((workspace, header, options, source))
+}
+
+/// A workspace given to an auxiliary `FeatureInput` (`--concordance gendb://...`): its header and
+/// every record, which is what the overlap queries of the traversal pick from.
+pub(super) fn genomicsdb_feature_text(
+    parser: &Parser,
+    tool: &str,
+    input: &str,
+) -> Result<String, Thrown> {
+    let (workspace, mut text, options, mut source) = workspace_open(parser, tool, input, "")?;
+    let mut records = String::new();
+    query_all(
+        &workspace,
+        None,
+        &options,
+        &mut ReferenceBases(&mut source),
+        &mut records,
+        &mut |_| Ok(()),
+    )
+    .map_err(limitation)?;
+    text.push_str(&records);
+    Ok(text)
+}
+
+fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened, Thrown> {
+    // The `FeatureInput` is named, its path made an absolute `gendb://` URI.
+    let (workspace, header, options, source) =
+        workspace_open(parser, tool, &input, "drivingVariantFile:")?;
+    let bcf = flag(parser, "genomicsdb-use-bcf-codec").then(|| header.clone());
     let dictionary = vcf_dictionary(&header);
     let start = variant_walker_validation(
         parser,
@@ -352,15 +402,13 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
             }
             spanning
         });
-    let source =
-        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
     Ok(Opened {
         workspace,
         start,
         traversal,
         options,
         source,
+        bcf,
     })
 }
 

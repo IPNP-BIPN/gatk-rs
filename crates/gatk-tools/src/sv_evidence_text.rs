@@ -109,7 +109,7 @@ fn unsigned(field: &str) -> Result<i32, String> {
     field
         .parse::<u32>()
         .map(|value| value as i32)
-        .map_err(|_| format!("{field:?} is not an unsigned int"))
+        .map_err(|_| format!("For input string: \"{field}\""))
 }
 
 /// The codec's `decode`; `None` for a line it skips.
@@ -118,11 +118,8 @@ pub fn decode(kind: Kind, line: &str) -> Result<Option<Record>, String> {
         return Ok(None);
     }
     let mut columns = line.split('\t');
-    let mut next = || {
-        columns
-            .next()
-            .ok_or_else(|| "a record is short of columns".to_string())
-    };
+    let miscounted = || format!("Invalid number of columns: {}", line.split('\t').count());
+    let mut next = || columns.next().ok_or_else(miscounted);
     let contig = next()?.to_string();
     let start = unsigned(next()?)?.wrapping_add(1);
     let mut end = start;
@@ -172,7 +169,7 @@ pub fn decode(kind: Kind, line: &str) -> Result<Option<Record>, String> {
         }
     };
     if columns.next().is_some() {
-        return Err("a record has too many columns".to_string());
+        return Err(miscounted());
     }
     Ok(Some(Record {
         contig,
@@ -440,6 +437,80 @@ mod tests {
             .collect()
     }
 
+    /// The records through the sort-merger: what it writes, and how it ends.
+    fn merged(kind: Kind, contig: &str, records: Vec<Record>) -> (String, Result<(), MergeError>) {
+        let mut merger = SortMerger::new(kind, [contig]);
+        let mut out = String::new();
+        let mut write = |record: Record| {
+            record.encode(&mut out);
+            out.push('\n');
+            Ok(())
+        };
+        let mut outcome = Ok(());
+        for record in records {
+            outcome = outcome.and_then(|()| merger.write(record, &mut write));
+        }
+        let outcome = outcome.and_then(|()| merger.resolve(&mut write));
+        (out, outcome)
+    }
+
+    #[test]
+    fn each_codec_round_trips_its_line() {
+        for (kind, line) in [
+            (Kind::Pair, "chr22\t30500010\t+\tchr22\t30500400\t-\tNA1"),
+            (Kind::Split, "chr22\t30500010\tright\t3\tNA1"),
+            (Kind::Baf, "chr22\t30500010\t.50\tNA1"),
+        ] {
+            let mut out = String::new();
+            records(kind, line)[0].encode(&mut out);
+            assert_eq!(out, line);
+        }
+    }
+
+    #[test]
+    fn a_wrong_column_count_and_a_bad_direction_are_refused() {
+        assert_eq!(
+            decode(Kind::Split, "chr22\t1\tleft\t3"),
+            Err("Invalid number of columns: 4".to_string())
+        );
+        assert_eq!(
+            decode(Kind::Split, "chr22\t1\tup\t3\tNA1"),
+            Err("Invalid direction: up".to_string())
+        );
+    }
+
+    #[test]
+    fn one_locus_is_ordered_by_sample_then_direction_and_ties_refused() {
+        let split = |sample: &str, right: bool| Record {
+            contig: "chr1".to_string(),
+            start: 5,
+            end: 5,
+            sample: sample.to_string(),
+            detail: Detail::Split { right, count: 1 },
+        };
+        let (out, outcome) = merged(
+            Kind::Split,
+            "chr1",
+            vec![split("b", false), split("a", true), split("a", false)],
+        );
+        outcome.expect("no tie");
+        assert_eq!(
+            out,
+            "chr1\t4\tleft\t1\ta\nchr1\t4\tright\t1\ta\nchr1\t4\tleft\t1\tb\n"
+        );
+        let (written, outcome) = merged(
+            Kind::Split,
+            "chr1",
+            vec![split("a", true), split("a", true)],
+        );
+        assert!(written.is_empty());
+        assert!(matches!(
+            outcome,
+            Err(MergeError::User(message))
+                if message == "Two instances of SplitReadEvidence for sample a at chr1:5 right"
+        ));
+    }
+
     /// Every line is GATK 4.7.0.0's: the text PrintSVEvidence writes for it, and what
     /// ExampleMultiFeatureWalker prints.
     #[test]
@@ -493,21 +564,7 @@ mod tests {
     /// having written the records before it.
     #[test]
     fn one_place_is_written_in_sample_order_and_a_repeat_is_refused() {
-        let run = |text: &str| {
-            let mut merger = SortMerger::new(Kind::Split, ["chr20"]);
-            let mut out = String::new();
-            let mut write = |record: Record| {
-                record.encode(&mut out);
-                out.push('\n');
-                Ok(())
-            };
-            let mut outcome = Ok(());
-            for record in records(Kind::Split, text) {
-                outcome = outcome.and_then(|()| merger.write(record, &mut write));
-            }
-            let outcome = outcome.and_then(|()| merger.resolve(&mut write));
-            (out, outcome)
-        };
+        let run = |text: &str| merged(Kind::Split, "chr20", records(Kind::Split, text));
         let (out, outcome) = run("chr20\t10\tleft\t4\tB\nchr20\t10\tright\t3\tA\n\
                                   chr20\t10\tleft\t3\tA\nchr20\t50\tleft\t1\tA\n");
         outcome.expect("no repeat");

@@ -53,6 +53,7 @@ use std::collections::HashMap;
 
 use gatk_engine::alignment_state::AlignmentStateMachine;
 use gatk_engine::java_hash::{hash_map_order, string_hash_code, HashOrderError};
+use gatk_engine::stream_sum::double_stream_sum;
 use gatk_engine::tsv_table::{java_double_to_string, write_table};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
@@ -65,6 +66,9 @@ pub const COLUMNS: [&str; 2] = ["SAMPLE", "MIXING_FRACTION"];
 
 /// The `0x200` flag the tool tests itself.
 const VENDOR_QUALITY_CHECK_FAILED: u16 = 0x200;
+
+/// An unmapped read has no start, though its record may carry its mate's.
+const UNMAPPED: u16 = 0x4;
 
 /// What this tool refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,12 +189,16 @@ pub fn variant_sample(variant: &VariantContext) -> Option<String> {
 
 /// The alt and total counts of one site, from the reads the walker handed to `apply`.
 ///
-/// Each read is walked to the variant's start; a read that does not land exactly there is dropped,
-/// and a read that lands there inside a deletion counts towards the total alone.
+/// Each read that overlaps the site is walked to the variant's start; a read that does not land
+/// exactly there is dropped, and a read that lands there inside a deletion counts towards the total
+/// alone. The walk can step one past the read's end, so the overlap is asked for first.
 pub fn site_counts(reads: &[BamRecord], start: i32, alt_base: u8) -> AltAndTotalReadCounts {
     let mut counts = AltAndTotalReadCounts::default();
     for read in reads {
-        if read.flags & VENDOR_QUALITY_CHECK_FAILED != 0 {
+        let (first, last) = overlapped_starts(read);
+        if read.flags & (VENDOR_QUALITY_CHECK_FAILED | UNMAPPED) != 0
+            || !(first..=last).contains(&start)
+        {
             continue;
         }
         let mut machine = AlignmentStateMachine::new(read);
@@ -219,13 +227,11 @@ pub fn site_counts(reads: &[BamRecord], start: i32, alt_base: u8) -> AltAndTotal
     counts
 }
 
-/// The starts [`site_counts`] can count `read` at: the walk starts one base before the read and
-/// can step one past its end, and a site anywhere else is dropped. A tool streaming its reads past
-/// the sites asks only these.
-pub fn reachable_starts(read: &BamRecord) -> (i32, i32) {
+/// The starts of the sites [`site_counts`] can count `read` at, those it overlaps.
+pub fn overlapped_starts(read: &BamRecord) -> (i32, i32) {
     (
-        read.alignment_start - 1,
-        read.alignment_start + read.cigar.reference_length() as i32,
+        read.alignment_start,
+        read.alignment_start + read.cigar.reference_length() as i32 - 1,
     )
 }
 
@@ -236,30 +242,22 @@ pub fn mixing_fractions(
     samples: &[String],
     counts: &HashMap<String, AltAndTotalReadCounts>,
 ) -> Result<Vec<(String, f64)>, HashOrderError> {
-    let normalizer: f64 = samples
-        .iter()
-        .map(|sample| {
-            counts
-                .get(sample)
-                .copied()
-                .unwrap_or_default()
-                .alt_fraction()
-        })
-        .sum();
     let entries: Vec<(String, i32)> = samples
         .iter()
         .map(|sample| (sample.clone(), string_hash_code(sample)))
         .collect();
-    Ok(hash_map_order(&entries)?
+    let fractions: Vec<(String, f64)> = hash_map_order(&entries)?
         .into_iter()
         .map(|sample| {
-            let fraction = counts
-                .get(&sample)
-                .copied()
-                .unwrap_or_default()
-                .alt_fraction();
-            (sample, fraction / normalizer)
+            let bucket = counts.get(&sample).copied().unwrap_or_default();
+            (sample, bucket.alt_fraction())
         })
+        .collect();
+    // `sampleCounts.values().stream().mapToDouble(...).sum()`.
+    let normalizer = double_stream_sum(fractions.iter().map(|(_, fraction)| fraction));
+    Ok(fractions
+        .into_iter()
+        .map(|(sample, fraction)| (sample, fraction / normalizer))
         .collect())
 }
 
@@ -415,10 +413,11 @@ mod tests {
         assert!(rows[0].1.is_nan());
     }
 
-    /// A read counts nowhere outside [`reachable_starts`], whatever its cigar: clips, insertions,
-    /// deletions, skips, a leading deletion and no cigar at all.
+    /// A read counts nowhere outside [`overlapped_starts`], whatever its cigar: clips, insertions,
+    /// deletions, skips, a leading deletion and no cigar at all. Nor does an unmapped read at its
+    /// mate's start. GATK 4.7.0.0 counts neither on NA12878's chr20.
     #[test]
-    fn a_read_counts_only_inside_its_reachable_starts() {
+    fn a_read_counts_only_at_the_sites_it_overlaps() {
         use htsjdk_bam::text_parse::parse_cigar;
         for cigar in [
             "",
@@ -439,7 +438,8 @@ mod tests {
                 cigar: parsed,
                 ..BamRecord::default()
             };
-            let (low, high) = reachable_starts(&read);
+            let (low, high) = overlapped_starts(&read);
+            assert_eq!(high, 49 + read.cigar.reference_length() as i32, "{cigar}");
             for start in 0..300 {
                 if start < low || start > high {
                     assert_eq!(
@@ -449,6 +449,11 @@ mod tests {
                     );
                 }
             }
+            let unmapped = BamRecord {
+                flags: UNMAPPED,
+                ..read
+            };
+            assert_eq!(site_counts(&[unmapped], 50, b'A').total, 0, "{cigar}");
         }
     }
 }

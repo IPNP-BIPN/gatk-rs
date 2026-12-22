@@ -3,7 +3,7 @@
 //! # Every sum is taken in a hash table's order
 //!
 //! A score is a sum of doubles, so the order is in the bytes. A hit's taxa come out of a `HashSet`
-//! into the ancestors' descendant scores, each input is its own partition with its own map, and the
+//! into the ancestors' descendant scores, each Spark partition has its own map, and the
 //! normalization walks a `HashMap` built from `collectAsMap`'s Scala map. That last order is a Java
 //! table's, except within a bucket, where it is the Scala table's: slots by the same spreading,
 //! chains ascending by hash, so nothing in it depends on the order the keys arrived.
@@ -644,7 +644,8 @@ impl<'a> Scorer<'a> {
         Ok(())
     }
 
-    /// Each input is its own partition, and `reduceByKey` adds their maps.
+    /// Each Spark partition is scored on its own, and `reduceByKey` adds their maps in partition
+    /// order, which the last digit of a score shows.
     pub fn end_partition(&mut self) {
         for (id, score) in self.partition.drain() {
             match self.totals.get_mut(&id) {
@@ -682,5 +683,45 @@ mod tests {
     #[test]
     fn order_is_the_java_table_when_no_bucket_is_shared() {
         assert_eq!(collect_as_map_order(vec![9, 3, 17]), vec![17, 3, 9]);
+    }
+
+    /// Fifteen reads that hit two taxa each, over the partitions PathSeqPipelineSpark gave them: the
+    /// score of row 10 of its t=2 array, in gatk-rs-oracle:4.7.0.0. One partition adds up to
+    /// 1363.6363636363637.
+    #[test]
+    fn a_score_is_added_partition_by_partition() {
+        let mut tree = PsTree::new(ROOT_ID);
+        tree.add_node(562, "bacterium", ROOT_ID, 40000, "species");
+        tree.add_node(11234, "virus", ROOT_ID, 5500, "species");
+        let mut accession_to_tax_id = JavaHashMap::new();
+        accession_to_tax_id.insert("b".to_string(), 562);
+        accession_to_tax_id.insert("v".to_string(), 11234);
+        let database = TaxonomyDatabase {
+            tree,
+            accession_to_tax_id,
+        };
+        let mut read = BamRecord {
+            read_bases: b"ACGT".to_vec(),
+            reference_index: 0,
+            alignment_start: 1,
+            ..BamRecord::default()
+        };
+        read.cigar.elements = text_cigar("4M").unwrap();
+        read.tags.insert(Tag::new(b"NM"), TagValue::Int(0));
+        let alternate = TagValue::Str("v,+1,4M,0;".to_string());
+        read.tags.insert(Tag::new(b"XA"), alternate);
+        let score = |partitions: &[usize]| {
+            let contigs = ["b".to_string()];
+            let mut scorer = Scorer::new(&contigs, &database, 0.9, 0.02, true);
+            for reads in partitions {
+                for _ in 0..*reads {
+                    scorer.add(&mut [read.clone()], false).unwrap();
+                }
+                scorer.end_partition();
+            }
+            scorer.scores_file(true)
+        };
+        assert!(score(&[3, 9, 3]).contains("\t1363.6363636363635\t"));
+        assert!(score(&[15]).contains("\t1363.6363636363637\t"));
     }
 }

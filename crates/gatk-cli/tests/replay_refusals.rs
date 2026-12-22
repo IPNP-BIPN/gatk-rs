@@ -1,0 +1,297 @@
+//! What the replay of GATK 4.7.0.0's own integration tests showed: inputs the reference refuses
+//! and this port took, or refused in other words. Each message is GATK's
+//! own, from the run CI measured, with the paths of this test in place of its own.
+
+use std::path::Path;
+
+const VCF: &str = "##fileformat=VCFv4.2\n\
+    ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+    ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n\
+    ##FORMAT=<ID=RD,Number=1,Type=Integer,Description=\"Depth\">\n\
+    #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts2\ts1\n\
+    chr2\t10\t.\tC\tT\t50\t.\t.\tGT:GQ:RD\t0/1:9:2\t./.:.:.\n";
+
+/// The exit status and the message of the run's one refusal, empty for a run that is not refused.
+fn refusal(arguments: &[&str]) -> (i32, String) {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(arguments)
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&run.stderr)
+        .lines()
+        .find_map(|line| line.split_once("USER ERROR has occurred: "))
+        .map(|(_, message)| message.to_string())
+        .unwrap_or_default();
+    (run.status.code().unwrap(), message)
+}
+
+#[test]
+fn the_reference_refuses_these_inputs() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/calibrate_dragstr_parallel");
+    let bam = data.join("reads.bam").display().to_string();
+    let fasta = data.join("reference.fasta").display().to_string();
+    let dir = std::env::temp_dir().join(format!("replay-refusals-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let vcf = at("in.vcf");
+    std::fs::write(&vcf, VCF).unwrap();
+    let on_chr9 = at("chr9.vcf");
+    std::fs::write(&on_chr9, VCF.replace("chr2\t10", "chr9\t1")).unwrap();
+    // A reference of another genome, and one with an index and no dictionary.
+    for (name, contig) in [("other", "chr9"), ("bare", "chr1")] {
+        std::fs::write(at(&format!("{name}.fasta")), format!(">{contig}\nACGT\n")).unwrap();
+        let index = format!("{contig}\t4\t{}\t4\t5\n", contig.len() + 2);
+        std::fs::write(at(&format!("{name}.fasta.fai")), index).unwrap();
+    }
+    std::fs::write(at("other.dict"), "@HD\tVN:1.6\n@SQ\tSN:chr9\tLN:4\n").unwrap();
+    let (out, other, bare) = (at("out"), at("other.fasta"), at("bare.fasta"));
+    let folder = dir.display().to_string();
+    let workspace = format!("gendb://{}", at("none"));
+    let not_there = at("not/there");
+    let empty = at("empty.vcf");
+    std::fs::write(&empty, "").unwrap();
+
+    for (arguments, message) in [
+        // `UnixPath.toUri` ends a directory's with a slash.
+        (
+            vec!["SelectVariants", "-V", &folder, "-O", &out],
+            format!("Couldn't read file file://{folder}/. Error was: It isn't a regular file"),
+        ),
+        (
+            vec!["PrintReads", "-I", &bam, "-R", &other, "-O", &out],
+            "Input files reference and reads have incompatible contigs: No overlapping contigs \
+             found."
+                .to_string(),
+        ),
+        (
+            vec!["PrintReads", "-I", &bam, "-R", &bare, "-O", &out],
+            format!(
+                "Fasta dict file file://{} for reference file://{bare} does not exist. Please see \
+                 https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format \
+                 for help creating it.",
+                at("bare.dict")
+            ),
+        ),
+        // Several inputs, which the port does not merge here: the reference is asked for first.
+        (
+            vec!["PrintReads", "-I", &bam, "-I", "x.cram", "-O", &out],
+            "A reference file is required when using CRAM files.  A reference is specified with \
+             the -R command line argument."
+                .to_string(),
+        ),
+        (
+            vec!["CreateSomaticPanelOfNormals", "-R", &fasta, "-V", &workspace, "-O", &out],
+            format!("GenomicsDB workspace drivingVariantFile:{workspace} does not exist"),
+        ),
+        // An empty evaluation, which no codec takes, is met before the truth is parsed.
+        (
+            vec!["Concordance", "--truth", &vcf, "--eval", &empty, "--summary", &out],
+            format!("Cannot read file://{empty} because no suitable codecs found"),
+        ),
+        // Even with no stratification that reads the reference: the walker's window does.
+        (
+            vec!["VariantEval", "-R", &fasta, "--eval", &vcf, "-O", &out],
+            "Given reference file does not have data at the requested contig(chr2)!".to_string(),
+        ),
+        (
+            vec!["VariantEval", "-R", &other, "--eval", &on_chr9, "-O", &not_there],
+            format!(
+                "Could not create file at path:{not_there} due to {not_there} (No such file or \
+                 directory)"
+            ),
+        ),
+        // A field of a genotype decodes them all, which the message then prints by sample name.
+        (
+            vec![
+                "VariantsToTable", "-V", &vcf, "-GF", "RD", "--error-if-missing-data", "-O", &out,
+            ],
+            "Missing field RD in vc Unknown at [VC Unknown @ chr2:10 Q50.00 of type=SNP \
+             alleles=[C*, T] attr={} GT=[[s1 ./.],[s2 C*/T GQ 9 {RD=2}]] filters="
+                .to_string(),
+        ),
+    ] {
+        let tool = arguments[0];
+        assert_eq!(refusal(&arguments), (2, message), "{tool}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `VCFHeader.setSequenceDictionary`: a source VCF hands over the assembly of its contigs too.
+#[test]
+fn an_updated_dictionary_keeps_its_assembly() {
+    let dir = std::env::temp_dir().join(format!("replay-assembly-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let (vcf, source, out) = (at("in.vcf"), at("source.vcf"), at("out.vcf"));
+    std::fs::write(&vcf, VCF).unwrap();
+    let contig = "##contig=<ID=chr2,length=20,assembly=b37>\n";
+    let with_contig = VCF.replacen("##FORMAT", &format!("{contig}##FORMAT"), 1);
+    std::fs::write(&source, with_contig).unwrap();
+    let tool = "UpdateVCFSequenceDictionary";
+    let arguments = [tool, "-V", &vcf, "--source-dictionary", &source, "-O", &out];
+    assert_eq!(refusal(&arguments), (0, String::new()));
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert!(written.contains(contig), "{written}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `SVClusterIntegrationTest#testDefragmentation`: two depth-only calls of one carrier, 300 bases
+/// apart, are one call over both; a third past the padding stays alone.
+#[test]
+fn a_fragmented_deletion_is_one_call() {
+    let dir = std::env::temp_dir().join(format!("replay-defragment-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let fasta = format!(">chr1\n{}\n>chr2\nACGT\n", "ACGT".repeat(5000));
+    std::fs::write(at("r.fasta"), fasta).unwrap();
+    let fai = "chr1\t20000\t6\t20000\t20001\nchr2\t4\t20013\t4\t5\n";
+    std::fs::write(at("r.fasta.fai"), fai).unwrap();
+    let dict = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:20000\n@SQ\tSN:chr2\tLN:4\n";
+    std::fs::write(at("r.dict"), dict).unwrap();
+    std::fs::write(at("ploidy.tsv"), "SAMPLE\tchr1\ns1\t2\n").unwrap();
+    let call = |start: u32, end: u32| {
+        format!(
+            "chr1\t{start}\td{start}\tN\t<DEL>\t.\tPASS\tEND={end};SVTYPE=DEL;ALGORITHMS=depth\
+             \tGT:ECN\t0/1:2\n"
+        )
+    };
+    let calls = "##fileformat=VCFv4.2\n\
+        ##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type\">\n\
+        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+        ##INFO=<ID=ALGORITHMS,Number=.,Type=String,Description=\"Algorithms\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        ##FORMAT=<ID=ECN,Number=1,Type=Integer,Description=\"Expected copy number\">\n\
+        ##contig=<ID=chr1,length=20000>\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n"
+        .to_string()
+        + &call(1000, 3000)
+        + &call(3300, 5300)
+        + &call(12000, 13000);
+    std::fs::write(at("in.vcf"), calls).unwrap();
+
+    let (code, message) = refusal(&[
+        "SVCluster",
+        "-V",
+        &at("in.vcf"),
+        "-R",
+        &at("r.fasta"),
+        "--ploidy-table",
+        &at("ploidy.tsv"),
+        "--algorithm",
+        "DEFRAGMENT_CNV",
+        "-O",
+        &at("out.vcf"),
+    ]);
+    assert_eq!((code, message.as_str()), (0, ""));
+    let written = std::fs::read_to_string(at("out.vcf")).unwrap();
+    let spans: Vec<_> = written
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let end = fields[7].split(';').find(|field| field.starts_with("END="));
+            (fields[1], end.unwrap())
+        })
+        .collect();
+    assert_eq!(spans, [("1000", "END=5300"), ("12000", "END=13000")]);
+    // The header lists the reference's contigs, the index the input's.
+    assert!(written.contains("##contig=<ID=chr2,"));
+    let index = std::fs::read(at("out.vcf.idx")).unwrap();
+    let index = String::from_utf8_lossy(&index);
+    assert!(index.contains("DICT:chr1") && !index.contains("DICT:chr2"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A genotype is written as its file spells it until something reads it, and an expression that
+/// calls `vc.getGenotype` does: the record then comes out with its FORMAT keys in htsjdk's order.
+#[test]
+fn a_select_expression_on_a_genotype_rewrites_it() {
+    let dir = std::env::temp_dir().join(format!("replay-jexl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    // Sorted samples: the codec decodes every record of a file whose samples are not.
+    let vcf = VCF
+        .replace("s2\ts1", "s1\ts2")
+        .replace("GT:GQ:RD\t0/1:9:2", "GT:RD:GQ\t0/1:2:9");
+    std::fs::write(at("in.vcf"), vcf).unwrap();
+    for (expression, format) in [
+        ("QUAL > 1.0", "GT:RD:GQ\t0/1:2:9"),
+        ("vc.getGenotype(\"s1\").isHet()", "GT:GQ:RD\t0/1:9:2"),
+    ] {
+        let (code, message) = refusal(&[
+            "SelectVariants",
+            "-V",
+            &at("in.vcf"),
+            "--select",
+            expression,
+            "-O",
+            &at("out.vcf"),
+        ]);
+        assert_eq!((code, message.as_str()), (0, ""), "{expression}");
+        let written = std::fs::read_to_string(at("out.vcf")).unwrap();
+        assert!(written.contains(format), "{expression}: {written}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `PathSeqScoreIntegrationTest#testPathSeqScoreSpark` and `PathSeqBwaSparkIntegrationTest`: these
+/// two tools read their inputs past the merger every Spark tool's header goes through, so what they
+/// write keeps the input's `VN`.
+#[test]
+fn a_scored_bam_keeps_the_version_of_its_input() {
+    let dir = std::env::temp_dir().join(format!("replay-pathseq-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let golden =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../gatk-tools/tests/data/spark_walkers.txt.gz");
+    let golden = gatk_corpus::read_golden(&golden);
+    let input = |name: &str| {
+        let row = format!("input\t{name}\t");
+        let encoded = golden.lines().find_map(|line| line.strip_prefix(&row));
+        gatk_corpus::decode_base64(encoded.unwrap())
+    };
+    let mut reads = gatk_corpus::inflate_bgzf(&input("score-paired.bam"));
+    assert_eq!(&reads[8..18], b"@HD\tVN:1.6");
+    reads[17] = b'5';
+    let bam = gatk_engine::bgzf::compress(&reads, 5).unwrap();
+    std::fs::write(at("in.bam"), bam).unwrap();
+    std::fs::write(at("taxa.db"), input("taxa.db")).unwrap();
+
+    let (code, message) = refusal(&[
+        "PathSeqScoreSpark",
+        "--taxonomy-file",
+        &at("taxa.db"),
+        "--paired-input",
+        &at("in.bam"),
+        "--scores-output",
+        &at("scores.txt"),
+        "--output",
+        &at("out.bam"),
+    ]);
+    assert_eq!((code, message.as_str()), (0, ""));
+    let written = gatk_corpus::inflate_bgzf(&std::fs::read(at("out.bam")).unwrap());
+    assert_eq!(&written[8..18], b"@HD\tVN:1.5");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `getBestAvailableSequenceDictionary`: contig lines without a length are not a dictionary, so a
+/// variant walker's index lists the reference's.
+#[test]
+fn a_streamed_vcf_is_indexed_with_the_references_contigs() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/calibrate_dragstr_parallel");
+    let fasta = data.join("reference.fasta").display().to_string();
+    let dir = std::env::temp_dir().join(format!("replay-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (vcf, out) = (dir.join("in.vcf"), dir.join("out.vcf"));
+    let contig = "##contig=<ID=chr1>\n#CHROM";
+    let text = VCF.replace("#CHROM", contig).replace("chr2\t", "chr1\t");
+    std::fs::write(&vcf, text).unwrap();
+    let (vcf, out) = (vcf.display().to_string(), out.display().to_string());
+    let run = refusal(&["VariantFiltration", "-V", &vcf, "-R", &fasta, "-O", &out]);
+    assert_eq!(run, (0, String::new()));
+    let index = std::fs::read(format!("{out}.idx")).unwrap();
+    let index = String::from_utf8_lossy(&index).replace('\0', " ");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(index.contains("DICT:chr1 18000 "));
+}

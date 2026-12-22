@@ -70,8 +70,10 @@ fn role(tool: &str, name: Option<&str>, url: &str) -> Role {
         Some("data-sources-path") => Role::Remote,
         // CreateSequenceDictionary's `--URI` is text written into `UR:`, never opened.
         Some("URI" | "UR") => Role::Remote,
-        // The endpoint HtsgetReader asks for a ticket, not a file.
+        // The tool's own server, which it asks once its arguments are checked.
         Some("url") if tool == "HtsgetReader" => Role::Remote,
+        // Checked for its scheme and never opened by the port.
+        Some("input-gcs-path") if tool == "ParallelCopyGCSDirectoryIntoHDFSSpark" => Role::Remote,
         Some(name) if is_output(name) => Role::Output,
         _ => Role::Unknown,
     }
@@ -194,6 +196,28 @@ mod tests {
             role("SelectVariants", Some("V"), "gs://b/x.vcf.gz"),
             Role::Unknown
         );
+    }
+
+    /// A URL the tool itself asks for reaches it as given, with no request sent first: GATK's own
+    /// checks of the command line answer before any server does. Port 9 answers nothing.
+    #[test]
+    fn a_url_the_tool_asks_for_is_not_staged() {
+        for args in [
+            ["HtsgetReader", "--url", "https://localhost:9/reads"],
+            [
+                "ParallelCopyGCSDirectoryIntoHDFSSpark",
+                "--input-gcs-path",
+                "gs://nowhere/in",
+            ],
+        ] {
+            let args = strings(&args);
+            let outcome = run_staged(&args, |seen| Outcome {
+                stdout: seen.join(" "),
+                stderr: String::new(),
+                status: 0,
+            });
+            assert_eq!(outcome.stdout, args.join(" "), "{}", outcome.stderr);
+        }
     }
 
     #[test]

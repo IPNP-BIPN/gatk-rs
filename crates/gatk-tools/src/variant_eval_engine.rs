@@ -319,34 +319,39 @@ pub fn sub_context_from_samples(
             subset.push(genotype.clone());
         }
     }
-    let mut out = vc.clone();
+    let mut alleles = vc.alleles.clone();
     if rederive {
-        let mut from_genotypes: Vec<Allele> = Vec::new();
+        let mut from_genotypes: Vec<&Allele> = Vec::new();
         let mut added_reference = false;
         for genotype in &subset {
             for allele in &genotype.alleles {
                 added_reference = added_reference || allele.is_reference();
-                if !allele.is_no_call() && !from_genotypes.contains(allele) {
-                    from_genotypes.push(allele.clone());
+                if !allele.is_no_call() && !from_genotypes.contains(&allele) {
+                    from_genotypes.push(allele);
                 }
             }
         }
-        if !added_reference && !from_genotypes.contains(&vc.alleles[0]) {
-            from_genotypes.push(vc.alleles[0].clone());
+        if !added_reference {
+            from_genotypes.push(&vc.alleles[0]);
         }
-        out.alleles = vc
-            .alleles
-            .iter()
-            .filter(|allele| from_genotypes.contains(allele))
-            .cloned()
-            .collect();
+        alleles.retain(|allele| from_genotypes.contains(&allele));
     }
-    out.genotypes = GenotypesContext::new(subset);
-    out
+    // Every field but the genotypes, which are the subset's.
+    VariantContext {
+        contig: vc.contig.clone(),
+        start: vc.start,
+        stop: vc.stop,
+        id: vc.id.clone(),
+        alleles,
+        log10_p_error: vc.log10_p_error,
+        filters: vc.filters.clone(),
+        attributes: vc.attributes.clone(),
+        genotypes: GenotypesContext::new(subset),
+    }
 }
 
 /// `ensureAnnotations(vc, vcsub)`: `ISSINGLETON`, and AC, AF and AN when the subset lacks any.
-pub fn ensure_annotations(vc: &VariantContext, sub: &VariantContext) -> VariantContext {
+pub fn ensure_annotations(vc: &VariantContext, sub: VariantContext) -> VariantContext {
     let allele_count = |record: &VariantContext| -> i64 {
         record
             .genotypes
@@ -359,15 +364,15 @@ pub fn ensure_annotations(vc: &VariantContext, sub: &VariantContext) -> VariantC
             .sum()
     };
     let original = allele_count(vc);
-    let new = allele_count(sub);
+    let new = allele_count(&sub);
     let singleton = original == new && new == 1;
     let has_counts = ["AC", "AF", "AN"]
         .iter()
-        .all(|key| attribute(sub, key).is_some());
+        .all(|key| attribute(&sub, key).is_some());
     if !singleton && has_counts {
-        return sub.clone();
+        return sub;
     }
-    let mut out = sub.clone();
+    let mut out = sub;
     if singleton {
         put(&mut out.attributes, IS_SINGLETON_KEY, Value::Bool(true));
     }
@@ -538,6 +543,8 @@ fn overlapping<'a>(
 
 /// The arguments the engine reads.
 pub struct Arguments {
+    /// `--reference-window-padding`, by which the walker widens each group's reference window.
+    pub reference_window_padding: i32,
     pub eval_names: Vec<String>,
     /// `comps`: the provided comps' names, then `dbsnp` when given.
     pub comp_names: Vec<String>,
@@ -2877,6 +2884,8 @@ pub enum Source {
 pub struct Engine {
     pub arguments: Arguments,
     pub strats: Vec<Stratifier>,
+    /// The states each of them keys on.
+    states: Vec<Vec<State>>,
     pub evaluator_names: Vec<String>,
     /// One context per combination of states, in mixed-radix order over `strats`.
     contexts: Vec<Vec<Evaluator>>,
@@ -3027,10 +3036,11 @@ impl Engine {
                 "stratIntervals argument provided but -ST IntervalStratification not provided",
             ));
         }
-        let size: usize = strats
+        let states: Vec<Vec<State>> = strats
             .iter()
-            .map(|strat| distinct_states(&strat.states).len())
-            .product();
+            .map(|strat| distinct_states(&strat.states))
+            .collect();
+        let size: usize = states.iter().map(Vec::len).product();
         let samples = arguments.samples_for_evaluation.clone();
         let contexts = (0..size)
             .map(|_| {
@@ -3043,6 +3053,7 @@ impl Engine {
         Ok(Engine {
             arguments,
             strats,
+            states,
             evaluator_names,
             contexts,
             by_filter,
@@ -3056,16 +3067,15 @@ impl Engine {
 
     fn key_of(&self, indices: &[usize]) -> usize {
         let mut key = 0;
-        for (strat, index) in self.strats.iter().zip(indices) {
-            key = key * distinct_states(&strat.states).len() + index;
+        for (states, index) in self.states.iter().zip(indices) {
+            key = key * states.len() + index;
         }
         key
     }
 
     fn states_of_key(&self, mut key: usize) -> Vec<State> {
         let mut out = vec![State::Int(0); self.strats.len()];
-        for (position, strat) in self.strats.iter().enumerate().rev() {
-            let states = distinct_states(&strat.states);
+        for (position, states) in self.states.iter().enumerate().rev() {
             out[position] = states[key % states.len()].clone();
             key /= states.len();
         }
@@ -3088,10 +3098,11 @@ impl Engine {
                 None => mapping.push((sample.to_string(), vec![vc])),
             };
             for vc in records {
-                let mut sub = (*vc).clone();
-                if !vc.genotypes.is_empty() {
-                    sub = self.subset(vc, &self.arguments.samples_for_evaluation);
-                }
+                let sub = if vc.genotypes.is_empty() {
+                    (*vc).clone()
+                } else {
+                    self.subset(vc, &self.arguments.samples_for_evaluation)
+                };
                 if self.by_filter || !is_filtered(&sub) {
                     add(ALL, sub);
                 }
@@ -3134,7 +3145,7 @@ impl Engine {
     /// `getSubsetOfVariantContext`.
     fn subset(&self, vc: &VariantContext, samples: &[String]) -> VariantContext {
         let sub = sub_context_from_samples(vc, samples, self.arguments.ignore_ac0());
-        ensure_annotations(vc, &sub)
+        ensure_annotations(vc, sub)
     }
 
     /// `apply(variantContexts, referenceContext)` for one group of records starting together.
@@ -3157,45 +3168,39 @@ impl Engine {
         let first = &group[0].record;
         let start = first.start;
         let contig = first.contig.clone();
-        let stop = group
-            .iter()
-            .map(|driving| driving.record.stop)
-            .max()
-            .unwrap_or(start);
-        // `CpG` and `TandemRepeat` ask `ReferenceContext.getBases(interval)` for every eval
-        // record, and `trimToContigLength` refuses a contig the reference does not have.
         let reads_reference = self
             .strats
             .iter()
             .any(|strat| matches!(strat.kind, StratKind::CpG | StratKind::TandemRepeat));
-        if any_eval && reads_reference && !reference.has_contig(&contig) {
+        // `makeSpanningReferenceContext` widens the group's window, and `trimToContigLength`
+        // refuses a contig the reference does not have. With no padding there is nothing to trim
+        // until `CpG` or `TandemRepeat` asks for an eval record's own bases.
+        if (self.arguments.reference_window_padding > 0 || any_eval && reads_reference)
+            && !reference.has_contig(&contig)
+        {
             return Err(EvalError::user(format!(
                 "Given reference file does not have data at the requested contig({contig})!"
             )));
         }
-        let reference_start_bases = reference.bases(&contig, start, start + 1);
-        let site = SiteContext {
-            comps_here: comp_inputs.clone(),
-            reference_start_bases,
-            tandem_context: Some(reference.bases(&contig, start, start + 50)),
+        let mut bases = |end| match reads_reference {
+            true => reference.bases(&contig, start, end),
+            false => Vec::new(),
         };
-        let _ = stop;
+        let site = SiteContext {
+            reference_start_bases: bases(start + 1),
+            tandem_context: Some(bases(start + 50)),
+            comps_here: comp_inputs.clone(),
+        };
         let eval_bindings = if any_eval {
             self.bind_evals(&eval_inputs)
         } else {
             vec![Vec::new(); eval_count]
         };
         // Comps are bound with no subsetting and no per-sample split: only `all`.
-        let comp_bindings: Vec<Vec<VariantContext>> = comp_inputs
-            .iter()
-            .map(|records| {
-                records
-                    .iter()
-                    .filter(|vc| self.by_filter || !is_filtered(vc))
-                    .map(|vc| (*vc).clone())
-                    .collect()
-            })
-            .collect();
+        let mut comp_bindings = comp_inputs;
+        for records in &mut comp_bindings {
+            records.retain(|vc| self.by_filter || !is_filtered(vc));
+        }
 
         for (track, eval_name) in self.arguments.eval_names.clone().iter().enumerate() {
             let eval_set = &eval_bindings[track];
@@ -3205,13 +3210,13 @@ impl Engine {
                 self.sample_names_for_stratification.clone()
             };
             for level in &levels {
-                let by_sample: Vec<Option<VariantContext>> =
+                let by_sample: Vec<Option<&VariantContext>> =
                     match eval_set.iter().find(|(name, _)| name == level) {
-                        Some((_, list)) => list.iter().cloned().map(Some).collect(),
+                        Some((_, list)) => list.iter().map(Some).collect(),
                         None => vec![None],
                     };
-                let present: Vec<&VariantContext> = by_sample.iter().flatten().collect();
-                for eval in &by_sample {
+                let present: Vec<&VariantContext> = by_sample.iter().flatten().copied().collect();
+                for eval in by_sample {
                     // The bases are read before the null check, so a level with no eval here dies.
                     let annotated = match (&mut self.ancestral, eval) {
                         (None, _) => None,
@@ -3233,24 +3238,16 @@ impl Engine {
                             Some(vc)
                         }
                     };
-                    let eval = &annotated.or_else(|| eval.clone());
+                    let eval = annotated.as_ref().or(eval);
                     if comp_count == 0 {
-                        self.process_comp(
-                            &site,
-                            eval.as_ref(),
-                            eval_name,
-                            None,
-                            level,
-                            &[],
-                            &present,
-                        )?;
+                        self.process_comp(&site, eval, eval_name, None, level, &[], &present)?;
                     } else {
                         for (comp_index, binding) in
                             comp_bindings.iter().enumerate().take(comp_count)
                         {
                             self.process_comp(
                                 &site,
-                                eval.as_ref(),
+                                eval,
                                 eval_name,
                                 Some(comp_index),
                                 level,
@@ -3276,10 +3273,10 @@ impl Engine {
         eval_name: &str,
         comp_index: Option<usize>,
         level: &str,
-        comp_set: &[VariantContext],
+        comp_set: &[&VariantContext],
         evals_here: &[&VariantContext],
     ) -> Result<(), EvalError> {
-        let comp_name = comp_index.map(|index| self.arguments.comp_names[index].clone());
+        let comp_name = comp_index.map(|index| self.arguments.comp_names[index].as_str());
         let comp = self.find_matching_comp(eval, comp_set);
         // Per family, the level is the family and there is no sample; otherwise the level is the
         // sample, and only `all` names a family the Family stratifier (absent then) could read.
@@ -3288,26 +3285,22 @@ impl Engine {
         } else {
             (Some(level), if level == ALL { Some(ALL) } else { None })
         };
-        let keys = self.evaluation_keys(
-            site,
-            eval,
-            eval_name,
-            comp,
-            comp_name.as_deref(),
-            sample,
-            family,
-        )?;
-        let samples = self.arguments.samples_for_evaluation.clone();
+        let keys = self.evaluation_keys(site, eval, eval_name, comp, comp_name, sample, family)?;
+        let unmatched: Vec<&VariantContext> = comp_set
+            .iter()
+            .filter(|other| !comp.is_some_and(|comp| std::ptr::eq(comp, **other)))
+            .filter(|other| !self.comp_has_matching_eval(other, evals_here))
+            .copied()
+            .collect();
+        let arguments = &self.arguments;
+        let samples = &arguments.samples_for_evaluation;
         for key in keys {
             for evaluator in self.contexts[key].iter_mut() {
-                apply_one(evaluator, eval, comp, &self.arguments, &samples)?;
+                apply_one(evaluator, eval, comp, arguments, samples)?;
             }
-            for other in comp_set {
-                let is_matched = comp.is_some_and(|comp| std::ptr::eq(comp, other));
-                if !is_matched && !self.comp_has_matching_eval(other, evals_here) {
-                    for evaluator in self.contexts[key].iter_mut() {
-                        apply_one(evaluator, None, Some(other), &self.arguments, &samples)?;
-                    }
+            for other in &unmatched {
+                for evaluator in self.contexts[key].iter_mut() {
+                    apply_one(evaluator, None, Some(other), arguments, samples)?;
                 }
             }
         }
@@ -3326,7 +3319,7 @@ impl Engine {
         family: Option<&str>,
     ) -> Result<Vec<usize>, EvalError> {
         let mut per_strat: Vec<Vec<usize>> = Vec::new();
-        for strat in &self.strats {
+        for (strat, distinct) in self.strats.iter().zip(&self.states) {
             let states = strat.relevant_states(
                 &self.arguments,
                 site,
@@ -3337,7 +3330,6 @@ impl Engine {
                 sample,
                 family,
             )?;
-            let distinct = distinct_states(&strat.states);
             let mut indices = Vec::new();
             for state in states {
                 let Some(index) = distinct.iter().position(|candidate| *candidate == state) else {
@@ -3405,16 +3397,16 @@ impl Engine {
     fn find_matching_comp<'c>(
         &self,
         eval: Option<&VariantContext>,
-        comps: &'c [VariantContext],
+        comps: &[&'c VariantContext],
     ) -> Option<&'c VariantContext> {
         if comps.is_empty() {
             return None;
         }
         let Some(eval) = eval else {
-            return comps.first();
+            return comps.first().copied();
         };
-        let mut lenient: Option<&VariantContext> = None;
-        for comp in comps {
+        let mut lenient = None;
+        for &comp in comps {
             // `doEvalAndCompMatch(comp, eval, ...)`: the reference passes them the other way round.
             match self.match_type(comp, eval) {
                 1 => return Some(comp),

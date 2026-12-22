@@ -122,6 +122,10 @@ impl IntervalArgumentError {
                 "Badly formed genome unclippedLoc: Query interval \"{query}\" is not valid for \
                  this input."
             ),
+            IntervalArgumentError::Parse(ParseError::NoLength(contig)) => format!(
+                "Badly formed genome unclippedLoc: Failed to parse Genome Location string: \
+                 {contig}: Invalid interval. Contig:{contig} start:1 end:0"
+            ),
             IntervalArgumentError::Parse(error) => format!("{error:?}"),
             IntervalArgumentError::EmptyIntersection { include, rule } => format!(
                 "Argument -L, --interval-set-rule has a bad value: {},{}. The specified intervals \
@@ -433,7 +437,16 @@ pub fn traversal_parameters(
     exclusion_padding: i32,
 ) -> Result<TraversalParameters, IntervalArgumentError> {
     let include_set = if include.is_empty() {
-        // No `-L` at all: the include set is the whole reference.
+        // No `-L` at all: the include set is the whole reference, each contig through
+        // `createOverEntireContig`, which refuses the unknown length an index's dictionary has.
+        if let Some(sequence) = header.sequences.iter().find(|s| s.length == 0) {
+            return Err(IntervalArgumentError::File(
+                crate::interval_args::IntervalArgumentError::MalformedGenomeLoc(format!(
+                    "The stop position 0 is less than start 1 in contig {}",
+                    sequence.name
+                )),
+            ));
+        }
         whole_reference(header)
     } else {
         load_with(include, header, set_rule, merging_rule, padding)?

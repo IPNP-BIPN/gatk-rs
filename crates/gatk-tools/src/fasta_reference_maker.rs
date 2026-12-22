@@ -24,13 +24,16 @@
 //! seen, so the header describes what was written. With intervals that is the same thing; with a
 //! gap in the middle it is not.
 
+use std::io::Write;
+
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::interval_args::IntervalArguments;
-use gatk_engine::reference::ReferenceFileSource;
+use gatk_engine::reference::{ReferenceError, ReferenceFileSource};
 use htsjdk_bam::fasta_writer::{
     FastaOutputs, FastaReferenceWriter, FastaWriterError, DEFAULT_BASES_PER_LINE,
 };
 
+use crate::fasta_writer::FastaWriter;
 use crate::reference_walker::{self, TraversalError};
 
 /// What stopped the tool.
@@ -40,6 +43,8 @@ pub enum MakerError {
     Traversal(TraversalError),
     /// The writer refused, which is where a line width of zero lands.
     Writer(FastaWriterError),
+    /// The FASTA could not be written.
+    Output(String),
 }
 
 /// `doWork`: the FASTA, the `.fai` and the `.dict`.
@@ -53,7 +58,9 @@ pub fn run(
     let intervals =
         reference_walker::traversal_intervals(arguments, &reference_walker::dictionary(reference))
             .map_err(MakerError::Traversal)?;
-    run_over(reference, &intervals, bases_per_line)
+    let mut fasta = Vec::new();
+    let outputs = run_over(reference, &intervals, bases_per_line, &mut fasta)?;
+    Ok(FastaOutputs { fasta, ..outputs })
 }
 
 /// What the writer leaves behind when the traversal refuses.
@@ -70,7 +77,7 @@ pub fn empty_outputs(bases_per_line: usize) -> Result<FastaOutputs, MakerError> 
     writer.close_streams().map_err(MakerError::Writer)
 }
 
-/// The same run over intervals somebody else resolved.
+/// The same run over intervals somebody else resolved, the FASTA going to `out`.
 ///
 /// It exists for the reason [`reference_walker::traverse_intervals`] does: a command line resolves
 /// its intervals against the BEST available dictionary, which a `--sequence-dictionary` outranks
@@ -79,90 +86,33 @@ pub fn run_over(
     reference: &mut ReferenceFileSource,
     intervals: &[SimpleInterval],
     bases_per_line: usize,
+    out: impl Write,
 ) -> Result<FastaOutputs, MakerError> {
-    // The writer is built in `onTraversalStart`, before a single locus is read, so a width of zero
-    // is refused before the reference is touched.
-    let mut writer = FastaReferenceWriter::new(bases_per_line, true).map_err(MakerError::Writer)?;
-
-    let mut count = 0usize;
-    let mut last: Option<SimpleInterval> = None;
-    let mut start_position = 0;
-    let mut sequence: Vec<u8> = Vec::new();
-
-    reference_walker::for_each_applied(
-        reference,
-        intervals,
-        |locus: &SimpleInterval| locus.clone(),
-        MakerError::Traversal,
-        |call| {
-            let interval = call.window;
-            // `advancePosition`: a first locus opens a sequence, and a locus that is not within one
-            // of the last closes the sequence before opening the next.
-            let new_sequence = match &last {
-                None => true,
-                Some(previous) => !within_distance_of(previous, &interval, 1),
-            };
-            if new_sequence {
-                if last.is_some() {
-                    finalize(
-                        &mut writer,
-                        count,
-                        &last,
-                        start_position,
-                        &sequence,
-                        bases_per_line,
-                    )?;
-                }
-                count += 1;
-                start_position = interval.start;
-                sequence.clear();
-            }
-            // `getBase()`, which at the default window is the window's only byte.
-            sequence.push(call.bases[0]);
-            last = Some(interval);
-            Ok(())
-        },
-    )?;
-
-    // `onTraversalSuccess` finalizes whatever is open. A traversal that applied nothing still calls
-    // it, and the reference then writes a sequence with a null name -- which cannot happen here,
-    // because a reference with no bases has no contigs either.
-    if last.is_some() {
-        finalize(
-            &mut writer,
-            count,
-            &last,
-            start_position,
-            &sequence,
-            bases_per_line,
-        )?;
+    let mut writer = FastaWriter::new(out, bases_per_line)?;
+    for (index, sequence) in sequences(intervals).enumerate() {
+        writer.start(&(index + 1).to_string(), &description(sequence))?;
+        reference_walker::for_each_run(reference, sequence, unread, |_, _, bases| {
+            writer.append(bases)
+        })?;
     }
-
-    writer.close().map_err(MakerError::Writer)
+    writer.close()
 }
 
-/// `finalizeSequence`: the numbered name, the description, and the bases collected so far.
-fn finalize(
-    writer: &mut FastaReferenceWriter,
-    count: usize,
-    last: &Option<SimpleInterval>,
-    start_position: i32,
-    sequence: &[u8],
-    bases_per_line: usize,
-) -> Result<(), MakerError> {
-    let last = last.as_ref().expect("a sequence is open");
-    let description = format!("{}:{}-{}", last.contig, start_position, last.end);
-    writer
-        .start_sequence_with(&count.to_string(), &description, bases_per_line)
-        .map_err(MakerError::Writer)?;
-    writer.append_bases(sequence).map_err(MakerError::Writer)
+/// `advancePosition`: the intervals of each output sequence. A locus that is not within one of the
+/// last opens the next, which only an interval's first can be.
+pub(crate) fn sequences(intervals: &[SimpleInterval]) -> impl Iterator<Item = &[SimpleInterval]> {
+    intervals
+        .chunk_by(|left, right| left.contig == right.contig && left.end.abs_diff(right.start) <= 1)
 }
 
-/// `Locatable.withinDistanceOf`, which is false across contigs whatever the distance.
-fn within_distance_of(left: &SimpleInterval, right: &SimpleInterval, distance: i32) -> bool {
-    left.contig == right.contig
-        && left.start <= right.end + distance
-        && right.start <= left.end + distance
+/// `finalizeSequence`'s description, of a sequence over `intervals`.
+pub(crate) fn description(intervals: &[SimpleInterval]) -> String {
+    let (first, last) = (&intervals[0], &intervals[intervals.len() - 1]);
+    format!("{}:{}-{}", last.contig, first.start, last.end)
+}
+
+pub(crate) fn unread(error: ReferenceError) -> MakerError {
+    MakerError::Traversal(TraversalError::Reference(error))
 }
 
 /// `FastaReferenceMaker.basesPerLine`'s default, which is the writer's.

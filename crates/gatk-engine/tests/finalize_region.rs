@@ -125,6 +125,7 @@ fn every_finalization_matches_the_reference() {
             override_softclip_fragment_check: flag(7),
             track_hardclipped_reads: flag(8),
             headerless_reads: false,
+            record_softclip_span: true,
         };
         match finalize_region(&mut region, &arguments, &header, &samples) {
             Ok(()) => {

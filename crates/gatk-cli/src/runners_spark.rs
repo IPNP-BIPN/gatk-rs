@@ -161,6 +161,23 @@ fn spark_reads_open(
     };
     let lower = input.to_ascii_lowercase();
     let path = std::path::Path::new(input);
+    // An empty file, by Disq's extension: htsjdk's BAM codec and CRAM header reader throw their own,
+    // unwrapped; SAM text reads as no header and no reads, below.
+    if std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+        if lower.ends_with(".cram") {
+            return Err(Thrown::non_user(
+                "java.lang.RuntimeException",
+                "Input does not have a valid CRAM header.",
+            ));
+        }
+        if !lower.ends_with(".sam") {
+            return Err(Thrown::non_user(
+                "htsjdk.samtools.util.RuntimeEOFException",
+                "Premature EOF. Expected 4 but only received 0; BinaryCodec in readmode; streamed \
+                 file (filename not available)",
+            ));
+        }
+    }
     // SAM text, and CRAM decoded against `--reference`, are read as the BAM they transcode to.
     if lower.ends_with(".sam") || lower.ends_with(".cram") {
         if let Ok(bytes) = std::fs::read(path) {
@@ -195,11 +212,6 @@ fn spark_context(parser: &Parser) -> Result<(), Thrown> {
     spark_properties(parser)?;
     spark_master(parser)?;
     spark_verbosity(parser)
-}
-
-/// `-L` or `-XL` on the command line, which is what `intervalsSpecified` asks.
-fn intervals_specified(parser: &Parser) -> bool {
-    !arguments(parser, "intervals").is_empty() || !arguments(parser, "exclude-intervals").is_empty()
 }
 
 /// `validateSequenceDictionaries`: the reference against the reads, and nothing else.
@@ -311,7 +323,7 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
     let mut source = if splits_by_itself {
         spark_split_source(parser, &input, source)?
     } else {
-        spark_traversal_source(parser, &input, source)?
+        spark_traversal_source(parser, &input, source, tool == "HaplotypeCallerSpark")?
     };
     // `getUnfilteredReads` hands Disq the traversal parameters, unmapped bit included, whatever
     // kind of Spark tool asks.
@@ -339,7 +351,7 @@ fn spark_startup_without_reads(parser: &Parser, tool: &str) -> Result<(), Thrown
 
 /// `getUnfilteredReads` with intervals is a Disq traversal, which needs the index beside the BAM.
 /// Without one the reference fails inside the first executor task.
-fn no_spark_index(input: &str) -> Thrown {
+pub(super) fn no_spark_index(input: &str) -> Thrown {
     let path = std::path::Path::new(input);
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
@@ -378,19 +390,24 @@ fn spark_split_source(
 }
 
 /// What `getUnfilteredReads` traverses: the BAM with its index under intervals, from Disq's first
-/// record.
+/// record. An `AssemblyRegionWalkerSpark` is always under intervals: with no `-L`, `editIntervals`
+/// gives it every contig.
 fn spark_traversal_source(
     parser: &Parser,
     input: &str,
     source: ReadsDataSource,
+    region_walker: bool,
 ) -> Result<ReadsDataSource, Thrown> {
-    let source = if intervals_specified(parser) {
+    let given = intervals_specified(parser);
+    let source = if given || region_walker {
         let path = std::path::Path::new(input);
         match htsjdk_bam::sam_files::find_index(path) {
             // The transcoded source already carries the index its CRAM's `.crai` gave it.
             Some(_) if is_transcoded(input) => source,
             Some(index) => ReadsDataSource::open(path, &index)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
+            // Refused, or a SAM read whole, once the region walker has checked its arguments.
+            None if !given => source,
             None => return Err(no_spark_index(input)),
         }
     } else {
@@ -652,8 +669,8 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
 }
 
 /// [`print_variants_spark`] with no `-L` and a plain-text output: each record encoded and written
-/// as it is read, into a file beside the output renamed onto it at the end. `None`, with nothing
-/// left behind, wherever the whole path answers otherwise than with the file: a reader's refusal,
+/// as it is read, into a scratch file put in place at the end. `None`, with nothing left behind,
+/// wherever the whole path answers otherwise than with the file: a reader's refusal,
 /// samples (which the reference never writes), no record at all, the encoder's refusal or a file
 /// that cannot be created. The whole path then gives that answer in its own words.
 fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
@@ -667,13 +684,16 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
     if !file.header.samples.is_empty() {
         return None;
     }
-    let partial = format!("{output}.partial-{}", std::process::id());
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&partial).ok()?);
+    let path = std::path::Path::new(output);
+    let (scratch, file_out) = gatk_tools::output_file::Scratch::create(path).ok()?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file_out);
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header);
     let mut line = String::new();
     let mut any = false;
+    let header_text = file.header.write();
+    let lists = gatk_engine::vcf_text::ListFiller::new(&header_text);
     let write_all = || -> Option<()> {
-        out.write_all(file.header.write().as_bytes()).ok()?;
+        out.write_all(header_text.as_bytes()).ok()?;
         let records = crate::vcf_stream::Records::new(
             crate::vcf_stream::Body::Stream(reader),
             &file,
@@ -683,7 +703,7 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
             line.clear();
             encoder.encode_into(&record.ok()?, &mut line).ok()?;
             line.push('\n');
-            out.write_all(line.as_bytes()).ok()?;
+            out.write_all(lists.line(&line).as_bytes()).ok()?;
             any = true;
         }
         out.flush().ok()
@@ -691,11 +711,10 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
     let written = write_all();
     drop(out);
     if written.is_none() || !any {
-        let _ = std::fs::remove_file(&partial);
         return None;
     }
     Some(
-        std::fs::rename(&partial, output)
+        (scratch.put_in_place(path))
             .map(|()| None)
             .map_err(|error| {
                 Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
@@ -714,6 +733,7 @@ pub(super) fn write_spark_vcf(
     let failed = |error: String| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     };
+    let records_text = &*gatk_engine::vcf_text::ListFiller::new(header_text).text(records_text);
     let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     if !block_compressed {
         std::fs::write(output, format!("{header_text}{records_text}"))
@@ -812,14 +832,15 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
         && metadata.is_empty()
         && !source.traverses_unmapped()
     {
-        let scratch = format!("{output}.part-00000.partial");
+        let scratch = format!("{output}.part-00000");
+        let scratch = gatk_tools::output_file::Scratch::create(std::path::Path::new(&scratch));
         let reads = gatk_tools::read_walker::traverse_iter(
             &source,
             &intervals,
             false,
             |record: &BamRecord| filter(record),
         );
-        if let (Ok(reads), Ok(file)) = (reads, std::fs::File::create(&scratch)) {
+        if let (Ok(reads), Ok((scratch, file))) = (reads, scratch) {
             let shards: Vec<gatk_engine::interval::SimpleInterval> =
                 shards_of(&whole, shard_size).collect();
             let shuffle = flag(parser, "shuffle");
@@ -839,11 +860,9 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             let done = gatk_tools::locus_walker::for_each_streamed(
                 reads,
                 &header,
-                None,
                 Some(&shards),
                 options,
                 &|_| true,
-                gatk_tools::locus_walker::SEGMENT_READS,
                 |one| {
                     let Some(base) = window.base(reference.as_mut(), &one) else {
                         return false;
@@ -868,23 +887,20 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                 // The whole-list path reads every contig here, and a refusal is its answer.
                 if let Some(source) = reference.as_mut() {
                     for (name, length) in source.sequences().to_vec() {
-                        if let Err(error) = source.query(&name, 1, length as i32) {
-                            let _ = std::fs::remove_file(&scratch);
-                            return Err(Thrown::user(format!("{error:?}")));
-                        }
+                        (source.query(&name, 1, length as i32))
+                            .map_err(|error| Thrown::user(format!("{error:?}")))?;
                     }
                 }
                 let directory = std::path::Path::new(&output);
                 std::fs::create_dir_all(directory)
-                    .and_then(|()| std::fs::rename(&scratch, directory.join("part-00000")))
+                    .and_then(|()| scratch.put_in_place(&directory.join("part-00000")))
+                    .and_then(|()| empty_parts(parser, directory))
                     .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
                     .map_err(|error| {
-                        let _ = std::fs::remove_file(&scratch);
                         Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
                     })?;
                 return Ok(None);
             }
-            let _ = std::fs::remove_file(&scratch);
         }
     }
 
@@ -914,6 +930,16 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             &|_| true,
         )
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        // Every locus queries the metadata inside `saveAsTextFile`'s job, so a source without an
+        // index fails the job, which leaves the output directory it had made, empty.
+        if !applied.is_empty() && super::pileup_metadata_unqueryable(&metadata).is_some() {
+            std::fs::create_dir_all(&output)
+                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+            return Err(Thrown::non_user(
+                "org.apache.spark.SparkException",
+                "Job aborted.",
+            ));
+        }
         for one in &applied {
             let base = bases
                 .get(&one.context.contig)
@@ -937,9 +963,43 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     let directory = std::path::Path::new(&output);
     std::fs::create_dir_all(directory)
         .and_then(|()| std::fs::write(directory.join("part-00000"), &text))
+        .and_then(|()| empty_parts(parser, directory))
         .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     Ok(None)
+}
+
+/// The `part-NNNNN` files after the first that `saveAsTextFile` writes, one per partition: a BAM
+/// is read in splits of `--bam-partition-size`, 32 MiB when it is 0, and every split is a partition,
+/// with `--shuffle` too (`groupByKey` keeps its parent's count). `--num-reducers` is
+/// `lines.coalesce(numReducers)`, which only ever lowers that count.
+///
+/// shortcut: every locus is written to part-00000, which is GATK's answer only when the traversed
+/// loci all fall in the first split, or with `--num-reducers 1`; and `--shuffle` over several
+/// shards orders them by hash in GATK. Map each shard to its partition to upgrade.
+fn empty_parts(parser: &Parser, directory: &std::path::Path) -> std::io::Result<()> {
+    let input = arguments(parser, "input")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    if !input.to_ascii_lowercase().ends_with(".bam") {
+        return Ok(());
+    }
+    let split = match number_or(parser, "bam-partition-size", 0) {
+        size if size > 0 => size as u64,
+        _ => 32 * 1024 * 1024,
+    };
+    let length = std::fs::metadata(&input)
+        .map(|file| file.len())
+        .unwrap_or(0);
+    let parts = match number_or(parser, "num-reducers", 0) {
+        reducers if reducers > 0 => length.div_ceil(split).min(reducers as u64),
+        _ => length.div_ceil(split),
+    };
+    for part in 1..parts {
+        std::fs::write(directory.join(format!("part-{part:05}")), b"")?;
+    }
+    Ok(())
 }
 
 /// `Shard.divideIntervalIntoShards` with no padding.
@@ -1743,9 +1803,7 @@ pub fn structural_variation_discovery_pipeline_spark(parser: &Parser) -> Outcome
         if variants_dir.ends_with('/') { "" } else { "/" }
     );
     let canonical = sv_canonical_chromosomes(argument(parser, "cross-contigs-to-ignore"), &header)?;
-    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference_path))
-        .map_err(|error| Thrown::user(error.message()))?;
-    let mut reference = SparkReference { fasta };
+    let mut reference = SparkReference::open(&reference_path)?;
 
     // `discoverVariantsFromChimeras`, whose order the links are used up in.
     let adjacencies = sv_discovery::adjacencies_of_contigs(&parsed, &header)
@@ -1943,9 +2001,7 @@ pub fn discover_variants_from_contig_alignments_sam_spark(parser: &Parser) -> Ou
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference_path))
-        .map_err(|error| Thrown::user(error.message()))?;
-    let mut reference = SparkReference { fasta };
+    let mut reference = SparkReference::open(&reference_path)?;
     let adjacencies = sv_discovery::adjacencies(&records, &header)
         .map_err(|message| evidence_task_failure(&message))?;
 
@@ -2013,13 +2069,7 @@ fn write_sv_vcf(
 ) -> Result<(), Thrown> {
     let mut vcf = htsjdk_vcf::header::VcfHeader::new();
     vcf.lines = gatk_tools::sv_discovery::header_lines();
-    for (index, sequence) in header.sequences.iter().enumerate() {
-        vcf.lines.push(htsjdk_vcf::header::HeaderLine::contig(
-            &sequence.name,
-            sequence.length as i64,
-            index as i32,
-        ));
-    }
+    vcf.lines.extend(contig_lines(&header.sequences));
     vcf.lines
         .extend(default_tool_vcf_header_lines(parser, tool));
     let failed = |error: String| {
@@ -2033,7 +2083,8 @@ fn write_sv_vcf(
             .map_err(|error| failed(format!("{error:?}")))?;
         text.push('\n');
     }
-    std::fs::write(output, text).map_err(|error| {
+    let text = gatk_engine::vcf_text::fill_text(&text);
+    std::fs::write(output, text.as_bytes()).map_err(|error| {
         Thrown::user(format!(
             "Could not create file at path:{output} due to {output} ({})",
             java_io_reason(&error)
@@ -2124,9 +2175,7 @@ pub fn sv_discover_from_local_assembly_contig_alignments_spark(parser: &Parser) 
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference_path))
-        .map_err(|error| Thrown::user(error.message()))?;
-    let mut reference = SparkReference { fasta };
+    let mut reference = SparkReference::open(&reference_path)?;
     sv_assembly_interpretation(
         parser,
         tool,
@@ -2265,9 +2314,7 @@ pub(crate) fn sv_discovery_with_complex(
     let reference = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference))
-        .map_err(|error| Thrown::user(error.message()))?;
-    let reference = &mut SparkReference { fasta };
+    let reference = &mut SparkReference::open(&reference)?;
 
     let classified = assembly::preprocess(records, header, canonical).map_err(failed)?;
     let mut variants = assembly::simple_calls(&classified, header, reference)
@@ -2393,9 +2440,7 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference_path))
-        .map_err(|error| Thrown::user(error.message()))?;
-    let mut reference = SparkReference { fasta };
+    let mut reference = SparkReference::open(&reference_path)?;
     let in_task = |message: String| assembly_task_failure(parser, 32, &message);
 
     let complex = assembly::complex_calls_from_variants(variants).map_err(in_task)?;
@@ -2571,16 +2616,34 @@ fn load_cnv_calls(
     Ok(calls)
 }
 
-/// `ReferenceMultiSparkSource.getBases`.
-struct SparkReference {
-    fasta: htsjdk_bam::fasta_index::IndexedFasta<htsjdk_bam::fasta_index::PositionalFile>,
+/// `ReferenceMultiSparkSource`: a `.2bit` reference by its name, or a FASTA.
+enum SparkReference {
+    Fasta(Box<dyn gatk_engine::reference::Fasta>),
+    TwoBit(gatk_engine::two_bit::TwoBitReference),
+}
+
+impl SparkReference {
+    fn open(path: &str) -> Result<SparkReference, Thrown> {
+        let file = std::path::Path::new(path);
+        if path.ends_with(".2bit") {
+            return gatk_engine::two_bit::TwoBitReference::open(file)
+                .map(SparkReference::TwoBit)
+                .map_err(Thrown::user);
+        }
+        gatk_engine::reference::open_fasta(file)
+            .map(SparkReference::Fasta)
+            .map_err(Thrown::user)
+    }
 }
 
 impl gatk_tools::sv_discovery::Reference for SparkReference {
     fn bases(&mut self, contig: &str, start: i32, end: i32) -> Result<Vec<u8>, String> {
-        self.fasta
-            .query(contig, i64::from(start), i64::from(end))
-            .map_err(|error| error.message())
+        match self {
+            SparkReference::Fasta(fasta) => fasta
+                .query(contig, i64::from(start), i64::from(end))
+                .map_err(|error| error.message()),
+            SparkReference::TwoBit(two_bit) => two_bit.query(contig, start, end),
+        }
     }
 }
 
@@ -2750,7 +2813,7 @@ fn pathseq_scorer<'a>(
     ))
 }
 
-/// The reads of one input with the tag `scoreReads` gives them, as they come, a template of `size`
+/// The reads of one partition with the tag `scoreReads` gives them, as they come, a template of `size`
 /// reads at a time.
 fn pathseq_scored<'a>(
     scorer: &'a std::cell::RefCell<gatk_tools::pathseq_score::Scorer<'a>>,
@@ -2909,23 +2972,12 @@ fn pathseq_run_filter(
             if reads.is_empty() {
                 return Ok(reads);
             }
-            let threads = bwa_threads();
-            // The lines name the image's contigs, which the header no longer holds.
-            let contigs = gatk_tools::bwa_index_files::Image::new(&bytes)?.contigs();
-            let names = SamHeader {
-                sequences: contigs
-                    .iter()
-                    .map(|name| htsjdk_bam::header::SequenceRecord::new(name, 1))
-                    .collect(),
-                ..SamHeader::default()
-            };
             gatk_tools::bwa_aligner::host_filter(
                 reads,
                 &bytes,
-                &names,
                 seed_length,
                 |line| filter::host_alignment_keeps(line, min_identity),
-                threads,
+                bwa_threads(),
             )
         }
     });
@@ -2989,7 +3041,7 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let image = argument(parser, "microbe-bwa-image").expect("a required argument");
     let bytes = bwa_image(&image)?;
     let options = pathseq_bwa_options(parser);
-    let mut bwa = bwa::Bwa::new(&bytes, &options, bwa_threads(), &microbe);
+    let mut bwa = bwa::Bwa::new(bytes, options, bwa_threads(), &microbe);
     let mut landed = Vec::new();
     // Every partition's alignments wait in a file of their own, since the contigs all of them use
     // are what the header, and so the order of the reads, is made of.
@@ -2999,14 +3051,14 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
         spark_repartition(templates, partitions(reads))
             .into_iter()
             .map(|templates: Vec<usize>| {
-                let mut batch = bwa::Batch::new(size == 2)?;
+                let mut batch = bwa::Batch::new(size == 2);
                 for template in &templates {
                     for read in &reads[template * size..][..size] {
-                        batch.push(read)?;
+                        batch.push(&read.read_bases);
                     }
                 }
-                let mut answers = batch.align(&mut bwa)?;
-                landed.extend(answers.used_contigs()?);
+                let answers = batch.align(&mut bwa)?;
+                landed.extend_from_slice(answers.landed());
                 Ok((templates, answers))
             })
             .collect::<Result<Vec<_>, String>>()
@@ -3016,7 +3068,8 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let unpaired = align(&filtered.unpaired, 1)?;
     let moved = pathseq_used_sequences(&mut microbe, landed, used_partitions);
 
-    let aligned =
+    let scorer = &pathseq_scorer(parser, &names, &database);
+    let scored =
         |mut reads: Vec<BamRecord>, size: usize, batches: Vec<(Vec<usize>, bwa::Answers)>| {
             batches
                 .into_iter()
@@ -3025,23 +3078,19 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
                         .flat_map(|template| template * size..(template + 1) * size)
                         .map(|read| std::mem::take(&mut reads[read]))
                         .collect();
-                    (batch.into_iter())
-                        .map(move |read| answers.primary(read).map_err(pathseq_task_failure))
+                    let aligned = (batch.into_iter())
+                        .map(move |read| answers.primary(read).map_err(pathseq_task_failure));
+                    pathseq_scored(scorer, aligned, size)
                 })
         };
-    let scorer = pathseq_scorer(parser, &names, &database);
-    let reads = pathseq_scored(&scorer, aligned(filtered.paired, 2, paired), 2)
-        .chain(pathseq_scored(
-            &scorer,
-            aligned(filtered.unpaired, 1, unpaired),
-            1,
-        ))
+    let reads = scored(filtered.paired, 2, paired)
+        .chain(scored(filtered.unpaired, 1, unpaired))
         .map(|read| {
             let mut read = read?;
             moved(&mut read);
             Ok(read)
         })
-        .chain(pathseq_scores(parser, tool, &scorer));
+        .chain(pathseq_scores(parser, tool, scorer));
     let Some(output) = argument(parser, "output") else {
         let mut reads = reads;
         return reads.try_for_each(|read| read.map(|_| ())).map(|()| None);
@@ -3324,10 +3373,11 @@ fn high_copy_lines(path: &str) -> Result<Vec<Vec<u8>>, Thrown> {
 }
 
 /// What `FileInputStream` puts in the parentheses of its `FileNotFoundException`.
-fn java_io_reason(error: &std::io::Error) -> &'static str {
+pub(super) fn java_io_reason(error: &std::io::Error) -> &'static str {
     match error.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory",
         std::io::ErrorKind::PermissionDenied => "Permission denied",
+        std::io::ErrorKind::ReadOnlyFilesystem => "Read-only file system",
         _ => "Is a directory",
     }
 }
@@ -3391,11 +3441,9 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
         let done = gatk_tools::locus_walker::for_each_streamed(
             reads,
             &header,
-            None,
             Some(&intervals),
             options,
             &|_| true,
-            gatk_tools::locus_walker::SEGMENT_READS,
             |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
                 Ok(count) => {
                     counts.extend(count);
@@ -3538,12 +3586,12 @@ where
 {
     use gatk_tools::bwa_aligner as bwa;
     let refused = |message: String| evidence_task_failure(&message);
-    let mut batch = bwa::Batch::new(paired).map_err(refused)?;
+    let mut batch = bwa::Batch::new(paired);
     // A refusal of the traversal comes before any of the aligner's, which starts with the count.
     let (mut first, mut names) = (None::<BamRecord>, None);
     for read in reads()? {
         let read = read?;
-        batch.push(&read).map_err(refused)?;
+        batch.push(&read.read_bases);
         if paired {
             match first.take() {
                 None => first = Some(read),
@@ -3571,8 +3619,9 @@ where
     if let Some(names) = names {
         return Err(refused(names));
     }
+    let options = bwa::AlignerOptions::default();
     let mut answers = batch
-        .align(&mut bwa::Bwa::new(&bytes, &[], bwa_threads(), header))
+        .align(&mut bwa::Bwa::new(bytes, options, bwa_threads(), header))
         .map_err(refused)?;
     Ok(reads()?.flat_map(move |read| {
         let every = read.and_then(|read| {
@@ -3663,17 +3712,13 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// `PSBwaAligner`'s setters, as `bwa mem` spells them.
-fn pathseq_bwa_options(parser: &Parser) -> Vec<String> {
-    let hits = number_or(parser, "max-alternate-hits", 5000);
-    vec![
-        "-h".to_string(),
-        format!("{hits},{hits}"),
-        "-k".to_string(),
-        number_or(parser, "microbe-min-seed-length", 19).to_string(),
-        "-T".to_string(),
-        number_or(parser, "bwa-score-threshold", 30).to_string(),
-    ]
+/// `PSBwaAligner`'s setters.
+fn pathseq_bwa_options(parser: &Parser) -> gatk_tools::bwa_aligner::AlignerOptions {
+    gatk_tools::bwa_aligner::AlignerOptions {
+        max_xa_hits: Some(number_or(parser, "max-alternate-hits", 5000)),
+        min_seed_length: Some(number_or(parser, "microbe-min-seed-length", 19)),
+        score_threshold: Some(number_or(parser, "bwa-score-threshold", 30)),
+    }
 }
 
 /// `BwaMemIndexCache.getInstance`, in the executor.
@@ -3785,7 +3830,7 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
     }
     let image = argument(parser, "microbe-bwa-image").expect("a required argument");
     let options = pathseq_bwa_options(parser);
-    let threads = bwa_threads();
+    let mut bwa = None;
     let mut loaded = false;
     for (input, output, paired) in [
         ("paired-input", "paired-output", true),
@@ -3814,20 +3859,25 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
         }
         // The reads are read again beside their alignments, so that neither are held.
         let every = |_: &BamRecord| true;
-        let mut batch = bwa::Batch::new(paired).map_err(pathseq_task_failure)?;
+        let mut batch = bwa::Batch::new(paired);
         for read in traversed(&source, &[], &every)? {
-            batch.push(&read?).map_err(pathseq_task_failure)?;
+            batch.push(&read?.read_bases);
         }
-        let bytes = bwa_image(&image)?;
-        if paired && batch.count() % 2 != 0 {
+        // Both inputs take the one dictionary, so that one index does for them.
+        let bwa = match &mut bwa {
+            Some(bwa) => bwa,
+            none => {
+                let bytes = bwa_image(&image)?;
+                none.insert(bwa::Bwa::new(bytes, options, bwa_threads(), &header))
+            }
+        };
+        if paired && !batch.count().is_multiple_of(2) {
             return Err(pathseq_task_failure(
                 "Bad input: Expected paired reads but there are an odd number".to_string(),
             ));
         }
-        let mut answers = batch
-            .align(&mut bwa::Bwa::new(&bytes, &options, threads, &header))
-            .map_err(pathseq_task_failure)?;
-        let landed = answers.used_contigs().map_err(pathseq_task_failure)?;
+        let mut answers = batch.align(bwa).map_err(pathseq_task_failure)?;
+        let landed = answers.landed().to_vec();
         let moved = pathseq_used_sequences(&mut header, landed, 1);
         let aligned = traversed(&source, &[], &every)?.map(|read| {
             let mut read = answers.primary(read?).map_err(pathseq_task_failure)?;
@@ -4491,7 +4541,7 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
 /// The run it replaces read and reverted every read before writing one, so its refusals come in
 /// that order: a traversal refusal anywhere, then the first read `revert` refuses, then the
 /// writer's. Past a refusal nothing more is written, the rest of the traversal is read for an
-/// earlier-ranked one, and the writer's scratch file is never renamed over `output`.
+/// earlier-ranked one, and the writer's scratch file is never put in `output`'s place.
 #[allow(clippy::too_many_arguments)]
 fn write_reverted_streamed(
     parser: &Parser,
@@ -4901,7 +4951,7 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     })?;
     let second_source = spark_reads_header(parser, &input2)?;
     let second_header = second_source.header().clone();
-    let second_source = spark_traversal_source(parser, &input2, second_source)?;
+    let second_source = spark_traversal_source(parser, &input2, second_source, false)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let keep_all: Filter = Box::new(|_| true);
@@ -5352,7 +5402,8 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
             }
             stage += 2;
         } else {
-            let text = gatk_tools::spark_metrics::quality_yield(records.iter(), false, headers);
+            // A fresh QualityYieldMetricsArgumentCollection: useOriginalQualities defaults to true.
+            let text = gatk_tools::spark_metrics::quality_yield(records.iter(), true, headers);
             write_multiple_metrics(&format!("{base}.qualityYieldMetrics.txt"), &text)?;
             stage += 1;
         }
@@ -5527,7 +5578,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     let sources = inputs
         .iter()
         .zip(sources)
-        .map(|(input, source)| spark_traversal_source(parser, input, source))
+        .map(|(input, source)| spark_traversal_source(parser, input, source, false))
         .collect::<Result<Vec<ReadsDataSource>, Thrown>>()?;
     let filter = read_filter(parser, &filters, &header)?;
     // `getReads`: a union, one partition an input, of the reads under the merged header. A read
@@ -6050,16 +6101,14 @@ fn traversed<'a>(
     )
 }
 
-/// The header as Disq writes it, and its order: of `@HD` the version, `GO` and then `SO`, and
-/// nothing else the input's line held (`SS`, say).
+/// The header `GATKSparkTool`'s merger makes of the input's, and its order: of `@HD` the current
+/// version, `GO` and then `SO`, and nothing else the input's line held (`SS`, say).
 fn disq_header(header: &SamHeader) -> (SamHeader, Option<String>) {
     let mut written = header.clone();
     written.attributes = SamHeader::default().attributes;
     written.set_group_order(header.attributes.get("GO").unwrap_or("none"));
     let sort_order = header.attributes.get("SO").map(str::to_string);
-    if let Some(order) = &sort_order {
-        written.set_sort_order(order);
-    }
+    written.set_sort_order(sort_order.as_deref().unwrap_or("unsorted"));
     (written, sort_order)
 }
 
@@ -6115,7 +6164,7 @@ fn write_spark_partitions<'a>(
 
 /// [`write_spark_partitions`], told which of the `.bai` and the `.sbi` to write.
 ///
-/// The reads are written as they come, to a scratch file renamed over `output` once they all are,
+/// The reads are written as they come, to a scratch file put in `output`'s place once they all are,
 /// and both indices are built beside them.
 fn write_spark_indexed<'a>(
     parser: &Parser,
@@ -6228,12 +6277,10 @@ fn write_spark_indexed<'a>(
     let mut records = 0u64;
     let written = gatk_tools::sam_output::write_file(path, |out| {
         let io = |error: std::io::Error| failed(output, error.to_string());
-        // The header part: a header-only BAM without its terminator.
-        let mut header_part =
-            htsjdk_bam::writer::BamWriter::with_compression(Vec::new(), header, level, deflater)
-                .and_then(|writer| writer.finish())
-                .map_err(io)?;
-        header_part.truncate(header_part.len() - gatk_engine::bgzf::EOF_BLOCK.len());
+        // The header part, by the writer that keeps the header's own version: the input's in the
+        // PathSeq tools, which read it past the merger.
+        let header_part =
+            htsjdk_bam::writer::write_bam_header_block_with(header, level, deflater).map_err(io)?;
         out.write_all(&header_part).map_err(io)?;
         let mut length = header_part.len() as u64;
         let mut encoded = Vec::new();
@@ -6347,7 +6394,7 @@ fn write_disq_cram(
     let parts =
         argument(parser, "output-shard-tmp-dir").unwrap_or_else(|| format!("{output}.parts/"));
     let header_id = format!("{parts}/header");
-    let mut source = htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
+    let mut source = cram_reference(&reference);
     let refused = |error: htsjdk_cram::reader::CramError| {
         Thrown::non_user(error.java_exception(), error.message())
     };
@@ -6355,10 +6402,16 @@ fn write_disq_cram(
     let options = super::reads_output::cram_options(1);
     // A writer given no records writes its header and the terminator; a partition's containers
     // are what a writer of the same header writes between the two.
-    let empty =
-        htsjdk_cram::writer::write_cram_with(header, &[], &header_id, &mut source, options, false)
-            .map_err(refused)?
-            .0;
+    let empty = htsjdk_cram::writer::write_cram_with(
+        header,
+        &[],
+        &header_id,
+        source.as_mut(),
+        options,
+        false,
+    )
+    .map_err(refused)?
+    .0;
     // `CramIO.ZERO_F_EOF_MARKER`, the version 3 terminator every writer ends with.
     let eof = 38;
     let header_length = empty.len() - eof;
@@ -6368,7 +6421,7 @@ fn write_disq_cram(
             header,
             partition,
             &header_id,
-            &mut source,
+            source.as_mut(),
             options,
             false,
         )
@@ -6443,11 +6496,8 @@ fn take_reads(
                 .map(Taken::AsRead)
         }
     };
-    let directory = argument(parser, "tmp-dir")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
     let mut sorter =
-        gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, directory);
+        gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, tmp_dir(parser));
     for record in records {
         sorter.push(record?).map_err(sort_failure(output))?;
     }

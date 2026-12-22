@@ -498,12 +498,8 @@ fn read_feature_vcf_at(
         read_feature_vcf(path)?.records.into_iter().for_each(keep);
         return Ok(());
     };
-    let refused = |text: &str| match htsjdk_vcf::reader::read_vcf(text) {
-        Err(failure) => Thrown {
-            failure: Failure::User,
-            exception: "htsjdk.tribble.TribbleException",
-            message: Some(failure.error.message()),
-        },
+    let refused = |text: &str| match parsed_vcf(path, text) {
+        Err(refusal) => refusal,
         Ok(_) => Thrown::non_user(PORT_FAILURE, "a record the whole read accepts was refused"),
     };
     // The records one at a time, as `read_vcf` decodes them; any refusal is the whole read's.
@@ -522,11 +518,7 @@ fn read_feature_vcf_at(
 
 fn read_feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
     let (_, text) = open_feature_input(path)?;
-    htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(failure.error.message()),
-    })
+    parsed_vcf(path, &text)
 }
 
 /// The run's arguments, read once.
@@ -689,8 +681,8 @@ fn restart() -> Thrown {
 /// has been written by then.
 const RESTART: &str = "gatk_rs::VariantRecalibratorRestart";
 
-/// The tool, the driving variants read as the traversal needs them when `stream` says so and the
-/// traversal has no `-L`, or read whole.
+/// The tool, the driving variants read as the traversal needs them when `stream` says so, or read
+/// whole.
 fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     let _ = resolve_read_filters(parser, "VariantRecalibrator")?;
     let settings = settings(parser);
@@ -717,7 +709,10 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         .flatten()
     {
         Some((driving, readers)) => (driving, Some(readers)),
-        None => (multi_variant::open(inputs, cross_validate)?, None),
+        None => (
+            multi_variant::open(inputs, cross_validate, intervals_specified(parser))?,
+            None,
+        ),
     };
     let dictionary = driving.dictionary();
     let first = &driving.inputs[0];
@@ -728,12 +723,6 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         first.codec,
         dictionary.clone(),
     )?;
-    // Only a traversal with no `-L` is streamed, and the restart is cheapest before the resources.
-    if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-        && readers.is_some()
-    {
-        return Err(restart());
-    }
     let contigs: Vec<(String, i32)> = dictionary
         .sequences
         .iter()
@@ -807,15 +796,15 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     let mut ignored: Vec<String> = arguments(parser, "ignore-filter");
     ignored.sort();
     ignored.dedup();
-    std::fs::write(&tranches_path, b"").map_err(|_| {
+    std::fs::write(&tranches_path, b"").map_err(|error| {
         if stream {
             // The whole run reads every input before it gets here.
             return restart();
         }
         Thrown::user(format!(
-            "Couldn't write file {} because exception {}",
+            "Couldn't write file {} because exception {tranches_path} ({})",
             java_absolute_path(&tranches_path),
-            tranches_path
+            spark_runners::java_io_reason(&error)
         ))
     })?;
     let mut resources = Vec::new();
@@ -915,10 +904,15 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     // A streamed traversal that stops for any reason starts again: the whole run reads every input
     // before the first record is looked at, so a reader's refusal would come first there.
     let records: Box<dyn Iterator<Item = Traversed<'_>>> = match readers.take() {
-        Some(readers) => Box::new(driving.stream(readers).map(|item| {
-            item.map(|(input, record)| (input, Cow::Owned(record)))
-                .map_err(|_| restart())
-        })),
+        Some(readers) => Box::new(
+            driving
+                .stream_copied(readers, intervals.as_deref())
+                .ok_or_else(restart)?
+                .map(|item| {
+                    item.map(|(input, record)| (input, Cow::Owned(record)))
+                        .map_err(|_| restart())
+                }),
+        ),
         None => {
             let (order, failure) = driving.merged(intervals.as_deref())?;
             Box::new(

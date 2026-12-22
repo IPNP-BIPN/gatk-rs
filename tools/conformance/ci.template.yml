@@ -46,6 +46,9 @@ jobs:
       heavy: ${{ steps.diff.outputs.code == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
       # The hours-long jobs (covering arrays, t=3, the fuzzer, the device) stay nightly, off the queue.
       full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+      # The integration tests' replay alone (16 runner-hours less than `full`): a pull request
+      # labelled `test-resources`, to measure tools/coverage/test_resources/measured.json.
+      replay: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'test-resources') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -775,6 +778,137 @@ jobs:
           path: tools/fuzz/findings/
           if-no-files-found: ignore
 
+  test-resources:
+    name: "The reference's integration tests, on both sides (shard ${{ matrix.shard }}/8)"
+    # V.12, criterion (1): every invocation GATK's `*IntegrationTest.java` makes on its
+    # `src/test/resources`, read statically into tools/coverage/test_resources/gatk.json, is run
+    # against the pinned oracle and against the port and compared like an array row. The number
+    # goes to tools/coverage/test_resources/measured.json, frozen from this job's artefacts like
+    # every other measurement; a divergence is a finding to fix or exclude in writing, not a red
+    # build. It loads (or rebuilds) the image itself, so the `test-resources` label runs it alone.
+    needs: changes
+    if: needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The pinned GATK sources, without their LFS payloads
+        # The Android SDK is not ours, and the Broad's image (8.5 GB), which the R and python
+        # tools' reference runs in, does not fit beside the LFS files without the room.
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["sha"])')
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/gatk.git gatk-src
+          test "$(git -C gatk-src rev-parse HEAD)" = "$sha"
+          python3 tools/coverage/test_resources.py lfs-include --shard ${{ matrix.shard }}/8 > /tmp/lfs-include
+          echo "lfs_key=$(sha256sum /tmp/lfs-include | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        # Only the large files the shard's invocations name, kept between runs so the Broad's LFS
+        # is not downloaded from on every push.
+        with:
+          path: gatk-src/.git/lfs
+          key: gatk-test-resources-lfs-${{ env.lfs_key }}
+
+      - name: The LFS files the shard's invocations name
+        run: |
+          cd gatk-src
+          git lfs install --local
+          git lfs pull --include "$(cat /tmp/lfs-include)"
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        # Rebuilt from the pinned inputs when the cache entry was evicted, as the other jobs do.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar && rm /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: The Broad's image, where the R and python tools' reference runs
+        # Pulled here, not left to `docker run`: on 16 Dec every shard left it to that implicit pull,
+        # and each R and python row measured docker's exit 125 instead of the tool (run 49882774115).
+        # A pull that fails now fails here, by name. The room is the toolchains this job does not use.
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker pull -q --platform linux/amd64 "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
+          df -h /
+
+      - name: nasm, which gkl-igzip needs to build, and h5py, which reads an HDF5 output back
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm python3-h5py
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --release -p gatk-cli
+
+      - name: Replay the shard's invocations against both sides
+        run: |
+          python3 tools/coverage/test_resources.py run --gatk gatk-src --port target/release/gatk-rs \
+            --shard ${{ matrix.shard }}/8 --jobs 2 --out test-resources-shard-${{ matrix.shard }}.json
+
+      - name: Publish the shard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-resources-shard-${{ matrix.shard }}
+          path: test-resources-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+
+  test-resources-measured:
+    name: The integration tests' replay, folded into one measurement
+    needs: [changes, test-resources]
+    # Skipped with the shards; run when one of them failed, so what the others measured is kept.
+    if: always() && needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-resources-shard-*
+          merge-multiple: true
+
+      - name: Fold the shards
+        run: |
+          git show HEAD:tools/coverage/test_resources/measured.json > /tmp/test-resources-committed.json
+          python3 tools/coverage/test_resources.py merge test-resources-shard-*.json
+          git --no-pager diff --stat tools/coverage/test_resources/measured.json
+
+      - name: The committed measurement is the one this run produces
+        # As the covering array's: a tool that matches fewer invocations than the committed file
+        # says, or diverges on one it matched, fails here with where the outputs part; one that
+        # matches more passes and asks for a re-freeze.
+        run: |
+          python3 tools/coverage/test_resources.py compare /tmp/test-resources-committed.json \
+            tools/coverage/test_resources/measured.json test-resources-shard-*.json
+
+      - name: Publish what the run measured
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-test-resources
+          path: |
+            tools/coverage/test_resources/measured.json
+            test-resources-shard-*.json
+          if-no-files-found: error
+
   limit-proofs:
     name: The known limits, re-proven on native x86-64
     # Each limit in tools/reports/limits.json that lifts a suite's comparison rule rests on a proof
@@ -948,13 +1082,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: The reference with R there to run its scripts
-        # gatk-rs-oracle has no Rscript on purpose, so this suite names the Broad's published image
+        # gatk-rs-oracle has no Rscript and no python on purpose, so these suites name the Broad's image
         # of the release, pinned by digest in the manifest's `oracle_with_r`. A separate image means
         # a separate pull, about 2.4 GB, which is why it is not in the `oracle` matrix.
         timeout-minutes: 30
         run: |
           docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
-          python3 tools/conformance/run_suite.py --suites r-plots
+          python3 tools/conformance/run_suite.py --suites "default-read-filters r-plots"
 
       - name: The port against what the reference just did
         # No PNG byte is compared: see tools/conformance/manifest.json. The dump is read directly,
@@ -973,6 +1107,59 @@ jobs:
           name: candidate-goldens-r-plots
           path: tools/conformance/pending/
           if-no-files-found: ignore
+
+  pure-rust:
+    name: The shipped binary builds without a C compiler
+    # Decision 0056 (htsjdk-rs#352): the default binary needs no C, Python, R or JVM. This builds it
+    # as release.yml does (`--profile dist`, default features) in a container whose C compiler is
+    # `false`: the `cc` and `cmake` crates read CC and CXX, so a build script that compiles C fails
+    # and the log names its crate. rustc still links through `cc`, which is the linker driver and
+    # not a compiler a build script can reach; the second step checks what the binary links.
+    #
+    # Some crates still need C: they are listed below, each with why, and a new one fails the job.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    container: rust:1.98.0-slim-bookworm
+    env:
+      CC: "false"
+      CXX: "false"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the shipped binary with no C compiler; only the listed crates may need C
+        # The exceptions, each with what removes it:
+        #   libz-sys        htsjdk-bgzf turns on flate2's C zlib; it leaves with the noodles migration
+        #   libdeflate-sys  htsjdk-bgzf's deflater, which leaves with the noodles migration, and the
+        #                   GenomicsDB query's inflater, until a Rust one is as fast
+        #   libsais-sys     the suffix array of bwa-mem4-index, which indexes an image's reference
+        #   bwa-mem3-sys    bwa-mem3 is C++, by the decision docs/bwa-mem3.md records; it stays
+        #   ring            TLS, waiting on Benjamin's decision
+        #   aws-lc-sys      TLS again, for gs:// and s3:// paths: object_store's crypto, same decision
+        # A crate not on the list fails the job; one on the list that no longer needs C is printed
+        # so the list can shrink.
+        shell: bash    # a container job's default is sh, which has no pipefail
+        run: |
+          set -o pipefail
+          allowed="aws-lc-sys bwa-mem3-sys libdeflate-sys libsais-sys libz-sys ring"
+          status=0
+          cargo build --profile dist --locked -p gatk-cli --keep-going 2>&1 | tee build.log || status=1
+          needs_c=$(sed -n 's/.*failed to run custom build command for `\([^ ]*\) v.*/\1/p' build.log | sort -u)
+          echo "build scripts that need C: ${needs_c:-none}"
+          new=$(for c in $needs_c; do case " $allowed " in (*" $c "*) ;; (*) echo "$c";; esac; done)
+          gone=$(for c in $allowed; do echo "$needs_c" | grep -qx "$c" || echo "$c"; done)
+          [ -z "$gone" ] || echo "no longer need C, drop them from the list: $gone"
+          if [ -n "$new" ]; then echo "new crates that need C: $new"; exit 1; fi
+          if [ "$status" = 1 ] && [ -z "$needs_c" ]; then echo "the build failed for another reason"; exit 1; fi
+          echo "built=$([ "$status" = 0 ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+        id: build
+
+      - name: It links nothing beyond the C runtime
+        if: steps.build.outputs.built == 'yes'
+        run: |
+          ldd target/dist/gatk-rs
+          extra=$(ldd target/dist/gatk-rs | grep -v -E 'linux-vdso|ld-linux|lib(c|m|gcc_s|pthread|dl|rt)\.so' || true)
+          if [ -n "$extra" ]; then echo "linked beyond the C runtime:"; echo "$extra"; exit 1; fi
 
   inventory:
     name: Inventory is internally consistent
@@ -1051,6 +1238,12 @@ jobs:
         # What each tool's state rests on, counted from the goldens and measurements committed
         # here, so a freeze that does not regenerate it fails.
         run: python3 tools/reports/generate.py --check
+
+      - name: The integration tests' replay is consistent with what it replays
+        # Without the oracle: every invocation of tools/coverage/test_resources/gatk.json that a
+        # ported tool makes is replayed or excluded in writing, and the committed counts are the
+        # ones the extraction, the exclusions and the manifest give today.
+        run: python3 tools/coverage/test_resources.py check
 
       - name: The covering array's masks are the declared ones
         # tools/coverage/run_array.py rewrites an output only through a rule it declares, so the

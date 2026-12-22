@@ -263,7 +263,7 @@ fn every_route_yields_the_contexts_the_reference_yields() {
                     None => whole_reference.as_slice(),
                     Some(given) => given,
                 };
-                context_iterator::with_empty_loci(covered, requested, &header)
+                context_iterator::with_empty_loci(covered, requested, &header).unwrap()
             }
             Route::RejectedEmptyIntervalList => unreachable!("handled above"),
         };

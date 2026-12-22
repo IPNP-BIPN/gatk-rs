@@ -19,29 +19,24 @@
 use super::*;
 use gatk_tools::extract_variant_annotations as extract;
 use gatk_tools::hdf5_writer::{Data, Hdf5File};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// One extracted record: its alternates, type and labels, as `Triple`s per datum.
 pub(super) type Metadata = Vec<extract::Extracted>;
 
-/// A resource: its labels and its records, each with the genotype facts the polymorphism check
-/// reads.
-pub(super) struct Resource {
+/// A `--resource`, opened, and the labels it gives.
+pub(super) struct OpenedResource {
+    input: VcfInput,
+    labels: BTreeSet<String>,
+}
+
+/// An [`OpenedResource`] as a traversal looks its records up.
+pub(super) struct Resource<'a> {
     /// The path as given, where no index stands beside it to answer a query.
     unindexed: Option<String>,
-    labels: BTreeSet<String>,
-    records: ResourceRecords,
+    labels: &'a BTreeSet<String>,
+    records: FeatureLookup<'a>,
 }
-
-enum ResourceRecords {
-    /// By where they start, which is all a match compares first; in file order within a start.
-    Whole(HashMap<(String, i32), Vec<ResourceRecord>>),
-    /// Read along a callset that is read along with them.
-    Walked(Box<std::cell::RefCell<crate::vcf_stream::FeatureWindow<'static>>>),
-}
-
-/// A resource record, with `hasGenotypes` and `isPolymorphicInSamples`.
-type ResourceRecord = (extract::Record, bool, bool);
 
 /// The port's reduced record, from a decoded one.
 pub(super) fn reduced(record: &htsjdk_vcf::variant::VariantContext) -> extract::Record {
@@ -106,21 +101,12 @@ fn genotype_facts(record: &htsjdk_vcf::variant::VariantContext) -> (bool, bool) 
     (has, record.alleles.len() > 1 && called != reference)
 }
 
-fn resource_record(record: &htsjdk_vcf::variant::VariantContext) -> ResourceRecord {
-    let (has, polymorphic) = genotype_facts(record);
-    (site(record), has, polymorphic)
-}
-
-/// A resource that cannot be read along the callset. Never seen: the tool then reads it whole.
-fn unwalkable() -> Thrown {
-    Thrown::non_user(PORT_FAILURE, "a resource that is not sorted".to_string())
-}
-
 /// The labels the resources give one record, or one of its alternates.
 fn matching_labels(
+    variant: &htsjdk_vcf::variant::VariantContext,
     record: &extract::Record,
     alternate: Option<&str>,
-    resources: &[Resource],
+    resources: &mut [Resource],
     arguments: &extract::Arguments,
 ) -> Result<BTreeSet<String>, Thrown> {
     let mut labels = BTreeSet::new();
@@ -132,31 +118,19 @@ fn matching_labels(
                  file, please index it using the bundled tool IndexFeatureFile"
             )));
         }
-        let matches = |(candidate, has_genotypes, polymorphic): &ResourceRecord| {
+        resource.records.reach(variant)?;
+        let matched = (resource.records.starting_at(variant).into_iter()).any(|candidate| {
+            let (has_genotypes, polymorphic) = genotype_facts(candidate);
             extract::is_matching_variant(
                 record,
-                candidate,
+                &site(candidate),
                 alternate,
                 arguments.trust_all_polymorphic,
-                *polymorphic,
-                *has_genotypes,
+                polymorphic,
+                has_genotypes,
                 arguments.strategy,
             )
-        };
-        let matched = match &resource.records {
-            ResourceRecords::Whole(records) => records
-                .get(&(record.contig.clone(), record.start))
-                .is_some_and(|at| at.iter().any(matches)),
-            ResourceRecords::Walked(window) => {
-                let start = i64::from(record.start);
-                (window.borrow_mut())
-                    .overlapping(&record.contig, start, start)
-                    .ok_or_else(unwalkable)?
-                    .any(|candidate| {
-                        candidate.start == start && matches(&resource_record(candidate))
-                    })
-            }
-        };
+        });
         if matched {
             labels.extend(resource.labels.iter().cloned());
         }
@@ -164,10 +138,11 @@ fn matching_labels(
     Ok(labels)
 }
 
-/// `extractVariantMetadata`.
+/// `extractVariantMetadata`, over `variant` and its [`reduced`] record.
 pub(super) fn metadata(
+    variant: &htsjdk_vcf::variant::VariantContext,
     record: &extract::Record,
-    resources: &[Resource],
+    resources: &mut [Resource],
     arguments: &extract::Arguments,
     extract_unlabeled: bool,
 ) -> Result<Metadata, Thrown> {
@@ -182,7 +157,7 @@ pub(super) fn metadata(
             ));
         };
         if arguments.modes.contains(&kind) {
-            let labels = matching_labels(record, None, resources, arguments)?;
+            let labels = matching_labels(variant, record, None, resources, arguments)?;
             if extract_unlabeled || !labels.is_empty() {
                 return Ok(vec![extract::Extracted {
                     alternates: record.alternates.clone(),
@@ -209,7 +184,7 @@ pub(super) fn metadata(
             Ok(extract::Extracted {
                 alternates: vec![alternate.clone()],
                 variant_type: extract::allele_specific_variant_type(&record.reference, alternate),
-                labels: matching_labels(record, Some(alternate), resources, arguments)?,
+                labels: matching_labels(variant, record, Some(alternate), resources, arguments)?,
             })
         })
         .collect();
@@ -339,24 +314,15 @@ pub(super) fn validate_output_files(paths: &[&str]) -> Result<(), Thrown> {
 pub(super) struct LabelledStart {
     pub(super) annotations_path: String,
     pub(super) vcf_path: String,
-    pub(super) resources: Vec<Resource>,
     pub(super) arguments: extract::Arguments,
     pub(super) allele_specific: bool,
     pub(super) names: Vec<String>,
     pub(super) sorted_labels: Vec<String>,
 }
 
-/// `LabeledVariantAnnotationsWalker.onTraversalStart`, up to the VCF's header.
-///
-/// `walked` is for a callset read a record at a time, whose resources are then read along with it.
-/// One that cannot be is a refusal, on which the tool reads everything whole.
-pub(super) fn labelled_walker_start(
-    parser: &Parser,
-    prefix: &str,
-    header_lines: &[htsjdk_vcf::header::HeaderLine],
-    walked: bool,
-) -> Result<LabelledStart, Thrown> {
-    // The resources are feature inputs, opened at startup.
+/// The `--resource`s, feature inputs opened at startup: their records left to read when `stream`,
+/// for a callset read a record at a time.
+pub(super) fn open_resources(parser: &Parser, stream: bool) -> Result<Vec<OpenedResource>, Thrown> {
     let resource_values: Vec<(String, Vec<(String, String)>)> = parser
         .definitions()
         .iter()
@@ -375,43 +341,57 @@ pub(super) fn labelled_walker_start(
             }
         })
         .unwrap_or_default();
-    let mut resources = Vec::new();
-    for (path, attributes) in &resource_values {
-        if walked {
-            let (file, lines, header_lines) = open_vcf_stream(path).ok_or_else(unwalkable)?;
-            // The window lives as long as the tool, and so does the header it reads with.
-            let file: &'static htsjdk_vcf::reader::VcfFile = Box::leak(Box::new(file));
-            let body = crate::vcf_stream::Body::Stream(lines);
-            let window = crate::vcf_stream::FeatureWindow::new(
-                crate::vcf_stream::Records::new(body, file, header_lines),
-                header_contigs(&file.header),
-                {
-                    let path = path.clone();
-                    move || open_vcf_stream(&path).map(|(_, lines, _)| lines)
-                },
-            );
-            let records = ResourceRecords::Walked(Box::new(window.into()));
-            resources.push((path.clone(), attributes.clone(), records));
-            continue;
-        }
-        let (_, resource_text) = open_feature_input(path)?;
-        let resource_file =
-            htsjdk_vcf::reader::read_vcf(&resource_text).map_err(|failure| Thrown {
-                failure: Failure::User,
-                exception: "htsjdk.tribble.TribbleException",
-                message: Some(failure.error.message()),
+    (resource_values.into_iter())
+        .map(|(path, attributes)| {
+            let input = VcfInput::open(&path, stream, |path| {
+                let (_, text) = open_feature_input(path)?;
+                let file = parsed_vcf(path, &text)?;
+                Ok((text, file))
             })?;
-        let mut records: HashMap<_, Vec<ResourceRecord>> = HashMap::new();
-        for record in &resource_file.records {
-            (records.entry((record.contig.clone(), record.start as i32)))
-                .or_default()
-                .push(resource_record(record));
-        }
-        let records = ResourceRecords::Whole(records);
-        resources.push((path.clone(), attributes.clone(), records));
-    }
+            let labels = attributes.into_iter().filter(|(_, value)| value == "true");
+            Ok(OpenedResource {
+                input,
+                labels: labels.map(|(key, _)| key).collect(),
+            })
+        })
+        .collect()
+}
 
-    // `onTraversalStart`.
+/// The resources as the traversal of the callset under `driving` looks them up.
+pub(super) fn looked_up<'a>(
+    resources: &'a mut [OpenedResource],
+    driving: &'a htsjdk_vcf::VcfHeader,
+    arguments: &extract::Arguments,
+) -> Result<Vec<Resource<'a>>, Thrown> {
+    // Only `isPolymorphicInSamples` looks at a resource's genotypes.
+    let calls = if arguments.trust_all_polymorphic {
+        Calls::Skipped
+    } else {
+        Calls::Read
+    };
+    (resources.iter_mut())
+        .map(|OpenedResource { input, labels }| {
+            Ok(Resource {
+                unindexed: (!has_feature_index(&input.path)).then(|| input.path.clone()),
+                labels,
+                records: FeatureLookup::new(input, driving, calls)?,
+            })
+        })
+        .collect()
+}
+
+/// [`FeatureLookup::finish`] of each resource, once the traversal is over.
+pub(super) fn looked_through(resources: Vec<Resource>) -> Result<(), Thrown> {
+    (resources.into_iter()).try_for_each(|resource| resource.records.finish())
+}
+
+/// `LabeledVariantAnnotationsWalker.onTraversalStart`, up to the VCF's header.
+pub(super) fn labelled_walker_start(
+    parser: &Parser,
+    prefix: &str,
+    header_lines: &[htsjdk_vcf::header::HeaderLine],
+    resources: &[OpenedResource],
+) -> Result<LabelledStart, Thrown> {
     let mut ignored: BTreeSet<String> = arguments(parser, "ignore-filter").into_iter().collect();
     ignored.remove("null");
     let modes: BTreeSet<extract::VariantType> = {
@@ -441,22 +421,9 @@ pub(super) fn labelled_walker_start(
     let annotations_path = format!("{prefix}{}", extract::ANNOTATIONS_HDF5_SUFFIX);
     let vcf_path = format!("{prefix}{}", if gzip { ".vcf.gz" } else { ".vcf" });
     validate_output_files(&[&annotations_path, &vcf_path])?;
-    let mut labels: BTreeSet<String> = BTreeSet::new();
-    let mut loaded = Vec::new();
-    for (path, attributes, records) in resources {
-        let own: BTreeSet<String> = attributes
-            .iter()
-            .filter(|(_, value)| value == "true")
-            .map(|(key, _)| key.clone())
-            .collect();
-        labels.extend(own.iter().cloned());
-        let indexed = std::path::Path::new(&index_feature_file::default_output(&path)).is_file();
-        loaded.push(Resource {
-            unindexed: (!indexed).then_some(path),
-            labels: own,
-            records,
-        });
-    }
+    let labels: BTreeSet<String> = (resources.iter())
+        .flat_map(|resource| resource.labels.iter().cloned())
+        .collect();
     extract::check_resource_labels(&labels).map_err(|message| Thrown {
         failure: Failure::User,
         exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
@@ -522,7 +489,6 @@ pub(super) fn labelled_walker_start(
     Ok(LabelledStart {
         annotations_path,
         vcf_path,
-        resources: loaded,
         arguments,
         allele_specific,
         names,
@@ -543,18 +509,16 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
     let prefix = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(failure.error.message()),
-    })?;
-    let start = labelled_walker_start(parser, &prefix, &file.header.lines, false)?;
+    let file = parsed_vcf(&input, &text)?;
+    let mut opened = open_resources(parser, false)?;
+    let start = labelled_walker_start(parser, &prefix, &file.header.lines, &opened)?;
     let header = labels_header(parser, &start, vcf_dictionary(&text))?;
     let vcf_path = start.vcf_path.clone();
+    let mut resources = looked_up(&mut opened, &file.header, &start.arguments)?;
     let mut extraction = Extraction::new(parser, start);
     let mut written = Vec::new();
     for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
-        written.extend(extraction.of(record)?);
+        written.extend(extraction.of(record, &mut resources)?);
     }
     let text = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
@@ -566,15 +530,19 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
 fn extract_streamed(parser: &Parser) -> Option<Outcome> {
     let prefix = argument(parser, "output")?;
     let input = StreamedVariants::open(parser, "ExtractVariantAnnotations")?;
-    let start = labelled_walker_start(parser, &prefix, &input.file.header.lines, true).ok()?;
-    let dictionary = vcf_dictionary(&input.walker.text);
-    let header = labels_header(parser, &start, dictionary).ok()?;
+    let mut opened = open_resources(parser, true).ok()?;
+    let file = &input.file;
+    let start = labelled_walker_start(parser, &prefix, &file.header.lines, &opened).ok()?;
+    let header = labels_header(parser, &start, vcf_dictionary(&input.walker.text)).ok()?;
     let vcf_path = start.vcf_path.clone();
+    let mut resources = looked_up(&mut opened, &file.header, &start.arguments).ok()?;
     let mut extraction = Extraction::new(parser, start);
-    write_streamed(parser, &input, &vcf_path, false, header, |record| {
-        extraction.of(&record).ok()
+    let writer = write_streamed(parser, &input, &vcf_path, false, header, |record| {
+        extraction.of(&record, &mut resources).ok()
     })?;
-    Some(extraction.finish(&prefix, || Ok(())))
+    looked_through(resources).ok()?;
+    let written = put_in_place(parser, writer)?;
+    Some(extraction.finish(&prefix, || written))
 }
 
 /// The header of the sites labelled, written before the first record.
@@ -655,16 +623,17 @@ impl Extraction {
     fn of(
         &mut self,
         record: &htsjdk_vcf::variant::VariantContext,
+        resources: &mut [Resource],
     ) -> Result<Option<htsjdk_vcf::variant::VariantContext>, Thrown> {
         let LabelledStart {
-            resources,
             arguments,
             allele_specific,
             names,
             ..
         } = &self.start;
         let reduced_record = reduced(record);
-        let found = metadata(&reduced_record, resources, arguments, self.maximum > 0)?;
+        let unlabeled = self.maximum > 0;
+        let found = metadata(record, &reduced_record, resources, arguments, unlabeled)?;
         let rows = |labeled: bool| -> Vec<extract::Row> {
             (found.iter())
                 .filter(|e| e.labels.is_empty() != labeled)

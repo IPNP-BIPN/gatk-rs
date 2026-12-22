@@ -55,9 +55,11 @@
 //! tool: `WellformedReadFilter`'s `HAS_READ_GROUP` drops the read first. Measured with that filter
 //! disabled, the run ends in `java.lang.NullPointerException`.
 
+use std::collections::HashMap;
+
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::Tag;
 
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 
@@ -114,16 +116,11 @@ impl Splitter {
         read: &BamRecord,
         header: &SamHeader,
     ) -> Result<Option<String>, NoReadGroup> {
-        let id = match read.tags.get(Tag::new(b"RG")) {
-            Some(TagValue::Str(id)) => id.clone(),
-            _ => return Err(NoReadGroup),
-        };
-        let group = header
-            .read_groups
-            .iter()
-            .find(|group| group.id == id)
-            .ok_or(NoReadGroup)?;
-        Ok(self.value(group))
+        let group = read.tags.with_str(Tag::new(b"RG"), |id| {
+            let id = id?;
+            header.read_groups.iter().find(|group| group.id == id)
+        });
+        Ok(self.value(group.ok_or(NoReadGroup)?))
     }
 }
 
@@ -332,9 +329,9 @@ pub fn split_reads_with(
 pub type SplitFile = (std::path::PathBuf, Option<Vec<u8>>);
 
 /// [`split_reads_with`] into `directory` as the reads come, holding neither the reads nor the
-/// files: each file is written to a scratch file beside it, renamed once every read is written. The
-/// first refusal, the traversal's or a key's, removes the scratch files and leaves `directory` as it
-/// was. Returns each file in the order the files were opened.
+/// files: each file waits in a scratch file, put in place once every read is written. The first
+/// refusal, the traversal's or a key's, leaves `directory` as it was. Returns each file in the
+/// order the files were opened.
 #[allow(clippy::too_many_arguments)]
 pub fn split_reads_to(
     directory: &std::path::Path,
@@ -347,6 +344,7 @@ pub fn split_reads_to(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<Vec<SplitFile>, crate::sam_output::RewriteError<SplitError>> {
+    use crate::output_file::Scratch;
     use crate::sam_output::RewriteError;
     type Writer = htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>;
     let input_header = source.header();
@@ -368,16 +366,16 @@ pub fn split_reads_to(
         }
     }
 
-    let mut files: Vec<(std::path::PathBuf, std::path::PathBuf, bool)> = Vec::new();
+    let mut files: Vec<(std::path::PathBuf, Scratch, bool)> = Vec::new();
     let mut writers: Vec<Writer> = Vec::new();
     let open = |key: &str,
                 header: &SamHeader,
-                files: &mut Vec<(std::path::PathBuf, std::path::PathBuf, bool)>,
+                files: &mut Vec<(std::path::PathBuf, Scratch, bool)>,
                 writers: &mut Vec<Writer>|
      -> std::io::Result<()> {
         let path = directory.join(file_name(base_name, key, extension));
-        let scratch = crate::sam_output::scratch_beside(&path);
-        let file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&scratch)?);
+        let (scratch, file) = Scratch::create(&path)?;
+        let file = std::io::BufWriter::with_capacity(1 << 20, file);
         files.push((path, scratch, false));
         let writer =
             htsjdk_bam::writer::BamWriter::with_compression(file, header, level, deflater)?;
@@ -387,12 +385,27 @@ pub fn split_reads_to(
         Ok(())
     };
 
+    let write = |writer: &mut Writer, record: &BamRecord| {
+        writer
+            .write(record)
+            .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))
+    };
     let run = || -> Result<(), RewriteError<SplitError>> {
         for (key, header) in keys.iter().zip(&headers) {
             open(key, header, &mut files, &mut writers).map_err(RewriteError::Io)?;
         }
+        // The writer of each read group seen: a read's key is a function of its read group.
+        let mut writer_of: HashMap<String, usize> = HashMap::new();
+        let group = Tag::new(b"RG");
         for record in records {
             let record = record.map_err(RewriteError::Traversal)?;
+            if let Some(at) = record
+                .tags
+                .with_str(group, |id| writer_of.get(id?).copied())
+            {
+                write(&mut writers[at], &record)?;
+                continue;
+            }
             let key = key_for_read(&record, input_header, splitters)
                 .map_err(|error| RewriteError::Refusal(SplitError::NoReadGroup(error)))?;
             let at = match keys.iter().position(|existing| *existing == key) {
@@ -408,43 +421,32 @@ pub fn split_reads_to(
                     keys.len() - 1
                 }
             };
-            writers[at]
-                .write(&record)
-                .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))?;
+            write(&mut writers[at], &record)?;
+            record.tags.with_str(group, |id| {
+                writer_of.extend(id.map(|id| (id.to_string(), at)));
+            });
         }
         Ok(())
     };
-    let ended = run();
+    run()?;
     let mut done = Vec::with_capacity(files.len());
-    let mut finished = ended.and_then(|()| {
-        for (writer, (path, scratch, index)) in writers.into_iter().zip(&files) {
-            let (out, bai) = if *index {
-                let (out, bai) = writer.finish_with_index().map_err(RewriteError::Io)?;
-                (out, Some(bai))
-            } else {
-                (writer.finish().map_err(RewriteError::Io)?, None)
-            };
-            out.into_inner()
-                .map_err(|error| RewriteError::Io(error.into_error()))?;
-            done.push((path.clone(), scratch.clone(), bai));
-        }
-        Ok(())
-    });
-    if finished.is_ok() {
-        for (path, scratch, _) in &done {
-            if let Err(error) = std::fs::rename(scratch, path) {
-                finished = Err(RewriteError::Io(error));
-                break;
-            }
-        }
+    for (writer, (path, scratch, index)) in writers.into_iter().zip(files) {
+        let (out, bai) = if index {
+            let (out, bai) = writer.finish_with_index().map_err(RewriteError::Io)?;
+            (out, Some(bai))
+        } else {
+            (writer.finish().map_err(RewriteError::Io)?, None)
+        };
+        out.into_inner()
+            .map_err(|error| RewriteError::Io(error.into_error()))?;
+        done.push((path, scratch, bai));
     }
-    if let Err(error) = finished {
-        for (_, scratch, _) in &files {
-            let _ = std::fs::remove_file(scratch);
-        }
-        return Err(error);
-    }
-    Ok(done.into_iter().map(|(path, _, bai)| (path, bai)).collect())
+    done.into_iter()
+        .map(|(path, scratch, bai)| {
+            scratch.put_in_place(&path).map_err(RewriteError::Io)?;
+            Ok((path, bai))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -472,8 +474,10 @@ mod tests {
     fn read(group: Option<&str>) -> BamRecord {
         let mut read = BamRecord::default();
         if let Some(group) = group {
-            read.tags
-                .insert(Tag::new(b"RG"), TagValue::Str(group.to_string()));
+            read.tags.insert(
+                Tag::new(b"RG"),
+                htsjdk_bam::tag::TagValue::Str(group.to_string()),
+            );
         }
         read
     }

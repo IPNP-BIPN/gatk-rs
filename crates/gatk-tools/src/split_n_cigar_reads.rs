@@ -377,6 +377,8 @@ fn split_and_sort(
             // ALLOW_ALL_READS unless the caller replaced it.
             if arguments.refactor_ndn_cigar_reads {
                 record.cigar = refactor_ndn_to_n(&record.cigar);
+                // `setCigar`, stale even for the cigar it had, as in `left_align_indels`.
+                record.tags.forget_raw();
             }
             if !filter(&record) {
                 continue;

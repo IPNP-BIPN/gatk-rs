@@ -131,15 +131,14 @@ The first two are bugs, reported for fixing; they are listed here until they are
 - `--dragen-pd-pair-hmm-implementation` and `--likelihood-calculation-engine` beyond `PairHMM` and
   `FlowBased` are refused.
 - More than one `-I` is refused, so Mutect2 tumor-normal mode is not available. Tumor-only is not
-  refused, but on small regions it currently runs far longer than HaplotypeCaller does (reported,
-  not yet timed against GATK).
+  refused.
 - Mutect2: `--genotype-germline-sites-fraction` below 1, which draws from an unseeded generator.
 
 **Read walkers (PrintReads, ApplyBQSR, and others that share their start-up).** More than one
 `--input` is refused.
 
 **Joint calling.**
-- GenomicsDBImport refuses 19 options, among them `--bypass-feature-reader` and
+- GenomicsDBImport refuses 18 options, among them
   `--merge-contigs-into-num-partitions`, `--consolidate` over an update, and remote workspaces.
   `--genomicsdb-update-workspace-path` adds samples to a workspace this port or GATK wrote.
 - GenotypeGVCFs refuses annotations it does not finalize yet, by name, and the deprecated `RAW_MQ`

@@ -92,7 +92,7 @@ jobs:
       - id: plan
         # Suites pinned to another image (the Broad's, for R) cannot follow upstream and are left out.
         env:
-          SUITES: ${{ github.event_name == 'pull_request' && 'readfilters pair-hmm apply-bqsr' || inputs.suites }}
+          SUITES: ${{ github.event_name == 'pull_request' && 'readfilters pair-hmm apply-bqsr tool-argument-declarations' || inputs.suites }}
           ARRAYS: ${{ github.event_name == 'pull_request' && '-' || inputs.arrays }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"

@@ -581,8 +581,73 @@ fn an_uninformative_hom_ref_is_a_no_call() {
         0,
         &options,
     )
+    .expect("counts")
     .genotypes[0];
     let no_call = gatk_tools::calculate_genotype_posteriors::NO_CALL;
     assert_eq!(called.alleles, vec![no_call, no_call]);
     assert_eq!(called.posteriors, Some(vec![0, 0, 0]));
+}
+
+/// GATK 4.7.0.0 on the 1000 Genomes phase 1 callset, whose multiallelic records carry one AC:
+/// `Variant does not contain the same number of MLE allele counts as alternate alleles for record
+/// at chr20:367522`.
+#[test]
+fn a_resource_with_one_count_for_two_alternates_is_refused() {
+    let allele = |bases: &str, is_ref| Allele {
+        bases: bases.to_string(),
+        is_ref,
+    };
+    let record = Record {
+        id: ".".to_string(),
+        start: 367522,
+        alleles: vec![allele("C", true), allele("G", false), allele("T", false)],
+        attributes: [
+            ("AC".to_string(), "3".to_string()),
+            ("AN".to_string(), "10".to_string()),
+        ]
+        .into(),
+        genotypes: Vec::new(),
+    };
+    let refusal = gatk_tools::calculate_genotype_posteriors::calculate_posterior_probs(
+        &record,
+        std::slice::from_ref(&record),
+        0,
+        &Options::default(),
+    )
+    .expect_err("one count for two alternates");
+    assert_eq!(
+        refusal.message("chr20"),
+        "Variant does not contain the same number of MLE allele counts as alternate alleles for \
+         record at chr20:367522"
+    );
+}
+
+/// GATK 4.7.0.0 on a supporting record of the same start and another reference base: an
+/// `IllegalStateException`, the callset's reference named first.
+#[test]
+fn a_resource_whose_reference_disagrees_is_refused() {
+    let record = |reference: &str| Record {
+        id: ".".to_string(),
+        start: 100,
+        alleles: [(reference, true), ("G", false)]
+            .map(|(bases, is_ref)| Allele {
+                bases: bases.to_string(),
+                is_ref,
+            })
+            .into(),
+        attributes: BTreeMap::new(),
+        genotypes: Vec::new(),
+    };
+    let refusal = gatk_tools::calculate_genotype_posteriors::calculate_posterior_probs(
+        &record("A"),
+        &[record("C")],
+        0,
+        &Options::default(),
+    )
+    .expect_err("two references");
+    assert_eq!(
+        refusal.message("chr20"),
+        "The provided variant file(s) have inconsistent references for the same position(s) at \
+         chr20:100, C* vs. A*"
+    );
 }
