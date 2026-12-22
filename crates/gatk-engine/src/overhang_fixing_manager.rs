@@ -115,7 +115,7 @@ impl OverhangError {
                 "readGroup added to manager is empty, which is not allowed".to_string()
             }
             OverhangError::Reference(text) => text.clone(),
-            OverhangError::Clip(error) => format!("{error:?}"),
+            OverhangError::Clip(error) => error.message(),
             OverhangError::SaTag(error) => error.message(),
         }
     }

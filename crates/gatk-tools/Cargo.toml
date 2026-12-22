@@ -38,6 +38,8 @@ libz-rs-sys = "0.6"
 libdeflate-sys = "1"
 # A query from the middle of a contig streams the fragment's gzipped book-keeping to its tile.
 flate2 = "1"
+# Only to tell htsjdk-bgzf's writer, which asks it, to deflate on the thread that writes.
+rayon = "1"
 md-5.workspace = true
 # The GenomicsDB query writes VCF text, mostly integers, as fast as it can.
 itoa = "1"

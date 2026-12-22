@@ -332,13 +332,8 @@ pub fn determine_collapse_threshold(
             .and_then(crate::flow_based_read::platform);
         let max_class = match platform {
             Some("ULTIMA") if group.attributes.get("FO").is_none() => {
-                return Err((
-                    "java.lang.RuntimeException",
-                    format!(
-                        "Malformed Ultima read group identified, aborting: SAMReadGroupRecord{{ID: {}}}",
-                        group.id
-                    ),
-                ))
+                let refusal = crate::flow_based_read::malformed_ultima(group);
+                return Err((refusal.class, refusal.message));
             }
             Some(_) => match group.attributes.get("mc") {
                 None => crate::flow_based_read::MAX_CLASS,

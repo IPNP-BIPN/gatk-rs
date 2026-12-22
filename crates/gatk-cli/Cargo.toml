@@ -36,8 +36,15 @@ htsjdk-bam.workspace = true
 htsjdk-bgzf.workspace = true
 htsjdk-nio.workspace = true
 md-5.workspace = true
+# The pool htsjdk-cram's reader decodes in, which bounds the containers it holds.
+rayon = "1"
 # SplitCRAM, which walks a CRAM's containers and writes them back.
 htsjdk-cram.workspace = true
+# Decodes the containers of a CRAM that hold nothing htsjdk reads by a rule of its own.
+noodles-core = "0.21.0"
+noodles-cram = "0.105.0"
+noodles-fasta = "0.71.0"
+noodles-sam = "0.96.0"
 # The index a VCF WRITER builds on the fly, which is not the one IndexFeatureFile builds from the
 # same file: the dictionary is properties and the file's own stats are left at zero.
 htsjdk-tribble.workspace = true

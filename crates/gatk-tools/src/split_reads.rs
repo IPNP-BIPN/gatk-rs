@@ -332,7 +332,7 @@ pub fn split_reads_with(
 pub type SplitFile = (std::path::PathBuf, Option<Vec<u8>>);
 
 /// [`split_reads_with`] into `directory` as the reads come, holding neither the reads nor the
-/// files: each file is written to a scratch file beside it, renamed once every read is written. The
+/// files, all of them BAM: each file is written to a scratch file beside it, renamed once every read is written. The
 /// first refusal, the traversal's or a key's, removes the scratch files and leaves `directory` as it
 /// was. Returns each file in the order the files were opened.
 #[allow(clippy::too_many_arguments)]
@@ -347,7 +347,7 @@ pub fn split_reads_to(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<Vec<SplitFile>, crate::sam_output::RewriteError<SplitError>> {
-    use crate::sam_output::RewriteError;
+    use crate::sam_output::{RewriteError, SortCheck};
     type Writer = htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>;
     let input_header = source.header();
     let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
@@ -369,21 +369,23 @@ pub fn split_reads_to(
     }
 
     let mut files: Vec<(std::path::PathBuf, std::path::PathBuf, bool)> = Vec::new();
-    let mut writers: Vec<Writer> = Vec::new();
+    let mut writers: Vec<(Writer, SortCheck)> = Vec::new();
     let open = |key: &str,
                 header: &SamHeader,
                 files: &mut Vec<(std::path::PathBuf, std::path::PathBuf, bool)>,
-                writers: &mut Vec<Writer>|
+                writers: &mut Vec<(Writer, SortCheck)>|
      -> std::io::Result<()> {
         let path = directory.join(file_name(base_name, key, extension));
         let scratch = crate::sam_output::scratch_beside(&path);
         let file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&scratch)?);
+        let order = SortCheck::new(header, &path);
         files.push((path, scratch, false));
         let writer =
             htsjdk_bam::writer::BamWriter::with_compression(file, header, level, deflater)?;
         let index = options.create_output_bam_index && crate::sam_output::indexes(header);
         files.last_mut().expect("just pushed").2 = index;
-        writers.push(if index { writer.with_index() } else { writer });
+        let writer = if index { writer.with_index() } else { writer };
+        writers.push((writer, order));
         Ok(())
     };
 
@@ -408,7 +410,9 @@ pub fn split_reads_to(
                     keys.len() - 1
                 }
             };
-            writers[at]
+            let (writer, order) = &mut writers[at];
+            order.check(&record).map_err(RewriteError::Traversal)?;
+            writer
                 .write(&record)
                 .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))?;
         }
@@ -417,7 +421,7 @@ pub fn split_reads_to(
     let ended = run();
     let mut done = Vec::with_capacity(files.len());
     let mut finished = ended.and_then(|()| {
-        for (writer, (path, scratch, index)) in writers.into_iter().zip(&files) {
+        for ((writer, _), (path, scratch, index)) in writers.into_iter().zip(&files) {
             let (out, bai) = if *index {
                 let (out, bai) = writer.finish_with_index().map_err(RewriteError::Io)?;
                 (out, Some(bai))

@@ -62,6 +62,8 @@ impl Default for Options {
 pub enum LocusWalkerError {
     /// `CommandLineException.BadArgumentValue` on a negative `--max-depth-per-sample`.
     NegativeMaxDepth(i32),
+    /// `new LocusIteratorByState` over a header without a read group.
+    NoSamples,
     /// `Utils.nonEmpty` inside `IntervalOverlappingIterator`: intervals were given as an empty
     /// list and empty loci were not asked for.
     EmptyIntervalList,
@@ -155,6 +157,10 @@ pub fn traverse<'a>(
     options: Options,
     filter: &dyn Fn(&BamRecord) -> bool,
 ) -> Result<Vec<Applied<'a>>, LocusWalkerError> {
+    options.downsampling_info()?;
+    if header.read_groups.is_empty() {
+        return Err(LocusWalkerError::NoSamples);
+    }
     let route = context_iterator::route(options.emit_empty_loci, intervals);
     if route == Route::RejectedEmptyIntervalList {
         return Err(LocusWalkerError::EmptyIntervalList);
@@ -277,6 +283,9 @@ pub fn for_each_streamed<E>(
     mut apply: impl FnMut(Applied<'_>) -> bool,
 ) -> Result<(), Stopped<E>> {
     assert!(streams(&options), "options for_each_streamed reproduces");
+    if header.read_groups.is_empty() {
+        return Err(Stopped::Locus(LocusWalkerError::NoSamples));
+    }
     let route = context_iterator::route(options.emit_empty_loci, intervals);
     if route == Route::RejectedEmptyIntervalList {
         return Err(Stopped::Locus(LocusWalkerError::EmptyIntervalList));

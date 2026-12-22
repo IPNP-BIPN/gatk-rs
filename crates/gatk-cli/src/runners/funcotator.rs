@@ -7,25 +7,7 @@
 
 use super::*;
 
-/// `Path.toUri().toString()` for a local path: `file://` in front of the ABSOLUTE path, the
-/// characters a URI cannot carry escaped, and a trailing slash when the path is an existing
-/// directory.
-pub(super) fn java_file_uri(path: &str) -> String {
-    let absolute = java_absolute_path(path);
-    let mut out = String::from("file://");
-    for byte in absolute.bytes() {
-        let keep = byte.is_ascii_alphanumeric() || b"/-_.!~*'()@&=+$,;:".contains(&byte);
-        if keep {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    if std::path::Path::new(&absolute).is_dir() && !out.ends_with('/') {
-        out.push('/');
-    }
-    out
-}
+pub(super) use gatk_tools::gatk_path::file_uri as java_file_uri;
 
 /// `FuncotatorDataSourceDownloader`: a data source archive copied, checked and unpacked.
 ///

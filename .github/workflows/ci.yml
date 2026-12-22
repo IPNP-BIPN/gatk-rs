@@ -709,12 +709,12 @@ jobs:
             suites: "htsget-reader interpreter-tools genomicsdb-import genomicsdb-query sv-evidence"
           - group: oracle-backed
             index: "74/75"
-            slug: "sv-partitions-gcnv-frozen-nvscorevariants-vets-isolation-forest-port-limitations"
-            suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest port-limitations"
+            slug: "sv-partitions-gcnv-frozen-nvscorevariants-vets-isolation-forest-read-inputs"
+            suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest read-inputs"
           - group: oracle-backed
             index: "75/75"
-            slug: "gcnv-ploidy-paths"
-            suites: "gcnv-ploidy-paths"
+            slug: "port-limitations-gcnv-ploidy-paths"
+            suites: "port-limitations gcnv-ploidy-paths"
     steps:
       - uses: actions/checkout@v7
 

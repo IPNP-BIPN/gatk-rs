@@ -1118,6 +1118,11 @@ dependencies = [
  "libc",
  "md-5",
  "mimalloc",
+ "noodles-core",
+ "noodles-cram",
+ "noodles-fasta",
+ "noodles-sam",
+ "rayon",
  "rcgen",
  "rustls",
  "sha2",
@@ -1219,6 +1224,7 @@ dependencies = [
  "libdeflate-sys",
  "libz-rs-sys",
  "md-5",
+ "rayon",
  "regex",
  "serde_json",
  "sha2",
@@ -1969,6 +1975,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2127,6 +2142,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "noodles-cram"
+version = "0.105.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e750e5de14311afaf800926c16a212e848feebf02ad951de176f8279c0fa7b9"
+dependencies = [
+ "bitflags",
+ "bstr",
+ "bzip2 0.6.1",
+ "flate2",
+ "indexmap",
+ "lexical-core",
+ "lzma-rust2",
+ "md-5",
+ "noodles-bam",
+ "noodles-core",
+ "noodles-fasta",
+ "noodles-sam",
+]
+
+[[package]]
 name = "noodles-csi"
 version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2135,6 +2170,18 @@ dependencies = [
  "bit-vec 0.10.2",
  "bstr",
  "indexmap",
+ "noodles-bgzf",
+ "noodles-core",
+]
+
+[[package]]
+name = "noodles-fasta"
+version = "0.71.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8460e75dc8d6f47c359368ffd3765a4f2292aafd231a982c015bde8093f79e73"
+dependencies = [
+ "bstr",
+ "memchr",
  "noodles-bgzf",
  "noodles-core",
 ]
