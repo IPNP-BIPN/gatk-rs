@@ -176,12 +176,13 @@ fn refusals() {
         argv.extend(to(extra));
         argv
     };
-    let workspace = format!("gendb://{dump}/ws");
+    // The BCF codec is read, not refused: its records are the reference's, measured in gatk-tools.
+    let bcf = gatk_cli::run(&select(
+        &format!("gendb://{dump}/ws"),
+        &["--genomicsdb-use-bcf-codec"],
+    ));
+    assert_eq!(bcf.status, 0, "bcf-codec: {}", bcf.stderr);
     for (label, argv) in [
-        (
-            "bcf-codec",
-            select(&workspace, &["--genomicsdb-use-bcf-codec"]),
-        ),
         ("cloud", select("gendb.gs://bucket/ws", &[])),
         (
             "two-fragments",

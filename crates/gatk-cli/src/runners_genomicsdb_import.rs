@@ -61,7 +61,8 @@ fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thro
         return Err(Thrown::non_user(
             "htsjdk.tribble.TribbleException$MalformedFeatureFile",
             format!(
-                "Unable to parse header with error: {absolute}, for input source: file://{absolute}"
+                "Unable to parse header with error: {absolute}, for input source: {}",
+                java_path_uri(path)
             ),
         ));
     }

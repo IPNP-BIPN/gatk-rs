@@ -1999,9 +1999,7 @@ fn variant_walker_startup(parser: &Parser, tool: &str) -> Result<VariantWalkerSt
     let input = argument(parser, "variant").ok_or_else(|| {
         Thrown::command_line("Argument variant was missing: Argument 'variant' is required")
     })?;
-    if matches!(tool, "GenotypeGVCFs" | "GnarlyGenotyper" | "SelectVariants")
-        && genomicsdb_query_runner::genomicsdb_path(&input).is_some()
-    {
+    if genomicsdb_query_runner::genomicsdb_path(&input).is_some() {
         return genomicsdb_query_runner::genomicsdb_startup(parser, tool, input);
     }
     variant_walker_startup_over(parser, input)
@@ -23468,7 +23466,11 @@ fn select_variants_tracks(parser: &Parser, samples: &[String]) -> Result<SelectT
         let Some(path) = argument(parser, name) else {
             return Ok(None);
         };
-        let (_, text) = open_feature_input(&path)?;
+        let text = if genomicsdb_query_runner::genomicsdb_path(&path).is_some() {
+            genomicsdb_query_runner::genomicsdb_feature_text(parser, "SelectVariants", &path)?
+        } else {
+            open_feature_input(&path)?.1
+        };
         let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
             exception: "htsjdk.tribble.TribbleException",
