@@ -135,3 +135,62 @@ fn an_updated_dictionary_keeps_its_assembly() {
     assert!(written.contains(contig), "{written}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `SVClusterIntegrationTest#testDefragmentation`: two depth-only calls of one carrier, 300 bases
+/// apart, are one call over both; a third past the padding stays alone.
+#[test]
+fn a_fragmented_deletion_is_one_call() {
+    let dir = std::env::temp_dir().join(format!("replay-defragment-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    std::fs::write(at("r.fasta"), format!(">chr1\n{}\n", "ACGT".repeat(5000))).unwrap();
+    std::fs::write(at("r.fasta.fai"), "chr1\t20000\t6\t20000\t20001\n").unwrap();
+    std::fs::write(at("r.dict"), "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:20000\n").unwrap();
+    std::fs::write(at("ploidy.tsv"), "SAMPLE\tchr1\ns1\t2\n").unwrap();
+    let call = |start: u32, end: u32| {
+        format!(
+            "chr1\t{start}\td{start}\tN\t<DEL>\t.\tPASS\tEND={end};SVTYPE=DEL;ALGORITHMS=depth\
+             \tGT:ECN\t0/1:2\n"
+        )
+    };
+    let calls = "##fileformat=VCFv4.2\n\
+        ##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type\">\n\
+        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+        ##INFO=<ID=ALGORITHMS,Number=.,Type=String,Description=\"Algorithms\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        ##FORMAT=<ID=ECN,Number=1,Type=Integer,Description=\"Expected copy number\">\n\
+        ##contig=<ID=chr1,length=20000>\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n"
+        .to_string()
+        + &call(1000, 3000)
+        + &call(3300, 5300)
+        + &call(12000, 13000);
+    std::fs::write(at("in.vcf"), calls).unwrap();
+
+    let (code, message) = refusal(&[
+        "SVCluster",
+        "-V",
+        &at("in.vcf"),
+        "-R",
+        &at("r.fasta"),
+        "--ploidy-table",
+        &at("ploidy.tsv"),
+        "--algorithm",
+        "DEFRAGMENT_CNV",
+        "-O",
+        &at("out.vcf"),
+    ]);
+    assert_eq!((code, message.as_str()), (0, ""));
+    let written = std::fs::read_to_string(at("out.vcf")).unwrap();
+    let spans: Vec<_> = written
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let end = fields[7].split(';').find(|field| field.starts_with("END="));
+            (fields[1], end.unwrap())
+        })
+        .collect();
+    assert_eq!(spans, [("1000", "END=5300"), ("12000", "END=13000")]);
+    std::fs::remove_dir_all(&dir).ok();
+}
