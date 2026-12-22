@@ -17,6 +17,7 @@
 //! * **`afterNthPass`**: the labelled matrix (skipped with a warning when nothing was labelled),
 //!   then the reservoir's, which refuses an empty reservoir AFTER the first file is written.
 use super::*;
+use gatk_tools::create_read_count_panel_of_normals::{write_chunked_matrix, MAXIMUM_CHUNK_SIZE};
 use gatk_tools::extract_variant_annotations as extract;
 use gatk_tools::hdf5_writer::{Data, Hdf5File};
 use std::collections::BTreeSet;
@@ -259,7 +260,6 @@ impl Columns {
 
     /// `writeHDF5`.
     pub(super) fn into_hdf5(self, names: &[String]) -> Vec<u8> {
-        let rows = self.contig.len();
         let mut file = Hdf5File::new();
         // `writeIntervals`.
         file.double_matrix(
@@ -271,18 +271,7 @@ impl Columns {
             file.dataset("/alleles/ref", Data::Strings(self.reference));
             file.dataset("/alleles/alt", Data::Strings(self.alternate));
         }
-        file.string_array("/annotations/names", names);
-        // `writeChunkedDoubleMatrix`, which needs one chunk for any matrix this corpus makes.
-        file.double_array("/annotations/num_rows", &[rows as f64]);
-        file.double_array("/annotations/num_columns", &[names.len() as f64]);
-        file.double_array("/annotations/num_chunks", &[1.0]);
-        file.dataset(
-            "/annotations/chunk_0",
-            Data::Doubles {
-                shape: vec![rows as u64, if rows == 0 { 0 } else { names.len() as u64 }],
-                values: self.annotations,
-            },
-        );
+        write_annotations(&mut file, names, self.annotations, MAXIMUM_CHUNK_SIZE);
         file.double_array("/labels/snp", &self.snp);
         for (label, rows) in &self.labels {
             let rows: Vec<f64> = rows.iter().map(|has| f64::from(*has)).collect();
@@ -290,6 +279,24 @@ impl Columns {
         }
         file.to_bytes()
     }
+}
+
+/// `/annotations` in every file of `LabeledVariantAnnotationsData`: the names, and the rows, which
+/// `values` holds one after another.
+pub(super) fn write_annotations(
+    file: &mut Hdf5File,
+    names: &[String],
+    values: Vec<f64>,
+    maximum_chunk_size: i64,
+) {
+    file.string_array("/annotations/names", names);
+    write_chunked_matrix(
+        file,
+        "/annotations",
+        names.len(),
+        values,
+        maximum_chunk_size,
+    );
 }
 
 /// `CopyNumberArgumentValidationUtils.validateOutputFiles`: a file that does not exist needs a
@@ -710,5 +717,43 @@ impl Extraction {
         );
         write_file(&path, &self.unlabeled.into_hdf5(names))?;
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gatk_tools::create_read_count_panel_of_normals::read_chunked_matrix;
+    use gatk_tools::hdf5_reader::Hdf5Reader;
+
+    /// `HDF5Utils.writeChunkedDoubleMatrix`: whole rows, as many as the limit holds.
+    #[test]
+    fn annotations_past_the_limit_are_cut_into_chunks() {
+        let names = ["DP", "QD"].map(String::from);
+        let rows: Vec<Vec<f64>> = (0..6).map(|i| vec![f64::from(i), 0.5]).collect();
+        for (limit, chunks) in [
+            (2, vec![1; 6]),
+            (5, vec![2, 2, 2]),
+            (8, vec![4, 2]),
+            (11, vec![5, 1]),
+            (12, vec![6]),
+            (MAXIMUM_CHUNK_SIZE, vec![6]),
+        ] {
+            let mut file = Hdf5File::new();
+            write_annotations(&mut file, &names, rows.concat(), limit);
+            let file = Hdf5Reader::open(file.to_bytes()).unwrap();
+            let scalar = |name: &str| file.doubles(&format!("/annotations/{name}")).unwrap().1;
+            assert_eq!(scalar("num_rows"), [6.0]);
+            assert_eq!(scalar("num_columns"), [2.0]);
+            assert_eq!(scalar("num_chunks"), [chunks.len() as f64], "{limit}");
+            for (chunk, rows) in chunks.iter().enumerate() {
+                let shape = file
+                    .doubles(&format!("/annotations/chunk_{chunk}"))
+                    .unwrap()
+                    .0;
+                assert_eq!(shape, [*rows, 2], "chunk {chunk} of {limit}");
+            }
+            assert_eq!(read_chunked_matrix(&file, "/annotations").unwrap(), rows);
+        }
     }
 }

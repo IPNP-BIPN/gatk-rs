@@ -40,9 +40,10 @@
 //! segmenter's native port (`gatk_tools::gcnv_segments`) stays a library for now.
 use super::extract_variant_annotations_runner::{
     labelled_walker_start, looked_through, looked_up, metadata, open_resources, reduced,
-    validate_output_files, Columns, LabelledStart, Resource,
+    validate_output_files, write_annotations, Columns, LabelledStart, Resource,
 };
 use super::*;
+use gatk_tools::create_read_count_panel_of_normals::MAXIMUM_CHUNK_SIZE;
 use gatk_tools::empirical_distribution::EmpiricalDistribution;
 use gatk_tools::extract_variant_annotations as extract;
 use gatk_tools::h5py_scores;
@@ -576,18 +577,12 @@ fn java_tmp_dir(parser: &Parser) -> String {
 }
 
 /// `LabeledVariantAnnotationsData.subsetAnnotationsToTemporaryFile`'s file, once `subset` has
-/// made its checks: the names and the rows as one chunk.
+/// made its checks.
 fn subset_file(tmp_dir: &str, names: &[String], rows: &[&Vec<f64>]) -> Result<TempFile, Thrown> {
     let temp = TempFile::new(tmp_dir, "subset.annot", ".hdf5")?;
     let mut file = Hdf5File::new();
-    file.string_array("/annotations/names", names);
-    file.double_array("/annotations/num_rows", &[rows.len() as f64]);
-    file.double_array("/annotations/num_columns", &[names.len() as f64]);
-    file.double_array("/annotations/num_chunks", &[1.0]);
-    file.double_matrix(
-        "/annotations/chunk_0",
-        &rows.iter().map(|row| (*row).clone()).collect::<Vec<_>>(),
-    );
+    let values = rows.iter().flat_map(|row| row.iter().copied()).collect();
+    write_annotations(&mut file, names, values, MAXIMUM_CHUNK_SIZE);
     write_file(&temp.0, &file.to_bytes())?;
     Ok(temp)
 }

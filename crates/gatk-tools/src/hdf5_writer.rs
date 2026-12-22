@@ -54,12 +54,12 @@ impl Hdf5File {
         Self::default()
     }
 
-    /// A one-dimensional array of doubles.
     /// A dataset handed over as it is held.
     pub fn dataset(&mut self, path: &str, data: Data) {
         self.datasets.insert(path.to_string(), data);
     }
 
+    /// A one-dimensional array of doubles.
     pub fn double_array(&mut self, path: &str, values: &[f64]) {
         self.datasets.insert(
             path.to_string(),
