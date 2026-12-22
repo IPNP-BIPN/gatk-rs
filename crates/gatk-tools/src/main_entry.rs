@@ -129,6 +129,18 @@ impl Thrown {
         }
     }
 
+    /// What `work` answers, or the exception that unwound through it.
+    pub fn catch<T>(work: impl FnOnce() -> Result<T, Self>) -> Result<T, Self> {
+        use gatk_engine::java_exception::JavaException;
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+            match payload.downcast::<JavaException>() {
+                Ok(thrown) => Err(Self::non_user(thrown.class, thrown.message)),
+                Err(panic) => resume_unwind(panic),
+            }
+        })
+    }
+
     /// Whether `handleUserException` is the handler this reaches.
     pub fn is_user(&self) -> bool {
         is_user_exception(self.failure)

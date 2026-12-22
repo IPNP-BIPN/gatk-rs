@@ -32,6 +32,7 @@ use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
 use gatk_engine::reads::ReadsDataSource;
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
+use gatk_tools::sam_output::PartialFile;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
@@ -3995,6 +3996,7 @@ pub fn pileup(parser: &Parser) -> Outcome {
     if streamable {
         let scratch = format!("{output}.partial");
         if let Ok(file) = std::fs::File::create(&scratch) {
+            let scratch = PartialFile(scratch.into());
             let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
             let mut window = BaseWindow::default();
             let reads = gatk_tools::read_walker::traverse_iter(
@@ -4031,12 +4033,10 @@ pub fn pileup(parser: &Parser) -> Outcome {
             );
             let written = done.is_ok()
                 && std::io::Write::flush(&mut out).is_ok()
-                && std::fs::rename(&scratch, &output).is_ok();
+                && std::fs::rename(&scratch.0, &output).is_ok();
             if written {
                 return Ok(None);
             }
-            drop(out);
-            let _ = std::fs::remove_file(&scratch);
             bases = load(&mut reference, true)?;
         }
     }
@@ -8270,7 +8270,10 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                     contexts.peek(),
                     Some(Ok(context)) if context.contig == interval.contig && context.position == position
                 );
-                let locus = if covered {
+                let counted = bases.as_ref().is_none_or(|bases| {
+                    coverage::is_regular_base(bases[(position - interval.start) as usize])
+                });
+                let locus = if covered && counted {
                     let context = contexts.next().expect("peeked").expect("peeked");
                     let elements =
                         context
@@ -8294,9 +8297,6 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                 } else {
                     coverage::count_pileup(&interval.contig, position, width, [], 0, 0)
                 };
-                let counted = bases.as_ref().is_none_or(|bases| {
-                    coverage::is_regular_base(bases[(position - interval.start) as usize])
-                });
                 gene_tracker.push(&locus, counted);
                 interval_tracker.push(&locus, counted);
                 if !counted {
@@ -12611,7 +12611,7 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
                     let Some((position, shard)) = units.get(unit) else {
                         break;
                     };
-                    let result = collect_shard(&traversal[*position], shard);
+                    let result = Thrown::catch(|| collect_shard(&traversal[*position], shard));
                     done.lock().expect("no worker panicked")[unit] = Some(result);
                 });
             }
@@ -17854,18 +17854,20 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
     };
     // The state of one locus, over the reference base under it.
     let state_of = |one: &gatk_tools::locus_walker::Applied<'_>, base: u8| {
-        let pileup: Vec<gatk_tools::callable_loci::Element> = one
-            .context
-            .pileup
-            .elements
-            .iter()
-            .map(|element| gatk_tools::callable_loci::Element {
-                mapping_quality: i32::from(element.read.mapping_quality),
-                base_quality: element.qual() as i32,
+        let pileup = one.context.pileup.elements.iter().map(|element| {
+            let mapping_quality = i32::from(element.read.mapping_quality);
+            gatk_tools::callable_loci::Element {
+                mapping_quality,
+                // A read may have no quality to give, and one mapped too low is never asked.
+                base_quality: if mapping_quality >= thresholds.min_mapping_quality {
+                    i32::from(element.qual() as i8)
+                } else {
+                    0
+                },
                 is_deletion: element.is_deletion(),
-            })
-            .collect();
-        gatk_tools::callable_loci::state_at(base, &pileup, &thresholds)
+            }
+        });
+        gatk_tools::callable_loci::state_at(base, pileup, &thresholds)
     };
 
     // A locus at a time into a file beside the output, when the traversal allows it; any refusal
@@ -17878,6 +17880,7 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
         .then(|| std::fs::File::create(&scratch).ok())
         .flatten()
     {
+        let scratch = PartialFile(scratch.into());
         let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
         let mut window = BaseWindow::default();
         let mut writer = gatk_tools::callable_loci::Writer::new(format);
@@ -17926,18 +17929,16 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
                 // The contigs the whole-list path reads after the traversal, for the refusal one
                 // may raise there.
                 for (name, length) in reference.sequences().to_vec() {
-                    if let Err(error) = reference.query(&name, 1, length as i32) {
-                        let _ = std::fs::remove_file(&scratch);
-                        return Err(Thrown::user(format!("{error:?}")));
-                    }
+                    reference
+                        .query(&name, 1, length as i32)
+                        .map_err(|error| Thrown::user(format!("{error:?}")))?;
                 }
-                if std::fs::rename(&scratch, &output).is_ok() {
+                if std::fs::rename(&scratch.0, &output).is_ok() {
                     write_file(&summary_output, summary.as_bytes())?;
                     return Ok(None);
                 }
             }
         }
-        let _ = std::fs::remove_file(&scratch);
     }
 
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
@@ -18342,7 +18343,7 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
     // whole table and write it once, as before, so their failures are unchanged.
     let output = argument(parser, "output");
     let mut partial = output.as_ref().and_then(|path| {
-        let partial = PartialFile(format!("{path}.partial"));
+        let partial = PartialFile(format!("{path}.partial").into());
         let file = std::fs::File::create(&partial.0).ok()?;
         Some((partial, std::io::BufWriter::new(file)))
     });
@@ -23641,15 +23642,6 @@ enum VariantSink {
     Text(String),
 }
 
-/// A file removed when it is dropped, which after the rename onto the output is a no-op.
-struct PartialFile(String);
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 struct TabixStream {
     creator: htsjdk_tribble::tabix::TabixIndexCreator,
     /// Where a refusal of the finished index says the file is.
@@ -23717,7 +23709,7 @@ impl VariantStreamWriter {
         create_index: bool,
         create_md5: bool,
     ) -> Result<Self, Thrown> {
-        let partial = PartialFile(format!("{output}.partial"));
+        let partial = PartialFile(format!("{output}.partial").into());
         let mut tabix = None;
         // A BCF is encoded from the whole text, as `write_variant_file` does it.
         let sink =

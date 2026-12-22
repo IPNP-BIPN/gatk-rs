@@ -347,7 +347,7 @@ pub fn split_reads_to(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<Vec<SplitFile>, crate::sam_output::RewriteError<SplitError>> {
-    use crate::sam_output::RewriteError;
+    use crate::sam_output::{PartialFile, RewriteError};
     type Writer = htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>;
     let input_header = source.header();
     let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
@@ -368,17 +368,17 @@ pub fn split_reads_to(
         }
     }
 
-    let mut files: Vec<(std::path::PathBuf, std::path::PathBuf, bool)> = Vec::new();
+    let mut files: Vec<(std::path::PathBuf, PartialFile, bool)> = Vec::new();
     let mut writers: Vec<Writer> = Vec::new();
     let open = |key: &str,
                 header: &SamHeader,
-                files: &mut Vec<(std::path::PathBuf, std::path::PathBuf, bool)>,
+                files: &mut Vec<(std::path::PathBuf, PartialFile, bool)>,
                 writers: &mut Vec<Writer>|
      -> std::io::Result<()> {
         let path = directory.join(file_name(base_name, key, extension));
         let scratch = crate::sam_output::scratch_beside(&path);
         let file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&scratch)?);
-        files.push((path, scratch, false));
+        files.push((path, PartialFile(scratch), false));
         let writer =
             htsjdk_bam::writer::BamWriter::with_compression(file, header, level, deflater)?;
         let index = options.create_output_bam_index && crate::sam_output::indexes(header);
@@ -416,7 +416,7 @@ pub fn split_reads_to(
     };
     let ended = run();
     let mut done = Vec::with_capacity(files.len());
-    let mut finished = ended.and_then(|()| {
+    ended.and_then(|()| {
         for (writer, (path, scratch, index)) in writers.into_iter().zip(&files) {
             let (out, bai) = if *index {
                 let (out, bai) = writer.finish_with_index().map_err(RewriteError::Io)?;
@@ -426,23 +426,12 @@ pub fn split_reads_to(
             };
             out.into_inner()
                 .map_err(|error| RewriteError::Io(error.into_error()))?;
-            done.push((path.clone(), scratch.clone(), bai));
+            done.push((path.clone(), &scratch.0, bai));
         }
         Ok(())
-    });
-    if finished.is_ok() {
-        for (path, scratch, _) in &done {
-            if let Err(error) = std::fs::rename(scratch, path) {
-                finished = Err(RewriteError::Io(error));
-                break;
-            }
-        }
-    }
-    if let Err(error) = finished {
-        for (_, scratch, _) in &files {
-            let _ = std::fs::remove_file(scratch);
-        }
-        return Err(error);
+    })?;
+    for (path, scratch, _) in &done {
+        std::fs::rename(scratch, path).map_err(RewriteError::Io)?;
     }
     Ok(done.into_iter().map(|(path, _, bai)| (path, bai)).collect())
 }

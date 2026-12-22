@@ -853,6 +853,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             |record: &BamRecord| filter(record),
         );
         if let (Ok(reads), Ok(file)) = (reads, std::fs::File::create(&scratch)) {
+            let scratch = PartialFile(scratch.into());
             let shards: Vec<gatk_engine::interval::SimpleInterval> =
                 shards_of(&whole, shard_size).collect();
             let shuffle = flag(parser, "shuffle");
@@ -901,23 +902,20 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                 // The whole-list path reads every contig here, and a refusal is its answer.
                 if let Some(source) = reference.as_mut() {
                     for (name, length) in source.sequences().to_vec() {
-                        if let Err(error) = source.query(&name, 1, length as i32) {
-                            let _ = std::fs::remove_file(&scratch);
-                            return Err(Thrown::user(format!("{error:?}")));
-                        }
+                        source
+                            .query(&name, 1, length as i32)
+                            .map_err(|error| Thrown::user(format!("{error:?}")))?;
                     }
                 }
                 let directory = std::path::Path::new(&output);
                 std::fs::create_dir_all(directory)
-                    .and_then(|()| std::fs::rename(&scratch, directory.join("part-00000")))
+                    .and_then(|()| std::fs::rename(&scratch.0, directory.join("part-00000")))
                     .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
                     .map_err(|error| {
-                        let _ = std::fs::remove_file(&scratch);
                         Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
                     })?;
                 return Ok(None);
             }
-            let _ = std::fs::remove_file(&scratch);
         }
     }
 

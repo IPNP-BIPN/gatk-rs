@@ -177,7 +177,7 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
         }
         Ok(parser) => {
             let _ = gatk_tools::tool_stdout::take();
-            let result = work(&parser, &mut stderr);
+            let result = Thrown::catch(|| work(&parser, &mut stderr));
             // `instanceMain`'s `finally`: a non-zero return earns the FAQ link, the run's last line.
             if matches!(result, Ok(code) if code != 0) && !flag(&parser, "QUIET") {
                 stderr.push_str(

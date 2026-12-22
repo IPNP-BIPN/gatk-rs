@@ -71,7 +71,7 @@ fn run_capturing(
     stdout: &mut String,
 ) -> Result<Option<String>, Thrown> {
     let _ = gatk_tools::tool_stdout::take();
-    let result = runner(main_entry::tool_arguments(args));
+    let result = Thrown::catch(|| runner(main_entry::tool_arguments(args)));
     stdout.push_str(&gatk_tools::tool_stdout::take());
     result
 }

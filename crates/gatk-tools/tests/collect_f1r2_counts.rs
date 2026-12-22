@@ -154,20 +154,17 @@ fn pileup(reads: &[Read], locus: usize) -> Vec<Element<'_>> {
         let offset = locus - read.start;
         // The cigar is 12M2D18M, so the two deleted reference positions are the thirteenth and
         // fourteenth of the span and every read base after them sits two further along.
-        let (base, qual, deletion) = if read.deletion && (12..14).contains(&offset) {
-            (b'D', 0u8, true)
+        let deletion = read.deletion && (12..14).contains(&offset);
+        let index = if read.deletion && offset >= 14 {
+            offset - 2
         } else {
-            let index = if read.deletion && offset >= 14 {
-                offset - 2
-            } else {
-                offset
-            };
-            (read.bases[index], read.quals[index], false)
+            offset
         };
         elements.push(Element {
             sample: &read.sample,
-            base,
-            qual,
+            bases: &read.bases,
+            quals: &read.quals,
+            offset: index as i32,
             reverse_strand: read.reverse,
             first_of_pair: false,
             mapping_quality: read.mapping_quality,

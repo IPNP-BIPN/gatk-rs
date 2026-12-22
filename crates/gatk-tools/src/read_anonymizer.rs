@@ -40,8 +40,11 @@
 //! mapped, and alignment agrees with the header. Six of the seven are what `WellformedReadFilter`
 //! itself is made of, listed separately.
 
+use gatk_engine::interval::SimpleInterval;
+use gatk_engine::java_exception::{at, throw};
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 use crate::sam_output::{header_for_sam_writer, write_records, Options};
@@ -69,6 +72,23 @@ impl Default for AnonymizerArguments {
             use_simple_cigar: false,
         }
     }
+}
+
+/// `new SimpleInterval(read.getContig(), read.getStart(), read.getEnd())`.
+fn interval_of(read: &BamRecord, header: &SamHeader) -> SimpleInterval {
+    crate::read_walker::read_interval(read, header).unwrap_or_else(|| {
+        let contig = header.sequences.get(read.reference_index as usize);
+        let (contig, start, end) = match contig {
+            Some(contig) if !gatk_engine::read::is_unmapped(read) => {
+                (&contig.name[..], read.alignment_start, read.alignment_end())
+            }
+            _ => ("null", 0, 0),
+        };
+        throw(
+            "java.lang.IllegalArgumentException",
+            format!("Invalid interval. Contig:{contig} start:{start} end:{end}"),
+        )
+    })
 }
 
 /// `anonymizeRead(read, referenceContext)`.
@@ -105,8 +125,8 @@ pub fn anonymize_read(
             // Kept as they are, bases and qualities both.
             Op::S | Op::Eq => {
                 for i in 0..length {
-                    new_bases.push(record.read_bases[read_index + i]);
-                    new_quals.push(record.base_qualities[read_index + i]);
+                    new_bases.push(at(&record.read_bases, (read_index + i) as i32));
+                    new_quals.push(at(&record.base_qualities, (read_index + i) as i32));
                 }
                 (Some(element.op), element.length)
             }
@@ -115,8 +135,9 @@ pub fn anonymize_read(
                     new_bases.push(reference_bases[ref_index + i]);
                     // A base that already agreed keeps its own quality; one that was replaced takes
                     // the reference quality.
-                    if record.read_bases[read_index + i] == reference_bases[ref_index + i] {
-                        new_quals.push(record.base_qualities[read_index + i]);
+                    let index = (read_index + i) as i32;
+                    if at(&record.read_bases, index) == reference_bases[ref_index + i] {
+                        new_quals.push(at(&record.base_qualities, index));
                     } else {
                         new_quals.push(arguments.ref_base_quality);
                     }
@@ -227,6 +248,7 @@ pub fn read_anonymizer_with(
     )?;
     let mut anonymised = Vec::with_capacity(applied.len());
     for mut entry in applied {
+        interval_of(&entry.read, source.header());
         let bases = entry
             .context
             .bases(reference)
@@ -268,7 +290,7 @@ pub fn read_anonymizer_to(
     let anonymised = traversed.map(|record| {
         let read = record?;
         // `traverse_with_reference`'s windowless context: the read's own span.
-        let interval = crate::read_walker::read_interval(&read, source_header);
+        let interval = Some(interval_of(&read, source_header));
         let mut context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
             .unwrap_or_else(|_| gatk_engine::context::ReferenceContext::empty());
         let bases = context.bases(reference).map_err(|error| match error {

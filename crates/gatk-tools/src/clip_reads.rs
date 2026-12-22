@@ -85,6 +85,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 
 use gatk_engine::clipping::{ClipError, ClippingOp, ClippingRepresentation, ReadClipper};
+use gatk_engine::java_exception::at;
 use gatk_engine::java_format::format_decimals;
 use gatk_engine::read;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
@@ -422,7 +423,7 @@ fn clip_bad_quality_scores(
     let (mut clip_sum, mut last_max, mut clip_point) = (0i32, -1i32, -1i32);
     for i in (0..read_len).rev() {
         let base_index = if reverse { read_len - i - 1 } else { i };
-        let qual = read.base_qualities[base_index as usize] as i32;
+        let qual = i32::from(at(&read.base_qualities, base_index) as i8);
         clip_sum += threshold - qual;
         // `>= lastMax`, not `>`: a plateau moves the clip point on, so the longest tail at the
         // maximum wins rather than the first one to reach it.

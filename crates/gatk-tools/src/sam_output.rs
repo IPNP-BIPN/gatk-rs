@@ -231,33 +231,26 @@ pub fn write_file<T, E>(
         Ok(file) => file,
         Err(error) => return Ok(Err(error)),
     };
+    let partial = (!in_place).then(|| PartialFile(scratch));
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    let value = match write(&mut out) {
-        Ok(value) => value,
-        Err(error) => {
-            if !in_place {
-                let _ = std::fs::remove_file(&scratch);
-            }
-            return Err(error);
-        }
-    };
+    let value = write(&mut out)?;
     let finished = out
         .into_inner()
         .map_err(|error| error.into_error())
-        .and_then(|_| {
-            if in_place {
-                Ok(())
-            } else {
-                std::fs::rename(&scratch, path)
-            }
+        .and_then(|_| match &partial {
+            Some(partial) => std::fs::rename(&partial.0, path),
+            None => Ok(()),
         });
-    if let Err(error) = finished {
-        if !in_place {
-            let _ = std::fs::remove_file(&scratch);
-        }
-        return Ok(Err(error));
+    Ok(finished.map(|()| value))
+}
+
+/// A file removed when it is dropped, which after the rename onto the output is a no-op.
+pub struct PartialFile(pub std::path::PathBuf);
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    Ok(Ok(value))
 }
 
 /// A read walker whose `apply` rewrites a read and hands it to the writer: each read of `records`

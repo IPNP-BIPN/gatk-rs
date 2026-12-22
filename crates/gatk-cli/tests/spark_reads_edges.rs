@@ -43,6 +43,12 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let output = std::fs::read_to_string(path("out"))
         .or_else(|_| std::fs::read_to_string(path("out.qualityYieldMetrics.txt")))
         .unwrap_or_default();
+    let mut left = std::fs::read_dir(&dir).expect("the scratch directory");
+    let partial = left.find(|entry| {
+        let name = entry.as_ref().expect("an entry").file_name();
+        name.to_string_lossy().ends_with(".partial")
+    });
+    assert!(partial.is_none(), "{case}: {partial:?}");
     let _ = std::fs::remove_dir_all(&dir);
     (outcome.status, outcome.stderr, output)
 }
@@ -460,6 +466,84 @@ fn a_quality_no_count_holds_is_refused_under_a_called_base_alone() {
     assert_eq!(status, 3, "{stderr}");
     let refusal = "Index -56 out of bounds for length 128";
     assert!(stderr.contains(refusal), "{stderr}");
+}
+
+/// A first quality of 0xFF is no quality at all, and Java's own index into none is what refuses
+/// the read: where a quality is asked for, and no earlier.
+#[test]
+fn a_read_without_qualities_is_refused_where_one_is_asked_for() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let first = "java.lang.ArrayIndexOutOfBoundsException: Index 0 out of bounds for length 0";
+    let last = "java.lang.ArrayIndexOutOfBoundsException: Index 9 out of bounds for length 0";
+    let run = |args: &[&str], sam: &str, qualities: &[u8]| {
+        let lax = &["-I", "{in}", "--disable-tool-default-read-filters", "true"];
+        let change = |read: &mut htsjdk_bam::record::BamRecord| {
+            read.base_qualities = qualities[..qualities.len().min(read.read_bases.len())].to_vec();
+        };
+        let (status, stderr, _) = run_bam("none", sam, change, &[args, lax].concat());
+        (status, stderr)
+    };
+    let written = &["-R", "{ref}", "-O", "{out}"][..];
+    let loci = &["-L", "chr1:1-600"][..];
+    for (tool, more, refusal) in [
+        ("PileupSpark", &[][..], first),
+        ("Pileup", &[], first),
+        (
+            "CallableLoci",
+            &["-L", "chr1:1-600", "--summary", "{bam}"],
+            first,
+        ),
+        ("CollectAllelicCounts", loci, first),
+        ("CollectAllelicCountsSpark", loci, first),
+        ("CollectF1R2Counts", &[], first),
+        ("DepthOfCoverage", loci, first),
+        ("HaplotypeCaller", &[], first),
+        ("HaplotypeCallerSpark", &[], first),
+        ("Mutect2", &[], first),
+        ("ReadAnonymizer", &[], first),
+        ("ClipReads", &["-QT", "10"], last),
+    ] {
+        for qualities in [&[][..], &[0xff, 30, 30, 30, 30, 30, 30, 30, 30, 30]] {
+            let (status, stderr) = run(&[&[tool][..], written, more].concat(), &sam, qualities);
+            assert_eq!(status, 3, "{tool} {qualities:?}: {stderr}");
+            assert!(stderr.contains(refusal), "{tool} {qualities:?}: {stderr}");
+        }
+    }
+    // Mapped too low to count, and over a locus with no base before it.
+    let low = sam.replace("\t60\t", "\t5\t");
+    let edge = matching(1, "1M", 1, "RG:Z:g1");
+    let callable = ["CallableLoci", "-L", "chr1:1-600", "--summary", "{bam}"];
+    for (tool, sam) in [(&callable[..], &low), (&["CollectF1R2Counts"], &edge)] {
+        let (status, stderr) = run(&[tool, written].concat(), sam, &[]);
+        assert_eq!(status, 0, "{tool:?}: {stderr}");
+    }
+}
+
+/// `ReadAnonymizer` makes an interval of every read before anything else, its default filters off.
+#[test]
+fn a_read_with_no_interval_is_not_anonymized() {
+    let args = [
+        "ReadAnonymizer",
+        "-I",
+        "{in}",
+        "-R",
+        "{ref}",
+        "-O",
+        "{bam}",
+        "--disable-tool-default-read-filters",
+        "true",
+    ];
+    let unmapped = matching(100, "10M", 10, "RG:Z:g1").replace("a\t0\t", "a\t4\t");
+    let inserted = matching(100, "10I", 10, "RG:Z:g1");
+    for (sam, refusal) in [
+        (unmapped, "Invalid interval. Contig:null start:0 end:0"),
+        (inserted, "Invalid interval. Contig:chr1 start:100 end:99"),
+    ] {
+        let (status, stderr, _) = run_bam("anonymized", &sam, |_| {}, &args);
+        assert_eq!(status, 3, "{stderr}");
+        let refusal = format!("java.lang.IllegalArgumentException: {refusal}");
+        assert!(stderr.contains(&refusal), "{stderr}");
+    }
 }
 
 /// `CollectAllelicCounts` names its sample before the traversal looks at its depth, and the Spark
