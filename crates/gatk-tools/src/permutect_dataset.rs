@@ -185,8 +185,11 @@ impl Datasets {
         reads: &AlleleLikelihoods<BamRecord, Allele>,
         fragments: &AlleleLikelihoods<Fragment, Haplotype>,
         haplotypes: &[&Haplotype],
-        contig_index: usize,
     ) -> Result<(), DatasetError> {
+        // `sequenceDictionary.getSequenceIndex`: the reference's order, not the reads' header's.
+        let contig_index = (self.contigs.iter())
+            .position(|contig| *contig == vc.contig)
+            .map_or(-1, |index| index as i64);
         let arguments = self.arguments.clone();
         let normal_samples = self.normal_samples.clone();
         let read_groups = self.read_groups.clone();
@@ -289,7 +292,7 @@ fn add_datum(
     reads: &AlleleLikelihoods<BamRecord, Allele>,
     fragments: &AlleleLikelihoods<Fragment, Haplotype>,
     haplotypes: &[&Haplotype],
-    contig_index: usize,
+    contig_index: i64,
 ) -> Result<(), DatasetError> {
     let ref_bases = ReferenceBases::local_bases(reference_window.0, reference_window.1, vc);
     let ref_allele = vc.alleles[0].base_string();
@@ -310,6 +313,7 @@ fn add_datum(
     // written: read from the call before its annotations.
     let popafs = doubles(numbers, "POPAF");
     let tumor_lods = doubles(numbers, "TLOD");
+    let log10_to_log = gatk_engine::allele_likelihoods::log10_to_log;
     let blacklisted = vc.attributes.iter().any(|(name, _)| name == "PON");
     let tumor_ads = sum_ads(vc, &tumor_samples);
     let normal_ads = sum_ads(vc, normal_samples);
@@ -354,10 +358,11 @@ fn add_datum(
             1 => 1,
             _ => 2,
         };
-        let tlod = tumor_lods.get(n).copied().unwrap_or(0.0);
+        // `getTumorLogOdds`: the thresholds are natural logarithms, `TLOD` is not.
+        let tumor_log_odds = log10_to_log(tumor_lods.get(n).copied().unwrap_or(0.0));
         let popaf = popafs.get(n).copied().unwrap_or(0.0);
         if engine.training {
-            let likely_seq_error = tlod < TLOD_THRESHOLD;
+            let likely_seq_error = tumor_log_odds < TLOD_THRESHOLD;
             let definite_germline = !likely_seq_error
                 && popaf < COMMON_POPAF_THRESHOLD
                 && tumor_af > 0.35
@@ -395,9 +400,9 @@ fn add_datum(
                 queue.pop_front();
                 let count = bounded_next_int(&mut engine.random, 5, 20);
                 alt_downsample.push((alt.clone(), count as usize));
-            } else if tlod > 5.0 && blacklisted {
+            } else if tumor_log_odds > 5.0 && blacklisted {
                 labels.push(Label::Artifact);
-            } else if tlod > 4.0 && tumor_af < 0.3 {
+            } else if tumor_log_odds > 4.0 && tumor_af < 0.3 {
                 labels.push(Label::Unlabeled);
             } else {
                 labels.push(Label::Ignore);
@@ -499,7 +504,6 @@ fn add_datum(
             normal_depth,
             normal_ads[n + 1]
         ));
-        let log10_to_log = gatk_engine::allele_likelihoods::log10_to_log;
         let seq_error = -log10_to_log(tlod) - jmath::math::log(f64::from(tumor_depth) + 1.0);
         text.push_str(&format_decimals(seq_error, 3));
         text.push('\n');

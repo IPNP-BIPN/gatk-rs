@@ -28,8 +28,8 @@ fn section(text: &str, kind: &str, name: &str) -> String {
     )
 }
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-mutect2-permutect");
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-mutect2-permutect-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -94,7 +94,7 @@ fn data(text: &str) -> Vec<[Vec<&str>; 3]> {
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
-    let dir = scratch();
+    let dir = scratch("golden");
     let contigs = vec![("chr1", section(&text, "fasta", "chr1"))];
     let reference = write_reference(&dir, &contigs);
     let paired = write_bam(&dir, &section(&text, "sam", "paired"), "paired");
@@ -290,4 +290,50 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             assert!(kept[set].iter().all(|read| all[set].contains(read)));
         }
     }
+}
+
+/// A contig is written by its number in the reference, whose reads may name fewer contigs, and a
+/// label's thresholds are natural logarithms where `TLOD` is a decimal one: GATK 4.7.0.0's labels
+/// of `Mutect2IntegrationTest.testPermutectDataset` need both.
+#[test]
+fn a_datum_counts_contigs_in_the_reference_and_labels_by_natural_log_odds() {
+    let text = golden();
+    let dir = scratch("labels");
+    let contigs = [
+        ("chr0", "ACGTTGCA".repeat(100)),
+        ("chr1", section(&text, "fasta", "chr1")),
+    ];
+    let reference = write_reference(&dir, &contigs);
+    // Without two of the reads that carry it the call at 1180 has a TLOD between 6 / ln 10 and 6.
+    let sam: String = section(&text, "sam", "paired")
+        .lines()
+        .filter(|line| !line.starts_with("r294\t") && !line.starts_with("r290\t115\t"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let bam = write_bam(&dir, &sam, "fewer");
+    let (output, dataset) = (dir.join("out.vcf"), dir.join("training"));
+    let (calls, data) = (output.display().to_string(), dataset.display().to_string());
+    let args = [
+        "Mutect2",
+        "-I",
+        &bam,
+        "-R",
+        &reference,
+        "-O",
+        &calls,
+        "--permutect-training-dataset",
+        &data,
+    ];
+    let outcome = gatk_cli::run(&args.map(str::to_string));
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+    let written = std::fs::read_to_string(&dataset).expect("the dataset");
+    let calls = std::fs::read_to_string(&output).expect("the calls");
+    let call = calls.lines().find(|line| line.starts_with("chr1\t1180\t"));
+    let odds = call
+        .and_then(|line| line.split_once("TLOD="))
+        .expect("a call")
+        .1;
+    let odds: f64 = (odds.split(['\t', ';']).next().unwrap().parse()).expect("a number");
+    assert!((3.0..6.0).contains(&odds), "{odds}");
+    assert!(written.starts_with("ARTIFACT\n1:1180,T->A\n"), "{written}");
 }

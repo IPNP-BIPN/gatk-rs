@@ -2206,12 +2206,6 @@ fn call_mutations(
             })?;
         // `permutectTrainingDatasetEngines` then `permutectTestDatasetEngines`, `addData`.
         if let Some(permutect) = &arguments.permutect {
-            let contig_index = context
-                .header
-                .sequences
-                .iter()
-                .position(|s| s.name == annotated.contig)
-                .unwrap_or(0);
             let haplotype_refs: Vec<&Haplotype> = haplotypes.iter().collect();
             permutect
                 .lock()
@@ -2223,7 +2217,6 @@ fn call_mutations(
                     &trimmed_reads,
                     &fragments,
                     &haplotype_refs,
-                    contig_index,
                 )
                 .map_err(|e| failure(&e.class, e.message))?;
         }
