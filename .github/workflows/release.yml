@@ -79,6 +79,9 @@ jobs:
           # comes from libz-sys, which this build compiles and links.
           zlib=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "libz-sys").manifest_path')
           export CXXFLAGS="-I${zlib%/Cargo.toml}/src/zlib"
+          # zig turns off clang 18's `evex512` for a baseline CPU, and the aligner's AVX-512 tier asks for
+          # -mavx512f alone, which does not turn it back on. Without AVX-512 the flag does nothing.
+          case ${{ matrix.target }} in x86_64-*) CXXFLAGS+=" -mevex512" ;; esac
           cargo zigbuild --profile dist --locked -p gatk-cli --target ${{ matrix.target }}.2.17
 
       - name: Build (macOS)
