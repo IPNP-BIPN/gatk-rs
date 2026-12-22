@@ -60,6 +60,16 @@ public class ReadInputsDump {
         }
     }
 
+    /**
+     * The exception's message. Spark's over a task's exception goes on with the host it ran on and a
+     * stack trace: the exception itself stands for them.
+     */
+    static String message(final Throwable e) {
+        final String message = String.valueOf(e.getMessage());
+        final int host = message.indexOf(", most recent failure: ");
+        return host < 0 || e.getCause() == null ? message : message.substring(0, host) + ": " + e.getCause();
+    }
+
     static void run(final String name, final String... command) throws Exception {
         final Path dir = OUT.resolve(name);
         Files.createDirectories(dir);
@@ -81,7 +91,7 @@ public class ReadInputsDump {
         } catch (final Throwable e) {
             System.setOut(original);
             System.out.printf("error\t%s\t%s%n", name,
-                    PortLimitationDump.escape(e.getClass().getName() + ":" + e.getMessage()));
+                    PortLimitationDump.escape(e.getClass().getName() + ":" + message(e)));
             // Which handler `mainEntry` gives it to, which decides the status and the banner.
             System.out.printf("kind\t%s\t%s%n", name,
                     e instanceof org.broadinstitute.barclay.argparser.CommandLineException ? "commandline"

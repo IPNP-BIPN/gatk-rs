@@ -253,3 +253,18 @@ text-gzip-cut|CountReads -I inputs/text_cut.sam.gz
 past-window|PrintReads -I inputs/past_window.sam --disable-read-filter WellformedReadFilter -O {out}/o.bam
 past-window-unindexed|PrintReads -I inputs/past_window.sam --disable-read-filter WellformedReadFilter --create-output-bam-index false -O {out}/o.bam
 past-window-copied|PrintReads -I read-inputs/past-window-unindexed/o.bam --disable-read-filter WellformedReadFilter -O {out}/o.bam
+text-headerless|PrintReads -I inputs/text_headerless.sam -R inputs/r.fasta -O {out}/o.sam
+text-late-header|PrintReads -I inputs/text_late_header.sam -O {out}/o.sam
+text-late-header-spark|PrintReadsSpark -I inputs/text_late_header.sam -O {out}/o.sam
+text-empty-name-spark|PrintReadsSpark -I inputs/text_empty_name.sam -O {out}/o.sam
+text-position-spark|PrintReadsSpark -I inputs/text_position.sam -O {out}/o.sam
+sharded-spark|PrintReadsSpark -I inputs/ties.sam --sharded-output true -O {out}/o
+sharded-spark-again|PrintReadsSpark -I inputs/ties.sam --sharded-output true -O read-inputs/sharded-spark/o
+order-sharded-spark|PrintReadsSpark -I inputs/unsorted.sam --sharded-output true -O {out}/o
+cram-flipped-spark|CountReadsSpark -I inputs/ten_flipped.cram -R inputs/r.fasta
+bqsr-spark|BaseRecalibratorSpark -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-spark-sites-absent|BaseRecalibratorSpark -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_absent.vcf -O {out}/o.table
+bqsr-spark-sites-ahead|BaseRecalibratorSpark -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_ahead.vcf.gz -O {out}/o.table
+bqsr-spark-past-contig-end|BaseRecalibratorSpark -I inputs/past.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-spark-oq-short|BaseRecalibratorSpark -I inputs/oq_short.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+bqsr-spark-no-platform|BaseRecalibratorSpark -I inputs/nopl.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table

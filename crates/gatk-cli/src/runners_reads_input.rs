@@ -85,7 +85,7 @@ fn open(
     if !is_sam_text(path) {
         return as_bam();
     }
-    sam_source(path, stringency)?.map_or_else(as_bam, Ok)
+    sam_source(path, stringency, false)?.map_or_else(as_bam, Ok)
 }
 
 /// The first four bytes of the file at `path`, or as many as can be read.
@@ -148,16 +148,29 @@ pub(crate) fn cram_source(
             let query = query.map(|(index, intervals)| Query::new(index, intervals));
             let needs_end = !(disq && index.is_some());
             let reference = reference.as_deref();
-            Ok(cram_records(&at, reference, query, needs_end, counted))
+            let records = cram_records(&at, reference, query, needs_end, counted);
+            Ok(records.map(move |record| record.map_err(|thrown| refused_by(disq, thrown))))
         },
     ))
 }
 
+/// A decode's refusal as the tool ends with it. Disq's driver finds a CRAM's containers, and the end
+/// of a cut file with them; its tasks decode the reads.
+fn refused_by(disq: bool, thrown: Thrown) -> Thrown {
+    match thrown.exception {
+        gatk_tools::read_walker_refusal::RUNTIME_EOF => thrown,
+        _ if disq => super::spark_runners::task_failed(thrown),
+        _ => thrown,
+    }
+}
+
 /// The SAM text at `path` as a source, `None` when its header is not text or its first line is
-/// neither one of a header nor a record. Only those are read here.
+/// neither one of a header nor a record. Only those are read here. `disq` reads it for a Spark tool:
+/// any line that starts with `@` is of the header, and the lines have lost their numbers.
 pub(crate) fn sam_source(
     path: &Path,
     stringency: ValidationStringency,
+    disq: bool,
 ) -> Result<Option<ReadsDataSource>, Thrown> {
     let mut text = SamText::open(path, stringency)?;
     if text.number == 1 && matches!(text.next(), Some(Err(_))) {
@@ -170,7 +183,12 @@ pub(crate) fn sam_source(
         false,
         move |_, counted| {
             let text = SamText::open(&at, stringency)?;
-            Ok(SamText { counted, ..text })
+            let text = SamText {
+                counted,
+                disq,
+                ..text
+            };
+            Ok(text.map(move |record| record.map_err(|thrown| refused_by(disq, thrown))))
         },
     )))
 }
@@ -822,6 +840,8 @@ struct SamText {
     stringency: ValidationStringency,
     /// Whether its reads are only counted, never written.
     counted: bool,
+    /// Whether it is read as [`sam_source`] says of Disq.
+    disq: bool,
     /// The next line, empty at the end, and its number from one.
     line: Vec<u8>,
     number: usize,
@@ -845,6 +865,7 @@ impl SamText {
             contigs,
             stringency,
             counted: false,
+            disq: false,
             line,
             number: text.lines().count() + 1,
         })
@@ -863,8 +884,8 @@ impl SamText {
             }
             let refusal = gatk_tools::read_walker_refusal::Refusal::NotSamText {
                 reason,
-                file: self.file.clone(),
-                number: self.number,
+                file: self.file.clone().filter(|_| !self.disq),
+                number: (!self.disq).then_some(self.number),
                 line: line.to_string(),
             };
             Thrown::non_user(refusal.exception(), refusal.message())
@@ -1020,18 +1041,20 @@ impl Iterator for SamText {
     type Item = Result<htsjdk_bam::record::BamRecord, Thrown>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.line.is_empty() {
-            return None;
-        }
-        let parsed = self.parsed();
-        self.line.clear();
-        self.number += 1;
-        if parsed.is_ok() {
-            if let Err(error) = self.reader.read_until(b'\n', &mut self.line) {
-                return Some(Err(not_inflated(error)));
+        let mut parsed = None;
+        while !self.line.is_empty() && parsed.is_none() {
+            if !(self.disq && self.line.starts_with(b"@")) {
+                parsed = Some(self.parsed());
+            }
+            self.line.clear();
+            self.number += 1;
+            if !matches!(parsed, Some(Err(_))) {
+                if let Err(error) = self.reader.read_until(b'\n', &mut self.line) {
+                    return Some(Err(not_inflated(error)));
+                }
             }
         }
-        Some(parsed)
+        parsed
     }
 }
 
@@ -1106,7 +1129,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.sam", std::process::id()));
         std::fs::write(&path, text).unwrap();
-        let strict = || sam_source(&path, ValidationStringency::Strict).unwrap();
+        let strict = || sam_source(&path, ValidationStringency::Strict, false).unwrap();
         let source = strict().expect("SAM text");
         let (expected_header, expected) =
             htsjdk_bam::sam_file::read_sam(&text.replace('\r', "")).unwrap();
@@ -1124,7 +1147,7 @@ mod tests {
         assert!(strict().expect("SAM text").iter_all().is_err());
         assert!(take_decode_refusal().is_some());
         let silent = ValidationStringency::Silent;
-        let source = sam_source(&path, silent).unwrap().expect("SAM text");
+        let source = sam_source(&path, silent, false).unwrap().expect("SAM text");
         let expected = htsjdk_bam::sam_file::read_sam_with(&format!("{lax}\u{fffd}"), silent);
         assert_eq!(source.iter_all().unwrap(), expected.unwrap().1);
 
@@ -1284,7 +1307,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.vcf", std::process::id()));
         std::fs::write(&path, "##fileformat=VCFv4.2\n#CHROM\tPOS\n").unwrap();
-        let source = sam_source(&path, ValidationStringency::Silent).unwrap();
+        let source = sam_source(&path, ValidationStringency::Silent, false).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(source.is_none());
     }

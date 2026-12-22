@@ -43,6 +43,10 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
             arg => arg.to_string(),
         })
         .collect();
+    if args.contains(&path("sites.vcf")) {
+        let index = ["IndexFeatureFile", "-I", &path("sites.vcf")].map(str::to_string);
+        assert_eq!(gatk_cli::run(&index).status, 0, "{case}: the index");
+    }
     let outcome = gatk_cli::run(&args);
     let bam = || -> std::io::Result<String> {
         let bytes = std::fs::read(path("out.bam"))?;

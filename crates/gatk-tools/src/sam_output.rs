@@ -192,6 +192,12 @@ impl SortCheck {
         }
     }
 
+    /// The check of a writer over a stream, which has no name.
+    pub fn unnamed(self) -> Self {
+        let file = "null".to_string();
+        SortCheck { file, ..self }
+    }
+
     pub fn check(&mut self, record: &BamRecord) -> Result<(), ReadsError> {
         let (order, key) = match &mut self.previous {
             Previous::Unchecked => return Ok(()),

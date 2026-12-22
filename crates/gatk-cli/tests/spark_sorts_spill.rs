@@ -187,7 +187,8 @@ fn the_reads_of_a_pipeline_are_deflated_between_its_steps() {
         std::fs::write(dir.join(name), text).expect("an input");
     }
     // No file past a thousand blocks, of 512 bytes or of 1024 as the shell has it.
-    let line = "ulimit -f 1000 && exec \"$0\" ReadsPipelineSpark -I in.sam -R ref.fasta \
+    let line = "\"$0\" IndexFeatureFile -I sites.vcf && ulimit -f 1000 && \
+                exec \"$0\" ReadsPipelineSpark -I in.sam -R ref.fasta \
                 --known-sites sites.vcf -O out.vcf --tmp-dir .";
     let output = std::process::Command::new("sh")
         .args(["-c", line, env!("CARGO_BIN_EXE_gatk-rs")])

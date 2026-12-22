@@ -1275,7 +1275,8 @@ fn transcode_reads(
         let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&start);
         read_index_at(parser, inputs, at, false, compressed)?;
     }
-    (reads_input::sam_source(path, reads_input::stringency(parser))?.map(transcoded)).transpose()
+    let text = reads_input::sam_source(path, reads_input::stringency(parser), at.is_none())?;
+    text.map(transcoded).transpose()
 }
 
 fn read_walker_startup(parser: &Parser, tool: &str) -> Result<ReadWalkerStart, Thrown> {
@@ -16454,7 +16455,12 @@ where
             "Argument known-sites was missing: Argument 'known-sites' is required",
         ));
     }
-    let known_sites = known_sites::IndexedSites::open(&sites_paths)?;
+    // On Spark the known sites are a task's, which opens them before it takes a read.
+    let refused = |thrown: Thrown| match walker {
+        true => thrown,
+        false => spark_runners::task_failed(thrown),
+    };
+    let known_sites = known_sites::IndexedSites::open(&sites_paths).map_err(refused)?;
     // `FeatureDataSource` asks for the index at the first query, which is the first read's.
     let unindexed = known_sites.unindexed();
 
@@ -16563,7 +16569,8 @@ where
         // `FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES`, and `JoinReadsWithVariants`' own.
         let ahead = if walker { 1000 } else { 100_000 };
         let reads = kept().map_err(reads_traversal_error)?;
-        let sites = known_sites.as_gatk_asks(reads.filter_map(|read| span(&read.ok()?)), ahead)?;
+        let spans = reads.filter_map(|read| span(&read.ok()?));
+        let sites = known_sites.as_gatk_asks(spans, ahead).map_err(refused)?;
         table = count(&|_: &str, _, _| sites.clone());
     }
     let error = match table {
@@ -16581,10 +16588,8 @@ where
         Err(BaseRecalibratorError::Engine(error)) => return Ok(Err(error)),
         Err(BaseRecalibratorError::Reads(error)) => error,
         Err(unindexed) => {
-            return Err(Thrown::of_class(
-                unindexed.java_class(),
-                unindexed.message(),
-            ))
+            let unindexed = Thrown::of_class(unindexed.java_class(), unindexed.message());
+            return Err(refused(unindexed));
         }
     };
     Err(match error {

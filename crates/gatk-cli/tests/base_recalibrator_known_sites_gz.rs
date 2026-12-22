@@ -8,7 +8,8 @@
 //!  * **the bgzipped file gives the table the plain one gives**, which is the table the oracle
 //!    corpus checks for the plain VCF;
 //!  * **the sites are actually read**: no sites at all gives another table;
-//!  * **and a bgzipped file with no `.tbi` is refused in GATK's words**, as GATK refuses it.
+//!  * **and a bgzipped file with no `.tbi` is refused in GATK's words**, as GATK refuses it, and so
+//!    is a file with no index by `BaseRecalibratorSpark`, whose task it stops.
 
 use gatk_tools::main_entry::{self, Failure};
 
@@ -143,9 +144,13 @@ fn bgzip(text: &str) -> Vec<u8> {
 
 /// The run's exit status, and its table, or what it printed when it failed.
 fn recalibrate(dir: &std::path::Path, name: &str, sites: &str) -> (i32, String) {
+    run(dir, "BaseRecalibrator", name, sites)
+}
+
+fn run(dir: &std::path::Path, tool: &str, name: &str, sites: &str) -> (i32, String) {
     let output = dir.join(format!("{name}.table"));
     let argv: Vec<String> = [
-        "BaseRecalibrator",
+        tool,
         "-R",
         &dir.join("reference.fasta").to_string_lossy(),
         "-I",
@@ -209,4 +214,12 @@ fn a_bgzipped_known_sites_file_gives_the_plain_files_table() {
         message.contains("An index is required but was not found for file"),
         "{message}"
     );
+
+    let bare = dir.join("bare.vcf");
+    std::fs::write(&bare, sites_vcf(true)).expect("the unindexed sites");
+    let spark = "BaseRecalibratorSpark";
+    let (status, message) = run(&dir, spark, "bare", &bare.to_string_lossy());
+    assert_eq!(status, main_entry::exit_status(Failure::Other));
+    let refusal = "failed 1 times: org.broadinstitute.hellbender.exceptions.UserException: Input ";
+    assert!(message.contains(refusal), "{message}");
 }

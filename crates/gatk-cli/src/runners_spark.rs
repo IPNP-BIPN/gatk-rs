@@ -1961,8 +1961,34 @@ fn evidence_task_failure(message: &str) -> Thrown {
     eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
     Thrown::non_user(
         "org.apache.spark.SparkException",
-        format!("Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: {message}"),
+        format!("{TASK_FAILED}{message}"),
     )
+}
+
+/// What a job whose task threw starts its message with, over the exception's class and message.
+const TASK_FAILED: &str = "Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: ";
+
+/// What the driver throws over an exception of a task.
+pub(super) fn task_failed(cause: Thrown) -> Thrown {
+    // `Throwable.toString`.
+    let message = cause.message.map(|message| format!(": {message}"));
+    evidence_task_failure(&format!(
+        "{}{}",
+        cause.exception,
+        message.unwrap_or_default()
+    ))
+}
+
+/// `SparkHadoopWriter.write` over a failure of its job: the task's exception stays in the log.
+fn write_job(thrown: Thrown) -> Thrown {
+    // A decode's own refusal is what the run would end with otherwise.
+    let thrown = reads_input::take_decode_refusal().unwrap_or(thrown);
+    let cause = |message: &String| message.strip_prefix(TASK_FAILED).map(str::to_string);
+    let Some(cause) = thrown.message.as_ref().and_then(cause) else {
+        return thrown;
+    };
+    eprintln!("ERROR Utils - Aborting task\n{cause}");
+    Thrown::non_user("org.apache.spark.SparkException", "Job aborted.")
 }
 
 /// Whether a Spark `WARN` is printed, at `SparkCommandLineArgumentCollection.getSparkVerbosity`.
@@ -6490,7 +6516,8 @@ fn write_spark_streamed(
         let parts: Reads<_> = if streams_spark_output(parser) {
             Box::new(records.map(|record| Ok((0, Some(record?.into())))))
         } else {
-            partition_reads(take_reads(parser, None, records, output)?, 1, None, output)?
+            let taken = take_reads(parser, None, records, output).map_err(write_job)?;
+            partition_reads(taken, 1, None, output)?
         };
         refuse_spark_cram_3_0(parser, output)?;
         let parts = std::iter::once(Ok((0, None))).chain(parts);
@@ -6561,7 +6588,7 @@ fn write_spark_sorted(
             sketching.push(record);
         }
     });
-    let taken = take_reads(parser, sort_order.as_deref(), records, output)?;
+    let taken = take_reads(parser, sort_order.as_deref(), records, output).map_err(write_job)?;
     if let Some(sketch) = &sketch {
         // A partition Disq guessed wrong is read for the refusal it may hold.
         if sketch
@@ -6721,12 +6748,12 @@ fn write_spark_indexed(
     use std::io::Write;
     let (level, deflater) = output_compression(parser);
     let failed = write_failure;
-    let parts = parts.into_iter();
+    let parts = parts.into_iter().map(|part| part.map_err(write_job));
     if flag(parser, "sharded-output") {
         let directory = std::path::Path::new(output);
         std::fs::create_dir_all(directory).map_err(|error| failed(output, error.to_string()))?;
-        let open = |index: usize| {
-            std::fs::File::create(directory.join(format!("part-r-{index:05}.bam")))
+        let open = |part: &PartialFile| {
+            std::fs::File::create(&part.0)
                 .and_then(|file| {
                     htsjdk_bam::writer::BamWriter::with_compression(
                         std::io::BufWriter::new(file),
@@ -6744,6 +6771,11 @@ fn write_spark_indexed(
                 .map_err(|error| failed(output, error.to_string()))
         };
         let mut current: Option<(usize, _)> = None;
+        // Hadoop gives them their names once the last is written.
+        let mut written: Vec<PartialFile> = Vec::new();
+        // A part is a `SAMFileWriter`'s over a stream, told that its reads are sorted.
+        let order = || gatk_tools::sam_output::SortCheck::new(header, directory).unnamed();
+        let mut sorted = order();
         for part in parts {
             let (index, record) = part?;
             while current.as_ref().is_none_or(|(open, _)| *open < index) {
@@ -6751,20 +6783,29 @@ fn write_spark_indexed(
                 if let Some((_, writer)) = current.take() {
                     close(writer)?;
                 }
-                current = Some((next, open(next)?));
+                let part = directory.join(format!("part-r-{next:05}.bam.partial"));
+                written.push(PartialFile(part));
+                current = Some((next, open(&written[next])?));
+                sorted = order();
             }
             if let (Some(record), Some((_, writer))) = (record, current.as_mut()) {
+                let record = record.into_record();
+                sorted
+                    .check(&record)
+                    .map_err(|refused| write_job(task_failed(reads_traversal_error(refused))))?;
                 writer
-                    .write(&record.into_record())
+                    .write(&record)
                     .map_err(|error| failed(output, error.to_string()))?;
             }
         }
         if let Some((_, writer)) = current {
             close(writer)?;
         }
-        std::fs::write(directory.join("_SUCCESS"), b"")
-            .map_err(|error| failed(output, error.to_string()))?;
-        return Ok(());
+        return written
+            .iter()
+            .try_for_each(|part| std::fs::rename(&part.0, part.0.with_extension("")))
+            .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
+            .map_err(|error| failed(output, error.to_string()));
     }
 
     if output.ends_with(".cram") {
@@ -7642,13 +7683,19 @@ pub fn bqsr_pipeline_spark(parser: &Parser) -> Outcome {
 }
 
 /// `addVCFsForSpark`: a known-sites file is shipped to the executors by its extension, so a BED,
-/// which the walker reads, is refused before a read is.
+/// which the walker reads, is refused before a read is, and so is a file that is not there.
 fn spark_known_sites(parser: &Parser) -> Result<(), Thrown> {
     for path in arguments(parser, "known-sites") {
         if !(path.ends_with(".vcf") || path.ends_with(".vcf.gz")) {
             return Err(Thrown::non_user(
                 "java.lang.IllegalArgumentException",
                 "Unrecognized known sites file extension. Must be .vcf or .vcf.gz",
+            ));
+        }
+        if !std::path::Path::new(&path).exists() {
+            return Err(Thrown::non_user(
+                "java.io.FileNotFoundException",
+                format!("File file:{} does not exist", absolute_path(&path)),
             ));
         }
     }
