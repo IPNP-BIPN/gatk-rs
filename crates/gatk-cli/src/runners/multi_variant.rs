@@ -147,10 +147,21 @@ pub fn open_streamed(
 /// which the whole read answers.
 pub(super) fn reached_records<'a>(
     path: &str,
-    (mut lines, header_lines): (crate::vcf_stream::LineReader, usize),
+    (lines, header_lines): (crate::vcf_stream::LineReader, usize),
     file: &'a htsjdk_vcf::reader::VcfFile,
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Option<crate::vcf_stream::Records<'a>> {
+    let lines = reached_lines(path, lines, intervals)?;
+    crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(lines), file, header_lines)
+        .within(intervals)
+}
+
+/// The lines [`reached_records`] decodes, some before the first interval's among them.
+pub(super) fn reached_lines(
+    path: &str,
+    mut lines: crate::vcf_stream::LineReader,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Option<crate::vcf_stream::LineReader> {
     if let Some(spans) = gatk_engine::variant_source::intervals_for_traversal(intervals) {
         if !super::has_feature_index(path) {
             return None;
@@ -174,8 +185,7 @@ pub(super) fn reached_records<'a>(
             }
         }
     }
-    crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(lines), file, header_lines)
-        .within(intervals)
+    Some(lines)
 }
 
 /// The opened inputs' dictionaries cross-checked unless `cross_validate` is off, and merged.

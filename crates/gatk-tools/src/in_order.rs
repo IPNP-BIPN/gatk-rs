@@ -184,6 +184,41 @@ impl<J, R> Board<J, R> {
     }
 }
 
+/// `work` over `jobs` on `threads` threads, each answer handed to `finish` in the jobs' order on the
+/// calling thread, which also asks for the jobs, a few more than the threads are at.
+pub fn each_in_order<J: Send, R: Send, E>(
+    threads: usize,
+    jobs: impl IntoIterator<Item = J>,
+    work: impl Fn(J) -> R + Sync,
+    mut finish: impl FnMut(R) -> Result<(), E>,
+) -> Result<(), E> {
+    let alone: Option<&dyn Fn(J) -> R> = if threads <= 1 { Some(&work) } else { None };
+    let most = if threads <= 1 { 1 } else { 2 * threads };
+    let board = Board::new();
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&board);
+        if alone.is_none() {
+            for _ in 0..threads {
+                scope.spawn(|| board.serve(&work));
+            }
+        }
+        let mut jobs = jobs.into_iter().fuse();
+        let (mut put, mut taken) = (0, 0);
+        loop {
+            while put - taken < most {
+                let Some(job) = jobs.next() else { break };
+                board.put(put, job);
+                put += 1;
+            }
+            if taken == put {
+                return Ok(());
+            }
+            finish(board.take([Some(taken), None], alone))?;
+            taken += 1;
+        }
+    })
+}
+
 enum Job<T> {
     Window(Window),
     Region(T),
@@ -485,6 +520,30 @@ mod tests {
         });
         let here = asked.map(|(from, most)| read(&from).take(most).collect::<Vec<_>>());
         assert_eq!(ahead, here);
+    }
+
+    #[test]
+    fn answers_come_in_the_jobs_order_up_to_a_failure() {
+        for threads in [1, 2, 5] {
+            let mut seen = Vec::new();
+            let outcome = each_in_order(
+                threads,
+                0..200u64,
+                |job| {
+                    std::thread::sleep(std::time::Duration::from_micros(job * 7919 % 90));
+                    job * job
+                },
+                |answer| {
+                    seen.push(answer);
+                    if answer == 150 * 150 {
+                        return Err("150");
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(outcome, Err("150"));
+            assert_eq!(seen, (0..=150u64).map(|job| job * job).collect::<Vec<_>>());
+        }
     }
 
     #[test]

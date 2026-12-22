@@ -21251,16 +21251,28 @@ fn streamed_walk_records<'a>(
     file: &'a htsjdk_vcf::reader::VcfFile,
     traversal: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Option<crate::vcf_stream::Records<'a>> {
+    let (lines, traversal) = streamed_walk_lines(input, lines, traversal)?;
+    let body = crate::vcf_stream::Body::Stream(lines);
+    Some(crate::vcf_stream::Records::new(body, file, header_lines).through(traversal))
+}
+
+/// The lines [`streamed_walk_records`] decodes, and the traversal they go through.
+fn streamed_walk_lines(
+    input: &str,
+    lines: crate::vcf_stream::LineReader,
+    traversal: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Option<(
+    crate::vcf_stream::LineReader,
+    Option<crate::vcf_stream::Traversal>,
+)> {
     if genomicsdb_query_runner::genomicsdb_path(input).is_none() {
-        return multi_variant::reached_records(input, (lines, header_lines), file, traversal);
+        let lines = multi_variant::reached_lines(input, lines, traversal)?;
+        return Some((lines, crate::vcf_stream::Traversal::of(traversal)?));
     }
     let mut contigs = std::collections::HashSet::new();
     traversal
         .is_none_or(|list| list.iter().all(|span| contigs.insert(&span.contig)))
-        .then(|| {
-            let body = crate::vcf_stream::Body::Stream(lines);
-            crate::vcf_stream::Records::new(body, file, header_lines)
-        })
+        .then_some((lines, None))
 }
 
 /// Whether `-V` is a GenomicsDB workspace.
@@ -21487,14 +21499,16 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
         lines: file.header.lines.clone(),
         samples: Vec::new(),
     };
-    let annotations = ggvcfs::AnnotationEngine {
+    let keep_combined = flag(parser, "keep-combined-raw-annotations");
+    let founder_ids = pedigree_arguments(parser)?.founder_ids;
+    let annotations = |dbsnp| ggvcfs::AnnotationEngine {
         resolved: resolved.clone(),
-        keep_combined: flag(parser, "keep-combined-raw-annotations"),
-        raw_keys_to_keep,
-        dbsnp: dbsnp_records,
-        founder_ids: pedigree_arguments(parser)?.founder_ids,
+        keep_combined,
+        raw_keys_to_keep: raw_keys_to_keep.clone(),
+        dbsnp,
+        founder_ids: founder_ids.clone(),
     };
-    let allele_specific = annotations.any_allele_specific();
+    let allele_specific = annotations(None).any_allele_specific();
     let annotate_discovered = flag(parser, "annotate-with-num-discovered-alleles");
     let compound =
         |key: &str, id: &str, number: Cardinality, line_type: LineType, description: &str| {
@@ -21528,7 +21542,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
     lines.push(compound("INFO", "MLEAF", Cardinality::A, LineType::Float, "Maximum likelihood expectation (MLE) for the allele frequency (not necessarily the same as the AF), for each ALT allele, in the same order as listed"));
     lines.push(compound("FORMAT", "RGQ", Cardinality::Fixed(1), LineType::Integer, "Unconditional reference genotype confidence, encoded as a phred quality -10*log10 p(genotype call is wrong)"));
     lines.extend(htsjdk_vcf::standard_header_lines::standard_info_line("DP"));
-    if annotations.keep_combined {
+    if keep_combined {
         lines.push(compound(
             "INFO",
             "AS_QUAL",
@@ -21597,7 +21611,10 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
     let keep_sb = resolved
         .iter()
         .any(|entry| entry.name == "StrandBiasBySample");
-    let mut engine = ggvcfs::Engine {
+    let output_header = header.clone();
+    let variants = genotyping::GenotypingEngine::new(genotype_arguments(false), calculator);
+    let every_site = genotyping::GenotypingEngine::new(genotype_arguments(true), calculator);
+    let make_engine = |dbsnp| ggvcfs::Engine {
         merger: merger::Merger {
             header: &input_header,
             annotations: resolved.clone(),
@@ -21605,16 +21622,17 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
             drop_somatic_filtering_annotations: false,
             call_genotypes: true,
         },
-        genotyping: genotyping::GenotypingEngine::new(genotype_arguments(false), calculator),
-        forced: genotyping::GenotypingEngine::new(genotype_arguments(true), calculator),
-        annotations,
+        genotyping: variants.clone(),
+        forced: every_site.clone(),
+        annotations: annotations(dbsnp),
         arguments: ggvcfs::Arguments {
             include_non_variants,
             keep_sb,
         },
-        output_header: header.clone(),
+        output_header: &output_header,
         notes: merger::MergeNotes::default(),
     };
+    let mut engine = make_engine(dbsnp_records);
 
     let by_locus = include_non_variants || !force_output.is_empty();
     let within =
@@ -21647,8 +21665,6 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
         {
             return Err(stopped());
         }
-        let records = streamed_walk_records(&input, lines, &file, traversal.as_deref())
-            .ok_or_else(stopped)?;
         let starts_in_list = (starts_in.then(|| intervals.clone()).flatten())
             .map(gatk_engine::interval::build_detector);
         let starts_in_intervals = |record: &htsjdk_vcf::variant::VariantContext| {
@@ -21675,13 +21691,97 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
         if let Some(decide) = decide {
             let _ = decide.send(inert.then_some(samples));
         }
-        let records = if inert {
-            records.skipping(move |line| {
-                gatk_tools::reference_confidence_merger::is_plain_reference_block(line, samples)
-            })
-        } else {
-            records
-        };
+        if !by_locus {
+            let (lines, traversal) =
+                streamed_walk_lines(&input, lines.0, traversal.as_deref()).ok_or_else(stopped)?;
+            // The writer's thread names the calls: `--dbsnp` is asked about them alone, in order.
+            let mut dbsnp = engine.annotations.dbsnp.take();
+            let work = |piece: String| -> Result<_, genotyping::EngineError> {
+                use crate::vcf_stream::{Body, Records};
+                let failed = |failure| genotyping::EngineError::Limitation(format!("{failure:?}"));
+                let records = Records::new(Body::Text(piece.lines()), &file, 0)
+                    .through(traversal.clone())
+                    .skipping(|line| {
+                        use gatk_tools::reference_confidence_merger::is_plain_reference_block;
+                        inert && is_plain_reference_block(line, samples)
+                    });
+                let mut engine = make_engine(None);
+                let mut calls = Vec::new();
+                engine.call_ahead(records.map(|record| record.map_err(failed)), |answer| {
+                    if !matches!(answer, ggvcfs::Ahead::Called(None)) {
+                        calls.push(answer);
+                    }
+                })?;
+                Ok((calls, engine.genotyping))
+            };
+            let mut unwritten = None;
+            let write = |calls: Vec<htsjdk_vcf::variant::VariantContext>| {
+                for mut vc in calls {
+                    if unwritten.is_some() {
+                        return;
+                    }
+                    if sites_only {
+                        vc.genotypes = Vec::new().into();
+                    }
+                    let named = match &mut dbsnp {
+                        Some(dbsnp) => dbsnp.annotate(vc).map_err(|_| stopped()),
+                        None => Ok(vc),
+                    };
+                    unwritten = (named.and_then(|vc| writer.write(&encoder, &vc))).err();
+                }
+            };
+            let mut unread = None;
+            let mut pieces = crate::vcf_stream::Pieces::new(lines, traversal.clone());
+            let pieces = std::iter::from_fn(|| match pieces.next()? {
+                Ok(piece) => Some(piece),
+                Err(failure) => {
+                    unread = Some(failure);
+                    None
+                }
+            });
+            use gatk_tools::in_order::{each_in_order, threads, write_behind};
+            write_behind(write, |write| {
+                each_in_order(threads(), pieces, work, |answers| -> Result<(), Thrown> {
+                    let (answers, after) = answers.map_err(|_| stopped())?;
+                    let mut calls = Vec::new();
+                    for answer in answers {
+                        let called = match answer {
+                            ggvcfs::Ahead::Called(called) => called,
+                            ggvcfs::Ahead::InTurn(record) => {
+                                let (record, before) = *record;
+                                engine.genotyping.follow(before);
+                                let over = std::slice::from_ref(&record);
+                                engine
+                                    .call_region(
+                                        &record.contig,
+                                        record.start,
+                                        over,
+                                        b'N',
+                                        false,
+                                        &mut random,
+                                    )
+                                    .map_err(|_| stopped())?
+                                    .filter(|call| !ggvcfs::is_spanning_deletion_only(call))
+                            }
+                        };
+                        calls.extend(called.filter(|vc| keep(vc) && starts_in_intervals(vc)));
+                    }
+                    engine.genotyping.follow(after);
+                    write(calls);
+                    Ok(())
+                })
+            })?;
+            if unread.is_some() {
+                return Err(stopped());
+            }
+            if let Some(thrown) = unwritten {
+                return Err(thrown);
+            }
+            drop(random);
+            return Ok(writer.finish(parser).map(|()| None));
+        }
+        let records = streamed_walk_records(&input, lines, &file, traversal.as_deref())
+            .ok_or_else(stopped)?;
         let mut call = |contig: &str,
                         start: i64,
                         over: &[htsjdk_vcf::variant::VariantContext]|
@@ -21703,41 +21803,33 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
             }
             writer.write(&encoder, &vc)
         };
-        if by_locus {
-            let mut records = records;
-            let mut window = ggvcfs::LocusWindow::default();
-            let mut contig = String::new();
-            let mut contigs = std::collections::HashSet::new();
-            loop {
-                let record = records.next().transpose().map_err(|_| stopped())?;
-                let until = match &record {
-                    Some(record) if record.contig == contig => record.start,
-                    _ => i64::MAX,
-                };
-                window.walk_to(until, |locus, over| {
-                    if traversed(&contig, locus) {
-                        call(&contig, locus, over)?;
-                    }
-                    Ok(())
-                })?;
-                let Some(record) = record else { break };
-                if record.contig != contig {
-                    // A contig in two blocks is the whole read's.
-                    if !contigs.insert(record.contig.clone()) {
-                        return Err(stopped());
-                    }
-                    contig.clone_from(&record.contig);
-                    window = Default::default();
+        let mut records = records;
+        let mut window = ggvcfs::LocusWindow::default();
+        let mut contig = String::new();
+        let mut contigs = std::collections::HashSet::new();
+        loop {
+            let record = records.next().transpose().map_err(|_| stopped())?;
+            let until = match &record {
+                Some(record) if record.contig == contig => record.start,
+                _ => i64::MAX,
+            };
+            window.walk_to(until, |locus, over| {
+                if traversed(&contig, locus) {
+                    call(&contig, locus, over)?;
                 }
-                if !window.push(record) {
+                Ok(())
+            })?;
+            let Some(record) = record else { break };
+            if record.contig != contig {
+                // A contig in two blocks is the whole read's.
+                if !contigs.insert(record.contig.clone()) {
                     return Err(stopped());
                 }
+                contig.clone_from(&record.contig);
+                window = Default::default();
             }
-        } else {
-            for record in records {
-                let record = record.map_err(|_| stopped())?;
-                let over = std::slice::from_ref(&record);
-                call(&record.contig, record.start, over)?;
+            if !window.push(record) {
+                return Err(stopped());
             }
         }
         drop(random);

@@ -35,13 +35,13 @@ pub fn header_end(text: &str) -> Option<usize> {
 /// over the whole of it; a plain one is read lossily, line by line, which is the same text because
 /// a newline is never part of a multi-byte sequence.
 pub struct LineReader {
-    reader: Box<dyn std::io::BufRead>,
+    reader: Box<dyn std::io::BufRead + Send>,
     strict: bool,
     bytes: Vec<u8>,
 }
 
 impl LineReader {
-    pub fn new(reader: Box<dyn std::io::BufRead>, strict: bool) -> Self {
+    pub fn new(reader: Box<dyn std::io::BufRead + Send>, strict: bool) -> Self {
         LineReader {
             reader,
             strict,
@@ -70,6 +70,27 @@ impl LineReader {
             line.push_str(&String::from_utf8_lossy(&self.bytes));
         }
         Ok(true)
+    }
+
+    /// The next whole lines, some `size` bytes of them; none at the end.
+    fn next_lines(&mut self, size: usize) -> std::io::Result<String> {
+        let mut bytes = Vec::with_capacity(size + size / 8);
+        while bytes.len() < size {
+            let available = self.reader.fill_buf()?;
+            let count = available.len();
+            bytes.extend_from_slice(available);
+            self.reader.consume(count);
+            if count == 0 {
+                break;
+            }
+        }
+        self.reader.read_until(b'\n', &mut bytes)?;
+        if self.strict {
+            String::from_utf8(bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        } else {
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
     }
 
     /// The lines up to and including `#CHROM`, or every line when there is none, and how many.
@@ -101,7 +122,7 @@ pub enum Failure {
 }
 
 /// Which record lines [`Records::skipping`] passes over.
-type Skip<'a> = Box<dyn FnMut(&str) -> bool + 'a>;
+type Skip<'a> = Box<dyn FnMut(&str) -> bool + Send + 'a>;
 
 /// The records after a header `read_vcf` established from `header_lines` lines of text.
 pub struct Records<'a> {
@@ -148,10 +169,14 @@ impl<'a> Records<'a> {
     /// `None` for another list; a file that goes back is [`Failure::Read`] where it does. The lines
     /// after the last interval are not read.
     pub fn within(mut self, intervals: Option<&[SimpleInterval]>) -> Option<Self> {
-        if let Some(intervals) = intervals_for_traversal(intervals) {
-            self.traversal = Some(Traversal::new(intervals)?);
-        }
+        self.traversal = Traversal::of(intervals)?;
         Some(self)
+    }
+
+    /// The records within the intervals of a [`Traversal`] no line has been through yet.
+    pub fn through(mut self, traversal: Option<Traversal>) -> Self {
+        self.traversal = traversal;
+        self
     }
 
     /// The same records without their genotypes, which are not even parsed: a malformed one is not
@@ -163,7 +188,7 @@ impl<'a> Records<'a> {
 
     /// The same records, less those whose line `skip` answers `true` for, which are counted as
     /// records (the line numbers of later refusals do not move) and never decoded.
-    pub fn skipping(mut self, skip: impl FnMut(&str) -> bool + 'a) -> Self {
+    pub fn skipping(mut self, skip: impl FnMut(&str) -> bool + Send + 'a) -> Self {
         self.skip = Some(Box::new(skip));
         self
     }
@@ -203,11 +228,7 @@ impl Records<'_> {
                         continue;
                     }
                     Some(Place::Past) => return None,
-                    None => {
-                        return Some(Err(Failure::Read(std::io::Error::other(
-                            "the records are not in the traversal's order",
-                        ))))
-                    }
+                    None => return Some(Err(out_of_order())),
                 }
             }
             if !self.line.starts_with('#')
@@ -299,11 +320,67 @@ fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     Some((contig, start, stop))
 }
 
+/// A file's record lines in pieces, each for [`Records`] of its own on any thread. One a traversal
+/// is over is the last.
+pub struct Pieces {
+    reader: LineReader,
+    traversal: Option<Traversal>,
+    over: bool,
+}
+
+/// The bytes of a piece: a few milliseconds of a tool's work.
+const PIECE: usize = 1 << 20;
+
+impl Pieces {
+    /// `traversal` is that of the pieces' records.
+    pub fn new(reader: LineReader, traversal: Option<Traversal>) -> Self {
+        Pieces {
+            reader,
+            traversal,
+            over: false,
+        }
+    }
+}
+
+impl Iterator for Pieces {
+    type Item = Result<String, Failure>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.over {
+            return None;
+        }
+        let piece = match self.reader.next_lines(PIECE) {
+            Ok(piece) if piece.is_empty() => return None,
+            Ok(piece) => piece,
+            Err(error) => return Some(Err(Failure::Read(error))),
+        };
+        if let Some(traversal) = &mut self.traversal {
+            // Each piece's records check the order inside it.
+            let mut lines = piece.lines().filter(|line| !line.starts_with('#'));
+            for line in [lines.next(), lines.next_back()].into_iter().flatten() {
+                match traversal.place(line) {
+                    Some(Place::Past) => self.over = true,
+                    Some(_) => {}
+                    None => return Some(Err(out_of_order())),
+                }
+            }
+        }
+        Some(Ok(piece))
+    }
+}
+
+fn out_of_order() -> Failure {
+    Failure::Read(std::io::Error::other(
+        "the records are not in the traversal's order",
+    ))
+}
+
 /// Where [`Records::within`] is in its intervals.
-struct Traversal {
+#[derive(Clone)]
+pub struct Traversal {
     /// The intervals' starts and ends, and the part of them each contig has until the file reaches
     /// it.
-    spans: Vec<(i64, i64)>,
+    spans: Arc<[(i64, i64)]>,
     contigs: HashMap<String, Option<(usize, usize)>>,
     /// How many contigs the file has not reached.
     left: usize,
@@ -324,6 +401,15 @@ enum Place {
 }
 
 impl Traversal {
+    /// The traversal of `intervals`, `Some(None)` when it is the whole file's; `None` for a list
+    /// that is not sorted or that overlaps.
+    pub fn of(intervals: Option<&[SimpleInterval]>) -> Option<Option<Self>> {
+        match intervals_for_traversal(intervals) {
+            Some(intervals) => Self::new(intervals).map(Some),
+            None => Some(None),
+        }
+    }
+
     fn new(intervals: &[SimpleInterval]) -> Option<Self> {
         let mut contigs: HashMap<String, Option<(usize, usize)>> = HashMap::new();
         for (index, interval) in intervals.iter().enumerate() {

@@ -89,7 +89,7 @@ pub enum Dbsnp {
 
 /// A sorted VCF's records in file order, each asked for with a contig and a position on it: those
 /// that start before it are not decoded. An `Err` is a record that could not be read.
-pub type DbsnpRecords = Box<dyn FnMut(&str, i64) -> Option<Result<DbsnpLine, String>>>;
+pub type DbsnpRecords = Box<dyn FnMut(&str, i64) -> Option<Result<DbsnpLine, String>> + Send>;
 
 /// What [`DbsnpRecords`] hands out next.
 pub enum DbsnpLine {
@@ -100,7 +100,7 @@ pub enum DbsnpLine {
 
 /// The same records from no later than the first one that starts at or after a position of a
 /// contig, by the file's index: none for a contig without records; `None` when it does not say.
-pub type DbsnpSeek = Box<dyn Fn(&str, i64) -> Option<DbsnpRecords>>;
+pub type DbsnpSeek = Box<dyn Fn(&str, i64) -> Option<DbsnpRecords> + Send>;
 
 /// The records of a sorted `--dbsnp` read as the sites asked about advance, holding only the
 /// first record past the last site. Sites must come contig by contig and, on a contig, in
@@ -358,6 +358,22 @@ impl Dbsnp {
         }
     }
 
+    /// `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`,
+    /// over the records `getValues(dbSNP, start)` returns: those starting where `vc` does.
+    pub fn annotate(&self, vc: VariantContext) -> Result<VariantContext, EngineError> {
+        let sources =
+            self.starting_at(&vc.contig, vc.start)
+                .map_err(|message| EngineError::Runtime {
+                    class: "java.lang.IllegalStateException".to_string(),
+                    message,
+                })?;
+        let sources: Vec<&VariantContext> = sources.iter().collect();
+        crate::variant_overlap::annotate(&sources, vc).map_err(|message| EngineError::Runtime {
+            class: "java.lang.IllegalArgumentException".to_string(),
+            message,
+        })
+    }
+
     /// The records starting from `from` to `to`, for the sites there. Stretches come as sites do:
     /// in increasing order on a contig.
     pub fn starting_in(&self, contig: &str, from: i64, to: i64) -> StartingIn {
@@ -492,24 +508,10 @@ impl AnnotationEngine {
         }
         let mut out = vc;
         out.attributes = attributes;
-        // `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`,
-        // over the `--dbsnp` records `getValues(dbSNP, start)` returns: those starting here.
-        if let Some(dbsnp) = &self.dbsnp {
-            let sources = dbsnp
-                .starting_at(&out.contig, out.start)
-                .map_err(|message| EngineError::Runtime {
-                    class: "java.lang.IllegalStateException".to_string(),
-                    message,
-                })?;
-            let sources: Vec<&VariantContext> = sources.iter().collect();
-            out = crate::variant_overlap::annotate(&sources, out).map_err(|message| {
-                EngineError::Runtime {
-                    class: "java.lang.IllegalArgumentException".to_string(),
-                    message,
-                }
-            })?;
+        match &self.dbsnp {
+            Some(dbsnp) => dbsnp.annotate(out),
+            None => Ok(out),
         }
-        Ok(out)
     }
 }
 
@@ -787,8 +789,61 @@ pub struct Engine<'a> {
     pub annotations: AnnotationEngine,
     pub arguments: Arguments,
     /// The output header's FORMAT lines, which type the allele-specific genotype fields.
-    pub output_header: VcfHeader,
+    pub output_header: &'a VcfHeader,
     pub notes: MergeNotes,
+}
+
+/// A record genotyped before the ones ahead of it are.
+pub enum Ahead {
+    /// Its call, when it makes one.
+    Called(Option<VariantContext>),
+    /// The record, whose call hangs on those before it, and the engine they left.
+    InTurn(Box<(VariantContext, GenotypingEngine)>),
+}
+
+impl Engine<'_> {
+    /// `records`, a sorted file's in its order, each called alone at its own start by an engine that
+    /// saw none of the records before the first. `each` is handed the answers in order. An engine
+    /// handed out with one, and `genotyping` at the end, are for [`GenotypingEngine::follow`].
+    ///
+    /// Two things tie a call to the ones before it: the generator, drawn from for some annotations,
+    /// and the deletions emitted upstream, which keep a `*`. A record is left for its turn when it
+    /// draws or has a `*` no deletion met here covers. What such a `*` decides may change the
+    /// deletions of that record, so the records these could reach are left for their turn as well.
+    pub fn call_ahead<E: From<EngineError>>(
+        &mut self,
+        records: impl Iterator<Item = Result<VariantContext, E>>,
+        mut each: impl FnMut(Ahead),
+    ) -> Result<(), E> {
+        let untouched = JavaRandom::new(0);
+        let mut unknown_to = (String::new(), 0);
+        for record in records {
+            let record = record?;
+            let (contig, start) = (&record.contig, record.start);
+            let mut random = untouched.clone();
+            // The base is the merger's for a site no record starts at.
+            let over = std::slice::from_ref(&record);
+            let called = self.call_region(contig, start, over, b'N', false, &mut random);
+            let near = unknown_to.0 == *contig && start <= unknown_to.1;
+            let unsure = near || self.genotyping.is_unsure();
+            if unsure {
+                self.genotyping.forget(contig, start);
+                let reaches = start + record.reference().len() as i64;
+                unknown_to = match near {
+                    true => (unknown_to.0, unknown_to.1.max(reaches)),
+                    false => (contig.clone(), reaches),
+                };
+            }
+            if unsure || random != untouched {
+                let so_far = self.genotyping.clone();
+                each(Ahead::InTurn(Box::new((record, so_far))));
+            } else {
+                let called = called?.filter(|call| !is_spanning_deletion_only(call));
+                each(Ahead::Called(called));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `getVariantSubsetToProcess`: with non-variants included, a record starting at the locus wins.
@@ -1359,7 +1414,9 @@ mod dbsnp_tests {
     }
 
     /// The records as a file's lines are read: decoded from the position asked for.
-    fn lines(records: impl IntoIterator<Item = VariantContext> + 'static) -> DbsnpRecords {
+    fn lines<I: Iterator<Item = VariantContext> + Send + 'static>(
+        records: impl IntoIterator<IntoIter = I>,
+    ) -> DbsnpRecords {
         let mut records = records.into_iter();
         Box::new(move |contig, from| {
             records.next().map(|record| {

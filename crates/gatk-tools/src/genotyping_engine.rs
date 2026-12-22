@@ -894,6 +894,14 @@ impl GenotypingEngine {
         self.uncovered
     }
 
+    /// Forgets what the last site left, the deletions it emitted at `start` of `contig` and whether
+    /// it [`is_unsure`](Self::is_unsure): it will be answered again.
+    pub fn forget(&mut self, contig: &str, start: i64) {
+        self.uncovered = false;
+        self.upstream_deletions
+            .retain(|(c, at, _)| c != contig || *at != start);
+    }
+
     /// Takes in the deletions `next`, an engine [`Self::apart`], emitted in the region after.
     pub fn follow(&mut self, next: GenotypingEngine) {
         // Those `record_deletions` drops at the first of its sites.
