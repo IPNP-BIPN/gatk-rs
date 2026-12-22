@@ -22410,10 +22410,9 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             format!("{what} This message is the port's own and not GATK's."),
         )
     };
-    // `validateAndResolvePlugins`, while the command line is parsed. The flow order goes to no
-    // annotation GenotypeGVCFs computes, so past the refusal it changes nothing.
+    // `validateAndResolvePlugins`, while the command line is parsed.
     pedigree_refusal(parser, &resolved)?;
-    flow_order_for_annotations(parser, &resolved)?;
+    let annotation_flow_order = flow_order_for_annotations(parser, &resolved)?;
     let stopped = || Thrown::non_user(PORT_FAILURE, "the streamed run stopped");
     let (start, stream, decide) = if streamed && genomicsdb_input(parser) {
         // `variant_walker_startup_streamed`'s order, with the workspace's query streamed.
@@ -22579,14 +22578,35 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         samples: Vec::new(),
     };
     let keep_combined = flag(parser, "keep-combined-raw-annotations");
-    let founder_ids = pedigree_arguments(parser)?.founder_ids;
+    let pedigree = pedigree_arguments(parser)?;
+    // `callRegion` sets the window to ten bases on either side of the site.
+    let reads_reference = |entry: &&gatk_annotation::catalogue::Entry| {
+        matches!(entry.name, "ReferenceBases" | "TandemRepeat")
+            || FLOW_ANNOTATIONS.contains(&entry.name)
+    };
+    let window: Option<ggvcfs::Window> = if resolved.iter().any(reads_reference) {
+        let source = gatk_engine::reference::ReferenceFileSource::open(reference_path.as_ref())
+            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let (source, lengths) = (std::sync::Mutex::new(source), lengths.clone());
+        Some(std::sync::Arc::new(move |contig: &str, start, end| {
+            let start = (start - 10).max(1);
+            let end = (end + 10).min(lengths.get(contig).copied().unwrap_or(0));
+            let mut source = source.lock().expect("the reference");
+            let bases = source.query_windowed(contig, start as i32, end as i32);
+            (start, bases.unwrap_or_default())
+        }))
+    } else {
+        None
+    };
     let allow_old_rms = flag(parser, "allow-old-rms-mapping-quality-annotation-data");
     let annotations = |dbsnp| ggvcfs::AnnotationEngine {
         resolved: resolved.clone(),
         keep_combined,
         raw_keys_to_keep: raw_keys_to_keep.clone(),
         dbsnp,
-        founder_ids: founder_ids.clone(),
+        pedigree: pedigree.clone(),
+        flow_order: annotation_flow_order.clone(),
+        window: window.clone(),
         allow_old_rms,
     };
     let allele_specific = annotations(None).any_allele_specific();
@@ -22709,6 +22729,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         arguments: ggvcfs::Arguments {
             include_non_variants,
             keep_sb,
+            by_locus,
         },
         output_header: &output_header,
         notes: merger::MergeNotes::default(),

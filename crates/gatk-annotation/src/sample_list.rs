@@ -88,8 +88,14 @@ impl InfoFieldAnnotation for SampleList {
             return Vec::new();
         }
 
+        // `GenotypesContext.get(name)`: a name held twice, as a merge of two records can, answers with
+        // the last genotype of that name each time.
+        let last: std::collections::HashMap<&str, _> = (vc.genotypes.iter())
+            .map(|genotype| (genotype.sample_name.as_str(), genotype))
+            .collect();
         let mut samples = String::new();
-        for genotype in genotypes_ordered_by_name(vc) {
+        for named in genotypes_ordered_by_name(vc) {
+            let genotype = last[named.sample_name.as_str()];
             if genotype.is_called() && !genotype.is_hom_ref() {
                 if !samples.is_empty() {
                     samples.push(',');

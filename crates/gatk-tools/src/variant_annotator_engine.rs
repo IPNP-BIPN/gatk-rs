@@ -585,7 +585,7 @@ fn annotate_raw(
     }
 }
 
-fn annotate_info(
+pub(crate) fn annotate_info(
     entry: &Entry,
     vc: &VariantContext,
     site: &Site<'_>,
@@ -898,7 +898,7 @@ fn flow_values(
         return match computed.cycle_skip {
             Err(flow::CycleSkipError::MissingMotifList) => Err(EngineError::Runtime {
                 class: "java.lang.NullPointerException".to_string(),
-                message: "Cannot invoke \"java.util.List.get(int)\"".to_string(),
+                message: "Cannot invoke \"java.util.List.get(int)\" because \"localContext.leftMotif\" is null".to_string(),
             }),
             Err(flow::CycleSkipError::KeyFromNullMotif) => Err(EngineError::Runtime {
                 class: "org.broadinstitute.hellbender.exceptions.GATKException".to_string(),
