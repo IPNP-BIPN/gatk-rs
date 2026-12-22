@@ -152,3 +152,10 @@ pileup-no-samples|CheckPileup -I inputs/bam_no_text.bam -R inputs/r.fasta --pile
 pileup-unindexed|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_unindexed.pileup -O {out}/o.txt
 pileup-tool-no-samples|Pileup -I inputs/bam_no_text.bam -O {out}/o.txt
 compare-differ|CompareBaseQualities inputs/ten.cram inputs/ten_differ.sam -R inputs/r.fasta --throw-on-diff true -O {out}/o.txt
+long-cigar|PrintReads -I inputs/long_cigar.bam -O {out}/o.sam
+long-cigar-bam|PrintReads -I inputs/long_cigar.bam -O {out}/o.bam
+long-cigar-text|PrintReads -I read-inputs/long-cigar/o.sam -O {out}/o.bam
+long-cigar-short|PrintReads -I inputs/short_tag_cigar.bam -O {out}/o.sam
+cram-codecs-30|PrintReads -I inputs/codecs_30.cram -R inputs/r.fasta -O {out}/o.sam
+cram-codecs-31|PrintReads -I inputs/codecs_31.cram -R inputs/r.fasta -O {out}/o.sam
+cram-embedded|PrintReads -I inputs/ten_embedded.cram -R inputs/r.fasta -O {out}/o.sam

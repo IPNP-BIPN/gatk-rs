@@ -42,8 +42,10 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use htsjdk_bam::cigar::{Cigar, Op};
 use htsjdk_bam::header::SamHeader;
-use htsjdk_bam::record::{BamRecord, DecodeError};
+use htsjdk_bam::record::{cg_tag, is_sentinel_cigar, BamRecord, DecodeError, MAX_CIGAR_OPERATORS};
+use htsjdk_bam::tag::TagValue;
 use htsjdk_bgzf::read::{BgzfError, BgzfReader};
 use htsjdk_bgzf::vfp;
 
@@ -2675,18 +2677,83 @@ impl TagSorter {
     }
 }
 
-/// `BAMRecordCodec.decode` on one record's bytes, its length word first.
-fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
-    match BamRecord::decode(bytes) {
-        Ok(Some((record, _))) => Ok(Some(record)),
-        Ok(None) => Ok(None),
-        Err(error) => Err(record_refused(error)),
+/// `BAMRecordCodec.decode` on one record's bytes, its length word first, with the cigar that
+/// `BAMRecord.getCigar` answers: one of too many operations for its place is in the `CG` tag.
+pub fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
+    let Some((mut record, _)) = BamRecord::decode(bytes).map_err(record_refused)? else {
+        return Ok(None);
+    };
+    if is_sentinel_cigar(&record.cigar, record.read_length() as u32) {
+        take_long_cigar(&mut record)?;
     }
+    Ok(Some(record))
+}
+
+/// `BAMRecord.extractCigarFromCGAttribute`.
+fn take_long_cigar(record: &mut BamRecord) -> Result<(), ReadsError> {
+    let displaced = record.tags.find(cg_tag());
+    let Some(TagValue::IntArray { values, .. }) = displaced.as_deref() else {
+        return Ok(());
+    };
+    let binary: Vec<u32> = values.iter().map(|&element| element as u32).collect();
+    let cigar = Cigar::decode(&binary).ok_or_else(|| {
+        let mut operators = binary.iter().map(|element| element & 0xf);
+        let unknown = operators.find(|&operator| Op::from_binary(operator).is_none());
+        record_refused(DecodeError::UnknownCigarOperator(
+            unknown.unwrap_or_default(),
+        ))
+    })?;
+    let stands_for = &record.cigar;
+    let lengths = |kind, stands_for, found| {
+        format!(
+            "Sentinel cigar and CG cigar should have the same {kind} length. \
+             Found {stands_for} and {found}."
+        )
+    };
+    let (reference, read) = (cigar.reference_length(), cigar.read_length());
+    let refusal = if cigar.num_elements() <= MAX_CIGAR_OPERATORS {
+        format!(
+            "Only Cigar with > {MAX_CIGAR_OPERATORS} operators should be placed in CG tag. \
+             Found {} operators. ",
+            cigar.num_elements()
+        )
+    } else if reference != stands_for.reference_length() {
+        lengths("reference", stands_for.reference_length(), reference)
+    } else if read != stands_for.read_length() {
+        lengths("read", stands_for.read_length(), read)
+    } else {
+        record.cigar = cigar;
+        record.tags.remove(cg_tag());
+        return Ok(());
+    };
+    Err(ReadsError::Thrown {
+        class: "java.lang.IllegalStateException",
+        message: format!("{refusal}\n Here's the Cigar:\n{}", cigar.to_text()),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use htsjdk_bam::tag::Tag;
+    use htsjdk_bam::text_parse::parse_cigar;
+
+    #[test]
+    fn a_long_cigar_comes_back_from_its_tag() {
+        // 65,535 operations, which have their place, and one more.
+        let most = "1M".to_string() + &"1I1P".repeat(MAX_CIGAR_OPERATORS / 2);
+        for cigar in [most.clone(), most + "1M"] {
+            let mut read = BamRecord {
+                read_name: "long".to_string(),
+                alignment_start: 7,
+                cigar: parse_cigar(&cigar).unwrap(),
+                ..BamRecord::default()
+            };
+            read.read_bases = vec![b'A'; read.cigar.read_length() as usize];
+            read.tags.insert(Tag::new(b"XA"), TagValue::Char(b'x'));
+            assert_eq!(decoded(&read.encode().unwrap()).unwrap(), Some(read));
+        }
+    }
 
     #[test]
     fn sorted_tags_are_the_list_a_changed_record_writes() {

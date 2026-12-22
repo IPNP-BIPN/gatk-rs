@@ -4534,11 +4534,10 @@ impl ComparedBam {
     /// `SAMRecordSparkCodec`, BAM encoding then decoding, and this is the same round trip.
     fn duplicate(&self, read: &Compared) -> BamRecord {
         let at = self.duplicate_at[read.duplicate as usize] as usize;
-        let (record, _) = BamRecord::decode(&self.duplicate_bytes[at..])
+        gatk_engine::reads::decoded(&self.duplicate_bytes[at..])
             .ok()
             .flatten()
-            .expect("a duplicate this run encoded decodes");
-        record
+            .expect("a duplicate this run encoded decodes")
     }
 
     /// `cogroup`'s groups, in key order.

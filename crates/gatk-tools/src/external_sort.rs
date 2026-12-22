@@ -235,8 +235,8 @@ impl Spill for htsjdk_bam::record::BamRecord {
         let mut bytes = length.to_vec();
         bytes.resize(4 + u32::from_le_bytes(length) as usize, 0);
         input.read_exact(&mut bytes[4..])?;
-        match htsjdk_bam::record::BamRecord::decode(&bytes) {
-            Ok(Some((record, _))) => Ok(Some(record)),
+        match gatk_engine::reads::decoded(&bytes) {
+            Ok(Some(record)) => Ok(Some(record)),
             Ok(None) => Err(std::io::ErrorKind::UnexpectedEof.into()),
             Err(error) => Err(std::io::Error::other(format!("{error:?}"))),
         }
