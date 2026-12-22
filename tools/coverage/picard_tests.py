@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Replay Picard's own tests on both sides: the `tests` criterion for the Picard-origin tools.
 
-`test_resources.py` reads GATK's `*IntegrationTest.java`; this reads Picard 3.5.0's test classes
-with the same partial evaluator and replays what they run the same way. Picard's tests differ in
-how they run a tool, and only that is here:
+`test_resources.py` reads GATK's test classes; this reads Picard 3.5.0's with the same partial
+evaluator and replays what they run the same way. Picard's tests differ in how they run a tool, and
+only that is here:
 
 * `runPicardCommandLine(args)` of a `CommandLineProgramTest`, the tool being the class's
   `getCommandLineProgramName()`; `new PicardCommandLine().instanceMain(args)`, the tool being the
@@ -17,8 +17,8 @@ The 17 Picard tools gatk-rs carries are replayed against the GATK image, `gatk <
 runs, and `gatk <Tool>` is the command line the gatk-rs port claims, the one its covering arrays
 already run. The other 104 are picard-rs's and replayed there, from this same `picard.json`.
 
-A test that builds its input in Java, or that the sources cannot be read for, is taken from a
-capture of Picard's own test run (`--capture`): `capture.jsonl` (each run's arguments and copies of
+A test that builds its input in Java, or that the sources cannot be read for, and a class's set-up
+are taken from a capture of Picard's own test run (`--capture`): `capture.jsonl` (each run's arguments and copies of
 its non-testdata inputs), `exits.jsonl` (what each run returned, which a passing test accepted) and
 the JUnit reports. The copies a replayed row needs are `picard-inputs/`, kept for this repository's
 ported tools only unless `--all-inputs` (picard-rs) asks for every tool's.
@@ -125,12 +125,15 @@ class PicardInterpreter(tr.Interpreter):
             return self.run.instance[key]
         if name == "getTempOutputFile":
             return self.temp_in(self.native("getTempOutputDir", []), args[0], args[1])
+        if name.startswith("assert") and not any(name in owner.methods for owner in self.sources.chain(self.this)):
+            return self.static(tr.ClassRef("Assert", None), name, args)  # `import static org.testng.Assert.assertEquals`
         return super().native(name, args)
 
     def temp_in(self, directory, prefix, suffix):
         """`File.createTempFile(prefix, suffix, directory)`: a new, empty file in that directory."""
         self.run.counter += 1
-        path = f"{jstr(directory)}/{re.sub(r'[^\w.+-]', '_', jstr(prefix))}{self.run.counter}{'' if suffix is None else jstr(suffix)}"
+        name = re.sub(r"[^\w.+-]", "_", jstr(prefix))
+        path = f"{jstr(directory)}/{name}{self.run.counter}{'' if suffix is None else jstr(suffix)}"
         self.run.touch.append(path)
         return path
 
@@ -246,6 +249,8 @@ class PicardInterpreter(tr.Interpreter):
             for ran, expected in ((args[0], args[1]), (args[1], args[0])):
                 if isinstance(ran, Exit) and isinstance(expected, int) and not isinstance(expected, Exit):
                     ran.invocation["expected_exit" if name == "assertEquals" else "unexpected_exit"] = int(expected)
+        if (cls, name) == ("PicardHtsPath", "fromPaths"):
+            return [jstr(path) for path in args[0]]
         if cls == "Class" and name == "forName" and jstr(args[0]) in self.sources.qualified:
             info = self.sources.qualified[jstr(args[0])]
             return tr.ClassRef(info.name, info)
@@ -267,7 +272,7 @@ tr.RUNNERS |= RUNNERS
 
 def test_classes(picard):
     tests = picard / "src" / "test" / "java"
-    return sorted(p for p in tests.rglob("*.java") if p.stem.endswith("Test") or p.stem.startswith("Test"))
+    return sorted(p for p in tests.rglob("*.java") if "Test" in p.stem)  # MarkDuplicatesTestQueryNameSorted
 
 
 def attribute(sources, info, tools):
@@ -290,7 +295,6 @@ def attribute(sources, info, tools):
 
 
 PROVIDED = set()  # the tests that take a data provider's rows, whose ids carry `[row]`
-TESTS = set()  # every test method read, `Class#method`
 
 
 DIRECT = set()  # tests that reach a `doWork()` call, which the capture's hook does not see
@@ -342,7 +346,6 @@ def extract_class(sources, info, relative, reaches, direct=frozenset()):
         if groups & EXCLUDED_GROUPS:
             unextracted.append({"id": base, "reason": f"disabled (group {sorted(groups & EXCLUDED_GROUPS)[0]}, which Picard's build excludes)"})
             continue
-        TESTS.add(base)
         if "dataProvider" in merged:
             PROVIDED.add(base)
         body = method.child_by_field_name("body")
@@ -356,11 +359,11 @@ def extract_class(sources, info, relative, reaches, direct=frozenset()):
         for setup_owner, setup in tr.setup_methods(sources, info):
             try:
                 provider.call(setup, [], setup_owner)
-            except tr.EVALUATION_ERRORS + (tr.Return, tr.Thrown, RecursionError):
+            except tr.EVALUATION_ERRORS + (tr.Return, tr.Thrown, tr.Lost, RecursionError):
                 pass
         try:
             rows = tr.provider_rows(sources, info, method, merged, provider)
-        except tr.EVALUATION_ERRORS + (tr.Return, tr.Thrown, RecursionError) as error:
+        except tr.EVALUATION_ERRORS + (tr.Return, tr.Thrown, tr.Lost, RecursionError) as error:
             if runs:
                 unextracted.append({"id": base, "reason": f"data provider: {error}"})
             continue
@@ -373,12 +376,13 @@ def extract_class(sources, info, relative, reaches, direct=frozenset()):
                 for setup_owner, setup in tr.setup_methods(sources, info):
                     try:
                         interpreter.call(setup, [], setup_owner)
-                    except (Unresolved, tr.Thrown):
+                    except (Unresolved, tr.Thrown, tr.Lost):
                         pass
+                run.invocations.clear()  # the class's set-up is run once, and the capture has it
                 interpreter.call(method, row or [], owner)
             except tr.Thrown as error:
                 thrown = error
-            except tr.EVALUATION_ERRORS + (RecursionError,) as error:
+            except tr.EVALUATION_ERRORS + (RecursionError, tr.Lost) as error:
                 if runs:
                     unextracted.append({"id": test_id, "reason": str(error) or type(error).__name__})
                 continue
@@ -416,9 +420,9 @@ def captured_runs(capture):
         record = json.loads(line)
         if record["id"].split("-")[0] in logged:
             record["exit"] = exits.get(record["id"], "threw")
-        if record["test"] not in TESTS:
-            continue  # a `@BeforeClass`'s run, or a test the sources hold no `@Test` for
         base = record["test"]
+        if base == "?":
+            continue  # a program of its own, run by no test
         key = f"{base}[{record['row']}]" if base in PROVIDED else base
         rows.setdefault(key, []).append(record)
     passed = set()
