@@ -19,7 +19,7 @@
 use super::*;
 use gatk_engine::lean_record::{AsRead, Fields, Lean};
 use gatk_engine::reads::{ReadsError, Records};
-use gatk_tools::external_sort::SortedRead;
+use gatk_tools::external_sort::{file_order, SortedRead};
 use gatk_tools::filter_resolution::ResolvedFilter;
 use gatk_tools::{sv_breakpoints, sv_evidence};
 use std::borrow::Borrow;
@@ -5636,7 +5636,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         eprintln!("ERROR Executor - Exception in task 0.0 in stage {stage}.0 (TID {task})");
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
     };
-    let (mut answers, hit_indices) = mark_verdicts(
+    let (mut answers, mut order) = mark_verdicts(
         parser,
         &header,
         grouped,
@@ -5646,8 +5646,17 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         failure,
     )?;
 
+    // What is to be removed is not known yet, and [`streams_spark_output`] is what may be written
+    // before the last read is marked.
+    let removing = remove_all || remove_sequencing;
+    if matches!(order, MarkedOrder::InPlace(_))
+        && (removing || !streams_spark_output(parser, &output))
+    {
+        order = MarkedOrder::Any;
+    }
+
     // The second pass: each read marked, counted for the metrics, and kept unless removed.
-    let mut metrics = md::Metrics::default();
+    let metrics = std::cell::RefCell::new(md::Metrics::default());
     let traversed = (0..sources.len())
         .flat_map(|at| traversal(at).unwrap_or_else(|error| Box::new(std::iter::once(Err(error)))));
     let marked = (0..).zip(traversed).filter_map(|(ordinal, record)| {
@@ -5656,7 +5665,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
             Err(error) => return Some(Err(error)),
         };
         let optical = answers.mark(ordinal, &mut record);
-        metrics.add(&record, optical, &header);
+        metrics.borrow_mut().add(&record, optical, &header);
         let removed = if remove_all {
             gatk_engine::read::is_duplicate(&record)
         } else {
@@ -5671,20 +5680,25 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     let mut sorted = header.clone();
     sorted.set_sort_order("coordinate");
     let (written, sort_order) = disq_header(&sorted);
-    let taken = sort_marked(parser, marked, !grouped && hit_indices, &output)?;
-    if let Some(path) = argument(parser, "metrics-file") {
+    // The metrics follow the last read, and what refuses them leaves no reads written.
+    let counted = std::iter::once_with(|| {
+        let path = argument(parser, "metrics-file")?;
         let headers = vec![
             crate::command_line::expanded(tool, parser),
             format!("Started on: {}", java_display_now()),
         ];
-        std::fs::write(&path, metrics.file(&header, &headers)).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
-        })?;
-    }
-    // `write_spark_sorted` past the sort, the metrics being written before the reads.
-    refuse_spark_cram_3_0(parser, &output)?;
-    let parts = partition_reads(taken, recommended_reducers(parser), None, &output)?;
-    write_spark_partitions(parser, &written, sort_order.as_deref(), parts, &output)?;
+        let file = metrics.take().file(&header, &headers);
+        let error = std::fs::write(&path, file).err()?;
+        let message = format!("could not write {path}: {error}");
+        Some(Err(Thrown::non_user(PORT_FAILURE, message)))
+    });
+    written_as_read(marked.chain(counted.flatten()), |marked| {
+        let taken = sort_marked(parser, marked, order, &output)?;
+        // `write_spark_sorted` past the sort.
+        refuse_spark_cram_3_0(parser, &output)?;
+        let parts = partition_reads(taken, recommended_reducers(parser), None, &output)?;
+        write_spark_partitions(parser, &written, sort_order.as_deref(), parts, &output)
+    })?;
     Ok(None)
 }
 
@@ -5692,7 +5706,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
 type Reads<'a> = Box<dyn Iterator<Item = Result<BamRecord, Thrown>> + 'a>;
 
 /// `MarkDuplicatesSpark.mark` as far as its verdicts, over the reads of each input, which it asks
-/// for again rather than hold them; with whether any read carries the `HI` tag.
+/// for again rather than hold them; with what the coordinate sort of those reads takes.
 fn mark_verdicts<'a>(
     parser: &Parser,
     header: &SamHeader,
@@ -5704,13 +5718,14 @@ fn mark_verdicts<'a>(
     ),
     settings: Result<gatk_tools::mark_duplicates_spark::MarkArguments, Thrown>,
     failure: impl Fn(gatk_tools::mark_duplicates_spark::TaskFailure) -> Thrown,
-) -> Result<(gatk_tools::mark_duplicates_spark::Answers, bool), Thrown> {
+) -> Result<(gatk_tools::mark_duplicates_spark::Answers, MarkedOrder), Thrown> {
     use gatk_tools::mark_duplicates_spark as md;
     // The first pass: what the grouping reads off each mapped read. A refusal of the traversal
     // comes before the refusals of the arguments, as when the reads were gathered first.
     let libraries = md::library_index(header);
     let mut summaries = md::Summaries::new(grouped, tmp_dir(parser));
     let mut hit_indices = false;
+    let (mut place, mut in_place, mut count) = (0, true, 0);
     let fields = Fields {
         bases: settings.as_ref().is_ok_and(md::MarkArguments::reads_bases),
         ..MARKED_BY
@@ -5720,6 +5735,12 @@ fn mark_verdicts<'a>(
         for record in glance(at, fields)? {
             let record = record?;
             hit_indices |= md::hit_index(&record).is_some();
+            let before = std::mem::replace(
+                &mut place,
+                file_order(record.reference_index, record.alignment_start),
+            );
+            in_place &= before <= place;
+            count += 1;
             if let Ok(settings) = &settings {
                 summaries
                     .push(partition, &record, header, settings, &libraries)
@@ -5756,23 +5777,49 @@ fn mark_verdicts<'a>(
     let answers = md::answers(summaries, &settings, &mut render)
         .map_err(unsorted_reads)?
         .map_err(failure)?;
-    Ok((answers, hit_indices))
+    let order = match (!grouped && hit_indices, in_place) {
+        (true, _) => MarkedOrder::ByNameFirst,
+        (false, true) => MarkedOrder::InPlace(count),
+        (false, false) => MarkedOrder::Any,
+    };
+    Ok((answers, order))
 }
 
-/// The marked reads into the coordinate sort.
+/// What the coordinate sort of the marked reads takes.
 ///
 /// They come in the input's order, where the reference's come in the name order. The coordinate
 /// sort is stable, so the two only differ between reads it ties; those share a name and every
 /// flag, which the name order ties as well, except through the `HI` tag. Where a read carries one,
-/// the name order is restored first: `by_name`.
-fn sort_marked(
+/// the name order is restored first.
+#[derive(PartialEq)]
+enum MarkedOrder {
+    Any,
+    ByNameFirst,
+    /// These many reads come with their places in order: only the reads of one place are to sort.
+    InPlace(u64),
+}
+
+/// The marked reads into the coordinate sort, or on their way through it: [`MarkedOrder::InPlace`]
+/// takes them as they are asked for.
+fn sort_marked<'a>(
     parser: &Parser,
-    marked: impl Iterator<Item = Result<BamRecord, Thrown>>,
-    by_name: bool,
+    marked: impl Iterator<Item = Result<BamRecord, Thrown>> + 'a,
+    order: MarkedOrder,
     output: &str,
-) -> Result<Taken, Thrown> {
-    if !by_name {
-        return take_reads(parser, Some("coordinate"), marked, output);
+) -> Result<Taken<'a>, Thrown> {
+    match order {
+        MarkedOrder::Any => return take_reads(parser, Some("coordinate"), marked, output),
+        MarkedOrder::InPlace(count) => {
+            let output = output.to_string();
+            let sorted = gatk_tools::external_sort::sort_in_place(
+                marked.map(|record| record.map(SortedRead::new)),
+                SORT_BUDGET,
+                tmp_dir(parser),
+                move |error| sort_failure(&output)(error),
+            );
+            return Ok(Taken::InPlace(Box::new(sorted), count));
+        }
+        MarkedOrder::ByNameFirst => {}
     }
     let by_name = take_reads(parser, Some("queryname"), marked, output)?;
     let by_name = partition_reads(by_name, 1, None, output)?.filter_map(|part| match part {
@@ -5923,7 +5970,7 @@ pub(super) fn reads_pipeline_reads(
         eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
     };
-    let (mut answers, hit_indices) = mark_verdicts(
+    let (mut answers, order) = mark_verdicts(
         parser,
         header,
         grouped,
@@ -5940,7 +5987,7 @@ pub(super) fn reads_pipeline_reads(
     let mut reads_header = header.clone();
     reads_header.set_sort_order("coordinate");
     let scratch = tmp_dir(parser).display().to_string();
-    let sorted = sort_marked(parser, marked, !grouped && hit_indices, &scratch)?;
+    let sorted = sort_marked(parser, marked, order, &scratch)?;
     let sorted = partition_reads(sorted, 1, None, &scratch)?;
     let marked = scratch_reads(parser, &reads_header, sorted)?;
 
@@ -6046,24 +6093,33 @@ fn streams_spark_output(parser: &Parser, output: &str) -> bool {
 /// [`write_spark_reads`] unsorted, the reads taken as they come, for an output
 /// [`streams_spark_output`] accepts: one partition, as `parts_of` makes of the list.
 ///
-/// The list was read whole before a byte was written, so a traversal refusal is still the first
-/// one, and a refusal of the writer's own first reads the rest, where a later traversal refusal
-/// wins. Either leaves no output: the writer renames its scratch file only at the end.
+/// A refusal leaves no output: the writer renames its scratch file only at the end.
 fn write_spark_streamed(
     parser: &Parser,
     header: &SamHeader,
-    mut records: impl Iterator<Item = Result<impl Into<Written<'static>>, Thrown>>,
+    records: impl Iterator<Item = Result<impl Into<Written<'static>>, Thrown>>,
     output: &str,
 ) -> Result<(), Thrown> {
     let (header, sort_order) = disq_header(header);
-    let read_failed = std::cell::Cell::new(false);
-    let parts = std::iter::once(Ok((0, None))).chain(records.by_ref().map(|record| {
-        record
-            .map(|record| (0, Some(record.into())))
-            .inspect_err(|_| read_failed.set(true))
-    }));
-    match write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output) {
-        Err(thrown) if !read_failed.get() => Err(records.find_map(Result::err).unwrap_or(thrown)),
+    written_as_read(records, |records| {
+        let reads = records.map(|record| Ok((0, Some(record?.into()))));
+        let parts = std::iter::once(Ok((0, None))).chain(reads);
+        write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
+    })
+}
+
+/// `write` over reads it takes as they come, for a tool whose reference has them all before it
+/// writes: a refusal of the writer's own first reads the rest, where a later traversal refusal wins.
+fn written_as_read<T>(
+    mut records: impl Iterator<Item = Result<T, Thrown>>,
+    write: impl FnOnce(&mut dyn Iterator<Item = Result<T, Thrown>>) -> Result<(), Thrown>,
+) -> Result<(), Thrown> {
+    let mut read_failed = false;
+    let mut taken = records
+        .by_ref()
+        .inspect(|record| read_failed |= record.is_err());
+    match write(&mut taken) {
+        Err(thrown) if !read_failed => Err(records.find_map(Result::err).unwrap_or(thrown)),
         result => result,
     }
 }
@@ -6599,13 +6655,17 @@ const SORT_BUDGET: usize = 128 << 20;
 
 /// The reads `sortSamRecordsToMatchHeader` takes: in the sort the header's order names, or as
 /// they came for any other order.
-enum Taken {
+enum Taken<'a> {
     Sorting(
         gatk_tools::external_sort::ExternalSorter<SortedRead, Compare>,
         Compare,
     ),
+    /// Coordinate-sorted as they are taken, and how many there are.
+    InPlace(SortedReads<'a>, u64),
     AsRead(Vec<Written<'static>>),
 }
+
+type SortedReads<'a> = Box<dyn Iterator<Item = Result<SortedRead, Thrown>> + 'a>;
 
 /// `--tmp-dir`, else the system's.
 fn tmp_dir(parser: &Parser) -> std::path::PathBuf {
@@ -6621,7 +6681,7 @@ fn take_reads(
     sort_order: Option<&str>,
     records: impl IntoIterator<Item = Result<impl Into<Written<'static>>, Thrown>>,
     output: &str,
-) -> Result<Taken, Thrown> {
+) -> Result<Taken<'static>, Thrown> {
     let records = records.into_iter().map(|record| record.map(Into::into));
     let Some(compare) = sort_comparator(sort_order) else {
         return records.collect::<Result<_, _>>().map(Taken::AsRead);
@@ -6906,20 +6966,27 @@ impl Sketching {
 /// only decide where one part's BGZF stream ends and the next begins, so they change the compressed
 /// bytes and the `.bai` and `.sbi` offsets into them, never the decompressed reads. Splitting by
 /// count keeps the output a function of the reads alone, whatever the threads or the hardware.
-fn partition_reads(
-    taken: Taken,
+fn partition_reads<'a>(
+    taken: Taken<'a>,
     partitions: usize,
     sketched: Option<Vec<SortedRead>>,
     output: &str,
-) -> Result<Box<dyn Iterator<Item = Part<'static>>>, Thrown> {
-    let (sorter, compare) = match taken {
+) -> Result<Box<dyn Iterator<Item = Part<'static>> + 'a>, Thrown> {
+    let (mut sorted, count, compare): (SortedReads, _, Compare) = match taken {
         Taken::AsRead(records) => {
             let records = records.into_iter().map(|record| Ok((0, Some(record))));
             return Ok(Box::new(std::iter::once(Ok((0, None))).chain(records)));
         }
-        Taken::Sorting(sorter, compare) => (sorter, compare),
+        Taken::InPlace(reads, count) => (reads, count, SortedRead::by_coordinate),
+        Taken::Sorting(sorter, compare) => {
+            let count = sorter.len();
+            let sorted = sorter.finish().map_err(sort_failure(output))?;
+            let output = output.to_string();
+            let sorted = sorted.map(move |read| read.map_err(sort_failure(&output)));
+            (Box::new(sorted), count, compare)
+        }
     };
-    let count = sorter.len() as usize;
+    let count = count as usize;
     let bounds = if partitions <= 1 || count == 0 {
         0
     } else {
@@ -6930,8 +6997,6 @@ fn partition_reads(
     let mut target = step;
     let mut found = 0usize;
     let mut last_bound: Option<SortedRead> = None;
-    let mut sorted = sorter.finish().map_err(sort_failure(output))?;
-    let output = output.to_string();
     let mut done = false;
     Ok(Box::new(std::iter::from_fn(move || {
         if done {
@@ -6944,9 +7009,9 @@ fn partition_reads(
         };
         let record = match record {
             Ok(record) => record,
-            Err(error) => {
+            Err(thrown) => {
                 done = true;
-                return Some(Err(sort_failure(&output)(error)));
+                return Some(Err(thrown));
             }
         };
         if let Some(sketched) = &sketched {

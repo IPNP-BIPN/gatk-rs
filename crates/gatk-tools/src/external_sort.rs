@@ -230,7 +230,7 @@ const REVERSE: u16 = 0x10;
 
 /// `SAMRecordCoordinateComparator.fileOrderCompare` as the order of a number: the reference index,
 /// then the start, and every read without a reference last, whatever its start.
-fn file_order(reference_index: i32, alignment_start: i32) -> u64 {
+pub fn file_order(reference_index: i32, alignment_start: i32) -> u64 {
     if reference_index == -1 {
         return u64::MAX;
     }
@@ -373,6 +373,48 @@ impl SortedRead {
         }
         htsjdk_bam::query_name::compare(&self.clone().into_record(), &other.clone().into_record())
     }
+}
+
+/// The sort by coordinate of reads whose [`file_order`] never goes down: the reads of one place are
+/// all it holds, within `budget`, and it writes no run for the others.
+pub fn sort_in_place<E>(
+    reads: impl Iterator<Item = Result<SortedRead, E>>,
+    budget: usize,
+    dir: PathBuf,
+    failed: impl Fn(std::io::Error) -> E,
+) -> impl Iterator<Item = Result<SortedRead, E>> {
+    let place = |read: &SortedRead| match read {
+        SortedRead::Encoded { place, .. } => *place,
+        SortedRead::Whole(read) => file_order(read.reference_index, read.alignment_start),
+    };
+    let mut reads = reads.peekable();
+    let mut sorted: Option<Sorted<SortedRead, _>> = None;
+    std::iter::from_fn(move || {
+        if let Some(read) = sorted.as_mut().and_then(Iterator::next) {
+            return Some(read.map_err(&failed));
+        }
+        let first = match reads.next()? {
+            Ok(first) => first,
+            refused => return Some(refused),
+        };
+        let here = place(&first);
+        let mut next = || reads.next_if(|read| read.as_ref().is_ok_and(|read| place(read) == here));
+        let Some(second) = next() else {
+            return Some(Ok(first));
+        };
+        let mut sorter = ExternalSorter::new(SortedRead::by_coordinate, budget, &dir);
+        let pushed = [Ok(first), second]
+            .into_iter()
+            .chain(std::iter::from_fn(next))
+            .try_for_each(|read| sorter.push(read?).map_err(&failed));
+        match pushed.and_then(|()| sorter.finish().map_err(&failed)) {
+            Ok(place) => sorted
+                .insert(place)
+                .next()
+                .map(|read| read.map_err(&failed)),
+            Err(error) => Some(Err(error)),
+        }
+    })
 }
 
 /// An encoded read's name, its terminator aside.
@@ -586,6 +628,35 @@ mod tests {
             read
         };
         changes.iter().map(changed).collect()
+    }
+
+    #[test]
+    fn reads_in_order_of_their_places_sort_a_place_at_a_time() {
+        let mut given: Vec<SortedRead> = [reads(), reads()]
+            .concat()
+            .into_iter()
+            .rev()
+            .map(SortedRead::new)
+            .collect();
+        let place = |read: &SortedRead| file_order(read.span().0, read.span().1);
+        given.sort_by_key(place);
+        let mut stable = given.clone();
+        stable.sort_by(SortedRead::by_coordinate);
+        let encoded = |read: &SortedRead| read.encoded().unwrap().to_vec();
+        assert_ne!(
+            given.iter().map(encoded).collect::<Vec<_>>(),
+            stable.iter().map(encoded).collect::<Vec<_>>()
+        );
+        for budget in [0, usize::MAX] {
+            let reads = given.iter().cloned().map(Ok);
+            let sorted = sort_in_place(reads, budget, std::env::temp_dir(), |error| error);
+            assert_eq!(
+                sorted
+                    .map(|read| encoded(&read.unwrap()))
+                    .collect::<Vec<_>>(),
+                stable.iter().map(encoded).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
