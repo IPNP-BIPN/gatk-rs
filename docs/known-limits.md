@@ -120,10 +120,9 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
 - **Rule.** VCF 4.5 §1: "Zero length fields are not allowed, a dot (.) must be used instead".
   §1.6.1.8: `key[=value[,...,value]]`. noodles' maintainer, @zaeleus, pointed this out in
   zaeleus/noodles#514. Benjamin decided it on 2026-12-09, under decision 0056.
-- **Where.** `encode_vcf_until_refused` in `gatk-cli`, through
-  `gatk_engine::vcf_text::fill_empty_list_elements`. Every tool that writes VCF through it is
-  affected, notably Mutect2, HaplotypeCaller, VariantAnnotator, GenotypeGVCFs, GnarlyGenotyper,
-  ReblockGVCF, CombineGVCFs, SelectVariants, FilterMutectCalls and VariantFiltration.
+- **Where.** Where the file is written, through `gatk_engine::vcf_text::ListFiller`: the two
+  streaming writers (`VcfStream`, `VariantStreamWriter`), `write_variant_output`, the Spark sink and
+  `encode_vcf_until_refused`. So every GATK tool that writes a VCF follows it, streamed or not.
 - **Fields.** In the port's output, only `AS_MQ` leaves an element empty. It does so at
   annotation, in Mutect2, HaplotypeCaller and VariantAnnotator, when an alternate allele (usually
   `<NON_REF>`) has no informative read.
@@ -139,6 +138,8 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
 - **Goldens.** Only `mutect2_gvcf` carries it (`AS_MQ`, two records). Its test fills the golden's
   empty elements and nothing else, and `noodles_reader.rs` checks that every other VCF in the
   goldens parses strictly.
+- **Covering arrays.** `run_array.py`'s `as-mq-missing-element` reads both forms of `AS_MQ` as one
+  value, and no other key's (`limits.json`, Benjamin, 2026-12-22). Every other byte is compared.
 - **Upstream.** Fixes are prepared for GATK (`AS_RMSMappingQuality`, `AS_StrandBiasTest`) and for
   htsjdk (`VCFEncoder` writing an empty element read back from a file). Once they are accepted,
   the divergence goes away.

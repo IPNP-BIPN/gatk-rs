@@ -429,6 +429,14 @@ Verdict: byte-identical outside the pickle's frame markers and the random digits
 
 The scorer is pickled by the reference's python with protocol framing, and the pickled script names a `File.createTempFile` path whose digits are random. The witness runs the reference twice (`tools/reports/prove_limits.py`).
 
+### as-mq-missing-element
+
+**gatk-rs writes a missing AS_MQ element as `.`, where GATK leaves it empty.** Tools: none named. Rules: `run_array:as-mq-missing-element`.
+
+Verdict: a decision, not an instability: `AS_MQ=57.52,` and `AS_MQ=57.52,.` are read as one value, both meaning missing; every other byte of the line is compared as written, and a `.md5` must be the digest of the file so read.
+
+GATK 4.7.0.0 leaves the element of an allele without informative reads empty, usually `<NON_REF>`'s. VCF 4.5 section 1 asks for a dot there and noodles refuses the line (zaeleus/noodles#514), so Benjamin decided on 2026-12-09 that the port writes the dot (#1737, `docs/known-limits.md` section 5), and on 2026-12-22 that the arrays follow the specification too. Replayed against gatk-rs-oracle:4.7.0.0, the Mutect2 t=2 array goes from 35 rows of 39 to 39 of 39 with this rule alone: nothing else differed.
+
 ### bgzf-deflate
 
 **gatk-rs deflates BGZF with flate2, so a digest of compressed bytes is not GATK's.** Tools: none named. Rules: `run_array:md5-of-compressed`.
