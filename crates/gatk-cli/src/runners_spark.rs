@@ -227,7 +227,7 @@ fn spark_reads_open(
         // Disq's reader has the path as it was given.
         .and_then(|source| source.validating(input, reads_input::stringency(parser)))
         .map_err(|error| match error {
-            ReadsError::Thrown { .. } => caught(reads_traversal_error(error)),
+            ReadsError::Thrown { .. } => caught(super::reads_traversal_error(error)),
             error => failed(format!("{error:?}")),
         })
 }
@@ -433,11 +433,9 @@ fn spark_split_source(
     if is_transcoded(input) {
         return Ok(source);
     }
-    let source =
-        ReadsDataSource::open_for_splits(path, Some(&index)).map_err(reads_traversal_error)?;
-    source
-        .validating(input, reads_input::stringency(parser))
-        .map_err(reads_traversal_error)
+    ReadsDataSource::open_for_splits(path, Some(&index))
+        .and_then(|source| source.validating(input, reads_input::stringency(parser)))
+        .map_err(super::reads_traversal_error)
 }
 
 /// What `getUnfilteredReads` traverses: the BAM with its index under intervals, from Disq's first
@@ -460,7 +458,7 @@ fn spark_traversal_source(
             Some(_) if is_transcoded(input) => source,
             Some(index) => ReadsDataSource::open(path, &index)
                 .and_then(|source| source.validating(input, reads_input::stringency(parser)))
-                .map_err(reads_traversal_error)?,
+                .map_err(super::reads_traversal_error)?,
             // Refused once the region walker has checked its arguments.
             None if !given => source,
             None => return Err(no_spark_index(input)),
@@ -2297,9 +2295,18 @@ pub(super) fn task_failed(cause: Thrown) -> Thrown {
     ))
 }
 
-/// [`task_failed`] over a read that a task was refused; a decode's own refusal is that already.
-fn read_refused(error: ReadsError) -> Thrown {
-    reads_input::take_decode_refusal().unwrap_or_else(|| task_failed(reads_traversal_error(error)))
+/// [`task_failed`] over what a task was refused as it read the reads; a decode's own refusal is that
+/// already.
+pub(super) fn reads_traversal_error(error: ReadsError) -> Thrown {
+    let cause = match error {
+        // Disq's query, over a file that lacks a contig the intervals name.
+        ReadsError::ContigNotInDictionary(contig) => Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            format!("Contig {contig} not present in reads sequence dictionary"),
+        ),
+        error => super::reads_traversal_error(error),
+    };
+    reads_input::take_decode_refusal().unwrap_or_else(|| task_failed(cause))
 }
 
 /// `SparkHadoopWriter.write` over a failure of its job: the task's exception stays in the log.
@@ -6669,21 +6676,6 @@ fn sort_marked<'a>(
     take_reads(parser, Some("coordinate"), by_name, output)
 }
 
-/// [`super::reads_traversal_error`] of a traversal that `getReads` makes.
-pub(super) fn reads_traversal_error(error: ReadsError) -> Thrown {
-    match error {
-        // Disq's query, in the executor, over a file that lacks a contig the intervals name.
-        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
-            eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
-            Thrown::non_user(
-                "org.apache.spark.SparkException",
-                format!("Contig {contig} not present in reads sequence dictionary"),
-            )
-        }
-        error => super::reads_traversal_error(error),
-    }
-}
-
 /// `MarkDuplicatesSparkArgumentCollection`, with the optical finder's two settings as the caller's
 /// tool has them.
 fn mark_arguments(
@@ -6944,7 +6936,7 @@ fn write_spark_untouched(
     (source, intervals, filter): Traversal,
     output: &str,
 ) -> Result<(), Thrown> {
-    let refused = read_refused;
+    let refused = reads_traversal_error;
     let as_read = lean_record::unchanged;
     let records =
         gatk_tools::read_walker::traverse_as_read(source, intervals, NO_BASES, as_read, filter)
@@ -7181,7 +7173,8 @@ fn write_spark_indexed(
     let parts = parts.into_iter().map(|part| {
         let (index, record) = part.map_err(write_job)?;
         if let Some(record) = &record {
-            ask_for_contigs(record.contigs()).map_err(|error| write_job(read_refused(error)))?;
+            ask_for_contigs(record.contigs())
+                .map_err(|error| write_job(reads_traversal_error(error)))?;
         }
         Ok((index, record))
     });
@@ -7227,11 +7220,11 @@ fn write_spark_indexed(
                 let record = record.into_record();
                 order
                     .check(&record)
-                    .map_err(|error| write_job(read_refused(error)))?;
+                    .map_err(|error| write_job(reads_traversal_error(error)))?;
                 writer
                     .write(&record)
                     .map_err(|error| not_written(header, &record, false, error))
-                    .map_err(|error| write_job(read_refused(error)))?;
+                    .map_err(|error| write_job(reads_traversal_error(error)))?;
             }
         }
         if let Some((_, writer, _)) = current {
@@ -7359,7 +7352,7 @@ fn write_bam_parts(
                         .map_err(|error| {
                             not_written(header, record, false, WriteError::Encode(error))
                         })
-                        .map_err(|error| write_job(read_refused(error)))?;
+                        .map_err(|error| write_job(reads_traversal_error(error)))?;
                 }
                 let encoded = match &record {
                     Written::Sorted(SortedRead::Encoded { bytes, .. }) => bytes,
@@ -7970,7 +7963,7 @@ pub fn count_reads_spark(parser: &Parser) -> Outcome {
     let filter = read_filter(parser, &filters, &header)?;
     let count = glanced(&filters, (&source, &intervals, &filter), NO_BASES)
         .and_then(|mut reads| reads.try_fold(0, |count, read| read.map(|_| count + 1)))
-        .map_err(read_refused)?;
+        .map_err(reads_traversal_error)?;
     gatk_tools::tool_stdout::println(&count.to_string());
     spark_output(parser, &gatk_tools::count_reads::output(count))?;
     Ok(None)
@@ -7989,7 +7982,7 @@ pub fn count_bases_spark(parser: &Parser) -> Outcome {
         .and_then(|mut reads| {
             reads.try_fold(0, |count, read| Ok(count + read?.read_bases.len() as i64))
         })
-        .map_err(read_refused)?;
+        .map_err(reads_traversal_error)?;
     gatk_tools::tool_stdout::println(&count.to_string());
     spark_output(parser, &gatk_tools::count_reads::output(count))?;
     Ok(None)
@@ -8007,11 +8000,11 @@ pub fn flag_stat_spark(parser: &Parser) -> Outcome {
     } = spark_startup(parser, "FlagStatSpark")?;
     let filter = read_filter(parser, &filters, &header)?;
     // A read at a time, as `FlagStat` reads them: a refusal partway is the same refusal.
-    let records =
-        glanced(&filters, (&source, &intervals, &filter), NO_BASES).map_err(read_refused)?;
+    let records = glanced(&filters, (&source, &intervals, &filter), NO_BASES)
+        .map_err(reads_traversal_error)?;
     let mut status = gatk_tools::counting_walkers::FlagStatus::default();
     for record in records {
-        let record = record.map_err(read_refused)?;
+        let record = record.map_err(reads_traversal_error)?;
         status.add(
             &record,
             contig_name(&header, record.reference_index),
@@ -8328,17 +8321,20 @@ fn write_recalibrated(
     );
     match written {
         Ok(written) => written,
-        Err(error) => after_traversal(source, intervals, filter, Err(apply_bqsr_thrown(error))),
+        Err(error) => {
+            let refused = write_job(apply_bqsr_thrown(error));
+            after_traversal(source, intervals, filter, Err(refused))
+        }
     }
 }
 
-/// The transformer's refusals keep their class: a read group the table lacks is a `GATKException`,
-/// exit 3, and so is what would be a `UserException` out of an executor. The report is read on the
-/// driver.
+/// The report is read on the driver. The transformer is a task's, and so is what it refuses.
 fn apply_bqsr_thrown(error: gatk_tools::apply_bqsr::ApplyBqsrError) -> Thrown {
     use gatk_tools::apply_bqsr::ApplyBqsrError;
     match &error {
-        ApplyBqsrError::Transform(_) if error.is_user() => evidence_task_failure(&error.message()),
+        ApplyBqsrError::Transform(_) => {
+            task_failed(Thrown::non_user(error.java_class(), error.message()))
+        }
         _ if error.is_user() => Thrown {
             failure: Failure::User,
             exception: error.java_class(),

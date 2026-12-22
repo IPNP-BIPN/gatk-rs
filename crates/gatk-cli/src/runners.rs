@@ -17761,7 +17761,8 @@ where
             }
             Thrown::user(message)
         }
-        error => reads_traversal_error(error),
+        error if walker => reads_traversal_error(error),
+        error => spark_runners::reads_traversal_error(error),
     })
 }
 
