@@ -67,6 +67,7 @@ use htsjdk_bam::text_parse::parse_cigar;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 use gatk_readfilter::{not_duplicate, paired, primary_line, with_header, Parameterized};
 
+use crate::external_sort::{ExternalSorter, SortedRead};
 use crate::sam_output::{header_for_sam_writer, Options};
 
 /// `GATKTool.getToolName()` for this tool.
@@ -366,15 +367,13 @@ fn moved_reads(
     tmp_dir: &std::path::Path,
 ) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>>, ReadsError> {
     let unspilled = |error: std::io::Error| ReadsError::Io(error.to_string());
-    let mut sorter =
-        crate::external_sort::ExternalSorter::new(coordinate::compare, SORT_BUDGET, tmp_dir);
+    let mut sorter = ExternalSorter::new(SortedRead::by_coordinate, SORT_BUDGET, tmp_dir);
     for read in crate::read_walker::traverse_iter(source, &options.intervals, false, filter)? {
-        sorter
-            .push(move_to_mate(read?, source.header()))
-            .map_err(unspilled)?;
+        let moved = move_to_mate(read?, source.header());
+        sorter.push(SortedRead::new(moved)).map_err(unspilled)?;
     }
     let sorted = sorter.finish().map_err(unspilled)?;
-    Ok(sorted.map(move |read| read.map_err(unspilled)))
+    Ok(sorted.map(move |read| read.map(SortedRead::into_record).map_err(unspilled)))
 }
 
 /// The output order of a set of altered records, for a caller that wants the order without the
