@@ -27824,15 +27824,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
         Ok(vqsr::writes_out(true, &filter, exclude_filtered).then_some(out))
     };
 
-    // Streamed only where the whole-file writer would write the same bytes from the header alone.
-    let index_dictionary_known =
-        !flag(parser, "create-output-variant-index") || driving_index_dictionary(&header).is_some();
-    if readers.is_some()
-        && (crate::bcf::is_bcf(&output)
-            || number_or(parser, "max-variants-per-shard", 0) > 0
-            || std::fs::metadata(&output).is_ok_and(|meta| !meta.is_file())
-            || !index_dictionary_known)
-    {
+    if readers.is_some() && !streams_to(parser, &output, &header) {
         return Err(restart());
     }
     let mut stream_header = header.clone();
@@ -27924,6 +27916,16 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     Ok(None)
 }
 
+/// Whether an output written a record at a time ([`vcf_stream::VcfStream`]) has the bytes the
+/// whole-file writer gives it.
+fn streams_to(parser: &Parser, output: &str, header: &htsjdk_vcf::VcfHeader) -> bool {
+    !crate::bcf::is_bcf(output)
+        && number_or(parser, "max-variants-per-shard", 0) <= 0
+        && !std::fs::metadata(output).is_ok_and(|meta| !meta.is_file())
+        && (!flag(parser, "create-output-variant-index")
+            || driving_index_dictionary(header).is_some())
+}
+
 /// `SVStratify`: every SV record labelled with the stratum its type, size and track overlap put it
 /// in, written to one file or to one file per stratum.
 ///
@@ -27942,7 +27944,14 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
 ///   with its header;
 /// * **every failure inside `apply` is the walker's `GATKException`**, the multiple-match refusal
 ///   included, since the traversal wraps whatever `apply` throws.
+///
+/// The records are read, labelled and written one at a time, and whatever stops that starts the run
+/// again with the inputs read whole, which refuses in the reference's order.
 pub fn sv_stratify(parser: &Parser) -> Outcome {
+    sv_stratify_run(parser, true).or_else(|_| sv_stratify_run(parser, false))
+}
+
+fn sv_stratify_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::sv_stratify as stratify;
 
     let _ = resolve_read_filters(parser, "SVStratify")?;
@@ -27952,10 +27961,14 @@ pub fn sv_stratify(parser: &Parser) -> Outcome {
             "Argument variant was missing: Argument 'variant' is required",
         ));
     }
-    let driving = multi_variant::open(
-        inputs,
-        !flag(parser, "disable-sequence-dictionary-validation"),
-    )?;
+    let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
+    let (driving, readers) = if stream {
+        let (driving, readers) = multi_variant::open_streamed(inputs, cross_validate)
+            .ok_or_else(streamed_run_restart)?;
+        (driving, Some(readers))
+    } else {
+        (multi_variant::open(inputs, cross_validate)?, None)
+    };
     let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
@@ -28065,56 +28078,94 @@ pub fn sv_stratify(parser: &Parser) -> Outcome {
         Ok::<(), Thrown>(())
     };
 
-    let (kept, failure) = driving.merged(intervals.as_deref())?;
-    for (input, record) in kept {
-        let wrapped = || {
-            gatk(format!(
+    // `apply`: the record under each stratum it falls in, with the writer it goes to.
+    let apply = |input: usize, mut record: htsjdk_vcf::variant::VariantContext| {
+        let genotypes = std::mem::replace(&mut record.genotypes, Vec::new().into());
+        let created = gatk_tools::sv_call_record::create(&record, &sequences);
+        record.genotypes = genotypes;
+        let written = created.ok().and_then(|sv| {
+            let sv = sv.stratify_record();
+            stratify::apply(&engine, &sv, thresholds, allow_multiple, split_output).ok()
+        });
+        let Some(written) = written else {
+            return Err(gatk(format!(
                 "Exception thrown at {}:{} {}",
                 record.contig,
                 record.start,
-                java_variant_context_string(record, driving.inputs[input].input.name())
-            ))
+                java_variant_context_string(&record, driving.inputs[input].input.name())
+            )));
         };
-        let mut bare = record.clone();
-        bare.genotypes = Vec::new().into();
-        let sv = match gatk_tools::sv_call_record::create(&bare, &sequences) {
-            Ok(sv) => sv,
-            Err(_) => {
-                close(&writers)?;
-                return Err(wrapped());
-            }
-        };
-        let written = match stratify::apply(
-            &engine,
-            &sv.stratify_record(),
-            thresholds,
-            allow_multiple,
-            split_output,
-        ) {
-            Ok(written) => written,
-            Err(_) => {
-                close(&writers)?;
-                return Err(wrapped());
-            }
-        };
-        for entry in written {
+        let labelled = written.into_iter().map(move |entry| {
             let mut labelled = record.clone();
+            let stratum = htsjdk_vcf::variant::Value::Str(entry.stratum);
             match labelled
                 .attributes
                 .iter_mut()
                 .find(|(key, _)| key == "STRAT")
             {
-                Some(slot) => slot.1 = htsjdk_vcf::variant::Value::Str(entry.stratum.clone()),
-                None => labelled.attributes.push((
-                    "STRAT".to_string(),
-                    htsjdk_vcf::variant::Value::Str(entry.stratum.clone()),
-                )),
+                Some(slot) => slot.1 = stratum,
+                None => labelled.attributes.push(("STRAT".to_string(), stratum)),
             }
+            (entry.file, labelled)
+        });
+        Ok(labelled)
+    };
+
+    if let Some(readers) = readers {
+        let mut header = header.clone();
+        apply_sites_only(parser, &mut header, &mut []);
+        // Neither tool's whole writer knows `--lenient`, which a `RecordSink` does.
+        if intervals.is_some()
+            || flag(parser, "lenient")
+            || !writers
+                .iter()
+                .all(|(_, path, _)| streams_to(parser, path, &header))
+        {
+            return Err(streamed_run_restart());
+        }
+        let mut sinks: Vec<(&String, RecordSink)> = writers
+            .iter()
+            .map(|(stratum, path, _)| (stratum, RecordSink::open(parser, path, &header)))
+            .collect();
+        for item in driving.stream(readers) {
+            let applied = item
+                .map_err(|_| streamed_run_restart())
+                .and_then(|(input, record)| apply(input, record));
+            let written = applied.is_ok_and(|mut records| {
+                records.all(|(file, record)| {
+                    let sink = sinks.iter_mut().find(|(stratum, _)| **stratum == file);
+                    let (_, sink) = sink.expect("a writer per stratum");
+                    sink.write(&mut vec![record], &|_| true)
+                })
+            });
+            if !written {
+                for (_, sink) in sinks {
+                    sink.out.abandon();
+                }
+                return Err(streamed_run_restart());
+            }
+        }
+        for (_, sink) in sinks {
+            sink.finish()?;
+        }
+        return Ok(None);
+    }
+
+    let (kept, failure) = driving.merged(intervals.as_deref())?;
+    for (input, record) in kept {
+        let records = match apply(input, record.clone()) {
+            Ok(records) => records,
+            Err(error) => {
+                close(&writers)?;
+                return Err(error);
+            }
+        };
+        for (file, record) in records {
             let target = writers
                 .iter_mut()
-                .find(|(stratum, _, _)| *stratum == entry.file)
+                .find(|(stratum, _, _)| *stratum == file)
                 .expect("a writer per stratum");
-            target.2.push(labelled);
+            target.2.push(record);
         }
     }
     close(&writers)?;
@@ -28125,10 +28176,11 @@ pub fn sv_stratify(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// An SV record as `SVConcordance` holds it: the converted call, and what the annotator reads.
+/// An eval record as `SVConcordance` holds it until its truth is known: where it sorts, the
+/// converted call, and the record itself.
 struct SvConcordanceItem {
+    key: (usize, i32),
     call: gatk_tools::sv_call_record::SvCallRecord,
-    record: gatk_tools::sv_concordance::Record,
     variant: htsjdk_vcf::variant::VariantContext,
 }
 
@@ -28148,8 +28200,10 @@ struct SvConcordanceItem {
 ///   record is matched in every stratum it falls in and in the default group
 ///   ([`gatk_tools::sv_concordance::Engine`]): the highest group that matched is written, with
 ///   `STRAT` naming every group and the linkage's measurements as the `TRUTH_*` fields;
-/// * **the records are held until the walk ends**, in the order they finished, and then sorted by
-///   the eval header's contig order and the start, stably;
+/// * **the records are sorted by the eval header's contig order and the start**, stably from the
+///   order they finished in. Two sorted files are read as the walk needs them, and a record is
+///   written once no eval record that sorts before it is waiting; whatever stops that starts the
+///   whole run again with both files read first, which refuses in the reference's order;
 /// * **the record written is `getVariantBuilder`'s**, not the input line: the fields the record owns
 ///   are written again, a passing record comes out unfiltered, and a null annotation is absent.
 ///
@@ -28158,6 +28212,10 @@ struct SvConcordanceItem {
 /// before the configurations are read, and the records only on success, so every refusal after the
 /// dictionaries leaves a file holding the header alone.
 pub fn sv_concordance(parser: &Parser) -> Outcome {
+    sv_concordance_run(parser, true).or_else(|_| sv_concordance_run(parser, false))
+}
+
+fn sv_concordance_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::sv_call_record as svr;
     use gatk_tools::sv_concordance as conc;
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
@@ -28174,7 +28232,21 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    let read_vcf = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
+    type Opened = (
+        String,
+        htsjdk_vcf::reader::VcfFile,
+        Option<(crate::vcf_stream::LineReader, usize)>,
+    );
+    let read_vcf = |path: &str| -> Result<Opened, Thrown> {
+        if stream {
+            let (codec, mut reader) = open_feature_stream(path)?;
+            let (text, lines) = reader.read_header().map_err(|_| streamed_run_restart())?;
+            let file = htsjdk_vcf::reader::read_vcf(&text)
+                .ok()
+                .filter(|_| codec == gatk_tools::feature_codec::Codec::Vcf)
+                .ok_or_else(streamed_run_restart)?;
+            return Ok((text, file, Some((reader, lines))));
+        }
         let bytes = std::fs::read(path).map_err(|_| {
             Thrown::user(
                 index_feature_file::Refusal::CouldNotReadInputFile {
@@ -28203,10 +28275,10 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             exception: "htsjdk.tribble.TribbleException",
             message: Some(failure.error.message()),
         })?;
-        Ok((text, file))
+        Ok((text, file, None))
     };
-    let (truth_text, truth_file) = read_vcf(&truth_path)?;
-    let (eval_text, eval_file) = read_vcf(&eval_path)?;
+    let (truth_text, mut truth_file, truth_reader) = read_vcf(&truth_path)?;
+    let (eval_text, mut eval_file, eval_reader) = read_vcf(&eval_path)?;
 
     // The engine's own validation. The walker's two VCFs are plain strings and not `FeatureInput`s,
     // so `FeatureManager` finds no features and neither is compared with anything here.
@@ -28465,8 +28537,13 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
         write_variant_output(parser, &output, &out)
     };
+    if stream && (flag(parser, "lenient") || !streams_to(parser, &output, &header)) {
+        return Err(streamed_run_restart());
+    }
     let refuse = |error: Thrown| -> Outcome {
-        finish(&[])?;
+        if !stream {
+            finish(&[])?;
+        }
         Err(error)
     };
     // `SortingCollection.newInstance`.
@@ -28533,36 +28610,11 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
     let mut engine = conc::Engine::new(&groups, linkage, &sequences);
 
     // The walk.
-    let truth: Vec<ConcordanceLocus> = truth_file
-        .records
-        .iter()
-        .enumerate()
-        .map(|(index, record)| ConcordanceLocus {
-            index,
-            contig: record.contig.clone(),
-            start: record.start as i32,
-            filtered: record.is_filtered(),
-        })
-        .collect();
-    let eval: Vec<ConcordanceLocus> = eval_file
-        .records
-        .iter()
-        .enumerate()
-        .map(|(index, record)| ConcordanceLocus {
-            index,
-            contig: record.contig.clone(),
-            start: record.start as i32,
-            filtered: record.is_filtered(),
-        })
-        .collect();
     let walk_dictionary: Vec<String> = truth_dictionary
         .sequences
         .iter()
         .map(|sequence| sequence.name.clone())
         .collect();
-    let steps =
-        gatk_engine::concordance_walker::concordance(&truth, &eval, &walk_dictionary, |_, _| true);
-
     let refused = |error: svr::SvRecordError| Thrown {
         failure: if error.is_user() {
             Failure::User
@@ -28575,9 +28627,9 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
     let engine_error =
         |error: conc::ConcordanceError| Thrown::non_user(error.class(), error.message());
     // The concordance side of a record: the call the linkage reads and the genotypes as indices.
-    let item = |variant: &htsjdk_vcf::variant::VariantContext,
-                call: gatk_tools::sv_call_record::SvCallRecord|
-     -> SvConcordanceItem {
+    let record_of = |variant: &htsjdk_vcf::variant::VariantContext,
+                     call: &gatk_tools::sv_call_record::SvCallRecord|
+     -> conc::Record {
         let genotypes = variant
             .genotypes
             .iter()
@@ -28624,7 +28676,7 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             }),
             _ => None,
         };
-        let record = conc::Record {
+        conc::Record {
             call: gatk_tools::sv_cluster::CallRecord {
                 id: call.id.clone(),
                 sv_type: call.sv_type,
@@ -28642,85 +28694,8 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             },
             genotypes,
             allele_counts,
-        };
-        SvConcordanceItem {
-            call,
-            record,
-            variant: variant.clone(),
         }
     };
-
-    // Every record added, numbered as the engine numbers them, and the eval records in the order
-    // they finished, which is the sorting buffer's.
-    let mut items: Vec<SvConcordanceItem> = Vec::new();
-    let mut finished: Vec<conc::Finished> = Vec::new();
-    for step in steps {
-        let mut add = |index: usize, is_truth: bool| -> Result<(), Thrown> {
-            let variant = if is_truth {
-                &truth_file.records[index]
-            } else {
-                &eval_file.records[index]
-            };
-            let call = svr::create(variant, &sequences).map_err(refused)?;
-            if is_truth {
-                // `minimizeTruthFootprint`: rebuilt WITH the dictionary, genotypes cut to
-                // alleles, `CN` and `ECN`.
-                svr::validate_coordinates(&call, &sequences).map_err(refused)?;
-                let mut stripped = variant.clone();
-                let genotypes: Vec<htsjdk_vcf::variant::Genotype> = variant
-                    .genotypes
-                    .iter()
-                    .map(|genotype| {
-                        let mut kept = htsjdk_vcf::variant::Genotype::new(
-                            &genotype.sample_name,
-                            genotype.alleles.clone(),
-                        );
-                        kept.extended = genotype
-                            .extended
-                            .iter()
-                            .filter(|(key, _)| key == "CN" || key == "ECN")
-                            .cloned()
-                            .collect();
-                        kept
-                    })
-                    .collect();
-                stripped.genotypes = genotypes.into();
-                let truth = item(&stripped, call);
-                engine
-                    .add_truth(truth.record.clone())
-                    .map_err(engine_error)?;
-                items.push(truth);
-            } else {
-                // `getMatches` is not wrapped either, so its own refusal reaches the user.
-                let matched: Vec<String> = strata
-                    .matches(&call.stratify_record(), thresholds)
-                    .map_err(|error| illegal_state(error.message()))?
-                    .iter()
-                    .map(|stratum| stratum.name.clone())
-                    .collect();
-                let eval = item(variant, call);
-                engine
-                    .add_eval(eval.record.clone(), &matched)
-                    .map_err(engine_error)?;
-                items.push(eval);
-            }
-            Ok(())
-        };
-        let outcome = step
-            .truth
-            .map_or(Ok(()), |index| add(index, true))
-            .and_then(|()| step.eval.map_or(Ok(()), |index| add(index, false)))
-            .and_then(|()| engine.flush(false).map_err(engine_error));
-        match outcome {
-            Ok(done) => finished.extend(done),
-            // The sorting buffer is only written on success, so the file holds the header alone.
-            Err(error) => return refuse(error),
-        }
-    }
-    match engine.flush(true) {
-        Ok(done) => finished.extend(done),
-        Err(error) => return refuse(engine_error(error)),
-    }
 
     // `SortingCollection` over `getVCFRecordComparator`: by the eval header's contig order and
     // the start, stably, so two records that start together keep the order they finished in.
@@ -28731,74 +28706,159 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             .position(|sequence| sequence.name == contig)
             .unwrap_or(usize::MAX)
     };
-    let mut written: Vec<(
-        gatk_tools::sv_call_record::SvCallRecord,
+    let mut stream_header = header.clone();
+    apply_sites_only(parser, &mut stream_header, &mut []);
+    let mut sink = stream.then(|| RecordSink::open(parser, &output, &stream_header));
+    // The eval records whose truth is not known yet, by the engine's numbers, and the finished ones
+    // by where they sort and when they finished.
+    let mut waiting: std::collections::BTreeMap<u64, SvConcordanceItem> = Default::default();
+    let mut sorted: std::collections::BTreeMap<
+        ((usize, i32), u64),
         htsjdk_vcf::variant::VariantContext,
-    )> = finished
-        .iter()
-        .map(|done| {
-            let eval = &items[done.id as usize];
-            let matched = done
-                .truth
-                .map(|(id, result)| (&items[id as usize].record, result));
-            let annotation = conc::annotate(&eval.record, matched, &common);
-            sv_concordance_output(eval, &annotation, &common, &done.strata)
-        })
-        .collect();
-    written.sort_by_key(|(call, _)| (contig_index(&call.contig_a), call.position_a));
-    let written: Vec<htsjdk_vcf::variant::VariantContext> =
-        written.into_iter().map(|(_, variant)| variant).collect();
-    finish(&written)?;
-    // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
-    Ok(None)
+    > = Default::default();
+    let mut done = 0u64;
+    let mut written_to = (0usize, i32::MIN);
+    let mut held = 0usize;
+    let mut settle = |engine: &mut conc::Engine,
+                      waiting: &mut std::collections::BTreeMap<u64, SvConcordanceItem>,
+                      force: bool|
+     -> Result<(), Thrown> {
+        for finished in engine.flush(force).map_err(engine_error)? {
+            let eval = waiting.remove(&finished.id).expect("a waiting eval record");
+            let matched = finished.truth.map(|(id, result)| (engine.item(id), result));
+            let annotation = conc::annotate(engine.item(finished.id), matched, &common);
+            // A file that goes back needs the whole sort.
+            if eval.key < written_to {
+                return Err(streamed_run_restart());
+            }
+            sorted.insert(
+                (eval.key, done),
+                sv_concordance_output(eval, annotation, &common, &finished.strata),
+            );
+            done += 1;
+        }
+        held += 1;
+        if held == 1024 {
+            held = 0;
+            engine.release();
+        }
+        let Some(sink) = &mut sink else {
+            return Ok(());
+        };
+        let first = waiting.first_key_value().map(|(_, eval)| eval.key);
+        while let Some(entry) = sorted.first_entry() {
+            let key = entry.key().0;
+            if first.is_some_and(|first| key > first) {
+                break;
+            }
+            written_to = key;
+            if !sink.write(&mut vec![entry.remove()], &|_| true) {
+                return Err(streamed_run_restart());
+            }
+        }
+        Ok(())
+    };
+    let walked = gatk_engine::concordance_walker::concordance_stream(
+        sv_concordance_records(&mut truth_file, truth_reader),
+        sv_concordance_records(&mut eval_file, eval_reader),
+        &walk_dictionary,
+        |_, _| true,
+        |truth, eval, _| {
+            if let Some(variant) = truth {
+                let call = svr::create(&variant, &sequences).map_err(refused)?;
+                // `minimizeTruthFootprint`: rebuilt WITH the dictionary, genotypes cut to
+                // alleles, `CN` and `ECN`, of which the engine reads the first two.
+                svr::validate_coordinates(&call, &sequences).map_err(refused)?;
+                engine
+                    .add_truth(record_of(&variant, &call))
+                    .map_err(engine_error)?;
+            }
+            if let Some(variant) = eval {
+                let call = svr::create(&variant, &sequences).map_err(refused)?;
+                // `getMatches` is not wrapped either, so its own refusal reaches the user.
+                let matched: Vec<String> = strata
+                    .matches(&call.stratify_record(), thresholds)
+                    .map_err(|error| illegal_state(error.message()))?
+                    .iter()
+                    .map(|stratum| stratum.name.clone())
+                    .collect();
+                let id = engine
+                    .add_eval(record_of(&variant, &call), &matched)
+                    .map_err(engine_error)?;
+                let key = (contig_index(&call.contig_a), call.position_a);
+                waiting.insert(id, SvConcordanceItem { key, call, variant });
+            }
+            settle(&mut engine, &mut waiting, false)
+        },
+    )
+    .and_then(|()| settle(&mut engine, &mut waiting, true));
+    if let Err(error) = walked {
+        if let Some(sink) = sink {
+            return sink.restart();
+        }
+        // The sorting buffer is only written on success, so the file holds the header alone.
+        return refuse(error);
+    }
+    match sink {
+        Some(sink) => sink.finish(),
+        None => {
+            finish(&sorted.into_values().collect::<Vec<_>>())?;
+            // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
+            Ok(None)
+        }
+    }
+}
+
+/// One of `SVConcordance`'s two files as the walk reads it: what is left of a file opened as a
+/// stream, or the records of one read whole.
+fn sv_concordance_records(
+    file: &mut htsjdk_vcf::reader::VcfFile,
+    reader: Option<(crate::vcf_stream::LineReader, usize)>,
+) -> Box<dyn Iterator<Item = Result<htsjdk_vcf::variant::VariantContext, Thrown>> + '_> {
+    let records = std::mem::take(&mut file.records);
+    match reader {
+        Some((lines, header_lines)) => Box::new(
+            crate::vcf_stream::Records::new(
+                crate::vcf_stream::Body::Stream(lines),
+                file,
+                header_lines,
+            )
+            .map(|record| record.map_err(|_| streamed_run_restart())),
+        ),
+        None => Box::new(records.into_iter().map(Ok)),
+    }
 }
 
 /// One eval record written back: its genotypes and attributes annotated, then `getVariantBuilder`.
 fn sv_concordance_output(
-    item: &SvConcordanceItem,
-    annotation: &gatk_tools::sv_concordance::Annotation,
+    item: SvConcordanceItem,
+    annotation: gatk_tools::sv_concordance::Annotation,
     common: &[String],
     strata: &[String],
-) -> (
-    gatk_tools::sv_call_record::SvCallRecord,
-    htsjdk_vcf::variant::VariantContext,
-) {
+) -> htsjdk_vcf::variant::VariantContext {
     use htsjdk_vcf::variant::Value;
-    let is_cnv = item.call.sv_type == gatk_tools::sv_stratify::SvType::Cnv;
-    let genotypes: Vec<htsjdk_vcf::variant::Genotype> = item
-        .variant
-        .genotypes
-        .iter()
-        .map(|genotype| {
-            let mut genotype = genotype.clone();
-            if common.contains(&genotype.sample_name) {
-                if is_cnv {
-                    let value = annotation
-                        .truth_copy_number_equal
-                        .iter()
-                        .find(|(sample, _)| *sample == genotype.sample_name)
-                        .and_then(|(_, equal)| *equal)
-                        .map(|equal| Value::Int(if equal { 1 } else { 0 }))
-                        .unwrap_or(Value::Missing);
-                    genotype
-                        .extended
-                        .push(("TRUTH_CN_EQUAL".to_string(), value));
-                } else if let Some(Some(state)) = annotation
-                    .contingency
-                    .iter()
-                    .find(|(sample, _)| *sample == genotype.sample_name)
-                    .map(|(_, state)| state.clone())
-                {
-                    genotype
-                        .extended
-                        .push(("CONC_ST".to_string(), Value::Str(state)));
-                }
+    let mut call = item.call;
+    let is_cnv = call.sv_type == gatk_tools::sv_stratify::SvType::Cnv;
+    // The annotator went over these same genotypes in this order.
+    let annotated = annotation
+        .contingency
+        .into_iter()
+        .zip(annotation.truth_copy_number_equal);
+    let genotypes: Vec<htsjdk_vcf::variant::Genotype> = (item.variant.genotypes)
+        .into_vec()
+        .into_iter()
+        .zip(annotated)
+        .map(|(mut genotype, ((sample, state), (_, equal)))| {
+            if let Some(state) = state {
+                (genotype.extended).push(("CONC_ST".to_string(), Value::Str(state)));
+            } else if is_cnv && common.contains(&sample) {
+                let value = equal.map_or(Value::Missing, |equal| Value::Int(i64::from(equal)));
+                (genotype.extended).push(("TRUTH_CN_EQUAL".to_string(), value));
             }
             genotype
         })
         .collect();
 
-    let mut call = item.call.clone();
     let mut put = |key: &str, value: Option<Value>| {
         call.attributes.retain(|(name, _)| name != key);
         if let Some(value) = value {
@@ -28897,14 +28957,8 @@ fn sv_concordance_output(
             strata.iter().map(|name| Value::Str(name.clone())).collect(),
         )),
     );
-    let filters = item.variant.filters.clone().unwrap_or_default();
-    let variant = gatk_tools::sv_call_record::to_variant(
-        &call,
-        item.variant.alleles.clone(),
-        genotypes,
-        &filters,
-    );
-    (call, variant)
+    let filters = item.variant.filters.unwrap_or_default();
+    gatk_tools::sv_call_record::to_variant(&call, item.variant.alleles, genotypes, &filters)
 }
 
 /// Two compound header lines under the same key and ID, which is how `VCFHeader.addMetaDataLine`
