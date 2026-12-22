@@ -96,7 +96,8 @@ fn genotyped(samples: &str, position: i32, genotype: &str) -> String {
 }
 
 /// htsjdk parses the genotypes as it reads when the samples are not in alphabetical order, and
-/// leaves them unread otherwise. The record is one a tool asks for, or lies between two it does.
+/// leaves them unread otherwise. The record is one a tool asks for, lies between two it does, or is
+/// the one that ends the query of an interval.
 #[test]
 fn a_bad_genotype_is_refused_where_the_samples_are_unsorted() {
     let path = scratch("bad-genotype");
@@ -109,6 +110,7 @@ fn a_bad_genotype_is_refused_where_the_samples_are_unsorted() {
                 (&["MakeSitesOnlyVcf", "-I", &bad][..], "file://"),
                 (&["SelectVariants", "-V", &input, "--concordance", &bad], ""),
                 (&["VariantAnnotator", "-V", &input, "--dbsnp", &bad], ""),
+                (&["VariantFiltration", "-V", &bad, "-L", "chr1:1-12"], ""),
                 (
                     &[
                         "VariantFiltration",

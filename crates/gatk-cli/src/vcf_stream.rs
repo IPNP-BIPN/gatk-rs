@@ -40,6 +40,8 @@ pub struct LineReader {
     reader: Box<dyn std::io::BufRead>,
     strict: bool,
     bytes: Vec<u8>,
+    /// Where the next line starts, from where the reading did.
+    offset: u64,
 }
 
 impl LineReader {
@@ -48,15 +50,18 @@ impl LineReader {
             reader,
             strict,
             bytes: Vec::new(),
+            offset: 0,
         }
     }
 
     /// The next line into `line`, without its `\n` or `\r\n`; `false` at the end.
     pub fn next_line(&mut self, line: &mut String) -> std::io::Result<bool> {
         self.bytes.clear();
-        if self.reader.read_until(b'\n', &mut self.bytes)? == 0 {
+        let read = self.reader.read_until(b'\n', &mut self.bytes)?;
+        if read == 0 {
             return Ok(false);
         }
+        self.offset += read as u64;
         if self.bytes.last() == Some(&b'\n') {
             self.bytes.pop();
             if self.bytes.last() == Some(&b'\r') {
@@ -109,6 +114,8 @@ type Skip<'a> = Box<dyn FnMut(&str) -> bool + 'a>;
 pub struct Records<'a> {
     body: Body<'a>,
     line: String,
+    /// Where the line starts in the file, for a [`Body::Stream`].
+    offset: u64,
     header: &'a VcfHeader,
     /// The header's INFO types, built once: `decode_line` rebuilds them for every line.
     info_types: InfoTypes,
@@ -133,6 +140,7 @@ impl<'a> Records<'a> {
         Records {
             body,
             line: String::new(),
+            offset: 0,
             header,
             info_types: InfoTypes::new(header),
             version: file.codec_version,
@@ -158,6 +166,16 @@ impl<'a> Records<'a> {
             self.traversal = Some(Traversal::new(intervals)?);
         }
         Some(self)
+    }
+
+    /// The records [`Self::within`] intervals of a file with a Tribble index, which reads `blocks`,
+    /// from a first byte to a last, for them: htsjdk decodes all a block holds, up to one record
+    /// past the interval, so it refuses a malformed line there that no interval has.
+    pub fn queried(mut self, blocks: Vec<(u64, u64)>) -> Self {
+        if let Some(traversal) = &mut self.traversal {
+            traversal.queried = blocks;
+        }
+        self
     }
 
     /// The same records without their genotypes, which are not even parsed: a malformed one is not
@@ -223,11 +241,20 @@ impl Records<'_> {
                 match traversal.place(&self.line) {
                     Some(Place::Inside) => {}
                     Some(Place::Unsure) => unsure = true,
-                    Some(Place::Outside) => {
-                        self.line_number += 1;
+                    Some(place @ (Place::Outside | Place::Past)) => {
+                        if traversal.decoded(self.offset) {
+                            let ends = line_span(&self.line).and_then(|(.., stop)| stop);
+                            if let Err(error) = self.pass_over(ends) {
+                                return Some(Err(error));
+                            }
+                        } else {
+                            self.line_number += 1;
+                        }
+                        if matches!(place, Place::Past) {
+                            return None;
+                        }
                         continue;
                     }
-                    Some(Place::Past) => return None,
                     None => {
                         return Some(Err(Failure::Read(std::io::Error::other(
                             "the records are not in the traversal's order",
@@ -272,8 +299,25 @@ impl Records<'_> {
                 self.line.push_str(next);
                 Ok(true)
             }
-            Body::Stream(reader) => reader.next_line(&mut self.line).map_err(Failure::Read),
+            Body::Stream(reader) => {
+                self.offset = reader.offset;
+                reader.next_line(&mut self.line).map_err(Failure::Read)
+            }
         }
+    }
+
+    /// The line read last, whose record no one asks for, refused when it does not decode. `ends` is
+    /// where the record stops, when no `END` can move it.
+    fn pass_over(&mut self, ends: Option<i64>) -> Result<(), Failure> {
+        if ends.is_none()
+            || !self.samples_were_already_sorted
+            || !ordinary(&self.line, !self.samples.is_empty())
+        {
+            self.decode()?;
+        } else {
+            self.line_number += 1;
+        }
+        Ok(())
     }
 
     /// The record of `self.line`: `None` for a `#` line, which is not counted.
@@ -384,6 +428,10 @@ struct Traversal {
     /// The first interval that ends at or after the last line's start, and the end of its contig's.
     at: usize,
     end: usize,
+    /// The first of the intervals that ended between the last line and the one before it.
+    passed: usize,
+    /// [`Records::queried`]'s blocks, one per interval.
+    queried: Vec<(u64, u64)>,
 }
 
 enum Place {
@@ -422,6 +470,8 @@ impl Traversal {
             start: 0,
             at: 0,
             end: 0,
+            passed: 0,
+            queried: Vec::new(),
         })
     }
 
@@ -448,6 +498,7 @@ impl Traversal {
             return None;
         }
         self.start = start;
+        self.passed = self.at;
         while self.at < self.end && self.spans[self.at].1 < start {
             self.at += 1;
         }
@@ -464,6 +515,14 @@ impl Traversal {
                 Some(_) => Place::Outside,
             }
         })
+    }
+
+    /// Whether the last line, outside the intervals and `offset` bytes into the file, is in a block
+    /// read for the next interval, or for one it is the first line past.
+    fn decoded(&self, offset: u64) -> bool {
+        let asked = self.passed..self.end.min(self.at + 1);
+        (self.queried.get(asked).into_iter().flatten())
+            .any(|&(from, to)| (from..to).contains(&offset))
     }
 
     /// Whether the last line's record, which stops at `stop`, overlaps an interval.
@@ -549,14 +608,7 @@ impl<'a> Window<'a> {
 
     /// `None` when the line, which no query asks for, does not decode.
     fn pass_over(&mut self, ends: Option<i64>) -> Option<()> {
-        let records = &mut self.records;
-        if ends.is_none()
-            || !records.samples_were_already_sorted
-            || !ordinary(&records.line, !records.samples.is_empty())
-        {
-            records.decode().ok()?;
-        }
-        Some(())
+        self.records.pass_over(ends).ok()
     }
 
     /// The rest of what the reference read, once the traversal is over. `None` when a line of it
@@ -852,5 +904,41 @@ mod tests {
         assert!(records()
             .within(Some(&[interval("1", 5, 9), interval("1", 9, 12)]))
             .is_none());
+    }
+
+    /// What an interval's block holds is refused up to the first line past the interval, and no
+    /// other line outside is.
+    #[test]
+    fn a_malformed_line_in_an_intervals_block_is_refused() {
+        let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let intervals = [(140, 150), (180, 180)].map(|(start, end)| SimpleInterval {
+            contig: "1".to_string(),
+            start,
+            end,
+        });
+        let line = |index: usize, bad: usize| {
+            let reference = if index == bad { "!" } else { "A" };
+            format!("1\t{}\t.\t{reference}\tC\t.\t.\t.\n", 110 + 10 * index)
+        };
+        let length = line(0, 0).len() as u64;
+        // Which of ten lines, malformed, is refused; the blocks count in lines.
+        let refused = |blocks: &[(u64, u64)]| -> Vec<usize> {
+            let blocks: Vec<_> = (blocks.iter())
+                .map(|(from, to)| (from * length, to * length))
+                .collect();
+            let refuses = |bad: &usize| {
+                let body: String = (0..10).map(|index| line(index, *bad)).collect();
+                let reader = std::io::Cursor::new(body.into_bytes());
+                let body = Body::Stream(LineReader::new(Box::new(reader), false));
+                let records = Records::new(body, &file, 2).within(Some(&intervals));
+                let mut records = records.unwrap().queried(blocks.clone());
+                records.any(|record| record.is_err())
+            };
+            (0..10).filter(refuses).collect()
+        };
+        assert_eq!(refused(&[]), [3, 4, 7]);
+        assert_eq!(refused(&[(2, 7), (7, 10)]), [2, 3, 4, 5, 7, 8]);
+        assert_eq!(refused(&[(3, 5), (6, 8)]), [3, 4, 6, 7]);
     }
 }

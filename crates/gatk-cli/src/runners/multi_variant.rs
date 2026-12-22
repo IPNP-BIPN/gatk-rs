@@ -147,6 +147,7 @@ pub(super) fn reached_records<'a>(
     file: &'a htsjdk_vcf::reader::VcfFile,
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Option<crate::vcf_stream::Records<'a>> {
+    let mut blocks = Vec::new();
     if let Some(spans) = gatk_engine::variant_source::intervals_for_traversal(intervals) {
         if !super::follows(path, spans.iter().map(|span| span.contig.as_str())) {
             return None;
@@ -157,9 +158,28 @@ pub(super) fn reached_records<'a>(
         {
             lines = seeked;
         }
+        blocks = queried_blocks(path, spans);
     }
     crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(lines), file, header_lines)
         .within(intervals)
+        .map(|records| records.queried(blocks))
+}
+
+/// The bytes of the plain VCF at `path` that htsjdk reads for a query of each of `spans`, by its
+/// Tribble index; none for a block compressed one, whose reader decodes no line outside a query.
+fn queried_blocks(path: &str, spans: &[gatk_engine::interval::SimpleInterval]) -> Vec<(u64, u64)> {
+    let index = super::index_feature_file::default_output(path);
+    let bytes = std::fs::read(&index).unwrap_or_default();
+    let Ok(index) = htsjdk_tribble::index::TribbleIndex::read(&bytes) else {
+        return Vec::new();
+    };
+    let of = |span: &gatk_engine::interval::SimpleInterval| {
+        let blocks = (index.blocks(&span.contig, span.start - 1, span.end)).unwrap_or_default();
+        let from = blocks.first().map_or(0, |first| first.start);
+        let to = blocks.last().map_or(0, |last| last.start + last.size);
+        (from as u64, to as u64)
+    };
+    spans.iter().map(of).collect()
 }
 
 /// The opened inputs' dictionaries cross-checked unless `cross_validate` is off, and merged.
