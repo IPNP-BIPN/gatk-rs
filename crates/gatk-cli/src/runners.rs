@@ -32,6 +32,7 @@ use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
 use gatk_engine::reads::ReadsDataSource;
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
+use gatk_tools::output_file::{self, Scratch};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
@@ -4000,7 +4001,7 @@ pub fn pileup(parser: &Parser) -> Outcome {
         max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
         ..gatk_tools::locus_walker::Options::default()
     };
-    // A locus at a time into a file beside the output, when the traversal allows it; any refusal
+    // A locus at a time into a scratch file, when the traversal allows it; any refusal
     // is answered by the whole-list path below, which refuses as it always did. `--metadata` takes
     // that path too: it carries each source's features and refusals.
     let streamable = gatk_tools::locus_walker::streams(&options)
@@ -4040,9 +4041,15 @@ pub fn pileup(parser: &Parser) -> Outcome {
         .as_ref()
         .map(|source| gatk_tools::reference_walker::dictionary(source).sequences);
 
+    let unwritten = |error: std::io::Error| {
+        could_not_create_output_file(
+            &output,
+            &format!("exception {output} ({})", java_io_reason(&error)),
+        )
+    };
     if streamable {
-        let scratch = format!("{output}.partial");
-        if let Ok(file) = std::fs::File::create(&scratch) {
+        let path = std::path::Path::new(&output);
+        if let Ok((scratch, file)) = Scratch::create(path) {
             let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
             let mut window = BaseWindow::default();
             let reads = gatk_tools::read_walker::traverse_iter(
@@ -4075,14 +4082,10 @@ pub fn pileup(parser: &Parser) -> Outcome {
                         .is_ok()
                 },
             );
-            let written = done.is_ok()
-                && std::io::Write::flush(&mut out).is_ok()
-                && std::fs::rename(&scratch, &output).is_ok();
-            if written {
+            if done.is_ok() && std::io::Write::flush(&mut out).is_ok() {
+                scratch.put_in_place(path).map_err(unwritten)?;
                 return Ok(None);
             }
-            drop(out);
-            let _ = std::fs::remove_file(&scratch);
             bases = load(&mut reference, true)?;
         }
     }
@@ -4148,12 +4151,7 @@ pub fn pileup(parser: &Parser) -> Outcome {
         ));
     }
 
-    std::fs::write(&output, &text).map_err(|error| {
-        could_not_create_output_file(
-            &output,
-            &format!("exception {output} ({})", java_io_reason(&error)),
-        )
-    })?;
+    std::fs::write(&output, &text).map_err(unwritten)?;
     Ok(None)
 }
 
@@ -4482,8 +4480,7 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
 /// The report, to the file `--output` names or to stdout when it names none.
 fn write_report(output: &Option<String>, report: &str) -> Result<(), Thrown> {
     match output {
-        Some(path) => std::fs::write(path, report)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))),
+        Some(path) => write_file(path, report.as_bytes()),
         None => {
             print!("{report}");
             Ok(())
@@ -4548,21 +4545,29 @@ pub fn fasta_reference_maker(parser: &Parser) -> Outcome {
 /// FASTA, an empty `.fai` and a dictionary of nothing but its `@HD` line. Measured on rows 8 and 18
 /// of `FastaReferenceMaker`'s array, where the port wrote nothing at all. A width the writer itself
 /// refuses is refused before any file is opened: `FastaReferenceWriterBuilder.build` checks it first
-/// for exactly that reason.
+/// for exactly that reason, once it has named the two files beside the FASTA.
 fn written_reference<T>(
     output: &str,
     width: usize,
-    make: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<T, Thrown>,
+    make: impl FnOnce(&mut dyn std::io::Write) -> Result<T, Thrown>,
 ) -> Result<T, Thrown> {
+    dictionary_path(output)?;
     let empty =
         gatk_tools::fasta_reference_maker::empty_outputs(width).map_err(fasta_maker_error)?;
-    let file = std::fs::File::create(output)
+    let path = std::path::Path::new(output);
+    let file = output_file::open(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
     let made = make(&mut out);
     drop(out);
     if made.is_err() {
-        let _ = write_file(output, &[]).and_then(|()| write_beside(output, &empty));
+        // A pipe keeps what it received, and its reader may be gone.
+        let emptied = if output_file::special(path) {
+            Ok(())
+        } else {
+            write_file(output, &[])
+        };
+        let _ = emptied.and_then(|()| write_beside(output, &empty));
     }
     made
 }
@@ -4573,22 +4578,29 @@ fn write_beside(
     outputs: &htsjdk_bam::fasta_writer::FastaOutputs,
 ) -> Result<(), Thrown> {
     write_file(&format!("{output}.fai"), outputs.index.as_bytes())?;
-    write_file(&dictionary_path(output), outputs.dictionary.as_bytes())
+    write_file(&dictionary_path(output)?, outputs.dictionary.as_bytes())
 }
 
 /// `ReferenceSequenceFileFactory.getDefaultDictionaryForReferenceSequence`: the FASTA's extension
-/// replaced by `.dict`, and a name with no extension of that kind simply gains one.
-fn dictionary_path(output: &str) -> String {
-    for extension in [".fasta", ".fa", ".fna", ".fasta.gz", ".fa.gz", ".fna.gz"] {
-        if let Some(stem) = output.strip_suffix(extension) {
-            return format!("{stem}.dict");
-        }
-    }
-    format!("{output}.dict")
+/// replaced by `.dict`, and a name with no extension of that kind refused.
+fn dictionary_path(output: &str) -> Result<String, Thrown> {
+    [".fasta", ".fa", ".fna", ".fasta.gz", ".fa.gz", ".fna.gz"]
+        .iter()
+        .find_map(|extension| output.strip_suffix(extension))
+        .map(|stem| format!("{stem}.dict"))
+        .ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                format!(
+                    "File is not a supported reference file type: {}",
+                    java_absolute_path(output)
+                ),
+            )
+        })
 }
 
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
-    std::fs::write(path, bytes)
+    output_file::write(std::path::Path::new(path), bytes)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))
 }
 
@@ -7627,10 +7639,17 @@ pub fn gather_bqsr_reports(parser: &Parser) -> Outcome {
     Ok(Some("0".to_string()))
 }
 
-/// A tool's run with its files read as the walk needs them. Whatever stops that run runs the tool
-/// again with its files read whole first, whose refusals are the reference's in its order.
+/// A tool's run with its files read as the walk needs them. Whatever stops that run before it has
+/// filled an output runs the tool again with its files read whole first, whose refusals are the
+/// reference's in its order.
 fn streamed_first(run: impl Fn(bool) -> Outcome) -> Outcome {
-    run(true).or_else(|_| run(false))
+    let filled = output_file::filled();
+    run(true).or_else(|refusal| {
+        if output_file::filled() > filled {
+            return Err(refusal);
+        }
+        run(false)
+    })
 }
 
 use gatk_tools::reference_block_concordance::Block as ReferenceBlock;
@@ -18576,21 +18595,17 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
         emit_empty_loci: true,
         max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
     };
-    // A locus at a time into a file beside the output, when the traversal allows it; any refusal
+    // A locus at a time into a scratch file, when the traversal allows it; any refusal
     // is answered by the whole-list path below, which refuses as it always did.
     // The state of a locus is three depths, so its reads are counted one at a time.
     let streamable = gatk_tools::locus_walker::streams(&options)
         && !source.traverses_unmapped()
-        && std::fs::metadata(&output).map_or(true, |metadata| metadata.is_file())
         && requested.iter().all(|interval| {
             let mut contigs = known.sequences.iter();
             contigs.any(|sequence| sequence.name == interval.contig)
         });
-    let scratch = format!("{output}.partial");
-    if let Some(file) = streamable
-        .then(|| std::fs::File::create(&scratch).ok())
-        .flatten()
-    {
+    let path = std::path::Path::new(&output);
+    if let Some((scratch, file)) = streamable.then(|| Scratch::create(path).ok()).flatten() {
         use gatk_tools::{callable_loci, depth_of_coverage::Loci, depth_of_coverage::Window};
         let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
         let mut bases = BaseWindow::default();
@@ -18678,18 +18693,17 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
                 // The contigs the whole-list path reads after the traversal, for the refusal one
                 // may raise there.
                 for (name, length) in reference.sequences().to_vec() {
-                    if let Err(error) = reference.query(&name, 1, length as i32) {
-                        let _ = std::fs::remove_file(&scratch);
-                        return Err(Thrown::user(format!("{error:?}")));
-                    }
+                    reference
+                        .query(&name, 1, length as i32)
+                        .map_err(|error| Thrown::user(format!("{error:?}")))?;
                 }
-                if std::fs::rename(&scratch, &output).is_ok() {
-                    write_file(&summary_output, summary.as_bytes())?;
-                    return Ok(None);
-                }
+                scratch.put_in_place(path).map_err(|error| {
+                    Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
+                })?;
+                write_file(&summary_output, summary.as_bytes())?;
+                return Ok(None);
             }
         }
-        let _ = std::fs::remove_file(&scratch);
     }
 
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
@@ -19078,14 +19092,13 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
         error_if_missing_data: flag(parser, "error-if-missing-data"),
     };
 
-    // The table goes to a file beside `-O` as it grows and is renamed onto it at the end, so a
-    // refusal still leaves none. A `-O` whose sibling cannot be created, and stdout, keep the
-    // whole table and write it once, as before, so their failures are unchanged.
+    // The table goes to a file of its own as it grows and is put in place at the end, so a refusal
+    // still leaves none. A `-O` that cannot be written, and stdout, keep the whole table and write
+    // it once, as before, so their failures are unchanged.
     let output = argument(parser, "output");
     let mut partial = output.as_ref().and_then(|path| {
-        let partial = PartialFile(format!("{path}.partial"));
-        let file = std::fs::File::create(&partial.0).ok()?;
-        Some((partial, std::io::BufWriter::new(file)))
+        let (scratch, file) = Scratch::create(std::path::Path::new(path)).ok()?;
+        Some((scratch, std::io::BufWriter::new(file)))
     });
     let mut out = String::new();
     for column in gatk_tools::variants_to_table::header(&samples, &table_arguments) {
@@ -19190,13 +19203,15 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
 
     // `-O` is optional and a null one is `System.out`, which is the same shape `CheckPileup` has.
     match (partial, &output) {
-        (Some((partial, mut file)), Some(path)) => {
+        (Some((scratch, mut file)), Some(path)) => {
             let failed =
                 |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"));
             std::io::Write::write_all(&mut file, out.as_bytes()).map_err(failed)?;
             file.into_inner()
                 .map_err(|error| failed(error.into_error()))?;
-            std::fs::rename(&partial.0, path).map_err(failed)?;
+            scratch
+                .put_in_place(std::path::Path::new(path))
+                .map_err(failed)?;
         }
         _ => write_report(&output, &out)?,
     }
@@ -19436,15 +19451,6 @@ struct RecordSink<'h> {
     out: Option<vcf_stream::VcfStream>,
     line: String,
     sites_only: bool,
-}
-
-/// A run that ends early leaves no partial file behind.
-impl Drop for RecordSink<'_> {
-    fn drop(&mut self) {
-        if let Some(out) = self.out.take() {
-            out.abandon();
-        }
-    }
 }
 
 impl<'h> RecordSink<'h> {
@@ -21775,16 +21781,14 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
     // The records are read, called and written as the walk goes, holding those over the locus when
     // it is by locus. Any refusal of that attempt before its output is in place sends the run to the
     // whole file, which refuses in its own order; the generator goes back to where it was.
-    let streamable =
-        !(genomicsdb_input(parser) && !arguments(parser, "exclude-intervals").is_empty());
-    if streamable {
-        let random = gatk_random().clone();
-        if let Ok(outcome) = genotype_gvcfs_run(parser, true) {
-            return outcome;
-        }
-        *gatk_random() = random;
+    if genomicsdb_input(parser) && !arguments(parser, "exclude-intervals").is_empty() {
+        return genotype_gvcfs_run(parser, false);
     }
-    genotype_gvcfs_run(parser, false)?
+    let random = gatk_random().clone();
+    streamed_first(|streamed| {
+        gatk_random().clone_from(&random);
+        genotype_gvcfs_run(parser, streamed)
+    })
 }
 
 /// The records a streamed variant walker's traversal reaches in `input`: a file's by its index, a
@@ -21871,9 +21875,7 @@ fn dbsnp_cursor(path: &str) -> Option<gatk_tools::genotype_gvcfs::Dbsnp> {
     Some(Dbsnp::cursor(records(reader), Box::new(seek)))
 }
 
-/// The run's outcome, or the refusal that leaves a streamed run to the whole file. What fails once
-/// the output is in place is the outcome: a second run would write it twice.
-fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown> {
+fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     use gatk_annotation::catalogue;
     use gatk_tools::genotype_gvcfs as ggvcfs;
     use gatk_tools::genotyping_engine as genotyping;
@@ -22276,7 +22278,8 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
             }
         }
         drop(random);
-        return Ok(writer.finish(parser).map(|()| None));
+        writer.finish(parser)?;
+        return Ok(None);
     }
     let called = ggvcfs::walk(
         &mut engine,
@@ -22343,7 +22346,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
     apply_sites_only(parser, &mut header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &text)?;
-    Ok(Ok(None))
+    Ok(None)
 }
 
 /// The reference as the walker reads it: a few bases at each site, forward.
@@ -23069,7 +23072,7 @@ pub(crate) fn dictionary_from_any(
         return Ok(vcf_dictionary(&text).sequences);
     }
     if lower.ends_with(".fasta") || lower.ends_with(".fa") || lower.ends_with(".fna") {
-        let beside = dictionary_path(path);
+        let beside = dictionary_path(path)?;
         let text = std::fs::read_to_string(&beside)
             .map_err(|error| Thrown::user(format!("{beside}: {error}")))?;
         return Ok(htsjdk_bam::reader::parse_header_text(&text).sequences);
@@ -24129,11 +24132,11 @@ fn write_unsharded_variant_output(parser: &Parser, output: &str, text: &str) -> 
 }
 
 /// A plain `.vcf` written as its records come, as [`write_variant_file`] writes the same text with
-/// no md5: to a file beside the output, renamed into place by [`Self::finish`], so a run refused
-/// half way leaves the output as it was.
+/// no md5: to a scratch file, put in place by [`Self::finish`], so a run refused half way leaves
+/// the output as it was.
 pub(crate) struct StreamedVcf {
     output: String,
-    partial: String,
+    scratch: Scratch,
     file: std::io::BufWriter<std::fs::File>,
     index: Option<OnTheFlyIndex>,
     dictionary: Vec<(String, i32)>,
@@ -24143,13 +24146,12 @@ pub(crate) struct StreamedVcf {
 
 impl StreamedVcf {
     pub(crate) fn create(output: &str, create_index: bool) -> Result<Self, Thrown> {
-        let partial = format!("{output}.partial");
-        let file = std::fs::File::create(&partial).map_err(|error| {
+        let (scratch, file) = Scratch::create(std::path::Path::new(output)).map_err(|error| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
         })?;
         Ok(StreamedVcf {
             output: output.to_string(),
-            partial,
+            scratch,
             file: std::io::BufWriter::with_capacity(1 << 20, file),
             index: create_index.then(OnTheFlyIndex::new),
             dictionary: Vec::new(),
@@ -24199,10 +24201,13 @@ impl StreamedVcf {
         self.file
             .into_inner()
             .map_err(|error| failed(error.into_error()))?;
-        std::fs::rename(&self.partial, &self.output).map_err(failed)?;
+        self.scratch
+            .put_in_place(std::path::Path::new(&self.output))
+            .map_err(failed)?;
         let Some(index) = self.index else {
             return Ok(());
         };
+        vcf_stream::index_can_follow(&self.output)?;
         let timestamp = modified_millis(&self.output);
         // The path as given, as `write_variant_file` records it.
         let index = index.finish(&self.dictionary, &self.output, self.size, timestamp);
@@ -24213,12 +24218,6 @@ impl StreamedVcf {
                 format!("could not write {companion}: {error}"),
             )
         })
-    }
-
-    /// The run was refused: the partial file goes, and the output is left as it was.
-    pub(crate) fn abandon(self) {
-        drop(self.file);
-        let _ = std::fs::remove_file(&self.partial);
     }
 }
 
@@ -24249,7 +24248,7 @@ pub(crate) fn write_variant_file(
     } else {
         text.as_bytes().to_vec()
     };
-    std::fs::write(output, &bytes).map_err(|error| {
+    output_file::write(std::path::Path::new(output), &bytes).map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
     write_variant_companions(
@@ -24348,8 +24347,8 @@ fn write_variant_companions(
 
 /// [`write_variant_output`] fed one record at a time, for a tool that need not hold its records.
 ///
-/// The output is written beside itself and renamed into place by [`finish`](Self::finish), so a
-/// run refused part way leaves none, as the whole-text writer did. A `.vcf.gz` is tabix indexed as
+/// The output waits in a [`Scratch`] file and is put in place by [`finish`](Self::finish), so a run
+/// refused part way leaves none, as the whole-text writer did. A `.vcf.gz` is tabix indexed as
 /// it is written, at the pointer the BGZF stream reports before each record, which is what
 /// `IndexingVariantContextWriter` does, and a text file's `.idx` is built from each line as it is
 /// written. The rest of what the whole-text path does -- the shards of `--max-variants-per-shard`,
@@ -24372,23 +24371,16 @@ pub(crate) struct VariantStreamWriter {
     /// Picard tool, which keeps its input's.
     lists: Option<gatk_engine::vcf_text::ListFiller>,
     line: String,
-    _partial: PartialFile,
 }
 
 enum VariantSink {
-    Plain(std::io::BufWriter<std::fs::File>),
-    Bgzf(Box<gatk_engine::bgzf::Writer<std::io::BufWriter<std::fs::File>>>),
+    Plain(Scratch, std::io::BufWriter<std::fs::File>),
+    Bgzf(
+        Scratch,
+        Box<gatk_engine::bgzf::Writer<std::io::BufWriter<std::fs::File>>>,
+    ),
     /// `--max-variants-per-shard`, which splits the whole text after the fact.
     Text(String),
-}
-
-/// A file removed when it is dropped, which after the rename onto the output is a no-op.
-struct PartialFile(String);
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 struct TabixStream {
@@ -24458,14 +24450,14 @@ impl VariantStreamWriter {
         create_index: bool,
         create_md5: bool,
     ) -> Result<Self, Thrown> {
-        let partial = PartialFile(vcf_stream::waiting_path(output));
         let mut tabix = None;
         // A BCF is encoded from the whole text, as `write_variant_file` does it.
         let sink =
             if number_or(parser, "max-variants-per-shard", 0) > 0 || crate::bcf::is_bcf(output) {
                 VariantSink::Text(String::new())
             } else {
-                let file = std::fs::File::create(&partial.0).map_err(|error| {
+                let made = Scratch::create(std::path::Path::new(output));
+                let (scratch, file) = made.map_err(|error| {
                     Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
                 })?;
                 let file = std::io::BufWriter::new(file);
@@ -24486,13 +24478,13 @@ impl VariantStreamWriter {
                             failed: false,
                         });
                     }
-                    VariantSink::Bgzf(Box::new(writer))
+                    VariantSink::Bgzf(scratch, Box::new(writer))
                 } else {
-                    VariantSink::Plain(file)
+                    VariantSink::Plain(scratch, file)
                 }
             };
         let tribble = (create_index
-            && matches!(sink, VariantSink::Plain(_))
+            && matches!(sink, VariantSink::Plain(..))
             && index_feature_file::index_kind(output) != index_feature_file::IndexKind::Tabix)
             .then(|| (OnTheFlyIndex::new(), header_dictionary(header)));
         let mut writer = VariantStreamWriter {
@@ -24506,7 +24498,6 @@ impl VariantStreamWriter {
             tribble,
             lists: Some(gatk_engine::vcf_text::ListFiller::new(header)),
             line: String::new(),
-            _partial: partial,
         };
         writer.write_text(header)?;
         Ok(writer)
@@ -24517,8 +24508,8 @@ impl VariantStreamWriter {
             index.add_text(text);
         }
         let written = match &mut self.sink {
-            VariantSink::Plain(file) => std::io::Write::write_all(file, text.as_bytes()),
-            VariantSink::Bgzf(writer) => std::io::Write::write_all(writer, text.as_bytes()),
+            VariantSink::Plain(_, file) => std::io::Write::write_all(file, text.as_bytes()),
+            VariantSink::Bgzf(_, writer) => std::io::Write::write_all(writer, text.as_bytes()),
             VariantSink::Text(whole) => {
                 whole.push_str(text);
                 Ok(())
@@ -24556,7 +24547,7 @@ impl VariantStreamWriter {
     pub(crate) fn write_line(&mut self, line: &str) -> Result<(), Thrown> {
         let filled = self.lists.as_ref().map(|lists| lists.line(line));
         let line = filled.as_deref().unwrap_or(line);
-        if let (Some(tabix), VariantSink::Bgzf(writer)) = (&mut self.tabix, &mut self.sink) {
+        if let (Some(tabix), VariantSink::Bgzf(_, writer)) = (&mut self.tabix, &mut self.sink) {
             if !tabix.failed {
                 let pointer = writer
                     .file_pointer()
@@ -24573,7 +24564,7 @@ impl VariantStreamWriter {
             Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
         };
         let mut end = 0;
-        match self.sink {
+        let scratch = match self.sink {
             // A Picard tool has no `--create-output-variant-index`: its BCF takes the index and the
             // digest this writer was created with.
             VariantSink::Text(text) if number_or(parser, "max-variants-per-shard", 0) <= 0 => {
@@ -24594,11 +24585,12 @@ impl VariantStreamWriter {
                     self.index_dictionary,
                 )
             }
-            VariantSink::Plain(file) => {
+            VariantSink::Plain(scratch, file) => {
                 file.into_inner()
                     .map_err(|error| failed(error.into_error()))?;
+                scratch
             }
-            VariantSink::Bgzf(mut writer) => {
+            VariantSink::Bgzf(scratch, mut writer) => {
                 // The index ends where the EOF block starts, which is after the last data block.
                 std::io::Write::flush(&mut writer).map_err(failed)?;
                 end = writer.file_pointer().map_err(failed)? as i64;
@@ -24607,8 +24599,9 @@ impl VariantStreamWriter {
                     .map_err(failed)?
                     .into_inner()
                     .map_err(|error| failed(error.into_error()))?;
+                scratch
             }
-        }
+        };
         if self.refuse_unstreamed_tabix && self.tabix.as_ref().is_some_and(|tabix| tabix.failed) {
             return Err(Thrown::non_user(
                 PORT_FAILURE,
@@ -24618,14 +24611,16 @@ impl VariantStreamWriter {
         let streamed = self.tabix.filter(|tabix| !tabix.failed);
         let index_from_file = self.create_index && streamed.is_none() && self.tribble.is_none();
         // Read before the output is in place: a pipe gives nothing back.
-        let size = std::fs::metadata(&self._partial.0).map_err(failed)?.len() as i64;
+        let size = std::fs::metadata(scratch.path()).map_err(failed)?.len() as i64;
         // shortcut: an MD5 or a refused tabix read the whole output back, as the whole-text
         // writer held it; stream them too when a large run asks for one.
         let whole = (self.create_md5 || index_from_file)
-            .then(|| std::fs::read(&self._partial.0))
+            .then(|| std::fs::read(scratch.path()))
             .transpose()
             .map_err(failed)?;
-        vcf_stream::put_in_place(&self._partial.0, output).map_err(failed)?;
+        scratch
+            .put_in_place(std::path::Path::new(output))
+            .map_err(failed)?;
         if let Some(bytes) = whole {
             let text = if output.ends_with(".gz") || output.ends_with(".bgz") {
                 String::from_utf8_lossy(
@@ -28508,9 +28503,6 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
             Ok(())
         });
         if streamed.is_err() {
-            if let Some(stream) = sink.take() {
-                stream.abandon();
-            }
             return Err(restart());
         }
     }
@@ -28519,9 +28511,6 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
         .as_mut()
         .is_some_and(|cursor| cursor.drain().is_none())
     {
-        if let Some(stream) = sink.take() {
-            stream.abandon();
-        }
         return Err(restart());
     }
     match sink {

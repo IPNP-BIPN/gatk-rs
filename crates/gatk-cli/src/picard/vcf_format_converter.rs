@@ -44,7 +44,6 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         },
     )
     .map_err(|error| thrown(error.java_class(), error.message()))?;
-    output_type(&output)?;
     write_vcf(parser, &output, &converted, create_index)?;
     Ok(0)
 }
@@ -63,7 +62,6 @@ fn streamed(parser: &Parser, input: &str, output: &str, create_index: bool) -> O
     if create_index && !has_dictionary {
         return None;
     }
-    output_type(output).ok()?;
     let mut out = VcfStream::create(parser, output, &file.header, create_index, None)?;
     for record in Records::new(Body::Stream(lines), &file, header_lines).deferring(&file) {
         out.write(&record.ok()?)?;
@@ -71,11 +69,18 @@ fn streamed(parser: &Parser, input: &str, output: &str, create_index: bool) -> O
     out.finish(parser)
 }
 
-/// `VariantContextWriterBuilder.build()`'s refusal of a name it cannot infer a format from.
+/// `VariantContextWriterBuilder.build()`'s refusal of an output it cannot infer a format from: not
+/// by its name, nor by that of the file it leads to, nor as a pipe or a device, which take text.
+/// shortcut: a link to a compressed or a BCF name that has no such name itself is refused too; write
+/// by the target's name when one is met.
 pub(super) fn output_type(output: &str) -> Result<(), Thrown> {
-    if [".vcf", ".vcf.gz", ".vcf.bgz", ".bcf"]
-        .iter()
-        .any(|extension| output.ends_with(extension))
+    let named = [".vcf", ".gz", ".bgz", ".bcf"];
+    let real = std::fs::canonicalize(output).unwrap_or_else(|_| output.into());
+    if named.iter().any(|extension| output.ends_with(extension))
+        || real.to_string_lossy().ends_with(".vcf")
+        || real
+            .metadata()
+            .is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
     {
         return Ok(());
     }

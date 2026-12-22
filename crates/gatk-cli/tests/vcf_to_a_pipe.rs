@@ -1,9 +1,11 @@
 //! A VCF written to a named pipe or to standard output arrives whole and once, whichever writer the
 //! tool uses. Measured in GATK 4.7.0.0: every record reaches a pipe, then the index is refused (exit
-//! 3), unless `--create-output-variant-index false`.
+//! 3), unless `--create-output-variant-index false`. Of any output GATK opens and empties what is
+//! there, so a link stays a link and a file keeps its mode and its other names.
 #![cfg(unix)]
 
-use std::process::{Command, Stdio};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
+use std::process::{Command, Output, Stdio};
 
 const VCF: &str = "##fileformat=VCFv4.2
 ##contig=<ID=chr1,length=1000>
@@ -123,4 +125,235 @@ fn a_gvcf_tool_writes_a_pipe_once() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fresh directory with the reference, [`VCF`] and [`GVCF`], and the path of a name in it.
+fn scratch(name: &str) -> impl Fn(&str) -> String {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let sequence = "A".repeat(1000);
+    for (name, text) in [
+        ("ref.fasta", &format!(">chr1\n{sequence}\n")[..]),
+        ("ref.fasta.fai", "chr1\t1000\t6\t1000\t1001\n"),
+        ("ref.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n"),
+        ("in.vcf", VCF),
+        ("in.g.vcf", GVCF),
+    ] {
+        std::fs::write(dir.join(name), text).expect("an input");
+    }
+    move |name| dir.join(name).display().to_string()
+}
+
+fn gatk(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gatk-rs"));
+    command.args(args);
+    command
+}
+
+/// The run of `command` and what a reader of the pipe it writes got, nothing if it never wrote.
+fn piped(mut command: Command, pipe: &str) -> (Output, Vec<u8>) {
+    let reader = Command::new("cat").arg(pipe).stdout(Stdio::piped()).spawn();
+    let mut reader = reader.expect("a reader");
+    let ran = command.output().expect("a run");
+    for _ in 0..50 {
+        if reader.try_wait().expect("a reader").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = reader.kill();
+    (ran, reader.wait_with_output().expect("read").stdout)
+}
+
+/// The lines that do not name the output they are in.
+fn lines(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    let kept = text
+        .lines()
+        .filter(|line| !line.starts_with("##") && !line.starts_with("@PG"));
+    kept.map(str::to_string).collect()
+}
+
+/// One tool for each of the port's writers.
+#[test]
+fn an_output_stays_what_it_was() {
+    let path = scratch("output-kinds");
+    let sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n@RG\tID:g\tSM:s\n\
+               r\t0\tchr1\t10\t60\t5M\t*\t0\t0\tAAAAA\tIIIII\tRG:Z:g\n";
+    std::fs::write(path("in.sam"), sam).expect("the reads");
+    let (vcf, reference, reads) = (path("in.vcf"), path("ref.fasta"), path("in.sam"));
+    let index = "--create-output-variant-index";
+    for (tool, input, more, extension) in [
+        ("SelectVariants", ["-V", &vcf], vec![index, "false"], "vcf"),
+        (
+            "VariantFiltration",
+            ["-V", &vcf],
+            vec![index, "false"],
+            "vcf",
+        ),
+        ("VariantsToTable", ["-V", &vcf], vec!["-F", "POS"], "txt"),
+        ("PrintVariantsSpark", ["-V", &vcf], vec![], "vcf"),
+        ("PrintReads", ["-I", &reads], vec![], "sam"),
+        ("FastaReferenceMaker", ["-R", &reference], vec![], "fasta"),
+        (
+            "MakeSitesOnlyVcf",
+            ["-I", &vcf],
+            vec!["--CREATE_INDEX", "false"],
+            "vcf",
+        ),
+        (
+            "FilterVcf",
+            ["-I", &vcf],
+            vec!["--CREATE_INDEX", "false"],
+            "vcf",
+        ),
+        ("VcfToIntervalList", ["-I", &vcf], vec![], "interval_list"),
+    ] {
+        let output = |name: &str| path(&format!("{tool}-{name}.{extension}"));
+        let command = |output: &str| {
+            let mut command = gatk(&[tool]);
+            command.args(input).args(&more).args(["-O", output]);
+            command
+        };
+        let run = |output: &str| {
+            let ran = command(output).output().expect("a run");
+            let stderr = String::from_utf8_lossy(&ran.stderr);
+            assert_eq!(ran.status.code(), Some(0), "{tool} {output}: {stderr}");
+        };
+        let read = |name: &str| lines(&std::fs::read(output(name)).expect("an output"));
+        run(&output("new"));
+        let expected = read("new");
+        assert!(!expected.is_empty(), "{tool} wrote nothing");
+
+        let old = "old\n".repeat(10_000);
+        std::fs::write(output("target"), &old).expect("a target");
+        symlink(output("target"), output("link")).expect("a link");
+        run(&output("link"));
+        let kind = std::fs::symlink_metadata(output("link")).expect("the link");
+        assert!(kind.is_symlink(), "{tool} replaced the link");
+        assert_eq!(read("target"), expected, "{tool} through a link");
+
+        std::fs::write(output("one"), &old).expect("a file");
+        std::fs::hard_link(output("one"), output("other")).expect("its other name");
+        run(&output("one"));
+        assert_eq!(read("other"), expected, "{tool} under the other name");
+
+        std::fs::write(output("shared"), &old).expect("a file");
+        let shared = std::fs::Permissions::from_mode(0o660);
+        std::fs::set_permissions(output("shared"), shared).expect("its mode");
+        run(&output("shared"));
+        let kept = std::fs::metadata(output("shared")).expect("the output");
+        assert_eq!(kept.mode() & 0o777, 0o660, "{tool} changed the mode");
+        assert_eq!(read("shared"), expected, "{tool} over a file");
+
+        let made = Command::new("mkfifo").arg(output("pipe")).status();
+        assert!(made.expect("mkfifo").success());
+        let (ran, got) = piped(command(&output("pipe")), &output("pipe"));
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(0), "{tool} to a pipe: {stderr}");
+        let kind = std::fs::symlink_metadata(output("pipe")).expect("the pipe");
+        assert!(kind.file_type().is_fifo(), "{tool} replaced the pipe");
+        assert_eq!(lines(&got), expected, "{tool} through a pipe");
+    }
+    let _ = std::fs::remove_dir_all(path(""));
+}
+
+/// What GATK refuses once the output is written: the bytes that went to a pipe went once.
+#[test]
+fn a_run_that_fails_past_its_output_writes_it_once() {
+    let path = scratch("output-once");
+    let quality = "##INFO=<ID=QD,Number=1,Type=Float,Description=\"q\">\n##contig";
+    let scored = VCF.replace("##contig", quality);
+    let scored = scored.replace("PASS\t.", "PASS\tQD=5.0");
+    let far = scored.replace("chr1\t100\t", "chr1\t700\t");
+    let far = far.replace("chr1\t200\t", "chr1\t800\t");
+    for (name, text) in [("in.vcf", scored), ("far.vcf", far)] {
+        std::fs::write(path(name), text).expect("an input");
+        let indexed = gatk(&["IndexFeatureFile", "-I", &path(name)]).output();
+        assert_eq!(indexed.expect("an index").status.code(), Some(0));
+    }
+    let (vcf, far, summary) = (path("in.vcf"), path("far.vcf"), path("summary.tsv"));
+    let tranches = [
+        "FilterVariantTranches",
+        "-V",
+        &vcf,
+        "--resource",
+        &far,
+        "--info-key",
+        "QD",
+        "--snp-tranche",
+        "50",
+        "--create-output-variant-index",
+        "false",
+        "-O",
+        "/dev/stdout",
+    ];
+    // The index of what went to a pipe is refused after the records.
+    let concordance = [
+        "Concordance",
+        "--truth",
+        &vcf,
+        "--evaluation",
+        &vcf,
+        "--summary",
+        &summary,
+        "-tpfp",
+        "/dev/stdout",
+    ];
+    for (args, status, records) in [(&tranches[..], 2, 0), (&concordance[..], 3, 2)] {
+        let ran = gatk(args).output().expect("a run");
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(status), "{}: {stderr}", args[0]);
+        let written = lines(&ran.stdout);
+        let headers = written.iter().filter(|line| line.starts_with("#CHROM"));
+        assert_eq!(headers.count(), 1, "{}: {written:?}", args[0]);
+        let found = written.iter().filter(|line| line.starts_with("chr1\t"));
+        assert_eq!(found.count(), records, "{}: {written:?}", args[0]);
+    }
+    let _ = std::fs::remove_dir_all(path(""));
+}
+
+/// An output whose name tells its writer nothing is refused before a byte is written; Picard takes
+/// a pipe for a VCF whatever its name, and not a file.
+#[test]
+fn an_output_of_no_known_format_receives_nothing() {
+    let path = scratch("output-format");
+    let (reference, vcf, one) = (path("ref.fasta"), path("in.vcf"), path("in.g.vcf"));
+    let indexed = gatk(&["IndexFeatureFile", "-I", &vcf]).output();
+    assert_eq!(indexed.expect("an index").status.code(), Some(0));
+    let fasta = [
+        "FastaAlternateReferenceMaker",
+        "-R",
+        &reference,
+        "-V",
+        &vcf,
+        "-O",
+        "/dev/stdout",
+    ];
+    let ran = gatk(&fasta).output().expect("a run");
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.status.code(), Some(3), "{stderr}");
+    assert!(ran.stdout.is_empty(), "a FASTA nobody named");
+
+    let rename = |output: &str| {
+        let mut command = gatk(&["RenameSampleInVcf", "-I", &one, "-O", output]);
+        command.args(["--NEW_SAMPLE_NAME", "zz"]);
+        command
+    };
+    std::fs::write(path("named"), "old").expect("a file");
+    let ran = rename(&path("named")).output().expect("a run");
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.status.code(), Some(3), "{stderr}");
+    let kept = std::fs::read(path("named")).expect("the file");
+    assert_eq!(kept, b"old");
+    let made = Command::new("mkfifo").arg(path("pipe")).status();
+    assert!(made.expect("mkfifo").success());
+    let (ran, got) = piped(rename(&path("pipe")), &path("pipe"));
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.status.code(), Some(0), "{stderr}");
+    let got = lines(&got);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got[0].ends_with("\tzz"), "{got:?}");
+    let _ = std::fs::remove_dir_all(path(""));
 }

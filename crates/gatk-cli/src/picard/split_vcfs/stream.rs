@@ -27,11 +27,13 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
+use std::path::Path;
 
 use gatk_barclay::Parser;
 use gatk_engine::bgzf::{Reader as BgzfReader, Writer as BgzfWriter, WriterExt as _};
 use gatk_tools::feature_codec::{feature_of_line, Codec};
 use gatk_tools::index_feature_file::default_output;
+use gatk_tools::output_file::{special, Scratch};
 use gatk_tools::split_vcfs::{record_type, RecordType};
 use htsjdk_tribble::index_write::Feature;
 use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator};
@@ -53,28 +55,19 @@ const PIECE: usize = 1 << 20;
 /// The run, streamed. `false` when the exact path has to answer instead; nothing is left behind.
 pub(super) fn split(parser: &Parser, input: &str, snp_output: &str, indel_output: &str) -> bool {
     let create_index = flag(parser, "CREATE_INDEX");
-    // The builder's shared tabix creator (#1450) is the exact path's alone.
-    if snp_output == indel_output || (create_index && block(snp_output) && !block(indel_output)) {
+    let outputs = [snp_output, indel_output];
+    // The builder's shared tabix creator (#1450) is the exact path's alone, and so is a pipe, which
+    // could not take the exact path's output after this one's.
+    if snp_output == indel_output
+        || (create_index && block(snp_output) && !block(indel_output))
+        || outputs.iter().any(|output| special(Path::new(output)))
+    {
         return false;
     }
-    let outputs = [snp_output, indel_output];
-    let temps = outputs.map(|output| format!("{output}.split-vcfs-part"));
-    let finished = run(parser, input, outputs, &temps, create_index).is_some();
-    if !finished {
-        for temp in &temps {
-            let _ = std::fs::remove_file(temp);
-        }
-    }
-    finished
+    run(parser, input, outputs, create_index).is_some()
 }
 
-fn run(
-    parser: &Parser,
-    input: &str,
-    outputs: [&str; 2],
-    temps: &[String; 2],
-    create_index: bool,
-) -> Option<()> {
+fn run(parser: &Parser, input: &str, outputs: [&str; 2], create_index: bool) -> Option<()> {
     output_type(outputs[0]).ok()?;
     output_type(outputs[1]).ok()?;
     let given: Option<Vec<(String, i32)>> = match argument(parser, "SEQUENCE_DICTIONARY") {
@@ -106,7 +99,7 @@ fn run(
     let (level, deflater) = output_compression(parser);
     let sink = |at: usize| {
         let compression = block(outputs[at]).then_some((level, deflater));
-        Sink::create(&temps[at], compression, create_index)
+        Sink::create(outputs[at], compression, create_index)
     };
     let (mut snps, mut indels) = (sink(0)?, sink(1)?);
     snps.write(&written_header)?;
@@ -234,9 +227,9 @@ impl Lines {
     }
 }
 
-/// One output: a scratch file renamed into place once it is complete, and its index as it grows.
+/// One output: a scratch file put in place once it is complete, and its index as it grows.
 struct Sink {
-    temp: String,
+    scratch: Scratch,
     body: Written,
     index: Index,
 }
@@ -255,11 +248,12 @@ enum Index {
 impl Sink {
     /// `compression` is the run's level and deflater for a block-compressed file, `None` for text.
     fn create(
-        temp: &str,
+        output: &str,
         compression: Option<(u32, htsjdk_bgzf::Deflater)>,
         create_index: bool,
     ) -> Option<Sink> {
-        let file = BufWriter::with_capacity(1 << 20, File::create(temp).ok()?);
+        let (scratch, file) = Scratch::create(Path::new(output)).ok()?;
+        let file = BufWriter::with_capacity(1 << 20, file);
         // Serially: the index asks for the file pointer before every record, which waits for the
         // blocks in flight anyway, and one thread is what the reference uses.
         let (body, index) = if let Some((level, _)) = compression {
@@ -282,7 +276,7 @@ impl Sink {
             )
         };
         Some(Sink {
-            temp: temp.to_string(),
+            scratch,
             body,
             index,
         })
@@ -323,7 +317,7 @@ impl Sink {
         }
     }
 
-    /// `close()`: the file renamed into place, then its index written beside it.
+    /// `close()`: the file put in place, then its index written beside it.
     fn finish(
         self,
         output: &str,
@@ -336,7 +330,7 @@ impl Sink {
                 let file = file.into_inner().ok()?;
                 let size = file.metadata().ok()?.len() as i64;
                 drop(file);
-                std::fs::rename(&self.temp, output).ok()?;
+                self.scratch.put_in_place(Path::new(output)).ok()?;
                 if let Index::Tribble(index) = index {
                     let path = java_absolute_path(output);
                     let bytes = index.finish(dictionary, &path, size, modified_millis(output));
@@ -358,7 +352,7 @@ impl Sink {
                     }
                     _ => None,
                 };
-                std::fs::rename(&self.temp, output).ok()?;
+                self.scratch.put_in_place(Path::new(output)).ok()?;
                 if let Some(tabix) = tabix {
                     std::fs::write(default_output(output), tabix).ok()?;
                 }

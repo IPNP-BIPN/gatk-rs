@@ -652,8 +652,8 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
 }
 
 /// [`print_variants_spark`] with no `-L` and a plain-text output: each record encoded and written
-/// as it is read, into a file beside the output renamed onto it at the end. `None`, with nothing
-/// left behind, wherever the whole path answers otherwise than with the file: a reader's refusal,
+/// as it is read, into a scratch file put in place at the end. `None`, with nothing left behind,
+/// wherever the whole path answers otherwise than with the file: a reader's refusal,
 /// samples (which the reference never writes), no record at all, the encoder's refusal or a file
 /// that cannot be created. The whole path then gives that answer in its own words.
 fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
@@ -667,8 +667,9 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
     if !file.header.samples.is_empty() {
         return None;
     }
-    let partial = format!("{output}.partial-{}", std::process::id());
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&partial).ok()?);
+    let path = std::path::Path::new(output);
+    let (scratch, file_out) = gatk_tools::output_file::Scratch::create(path).ok()?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file_out);
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header);
     let mut line = String::new();
     let mut any = false;
@@ -693,11 +694,10 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
     let written = write_all();
     drop(out);
     if written.is_none() || !any {
-        let _ = std::fs::remove_file(&partial);
         return None;
     }
     Some(
-        std::fs::rename(&partial, output)
+        (scratch.put_in_place(path))
             .map(|()| None)
             .map_err(|error| {
                 Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
@@ -815,14 +815,15 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
         && metadata.is_empty()
         && !source.traverses_unmapped()
     {
-        let scratch = format!("{output}.part-00000.partial");
+        let scratch = format!("{output}.part-00000");
+        let scratch = gatk_tools::output_file::Scratch::create(std::path::Path::new(&scratch));
         let reads = gatk_tools::read_walker::traverse_iter(
             &source,
             &intervals,
             false,
             |record: &BamRecord| filter(record),
         );
-        if let (Ok(reads), Ok(file)) = (reads, std::fs::File::create(&scratch)) {
+        if let (Ok(reads), Ok((scratch, file))) = (reads, scratch) {
             let shards: Vec<gatk_engine::interval::SimpleInterval> =
                 shards_of(&whole, shard_size).collect();
             let shuffle = flag(parser, "shuffle");
@@ -869,23 +870,19 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                 // The whole-list path reads every contig here, and a refusal is its answer.
                 if let Some(source) = reference.as_mut() {
                     for (name, length) in source.sequences().to_vec() {
-                        if let Err(error) = source.query(&name, 1, length as i32) {
-                            let _ = std::fs::remove_file(&scratch);
-                            return Err(Thrown::user(format!("{error:?}")));
-                        }
+                        (source.query(&name, 1, length as i32))
+                            .map_err(|error| Thrown::user(format!("{error:?}")))?;
                     }
                 }
                 let directory = std::path::Path::new(&output);
                 std::fs::create_dir_all(directory)
-                    .and_then(|()| std::fs::rename(&scratch, directory.join("part-00000")))
+                    .and_then(|()| scratch.put_in_place(&directory.join("part-00000")))
                     .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
                     .map_err(|error| {
-                        let _ = std::fs::remove_file(&scratch);
                         Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
                     })?;
                 return Ok(None);
             }
-            let _ = std::fs::remove_file(&scratch);
         }
     }
 
@@ -4298,7 +4295,7 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
 /// The run it replaces read and reverted every read before writing one, so its refusals come in
 /// that order: a traversal refusal anywhere, then the first read `revert` refuses, then the
 /// writer's. Past a refusal nothing more is written, the rest of the traversal is read for an
-/// earlier-ranked one, and the writer's scratch file is never renamed over `output`.
+/// earlier-ranked one, and the writer's scratch file is never put in `output`'s place.
 #[allow(clippy::too_many_arguments)]
 fn write_reverted_streamed(
     parser: &Parser,
@@ -5896,7 +5893,7 @@ fn write_spark_partitions<'a>(
 
 /// [`write_spark_partitions`], told which of the `.bai` and the `.sbi` to write.
 ///
-/// The reads are written as they come, to a scratch file renamed over `output` once they all are,
+/// The reads are written as they come, to a scratch file put in `output`'s place once they all are,
 /// and both indices are built beside them.
 fn write_spark_indexed<'a>(
     parser: &Parser,

@@ -350,7 +350,9 @@ pub(crate) fn assert_writable(path: &str) -> Result<(), Thrown> {
                 absolute(path)
             ));
         }
-        if std::fs::OpenOptions::new().append(true).open(file).is_err() {
+        // A pipe opened to be asked would end its reader.
+        let special = gatk_tools::output_file::special(file);
+        if !special && std::fs::OpenOptions::new().append(true).open(file).is_err() {
             return refuse(format!(
                 "File exists but is not writable: {}",
                 absolute(path)
@@ -498,6 +500,7 @@ pub(crate) fn line_writer(
     index: bool,
     dictionary: Option<Vec<(String, i32)>>,
 ) -> Option<crate::runners::VariantStreamWriter> {
+    vcf_format_converter::output_type(output).ok()?;
     let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     let has_dictionary = header
         .lines()
@@ -508,7 +511,7 @@ pub(crate) fn line_writer(
     }
     // shortcut: a caller answers a refused index by writing the whole text again, which a pipe
     // would receive twice; hand it `finish`'s refusal to stream to a pipe too.
-    if crate::runners::vcf_stream::special(output) {
+    if gatk_tools::output_file::special(std::path::Path::new(output)) {
         return None;
     }
     let writer =
@@ -594,6 +597,7 @@ pub(crate) fn write_vcf_with_dictionary(
     index: bool,
     dictionary: Option<&[htsjdk_bam::header::SequenceRecord]>,
 ) -> Result<(), Thrown> {
+    vcf_format_converter::output_type(output)?;
     let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     let has_dictionary = text
         .lines()

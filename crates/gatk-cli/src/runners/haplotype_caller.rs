@@ -2023,9 +2023,7 @@ impl<'a> StreamedVcf<'a> {
 
     /// What was written goes, as if no call had been made.
     fn discard(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            stream.abandon();
-        }
+        self.stream = None;
         if let Ok(combiner) = &mut self.combiner {
             *combiner = None;
         }
@@ -2050,15 +2048,6 @@ impl<'a> StreamedVcf<'a> {
         self.close()?;
         self.open();
         self.stream.take().expect("just opened").finish()
-    }
-}
-
-/// A run that ends early leaves no partial file behind.
-impl Drop for StreamedVcf<'_> {
-    fn drop(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            stream.abandon();
-        }
     }
 }
 

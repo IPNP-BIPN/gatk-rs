@@ -9,7 +9,6 @@ use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use htsjdk_vcf::bcf2::writer::Origin;
 use htsjdk_vcf::reader::{read_vcf, ReadError, ReadFailure};
 
-use super::vcf_format_converter::output_type;
 use super::{
     assert_readable, assert_writable, line_writer, thrown, vcf_lines, vcf_text, write_vcf,
 };
@@ -78,7 +77,6 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     };
     let filtered = filter_to(&text, &thresholds, vcf_or_bcf, script.as_mut())
         .map_err(|error| thrown(error.java_class(), error.message()))?;
-    output_type(&output)?;
     // Picard 3.5.0 sets or unsets `INDEX_ON_THE_FLY` from `CREATE_INDEX` (b976447cf); 3.4.0 kept
     // the builder's default and indexed whatever it said.
     if crate::bcf::is_bcf(&input) && crate::bcf::is_bcf(&output) {
@@ -221,7 +219,6 @@ fn streamed(
         sink.finish()?;
         return Ok(0);
     };
-    sink.abandon();
     Err(failure)
 }
 

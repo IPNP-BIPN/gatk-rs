@@ -171,6 +171,7 @@ pub mod numpy_random;
 pub mod numpy_ziggurat;
 pub mod numt_filter;
 pub mod nv_score_variants;
+pub mod output_file;
 pub mod pathseq_filter;
 pub mod pathseq_kmers;
 pub mod pathseq_kryo;

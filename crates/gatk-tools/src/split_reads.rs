@@ -329,9 +329,8 @@ pub fn split_reads_with(
 pub type SplitFile = (std::path::PathBuf, Option<Vec<u8>>);
 
 /// [`split_reads_with`] into `directory` as the reads come, holding neither the reads nor the
-/// files: each file is written to a scratch file beside it, renamed once every read is written. The
-/// first refusal, the traversal's or a key's, removes the scratch files and leaves `directory` as it
-/// was. Returns each file in the order the files were opened.
+/// files: each file waits in a scratch file, put in place once every read is written. The first
+/// refusal, the traversal's or a key's, leaves `directory` as it was. Returns each file in the order the files were opened.
 #[allow(clippy::too_many_arguments)]
 pub fn split_reads_to(
     directory: &std::path::Path,
@@ -344,6 +343,7 @@ pub fn split_reads_to(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<Vec<SplitFile>, crate::sam_output::RewriteError<SplitError>> {
+    use crate::output_file::Scratch;
     use crate::sam_output::RewriteError;
     type Writer = htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>;
     let input_header = source.header();
@@ -365,16 +365,16 @@ pub fn split_reads_to(
         }
     }
 
-    let mut files: Vec<(std::path::PathBuf, std::path::PathBuf, bool)> = Vec::new();
+    let mut files: Vec<(std::path::PathBuf, Scratch, bool)> = Vec::new();
     let mut writers: Vec<Writer> = Vec::new();
     let open = |key: &str,
                 header: &SamHeader,
-                files: &mut Vec<(std::path::PathBuf, std::path::PathBuf, bool)>,
+                files: &mut Vec<(std::path::PathBuf, Scratch, bool)>,
                 writers: &mut Vec<Writer>|
      -> std::io::Result<()> {
         let path = directory.join(file_name(base_name, key, extension));
-        let scratch = crate::sam_output::scratch_beside(&path);
-        let file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&scratch)?);
+        let (scratch, file) = Scratch::create(&path)?;
+        let file = std::io::BufWriter::with_capacity(1 << 20, file);
         files.push((path, scratch, false));
         let writer =
             htsjdk_bam::writer::BamWriter::with_compression(file, header, level, deflater)?;
@@ -427,37 +427,25 @@ pub fn split_reads_to(
         }
         Ok(())
     };
-    let ended = run();
+    run()?;
     let mut done = Vec::with_capacity(files.len());
-    let mut finished = ended.and_then(|()| {
-        for (writer, (path, scratch, index)) in writers.into_iter().zip(&files) {
-            let (out, bai) = if *index {
-                let (out, bai) = writer.finish_with_index().map_err(RewriteError::Io)?;
-                (out, Some(bai))
-            } else {
-                (writer.finish().map_err(RewriteError::Io)?, None)
-            };
-            out.into_inner()
-                .map_err(|error| RewriteError::Io(error.into_error()))?;
-            done.push((path.clone(), scratch.clone(), bai));
-        }
-        Ok(())
-    });
-    if finished.is_ok() {
-        for (path, scratch, _) in &done {
-            if let Err(error) = std::fs::rename(scratch, path) {
-                finished = Err(RewriteError::Io(error));
-                break;
-            }
-        }
+    for (writer, (path, scratch, index)) in writers.into_iter().zip(files) {
+        let (out, bai) = if index {
+            let (out, bai) = writer.finish_with_index().map_err(RewriteError::Io)?;
+            (out, Some(bai))
+        } else {
+            (writer.finish().map_err(RewriteError::Io)?, None)
+        };
+        out.into_inner()
+            .map_err(|error| RewriteError::Io(error.into_error()))?;
+        done.push((path, scratch, bai));
     }
-    if let Err(error) = finished {
-        for (_, scratch, _) in &files {
-            let _ = std::fs::remove_file(scratch);
-        }
-        return Err(error);
-    }
-    Ok(done.into_iter().map(|(path, _, bai)| (path, bai)).collect())
+    done.into_iter()
+        .map(|(path, scratch, bai)| {
+            scratch.put_in_place(&path).map_err(RewriteError::Io)?;
+            Ok((path, bai))
+        })
+        .collect()
 }
 
 #[cfg(test)]
