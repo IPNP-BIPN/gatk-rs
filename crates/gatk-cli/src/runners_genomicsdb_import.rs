@@ -832,20 +832,16 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 update.added.push(meta_file);
             }
 
-            let failure = std::cell::RefCell::new(None);
-            let mut rows = Vec::with_capacity(upper - lower);
-            for (row, sample) in samples.iter().enumerate().take(upper).skip(lower) {
-                rows.push(sample_cells(
-                    &schema,
-                    &opened[row],
-                    sample,
+            let rows: Vec<Row> = (lower..upper)
+                .map(|row| Row {
+                    sample: &samples[row],
+                    opened: &opened[row],
                     interval,
-                    first_row + row as i64,
-                    contig.offset,
+                    row: first_row + row as i64,
+                    contig_offset: contig.offset,
                     bypass,
-                    &failure,
-                )?);
-            }
+                })
+                .collect();
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_millis())
@@ -859,14 +855,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
             if let Some(update) = workspace.update.as_mut() {
                 update.added.push(fragment.clone());
             }
-            // The fragment is written a tile at a time as the loader hands its cells over.
-            let mut writer = gdb::FragmentWriter::new(&schema, fragment);
-            let loaded = gdb::load(rows, row_count, begin, &mut |cell| writer.push(cell));
-            if let Some(thrown) = failure.borrow_mut().take() {
-                return Err(thrown);
-            }
-            loaded.map_err(|reason| limitation(&reason))?;
-            if writer.finish().map_err(|reason| limitation(&reason))? {
+            if write_fragment(&schema, &rows, row_count, begin, fragment)? {
                 last_stamp = stamp;
             }
         }
@@ -1098,159 +1087,284 @@ pub(crate) fn open_at(
     Some(crate::vcf_stream::LineReader::new(Box::new(reader), true))
 }
 
-/// `reader.query(contig, start, end)` through the `NoMnpIterator`, which `bypass` goes without as
-/// the native reader does, then the conversion: the sample's cells in the interval, read from its
-/// file a record at a time. A refusal is set in `failure` and ends the cells with an `Err` the
-/// loader passes back.
-///
-/// A record line on another contig or past the interval is never decoded, as the reference's
-/// index query never reads it; every line is checked for a value the reader loses, as the
-/// whole read did before anything was written.
-#[allow(clippy::too_many_arguments)]
-fn sample_cells<'a>(
-    schema: &'a gdb::Schema,
-    opened: &'a (htsjdk_vcf::reader::VcfFile, Vec<String>),
+/// One sample of a batch and the interval read of it.
+struct Row<'a> {
     sample: &'a Sample,
+    /// Its header, and the String and Character FORMAT keys that declares.
+    opened: &'a (htsjdk_vcf::reader::VcfFile, Vec<String>),
     interval: &'a gatk_engine::interval::SimpleInterval,
     row: i64,
     contig_offset: i64,
     bypass: bool,
-    failure: &'a std::cell::RefCell<Option<Thrown>>,
-) -> Result<Box<dyn Iterator<Item = Result<gdb::Cell, String>> + 'a>, Thrown> {
-    let (file, strings) = opened;
-    if file.header.samples.len() != 1 {
-        return Err(limitation(&format!(
-            "{} does not hold exactly one sample, and a sample map's stream of it is one this \
-             port has not measured.",
-            sample.path
-        )));
-    }
-    let (_, mut reader) = open_feature_stream(&sample.path)?;
-    let (_, header_lines) = reader.read_header().map_err(|_| unreadable(&sample.path))?;
-    // The reference's index query starts at the interval: so does this, when the index says
-    // where, and reads from the header on otherwise.
-    let index = sample
-        .index
-        .clone()
-        .unwrap_or_else(|| format!("{}.tbi", sample.path));
-    if let Some(seeked) = seek_to(&sample.path, &index, &interval.contig, interval.start) {
-        reader = seeked;
-    }
-    let lost: std::rc::Rc<std::cell::RefCell<Option<String>>> = Default::default();
-    let skip_lost = lost.clone();
-    // Set once a line is past the interval: a sorted file has nothing for it after that.
-    let past: std::rc::Rc<std::cell::Cell<bool>> = Default::default();
-    let skip_past = past.clone();
-    let mut seen_contig = false;
-    let (contig, end) = (interval.contig.as_str(), i64::from(interval.end));
-    let records = crate::vcf_stream::Records::new(
-        crate::vcf_stream::Body::Stream(reader),
-        file,
-        header_lines,
-    )
-    .skipping(move |line| {
-        let mut fields = line.split('\t');
-        let on_contig = fields.next() == Some(contig);
-        let position = fields.next().and_then(|text| text.parse::<i64>().ok());
-        seen_contig |= on_contig;
-        if (seen_contig && !on_contig) || (on_contig && position.is_some_and(|at| at > end)) {
-            // Handed on undecoded-as-skipped, for the cells to end at.
-            skip_past.set(true);
-            return false;
+}
+
+/// Some of a sample's lines, and whether the one before them is on the interval's contig.
+struct Lines {
+    text: String,
+    seen_contig: bool,
+}
+
+/// Why a sample has no more cells before its file ends.
+enum End {
+    /// A line past the interval: a sorted file has nothing for it after that.
+    Past,
+    Refused(Thrown),
+}
+
+impl Row<'_> {
+    /// The sample's lines. The reference's index query starts at the interval: so do these, when
+    /// the index says where, and after the header otherwise.
+    fn lines(&self, size: usize) -> Result<impl Iterator<Item = Result<Lines, End>> + '_, Thrown> {
+        let sample = self.sample;
+        if self.opened.0.header.samples.len() != 1 {
+            return Err(limitation(&format!(
+                "{} does not hold exactly one sample, and a sample map's stream of it is one this \
+                 port has not measured.",
+                sample.path
+            )));
         }
-        if let Some(key) = raw_sample_value_the_reader_loses(line, strings) {
-            skip_lost.borrow_mut().get_or_insert(key);
-        }
-        // A line whose position does not parse is decoded, and refused there.
-        !on_contig
-    });
-    let refuse = move |thrown: Thrown| {
-        *failure.borrow_mut() = Some(thrown);
-        Some(Err("refused".to_string()))
-    };
-    let lost_refusal = move |key: String| {
+        let index = sample
+            .index
+            .clone()
+            .unwrap_or_else(|| format!("{}.tbi", sample.path));
+        let contig = self.interval.contig.as_str();
+        let reader = match seek_to(&sample.path, &index, contig, self.interval.start) {
+            Some(reader) => reader,
+            None => {
+                let (_, mut reader) = open_feature_stream(&sample.path)?;
+                reader.read_header().map_err(|_| unreadable(&sample.path))?;
+                reader
+            }
+        };
+        let mut on_contig = false;
+        let pieces = crate::vcf_stream::Pieces::new(reader, None, size);
+        Ok(pieces.map(move |piece| {
+            let text = piece.map_err(|_| End::Refused(self.unread()))?.text;
+            let seen_contig = on_contig;
+            let last = text
+                .lines()
+                .next_back()
+                .and_then(|line| line.split('\t').next());
+            on_contig = last == Some(contig);
+            Ok(Lines { text, seen_contig })
+        }))
+    }
+
+    fn unread(&self) -> Thrown {
         limitation(&format!(
-            "{} has a value of {key} that reaches the workspace as the raw text of its sample \
-             column, which this port's reader does not keep.",
-            sample.path
+            "{} has a record this port's reader refuses, and the reference only refuses it, in \
+             its own words, if an interval reaches it.",
+            self.sample.path
         ))
-    };
-    let mut records = records;
-    let mut done = false;
-    // A plain reference block line in the interval becomes its cell without being decoded.
-    let plain = schema.plain_cells();
-    let interval_start = i64::from(interval.start);
-    let mut take = move |line: &str| -> Option<gdb::Cell> {
-        let cell = plain
-            .as_ref()?
-            .cell(schema, line, contig, row, contig_offset)?;
-        // What the decoded record's interval test lets through, read off the cell.
-        let (start, stop) = (
-            cell.column() - contig_offset + 1,
-            cell.end() - contig_offset + 1,
-        );
-        (start <= end && stop >= interval_start).then_some(cell)
-    };
-    Ok(Box::new(std::iter::from_fn(move || {
-        if done {
-            return None;
+    }
+
+    /// `reader.query(contig, start, end)` through the `NoMnpIterator`, which `bypass` goes without
+    /// as the native reader does, then the conversion: the cells of `lines` in the interval.
+    ///
+    /// A record line on another contig or past the interval is never decoded, as the reference's
+    /// index query never reads it; every line is checked for a value the reader loses, as the
+    /// whole read did before anything was written.
+    fn cells(
+        &self,
+        schema: &gdb::Schema,
+        plain: Option<&gdb::PlainCells>,
+        lines: &Lines,
+    ) -> Vec<Result<gdb::Cell, End>> {
+        use crate::vcf_stream::{Body, Records, Taken};
+        /// What a line is without decoding it.
+        enum Line {
+            Cell(gdb::Cell),
+            OtherContig,
+            Past,
+            Lost(String),
         }
-        loop {
-            let next = records.next_with(&mut take);
-            if past.get() {
-                done = true;
-                return None;
+        let (file, strings) = self.opened;
+        let contig = self.interval.contig.as_str();
+        let (from, to) = (i64::from(self.interval.start), i64::from(self.interval.end));
+        let mut packer = gdb::Packer::new(schema);
+        let mut plain_packer = gdb::Packer::new(schema);
+        let mut seen_contig = lines.seen_contig;
+        let mut take = |line: &str| -> Option<Line> {
+            let mut fields = line.split('\t');
+            let on_contig = fields.next() == Some(contig);
+            let position = fields.next().and_then(|text| text.parse::<i64>().ok());
+            seen_contig |= on_contig;
+            if (seen_contig && !on_contig) || (on_contig && position.is_some_and(|at| at > to)) {
+                return Some(Line::Past);
             }
-            if let Some(key) = lost.borrow_mut().take() {
-                done = true;
-                return refuse(lost_refusal(key));
+            if let Some(key) = raw_sample_value_the_reader_loses(line, strings) {
+                return Some(Line::Lost(key));
             }
-            let Some(record) = next else {
-                done = true;
-                return None;
+            if !on_contig {
+                return Some(Line::OtherContig);
+            }
+            // A plain reference block line in the interval becomes its cell without being
+            // decoded. A line whose position does not parse is decoded, and refused there.
+            let cell = plain?.cell(
+                &mut plain_packer,
+                line,
+                contig,
+                self.row,
+                self.contig_offset,
+            )?;
+            // What the decoded record's interval test lets through, read off the cell.
+            let stop = cell.end() - self.contig_offset + 1;
+            (stop >= from).then_some(Line::Cell(cell))
+        };
+        let mut records = Records::new(Body::Text(lines.text.lines()), file, 0);
+        let mut cells = Vec::new();
+        let end = loop {
+            let mut record = match records.next_with(&mut take) {
+                None => return cells,
+                Some(Ok(Taken::Line(Line::Cell(cell)))) => {
+                    cells.push(Ok(cell));
+                    continue;
+                }
+                Some(Ok(Taken::Line(Line::OtherContig))) => continue,
+                Some(Ok(Taken::Line(Line::Past))) => break End::Past,
+                Some(Ok(Taken::Line(Line::Lost(key)))) => {
+                    break End::Refused(limitation(&format!(
+                        "{} has a value of {key} that reaches the workspace as the raw text of \
+                         its sample column, which this port's reader does not keep.",
+                        self.sample.path
+                    )))
+                }
+                Some(Ok(Taken::Record(record))) => record,
+                Some(Err(_)) => break End::Refused(self.unread()),
             };
-            let record = match record {
-                Ok(crate::vcf_stream::Taken::Line(cell)) => return Some(Ok(cell)),
-                Ok(crate::vcf_stream::Taken::Record(record)) => Ok(record),
-                Err(error) => Err(error),
-            };
-            let Ok(mut record) = record else {
-                done = true;
-                return refuse(limitation(&format!(
-                    "{} has a record this port's reader refuses, and the reference only refuses \
-                     it, in its own words, if an interval reaches it.",
-                    sample.path
-                )));
-            };
-            if record.contig != interval.contig
-                || record.start > end
-                || record.stop < i64::from(interval.start)
-            {
+            if record.contig != contig || record.start > to || record.stop < from {
                 continue;
             }
             restore_written_ft(&mut record);
-            if !bypass
+            if !self.bypass
                 && gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(&record)
             {
-                done = true;
-                return refuse(Thrown::user(format!(
+                break End::Refused(Thrown::user(format!(
                     "Bad input: GenomicsDBImport does not support GVCFs with MNPs. MNP found at \
                      {}:{:2} in VCF {}",
                     record.contig,
                     record.start,
-                    java_absolute_path(&sample.path)
+                    java_absolute_path(&self.sample.path)
                 )));
             }
             // htsjdk hands the library a set of filters, which its encoder writes sorted.
-            if let (false, Some(filters)) = (bypass, &mut record.filters) {
+            if let (false, Some(filters)) = (self.bypass, &mut record.filters) {
                 filters.sort();
                 filters.dedup();
             }
-            let cell = schema.cell(&record, row, contig_offset);
-            done = cell.is_err();
-            return Some(cell);
+            match schema.cell(&mut packer, &record, self.row, self.contig_offset) {
+                Ok(cell) => cells.push(Ok(cell)),
+                Err(reason) => break End::Refused(limitation(&reason)),
+            }
+        };
+        cells.push(Err(end));
+        cells
+    }
+}
+
+/// The fragment of `rows`, one partition of a batch, written to `directory`; whether there was a
+/// cell to write. The threads make the cells and compress the tiles; the loader between them,
+/// which orders the cells, is the calling thread's.
+fn write_fragment(
+    schema: &gdb::Schema,
+    rows: &[Row],
+    row_count: usize,
+    partition_begin: i64,
+    directory: PathBuf,
+) -> Result<bool, Thrown> {
+    use crate::vcf_stream::{made_ahead, piece_size};
+    use gatk_tools::in_order::{threads, with_pool, write_behind, Numbered};
+    enum Job {
+        /// Those of the piece of that number of a row's lines.
+        Cells(usize, usize),
+        Tile(gdb::Tile),
+    }
+    enum Answer {
+        Cells(Result<Option<Vec<Result<gdb::Cell, End>>>, End>),
+        Tile(gdb::EncodedTile),
+    }
+    let plain = schema.plain_cells();
+    let inputs = (rows.iter())
+        .map(|row| row.lines(piece_size(rows.len())).map(Numbered::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    let work = |job: Job| match job {
+        Job::Cells(row, number) => {
+            let lines = inputs[row].take(number).transpose();
+            let cells = |lines: Lines| rows[row].cells(schema, plain.as_ref(), &lines);
+            Answer::Cells(lines.map(|lines| lines.map(cells)))
         }
-    })))
+        Job::Tile(tile) => Answer::Tile(schema.encode(&tile)),
+    };
+    let mut writer = gdb::FragmentWriter::new(schema, directory);
+    let mut unwritten = None;
+    let write = |tile| {
+        if unwritten.is_none() {
+            unwritten = writer.append(tile).err();
+        }
+    };
+    let refused = std::cell::RefCell::new(None);
+    let threads = threads();
+    let most = 2 * threads;
+    let loaded = with_pool(threads, work, |pool| {
+        write_behind(write, |write| -> Result<(), gdb::Reason> {
+            let mut cells: Vec<Box<dyn Iterator<Item = Result<gdb::Cell, String>> + '_>> =
+                Vec::with_capacity(rows.len());
+            for row in 0..rows.len() {
+                let mut made = made_ahead(
+                    most.div_ceil(rows.len()),
+                    move |number| pool.put(Job::Cells(row, number)),
+                    move |ticket| match pool.take(ticket) {
+                        Answer::Cells(cells) => cells,
+                        Answer::Tile(_) => unreachable!("the lines' ticket"),
+                    },
+                );
+                let mut over = false;
+                let refused = &refused;
+                cells.push(Box::new(std::iter::from_fn(move || {
+                    if over {
+                        return None;
+                    }
+                    match made.next()?.flatten() {
+                        Ok(cell) => Some(Ok(cell)),
+                        Err(end) => {
+                            over = true;
+                            let End::Refused(thrown) = end else {
+                                return None;
+                            };
+                            *refused.borrow_mut() = Some(thrown);
+                            Some(Err("refused".to_string()))
+                        }
+                    }
+                })));
+            }
+            let mut asked = std::collections::VecDeque::new();
+            let mut finish = |ticket| match pool.take(ticket) {
+                Answer::Tile(tile) => write(tile),
+                Answer::Cells(_) => unreachable!("a tile's ticket"),
+            };
+            let mut tiles = gdb::Tiles::new(schema);
+            gdb::load(cells, row_count, partition_begin, &mut |cell| {
+                if let Some(tile) = tiles.push(cell) {
+                    asked.push_back(pool.put(Job::Tile(tile)));
+                    if asked.len() > most {
+                        let first = asked.pop_front().expect("one was just asked for");
+                        finish(first);
+                    }
+                }
+                Ok(())
+            })?;
+            asked.extend(tiles.rest().map(|tile| pool.put(Job::Tile(tile))));
+            asked.into_iter().for_each(finish);
+            Ok(())
+        })
+    });
+    if let Some(thrown) = refused.into_inner() {
+        return Err(thrown);
+    }
+    let failed = |reason: String| limitation(&reason);
+    loaded.map_err(failed)?;
+    unwritten.map_or(Ok(()), Err).map_err(failed)?;
+    writer.finish().map_err(failed)
 }
 
 #[cfg(test)]

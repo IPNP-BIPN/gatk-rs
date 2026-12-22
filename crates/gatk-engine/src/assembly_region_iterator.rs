@@ -50,6 +50,7 @@ use crate::read_utils;
 use crate::variant_source::Located;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
+use std::sync::Arc;
 
 /// `AssemblyRegionArgumentCollection.DEFAULT_MIN_ASSEMBLY_REGION_SIZE`.
 pub const DEFAULT_MIN_ASSEMBLY_REGION_SIZE: i32 = 50;
@@ -243,23 +244,17 @@ pub struct TraversedRegion {
     /// The activity the profile recorded, for the record: a region is active or not, and the
     /// per-locus probabilities that decided it are gone by the time it is emitted.
     pub is_active: bool,
+    /// The reads it is still to be filled with, shared with the regions around it.
+    shared: Vec<Arc<BamRecord>>,
 }
 
-/// A locus with its position, as the traversal sees it.
-struct LocusPosition {
-    contig: String,
-    position: i32,
-}
-
-impl Located for LocusPosition {
-    fn contig(&self) -> &str {
-        &self.contig
-    }
-    fn start(&self) -> i32 {
-        self.position
-    }
-    fn stop(&self) -> i32 {
-        self.position
+impl TraversedRegion {
+    /// The region's own copies of its reads added to it, on any thread; nothing the second time.
+    pub fn fill(&mut self, header: &SamHeader) -> Result<(), RegionError> {
+        for read in std::mem::take(&mut self.shared) {
+            self.region.add(Arc::unwrap_or_clone(read), header)?;
+        }
+        Ok(())
     }
 }
 
@@ -332,7 +327,7 @@ pub fn assembly_regions_streaming<C: Located>(
 /// The regions the activity profile cuts, in the order they were emitted, before any read is
 /// added: every locus is evaluated by the time this returns.
 pub fn unfilled_regions<C: Located>(
-    contexts: impl Iterator<Item = C>,
+    mut contexts: impl Iterator<Item = C>,
     shard: &ReadShard,
     args: &AssemblyRegionArgs,
     header: &SamHeader,
@@ -340,10 +335,12 @@ pub fn unfilled_regions<C: Located>(
 ) -> Result<Vec<CutRegion>, RegionError> {
     let mut cutter = RegionCutter::new(shard, args, header);
     for_each_interval_context(
-        contexts,
+        |_| contexts.next(),
         &shard.intervals,
         header,
-        |locus: &EmittedLocus, context: Option<&C>| cutter.add(locus, || is_active(locus, context)),
+        |locus: &EmittedLocus, context: Option<&C>| {
+            cutter.add(locus.interval.start, || is_active(locus, context))
+        },
     )?;
     cutter.finish()
 }
@@ -448,34 +445,29 @@ impl<'a> RegionCutter<'a> {
         Ok(())
     }
 
-    /// One locus: `is_active` is asked only once the profile has been popped.
+    /// One locus of the shard, by its position: `is_active` is asked only once the profile has been
+    /// popped.
     pub fn add(
         &mut self,
-        locus: &EmittedLocus,
+        position: i32,
         is_active: impl FnOnce() -> ActivityAnswer,
     ) -> Result<(), RegionError> {
         // Ordering matters: the profile is popped before the pileup is added, and the force flag
         // is "this locus does not continue the profile".
         if !self.profile.is_empty() {
-            let force = locus.interval.start != self.profile.end() + 1;
+            let force = position != self.profile.end() + 1;
             self.push_popped(force)?;
         }
 
         let (prob, hq_soft_clips) = is_active();
-        self.profile
-            .add_state(locus.interval.start, prob, hq_soft_clips);
+        self.profile.add_state(position, prob, hq_soft_clips);
 
         // A pending region becomes ready only once the loci have advanced past the end of its
         // padded span, which is what guarantees its reads have been read.
-        if let Some(front) = self.pending.front() {
-            let here = LocusPosition {
-                contig: locus.interval.contig.clone(),
-                position: locus.interval.start,
-            };
-            if is_after(&here, front.padded_span(), self.header) == Some(true) {
-                let region = self.pending.pop_front().expect("just peeked");
-                self.ready.push(self.cut(&region));
-            }
+        if let Some(region) =
+            (self.pending).pop_front_if(|front| position > front.padded_span().end)
+        {
+            self.ready.push(self.cut(&region));
         }
         Ok(())
     }
@@ -511,17 +503,19 @@ impl<'a> RegionCutter<'a> {
     }
 }
 
-/// Fill each region in turn, in the order they were emitted, one region per `next`: only the
-/// region being handed out holds copies of its reads.
+/// Fill each region in turn, in the order they were emitted, one region per `next`: only a region
+/// handed out holds copies of its reads.
 ///
 /// `reads` is the shard's reads in the order the read cache hands them over, pulled only as far as
 /// the region being filled needs: a read is gone once it is behind the region and not in it.
 pub struct RegionFiller<'h, I: Iterator<Item = BamRecord>> {
-    reads: std::iter::Peekable<I>,
-    ready: std::vec::IntoIter<CutRegion>,
+    reads: I,
+    /// The reads drawn and not yet behind the regions.
+    drawn: std::collections::VecDeque<Arc<BamRecord>>,
+    ready: std::collections::VecDeque<CutRegion>,
     force_active: bool,
     header: &'h SamHeader,
-    previous_region_reads: Vec<BamRecord>,
+    previous_region_reads: Vec<Arc<BamRecord>>,
 }
 
 impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
@@ -532,28 +526,81 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
         header: &'h SamHeader,
     ) -> RegionFiller<'h, I> {
         RegionFiller {
-            reads: reads.peekable(),
-            ready: ready.into_iter(),
+            reads,
+            drawn: Default::default(),
+            ready: ready.into(),
             force_active,
             header,
             previous_region_reads: Vec::new(),
         }
     }
 
-    fn fill(&mut self, mut region: AssemblyRegion) -> Result<TraversedRegion, RegionError> {
-        let header = self.header;
-        let padded = region.padded_span().clone();
-        // Moved, not copied again: the list is rebuilt from this region below.
-        for read in std::mem::take(&mut self.previous_region_reads) {
-            if padded.overlaps(
-                contig_of(&read, header),
-                read_utils::start(&read),
-                read_utils::end(&read),
-            ) {
-                region.add(read, header)?;
+    /// More regions, after those not handed out yet.
+    pub fn add_regions(&mut self, regions: Vec<CutRegion>) {
+        self.ready.extend(regions);
+    }
+
+    /// More reads, after those given so far.
+    pub fn add_reads(&mut self, reads: impl Iterator<Item = BamRecord>) {
+        self.drawn.extend(reads.map(Arc::new));
+    }
+
+    /// The regions not handed out yet.
+    pub fn ready(&self) -> &std::collections::VecDeque<CutRegion> {
+        &self.ready
+    }
+
+    /// The next region without its reads, for a caller that will not look at them. The reads that
+    /// end before the region after it are dropped, so a stretch nobody reads holds none.
+    pub fn next_unfilled(&mut self) -> Option<Result<TraversedRegion, RegionError>> {
+        let cut = self.ready.pop_front()?;
+        let from = self.ready.front().map_or(i32::MIN, |next| next.padded.0);
+        self.previous_region_reads
+            .retain(|read| read_utils::end(read) >= from);
+        while let Some(read) = self
+            .drawn
+            .pop_front_if(|read| read_utils::start(read) <= cut.padded.1)
+        {
+            if read_utils::end(&read) >= from {
+                self.previous_region_reads.push(read);
             }
         }
-        while let Some(read) = self.reads.peek() {
+        Some(cut.region(self.header).map(|mut region| {
+            region.set_is_active(cut.is_active || self.force_active);
+            TraversedRegion {
+                is_active: region.is_active(),
+                region,
+                shared: Vec::new(),
+            }
+        }))
+    }
+
+    /// The next region, whose reads are the regions around it's too until it is
+    /// [filled](TraversedRegion::fill).
+    pub fn next_shared(&mut self) -> Option<Result<TraversedRegion, RegionError>> {
+        let region = self.ready.pop_front()?.region(self.header);
+        Some(region.map(|region| self.share(region)))
+    }
+
+    fn share(&mut self, mut region: AssemblyRegion) -> TraversedRegion {
+        let header = self.header;
+        let padded = region.padded_span().clone();
+        let inside = |read: &BamRecord, span: &SimpleInterval| {
+            span.overlaps(
+                contig_of(read, header),
+                read_utils::start(read),
+                read_utils::end(read),
+            )
+        };
+        let mut shared = std::mem::take(&mut self.previous_region_reads);
+        shared.retain(|read| inside(read, &padded));
+        loop {
+            if self.drawn.is_empty() {
+                self.drawn.extend(self.reads.next().map(Arc::new));
+            }
+            let Some(read) = self.drawn.front() else {
+                break;
+            };
             // `IntervalUtils.isAfter(read, paddedSpan, dict)` on the read, whose end matters: a
             // read is left in the cache only when its **start** is past the region's end.
             let read_interval = Span {
@@ -564,66 +611,29 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
             if is_after(&read_interval, &padded, header) == Some(true) {
                 break;
             }
-            let read = self.reads.next().expect("just peeked");
-            if padded.overlaps(read_interval.contig, read_interval.start, read_interval.end) {
-                region.add(read, header)?;
+            let read = self.drawn.pop_front().expect("just looked");
+            if inside(&read, &padded) {
+                shared.push(read);
             }
         }
 
-        // `previousRegionReads`, of which the next fill adds back only those that overlap its padded
-        // span, in this order: those are the only ones copied.
-        self.previous_region_reads = match self.ready.as_slice().first() {
+        // `previousRegionReads`, of which the next region takes only those that overlap its padded
+        // span, in this order: those are the only ones kept.
+        self.previous_region_reads = match self.ready.front() {
             Some(next) => {
                 let next = next.padded_span(header);
-                region
-                    .reads()
-                    .iter()
-                    .filter(|read| {
-                        next.overlaps(
-                            contig_of(read, header),
-                            read_utils::start(read),
-                            read_utils::end(read),
-                        )
-                    })
-                    .cloned()
-                    .collect()
+                let kept = shared.iter().filter(|read| inside(read, &next));
+                kept.cloned().collect()
             }
             // The next region is not known yet: one handed out later may need any of them.
-            None => region.reads().to_vec(),
+            None => shared.clone(),
         };
-        let is_active = if self.force_active {
-            region.set_is_active(true);
-            true
-        } else {
-            region.is_active()
-        };
-        Ok(TraversedRegion { region, is_active })
-    }
-}
-
-impl<'s> RegionFiller<'_, Box<dyn Iterator<Item = BamRecord> + 's>> {
-    /// More regions to fill, after those already handed out, and the reads they add.
-    pub fn extend(
-        &mut self,
-        reads: Box<dyn Iterator<Item = BamRecord> + 's>,
-        regions: Vec<CutRegion>,
-    ) {
-        let rest: Vec<BamRecord> = std::mem::replace(
-            &mut self.reads,
-            (Box::new(std::iter::empty()) as Box<dyn Iterator<Item = BamRecord> + 's>).peekable(),
-        )
-        .collect();
-        self.reads = (Box::new(rest.into_iter().chain(reads))
-            as Box<dyn Iterator<Item = BamRecord> + 's>)
-            .peekable();
-        self.ready = self
-            .ready
-            .as_slice()
-            .iter()
-            .copied()
-            .chain(regions)
-            .collect::<Vec<_>>()
-            .into_iter();
+        region.set_is_active(self.force_active || region.is_active());
+        TraversedRegion {
+            is_active: region.is_active(),
+            region,
+            shared,
+        }
     }
 }
 
@@ -631,8 +641,11 @@ impl<I: Iterator<Item = BamRecord>> Iterator for RegionFiller<'_, I> {
     type Item = Result<TraversedRegion, RegionError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let region = self.ready.next()?.region(self.header);
-        Some(region.and_then(|region| self.fill(region)))
+        let header = self.header;
+        Some(self.next_shared()?.and_then(|mut region| {
+            region.fill(header)?;
+            Ok(region)
+        }))
     }
 }
 

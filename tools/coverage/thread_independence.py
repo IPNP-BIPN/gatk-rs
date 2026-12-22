@@ -12,6 +12,12 @@ run a sample, so that a thread added later cannot arrive unobserved.
 
     python3 tools/coverage/thread_independence.py --port target/release/gatk-rs
     python3 tools/coverage/thread_independence.py --port target/release/gatk-rs --host --fixtures DIR
+    python3 tools/coverage/thread_independence.py --port target/release/gatk-rs --window DATA
+
+`--window DATA` is the region callers' other gate (docs/hc-m2-threads.md): the arrays' inputs hold a
+few regions, this one twenty thousand. HaplotypeCaller, VCF and GVCF, and Mutect2 run here on
+NA12878 chr20:10-14 Mb (`tools/validation/fetch-data.sh` fills DATA) at 1, 2 and 4 threads and at
+every core. A run that fails counts as a difference.
 
 By default both runs are in the container, at the array's paths, with the binary CI builds. `--host`
 runs the binary here with `/work` rewritten, for a laptop; a row that needs ISA-L refuses on both
@@ -142,6 +148,44 @@ def on_host(binary, tool, cli, threads, work, fixtures):
     return result.returncode, result.stdout.replace(str(root), "/work"), tree(root / "out")
 
 
+# `--window`: each caller, with its arguments beside the reference, the reads and the region.
+WINDOW = (
+    "--reference /work/fixtures/chr20.fasta --input /work/fixtures/NA12878.bam "
+    "--intervals chr20:10000001-14000000 --add-output-vcf-command-line false "
+)
+WINDOW_RUNS = [
+    ("HaplotypeCaller", "--output /work/out/out.vcf.gz"),
+    ("HaplotypeCaller", "--emit-ref-confidence GVCF --output /work/out/out.g.vcf.gz"),
+    ("Mutect2", "--output /work/out/out.vcf.gz"),
+]
+
+
+def window(binary, data):
+    """The window's runs, as `(tool, run, one, many)` for each that is not what one thread wrote."""
+    differing = []
+    with tempfile.TemporaryDirectory() as scratch:
+        for tool, extra in WINDOW_RUNS:
+            one = on_host(binary, tool, WINDOW + extra, 1, Path(scratch), data)
+            for threads in sorted({2, 4, os.cpu_count() or 1} - {1}):
+                many = on_host(binary, tool, WINDOW + extra, threads, Path(scratch), data)
+                same = one[0] == 0 and one[2] and one == many
+                verdict = "equal" if same else "DIFFER"
+                print(f"{tool} {extra}: 1 and {threads} threads {verdict}", flush=True)
+                if not same:
+                    differing.append((tool, f"window at {threads}", one, many))
+    return differing
+
+
+def report(differing):
+    """Print each differing run and return the exit code."""
+    for tool, row, one, many in differing:
+        changed = sorted(
+            name for name in set(one[2]) | set(many[2]) if one[2].get(name) != many[2].get(name)
+        )
+        print(f"DIFFERS {tool} row {row}: exit {one[0]} vs {many[0]}, files {changed}")
+    return 1 if differing else 0
+
+
 def main(argv):
     """Run each Spark tool's rows at one thread and at `--threads`, and report any difference.
 
@@ -155,8 +199,11 @@ def main(argv):
     parser.add_argument("--fixtures", help="a corpus already built; else one is built here")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--tool", action="append", help="only these tools")
+    parser.add_argument("--window", help="run the region callers on fetch-data.sh's DIR instead")
     options = parser.parse_args(argv)
     binary = Path(options.port).resolve()
+    if options.window:
+        return report(window(binary, Path(options.window).resolve()))
     run = on_host if options.host else in_container
 
     differing = []
@@ -212,12 +259,7 @@ def main(argv):
             )
 
     print(f"tools rows={total} accepted={accepted} differing={len(differing)}")
-    for tool, row, one, many in differing:
-        changed = sorted(
-            name for name in set(one[2]) | set(many[2]) if one[2].get(name) != many[2].get(name)
-        )
-        print(f"DIFFERS {tool} row {row}: exit {one[0]} vs {many[0]}, files {changed}")
-    return 1 if differing else 0
+    return report(differing)
 
 
 if __name__ == "__main__":

@@ -147,21 +147,12 @@ pub mod cigar {
 
     /// `CigarUtils.startsOrEndsWithDeletionIgnoringClips`.
     fn starts_or_ends_with_deletion_ignoring_clips(elements: &[CigarElement]) -> bool {
-        for from_left in [true, false] {
-            let iter: Box<dyn Iterator<Item = &CigarElement>> = if from_left {
-                Box::new(elements.iter())
-            } else {
-                Box::new(elements.iter().rev())
-            };
-            for element in iter {
-                if element.op == Op::D {
-                    return true;
-                } else if !is_clipping(element.op) {
-                    break;
-                }
-            }
-        }
-        false
+        let aligned = |element: &&CigarElement| !is_clipping(element.op);
+        let ends = [
+            elements.iter().find(aligned),
+            elements.iter().rfind(aligned),
+        ];
+        ends.iter().flatten().any(|element| element.op == Op::D)
     }
 
     /// `CigarUtils.isGood`.

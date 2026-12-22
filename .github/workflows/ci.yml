@@ -1440,6 +1440,40 @@ jobs:
         timeout-minutes: 60
         run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --threads 4
 
+  hc-m2-threads:
+    name: HaplotypeCaller and Mutect2 at 1, 2, 4 and every core are the same bytes
+    needs: changes
+    # The window's inputs are assets of the draft release `validation-data-v1`, which only a token
+    # with `contents: write` can read (tools/validation/fetch-data.sh); a fork's token cannot.
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The token that can write is for the download below only.
+          persist-credentials: false
+
+      - name: nasm, which is what makes GKL's igzip exact rather than merely valid
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq nasm
+          nasm -v
+
+      - name: Build the port binary, in the shipped profile
+        run: cargo build --profile dist -p gatk-cli
+
+      - name: Fetch the chr20 window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/validation/fetch-data.sh "$RUNNER_TEMP/window"
+
+      - name: The window at each thread count
+        # docs/hc-m2-threads.md: a parallel path has to be proved byte-equal, not concordant.
+        timeout-minutes: 60
+        run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --window "$RUNNER_TEMP/window"
+
   oracle-with-r:
     name: "Oracle with R: the plots around their images"
     needs: changes
@@ -1716,6 +1750,7 @@ jobs:
       - limit-proofs
       - nvscorevariants
       - spark-threads
+      - hc-m2-threads
       - oracle-with-r
       - pure-rust
       - inventory

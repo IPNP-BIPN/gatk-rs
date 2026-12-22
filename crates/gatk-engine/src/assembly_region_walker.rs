@@ -37,8 +37,8 @@
 
 use crate::assembly_region::RegionError;
 use crate::assembly_region_iterator::{
-    assembly_regions, group_intervals_by_contig, ActivityAnswer, AssemblyRegionArgs, CutRegion,
-    ReadShard, RegionCutter, RegionFiller, TraversedRegion,
+    assembly_regions, group_intervals_by_contig, ActivityAnswer, AssemblyRegionArgs, ReadShard,
+    RegionCutter, RegionFiller, TraversedRegion,
 };
 use crate::interval::SimpleInterval;
 use crate::java_random::JavaRandom;
@@ -50,8 +50,6 @@ use crate::read_utils;
 use crate::variant_source::Located;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// `getDefaultReadFilters()`, in the order the base class declares them.
@@ -265,9 +263,9 @@ impl Located for AlignmentContext<'_> {
 /// A shard's reads, one at a time, in the order the traversal reads them.
 pub type ReadStream<'r> = Box<dyn Iterator<Item = Result<BamRecord, String>> + 'r>;
 
-/// Where [`traverse_with_pileups`] reads a shard from: `query` answers the reads overlapping the
-/// shard's padded intervals ([`overlaps_shard`]), through the tool's transformers and filters, in
-/// file order. A windowed walk asks it again for the spans of the regions the tool reads.
+/// Where a [`RegionWalk`] reads a shard from: `query` answers the reads overlapping the shard's
+/// padded intervals ([`overlaps_shard`]), through the tool's transformers and filters, in file
+/// order. It is asked once of each shard, in their order.
 pub struct WalkerReads<'r> {
     pub query: Box<dyn Fn(&ReadShard) -> ReadStream<'r> + 'r>,
     /// `Some(width)` when every stream is coordinate sorted: the loci are then walked `width` at a
@@ -278,12 +276,9 @@ pub struct WalkerReads<'r> {
     pub strict_order: bool,
 }
 
-/// How wide [`WalkerReads::window`] walks: the reads held are the depth times this plus a read.
-pub const WINDOW: i32 = 20_000;
-
-/// How many ready regions a [`ShardWalk`] that stops at the draws hands out without one: the tool
-/// may hold what it saw at every locus and in every read until their region is called.
-const REGIONS_AT_ONCE: usize = 4096;
+/// How wide [`WalkerReads::window`] walks: the reads held are the depth times this plus a read,
+/// for each window in hand.
+pub const WINDOW: i32 = 10_000;
 
 impl<'r> WalkerReads<'r> {
     /// Every filtered read of the file, in hand: each shard picks out its own.
@@ -333,17 +328,10 @@ pub struct Downsampler<'d> {
     pub run: &'d dyn Fn(&[BamRecord], &mut JavaRandom) -> Vec<usize>,
 }
 
-/// The reads a downsampler kept of a batch, moved out of it, a batch it changed going to `log`.
-fn kept_reads(
-    batch: Vec<BamRecord>,
-    kept: &[usize],
-    log: Option<&RefCell<PileLog>>,
-) -> std::collections::VecDeque<BamRecord> {
+/// The reads a downsampler kept of a batch, moved out of it.
+fn kept_reads(batch: Vec<BamRecord>, kept: &[usize]) -> std::collections::VecDeque<BamRecord> {
     if kept.iter().copied().eq(0..batch.len()) {
         return batch.into();
-    }
-    if let Some(log) = log {
-        log.borrow_mut().add(&batch, kept);
     }
     let mut batch: Vec<Option<BamRecord>> = batch.into_iter().map(Some).collect();
     kept.iter()
@@ -351,264 +339,167 @@ fn kept_reads(
         .collect()
 }
 
-/// A stream through a [`Downsampler`], a batch at a time.
-struct Downsampled<'r, R> {
-    input: std::iter::Peekable<ReadStream<'r>>,
-    downsampler: Downsampler<'r>,
-    random: R,
-    out: std::collections::VecDeque<BamRecord>,
-    log: Option<Rc<RefCell<PileLog>>>,
+/// A stretch of a shard, its loci and the reads its contexts are made of, for any thread to walk.
+pub struct Window {
+    loci: Vec<SimpleInterval>,
+    /// The first and last position whose contexts are this window's.
+    bounds: (i32, i32),
+    reads: Vec<BamRecord>,
+    /// How many of the reads, the first ones, the window before holds too.
+    carried: usize,
+    /// The start of the read handed out two before the next one, when the window was: every draw
+    /// still to come is made after the regions followed by a covered locus before it are called.
+    drawn_from: Option<i32>,
 }
 
-impl<'r, R: std::borrow::BorrowMut<JavaRandom>> Downsampled<'r, R> {
-    fn new(
-        input: ReadStream<'r>,
-        downsampler: Downsampler<'r>,
-        random: R,
-        log: Option<Rc<RefCell<PileLog>>>,
-    ) -> Self {
-        Downsampled {
-            input: input.peekable(),
-            downsampler,
-            random,
-            out: Default::default(),
-            log,
-        }
+/// A [`Window`] walked: for each run of loci, how many, whether a read covers them, and what the
+/// tool answered of each.
+pub struct WalkedWindow<A> {
+    window: Window,
+    answers: Vec<(u32, bool, A)>,
+    failure: Option<WalkerError>,
+}
+
+/// One more locus answered, counted with those before it while nothing changes.
+fn push_answer<A: PartialEq>(answers: &mut Vec<(u32, bool, A)>, covered: bool, answer: A) {
+    match answers.last_mut() {
+        Some((loci, same, before)) if *same == covered && *before == answer => *loci += 1,
+        _ => answers.push((1, covered, answer)),
     }
 }
 
-/// A read as a batch knows it: its start, name, flags, and how many identical ones came first.
-type PileKey = ((i32, i32), String, u16, u32);
-
-/// A logged read at its start: name, flags, occurrence, batch, output rank.
-type PileEntry = (String, u16, u32, u32, Option<u32>);
-
-/// What the downsampler did to the batches it changed, so that a later read of any part of the
-/// shard hands out what it handed out without drawing again: each of their reads by its start,
-/// with its batch and its place in the batch's output, `None` where it was dropped. A batch the
-/// downsampler handed back whole and in order is not here, and costs nothing.
-#[derive(Default)]
-struct PileLog {
-    by_start: HashMap<(i32, i32), Vec<PileEntry>>,
-    batches: u32,
-}
-
-impl PileLog {
-    fn keys(reads: &[BamRecord]) -> Vec<PileKey> {
-        let mut seen: HashMap<PileKey, u32> = HashMap::new();
-        reads
-            .iter()
-            .map(|read| {
-                let key = (
-                    (read.reference_index, read.alignment_start),
-                    read.read_name.clone(),
-                    read.flags,
-                    0,
-                );
-                let occurrence = seen.entry(key.clone()).or_insert(0);
-                *occurrence += 1;
-                (key.0, key.1, key.2, *occurrence - 1)
-            })
-            .collect()
+impl Window {
+    /// The loci to walk.
+    pub fn loci(&self) -> &[SimpleInterval] {
+        &self.loci
     }
 
-    fn add(&mut self, batch: &[BamRecord], kept: &[usize]) {
-        let id = self.batches;
-        self.batches += 1;
-        let mut rank: Vec<Option<u32>> = vec![None; batch.len()];
-        for (out, &place) in kept.iter().enumerate() {
-            rank[place] = Some(out as u32);
+    /// The reads in the order a pileup holds them, one of the samples after the other: at each
+    /// locus it has what [`locus_iterator::elements_of`] gives of each.
+    ///
+    /// `None` if they are not in the order of their starts, or one is of none of the samples: only
+    /// [`Self::walk`] tells what becomes of these.
+    pub fn reads_as_piled_up(
+        &self,
+        samples: &[Option<String>],
+        header: &SamHeader,
+    ) -> Option<Vec<&BamRecord>> {
+        let start = |read: &BamRecord| (read.reference_index, read.alignment_start);
+        if !self.reads.is_sorted_by_key(start) {
+            return None;
         }
-        for (key, rank) in Self::keys(batch).into_iter().zip(rank) {
-            self.by_start
-                .entry(key.0)
-                .or_default()
-                .push((key.1, key.2, key.3, id, rank));
+        let mut by_sample = vec![Vec::new(); samples.len()];
+        for read in &self.reads {
+            let sample = crate::read_group::attribute(read, header, "SM");
+            let index = samples.iter().position(|s| s.as_deref() == sample)?;
+            by_sample[index].push(read);
+        }
+        Some(by_sample.concat())
+    }
+
+    /// The window as [`Self::walk`] leaves it, for a tool that worked out itself, of each locus in
+    /// turn, whether a read covers it and what it makes of it.
+    pub fn answered<A: PartialEq>(
+        self,
+        loci: impl IntoIterator<Item = (bool, A)>,
+    ) -> WalkedWindow<A> {
+        let mut answers = Vec::new();
+        for (covered, answer) in loci {
+            push_answer(&mut answers, covered, answer);
+        }
+        WalkedWindow {
+            window: self,
+            answers,
+            failure: None,
         }
     }
 
-    /// The batch a read is in and its place in the output, for a read of a changed batch.
-    fn find(&self, read: &BamRecord, occurrence: u32) -> Option<(u32, Option<u32>)> {
-        self.by_start
-            .get(&(read.reference_index, read.alignment_start))?
-            .iter()
-            .find(|(name, flags, nth, _, _)| {
-                *name == read.read_name && *flags == read.flags && *nth == occurrence
-            })
-            .map(|&(_, _, _, batch, rank)| (batch, rank))
-    }
-}
-
-/// A later read of (part of) a shard, given what [`PileLog`] says the downsampler did: the reads
-/// of a changed batch that are here come out as it handed them out, the dropped ones not at all.
-struct Replayed<I: Iterator<Item = BamRecord>> {
-    input: std::iter::Peekable<I>,
-    log: Rc<RefCell<PileLog>>,
-    out: std::collections::VecDeque<BamRecord>,
-}
-
-impl<I: Iterator<Item = BamRecord>> Iterator for Replayed<I> {
-    type Item = BamRecord;
-
-    fn next(&mut self) -> Option<BamRecord> {
-        if let Some(read) = self.out.pop_front() {
-            return Some(read);
-        }
-        let log = self.log.borrow();
-        let read = self.input.next()?;
-        // How many reads with the same name, flags and start this batch has had: a duplicate
-        // record is told apart by its place among its copies.
-        let mut seen: HashMap<(String, u16, (i32, i32)), u32> = HashMap::new();
-        let key = |read: &BamRecord| {
-            (
-                read.read_name.clone(),
-                read.flags,
-                (read.reference_index, read.alignment_start),
-            )
-        };
-        seen.insert(key(&read), 1);
-        let Some((batch, rank)) = log.find(&read, 0) else {
-            return Some(read);
-        };
-        let mut kept: Vec<(u32, BamRecord)> = rank.map(|rank| (rank, read)).into_iter().collect();
-        // A batch's reads are next to each other in any read of the shard.
-        while let Some(next) = self.input.peek() {
-            let nth = seen.get(&key(next)).copied().unwrap_or(0);
-            match log.find(next, nth) {
-                Some((same, rank)) if same == batch => {
-                    let next = self.input.next().expect("just peeked");
-                    *seen.entry(key(&next)).or_insert(0) += 1;
-                    if let Some(rank) = rank {
-                        kept.push((rank, next));
-                    }
+    /// `is_active` asked of each locus in turn, with its `AlignmentContext`, `None` where no read
+    /// covers it.
+    ///
+    /// Each window is over a fresh `LocusIteratorByState` fed the reads overlapping it and nothing
+    /// else, whose contexts before the window are dropped. A sorted stream makes that the same
+    /// pileups: every read is taken in at its own start, so the states at a locus are the reads
+    /// overlapping it in stream order, whatever came before.
+    pub fn walk<A: PartialEq>(
+        self,
+        samples: &[Option<String>],
+        header: &SamHeader,
+        is_active: &mut dyn FnMut(&SimpleInterval, Option<&AlignmentContext<'_>>) -> A,
+    ) -> WalkedWindow<A> {
+        let (first, last) = self.bounds;
+        let mut answers: Vec<(u32, bool, A)> = Vec::new();
+        let mut failure = None;
+        if !self.loci.is_empty() {
+            match ReadStateManager::new(samples.to_vec(), DownsamplingInfo::NONE) {
+                Err(error) => failure = Some(error),
+                Ok(states) => {
+                    // Drawn one locus at a time: a contig's pileups held together are gigabytes.
+                    let mut contexts = locus_iterator::Contexts::new(
+                        &self.reads,
+                        samples.to_vec(),
+                        header,
+                        REGION_LOCUS_OPTIONS,
+                        states,
+                        &|_| true,
+                    );
+                    let Ok(()) = for_each_interval_context(
+                        |mut spent| loop {
+                            if let Some(spent) = spent.take() {
+                                contexts.recycle(spent);
+                            }
+                            match contexts.next()? {
+                                Ok(context) if context.position < first => spent = Some(context),
+                                Ok(context) => {
+                                    return (context.position <= last).then_some(context)
+                                }
+                                Err(error) => {
+                                    failure = Some(error);
+                                    return None;
+                                }
+                            }
+                        },
+                        &self.loci,
+                        header,
+                        |locus, context| {
+                            // shortcut: the next covered locus is looked for among the interval
+                            // loci only, so a context in a gap between intervals or in the padding
+                            // after the last one is missed; that matters only for a region readied
+                            // in an interval's uncovered tail with a deep start in the gap or
+                            // padding after it. Walk those contexts if a run ever disagrees.
+                            let answer = is_active(&locus.interval, context);
+                            push_answer(&mut answers, context.is_some(), answer);
+                            Ok::<(), std::convert::Infallible>(())
+                        },
+                    );
                 }
-                _ => break,
             }
         }
-        kept.sort_by_key(|(rank, _)| *rank);
-        self.out = kept.into_iter().map(|(_, read)| read).collect();
-        drop(log);
-        self.next()
-    }
-}
-
-impl<R: std::borrow::BorrowMut<JavaRandom>> Iterator for Downsampled<'_, R> {
-    type Item = Result<BamRecord, String>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(read) = self.out.pop_front() {
-            return Some(Ok(read));
+        WalkedWindow {
+            window: self,
+            answers,
+            failure: failure.map(WalkerError::from),
         }
-        let mut batch = match self.input.next()? {
-            Ok(first) => vec![first],
-            Err(error) => return Some(Err(error)),
-        };
-        while let Some(Ok(next)) = self.input.peek() {
-            let previous = batch.last().expect("a batch starts with a read");
-            if (self.downsampler.new_batch)(&batch[0], previous, next) {
-                break;
-            }
-            batch.push(
-                self.input
-                    .next()
-                    .expect("just peeked")
-                    .expect("just peeked"),
-            );
-        }
-        let kept = (self.downsampler.run)(&batch, self.random.borrow_mut());
-        self.out = kept_reads(batch, &kept, self.log.as_deref());
-        self.next()
     }
 }
-
-/// One shard's regions, filled as they are drawn from a second read of the shard.
-pub struct ShardRegions<'h, 'r> {
-    filler: RegionFiller<'h, Box<dyn Iterator<Item = BamRecord> + 'r>>,
-    failure: std::rc::Rc<std::cell::RefCell<Option<String>>>,
-}
-
-impl Iterator for ShardRegions<'_, '_> {
-    type Item = Result<TraversedRegion, WalkerError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let region = self.filler.next()?;
-        // A region the stream failed under is short of reads: the failure is the answer.
-        if let Some(error) = self.failure.borrow_mut().take() {
-            return Some(Err(WalkerError::Reads(error)));
-        }
-        Some(region.map_err(WalkerError::from))
-    }
-}
-
-/// `traverse()` as a tool with a real evaluator runs it: each shard's reads through the tool's
-/// downsampler (`createDownsampler()`), then the evaluator handed the locus and its
-/// `AlignmentContext`, `None` for a locus no read covers. The evaluator answers the probability
-/// and, for a `HIGH_QUALITY_SOFT_CLIPS` state, its value.
-///
-/// Every locus of a shard is evaluated, and every draw its downsampler makes from `random` taken,
-/// before the first of its regions is handed out. That is the reference's order only for a tool
-/// whose regions draw nothing from `random`; one whose regions do walks each shard with a
-/// [`ShardWalk`] that stops at the draws. Without a window the regions are filled from a second
-/// read of the whole shard, through the downsampler again from a copy of `random` taken before
-/// the first.
-#[allow(clippy::too_many_arguments)]
-pub fn traverse_with_pileups<'h, 's, 'r: 's, 'd: 's>(
-    reads: &WalkerReads<'r>,
-    intervals: &[SimpleInterval],
-    samples: &[Option<String>],
-    args: &AssemblyRegionArgs,
-    header: &'h SamHeader,
-    downsampler: Downsampler<'d>,
-    random: &mut JavaRandom,
-    is_active: &mut dyn FnMut(&SimpleInterval, Option<&AlignmentContext<'_>>) -> ActivityAnswer,
-    needs_reads: &dyn Fn(bool) -> bool,
-) -> Result<Vec<ShardRegions<'h, 's>>, WalkerError> {
-    let shards = make_read_shards(intervals, args.assembly_region_padding, header)
-        .expect("a padding validate() has already accepted");
-    let mut out = Vec::new();
-    for shard in shards {
-        let mut walk = ShardWalk::new(
-            reads,
-            shard,
-            samples,
-            args,
-            header,
-            downsampler,
-            false,
-            random,
-        );
-        walk.advance(random, is_active, needs_reads)?;
-        out.push(walk.into_regions());
-    }
-    Ok(out)
-}
-
-/// A shard's loci, and the bounds of the reads its contexts are made of.
-type Window = (Vec<SimpleInterval>, (i32, i32));
 
 /// The shard's stream through the downsampler, a batch at a time, which can stop before a batch
 /// whose downsampling draws from the generator.
 struct Gated<'r> {
     input: std::iter::Peekable<ReadStream<'r>>,
     out: std::collections::VecDeque<BamRecord>,
-    /// A batch that draws, stopped before: it is run, from the generator as it is then, at the
-    /// next pull.
+    /// A batch that draws, stopped before until [`RegionWalk::draw`].
     held_back: Option<Vec<BamRecord>>,
     /// The starts of the last two reads handed out.
     last: [Option<i32>; 2],
-    log: Option<Rc<RefCell<PileLog>>>,
 }
 
 enum Pulled {
     Read(BamRecord),
     /// Past the bound, or out of reads.
     Beyond,
-    /// A batch starting at `start` would draw; `after` is the start of the read handed out two
-    /// before its first.
-    Draws {
-        start: i32,
-        after: Option<i32>,
-    },
+    /// The batch starting there would draw.
+    Draws(i32),
     Failed(String),
 }
 
@@ -629,61 +520,64 @@ impl Gated<'_> {
                 self.last = [self.last[1], Some(read_utils::start(&read))];
                 return Pulled::Read(read);
             }
-            let batch = match self.held_back.take() {
-                Some(batch) => batch,
-                None => {
-                    match self.input.peek() {
-                        None => return Pulled::Beyond,
-                        Some(Ok(read)) if read_utils::start(read) > bound => return Pulled::Beyond,
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) => {
-                            let error = self.input.next().expect("just peeked");
-                            return Pulled::Failed(error.expect_err("just peeked"));
-                        }
-                    }
-                    let mut batch = vec![self
-                        .input
+            if let Some(batch) = &self.held_back {
+                return Pulled::Draws(read_utils::start(&batch[0]));
+            }
+            match self.input.peek() {
+                None => return Pulled::Beyond,
+                Some(Ok(read)) if read_utils::start(read) > bound => return Pulled::Beyond,
+                Some(Ok(_)) => {}
+                Some(Err(_)) => {
+                    let error = self.input.next().expect("just peeked");
+                    return Pulled::Failed(error.expect_err("just peeked"));
+                }
+            }
+            let mut batch = vec![self
+                .input
+                .next()
+                .expect("just peeked")
+                .expect("just peeked")];
+            while let Some(Ok(next)) = self.input.peek() {
+                let previous = batch.last().expect("a batch starts with a read");
+                if (downsampler.new_batch)(&batch[0], previous, next) {
+                    break;
+                }
+                batch.push(
+                    self.input
                         .next()
                         .expect("just peeked")
-                        .expect("just peeked")];
-                    while let Some(Ok(next)) = self.input.peek() {
-                        let previous = batch.last().expect("a batch starts with a read");
-                        if (downsampler.new_batch)(&batch[0], previous, next) {
-                            break;
-                        }
-                        batch.push(
-                            self.input
-                                .next()
-                                .expect("just peeked")
-                                .expect("just peeked"),
-                        );
-                    }
-                    if stop_at_draws {
-                        let mut trial = random.clone();
-                        let kept = (downsampler.run)(&batch, &mut trial);
-                        if trial != *random {
-                            let start = read_utils::start(&batch[0]);
-                            self.held_back = Some(batch);
-                            return Pulled::Draws {
-                                start,
-                                after: self.last[0],
-                            };
-                        }
-                        self.out = kept_reads(batch, &kept, self.log.as_deref());
-                        continue;
-                    }
-                    batch
+                        .expect("just peeked"),
+                );
+            }
+            if stop_at_draws {
+                // Whether a batch draws is its reads' doing, not the generator's.
+                let mut trial = JavaRandom::new(0);
+                let kept = (downsampler.run)(&batch, &mut trial);
+                if trial != JavaRandom::new(0) {
+                    self.held_back = Some(batch);
+                } else {
+                    self.out = kept_reads(batch, &kept);
                 }
-            };
-            let kept = (downsampler.run)(&batch, random);
-            self.out = kept_reads(batch, &kept, self.log.as_deref());
+            } else {
+                let kept = (downsampler.run)(&batch, random);
+                self.out = kept_reads(batch, &kept);
+            }
         }
     }
 }
 
-/// One shard's traversal, which can stop at each draw its downsampler makes from the generator
-/// until the regions the reference calls before that draw are called, and after every few thousand
-/// regions.
+/// What [`RegionWalk::step`] gives.
+pub enum Step {
+    /// The next window, to be walked and taken back in its turn.
+    Window(Window),
+    /// The downsampler draws next: every window is to be taken back and every region handed out
+    /// called, then [`RegionWalk::draw`].
+    Draws,
+    Done,
+}
+
+/// The shards' traversal, a window at a time: the windows are walked on any thread and taken back
+/// in order, and the regions handed out come in the reference's order with the generator's draws.
 ///
 /// The reference pulls reads lazily. `PushToPullIterator` downsamples a start's reads when it hands
 /// out the last read before them, htsjdk's `PeekableIterator` under `LocusIteratorByState` holds one
@@ -695,54 +589,142 @@ impl Gated<'_> {
 /// that read's start. All of them but the last are called before the draws; the last, and every
 /// region after it, after them. Once the loci run out, every draw left is made.
 ///
-/// The loci are walked over one read of the shard, and the regions are filled from a second read
-/// of only the regions the tool reads (`needs_reads`, given a region's activity), through a log of
-/// what the downsampler did to the piles it cut, which draws nothing. Without a window, and never
-/// stopping, the second read is of the whole shard, through the downsampler again from a copy of
-/// `random` taken before the first.
-pub struct ShardWalk<'a, 'h, 'r: 's, 's> {
+/// A region is filled with the reads its own loci were walked over, and only if the tool reads it.
+pub struct RegionWalk<'a, 'r> {
     reads: &'a WalkerReads<'r>,
-    shard: ReadShard,
-    samples: &'a [Option<String>],
+    shards: std::vec::IntoIter<ReadShard>,
     args: &'a AssemblyRegionArgs,
-    header: &'h SamHeader,
-    downsampler: Downsampler<'s>,
+    header: &'a SamHeader,
+    downsampler: Downsampler<'a>,
     stop_at_draws: bool,
-    windows: std::collections::VecDeque<Window>,
+    /// The shards begun and not yet out of regions: the last is the one being read.
+    open: std::collections::VecDeque<ShardWalk<'a, 'r>>,
+}
+
+struct ShardWalk<'a, 'r> {
+    /// The loci left, by window: a window's intervals and its first and last position.
+    windows: std::collections::VecDeque<(Vec<SimpleInterval>, (i32, i32))>,
     stream: Gated<'r>,
-    held: Vec<BamRecord>,
+    /// The next window's reads so far, `carried` of them from the window before.
+    gathered: Vec<BamRecord>,
+    carried: usize,
     /// Under [`WalkerReads::strict_order`], the last place the stream reached and whether a read
     /// came in before it.
     order: Rc<std::cell::Cell<((i32, i32), bool)>>,
+    /// Every read is in a window.
+    read: bool,
+    /// The windows handed out and not taken back.
+    out: usize,
+    /// `None` once the last window is back.
     cutter: Option<RegionCutter<'a>>,
-    /// For each region ready so far, the first covered locus after the one it was readied at.
-    covered_after: Vec<Option<i32>>,
-    /// The regions handed to the filler so far.
-    released: usize,
-    log: Option<Rc<RefCell<PileLog>>>,
-    replay: Option<JavaRandom>,
-    filler: Option<RegionFiller<'h, Box<dyn Iterator<Item = BamRecord> + 's>>>,
-    /// The end of the last span the second read has read.
-    read_to: i32,
-    failure: Rc<RefCell<Option<String>>>,
+    /// For each region ready, the first covered locus after the one it was readied at.
+    covered_after: std::collections::VecDeque<Option<i32>>,
+    /// [`Window::drawn_from`] of the last window taken back.
+    drawn_from: Option<i32>,
+    regions: RegionFiller<'a, std::iter::Empty<BamRecord>>,
 }
 
-impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
-    /// `stop_at_draws` for a tool whose regions draw from `random`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new<'d: 's>(
+impl<'a, 'r> RegionWalk<'a, 'r> {
+    /// `stop_at_draws` for a tool whose regions draw from the generator too.
+    pub fn new(
         reads: &'a WalkerReads<'r>,
-        shard: ReadShard,
-        samples: &'a [Option<String>],
+        shards: Vec<ReadShard>,
         args: &'a AssemblyRegionArgs,
-        header: &'h SamHeader,
-        downsampler: Downsampler<'d>,
+        header: &'a SamHeader,
+        downsampler: Downsampler<'a>,
         stop_at_draws: bool,
-        random: &JavaRandom,
+    ) -> Self {
+        RegionWalk {
+            reads,
+            shards: shards.into_iter(),
+            args,
+            header,
+            downsampler,
+            stop_at_draws,
+            open: Default::default(),
+        }
+    }
+
+    /// The next window, whatever has not been taken back yet.
+    pub fn step(&mut self, random: &mut JavaRandom) -> Result<Step, WalkerError> {
+        loop {
+            if let Some(shard) = self.open.back_mut() {
+                match shard.step(self.downsampler, random, self.stop_at_draws)? {
+                    Step::Done => {}
+                    step => return Ok(step),
+                }
+            }
+            let Some(shard) = self.shards.next() else {
+                return Ok(Step::Done);
+            };
+            self.open
+                .push_back(ShardWalk::new(self.reads, &shard, self.args, self.header));
+        }
+    }
+
+    /// The draws [`Step::Draws`] stopped before.
+    pub fn draw(&mut self, random: &mut JavaRandom) {
+        let shard = self.open.back_mut().expect("a shard is being read");
+        let batch = shard.stream.held_back.take().expect("a batch that draws");
+        let kept = (self.downsampler.run)(&batch, random);
+        shard.stream.out = kept_reads(batch, &kept);
+    }
+
+    /// The first window still out, walked: the regions it readies are cut. `answer` turns what
+    /// the tool made of each locus into its activity.
+    pub fn take_back<A: Clone>(
+        &mut self,
+        walked: WalkedWindow<A>,
+        answer: &mut dyn FnMut(i32, A) -> ActivityAnswer,
+    ) -> Result<(), WalkerError> {
+        (self.open.iter_mut())
+            .find(|shard| shard.out > 0)
+            .expect("a window is out")
+            .take_back(walked, answer)
+    }
+
+    /// How many regions can be called now, whatever is still to be drawn.
+    pub fn releasable(&mut self) -> usize {
+        while let Some(shard) = self.open.front() {
+            if shard.cutter.is_some() || !shard.regions.ready().is_empty() {
+                return shard.releasable();
+            }
+            self.open.pop_front();
+        }
+        0
+    }
+
+    /// The next region, with its reads to [fill](TraversedRegion::fill) it with if `needs_reads`
+    /// says so of its activity.
+    pub fn next_region(
+        &mut self,
+        needs_reads: &dyn Fn(bool) -> bool,
+    ) -> Option<Result<TraversedRegion, WalkerError>> {
+        if self.releasable() == 0 {
+            return None;
+        }
+        let shard = self.open.front_mut().expect("it has a region");
+        shard.covered_after.pop_front();
+        let region = if needs_reads(self.args.force_active || shard.regions.ready()[0].is_active())
+        {
+            shard.regions.next_shared()
+        } else {
+            shard.regions.next_unfilled()
+        };
+        Some(region?.map_err(WalkerError::from))
+    }
+}
+
+impl<'a, 'r> ShardWalk<'a, 'r> {
+    fn new(
+        reads: &WalkerReads<'r>,
+        shard: &ReadShard,
+        args: &'a AssemblyRegionArgs,
+        header: &'a SamHeader,
     ) -> Self {
         // A whole shard is one window with no bounds.
         let windows = match reads.window {
-            None => vec![(shard.intervals.clone(), (i32::MIN, i32::MAX))],
+            None => [(shard.intervals.clone(), (i32::MIN, i32::MAX))].into(),
             Some(width) => shard
                 .intervals
                 .iter()
@@ -763,10 +745,8 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
                 })
                 .collect(),
         };
-        let log = (reads.window.is_some() || stop_at_draws)
-            .then(|| Rc::new(RefCell::new(PileLog::default())));
         let order = Rc::new(std::cell::Cell::new(((i32::MIN, i32::MIN), false)));
-        let mut input = (reads.query)(&shard);
+        let mut input = (reads.query)(shard);
         if reads.strict_order && reads.window.is_some() {
             let order = order.clone();
             input = Box::new(input.inspect(move |read| {
@@ -778,303 +758,143 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
             }));
         }
         ShardWalk {
-            reads,
+            windows,
             stream: Gated {
                 input: input.peekable(),
                 out: Default::default(),
                 held_back: None,
                 last: [None, None],
-                log: log.clone(),
             },
-            cutter: Some(RegionCutter::new(&shard, args, header)),
-            shard,
-            samples,
-            args,
-            header,
-            downsampler,
-            stop_at_draws,
-            windows: windows.into(),
-            held: Vec::new(),
+            gathered: Vec::new(),
+            carried: 0,
             order,
-            covered_after: Vec::new(),
-            released: 0,
-            replay: log.is_none().then(|| random.clone()),
-            log,
-            filler: None,
-            read_to: i32::MIN,
-            failure: Rc::new(RefCell::new(None)),
+            read: false,
+            out: 0,
+            cutter: Some(RegionCutter::new(shard, args, header)),
+            covered_after: Default::default(),
+            drawn_from: None,
+            regions: RegionFiller::new(std::iter::empty(), Vec::new(), args.force_active, header),
         }
     }
 
-    /// Walks on to the next draw that must wait for regions to be called, or to the end of the
-    /// shard, and hands those regions to [`ShardWalk::next_region`]. `false` once the shard is done.
-    pub fn advance(
+    fn step(
         &mut self,
+        downsampler: Downsampler<'_>,
         random: &mut JavaRandom,
-        is_active: &mut dyn FnMut(&SimpleInterval, Option<&AlignmentContext<'_>>) -> ActivityAnswer,
-        needs_reads: &dyn Fn(bool) -> bool,
-    ) -> Result<bool, WalkerError> {
-        if self.cutter.is_none() {
-            return Ok(false);
+        stop_at_draws: bool,
+    ) -> Result<Step, WalkerError> {
+        if self.read {
+            return Ok(Step::Done);
         }
-        loop {
-            let Some((loci, (first, last))) = self.windows.front().cloned() else {
-                // The rest of the shard still goes through the downsampler.
-                loop {
-                    match self
-                        .stream
-                        .pull(i32::MAX, self.downsampler, random, self.stop_at_draws)
-                    {
-                        Pulled::Read(_) => {}
-                        Pulled::Beyond => break,
-                        Pulled::Failed(error) => return Err(WalkerError::Reads(error)),
-                        Pulled::Draws { after, .. } => {
-                            if self.release_before(after, needs_reads) {
-                                return Ok(true);
-                            }
-                        }
-                    }
-                }
-                if self.order.get().1 {
-                    return Err(WalkerError::Unsorted);
-                }
-                let regions = self.cutter.take().expect("not done").finish()?;
-                self.release(regions, needs_reads);
-                self.held = Vec::new();
-                return Ok(false);
-            };
-            self.held.retain(|read| read_utils::end(read) >= first);
-            let mut draws = None;
-            loop {
-                match self
-                    .stream
-                    .pull(last, self.downsampler, random, self.stop_at_draws)
-                {
-                    Pulled::Read(read) => self.held.push(read),
-                    Pulled::Beyond => break,
-                    Pulled::Failed(error) => return Err(WalkerError::Reads(error)),
-                    Pulled::Draws { start, after } => {
-                        draws = Some((start, after));
-                        break;
-                    }
-                }
+        // Past the last locus, the reads left are the padding's.
+        let (mut loci, (first, mut last)) = match self.windows.front_mut() {
+            Some((loci, bounds)) => (std::mem::take(loci), *bounds),
+            None => (Vec::new(), (i32::MAX, i32::MAX)),
+        };
+        let draws = loop {
+            match (self.stream).pull(last, downsampler, random, stop_at_draws) {
+                Pulled::Read(read) => self.gathered.push(read),
+                Pulled::Beyond => break None,
+                Pulled::Failed(error) => return Err(WalkerError::Reads(error)),
+                Pulled::Draws(start) => break Some(start),
             }
-            if self.order.get().1 {
-                return Err(WalkerError::Unsorted);
-            }
+        };
+        if self.order.get().1 {
+            return Err(WalkerError::Unsorted);
+        }
+        match draws {
             // A batch that draws ends the window before its start: its reads are needed only
             // from there, and the rest of the window is walked once it has been drawn.
-            let walked = match draws {
-                Some((start, _)) if start > first => {
-                    let clip = |keep: &dyn Fn(&SimpleInterval) -> Option<SimpleInterval>| {
-                        loci.iter().filter_map(keep).collect::<Vec<_>>()
-                    };
-                    let before = clip(&|interval| {
-                        (interval.start < start).then(|| SimpleInterval {
-                            end: interval.end.min(start - 1),
-                            ..interval.clone()
-                        })
-                    });
-                    let rest = clip(&|interval| {
-                        (interval.end >= start).then(|| SimpleInterval {
-                            start: interval.start.max(start),
-                            ..interval.clone()
-                        })
-                    });
-                    *self.windows.front_mut().expect("just looked") = (rest, (start, last));
-                    Some((before, (first, start - 1)))
+            Some(start) if start > first => {
+                let rest = (loci.iter().filter(|interval| interval.end >= start))
+                    .map(|interval| SimpleInterval {
+                        start: interval.start.max(start),
+                        ..interval.clone()
+                    })
+                    .collect();
+                loci.retain(|interval| interval.start < start);
+                for interval in &mut loci {
+                    interval.end = interval.end.min(start - 1);
                 }
-                Some(_) => None,
-                None => self.windows.pop_front(),
-            };
-            if let Some((loci, bounds)) = walked {
-                self.walk_window(&loci, bounds, is_active)?;
+                self.windows[0] = (rest, (start, last));
+                last = start - 1;
             }
-            // The regions called before a draw later on hold those called before one here, so
-            // enough of them are handed out without waiting for it.
-            let after = match draws {
-                Some((_, after)) => after,
-                None if self.stop_at_draws
-                    && self.cutter.as_ref().expect("not done").ready_len() >= REGIONS_AT_ONCE =>
-                {
-                    self.stream.last[0]
+            Some(_) => {
+                if let Some(window) = self.windows.front_mut() {
+                    window.0 = loci;
                 }
-                None => continue,
-            };
-            if self.release_before(after, needs_reads) {
-                return Ok(true);
+                if self.out == 0 {
+                    self.drawn_from = self.stream.last[0];
+                }
+                return Ok(Step::Draws);
             }
+            None => self.read = self.windows.pop_front().is_none(),
         }
+        let next = self.windows.front().map_or(i32::MAX, |window| window.1 .0);
+        let shared: Vec<BamRecord> = (self.gathered.iter())
+            .filter(|read| read_utils::end(read) >= next)
+            .cloned()
+            .collect();
+        self.out += 1;
+        Ok(Step::Window(Window {
+            loci,
+            bounds: (first, last),
+            carried: std::mem::replace(&mut self.carried, shared.len()),
+            reads: std::mem::replace(&mut self.gathered, shared),
+            drawn_from: self.stream.last[0],
+        }))
     }
 
-    /// One window's loci evaluated and the regions they ready cut.
-    ///
-    /// Each window is over a fresh `LocusIteratorByState` fed the reads overlapping it and nothing
-    /// else, whose contexts before the window are dropped. A sorted stream makes that the same
-    /// pileups: every read is taken in at its own start, so the states at a locus are the reads
-    /// overlapping it in stream order, whatever came before.
-    fn walk_window(
+    fn take_back<A: Clone>(
         &mut self,
-        loci: &[SimpleInterval],
-        (first, last): (i32, i32),
-        is_active: &mut dyn FnMut(&SimpleInterval, Option<&AlignmentContext<'_>>) -> ActivityAnswer,
+        walked: WalkedWindow<A>,
+        answer: &mut dyn FnMut(i32, A) -> ActivityAnswer,
     ) -> Result<(), WalkerError> {
-        let states = ReadStateManager::new(self.samples.to_vec(), DownsamplingInfo::NONE)?;
-        // Drawn one locus at a time: a contig's pileups held together are gigabytes.
-        let mut failure = None;
-        let contexts = locus_iterator::Contexts::new(
-            &self.held,
-            self.samples.to_vec(),
-            self.header,
-            REGION_LOCUS_OPTIONS,
-            states,
-            &|_| true,
-        )
-        .map_while(|context| context.map_err(|error| failure = Some(error)).ok())
-        .skip_while(|context| context.position < first)
-        .take_while(|context| context.position <= last);
-        let cutter = self.cutter.as_mut().expect("not done");
-        let covered_after = &mut self.covered_after;
-        let walked = for_each_interval_context(contexts, loci, self.header, |locus, context| {
-            // shortcut: the next covered locus is looked for among the interval loci only, so a
-            // context in a gap between intervals or in the padding after the last one is missed;
-            // that matters only for a region readied in an interval's uncovered tail with a deep
-            // start in the gap or padding after it. Walk those contexts if a run ever disagrees.
-            if context.is_some() {
-                for after in covered_after.iter_mut().rev() {
-                    if after.is_some() {
-                        break;
-                    }
-                    *after = Some(locus.interval.start);
-                }
-            }
-            let ready = cutter.ready_len();
-            cutter.add(locus, || is_active(&locus.interval, context))?;
-            if cutter.ready_len() > ready {
-                covered_after.push(None);
-            }
-            Ok::<(), RegionError>(())
-        });
-        if let Some(error) = failure {
-            return Err(error.into());
-        }
-        Ok(walked?)
-    }
-
-    /// Before a draw: hands out the regions called before it, if there are new ones.
-    fn release_before(&mut self, after: Option<i32>, needs_reads: &dyn Fn(bool) -> bool) -> bool {
-        let Some(after) = after else {
-            return false;
-        };
-        let ready = self
-            .covered_after
-            .iter()
-            .take_while(|covered| covered.is_some_and(|locus| locus < after))
-            .count();
-        let called = ready.saturating_sub(1);
-        if called <= self.released {
-            return false;
-        }
-        let regions = self
-            .cutter
-            .as_mut()
-            .expect("not done")
-            .take_ready(called - self.released);
-        self.release(regions, needs_reads);
-        true
-    }
-
-    /// The regions handed to the filler, with the reads of those the tool reads.
-    fn release(&mut self, regions: Vec<CutRegion>, needs_reads: &dyn Fn(bool) -> bool) {
-        self.released += regions.len();
-        let slot = self.failure.clone();
-        let fill = move |read: Result<BamRecord, String>| {
-            read.map_err(|error| *slot.borrow_mut() = Some(error)).ok()
-        };
-        let reads: Box<dyn Iterator<Item = BamRecord> + 's> = match &self.log {
-            // The second read is of the regions whose reads the tool reads, and draws nothing:
-            // what the downsampler did to them is in the log. A region the tool does not read
-            // gets what of those overlaps it, which it never looks at.
-            Some(log) => {
-                // In region order, so sorted; merged where they overlap or touch.
-                let mut needed: Vec<SimpleInterval> = Vec::new();
-                for region in regions
-                    .iter()
-                    .filter(|region| self.args.force_active || needs_reads(region.is_active()))
-                {
-                    let span = region.padded_span(self.header);
-                    match needed.last_mut() {
-                        Some(last) if last.contig == span.contig && span.start <= last.end + 1 => {
-                            last.end = last.end.max(span.end);
+        self.out -= 1;
+        self.drawn_from = walked.window.drawn_from;
+        let cutter = self.cutter.as_mut().expect("a window was out");
+        let mut positions =
+            (walked.window.loci.iter()).flat_map(|interval| interval.start..=interval.end);
+        for (loci, covered, seen) in walked.answers {
+            for position in positions.by_ref().take(loci as usize) {
+                if covered {
+                    for after in self.covered_after.iter_mut().rev() {
+                        if after.is_some() {
+                            break;
                         }
-                        _ => needed.push(span),
+                        *after = Some(position);
                     }
                 }
-                let input: ReadStream<'s> = match needed.last() {
-                    None => Box::new(std::iter::empty()),
-                    Some(end) => {
-                        // A read overlapping an earlier release's spans was read with it: those
-                        // spans end before these start, so it starts before they end.
-                        let read_to = std::mem::replace(&mut self.read_to, end.end);
-                        Box::new(
-                            (self.reads.query)(&ReadShard {
-                                intervals: self.shard.intervals.clone(),
-                                padded_intervals: needed,
-                            })
-                            .filter(move |read| {
-                                read.as_ref()
-                                    .map_or(true, |read| read_utils::start(read) > read_to)
-                            }),
-                        )
-                    }
-                };
-                Box::new(Replayed {
-                    input: input.map_while(fill).peekable(),
-                    log: log.clone(),
-                    out: Default::default(),
-                })
+                cutter.add(position, || answer(position, seen.clone()))?;
+                if cutter.ready_len() > 0 {
+                    self.covered_after.push_back(None);
+                    self.regions.add_regions(cutter.take_ready(1));
+                }
             }
-            None => Box::new(
-                Downsampled::new(
-                    (self.reads.query)(&self.shard),
-                    self.downsampler,
-                    self.replay.take().expect("one release without a log"),
-                    None,
-                )
-                .map_while(fill),
-            ),
+        }
+        if let Some(error) = walked.failure {
+            return Err(error);
+        }
+        (self.regions).add_reads(walked.window.reads.into_iter().skip(walked.window.carried));
+        if self.read && self.out == 0 {
+            let cutter = self.cutter.take().expect("just used");
+            self.regions.add_regions(cutter.finish()?);
+        }
+        Ok(())
+    }
+
+    fn releasable(&self) -> usize {
+        if self.cutter.is_none() {
+            return self.regions.ready().len();
+        }
+        let Some(from) = self.drawn_from else {
+            return 0;
         };
-        match &mut self.filler {
-            Some(filler) => filler.extend(reads, regions),
-            None => {
-                self.filler = Some(RegionFiller::new(
-                    reads,
-                    regions,
-                    self.args.force_active,
-                    self.header,
-                ))
-            }
-        }
-    }
-
-    /// The next region [`ShardWalk::advance`] handed out, filled.
-    pub fn next_region(&mut self) -> Option<Result<TraversedRegion, WalkerError>> {
-        let region = self.filler.as_mut()?.next()?;
-        // A region the stream failed under is short of reads: the failure is the answer.
-        if let Some(error) = self.failure.borrow_mut().take() {
-            return Some(Err(WalkerError::Reads(error)));
-        }
-        Some(region.map_err(WalkerError::from))
-    }
-
-    /// The regions handed out, once the walk is done.
-    fn into_regions(self) -> ShardRegions<'h, 's> {
-        ShardRegions {
-            filler: self
-                .filler
-                .expect("a walk that is done handed its regions out"),
-            failure: self.failure,
-        }
+        self.covered_after
+            .iter()
+            .take_while(|covered| covered.is_some_and(|locus| locus < from))
+            .count()
+            .saturating_sub(1)
     }
 }
 

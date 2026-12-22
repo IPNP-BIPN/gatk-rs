@@ -148,6 +148,8 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             dragstr_params: dragstr_params.clone(),
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
             native_pair_hmm: haplotype_caller::native_pair_hmm(parser),
+            // fgkl leaves the reads no haplotype explains without their likelihoods: here they are kept.
+            fgkl_pair_hmm: false,
         },
         &flow_engine_arguments(parser),
         &flow_hmm_arguments(parser, pcr_error_model, dragstr_params),
