@@ -12,7 +12,7 @@ use htsjdk_bam::bases::NIBBLE_TO_BASE;
 use htsjdk_bam::bin;
 use htsjdk_bam::cigar::{CigarElement, Op};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{write_tag, Tag, TagValue};
+use htsjdk_bam::tag::{write_tag, Tag, TagValue, Tags};
 
 /// Where a record's name starts, past its length and its fixed fields.
 const NAME: usize = 36;
@@ -194,7 +194,12 @@ pub struct Lean {
     /// of, and room for the next read's.
     held: Vec<u8>,
     wanted: Vec<u8>,
+    /// Such records and their tags that `record` held before: those of the other read groups.
+    known: Vec<(Vec<u8>, Tags)>,
 }
+
+/// The most of [`Lean::known`], where the tags asked for are a read's own and never come back.
+const MOST_KNOWN: usize = 16;
 
 impl Lean {
     pub fn new(fields: Fields) -> Self {
@@ -203,6 +208,7 @@ impl Lean {
             record: Rc::default(),
             held: Vec::new(),
             wanted: Vec::new(),
+            known: Vec::new(),
         }
     }
 
@@ -245,9 +251,24 @@ impl Lean {
         }
         // Told apart past the length, which is only set below.
         if self.wanted[4..] != *self.held.get(4..).unwrap_or_default() {
-            set_length(&mut self.wanted);
-            record.tags = BamRecord::decode(&self.wanted).ok()??.0.tags;
-            std::mem::swap(&mut self.held, &mut self.wanted);
+            // The end first: two read groups of a file most often begin alike.
+            let end = self.wanted.last_chunk::<8>();
+            let wanted = |(held, _): &(Vec<u8>, Tags)| {
+                held.last_chunk() == end && held.get(4..) == self.wanted.get(4..)
+            };
+            if let Some(at) = self.known.iter().position(wanted) {
+                let (held, tags) = &mut self.known[at];
+                std::mem::swap(&mut self.held, held);
+                std::mem::swap(&mut record.tags, tags);
+            } else {
+                set_length(&mut self.wanted);
+                let tags = BamRecord::decode(&self.wanted).ok()??.0.tags;
+                let tags = std::mem::replace(&mut record.tags, tags);
+                std::mem::swap(&mut self.held, &mut self.wanted);
+                if self.known.len() < MOST_KNOWN && !self.wanted.is_empty() {
+                    self.known.push((std::mem::take(&mut self.wanted), tags));
+                }
+            }
         }
         record.read_name.clear();
         record.read_name.push_str(name);
@@ -728,7 +749,8 @@ mod tests {
             });
             // Held on to, a record is not decoded into again.
             let mut kept = Vec::new();
-            for tags in TAGS {
+            // Twice: the tags of a record come back.
+            for tags in TAGS.into_iter().chain(TAGS) {
                 for (name, cigar, sequence, quality) in shapes {
                     let bytes = read(name, cigar, sequence, quality, tags);
                     let whole = BamRecord::decode(&bytes);
