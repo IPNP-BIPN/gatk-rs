@@ -3053,8 +3053,8 @@
         "--base-comparison is NO_BASE_COMPARISON or FIND_SNPS_ONLY, and --base-comparison-output is",
         "absent, /work/out or a directory that does not exist. snp.fasta is reference.fasta's chr1 with",
         "three bases changed, one to an ambiguity code, so the pair the mode compares differs in sequence",
-        "and the SNP table has rows. FULL_ALIGNMENT shells out to mummer, which the oracle image does not",
-        "carry, so it stays out. FIND_SNPS_ONLY is kept off other.fasta as --reference, whose chrOther",
+        "and the SNP table has rows. FULL_ALIGNMENT runs the mummer GATK unpacks from its jar, whose",
+        "libgomp.so.1 the oracle image does not install, so it stays out. FIND_SNPS_ONLY is kept off other.fasta as --reference, whose chrOther",
         "refuses every chr1 interval before the mode is reached.",
         "is a VCF whose refusal as a reads source is measured by CountVariants.",
         "--sequence-dictionary is held out. It is the master dictionary, which the engine validates",
@@ -3069,7 +3069,7 @@
         "reference: it is the master dictionary, which resolves -L and is validated against --reference,",
         "and the mismatch is measured by the tools that traverse. --base-comparison-output stays held out",
         "with --base-comparison: under the held NO_BASE_COMPARISON the reference never reads it, and the",
-        "two modes that do need port work and mummer in the oracle image."
+        "two modes that do need port work, and one of them an aligner the port does not carry."
       ],
       "--references-to-compare": [
         "/work/fixtures/other.fasta",

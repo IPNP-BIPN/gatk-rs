@@ -14158,9 +14158,16 @@ pub fn compare_references(parser: &Parser) -> Outcome {
             "Index 0 out of bounds for length 0",
         ));
     }
-    // `runFindSNPS` writes its table only when the pair differs in sequence. FULL_ALIGNMENT runs
-    // mummer, which the oracle image cannot run either (`nucmer` exits 127).
     let pair = &pairs[0];
+    if base_comparison == "FULL_ALIGNMENT"
+        && pair.analysis.contains(&compare::Status::DifferInSequence)
+    {
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            "--base-comparison FULL_ALIGNMENT runs the MUMmer aligner GATK carries in its jar, which this port does not carry. This message is the port's own and not GATK's.",
+        ));
+    }
+    // `runFindSNPS` writes its table only when the pair differs in sequence.
     if base_comparison == "FIND_SNPS_ONLY"
         && pair.analysis.contains(&compare::Status::DifferInSequence)
     {
