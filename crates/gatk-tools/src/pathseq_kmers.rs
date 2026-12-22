@@ -102,6 +102,8 @@ pub enum KmerError {
     NotAnInt { field: String },
     /// The container, when the reference produced no k-mer at all.
     EmptySet,
+    /// `LongBloomFilter`'s constructor.
+    FalsePositiveProbability,
 }
 
 impl KmerError {
@@ -118,6 +120,9 @@ impl KmerError {
             KmerError::InvalidMaskIndex { index } => format!("Invalid kmer mask index: {index}"),
             KmerError::NotAnInt { field } => format!("For input string: \"{field}\""),
             KmerError::EmptySet => "Number of elements must be greater than 0".to_string(),
+            KmerError::FalsePositiveProbability => {
+                "False positive probability must be between 0 and 1".to_string()
+            }
         }
     }
 }

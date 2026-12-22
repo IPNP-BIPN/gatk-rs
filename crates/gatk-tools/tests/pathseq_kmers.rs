@@ -11,11 +11,12 @@
 //!  * **the spacing**, which rewinds the valid-base counter rather than the position;
 //!  * **and the empty set no run ever writes**.
 //!
-//! The containers are not ported, so the Bloom filter run is checked the only way it can be: every
-//! k-mer the filter was asked about is one the set holds, and it answered yes to all of them.
+//! The Bloom filter run is checked by what the golden asked of it: every k-mer is one the set
+//! holds, the filter built here answers yes to all of them, and its probability is the reference's.
 
 use gatk_corpus as corpus;
-use gatk_tools::pathseq_kmers::{build, get_mask, parse_mask, Kmer, KmerError};
+use gatk_tools::pathseq_filter::LongBloomFilter;
+use gatk_tools::pathseq_kmers::{build, get_mask, masked_kmers, parse_mask, Kmer, KmerError};
 
 fn golden() -> String {
     corpus::read_golden(
@@ -188,9 +189,33 @@ fn the_bloom_filter_holds_the_same_kmers() {
         })
         .collect();
     assert_eq!(asked.len(), set.len());
+    // `numLongs` counts a repeated k-mer each time.
+    let total: usize = contigs(&text)
+        .iter()
+        .map(|contig| masked_kmers(contig, 5, 1, get_mask(&[], 5)).unwrap().len())
+        .sum();
+    let mut filter = LongBloomFilter::new(total as i64, 0.01).expect("a filter");
+    set.iter().for_each(|value| filter.add(*value as i64));
     for (value, answer) in asked {
         assert!(set.contains(&value), "the set holds {value}");
         assert!(answer, "the filter answered yes for {value}");
+        assert!(filter.contains(value as i64), "and so does ours");
+    }
+    // 1023 is TTTTT, whose canonical k-mer is AAAAA: no canonical k-mer is that value.
+    assert!(!filter.contains(1023));
+    let probability = text
+        .lines()
+        .find_map(|line| line.strip_prefix("bloom\tk5-bloom\tfalse-positive-probability="))
+        .expect("the probability");
+    // Two `pow`s, whose last digit is the platform's.
+    let relative = filter.theoretical_fpp(total as i64) / probability.parse::<f64>().unwrap();
+    assert!((relative - 1.0).abs() < 1e-14, "{relative}");
+    for fpp in [0.0, 1.0] {
+        let refused = LongBloomFilter::new(1, fpp).err().expect("a refusal");
+        assert_eq!(
+            refused.message(),
+            "False positive probability must be between 0 and 1"
+        );
     }
 }
 

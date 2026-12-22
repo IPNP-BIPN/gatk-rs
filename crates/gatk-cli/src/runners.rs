@@ -24702,10 +24702,8 @@ fn tar_gz(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
 /// refusal, and a bad mask over a present one never waits for the file to be read.
 ///
 /// The output name gains `.hss` when it does not already end in it, which is `writeKmerSet`'s own
-/// rule and not the caller's.
-///
-/// `--bloom-false-positive-probability` above zero writes a `PSKmerBloomFilter` instead, which is a
-/// container this port does not carry: that is a refusal of the port's own, not one of GATK's.
+/// rule and not the caller's. `--bloom-false-positive-probability` above zero writes a
+/// `PSKmerBloomFilter` instead, whose extension is `.bfi`.
 pub fn path_seq_build_kmers(parser: &Parser) -> Outcome {
     use gatk_engine::hopscotch::LargeLongHopscotchSet;
     use gatk_tools::pathseq_kmers::{self, KmerError};
@@ -24760,29 +24758,30 @@ pub fn path_seq_build_kmers(parser: &Parser) -> Outcome {
         total += kmers.len() as i64;
         per_contig.push(kmers);
     }
-    if bloom > 0.0 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "PathSeqBuildKmers writes a PSKmerBloomFilter for --bloom-false-positive-probability \
-             above zero, and the Bloom filter is not ported",
-        ));
-    }
-    if total == 0 {
-        // `LargeLongHopscotchSet` refuses to be built from nothing, and it is the container that
-        // refuses rather than the tool.
-        return Err(refused(KmerError::EmptySet));
-    }
-    let mut set = LargeLongHopscotchSet::new(total);
-    for kmers in &per_contig {
-        for value in kmers {
-            set.add(*value as i64);
+    let (kmer_size, mask) = (kmer_size as i32, mask.0 as i64);
+    let all = per_contig.iter().flatten().map(|value| *value as i64);
+    let (file, extension) = if bloom > 0.0 {
+        let mut filter =
+            gatk_tools::pathseq_filter::LongBloomFilter::new(total, bloom).map_err(refused)?;
+        all.for_each(|value| filter.add(value));
+        (filter.kmer_file(kmer_size, mask, total), ".bfi")
+    } else {
+        if total == 0 {
+            // `LargeLongHopscotchSet` refuses to be built from nothing, and it is the container
+            // that refuses rather than the tool.
+            return Err(refused(KmerError::EmptySet));
         }
-    }
-    let file = gatk_tools::pathseq_kryo::kmer_set_file(kmer_size as i32, mask.0 as i64, &set);
-    let name = if output.to_lowercase().ends_with(".hss") {
+        let mut set = LargeLongHopscotchSet::new(total);
+        for value in all {
+            set.add(value);
+        }
+        let file = gatk_tools::pathseq_kryo::kmer_set_file(kmer_size, mask, &set);
+        (file, ".hss")
+    };
+    let name = if output.to_lowercase().ends_with(extension) {
         output.clone()
     } else {
-        format!("{output}.hss")
+        format!("{output}{extension}")
     };
     std::fs::write(&name, file).map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {name}: {error}"))
