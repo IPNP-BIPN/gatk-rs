@@ -125,7 +125,8 @@ fn the_reference_refuses_these_inputs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `VCFHeader.setSequenceDictionary`: a source VCF hands over the assembly of its contigs too.
+/// `VCFHeader.setSequenceDictionary`: a source VCF, plain, compressed or binary, hands over the
+/// assembly of its contigs too.
 #[test]
 fn an_updated_dictionary_keeps_its_assembly() {
     let dir = std::env::temp_dir().join(format!("replay-assembly-{}", std::process::id()));
@@ -135,12 +136,21 @@ fn an_updated_dictionary_keeps_its_assembly() {
     std::fs::write(&vcf, VCF).unwrap();
     let contig = "##contig=<ID=chr2,length=20,assembly=b37>\n";
     let with_contig = VCF.replacen("##FORMAT", &format!("{contig}##FORMAT"), 1);
-    std::fs::write(&source, with_contig).unwrap();
-    let tool = "UpdateVCFSequenceDictionary";
-    let arguments = [tool, "-V", &vcf, "--source-dictionary", &source, "-O", &out];
-    assert_eq!(refusal(&arguments), (0, String::new()));
-    let written = std::fs::read_to_string(&out).unwrap();
-    assert!(written.contains(contig), "{written}");
+    std::fs::write(&source, &with_contig).unwrap();
+    let (compressed, binary) = (at("source.vcf.gz"), at("source.bcf"));
+    let bytes = gatk_engine::bgzf::compress(with_contig.as_bytes(), 5).unwrap();
+    std::fs::write(&compressed, bytes).unwrap();
+    let update = |source: &str, out: &str| {
+        let tool = "UpdateVCFSequenceDictionary";
+        let arguments = [tool, "-V", &vcf, "--source-dictionary", source, "-O", out];
+        assert_eq!(refusal(&arguments), (0, String::new()), "{source}");
+    };
+    update(&source, &binary);
+    for source in [&source, &compressed, &binary] {
+        update(source, &out);
+        let written = std::fs::read_to_string(&out).unwrap();
+        assert!(written.contains(contig), "{source}: {written}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

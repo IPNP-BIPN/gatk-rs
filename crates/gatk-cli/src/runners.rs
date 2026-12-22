@@ -23538,12 +23538,26 @@ pub(crate) fn dictionary_from_any(
     path: &str,
 ) -> Result<Vec<htsjdk_bam::header::SequenceRecord>, Thrown> {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        return Ok(vcf_dictionary(&text).sequences);
+    let plain = lower.strip_suffix(".gz").unwrap_or(&lower);
+    if plain.ends_with(".vcf") {
+        let refuse = |error| Thrown::user(format!("{path}: {error}"));
+        let file = std::io::BufReader::new(std::fs::File::open(path).map_err(refuse)?);
+        let reader: Box<dyn std::io::BufRead> = if lower.ends_with(".gz") {
+            Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(
+                file,
+            )))
+        } else {
+            Box::new(file)
+        };
+        let (header, _) = crate::vcf_stream::LineReader::new(reader, false)
+            .read_header()
+            .map_err(refuse)?;
+        return Ok(vcf_dictionary(&header).sequences);
     }
-    if lower.ends_with(".fasta") || lower.ends_with(".fa") || lower.ends_with(".fna") {
+    if lower.ends_with(".bcf") {
+        return Ok(vcf_dictionary(&crate::bcf::read(path)?.header.write()).sequences);
+    }
+    if plain.ends_with(".fasta") || plain.ends_with(".fa") || plain.ends_with(".fna") {
         let beside = dictionary_path(path)?;
         let text = std::fs::read_to_string(&beside)
             .map_err(|error| Thrown::user(format!("{beside}: {error}")))?;
