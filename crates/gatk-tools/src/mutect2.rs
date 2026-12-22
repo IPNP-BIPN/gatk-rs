@@ -41,7 +41,9 @@ use gatk_engine::assembly_based_caller_utils::{
 use gatk_engine::assembly_region::AssemblyRegion;
 use gatk_engine::assembly_region_iterator::{group_intervals_by_contig, AssemblyRegionArgs};
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArguments};
-use gatk_engine::assembly_region_walker::{traverse_with_pileups, Downsampler, WalkerReads};
+use gatk_engine::assembly_region_walker::{
+    make_read_shards, Downsampler, ShardWalk, WalkerError, WalkerReads,
+};
 use gatk_engine::downsampling::mutect_downsample;
 use gatk_engine::event_map::{build_event_maps_for_haplotypes, event_start_positions, Event};
 use gatk_engine::fragment::Fragment;
@@ -286,7 +288,6 @@ fn call_variants_with(
     let mut tumor_buffer = PileupQualBuffer::default();
     let mut normal_buffer = PileupQualBuffer::default();
     let mut callable_sites = 0u64;
-    let mut active_error: Option<Mutect2Error>;
     // `new F1R2CountsCollector(f1r2Args, header, f1r2TarGz, tumorSamples)`.
     let mut f1r2 = arguments.f1r2.map(|args| {
         let tumor: Vec<String> = samples
@@ -340,114 +341,8 @@ fn call_variants_with(
             f1r2.as_mut().map(|f1r2| f1r2.mark()),
             callable_sites,
         );
-        let mut attempt = &windowed;
-        let regions = loop {
-            loci.clear();
-            seen.clear();
-            active_error = None;
-            let walked = traverse_with_pileups(
-                attempt,
-                &group,
-                &partition,
-                &arguments.region,
-                header,
-                downsampler,
-                random,
-                &mut |locus, context| {
-                    // A locus a usable given record overlaps is active, and nothing else is counted.
-                    let forced =
-                        arguments
-                            .given_alleles
-                            .as_ref()
-                            .is_some_and(|(records, force)| {
-                                crate::given_alleles::forced_at(
-                                    records,
-                                    &locus.contig,
-                                    locus.start,
-                                    *force,
-                                )
-                            });
-                    if detection.use_pileup_detection {
-                        let ref_base = bases[locus.start as usize - 1];
-                        loci.extend(context.and_then(|context| {
-                            crate::pileup_based_alleles::LocusSummary::new(
-                                context,
-                                0.0,
-                                ref_base,
-                                &bases,
-                                i32::from(arguments.assembly.min_base_quality_score),
-                                detection,
-                            )
-                        }));
-                    }
-                    if forced {
-                        return (1.0, None);
-                    }
-                    if let Some(context) = context.filter(|_| detection.use_pileup_detection) {
-                        seen.see(context);
-                    }
-                    if active_error.is_some() {
-                        return (0.0, None);
-                    }
-                    let prob = match is_active(
-                        context,
-                        bases[locus.start as usize - 1],
-                        header,
-                        arguments,
-                        resources,
-                        &mut tumor_buffer,
-                        &mut normal_buffer,
-                        &mut callable_sites,
-                        f1r2.as_mut().map(|collector| (collector, &bases[..])),
-                    ) {
-                        Ok(prob) => prob,
-                        Err(error) => {
-                            active_error = Some(error);
-                            0.0
-                        }
-                    };
-                    (prob, None)
-                },
-                // An inactive region is read only for its reference model, its rows or its pileups.
-                &|active| {
-                    active
-                        || arguments.emit_reference_confidence
-                        || region_out.is_some()
-                        || detection.use_pileup_detection
-                },
-            );
-            match walked {
-                Err(gatk_engine::assembly_region_walker::WalkerError::Unsorted) => {
-                    (*random, callable_sites) = (before.0.clone(), before.2);
-                    if let (Some(f1r2), Some(mark)) = (&mut f1r2, &before.1) {
-                        f1r2.undo_to(mark);
-                    }
-                    attempt = &whole;
-                }
-                walked => break walked,
-            }
-        }
-        .map_err(|error| failure(error.class(), error.message()))?;
-        // `isActive`'s throw ends the traversal there.
-        if let Some(error) = active_error {
-            return Err(error);
-        }
-
         let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.len() as i32)
             .map_err(|e| failure("IllegalArgumentException", format!("{e:?}")))?;
-        let context = RegionContext {
-            header,
-            samples: &samples,
-            contig_bases: &bases,
-            arguments,
-            assembler: &assembler,
-            trimmer: &trimmer,
-            likelihood_engine: &likelihood_engine,
-            annotator,
-            pileup_loci: &loci,
-            bamout,
-            assembly_variants,
-        };
         // A region's preparation runs on every core unless it writes to the assembly variants'
         // queue or a debug stream; its genotyping, which draws from `random`, stays here in order.
         let sequential = assembly_variants.is_some()
@@ -465,33 +360,172 @@ fn call_variants_with(
         } else {
             crate::in_order::threads()
         };
-        let items = regions.into_iter().flatten().map(|traversed| {
-            let mut traversed =
-                traversed.map_err(|error| failure(error.class(), error.message()))?;
-            if detection.use_pileup_detection {
-                crate::pileup_based_alleles::tag_mismatch_percentage(
-                    &mut traversed.region,
-                    &seen,
-                    &bases,
+        // With pileup detection the walk stops where HaplotypeCaller's does, so that the loci and
+        // the reads behind the regions called can go.
+        // shortcut: not with a sink that regions called twice would write to twice. Those runs hold
+        // the contig's; give the sinks a place to go back to if one is ever too large.
+        let in_parts =
+            detection.use_pileup_detection && bamout.is_none() && assembly_variants.is_none();
+        let shard = make_read_shards(&group, arguments.region.assembly_region_padding, header)
+            .and_then(|mut shards| shards.pop())
+            .expect("one contig, and a padding validate() has already accepted");
+        // The regions called before a walk was undone are the first of the one that replaces it.
+        let mut called = 0;
+        let mut attempt = &windowed;
+        'attempt: loop {
+            loci.clear();
+            seen.clear();
+            let mut place = 0;
+            let mut walk = ShardWalk::new(
+                attempt,
+                shard.clone(),
+                &partition,
+                &arguments.region,
+                header,
+                downsampler,
+                in_parts,
+                random,
+            );
+            loop {
+                let mut active_error = None;
+                let walked = walk.advance(
+                    random,
+                    &mut |locus, context| {
+                        // A locus a usable given record overlaps is active, and nothing else is counted.
+                        let forced =
+                            arguments
+                                .given_alleles
+                                .as_ref()
+                                .is_some_and(|(records, force)| {
+                                    crate::given_alleles::forced_at(
+                                        records,
+                                        &locus.contig,
+                                        locus.start,
+                                        *force,
+                                    )
+                                });
+                        if detection.use_pileup_detection {
+                            let ref_base = bases[locus.start as usize - 1];
+                            loci.extend(context.and_then(|context| {
+                                crate::pileup_based_alleles::LocusSummary::new(
+                                    context,
+                                    0.0,
+                                    ref_base,
+                                    &bases,
+                                    i32::from(arguments.assembly.min_base_quality_score),
+                                    detection,
+                                )
+                            }));
+                        }
+                        if forced {
+                            return (1.0, None);
+                        }
+                        if let Some(context) = context.filter(|_| detection.use_pileup_detection) {
+                            seen.see(context);
+                        }
+                        if active_error.is_some() {
+                            return (0.0, None);
+                        }
+                        let prob = match is_active(
+                            context,
+                            bases[locus.start as usize - 1],
+                            header,
+                            arguments,
+                            resources,
+                            &mut tumor_buffer,
+                            &mut normal_buffer,
+                            &mut callable_sites,
+                            f1r2.as_mut().map(|collector| (collector, &bases[..])),
+                        ) {
+                            Ok(prob) => prob,
+                            Err(error) => {
+                                active_error = Some(error);
+                                0.0
+                            }
+                        };
+                        (prob, None)
+                    },
+                    // An inactive region is read only for its reference model, its rows or its pileups.
+                    &|active| {
+                        active
+                            || arguments.emit_reference_confidence
+                            || region_out.is_some()
+                            || detection.use_pileup_detection
+                    },
                 );
-            }
-            // Written when the region's turn comes.
-            let rows =
-                region_out.map(|_| crate::hc_region::assembly_region_rows(&traversed.region));
-            Ok((traversed.region, rows))
-        });
-        crate::in_order::map_in_order(
-            items,
-            threads,
-            |(region, rows)| (prepare_region(region, &context), rows),
-            |(prepared, rows)| {
-                if let (Some(out), Some(rows)) = (region_out, rows) {
-                    out.lock().expect("a sink").push_str(&rows);
+                let more = match walked {
+                    Err(WalkerError::Unsorted) => {
+                        (*random, callable_sites) = (before.0.clone(), before.2);
+                        if let (Some(f1r2), Some(mark)) = (&mut f1r2, &before.1) {
+                            f1r2.undo_to(mark);
+                        }
+                        attempt = &whole;
+                        continue 'attempt;
+                    }
+                    walked => walked.map_err(|error| failure(error.class(), error.message()))?,
+                };
+                // `isActive`'s throw ends the traversal there.
+                if let Some(error) = active_error {
+                    return Err(error);
                 }
-                emit(genotype_region(prepared?, &context, resources, random)?);
-                Ok(())
-            },
-        )?;
+                let context = RegionContext {
+                    header,
+                    samples: &samples,
+                    contig_bases: &bases,
+                    arguments,
+                    assembler: &assembler,
+                    trimmer: &trimmer,
+                    likelihood_engine: &likelihood_engine,
+                    annotator,
+                    pileup_loci: &loci,
+                    bamout,
+                    assembly_variants,
+                };
+                let mut called_to = 0;
+                let items = std::iter::from_fn(|| walk.next_region()).map(|traversed| {
+                    let mut traversed =
+                        traversed.map_err(|error| failure(error.class(), error.message()))?;
+                    called_to = traversed.region.span().end;
+                    if detection.use_pileup_detection {
+                        crate::pileup_based_alleles::tag_mismatch_percentage(
+                            &mut traversed.region,
+                            &seen,
+                            &bases,
+                        );
+                    }
+                    // Written when the region's turn comes.
+                    let rows = region_out
+                        .map(|_| crate::hc_region::assembly_region_rows(&traversed.region));
+                    Ok((traversed.region, rows))
+                });
+                crate::in_order::map_in_order(
+                    items,
+                    threads,
+                    |(region, rows)| (prepare_region(region, &context), rows),
+                    |(prepared, rows)| {
+                        let calls =
+                            |random| genotype_region(prepared?, &context, resources, random);
+                        place += 1;
+                        if place <= called {
+                            return calls(random).map(drop);
+                        }
+                        called = place;
+                        if let (Some(out), Some(rows)) = (region_out, rows) {
+                            out.lock().expect("a sink").push_str(&rows);
+                        }
+                        emit(calls(random)?);
+                        Ok(())
+                    },
+                )?;
+                if !more {
+                    break 'attempt;
+                }
+                // The next region starts after those called, its reads up to a padding before.
+                let done = loci.partition_point(|locus| locus.position <= called_to);
+                loci.drain(..done);
+                seen.forget_before(called_to - arguments.region.assembly_region_padding);
+            }
+        }
     }
     Ok(Mutect2Output {
         callable_sites,
