@@ -564,6 +564,8 @@ struct GencodeSource {
     genes: Vec<fe::Gene>,
     /// `isB37DataSource`: its contigs carry B37's names.
     b37: bool,
+    /// What its first query is refused with, when its GTF has no index.
+    unindexed: Option<Thrown>,
 }
 
 /// Another one's, with what it reads.
@@ -630,6 +632,9 @@ impl GencodeSource {
         query_contig: &str,
         reference: &ReferenceBases,
     ) -> Result<Vec<fe::Funcotation>, Thrown> {
+        if let Some(unindexed) = &self.unindexed {
+            return Err(unindexed.clone());
+        }
         let span = (self.factory).query_span(fe::Span::new(variant.start, variant.end));
         let contig = queried_contig(self.b37, query_contig);
         let genes = self.genes.iter();
@@ -725,7 +730,13 @@ fn create_factories(
         let gtf_text = std::fs::read_to_string(gtf_path)
             .map_err(|_| Thrown::user(format!("Couldn't read file {}", gtf_path.display())))?;
         let file_name = gtf_path.file_name().unwrap_or_default().to_string_lossy();
+        let gtf_uri = java_file_uri(&gtf_path.display().to_string());
         let gencode = fe::gencode_version(&file_name, &gtf_text);
+        // `GENCODE_GTF_MIN_VERSION_NUM_INCLUSIVE`: an older header stops the codec that took the file.
+        if gencode.is_some_and(|version| version < 19) {
+            return Err(uninitialized(&gtf_uri));
+        }
+        missing_companion_refusal(&fasta_path.display().to_string())?;
         let genes = fe::parse_gtf(&gtf_text, gencode).map_err(engine_thrown)?;
         let fasta_text = std::fs::read_to_string(&fasta_path)
             .map_err(|_| Thrown::user(format!("Couldn't read file {}", fasta_path.display())))?;
@@ -760,6 +771,7 @@ fn create_factories(
             factory,
             genes,
             b37: source.is_b37(),
+            unindexed: unindexed(source, &gtf_uri),
         })));
     }
     Ok(out)
@@ -818,6 +830,24 @@ fn keyed_table(source: &FoundSource, settings: &FactorySettings) -> Result<Table
         .map_err(engine_thrown)
 }
 
+/// What `FeatureDataSource` says of a file whose codec will not read its header.
+fn uninitialized(uri: &str) -> Thrown {
+    Thrown::non_user(
+        "org.broadinstitute.hellbender.exceptions.GATKException",
+        format!("Error initializing feature reader for path {uri}"),
+    )
+}
+
+/// What it says of a query to a source without an index, under the name the source goes by.
+fn unindexed(source: &FoundSource, uri: &str) -> Option<Thrown> {
+    (!has_feature_index(&source.file.display().to_string())).then(|| {
+        Thrown::user(format!(
+            "Input {uri} must support random access to enable queries by interval. If it's a file, \
+             please index it using the bundled tool IndexFeatureFile"
+        ))
+    })
+}
+
 /// `createLocatableXsvDataSource`: the table is a feature input under its config's name.
 fn located_table(source: &FoundSource, settings: &FactorySettings) -> Result<Table, Thrown> {
     source.lookahead(settings.lookahead)?;
@@ -827,20 +857,8 @@ fn located_table(source: &FoundSource, settings: &FactorySettings) -> Result<Tab
         .map(|bytes| bytes.iter().map(|byte| *byte as char).collect());
     let table = text
         .and_then(|text| ds::LocatedTable::new(&source.properties, &text, &settings.overrides))
-        .ok_or_else(|| {
-            Thrown::non_user(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                format!("Error initializing feature reader for path {config}"),
-            )
-        })?;
-    let unindexed = !has_feature_index(&source.file.display().to_string());
-    let refusal = unindexed.then(|| {
-        Thrown::user(format!(
-            "Input {config} must support random access to enable queries by interval. If it's a \
-             file, please index it using the bundled tool IndexFeatureFile"
-        ))
-    });
-    Ok(Table::Located(table, refusal))
+        .ok_or_else(|| uninitialized(&config))?;
+    Ok(Table::Located(table, unindexed(source, &config)))
 }
 
 /// `splitAnnotationArgsIntoMap`: `KEY:VALUE` pairs into a `LinkedHashMap`.
@@ -2057,7 +2075,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
 
 #[cfg(test)]
 mod data_source_tests {
-    use super::{java_properties, sample_pairs};
+    use super::*;
     use htsjdk_vcf::header::HeaderLine;
 
     #[test]
@@ -2101,6 +2119,74 @@ mod data_source_tests {
         assert_eq!(sample_pairs(&header), []);
         header.samples.pop();
         assert_eq!(sample_pairs(&header), [pair("b", "")]);
+    }
+
+    /// Too old a version and transcripts without an index or a dictionary stop the start; a GTF
+    /// without an index stops the first query.
+    #[test]
+    fn a_gencode_source_is_refused_for_what_it_lacks() {
+        let dir = std::env::temp_dir().join(format!("gatk-rs-gencode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let version = |number: i32| {
+            let rest = "##provider: GENCODE\n##contact: gencode\n##format: gtf\n##date:\n";
+            write(
+                "gencode.gtf",
+                &format!("##description: version {number}\n{rest}"),
+            );
+        };
+        let properties = [
+            ("name", "Gencode"),
+            ("version", "19"),
+            ("ncbi_build_version", "hg19"),
+            ("gencode_fasta_path", "t.fasta"),
+        ];
+        let source = FoundSource {
+            config_path: dir.join("gencode.config"),
+            properties: properties.map(|(k, v)| (k.into(), v.into())).into(),
+            kind: fs::SourceType::Gencode,
+            file: dir.join("gencode.gtf"),
+        };
+        let settings = FactorySettings {
+            mode: fe::TranscriptSelectionMode::All,
+            user_transcripts: Vec::new(),
+            five_prime_flank: 0,
+            three_prime_flank: 0,
+            splice_site_window: 2,
+            prefer_mane: false,
+            segment_funcotation: false,
+            min_bases_for_segment: 150,
+            overrides: Vec::new(),
+            severities: fe::Severities::default(),
+            lookahead: 0,
+        };
+        let created = || create_factories(std::slice::from_ref(&source), &settings);
+        let refused = |start: &str| {
+            let message = created().err().and_then(|thrown| thrown.message);
+            assert!(
+                message.as_ref().is_some_and(|m| m.starts_with(start)),
+                "{message:?}"
+            );
+        };
+        write("t.fasta", "");
+        version(18);
+        refused("Error initializing feature reader for path file:///");
+        version(19);
+        refused("Fasta index file ");
+        write("t.fasta.fai", "");
+        refused("Fasta dict file ");
+        write("t.dict", "");
+        let indexed = || {
+            created().ok().unwrap()[0]
+                .gencode()
+                .unwrap()
+                .unindexed
+                .is_none()
+        };
+        assert!(!indexed());
+        write("gencode.gtf.idx", "");
+        assert!(indexed());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
