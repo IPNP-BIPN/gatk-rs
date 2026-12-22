@@ -28835,8 +28835,8 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
     out.write_all(&block).map_err(|_| writing())?;
     // `FileUtils.copyFile(File, OutputStream)` opens the shard only now, so a missing one leaves
     // the header block in the file.
-    let bytes = std::fs::read(&shard).map_err(|_| writing())?;
-    out.write_all(&bytes).map_err(|_| writing())?;
+    let mut shard = std::fs::File::open(&shard).map_err(|_| writing())?;
+    std::io::copy(&mut shard, &mut out).map_err(|_| writing())?;
     out.write_all(&EMPTY_GZIP_BLOCK).map_err(|_| writing())?;
     // `doWork` returns null, so `handleResult` prints nothing.
     Ok(None)
@@ -28848,7 +28848,7 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
 /// not `BAM\1` is read as SAM text, like an uncompressed one, and SAM text's header is its leading
 /// `@` lines, so a VCF, an empty file and a bare word all give the empty header.
 fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
-    use std::io::Read;
+    use std::io::{BufRead, Read};
 
     let unreadable = |reason: &str| {
         Thrown::non_user(
@@ -28860,33 +28860,50 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
     if path.is_dir() {
         return Err(unreadable("Is a directory"));
     }
-    let bytes = std::fs::read(path).map_err(|_| unreadable("No such file or directory"))?;
-    if bytes.starts_with(b"CRAM") {
+    let failed =
+        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error}"));
+    let mut file = std::io::BufReader::new(
+        std::fs::File::open(path).map_err(|_| unreadable("No such file or directory"))?,
+    );
+    let start = file.fill_buf().map_err(failed)?;
+    if start.starts_with(b"CRAM") {
         return Err(Thrown::non_user(
             PORT_LIMITATION,
             "A CRAM donor is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
         ));
     }
-    let content = if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut plain = Vec::new();
-        flate2::read::MultiGzDecoder::new(bytes.as_slice())
-            .read_to_end(&mut plain)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error}")))?;
-        plain
+    let mut content: Box<dyn BufRead> = if start.starts_with(&[0x1f, 0x8b]) {
+        Box::new(std::io::BufReader::new(
+            flate2::bufread::MultiGzDecoder::new(file),
+        ))
     } else {
-        bytes
+        Box::new(file)
     };
-    if content.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC) {
-        return htsjdk_bam::reader::BamReader::new(&content)
+    if content
+        .fill_buf()
+        .map_err(failed)?
+        .starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
+    {
+        // Only the header is read, as `getFileHeader` reads it.
+        if let Ok(source) = gatk_engine::reads::ReadsDataSource::open_unindexed(path) {
+            return Ok(source.header().clone());
+        }
+        // A BAM in plain gzip, which has no blocks to read the header from.
+        let mut whole = Vec::new();
+        content.read_to_end(&mut whole).map_err(failed)?;
+        return htsjdk_bam::reader::BamReader::new(&whole)
             .map(|reader| reader.header.text)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error:?}")));
     }
-    let text = String::from_utf8_lossy(&content);
-    let leading: String = text
-        .lines()
-        .take_while(|line| line.starts_with('@'))
-        .map(|line| format!("{line}\n"))
-        .collect();
+    let mut leading = String::new();
+    let mut line = Vec::new();
+    while content.fill_buf().map_err(failed)?.first() == Some(&b'@') {
+        line.clear();
+        content.read_until(b'\n', &mut line).map_err(failed)?;
+        let text = String::from_utf8_lossy(&line);
+        leading.push_str(text.lines().next().unwrap_or_default());
+        leading.push('\n');
+    }
     // `SAMTextHeaderCodec.decode` fills a `new SAMFileHeader()`, whose constructor has already set
     // `VN:1.6`: a text with no `@HD` keeps that line, and one with an `@HD` overwrites it in place.
     let parsed = htsjdk_bam::reader::parse_header_text(&leading);
