@@ -1059,6 +1059,18 @@ const KNOWN: &[(&str, &str, &str)] = &[
          `AS_UNIQ_ALT_READ_COUNT=22|0`, `|`-separated, under a `Number=A,Type=Integer` header; \
          htsjdk decodes INFO lazily and never parses it, noodles parses it as the spec says",
     ),
+    (
+        "vcf: hc_resources.txt.gz:",
+        "InvalidInteger",
+        "population callsets made malformed on purpose (AC=4.0, AN=40,41); htsjdk decodes INFO \
+         lazily and GATK's answer to each is what the golden holds",
+    ),
+    (
+        "vcf: hc_resources.txt.gz:",
+        "MissingValue",
+        "population callsets whose AC and whose AN are given no value, on purpose and with the \
+         same end",
+    ),
 ];
 
 #[test]
