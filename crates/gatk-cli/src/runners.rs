@@ -25562,7 +25562,12 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
 
     let refused = |error: TaxonomyError| Thrown {
         failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+        exception: match error {
+            TaxonomyError::Unreadable { .. } => {
+                "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile"
+            }
+            _ => "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+        },
         message: Some(error.message()),
     };
     let refseq = argument(parser, "refseq-catalog");
@@ -25598,10 +25603,10 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
         taxonomy::parse_reference_records(&contigs, &mut properties).map_err(refused)?;
     let mut not_found = None;
     if let Some(path) = &refseq {
-        let text = catalog_text(path)?;
+        let catalog = catalog_reader(path)?;
         not_found = Some(
             taxonomy::parse_catalog(
-                &text,
+                catalog,
                 CatalogFormat::RefSeq,
                 &by_accession,
                 &mut properties,
@@ -25611,9 +25616,9 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
         );
     }
     if let Some(path) = &genbank {
-        let text = catalog_text(path)?;
+        let catalog = catalog_reader(path)?;
         taxonomy::parse_catalog(
-            &text,
+            catalog,
             CatalogFormat::GenBank,
             &by_accession,
             &mut properties,
@@ -25622,9 +25627,9 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
         .map_err(refused)?;
     }
     let names = tar_gz_entry(&tax_dump, "names.dmp")?;
-    taxonomy::parse_names(&names, &mut properties).map_err(refused)?;
+    taxonomy::parse_names(names, &mut properties).map_err(refused)?;
     let nodes = tar_gz_entry(&tax_dump, "nodes.dmp")?;
-    taxonomy::parse_nodes(&nodes, &mut properties).map_err(refused)?;
+    taxonomy::parse_nodes(nodes, &mut properties).map_err(refused)?;
 
     let tree = taxonomy::build_taxonomic_tree(&properties).map_err(refused)?;
     taxonomy::remove_unused_tax_ids(&mut properties, &tree);
@@ -25644,19 +25649,23 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// `getBufferedReaderGz`: the file, gunzipped when its name ends in `.gz`, as text.
-fn catalog_text(path: &str) -> Result<String, Thrown> {
-    let cannot_open = || bad_input(format!("Could not open file {path}"));
-    let bytes = std::fs::read(path).map_err(|_| cannot_open())?;
+/// `getBufferedReaderGz`: the file, gunzipped when its name ends in `.gz`.
+fn catalog_reader(path: &str) -> Result<Box<dyn std::io::BufRead>, Thrown> {
+    use std::io::{BufRead, BufReader};
+    let cannot_open = |_| bad_input(format!("Could not open file {path}"));
+    let mut file =
+        BufReader::with_capacity(1 << 18, std::fs::File::open(path).map_err(cannot_open)?);
+    let start = file.fill_buf().map_err(cannot_open)?;
     if !path.ends_with(".gz") {
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        return Ok(Box::new(file));
     }
     // `GZIPInputStream` reads its header when it is constructed, inside the same `try`, so a file
     // that is not gzip is refused as one that could not be opened.
-    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
-        return Err(cannot_open());
+    if !start.starts_with(&[0x1f, 0x8b]) {
+        return Err(cannot_open(std::io::ErrorKind::InvalidData.into()));
     }
-    gunzip(&bytes).map_err(|_| Thrown::user("Error reading from catalog file".to_string()))
+    let inflated = flate2::bufread::MultiGzDecoder::new(file);
+    Ok(Box::new(BufReader::with_capacity(1 << 18, inflated)))
 }
 
 /// A `--bqsr-recal-file`, which `BucketUtils.openFile` inflates by its name, not by its bytes.
@@ -25686,27 +25695,34 @@ fn gunzip(bytes: &[u8]) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
-/// `getBufferedReaderTarGz`: the first entry of that name in a gzipped tarball.
-fn tar_gz_entry(tar_path: &str, name: &str) -> Result<String, Thrown> {
-    use std::io::Read;
+/// `getBufferedReaderTarGz`: the first entry of that name in a gzipped tarball, inflated as it is
+/// read.
+fn tar_gz_entry(tar_path: &str, name: &str) -> Result<impl std::io::BufRead, Thrown> {
+    use std::io::{BufReader, Read};
     let cannot_open = |_: std::io::Error| {
         bad_input(format!(
             "Could not open compressed tarball file {name} in {tar_path}"
         ))
     };
-    let file = std::io::BufReader::new(std::fs::File::open(tar_path).map_err(cannot_open)?);
-    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
+    let file = std::fs::File::open(tar_path).map_err(cannot_open)?;
+    let file = BufReader::with_capacity(1 << 18, file);
+    let tar = BufReader::with_capacity(1 << 18, flate2::bufread::MultiGzDecoder::new(file));
+    let mut tar = tar::Archive::new(tar);
+    let mut size = None;
     for entry in tar.entries().map_err(cannot_open)? {
-        let mut entry = entry.map_err(cannot_open)?;
+        let entry = entry.map_err(cannot_open)?;
         if *entry.path_bytes() == *name.as_bytes() {
-            let mut text = Vec::new();
-            entry.read_to_end(&mut text).map_err(cannot_open)?;
-            return Ok(String::from_utf8_lossy(&text).into_owned());
+            size = Some(entry.size());
+            break;
         }
     }
-    Err(bad_input(format!(
-        "Could not find file {name} in tarball {tar_path}"
-    )))
+    match size {
+        // The archive reads no further than it is asked to: its reader is at the entry's data.
+        Some(size) => Ok(tar.into_inner().take(size)),
+        None => Err(bad_input(format!(
+            "Could not find file {name} in tarball {tar_path}"
+        ))),
+    }
 }
 
 /// `IOUtils.writeTarGz`: regular files in a gzipped ustar stream, as commons-compress lays them
@@ -34283,5 +34299,34 @@ mod counts_column_line_tests {
         );
         assert!(refusal("@HD\tVN:1.6\n@SQ\tSN:1\tLN:100\n").contains("at line 2:"));
         assert!(counts_column_line("c.tsv", "@HD\tVN:1.6\nCONTIG\tSTART\tEND\tCOUNT\n").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tar_entry_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn an_entry_of_a_tar_gz_is_found_by_its_name_and_read_to_its_end() {
+        let long = format!("{}/nodes.dmp", "d".repeat(120));
+        let entries = [
+            ("empty".to_string(), Vec::new()),
+            ("names.dmp".to_string(), vec![b'n'; 1500]),
+            (long.clone(), b"long".to_vec()),
+            ("nodes.dmp".to_string(), vec![b'o'; 512]),
+        ];
+        let path = std::env::temp_dir().join("gatk-cli-tar-entry.tar.gz");
+        std::fs::write(&path, tar_gz(&entries)).expect("a scratch file");
+        let path = path.to_string_lossy();
+        for (name, held) in &entries {
+            let Ok(mut entry) = tar_gz_entry(&path, name) else {
+                panic!("{name} is there");
+            };
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("a whole entry");
+            assert_eq!(&data, held, "{name}");
+        }
+        assert!(tar_gz_entry(&path, "merged.dmp").is_err());
     }
 }
