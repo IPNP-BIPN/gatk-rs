@@ -66,7 +66,7 @@ fn by_cycle<'a>(values: &'a [u8], reverse: bool, turned: &'a mut Vec<u8>) -> &'a
 /// sum a file can reach exactly, so the integers here divide to the same means.
 #[derive(Default)]
 struct CycleQualities {
-    totals: Vec<u64>,
+    totals: Vec<i64>,
     /// How many reads have each length; a cycle was seen by the reads at least that long.
     lengths: Vec<u64>,
 }
@@ -109,7 +109,7 @@ impl MeanQualities {
         end.lengths[qualities.len()] += 1;
         let qualities = by_cycle(qualities, reverse, &mut self.turned);
         for (total, quality) in end.totals.iter_mut().zip(qualities) {
-            *total += u64::from(*quality);
+            *total += i64::from(*quality as i8);
         }
     }
 
@@ -408,10 +408,11 @@ impl QualityYield {
         let length = record.read_bases.len() as i64;
         let qualities = original.unwrap_or(&record.base_qualities);
         // Sums of one read's bytes, which 32 bits hold.
-        let sum = |of: fn(u8) -> u32| i64::from(qualities.iter().map(|q| of(*q)).sum::<u32>());
-        let equivalent = sum(u32::from);
-        let q20 = sum(|quality| u32::from(quality >= 20));
-        let q30 = sum(|quality| u32::from(quality >= 30));
+        let sum =
+            |of: fn(i8) -> i32| i64::from(qualities.iter().map(|q| of(*q as i8)).sum::<i32>());
+        let equivalent = sum(i32::from);
+        let q20 = sum(|quality| i32::from(quality >= 20));
+        let q30 = sum(|quality| i32::from(quality >= 30));
         self.total_reads += 1;
         self.total_bases += length;
         self.q20_equivalent_yield += equivalent;

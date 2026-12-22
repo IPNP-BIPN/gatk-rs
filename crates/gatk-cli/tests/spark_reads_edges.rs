@@ -44,6 +44,7 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let output = std::fs::read_to_string(path("out"))
         .or_else(|_| std::fs::read_to_string(path("out.qualityYieldMetrics.txt")))
         .or_else(|_| std::fs::read_to_string(path("out/g1.sam")))
+        .or_else(|_| std::fs::read_to_string(path("out/part-00000")))
         .unwrap_or_default();
     let mut left = std::fs::read_dir(&dir).expect("the scratch directory");
     let partial = left.find(|entry| {
@@ -602,6 +603,37 @@ fn a_negative_quality_is_not_counted_and_not_given_to_a_read() {
         let (status, stderr, _) = run(&command.split(' ').collect::<Vec<_>>());
         assert_eq!(status, 3, "{command}: {stderr}");
         assert!(stderr.contains(refusal), "{command}: {stderr}");
+    }
+}
+
+/// The metrics add a quality of 128 or more as the negative number it is to Java, and the line of
+/// a pileup has no character for it.
+#[test]
+fn a_negative_quality_is_added_as_one() {
+    let read = |start: u32, quality: &str| {
+        let qualities = quality.repeat(20);
+        format!(
+            "a\t0\tchr1\t{start}\t60\t20M\t*\t0\t0\tACGTTGCAACGTTGCAACGT\t{qualities}\tRG:Z:g1\n"
+        )
+    };
+    let sam = format!("{HEADER}{}{}", read(1000, "?"), read(2000, ":").repeat(5));
+    let high = |read: &mut htsjdk_bam::record::BamRecord| {
+        if read.alignment_start == 1000 {
+            read.base_qualities[19] = 200;
+        }
+    };
+    for (tool, expected) in [
+        ("MeanQualityByCycleSpark", "\n19\t25.833333\n20\t11.5\n"),
+        (
+            "CollectQualityYieldMetricsSpark",
+            "\n6\t6\t20\t120\t120\t119\t119\t19\t19\t150\t150\n",
+        ),
+        ("PileupSpark", "\nchr1 1019 N T \u{fffd} \n"),
+    ] {
+        let args = [tool, "-I", "{in}", "-O", "{out}"];
+        let (status, stderr, output) = run_bam("added", &sam, high, &args);
+        assert_eq!(status, 0, "{tool}: {stderr}");
+        assert!(output.contains(expected), "{tool}: {output}");
     }
 }
 

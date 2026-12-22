@@ -176,19 +176,18 @@ impl<'a> ReadPileup<'a> {
     /// `getPileupString`: the samtools-like line a tool prints.
     pub fn pileup_string(&self, reference_base: char) -> String {
         use std::fmt::Write;
-        let bases = self.bases();
+        let mut bytes = self.bases();
         // Room for the line and what a tool adds to it, so that it is not grown a piece at a time.
-        let mut text = String::with_capacity(self.contig.len() + 2 * bases.len() + 64);
+        let mut text = String::with_capacity(self.contig.len() + 2 * bytes.len() + 64);
         let (contig, start) = (&self.contig, self.start);
         let _ = write!(text, "{contig} {start} {reference_base} ");
-        text.push_str(&String::from_utf8_lossy(&bases));
+        text.push_str(&String::from_utf8_lossy(&bytes));
         text.push(' ');
-        // `getQualsString`: the qualities as printable SAM characters.
-        text.extend(
-            self.elements
-                .iter()
-                .map(|element| (element.qual() + 33) as char),
-        );
+        // `getQualsString`: the qualities as printable SAM characters, which past 93 they are not.
+        bytes.clear();
+        let quals = self.elements.iter().map(|element| element.qual());
+        bytes.extend(quals.map(|qual| qual.wrapping_add(33)));
+        text.push_str(&String::from_utf8_lossy(&bytes));
         text
     }
 }
