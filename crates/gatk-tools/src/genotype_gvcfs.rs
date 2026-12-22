@@ -87,8 +87,16 @@ pub enum Dbsnp {
     Cursor(Box<std::cell::RefCell<DbsnpCursor>>),
 }
 
-/// A sorted VCF's records in file order; an `Err` is a record that could not be read.
-pub type DbsnpRecords = Box<dyn Iterator<Item = Result<VariantContext, String>>>;
+/// A sorted VCF's records in file order, each asked for with a contig and a position on it: those
+/// that start before it are not decoded. An `Err` is a record that could not be read.
+pub type DbsnpRecords = Box<dyn FnMut(&str, i64) -> Option<Result<DbsnpLine, String>>>;
+
+/// What [`DbsnpRecords`] hands out next.
+pub enum DbsnpLine {
+    /// A record of the contig asked for, by its start, which is before the position.
+    Before(i64),
+    Record(VariantContext),
+}
 
 /// The same records from no later than the first one that starts at or after a position of a
 /// contig, by the file's index: none for a contig without records; `None` when it does not say.
@@ -154,7 +162,7 @@ impl DbsnpCursor {
             }
             stretch.records = self.starting_at(contig, from)?;
             last = from;
-            while let Some(record) = self.read()? {
+            while let Some(record) = self.read(contig, from)? {
                 if record.contig != contig || record.start > to {
                     self.ahead = Some(record);
                     break;
@@ -176,32 +184,46 @@ impl DbsnpCursor {
         stretch
     }
 
-    fn read(&mut self) -> Result<Option<VariantContext>, String> {
+    /// The next record, past those of `contig` that start before `from`.
+    fn read(&mut self, contig: &str, from: i64) -> Result<Option<VariantContext>, String> {
         if let Some(record) = self.ahead.take() {
             return Ok(Some(record));
         }
-        let Some(record) = self.records.next() else {
-            return Ok(None);
-        };
-        let mut record = record?;
-        record.attributes = Vec::new();
-        match &self.last {
-            Some((contig, start)) if *contig == record.contig && record.start < *start => {
-                return Err(format!(
-                    "--dbsnp is not sorted at {}:{}",
-                    record.contig, record.start
-                ));
-            }
-            Some((contig, _)) if *contig != record.contig => {
-                if self.passed.contains(&record.contig) {
-                    return Err(format!("--dbsnp's {} is not in one block", record.contig));
+        while let Some(line) = (self.records)(contig, from) {
+            match line? {
+                DbsnpLine::Before(start) => {
+                    self.follow(contig, start)?;
+                    self.reached = true;
                 }
-                self.passed.insert(contig.clone());
+                DbsnpLine::Record(mut record) => {
+                    record.attributes = Vec::new();
+                    self.follow(&record.contig, record.start)?;
+                    return Ok(Some(record));
+                }
             }
-            _ => {}
         }
-        self.last = Some((record.contig.clone(), record.start));
-        Ok(Some(record))
+        Ok(None)
+    }
+
+    /// Checks that a record at `start` of `contig` may follow the last one read.
+    fn follow(&mut self, contig: &str, start: i64) -> Result<(), String> {
+        match &mut self.last {
+            Some((last, at)) if last == contig => {
+                if start < *at {
+                    return Err(format!("--dbsnp is not sorted at {contig}:{start}"));
+                }
+                *at = start;
+            }
+            last => {
+                if self.passed.contains(contig) {
+                    return Err(format!("--dbsnp's {contig} is not in one block"));
+                }
+                if let Some((left, _)) = last.replace((contig.to_string(), start)) {
+                    self.passed.insert(left);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn starting_at(&mut self, contig: &str, start: i64) -> Result<Vec<VariantContext>, String> {
@@ -236,7 +258,7 @@ impl DbsnpCursor {
         }
         self.start = start;
         let mut found = Vec::new();
-        while let Some(record) = self.read()? {
+        while let Some(record) = self.read(contig, start)? {
             if record.contig != contig {
                 if self.reached {
                     // The contig's records are over; this one is a later contig's.
@@ -1336,6 +1358,20 @@ mod dbsnp_tests {
             .records
     }
 
+    /// The records as a file's lines are read: decoded from the position asked for.
+    fn lines(records: impl IntoIterator<Item = VariantContext> + 'static) -> DbsnpRecords {
+        let mut records = records.into_iter();
+        Box::new(move |contig, from| {
+            records.next().map(|record| {
+                Ok(if record.contig == contig && record.start < from {
+                    DbsnpLine::Before(record.start)
+                } else {
+                    DbsnpLine::Record(record)
+                })
+            })
+        })
+    }
+
     fn ids(found: Result<Vec<VariantContext>, String>) -> Vec<String> {
         found
             .expect("an answer")
@@ -1348,10 +1384,7 @@ mod dbsnp_tests {
     #[test]
     fn the_cursor_answers_as_the_index_does() {
         let index = Dbsnp::new(records());
-        let cursor = Dbsnp::cursor(
-            Box::new(records().into_iter().map(Ok)),
-            Box::new(|_, _| None),
-        );
+        let cursor = Dbsnp::cursor(lines(records()), Box::new(|_, _| None));
         let sites = [
             ("chr1", 5),
             ("chr1", 10),
@@ -1384,13 +1417,13 @@ mod dbsnp_tests {
     fn the_cursor_seeks_a_contigs_first_site() {
         let index = Dbsnp::new(records());
         let cursor = Dbsnp::cursor(
-            Box::new(std::iter::empty()),
+            lines([]),
             Box::new(|contig, start| {
                 let from = records().into_iter().skip_while({
                     let contig = contig.to_string();
                     move |record| record.contig != contig || record.start < start - 3
                 });
-                Some(Box::new(from.map(Ok)) as DbsnpRecords)
+                Some(lines(from))
             }),
         );
         for (contig, start) in [
@@ -1414,12 +1447,7 @@ mod dbsnp_tests {
     /// A site behind the cursor, or on a contig it has left or skipped, is refused, not answered.
     #[test]
     fn a_site_the_cursor_has_passed_is_refused() {
-        let cursor = || {
-            Dbsnp::cursor(
-                Box::new(records().into_iter().map(Ok)),
-                Box::new(|_, _| None),
-            )
-        };
+        let cursor = || Dbsnp::cursor(lines(records()), Box::new(|_, _| None));
         let behind = cursor();
         assert_eq!(ids(behind.starting_at("chr1", 12)), ["rs3"]);
         assert!(behind.starting_at("chr1", 10).is_err());
@@ -1438,10 +1466,7 @@ mod dbsnp_tests {
         // A file out of order is refused once the cursor meets it.
         let mut unsorted = records();
         unsorted.swap(2, 3);
-        let unsorted = Dbsnp::cursor(
-            Box::new(unsorted.into_iter().map(Ok)),
-            Box::new(|_, _| None),
-        );
+        let unsorted = Dbsnp::cursor(lines(unsorted), Box::new(|_, _| None));
         assert!(unsorted.starting_at("chr1", 31).is_err());
     }
 
@@ -1454,7 +1479,7 @@ mod dbsnp_tests {
         for file in [records(), unsorted] {
             let cursor = || {
                 let file = file.clone();
-                Dbsnp::cursor(Box::new(file.into_iter().map(Ok)), Box::new(|_, _| None))
+                Dbsnp::cursor(lines(file), Box::new(|_, _| None))
             };
             let mut refused = 0;
             for length in [1, 2, 7, 25, 100] {

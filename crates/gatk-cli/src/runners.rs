@@ -21298,25 +21298,36 @@ fn read_dbsnp(path: &str) -> Result<gatk_tools::genotype_gvcfs::Dbsnp, Thrown> {
 /// The `--dbsnp` records as a cursor the sites move forward, reading the file as they go, each
 /// contig's from where the index puts its first site.
 fn dbsnp_cursor(path: &str) -> Option<gatk_tools::genotype_gvcfs::Dbsnp> {
-    use crate::vcf_stream::{Body, LineReader, Records};
-    use gatk_tools::genotype_gvcfs::{Dbsnp, DbsnpRecords};
+    use crate::vcf_stream::{Body, LineReader, Records, Taken};
+    use gatk_tools::genotype_gvcfs::{Dbsnp, DbsnpLine, DbsnpRecords};
     let (_, mut reader) = open_feature_stream(path).ok()?;
     let (header, lines) = reader.read_header().ok()?;
     let file = htsjdk_vcf::reader::read_vcf(&header).ok()?;
     // The records borrow the header for as long as the cursor reads: one header per run.
     let file: &'static htsjdk_vcf::reader::VcfFile = Box::leak(Box::new(file));
     let records = move |reader: LineReader| -> DbsnpRecords {
-        Box::new(
-            Records::new(Body::Stream(reader), file, lines)
-                .map(|record| record.map_err(|failure| format!("{failure:?}"))),
-        )
+        let mut records = Records::new(Body::Stream(reader), file, lines);
+        Box::new(move |contig, from| {
+            let mut before = |line: &str| {
+                let (name, rest) = line.split_once('\t')?;
+                let (start, _) = rest.split_once('\t')?;
+                let start: i64 = start.parse().ok()?;
+                (name == contig && start < from).then_some(start)
+            };
+            let line = records.next_with(&mut before)?;
+            Some(match line {
+                Ok(Taken::Line(start)) => Ok(DbsnpLine::Before(start)),
+                Ok(Taken::Record(record)) => Ok(DbsnpLine::Record(record)),
+                Err(failure) => Err(format!("{failure:?}")),
+            })
+        })
     };
     let path = path.to_string();
     let index = genomicsdb_import_runner::linear_index(&format!("{path}.tbi"));
     let seek = move |contig: &str, start: i64| {
         // A contig the index does not name has no record.
         let Some((_, offsets)) = index.as_ref()?.iter().find(|(name, _)| name == contig) else {
-            return Some(Box::new(std::iter::empty()) as DbsnpRecords);
+            return Some(Box::new(|_, _| None) as DbsnpRecords);
         };
         let start = i32::try_from(start).ok()?;
         genomicsdb_import_runner::open_at(&path, offsets, start).map(records)
