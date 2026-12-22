@@ -2235,8 +2235,8 @@
    ],
    "args": "-R {data}/chr20.fasta -V {prep}/geno.vcf --data-sources-path {prep}/sources --ref-version hg38 --output-file-format VCF -O {out}/funcotated.vcf.gz --add-output-vcf-command-line false",
    "timeout": 1800,
-   "prepare": "python3 /harness/scale_special.py funcotator {prep}/sources {data}/chr20.fasta && java -cp \"$ORACLE_CP\" org.broadinstitute.hellbender.Main IndexFeatureFile -I {prep}/sources/gencode/hg38/gencode.gtf && zcat {in}/GenotypeGVCFs/geno.vcf.gz | awk '!/^##contig/ || /ID=chr20,/' | awk '/^#/ || $4 $5 ~ /^[ACGT][ACGT]$/' > {prep}/geno.vcf",
-   "comment": "One data source, a GENCODE of 2,400 genes made over chr20: the released ones are a 20 GB tarball. GATK wants every contig of the VCF in the reference. Single-base variants only: the port refuses the GENCODE branches of the others."
+   "prepare": "python3 /harness/scale_special.py funcotator {prep}/sources {data}/chr20.fasta && java -cp \"$ORACLE_CP\" org.broadinstitute.hellbender.Main IndexFeatureFile -I {prep}/sources/gencode/hg38/gencode.gtf && zcat {in}/GenotypeGVCFs/geno.vcf.gz | awk '!/^##contig/ || /ID=chr20,/' > {prep}/geno.vcf",
+   "comment": "One data source, a GENCODE of 2,400 genes made over chr20: the released ones are a 20 GB tarball. GATK wants every contig of the VCF in the reference."
   },
   {
    "name": "FuncotateSegments",
