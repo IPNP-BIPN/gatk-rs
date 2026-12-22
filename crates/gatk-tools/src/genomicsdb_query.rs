@@ -3887,9 +3887,12 @@ fn encode_gt(sample: &[i32], phased_ploidy: bool, produce: bool, out: &mut Vec<i
         if !int_valid(value) {
             return value;
         }
+        // TileDB's null, the largest int, wraps to a no-call as it does in htslib's
+        // `bcf_gt_unphased`.
+        let allele = value.wrapping_add(1) << 1;
         match (produce, with_phase && is_phased) {
-            (true, true) => ((value + 1) << 1) | 1,
-            (true, false) => (value + 1) << 1,
+            (true, true) => allele | 1,
+            (true, false) => allele,
             (false, true) => 1,
             (false, false) => 0,
         }
@@ -4662,6 +4665,14 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
         }
     }
 
+    /// No import writes the largest int into a genotype, but a workspace may hold it.
+    #[test]
+    fn the_null_int_in_a_genotype_is_a_no_call() {
+        let mut encoded = Vec::new();
+        encode_gt(&[0, 1, NULL_INT32], true, true, &mut encoded);
+        assert_eq!(encoded, [2, 1]);
+    }
+
     /// Every record the plain reference block check takes is one whose written line the grammar
     /// takes: a plain record, and each one- or two-field change to it, over every field the
     /// check reads.
@@ -4723,6 +4734,7 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
             ints(&[1, 0, 0]),
             ints(&[0, 0, 1]),
             ints(&[0, 0, 0, 0, 0]),
+            ints(&[0, 0, NULL_INT32]),
             ints(&[0, 30]),
             ints(&[5, 30]),
             ints(&[0, 30, 300, 3]),
