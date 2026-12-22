@@ -14,6 +14,7 @@ use htsjdk_cram::block::{BlockHeader, CompressionMethod};
 use htsjdk_cram::compression_header::CompressionHeader;
 use htsjdk_cram::container::ContainerHeader;
 use htsjdk_cram::encoding_map::{DataSeries, EncodingId, EncodingMap};
+use htsjdk_cram::preservation_map::PreservationMap;
 use htsjdk_cram::reader::{FastaReference, ReferenceSource};
 use htsjdk_cram::slice_header::{SliceHeader, EMBEDDED_REFERENCE_ABSENT};
 use htsjdk_cram::varint::read_unsigned_itf8;
@@ -114,8 +115,7 @@ impl Decoder {
     }
 
     fn records(&mut self, bytes: &[u8]) -> io::Result<Vec<BamRecord>> {
-        let (encodings, reference_required, slices) =
-            headers(bytes).ok_or_else(|| left("headers"))?;
+        let (encodings, preservation, slices) = headers(bytes).ok_or_else(|| left("headers"))?;
         let mut container = Container::default();
         noodles_cram::io::Reader::new(bytes).read_container(&mut container)?;
         let compression = container.compression_header()?;
@@ -123,7 +123,7 @@ impl Decoder {
         for (slice, header) in container.slices().zip(slices) {
             let slice = slice?;
             // An embedded reference, none, or one htsjdk refuses for its MD5 of zeros.
-            let referenced = reference_required && header.reference_md5 != [0; 16];
+            let referenced = preservation.reference_required && header.reference_md5 != [0; 16];
             if header.embedded_reference_content_id != EMBEDDED_REFERENCE_ABSENT
                 || (header.reference_context_id != -1 && !referenced)
             {
@@ -132,6 +132,9 @@ impl Decoder {
             let last = || self.last.lock().expect("no read panicked").take();
             last();
             let (core, external) = slice.decode_blocks()?;
+            if preservation.preserve_read_names && holds_a_star(&encodings, &external) {
+                return Err(left("a read named *"));
+            }
             let records = slice.records(
                 &self.repository,
                 &self.header,
@@ -154,9 +157,24 @@ impl Decoder {
     }
 }
 
-/// What noodles keeps to itself of a container's headers: how its series are encoded, whether its
-/// reads need the reference, and its slices' own headers.
-fn headers(bytes: &[u8]) -> Option<(EncodingMap, bool, Vec<SliceHeader>)> {
+/// Whether a read of the slice may be named `*`: a name like another to htsjdk, and to noodles none,
+/// which it replaces by the read's number.
+fn holds_a_star(encodings: &EncodingMap, external: &[(i32, Cow<'_, [u8]>)]) -> bool {
+    let names = || {
+        let encoding = encodings.get(DataSeries::by_canonical_name(b"RN")?)?;
+        let (stop, id) = encoding.parameters.split_first()?;
+        let (id, _) = read_unsigned_itf8(id).ok()?;
+        let (_, names) = external.iter().find(|(block, _)| *block == id)?;
+        (encoding.id == EncodingId::ByteArrayStop).then_some((*stop, names))
+    };
+    names().is_none_or(|(stop, names)| {
+        names.contains(&b'*') && names.split(|byte| *byte == stop).any(|name| name == b"*")
+    })
+}
+
+/// What noodles keeps to itself of a container's headers: how its series are encoded, what it
+/// preserves of its reads, and its slices' own headers.
+fn headers(bytes: &[u8]) -> Option<(EncodingMap, PreservationMap, Vec<SliceHeader>)> {
     let container = ContainerHeader::read(bytes, 3).ok()?;
     let blocks = bytes.get(container.byte_length..)?;
     let compression = CompressionHeader::read_block(blocks, 3).ok()?;
@@ -172,8 +190,7 @@ fn headers(bytes: &[u8]) -> Option<(EncodingMap, bool, Vec<SliceHeader>)> {
         .iter()
         .map(slice)
         .collect::<Option<_>>()?;
-    let reference_required = compression.preservation.reference_required;
-    Some((compression.encodings, reference_required, slices))
+    Some((compression.encodings, compression.preservation, slices))
 }
 
 /// The `count` numbers of a series that has a block of its own or is one number throughout, as
@@ -604,6 +621,25 @@ mod tests {
             true,
             "f\t77\t*\t0\t0\t*\t*\t0\t0\tACGTTGCAAC\tIIIIIIIIII\n\
              f\t141\t*\t0\t0\t*\t*\t0\t0\tACGTTGCAAC\tIIIIIIIIII\n",
+        );
+    }
+
+    /// `*` is a name to htsjdk, a pair's too, and a number is one like another.
+    #[test]
+    fn a_read_named_star_keeps_its_name() {
+        let read =
+            |name: &str| format!("{name}\t0\tchr1\t1\t60\t10M\t*\t0\t0\tACGTTGCAAC\tIIIIIIIIII\n");
+        check(
+            "cram-decode-numbered",
+            true,
+            &(read("1") + &read("0*") + &read("a")),
+        );
+        check(
+            "cram-left-star",
+            false,
+            &(read("a")
+                + "*\t99\tchr1\t11\t60\t10M\t=\t21\t20\tACGTTGCAAC\tIIIIIIIIII\n\
+                   *\t147\tchr1\t21\t60\t10M\t=\t11\t-20\tACGTTGCAAC\tIIIIIIIIII\n"),
         );
     }
 
