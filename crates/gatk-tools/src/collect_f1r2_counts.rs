@@ -195,7 +195,8 @@ impl<'a> Element<'a> {
 /// One row of the alt table, as `AltSiteRecord` writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AltSiteRecord {
-    pub context: String,
+    /// Bytes and not a string: a genome has millions of these.
+    pub context: [u8; REFERENCE_CONTEXT_SIZE],
     pub ref_count: i32,
     pub alt_count: i32,
     pub ref_f1r2: i32,
@@ -213,7 +214,7 @@ impl AltSiteRecord {
     pub fn line(&self) -> String {
         format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            self.context,
+            self.context.escape_ascii(),
             self.ref_count,
             self.alt_count,
             self.ref_f1r2,
@@ -236,7 +237,39 @@ pub struct Collector {
     alt_tables: HashMap<String, Vec<AltSiteRecord>>,
 }
 
+/// A place in a run to come back to: the counts there, and how many rows each alt table had.
+#[derive(Debug, Clone)]
+pub struct Mark {
+    counts: Collector,
+    rows: HashMap<String, usize>,
+}
+
 impl Collector {
+    pub fn mark(&mut self) -> Mark {
+        // The tables only grow, so their lengths do for a copy of them.
+        let tables = std::mem::take(&mut self.alt_tables);
+        let mark = Mark {
+            counts: self.clone(),
+            rows: (tables.iter())
+                .map(|(sample, rows)| (sample.clone(), rows.len()))
+                .collect(),
+        };
+        self.alt_tables = tables;
+        mark
+    }
+
+    /// Forgets every locus since `mark`.
+    pub fn undo_to(&mut self, mark: &Mark) {
+        let mut tables = std::mem::take(&mut self.alt_tables);
+        for (sample, rows) in &mut tables {
+            rows.truncate(mark.rows[sample]);
+        }
+        *self = Collector {
+            alt_tables: tables,
+            ..mark.counts.clone()
+        };
+    }
+
     pub fn new(args: Args, samples: &[String]) -> Self {
         let samples = sample_order(samples);
         let mut collector = Collector {
@@ -347,7 +380,7 @@ impl Collector {
                 .get_mut(sample)
                 .expect("a known sample")
                 .push(AltSiteRecord {
-                    context: context.to_string(),
+                    context: context.as_bytes().try_into().expect("three bases"),
                     ref_count,
                     alt_count,
                     ref_f1r2,

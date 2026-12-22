@@ -139,7 +139,10 @@ fn mask_identities(text: &str) -> String {
 }
 
 fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-hc-debug-outputs");
+    // One directory per process: two runs of this test on one machine (two worktrees, two
+    // checkouts) shared the fixed path, and one removed the other's dot files mid-comparison.
+    let dir =
+        std::env::temp_dir().join(format!("gatk-cli-hc-debug-outputs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir

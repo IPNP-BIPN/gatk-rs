@@ -10,6 +10,8 @@
 //! preferred. A call gains `PG` and recomputed `AC`, `AF` and `AN`; a hom-ref block gains neither.
 //! Every genotype gains `PP`, and its call and `GQ` come from the posteriors.
 
+use std::collections::HashMap;
+
 use htsjdk_vcf::variant::{format_vcf_double, Value, VariantContext};
 
 use crate::calculate_genotype_posteriors::{self as posteriors, record_from_vc, Options, Record};
@@ -17,8 +19,8 @@ use crate::calculate_genotype_posteriors::{self as posteriors, record_from_vc, O
 /// The supporting callset and the reference samples assumed where it is silent.
 #[derive(Debug, Clone)]
 pub struct PopulationPriors {
-    /// Each record with its contig.
-    pub records: Vec<(String, Record)>,
+    /// Each contig's records by where they start, those of one start in the file's order.
+    pub records: HashMap<String, HashMap<i32, Vec<Record>>>,
     /// `--num-reference-samples-if-no-call`.
     pub num_ref_if_missing: i32,
 }
@@ -48,15 +50,13 @@ impl PopulationPriors {
         if max_ploidy != 2 {
             return Err("Genotype posteriors not yet implemented for ploidy != 2".to_string());
         }
-        let matching: Vec<Record> = self
-            .records
-            .iter()
-            .filter(|(contig, record)| *contig == vc.contig && i64::from(record.start) == vc.start)
-            .map(|(_, record)| record.clone())
-            .collect();
+        let matching = i32::try_from(vc.start)
+            .ok()
+            .and_then(|start| self.records.get(&vc.contig)?.get(&start))
+            .map_or(&[][..], Vec::as_slice);
         let answer = posteriors::calculate_posterior_probs(
             &record_from_vc(vc),
-            &matching,
+            matching,
             self.num_ref_if_missing,
             &OPTIONS,
         );

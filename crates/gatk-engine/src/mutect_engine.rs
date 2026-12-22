@@ -220,9 +220,18 @@ pub fn log_likelihood_ratio_with_prior(
     beta_entropy + read_sum * f64::from(repeat_factor)
 }
 
-/// `MathUtils.digamma(int)`: `DigammaCache`, which is `Gamma.digamma(n)` memoised.
+/// `MathUtils.digamma(int)`: `DigammaCache`, which is `Gamma.digamma(n)` memoised, here for the
+/// depths a pileup reaches; `isActive` asks for two of them at every locus.
 fn digamma(n: i32) -> f64 {
-    jmath::gamma::digamma(f64::from(n)).unwrap_or(f64::NAN)
+    static CACHE: std::sync::LazyLock<Vec<f64>> =
+        std::sync::LazyLock::new(|| (0..1024).map(compute).collect());
+    fn compute(n: i32) -> f64 {
+        jmath::gamma::digamma(f64::from(n)).unwrap_or(f64::NAN)
+    }
+    usize::try_from(n)
+        .ok()
+        .and_then(|n| CACHE.get(n).copied())
+        .unwrap_or_else(|| compute(n))
 }
 
 /// `NaturalLogUtils.qualToLogErrorProb(byte)`: `(qual & 0xFF) * PHRED_TO_LOG_ERROR_PROB_FACTOR`,

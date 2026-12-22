@@ -19,7 +19,7 @@ use htsjdk_bam::tag::{Tag, TagValue};
 use crate::alignment_utils::{left_align_indels, trim_cigar_by_bases, AlignmentError};
 use crate::allele_likelihoods::AlleleLikelihoods;
 use crate::cigar_builder::{CigarBuilder, CigarError};
-use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
+use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::haplotype::Haplotype;
 use crate::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
 
@@ -80,7 +80,7 @@ pub fn realign_reads_to_their_best_haplotype(
         })
         .collect();
     let best = likelihoods.best_alleles_breaking_ties(Some(&priorities));
-    let mut replacements: Vec<(usize, usize, BamRecord)> = Vec::with_capacity(best.len());
+    let ref_bases = ref_haplotype.bases();
     for allele in best {
         let sample = likelihoods
             .index_of_sample(&allele.sample)
@@ -91,34 +91,41 @@ pub fn realign_reads_to_their_best_haplotype(
             .allele
             .as_ref()
             .ok_or_else(|| RealignmentError::Illegal("no best haplotype for a read".to_string()))?;
-        let realigned = create_read_aligned_to_ref(
+        let realigned = align_to_ref(
             original,
             haplotype,
-            ref_haplotype,
+            &ref_bases,
             padded_reference_start,
-            allele.is_informative(),
             aligner,
             parameters,
         )?;
-        replacements.push((sample, allele.evidence_index, realigned));
-    }
-    for (sample, index, read) in replacements {
-        likelihoods.replace_evidence(sample, index, read);
+        let Some((start, cigar)) = realigned else {
+            continue;
+        };
+        let read = likelihoods.evidence_mut(sample, allele.evidence_index);
+        read.alignment_start = start;
+        read.cigar = cigar;
+        if allele.is_informative() {
+            read.tags.insert(
+                Tag::new(HAPLOTYPE_TAG),
+                TagValue::Int(i64::from(haplotype.java_hash_code())),
+            );
+        }
     }
     Ok(())
 }
 
 /// `createReadAlignedToRef(originalRead, haplotype, refHaplotype, referenceStart, isInformative,
-/// aligner, readToHaplotypeSWParameters)`.
-pub fn create_read_aligned_to_ref(
+/// aligner, readToHaplotypeSWParameters)`: the start and the CIGAR the read takes, or `None` for a
+/// read that cannot be aligned, which keeps its own.
+fn align_to_ref(
     original: &BamRecord,
     haplotype: &Haplotype,
-    ref_haplotype: &Haplotype,
+    ref_bases: &[u8],
     reference_start: i32,
-    is_informative: bool,
     aligner: &dyn SmithWatermanAligner,
     parameters: &SwParameters,
-) -> Result<BamRecord, RealignmentError> {
+) -> Result<Option<(i32, Cigar)>, RealignmentError> {
     if reference_start < 1 {
         return Err(RealignmentError::Illegal(format!(
             "reference start much be >= 1 but got {reference_start}"
@@ -128,7 +135,7 @@ pub fn create_read_aligned_to_ref(
         .cigar()
         .ok_or_else(|| RealignmentError::Illegal("haplotype without a cigar".to_string()))?;
     let minus_soft_clips =
-        hard_clip_soft_clipped_bases(original, None, 0).map_err(RealignmentError::Clip)?;
+        hard_clip_soft_clipped_bases_cow(original, None, 0).map_err(RealignmentError::Clip)?;
     let soft_clipped_bases = original.read_bases.len() - minus_soft_clips.read_bases.len();
     let alignment = aligner.align(
         &haplotype.bases(),
@@ -137,17 +144,9 @@ pub fn create_read_aligned_to_ref(
         SwOverhangStrategy::SoftClip,
     )?;
     if alignment.alignment_offset == -1 {
-        // A read that cannot be aligned keeps its original alignment.
-        return Ok(original.clone());
+        return Ok(None);
     }
     let sw_cigar = build(alignment.cigar.elements.iter().copied())?;
-    let mut copied = original.clone();
-    if is_informative {
-        copied.tags.insert(
-            Tag::new(HAPLOTYPE_TAG),
-            TagValue::Int(i64::from(haplotype.java_hash_code())),
-        );
-    }
     // `getConsolidatedPaddedCigar(1000)`.
     let padded_haplotype_cigar = build(haplotype_cigar.elements.iter().copied().chain(
         std::iter::once(CigarElement {
@@ -168,24 +167,22 @@ pub fn create_read_aligned_to_ref(
     let read_to_ref = apply_cigar_to_cigar(&sw_cigar, &haplotype_to_ref)?;
     let left_aligned = left_align_indels(
         &read_to_ref,
-        &ref_haplotype.bases(),
+        ref_bases,
         &minus_soft_clips.read_bases,
         read_start_on_ref_haplotype,
     )?;
-    copied.alignment_start =
-        read_start_on_reference + left_aligned.leading_deletion_bases_removed as i32;
+    let new_start = read_start_on_reference + left_aligned.leading_deletion_bases_removed as i32;
     let new_cigar =
         append_clipped_elements_from_cigar_to_cigar(&left_aligned.cigar, &original.cigar);
-    copied.cigar = new_cigar;
-    if left_aligned.cigar.read_length() as usize + soft_clipped_bases != copied.read_bases.len() {
+    if left_aligned.cigar.read_length() as usize + soft_clipped_bases != original.read_bases.len() {
         return Err(RealignmentError::Illegal(format!(
             "Cigar {} with read length {} != read length {}",
             left_aligned.cigar.to_text(),
             left_aligned.cigar.read_length(),
-            copied.read_bases.len()
+            original.read_bases.len()
         )));
     }
-    Ok(copied)
+    Ok(Some((new_start, new_cigar)))
 }
 
 /// `readStartOnReferenceHaplotype(haplotypeVsRefCigar, readStartOnHaplotype)`.

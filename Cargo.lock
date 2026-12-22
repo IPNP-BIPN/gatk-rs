@@ -1316,6 +1316,7 @@ dependencies = [
  "jmath",
  "metal",
  "noodles-bgzf",
+ "smallvec",
 ]
 
 [[package]]

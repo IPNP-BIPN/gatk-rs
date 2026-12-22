@@ -29,6 +29,8 @@ use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 
 use crate::alignment_utils::AlignmentError;
 
+mod banded;
+
 /// `SWParameters`: the four weights of an alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SwParameters {
@@ -121,8 +123,30 @@ pub fn last_index_of(reference: &[u8], query: &[u8]) -> Option<usize> {
         .find(|&r| reference[r..r + query.len()] == *query)
 }
 
+/// Where the alternate occurs exactly in the reference, which skips the matrix. Only valid for the
+/// two strategies that do not account for overhangs as indels.
+fn exact_offset(reference: &[u8], alternate: &[u8], strategy: SwOverhangStrategy) -> Option<usize> {
+    match strategy {
+        SwOverhangStrategy::SoftClip | SwOverhangStrategy::Ignore => {
+            last_index_of(reference, alternate)
+        }
+        SwOverhangStrategy::Indel | SwOverhangStrategy::LeadingIndel => None,
+    }
+}
+
+fn exact_alignment(alternate: &[u8], offset: usize) -> SwAlignment {
+    SwAlignment {
+        cigar: Cigar::new(vec![CigarElement {
+            length: alternate.len() as u32,
+            op: Op::M,
+        }]),
+        alignment_offset: offset as i32,
+    }
+}
+
 impl SmithWatermanAligner for SmithWatermanJavaAligner {
-    /// fgkl's kernel, which gives this port's answer on every input measured
+    /// The diagonals the best alignment can lie on where they are few, else fgkl's kernel over the
+    /// whole matrix, which gives this port's answer on every input measured
     /// (docs/fgkl-and-lorikeet.md); [`SmithWatermanJavaAligner::port_align`] is the transcription.
     fn align(
         &self,
@@ -135,6 +159,21 @@ impl SmithWatermanAligner for SmithWatermanJavaAligner {
             // fgkl's aligner keeps its scratch rows between calls, so one per thread.
             static ALIGNER: std::cell::RefCell<fgkl_smithwaterman::Aligner> =
                 std::cell::RefCell::new(fgkl_smithwaterman::Aligner::new());
+            static BANDED: std::cell::RefCell<banded::Workspace> = std::cell::RefCell::default();
+        }
+        if reference.is_empty() || alternate.is_empty() {
+            return Err(AlignmentError::EmptySequence);
+        }
+        if let Some(offset) = exact_offset(reference, alternate, strategy) {
+            return Ok(exact_alignment(alternate, offset));
+        }
+        let banded = BANDED.with(|workspace| {
+            workspace
+                .borrow_mut()
+                .align(reference, alternate, parameters, strategy)
+        });
+        if let Some(alignment) = banded {
+            return Ok(alignment);
         }
         let parameters = fgkl_smithwaterman::SwParameters::new(
             parameters.match_value,
@@ -192,21 +231,8 @@ impl SmithWatermanJavaAligner {
             return Err(AlignmentError::EmptySequence);
         }
 
-        // Skip the matrix when the alternate occurs exactly in the reference. Only valid for the
-        // two strategies that do not account for overhangs as indels.
-        if matches!(
-            strategy,
-            SwOverhangStrategy::SoftClip | SwOverhangStrategy::Ignore
-        ) {
-            if let Some(index) = last_index_of(reference, alternate) {
-                return Ok(SwAlignment {
-                    cigar: Cigar::new(vec![CigarElement {
-                        length: alternate.len() as u32,
-                        op: Op::M,
-                    }]),
-                    alignment_offset: index as i32,
-                });
-            }
+        if let Some(offset) = exact_offset(reference, alternate, strategy) {
+            return Ok(exact_alignment(alternate, offset));
         }
 
         let n = reference.len() + 1;
@@ -381,6 +407,20 @@ fn calculate_cigar(
         }
     }
 
+    let back = |p1: i32, p2: i32| btrack[p1 as usize][p2 as usize];
+    walk_back(back, p1, p2, segment_length, strategy)
+}
+
+/// The rest of `calculateCigar`: the walk back from the best cell `(p1, p2)`, which
+/// `segment_length` bases of the alternate follow. `btrack` answers a cell's step: 0 for the
+/// diagonal, the length of a deletion, or minus the length of an insertion.
+fn walk_back(
+    btrack: impl Fn(i32, i32) -> i32,
+    mut p1: i32,
+    mut p2: i32,
+    mut segment_length: i32,
+    strategy: SwOverhangStrategy,
+) -> SwAlignment {
     let mut lce: Vec<CigarElement> = Vec::with_capacity(5);
     if segment_length > 0 && strategy == SwOverhangStrategy::SoftClip {
         lce.push(make_element(State::Clip, segment_length));
@@ -390,7 +430,7 @@ fn calculate_cigar(
     // Insertions and deletions are placed in the alternate, so the states are named for it.
     let mut state = State::Match;
     loop {
-        let btr = btrack[p1 as usize][p2 as usize];
+        let btr = btrack(p1, p2);
         let mut step_length = 1;
         let new_state = if btr > 0 {
             step_length = btr;
@@ -517,6 +557,78 @@ mod tests {
             ),
             (0, "5I16M".to_string())
         );
+    }
+
+    /// Haplotypes a few variants away from their reference, repeats among them, and pairs with
+    /// nothing in common: the band gives the whole matrix's alignment for all four strategies.
+    #[test]
+    fn a_band_gives_the_whole_matrix_alignment() {
+        let mut random = crate::java_random::JavaRandom::new(11);
+        let mut draw = move |bound: usize| random.next_int_bound(bound as i32) as usize;
+        let mut in_band = 0;
+        for case in 0..300 {
+            let bases = if case % 3 == 0 { 2 } else { 4 };
+            let mut reference: Vec<u8> =
+                (0..60 + draw(260)).map(|_| b"ACGT"[draw(bases)]).collect();
+            if case % 4 == 0 {
+                let unit = 1 + draw(6);
+                let start = draw(40);
+                for i in start + unit..start + unit + draw(30).min(reference.len() - 46) {
+                    reference[i] = reference[i - unit];
+                }
+            }
+            let mut alternate = reference.clone();
+            for _ in 0..draw(7) {
+                let at = draw(alternate.len() - 20);
+                match draw(4) {
+                    0 => drop(alternate.drain(at..at + 1 + draw(12))),
+                    1 => {
+                        let copied = alternate[at..at + 1 + draw(12)].to_vec();
+                        alternate.splice(at..at, copied);
+                    }
+                    2 => alternate.splice(at..at, vec![b'A'; draw(9)]).for_each(drop),
+                    _ => alternate[at] = b"ACGT"[draw(4)],
+                }
+            }
+            if case % 10 == 9 {
+                alternate = (0..60 + draw(260)).map(|_| b"ACGT"[draw(4)]).collect();
+            }
+            if case % 2 == 0 {
+                reference = [b"NNNNNNNNNN", &reference[..], b"NNNNNNNNNN"].concat();
+                alternate = [b"NNNNNNNNNN", &alternate[..], b"NNNNNNNNNN"].concat();
+            }
+            for parameters in [
+                NEW_SW_PARAMETERS,
+                STANDARD_NGS,
+                ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS,
+                ORIGINAL_DEFAULT,
+            ] {
+                for strategy in [
+                    SwOverhangStrategy::SoftClip,
+                    SwOverhangStrategy::Indel,
+                    SwOverhangStrategy::LeadingIndel,
+                    SwOverhangStrategy::Ignore,
+                ] {
+                    if exact_offset(&reference, &alternate, strategy).is_some() {
+                        continue;
+                    }
+                    let banded = banded::Workspace::default().align(
+                        &reference,
+                        &alternate,
+                        &parameters,
+                        strategy,
+                    );
+                    if let Some(banded) = banded {
+                        in_band += 1;
+                        let whole = SmithWatermanJavaAligner
+                            .port_align(&reference, &alternate, &parameters, strategy)
+                            .expect("an alignment");
+                        assert_eq!(banded, whole, "case {case} {parameters:?} {strategy:?}");
+                    }
+                }
+            }
+        }
+        assert!(in_band > 1_000, "{in_band} alignments in a band");
     }
 
     #[test]
