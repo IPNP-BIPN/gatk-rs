@@ -1376,6 +1376,7 @@ dependencies = [
  "hdf5-pure",
  "htsjdk-bam",
  "htsjdk-bgzf",
+ "htsjdk-cram",
  "htsjdk-metrics",
  "htsjdk-tribble",
  "htsjdk-vcf",

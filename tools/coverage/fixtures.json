@@ -2274,15 +2274,22 @@
     },
     "PrintFileDiagnostics": {
       "$why": [
-        "The analyzer is chosen by the EXTENSION and nothing else, so the three values are the",
-        "three answers: reads.bai is a real index and the only branch this port carries,",
-        "reads.vcf is a name no analyzer claims, and plain.tbi is claimed by no analyzer either",
-        "-- the `.cram` and `.crai` branches read a container structure the port refuses in its",
-        "own words, so they are not in the array."
+        "The analyzer is chosen by the EXTENSION and nothing else: reads.bai, diagnostics.crai and",
+        "two CRAMs, one of a slice to a container and one of two, reach the three analyzers, and",
+        "reads.vcf is a name none claims. The count limit is a number of CRAM containers; 0 prints",
+        "the file header and empty totals, and 1000 is the default."
       ],
       "--input": [
         "/work/fixtures/reads.bai",
+        "/work/fixtures/diagnostics.crai",
+        "/work/fixtures/multislice.cram",
+        "/work/fixtures/split.cram",
         "/work/fixtures/reads.vcf"
+      ],
+      "--count-limit": [
+        "0",
+        "2",
+        "1000"
       ],
       "--output": [
         "/work/out/diagnostics.txt",

@@ -2305,6 +2305,12 @@ public class MakeFixtures {
                 writer.close();
             }
         }
+        // Not beside its CRAM's name, where every tool that opens the CRAM would pick it up.
+        try (final htsjdk.samtools.seekablestream.SeekableStream cram =
+                     new htsjdk.samtools.seekablestream.SeekablePathStream(dir.resolve("multislice.cram"));
+             final OutputStream crai = Files.newOutputStream(dir.resolve("diagnostics.crai"))) {
+            htsjdk.samtools.CRAMCRAIIndexer.writeIndex(cram, crai);
+        }
     }
 
     static void twoGroups(final Path bam) {

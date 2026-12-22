@@ -13566,7 +13566,7 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
         version: format!("{}.{}", walk.definition.major, walk.definition.minor),
-        id_base64: base64_standard(&walk.definition.id),
+        id_base64: gatk_tools::htsget_reader::java_base64_encode(&walk.definition.id),
     };
     let analysis = match detector::analyse_with(&metas, verbose, &mut stats) {
         Ok(analysis) => analysis,
@@ -13602,28 +13602,6 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
     }
     print!("{}", report.stdout);
     Ok(Some(report.code.to_string()))
-}
-
-/// `Base64.getEncoder().encodeToString`: the standard alphabet, padded.
-fn base64_standard(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            if i <= chunk.len() {
-                out.push(ALPHABET[((n >> shift) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// `FastaAlternateReferenceMaker.apply`, which is the maker's with a VCF applied at every locus.
@@ -16231,47 +16209,65 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
 
 /// `PrintFileDiagnostics`, which chooses an analyzer by the input's EXTENSION and nothing else.
 ///
-/// `.bai` is the only branch this port carries, and it is the textual index htsjdk writes; `.cram`
-/// and `.crai` are the reference's other two. A name no analyzer claims is a `RuntimeException`
-/// quoting the argument, and a `.bai` that does not read is htsjdk's `SAMException`, so the two
-/// refusals exit at three and print their classes.
+/// A name no analyzer claims is a `RuntimeException` quoting the argument, and a `.bai` that does
+/// not read is htsjdk's `SAMException`, so the two refusals exit at three and print their classes.
+/// The CRAM and CRAI analyzers open the output before the input, and leave in it what they had
+/// written when they refuse.
 pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
+    use gatk_tools::print_file_diagnostics::{
+        analyzer_for, bai_report, crai_report, cram_report, Analyzer, DiagnosticsError,
+    };
+    let refused = |error: DiagnosticsError| Thrown {
+        failure: Failure::Other,
+        exception: error.java_class(),
+        message: error.message(),
+    };
+
     let input = argument(parser, "input").ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
     })?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    let unwritten = |error: std::io::Error| {
+        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+    };
     // `HTSAnalyzerFactory.getFileAnalyzer` prints the input as given before it chooses anything.
     println!("{input}");
-    let analyzer = gatk_tools::print_file_diagnostics::analyzer_for(&input)
-        .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
-    let bytes = std::fs::read(&input)
-        .map_err(|error| Thrown::user(format!("Couldn't read {input}: {error}")))?;
+    let analyzer = analyzer_for(&input).map_err(refused)?;
+    if analyzer == Analyzer::Bai {
+        let bytes = std::fs::read(&input)
+            .map_err(|error| Thrown::user(format!("Couldn't read {input}: {error}")))?;
+        let report = bai_report(&bytes).map_err(refused)?;
+        std::fs::write(&output, report).map_err(unwritten)?;
+        // `BAIAnalyzer.doAnalysis` prints where it wrote, `analyze` then emits an empty line, and
+        // `doWork` returns 0, which `handleResult` prints.
+        println!("\nOutput written to {output}\n");
+        println!();
+        return Ok(Some("0".to_string()));
+    }
+
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&output).map_err(unwritten)?);
+    let file = std::io::BufReader::new(std::fs::File::open(&input).map_err(|error| {
+        Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    format!("java.nio.file.NoSuchFileException: {input}")
+                }
+                _ => format!("{input}: {error}"),
+            },
+        )
+    })?);
     let report = match analyzer {
-        gatk_tools::print_file_diagnostics::Analyzer::Bai => {
-            gatk_tools::print_file_diagnostics::bai_report(&bytes)
-                .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?
-        }
-        // The CRAM analyzers read a container structure this port does not carry. A row that asks
-        // for one says so rather than answering with a report that is not the reference's.
-        other => {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "The {other:?} analyzer is a GATK feature that this port does not carry yet. \
-                     This message is the port's own and not GATK's."
-                ),
-            ))
+        Analyzer::Crai => crai_report(file, &mut out),
+        _ => {
+            let limit = scalar(parser, "count-limit").and_then(|text| text.parse().ok());
+            cram_report(&input, file, limit.unwrap_or(1000), &mut out)
         }
     };
-    std::fs::write(&output, report).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })?;
-    // `BAIAnalyzer.doAnalysis` prints where it wrote, `analyze` then emits an empty line, and
-    // `doWork` returns 0, which `handleResult` prints.
-    println!("\nOutput written to {output}\n");
-    println!();
+    std::io::Write::flush(&mut out).map_err(unwritten)?;
+    report.map_err(refused)?;
     Ok(Some("0".to_string()))
 }
 
