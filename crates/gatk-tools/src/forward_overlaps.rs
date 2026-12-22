@@ -115,11 +115,10 @@ impl<T, E, I: Iterator<Item = Result<Feature<T>, E>>> ForwardOverlaps<T, E, I> {
         Ok(self.window.first().map(|(_, _, payload)| payload))
     }
 
-    /// The rest of the side file read through, so a refusal past the last locus still stops it.
-    pub fn finish(mut self) -> Result<(), E> {
-        for item in self.input.by_ref() {
-            item?;
-        }
+    /// The rest of the side file read through, so a refusal past the last locus still stops it, and
+    /// so does a record of a contig the loci had already passed.
+    pub fn finish(mut self) -> Result<(), Stop<E>> {
+        while self.pull()?.is_some() {}
         Ok(())
     }
 }
@@ -192,6 +191,14 @@ mod tests {
 
         let refused = vec![Ok(("c1".to_string(), 1, 1, 0)), Err("bad")];
         let cursor = ForwardOverlaps::new(["c1"], refused.into_iter());
-        assert_eq!(cursor.finish(), Err("bad"));
+        assert!(matches!(cursor.finish(), Err(Stop::Input("bad"))));
+
+        // The side file's `c1` comes after the loci on it.
+        let back = [("c2", 1), ("c2", 9), ("c1", 1)];
+        let back = back.map(|(contig, at)| (contig.to_string(), at, at, 0));
+        let mut cursor = ForwardOverlaps::new(["c1", "c2"], back.into_iter().map(Ok::<_, ()>));
+        assert!(cursor.first("c1", 1).unwrap().is_none());
+        assert!(cursor.first("c2", 1).unwrap().is_some());
+        assert!(matches!(cursor.finish(), Err(Stop::Disorder)));
     }
 }

@@ -536,16 +536,13 @@ pub fn write_per_locus_row(
     let _ = write!(out, "{}:{}{separator}{total}", locus.contig, locus.position);
     for width in widths {
         out.push(separator);
-        // `DOUBLE_FORMAT_2PLACES`, HALF_UP.
+        // `DOUBLE_FORMAT_2PLACES`.
         if *width == 0 {
             out.push_str("0.00");
         } else if total % *width as i32 == 0 {
             let _ = write!(out, "{}.00", total / *width as i32);
         } else {
-            out.push_str(&gatk_engine::java_format::format_decimals(
-                f64::from(total) / *width as f64,
-                2,
-            ));
+            out.push_str(&decimal(f64::from(total) / *width as f64, 2));
         }
     }
     for (index, depth) in locus.depths.iter().enumerate() {
@@ -851,9 +848,12 @@ pub fn is_regular_base(base: u8) -> bool {
     )
 }
 
-/// `DecimalFormat("0.00")` and `("0.0")`: HALF_EVEN on the shortest decimal form.
+/// `DecimalFormat("0.00")` and `("0.0")` set to HALF_UP. Both languages round the exact value; only
+/// a tie differs, which Rust takes to the even digit.
 fn decimal(value: f64, places: usize) -> String {
-    crate::analyze_saturation_mutagenesis_engine::decimal_format(value, places)
+    let tie = value * f64::from(2 << places) % 2.0 == 1.0;
+    let value = if tie { value.next_up() } else { value };
+    format!("{value:.places$}")
 }
 
 /// `DepthOfCoverageStats.updateLocusCounts` over one partition's depths at one locus. Row `n - 1`
@@ -1178,4 +1178,18 @@ pub fn read_refseq(text: &str) -> Result<Vec<Span>, String> {
         });
     }
     Ok(genes)
+}
+
+#[cfg(test)]
+mod tests {
+    /// GATK 4.7.0.0's formatter: a tie goes up, and 1.005, whose double is below it, does not.
+    #[test]
+    fn a_tie_is_rounded_up_and_nothing_else_is() {
+        assert_eq!(super::decimal(95.25, 1), "95.3");
+        assert_eq!(super::decimal(0.125, 2), "0.13");
+        assert_eq!(super::decimal(0.375, 2), "0.38");
+        assert_eq!(super::decimal(201.0 / 200.0, 2), "1.00");
+        assert_eq!(super::decimal(99.95, 1), "100.0");
+        assert_eq!(super::decimal(f64::NAN, 1), "NaN");
+    }
 }

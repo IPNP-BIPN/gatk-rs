@@ -1850,34 +1850,55 @@ fn vcf_dictionary(text: &str) -> SamHeader {
     header
 }
 
-/// Whether the input supports random access, which is what `-L` needs before any record is read.
-///
-/// `FeatureDataSource` asks the codec for an index beside the file: `.idx` for a plain feature
-/// file and `.tbi` for a block compressed one, both APPENDED to the whole name rather than
-/// replacing anything. That is `Tribble.indexPath` and `Tribble.tabixIndexPath`, and it is not
-/// `SamFiles.findIndex`'s rule: a feature file's index is never named by replacing its extension.
-/// `IndexUtils.createSequenceDictionaryFromFeatureIndex`: the Tribble index's contig names, each
-/// at `UNKNOWN_SEQUENCE_LENGTH`, which is zero. `None` without an index or with an empty one.
-fn index_dictionary(path: &str) -> Option<SamHeader> {
+/// The contigs the index of the feature file at `path` lists, which is the order the file has them
+/// in. `None` without an index that says.
+fn indexed_contigs(path: &str) -> Option<Vec<String>> {
     let index = index_feature_file::default_output(path);
-    if !index.ends_with(".idx") {
-        return None;
+    if index.ends_with(".tbi") {
+        return genomicsdb_import_runner::tabix_contigs(&index);
     }
     let bytes = std::fs::read(&index).ok()?;
     let parsed = htsjdk_tribble::index::TribbleIndex::read(&bytes).ok()?;
     let names = parsed.sequence_names();
+    Some(names.into_iter().map(str::to_string).collect())
+}
+
+/// Whether the feature file at `path` has the contigs a traversal takes in the traversal's
+/// `order`, without which reading it forward beside the traversal passes over some for good.
+fn follows<'a>(path: &str, order: impl Iterator<Item = &'a str>) -> bool {
+    let ranks: std::collections::HashMap<&str, usize> =
+        order.enumerate().map(|(rank, name)| (name, rank)).collect();
+    indexed_contigs(path).is_some_and(|contigs| {
+        let ranked = contigs.iter().filter_map(|name| ranks.get(name.as_str()));
+        ranked.is_sorted()
+    })
+}
+
+/// `IndexUtils.createSequenceDictionaryFromFeatureIndex`: the Tribble index's contig names, each
+/// at `UNKNOWN_SEQUENCE_LENGTH`, which is zero. `None` without an index or with an empty one.
+fn index_dictionary(path: &str) -> Option<SamHeader> {
+    if !index_feature_file::default_output(path).ends_with(".idx") {
+        return None;
+    }
+    let names = indexed_contigs(path)?;
     if names.is_empty() {
         return None;
     }
     Some(SamHeader {
         sequences: names
             .into_iter()
-            .map(|name| htsjdk_bam::header::SequenceRecord::new(name, 0))
+            .map(|name| htsjdk_bam::header::SequenceRecord::new(&name, 0))
             .collect(),
         ..SamHeader::default()
     })
 }
 
+/// Whether the input supports random access, which is what `-L` needs before any record is read.
+///
+/// `FeatureDataSource` asks the codec for an index beside the file: `.idx` for a plain feature
+/// file and `.tbi` for a block compressed one, both APPENDED to the whole name rather than
+/// replacing anything. That is `Tribble.indexPath` and `Tribble.tabixIndexPath`, and it is not
+/// `SamFiles.findIndex`'s rule: a feature file's index is never named by replacing its extension.
 fn has_feature_index(path: &str) -> bool {
     // `isQueryableByInterval`: a GenomicsDB workspace is queried without an index.
     genomicsdb_query_runner::genomicsdb_path(path).is_some()
@@ -5206,7 +5227,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
 
     let resolved = resolve_read_filters(parser, "AnnotateVcfWithBamDepth")?;
     // The reads were read whole before the VCF was parsed, so a refusal of theirs comes first.
-    let mut file = match htsjdk_vcf::reader::read_vcf(&text) {
+    let file = match htsjdk_vcf::reader::read_vcf(&text) {
         Ok(file) => file,
         Err(failure) => {
             each_input_read(parser, &resolved, |_, _| {})?;
@@ -5293,45 +5314,26 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
         writer.finish(parser)?;
         return Ok(None);
     }
-    let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
-    let inside: Vec<bool> = file
-        .records
-        .iter()
-        .map(|record| {
-            spans.is_none_or(|spans| {
-                spans.iter().any(|interval| {
-                    interval.contig == record.contig
-                        && record.stop as i32 >= interval.start
-                        && record.start as i32 <= interval.end
-                })
-            })
-        })
-        .collect();
+    let records = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     // Each read counted at the sites it can contain, a read at a time: a site it contains starts
     // inside it, and `counts_towards_depth` decides as it did over every read.
-    let mut depths = vec![0i32; file.records.len()];
-    {
-        let records = &file.records;
-        let sites = gatk_tools::site_index::SiteIndex::new(
-            records
-                .iter()
-                .enumerate()
-                .filter(|&(index, _)| inside[index])
-                .map(|(index, record)| (record.contig.as_str(), record.start as i32, index)),
-        );
-        each_input_read(parser, &resolved, |contig, read| {
-            let read = counted(contig, read);
-            for index in sites.starting_in(contig, read.start, read.end) {
-                if depth::counts_towards_depth(&read, &records[index]) {
-                    depths[index] += 1;
-                }
+    let mut depths = vec![0i32; records.len()];
+    let sites = gatk_tools::site_index::SiteIndex::new(
+        records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| (record.contig.as_str(), record.start as i32, index)),
+    );
+    each_input_read(parser, &resolved, |contig, read| {
+        let read = counted(contig, read);
+        for index in sites.starting_in(contig, read.start, read.end) {
+            if depth::counts_towards_depth(&read, records[index]) {
+                depths[index] += 1;
             }
-        })?;
-    }
-    for (index, record) in std::mem::take(&mut file.records).into_iter().enumerate() {
-        if inside[index] {
-            write(depth::annotate(record, depths[index]))?;
         }
+    })?;
+    for (record, depth) in records.into_iter().zip(depths) {
+        write(depth::annotate(record.clone(), depth))?;
     }
     writer.finish(parser)?;
     Ok(None)
@@ -5482,7 +5484,7 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
         message: Some(error.message()),
     })?;
 
-    let dictionary: Vec<String> = eval_input
+    let dictionary: Vec<String> = truth_input
         .file
         .header
         .lines
@@ -5499,26 +5501,14 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
     // `-L` bounds the traversal, so a record outside the window is not walked at all and its
     // difference never reaches the mean. Measured on eight rows of this tool's array, where every
     // window gave the reference a different mean and the port the same one.
-    let intervals = interval_arguments(parser, &vcf_dictionary(&eval_input.text))?
+    let intervals = interval_arguments(parser, &vcf_dictionary(&truth_input.text))?
         .map(|parameters| parameters.intervals);
-    let inside = |record: &htsjdk_vcf::variant::VariantContext| -> bool {
-        match &intervals {
-            None => true,
-            Some(list) => list.iter().any(|interval| {
-                interval.contig == record.contig
-                    && record.stop as i32 >= interval.start
-                    && record.start as i32 <= interval.end
-            }),
-        }
-    };
     // `makeTruthVariantFilter` and `makeEvalVariantFilter`, the same on both sides here.
     let kept = |record: &htsjdk_vcf::variant::VariantContext| {
         !record.is_filtered() && !gatk_tools::remove_nearby_indels::is_symbolic_or_sv(record)
     };
     let walked = |record: &Result<htsjdk_vcf::variant::VariantContext, Thrown>| {
-        record
-            .as_ref()
-            .map_or(true, |record| inside(record) && kept(record))
+        record.as_ref().map_or(true, kept)
     };
     let mut totals = concordance::Concordance::default();
     // `areVariantsAtSameLocusConcordant`: the same reference, and eval's alternates hold truth's
@@ -5526,8 +5516,12 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
     // shortcut: a truth record with no alternate is not concordant here, where GATK throws from
     // `getAlternateAllele(0)`; upgrade if a caller ever writes monomorphic truth records.
     gatk_engine::concordance_walker::concordance_stream(
-        truth_input.records(Calls::Skipped).filter(walked),
-        eval_input.records(Calls::Skipped).filter(walked),
+        truth_input
+            .traversed(intervals.as_deref(), Calls::Skipped)?
+            .filter(walked),
+        eval_input
+            .traversed(intervals.as_deref(), Calls::Skipped)?
+            .filter(walked),
         &dictionary,
         |truth, eval| {
             truth.alleles[0] == eval.alleles[0]
@@ -5793,20 +5787,11 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         mask_extension: number_or(parser, "mask-extension", 0),
     };
 
-    let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
-    let kept: Vec<htsjdk_vcf::variant::VariantContext> = file
-        .records
-        .iter()
-        .filter(|record| match spans {
-            None => true,
-            Some(list) => list.iter().any(|interval| {
-                interval.contig == record.contig
-                    && record.stop as i32 >= interval.start
-                    && record.start as i32 <= interval.end
-            }),
-        })
-        .cloned()
-        .collect();
+    let kept: Vec<htsjdk_vcf::variant::VariantContext> =
+        variants_in_traversal(&file.records, intervals.as_deref(), &input)?
+            .into_iter()
+            .cloned()
+            .collect();
 
     // `FeatureDataSource` asks the mask for its index at the FIRST query, so a traversal that
     // reaches no record never asks. The refusal below is conditioned on that.
@@ -7623,12 +7608,11 @@ fn driving_records<'a>(
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Result<crate::vcf_stream::Records<'a>, Thrown> {
     let spans = gatk_engine::variant_source::intervals_for_traversal(intervals);
-    if spans.is_some() && !has_feature_index(path) {
+    if spans.is_some_and(|spans| !follows(path, spans.iter().map(|span| span.contig.as_str()))) {
         return Err(streamed_run_restart());
     }
     let (_, mut reader) = open_feature_stream(path)?;
     let (_, lines) = reader.read_header().map_err(|_| streamed_run_restart())?;
-    // The intervals are in the file's order, or `within` or the traversal asks for the whole run.
     if let Some(seeked) = spans.and_then(|spans| spans.first()).and_then(|first| {
         let index = format!("{path}.tbi");
         genomicsdb_import_runner::seek_to(path, &index, &first.contig, first.start)
@@ -7686,6 +7670,7 @@ struct VcfInput {
     text: String,
     file: htsjdk_vcf::reader::VcfFile,
     rest: Option<(crate::vcf_stream::LineReader, usize)>,
+    path: String,
 }
 
 impl VcfInput {
@@ -7701,6 +7686,7 @@ impl VcfInput {
             text,
             file,
             rest: Some((reader, lines)),
+            path: path.to_string(),
         })
     }
 
@@ -7718,6 +7704,7 @@ impl VcfInput {
             text,
             file,
             rest: None,
+            path: path.to_string(),
         })
     }
 
@@ -7737,11 +7724,34 @@ impl VcfInput {
         }
     }
 
+    /// The records a traversal over `intervals` takes, in its order.
+    fn traversed(
+        &mut self,
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+        calls: Calls,
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<htsjdk_vcf::variant::VariantContext, Thrown>> + '_>,
+        Thrown,
+    > {
+        if gatk_engine::variant_source::intervals_for_traversal(intervals).is_none() {
+            return Ok(self.records(calls));
+        }
+        if self.rest.take().is_some() {
+            let records = driven(&self.path, &self.file, intervals, calls)?;
+            return Ok(Box::new(
+                records.map(|record| record.map(std::borrow::Cow::into_owned)),
+            ));
+        }
+        let records = variants_in_traversal(&self.file.records, intervals, &self.path)?;
+        Ok(Box::new(records.into_iter().cloned().map(Ok)))
+    }
+
     /// The records `ReferenceBlockConcordance` walks: both its filters keep a first genotype that
     /// is hom-ref.
     fn reference_blocks(
         &mut self,
-    ) -> Box<dyn Iterator<Item = Result<ReferenceBlock, Thrown>> + '_> {
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    ) -> Result<Box<dyn Iterator<Item = Result<ReferenceBlock, Thrown>> + '_>, Thrown> {
         let mut contig: Rc<str> = "".into();
         let mut named = move |name: &str| {
             if *contig != *name {
@@ -7750,17 +7760,20 @@ impl VcfInput {
             contig.clone()
         };
         let Some((reader, lines)) = self.rest.take() else {
-            return Box::new(self.records(Calls::Read).filter_map(move |record| {
+            let records = self.traversed(intervals, Calls::Read)?;
+            return Ok(Box::new(records.filter_map(move |record| {
                 record
                     .map(|record| reference_block(&record, named(&record.contig)))
                     .transpose()
-            }));
+            })));
         };
-        let mut records = crate::vcf_stream::Records::new(
-            crate::vcf_stream::Body::Stream(reader),
-            &self.file,
-            lines,
-        );
+        let mut records =
+            if gatk_engine::variant_source::intervals_for_traversal(intervals).is_some() {
+                driving_records(&self.path, &self.file, intervals)?
+            } else {
+                let body = crate::vcf_stream::Body::Stream(reader);
+                crate::vcf_stream::Records::new(body, &self.file, lines)
+            };
         // Nearly every line of a GVCF is a plain reference block, which decodes to the fields read
         // here when END is an integer.
         let plain = self.file.header.samples.len() == 1
@@ -7769,7 +7782,7 @@ impl VcfInput {
                     key, id, line_type: htsjdk_vcf::header::LineType::Integer, ..
                 } if key == "INFO" && id == "END")
             });
-        Box::new(std::iter::from_fn(move || loop {
+        Ok(Box::new(std::iter::from_fn(move || loop {
             let taken = records.next_with(&mut |line| {
                 (plain
                     && gatk_tools::reference_confidence_merger::is_plain_reference_block(line, 1))
@@ -7786,7 +7799,7 @@ impl VcfInput {
                 }
                 Err(_) => Err(streamed_run_restart()),
             });
-        }))
+        })))
     }
 }
 
@@ -8051,15 +8064,6 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
             });
         }
     }
-    let in_traversal = |contig: &str, start: i32, stop: i32| -> bool {
-        match &intervals {
-            None => true,
-            Some(windows) => windows.iter().any(|window| {
-                window.contig == contig && window.start <= stop && start <= window.end
-            }),
-        }
-    };
-
     let alleles = |record: &htsjdk_vcf::variant::VariantContext| -> (String, Vec<String>) {
         (
             record
@@ -8145,6 +8149,18 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
         .iter()
         .map(|(_, _, header, _)| header.clone())
         .collect();
+    // `makeTruthVariantFilter`, which the base class applies before the iterator sees a record.
+    let truth_records = truth_input
+        .traversed(intervals.as_deref(), Calls::Copied)?
+        .filter(|record| {
+            record.as_ref().map_or(true, |record| {
+                conc::truth_variant_filter(
+                    record.is_filtered(),
+                    gatk_tools::remove_nearby_indels::is_symbolic_or_sv(record),
+                )
+            })
+        });
+    let eval_records = eval_input.traversed(intervals.as_deref(), Calls::Copied)?;
     let mut sinks: Vec<RecordSink> = Vec::new();
     if stream {
         for ((_, path, ..), header) in annotated.iter().zip(&headers) {
@@ -8152,21 +8168,8 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
         }
     }
     let walked = gatk_engine::concordance_walker::concordance_stream(
-        // `makeTruthVariantFilter`, which the base class applies before the iterator sees a record.
-        truth_input.records(Calls::Copied).filter(|record| {
-            record.as_ref().map_or(true, |record| {
-                in_traversal(&record.contig, record.start as i32, record.stop as i32)
-                    && conc::truth_variant_filter(
-                        record.is_filtered(),
-                        gatk_tools::remove_nearby_indels::is_symbolic_or_sv(record),
-                    )
-            })
-        }),
-        eval_input.records(Calls::Copied).filter(|record| {
-            record.as_ref().map_or(true, |record| {
-                in_traversal(&record.contig, record.start as i32, record.stop as i32)
-            })
-        }),
+        truth_records,
+        eval_records,
         &dictionary,
         |truth, eval| {
             let (truth_reference, truth_alternates) = alleles(truth);
@@ -9453,7 +9456,7 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     let mut callsets: Vec<FeatureLookup> = streamed_callsets
         .iter_mut()
         .map(|callset| FeatureLookup::new(callset, &file.header, Calls::Read))
-        .collect();
+        .collect::<Result<_, _>>()?;
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
     let mut write = |mut record: htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
@@ -10929,7 +10932,8 @@ where
     };
     let mut dbsnp = dbsnp
         .as_mut()
-        .map(|input| FeatureLookup::new(input, header, Calls::Skipped));
+        .map(|input| FeatureLookup::new(input, header, Calls::Skipped))
+        .transpose()?;
 
     // `throwOrWarn`: with `--warn-on-errors` the message is logged and the traversal carries on, so
     // every refusal below goes through this and a warning run ends at zero.
@@ -21499,9 +21503,15 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
         ))
     };
     let lookup = |input| FeatureLookup::new(input, &file.header, Calls::Skipped);
-    let mut dbsnp_records = dbsnp_input.as_mut().map(lookup);
-    let mut comp_records: Vec<FeatureLookup> = comp_inputs.iter_mut().map(lookup).collect();
-    let mut resource_records: Vec<FeatureLookup> = resource_inputs.iter_mut().map(lookup).collect();
+    let mut dbsnp_records = dbsnp_input.as_mut().map(lookup).transpose()?;
+    let mut comp_records: Vec<FeatureLookup> = comp_inputs
+        .iter_mut()
+        .map(lookup)
+        .collect::<Result<_, _>>()?;
+    let mut resource_records: Vec<FeatureLookup> = resource_inputs
+        .iter_mut()
+        .map(lookup)
+        .collect::<Result<_, _>>()?;
     let mut window_reads = match (&reads, &filter) {
         (Some((source, indexed)), Some(filter)) => Some((
             gatk_engine::reads::ReadWindow::new(source, filter),
@@ -23130,8 +23140,8 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         families,
         invert_mendelian: flag(parser, "invert-mendelian-violation"),
         mendelian_threshold: fraction(parser, "mendelian-violation-qual-threshold", 0.0),
-        discordance: discordance.as_mut().map(&mut lookup),
-        concordance: concordance.as_mut().map(&mut lookup),
+        discordance: discordance.as_mut().map(&mut lookup).transpose()?,
+        concordance: concordance.as_mut().map(&mut lookup).transpose()?,
     };
     // Whether any expression reads a record: `passesJexlFilters` answers without one otherwise.
     let jexl = !(filter_arguments.select_expressions.is_empty()
@@ -26765,8 +26775,11 @@ impl<'a> FeatureLookup<'a> {
         input: &'a mut VcfInput,
         driving: &'a htsjdk_vcf::header::VcfHeader,
         calls: Calls,
-    ) -> Self {
-        match input.rest.take() {
+    ) -> Result<Self, Thrown> {
+        Ok(match input.rest.take() {
+            Some(_) if !follows(&input.path, contig_names(driving)) => {
+                return Err(streamed_run_restart());
+            }
             Some((reader, lines)) => {
                 let body = crate::vcf_stream::Body::Stream(reader);
                 let records = crate::vcf_stream::Records::new(body, &input.file, lines);
@@ -26775,7 +26788,7 @@ impl<'a> FeatureLookup<'a> {
                 FeatureLookup::Streamed(Box::new(crate::vcf_stream::Window::new(records, contigs)))
             }
             None => FeatureLookup::Whole(OverlapIndex::new(&input.file.records)),
-        }
+        })
     }
 
     /// Before [`Self::overlapping`] and [`Self::starting_at`] are asked about `record`.
@@ -27035,13 +27048,10 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
         .iter_mut()
         .map(|(path, input)| {
             let indexed = has_feature_index(path);
-            (
-                path.as_str(),
-                indexed,
-                FeatureLookup::new(input, &file.header, Calls::Skipped),
-            )
+            let lookup = FeatureLookup::new(input, &file.header, Calls::Skipped)?;
+            Ok((path.as_str(), indexed, lookup))
         })
-        .collect();
+        .collect::<Result<_, Thrown>>()?;
     for record in pass(Calls::Skipped)? {
         let record = record?;
         let record = record.as_ref();
@@ -30879,10 +30889,12 @@ fn reference_block_concordance_run(parser: &Parser, stream: bool) -> Outcome {
         .into_iter()
         .map(|(name, _)| name)
         .collect();
+    let intervals = interval_arguments(parser, &vcf_dictionary(&truth_input.text))?
+        .map(|parameters| parameters.intervals);
     let mut histograms = rbc::Histograms::default();
     gatk_engine::concordance_walker::concordance_stream(
-        truth_input.reference_blocks(),
-        eval_input.reference_blocks(),
+        truth_input.reference_blocks(intervals.as_deref())?,
+        eval_input.reference_blocks(intervals.as_deref())?,
         &dictionary,
         |_, _| true,
         |truth, eval, _| {

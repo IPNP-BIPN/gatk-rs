@@ -994,6 +994,36 @@ fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<S
         .map(|(key, _)| key.to_string())
 }
 
+fn tabix_bytes(index: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    htsjdk_bgzf::read::BgzfReader::new(std::fs::File::open(index).ok()?)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
+/// What a `.tbi` starts with: how many contigs it has, their names in the file's order, and where
+/// their bins begin.
+fn tabix_names(bytes: &[u8]) -> Option<(i32, Vec<&str>, usize)> {
+    let int = |at: usize| Some(i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    if bytes.get(..4)? != b"TBI\x01" {
+        return None;
+    }
+    // Between the count and the names' length: format, col_seq, col_beg, col_end, meta, skip.
+    let bins = 36 + usize::try_from(int(32)?).ok()?;
+    let names = std::str::from_utf8(bytes.get(36..bins)?).ok()?;
+    let names = names.split('\0').filter(|name| !name.is_empty()).collect();
+    Some((int(4)?, names, bins))
+}
+
+/// The contigs the `.tbi` at `index` lists, in the file's order.
+pub(crate) fn tabix_contigs(index: &str) -> Option<Vec<String>> {
+    let bytes = tabix_bytes(index)?;
+    let (_, names, _) = tabix_names(&bytes)?;
+    Some(names.into_iter().map(str::to_string).collect())
+}
+
 /// A reader of `path` from the first record tabix's linear index at `index` says can overlap
 /// `contig:start`; `None` when there is no index or it does not say, and the read starts at the
 /// header. The records before the interval that it still reads are filtered as any others.
@@ -1008,29 +1038,14 @@ pub(crate) fn seek_to(
     start: i32,
 ) -> Option<crate::vcf_stream::LineReader> {
     use std::io::{Read, Seek};
-    let mut bytes = Vec::new();
-    htsjdk_bgzf::read::BgzfReader::new(std::fs::File::open(index).ok()?)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let mut at = 0usize;
+    let bytes = tabix_bytes(index)?;
+    let (references, names, mut at) = tabix_names(&bytes)?;
     let mut take = |n: usize| -> Option<&[u8]> {
         let slice = bytes.get(at..at + n)?;
         at += n;
         Some(slice)
     };
     let int = |slice: &[u8]| i32::from_le_bytes(slice.try_into().expect("four bytes"));
-    if take(4)? != b"TBI\x01" {
-        return None;
-    }
-    let references = int(take(4)?);
-    // format, col_seq, col_beg, col_end, meta, skip
-    take(24)?;
-    let names_length = usize::try_from(int(take(4)?)).ok()?;
-    let names: Vec<&str> = std::str::from_utf8(take(names_length)?)
-        .ok()?
-        .split('\0')
-        .filter(|name| !name.is_empty())
-        .collect();
     let wanted = names.iter().position(|name| *name == contig)?;
     let names = names.len();
     if usize::try_from(references).ok()? != names {
