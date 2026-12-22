@@ -5,7 +5,7 @@
  * re-genotyped from its likelihoods against a calling threshold, and <NON_REF> is removed from the
  * alleles that survive.
  *
- * Nine behaviours this is built to catch.
+ * Ten behaviours this is built to catch.
  *
  *   - A REFERENCE BLOCK IS NEVER WRITTEN: the output is a VCF and not a GVCF;
  *   - <NON_REF> IS REMOVED FROM THE ALTERNATES of every site that is written;
@@ -21,12 +21,16 @@
  *   - THE SITE ANNOTATIONS ARE COMPUTED FROM THE CALLED GENOTYPES, so AC, AN and AF describe the
  *     output;
  *   - --keep-combined-raw-annotations RETAINS THE RAW FIELDS beside the finalised ones;
+ *   - EVERY ANNOTATION -A TAKES IS COMPUTED WITH NO READS: those that need some write nothing, two
+ *     throw, and the others read the record, the pedigree or ten reference bases on either side;
  *   - AND --sample-ploidy CHANGES NOTHING when the likelihood arrays are diploid, which is the
  *     control that says the ploidy is read off the data rather than off the argument.
  *
  * Output:
  *
  *     vcf\tinput=<the gvcf, escaped>
+ *     ped\ttrio=<the pedigree, escaped>
+ *     args\t<label>=<the arguments of a run over the trio, separated by spaces>
  *     out\t<label>=<the whole output vcf without its header, escaped>
  *     error\t<label>\t<exception class>:<message>
  *
@@ -122,6 +126,77 @@ public class GenotypeGVCFsDump {
                 List.of("--keep-combined-raw-annotations", "true"));
         // A ploidy the genotyper is told to assume, which does not match the likelihood arrays.
         run(dir, "ploidy-one", inputPath, fasta, List.of("--sample-ploidy", "1"));
+
+        annotations(dir, fasta);
+    }
+
+    /** A trio's record, over the reference's repeated ACGT. */
+    static String trio(final int position, final int length, final String alternate,
+                       final String... genotypes) {
+        final String repeated = "ACGT".repeat(5);
+        final int phase = (position - 1) % 4;
+        final String reference = repeated.substring(phase, phase + length);
+        return "chr1\t" + position + "\t.\t" + reference + "\t" + reference.charAt(0) + alternate
+                + ",<NON_REF>\t.\t.\t.\tGT:AD:DP:GQ:PL\t" + String.join("\t", genotypes);
+    }
+
+    static String snp(final int position, final String alternate, final String... genotypes) {
+        final char reference = "ACGT".charAt((position - 1) % 4);
+        return "chr1\t" + position + "\t.\t" + reference + "\t" + alternate
+                + ",<NON_REF>\t.\t.\t.\tGT:AD:DP:GQ:PL\t" + String.join("\t", genotypes);
+    }
+
+    /** What -A gives with no reads. */
+    static void annotations(final Path dir, final Path fasta) throws Exception {
+        final String het = "0/1:10,10,0:20:99:500,0,480,530,510,900";
+        final String variant = "1/1:0,20,0:20:60:900,60,0,900,60,900";
+        final String reference = "0/0:20,0,0:20:60:0,60,900,60,900,900";
+        final String none = "./.:0,0,0:0:0:0,0,0,0,0,0";
+        final List<String> sites = new ArrayList<>(header());
+        sites.set(sites.size() - 1, sites.get(sites.size() - 1).replace("s1", "kid\tdad\tmum"));
+        // Less than ten bases from either end of the contig.
+        sites.add(snp(5, "C", het, reference, reference));
+        // One unit of the repeat less, one more, and three less.
+        sites.add(trio(500, 5, "", het, reference, het));
+        sites.add(trio(600, 1, "ACGT", variant, het, het));
+        sites.add(trio(700, 13, "", het, het, reference));
+        // Under that deletion: --force-output-intervals merges the two, each sample held twice.
+        sites.add(snp(705, "C", reference, het, none));
+        sites.add(trio(800, 1, "TT", reference, reference, het));
+        sites.add(snp(900, "C", reference, reference, reference));
+        sites.add(snp(CONTIG_LENGTH - 3, "T", het, het, het));
+        sites.add("");
+        final String input = String.join("\n", sites);
+        final Path trio = write(dir, "trio.g.vcf", input);
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(trio.toFile(),
+                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeatureFile(trio.toFile());
+        System.out.printf("vcf\ttrio=%s%n", ReferenceQueryDump.escape(input));
+        final String family = "f\tkid\tdad\tmum\t1\t2\nf\tdad\t0\t0\t1\t1\nf\tmum\t0\t0\t2\t1\n";
+        write(dir, "trio.ped", family);
+        System.out.printf("ped\ttrio=%s%n", ReferenceQueryDump.escape(family));
+
+        final String site = "-A AlleleFraction -A GenotypeSummaries -A ReferenceBases -A SampleList"
+                + " -A TandemRepeat -A PossibleDeNovo -A TransmittedSingleton"
+                + " --pedigree <dir>/trio.ped";
+        final String flow = "-A CycleSkipStatus -A GcContent -A HmerIndelLength -A HmerIndelNuc"
+                + " -A HmerMotifs -A IndelClassify -A IndelLength -A VariantType";
+        final String[][] runs = {
+            {"site", site},
+            {"site-forced", site + " --force-output-intervals chr1:699-900"},
+            {"site-every", site + " --include-non-variant-sites true -L chr1:498-900"},
+            {"flow", flow + " -L chr1:400-950"},
+            {"flow-order", flow + " --flow-order-for-annotations TGCA -L chr1:400-950"},
+            {"flow-edge", flow},
+            {"reads", "-A AS_StrandBiasMutectAnnotation -A BaseQuality -A BaseQualityHistogram"
+                + " -A CountNs -A FragmentLength -A MappingQuality -A MappingQualityZero"
+                + " -A ReadPosition"},
+            {"original-alignment", "-A OriginalAlignment"},
+            {"unique-alt-read-count", "-A UniqueAltReadCount"},
+        };
+        for (final String[] run : runs) {
+            System.out.printf("args\t%s=%s%n", run[0], run[1]);
+            run(dir, run[0], trio, fasta, List.of(run[1].replace("<dir>", dir.toString()).split(" ")));
+        }
     }
 
     static Path write(final Path dir, final String name, final String text) throws Exception {
