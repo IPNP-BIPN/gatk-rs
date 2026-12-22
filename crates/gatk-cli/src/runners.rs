@@ -21214,12 +21214,11 @@ fn gatk_random() -> std::sync::MutexGuard<'static, gatk_engine::java_random::Jav
 /// `--input-is-somatic` are the port's limitations, and so is any annotation the engine would have
 /// to compute from reads it is never given.
 pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
-    // A run that walks record by record over a whole file reads, calls and writes one record at a
-    // time. Any refusal of that attempt, which has written nothing, sends the run to the whole
+    // The records are read, called and written as the walk goes, holding those over the locus when
+    // it is by locus. Any refusal of that attempt, which has written nothing, sends the run to the whole
     // file, which refuses in its own order; the generator goes back to where it was.
-    let streamable = !flag(parser, "include-non-variant-sites")
-        && arguments(parser, "force-output-intervals").is_empty()
-        && !(genomicsdb_input(parser) && !arguments(parser, "exclude-intervals").is_empty());
+    let streamable =
+        !(genomicsdb_input(parser) && !arguments(parser, "exclude-intervals").is_empty());
     if streamable {
         let random = gatk_random().clone();
         if let Ok(outcome) = genotype_gvcfs_run(parser, true) {
@@ -21590,22 +21589,18 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     };
 
     let by_locus = include_non_variants || !force_output.is_empty();
-    let traversed = |contig: &str, position: i64| -> bool {
-        traversal.as_ref().is_none_or(|list| {
-            list.iter().any(|interval| {
-                interval.contig == contig
-                    && i64::from(interval.start) <= position
-                    && position <= i64::from(interval.end)
+    let within =
+        |detector: &htsjdk_bam::overlap::OverlapDetector<_>, contig: &str, position: i64| {
+            i32::try_from(position).is_ok_and(|position| {
+                gatk_engine::interval::overlaps_any(detector, Some(contig), position, position)
             })
-        })
+        };
+    let traversal_detector = traversal.clone().map(gatk_engine::interval::build_detector);
+    let traversed = |contig: &str, position: i64| -> bool {
+        (traversal_detector.as_ref()).is_none_or(|list| within(list, contig, position))
     };
-    let forced = |contig: &str, position: i64| -> bool {
-        force_output.iter().any(|interval| {
-            interval.contig == contig
-                && i64::from(interval.start) <= position
-                && position <= i64::from(interval.end)
-        })
-    };
+    let force_output = gatk_engine::interval::build_detector(force_output);
+    let forced = |contig: &str, position: i64| -> bool { within(&force_output, contig, position) };
     let mut reference_base = |contig: &str, position: i64| -> u8 {
         reference
             .query_windowed(contig, position as i32, position as i32)
@@ -21615,7 +21610,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     };
     let mut random = gatk_random();
     if let Some(lines) = stream {
-        // `walk` record by record, then the writer's filters, with nothing held between records.
+        // `walk`, then the writer's filters, with nothing held but the records over the locus.
         // A `--dbsnp` with no index stays the whole read's: it is refused once a record is
         // written.
         if dbsnp
@@ -21626,15 +21621,12 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         }
         let records = streamed_walk_records(&input, lines, &file, traversal.as_deref())
             .ok_or_else(stopped)?;
+        let starts_in_list = (starts_in.then(|| intervals.clone()).flatten())
+            .map(gatk_engine::interval::build_detector);
         let starts_in_intervals = |record: &htsjdk_vcf::variant::VariantContext| {
             !starts_in
-                || intervals.as_ref().is_some_and(|list| {
-                    list.iter().any(|interval| {
-                        interval.contig == record.contig
-                            && i64::from(interval.start) <= record.start
-                            && record.start <= i64::from(interval.end)
-                    })
-                })
+                || (starts_in_list.as_ref())
+                    .is_some_and(|list| within(list, &record.contig, record.start))
         };
         let sites_only = flag(parser, "sites-only-vcf-output");
         if sites_only {
@@ -21650,7 +21642,8 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         // A plain reference block line is an inert block, which calls nothing: it is not decoded,
         // and a workspace query does not write it at all.
         let samples = file.header.samples.len();
-        let inert = engine.merger.plain_reference_blocks_are_inert(&file.header);
+        // By locus every record counts.
+        let inert = !by_locus && engine.merger.plain_reference_blocks_are_inert(&file.header);
         if let Some(decide) = decide {
             let _ = decide.send(inert.then_some(samples));
         }
@@ -21661,27 +21654,63 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         } else {
             records
         };
-        for record in records {
-            let record = record.map_err(|_| stopped())?;
-            let base = reference_base(&record.contig, record.start);
+        let mut call = |contig: &str,
+                        start: i64,
+                        over: &[htsjdk_vcf::variant::VariantContext]|
+         -> Result<(), Thrown> {
+            let force = include_non_variants || forced(contig, start);
+            let base = reference_base(contig, start);
             let called = engine
-                .call_region(
-                    &record.contig,
-                    record.start,
-                    std::slice::from_ref(&record),
-                    base,
-                    false,
-                    &mut random,
-                )
+                .call_region(contig, start, over, base, force, &mut random)
                 .map_err(|_| stopped())?;
-            let Some(mut vc) = called else { continue };
-            if ggvcfs::is_spanning_deletion_only(&vc) || !keep(&vc) || !starts_in_intervals(&vc) {
-                continue;
+            let Some(mut vc) = called else { return Ok(()) };
+            if (!force && ggvcfs::is_spanning_deletion_only(&vc))
+                || !keep(&vc)
+                || !starts_in_intervals(&vc)
+            {
+                return Ok(());
             }
             if sites_only {
                 vc.genotypes = Vec::new().into();
             }
-            writer.write(&encoder, &vc)?;
+            writer.write(&encoder, &vc)
+        };
+        if by_locus {
+            let mut records = records;
+            let mut window = ggvcfs::LocusWindow::default();
+            let mut contig = String::new();
+            let mut contigs = std::collections::HashSet::new();
+            loop {
+                let record = records.next().transpose().map_err(|_| stopped())?;
+                let until = match &record {
+                    Some(record) if record.contig == contig => record.start,
+                    _ => i64::MAX,
+                };
+                window.walk_to(until, |locus, over| {
+                    if traversed(&contig, locus) {
+                        call(&contig, locus, over)?;
+                    }
+                    Ok(())
+                })?;
+                let Some(record) = record else { break };
+                if record.contig != contig {
+                    // A contig in two blocks is the whole read's.
+                    if !contigs.insert(record.contig.clone()) {
+                        return Err(stopped());
+                    }
+                    contig.clone_from(&record.contig);
+                    window = Default::default();
+                }
+                if !window.push(record) {
+                    return Err(stopped());
+                }
+            }
+        } else {
+            for record in records {
+                let record = record.map_err(|_| stopped())?;
+                let over = std::slice::from_ref(&record);
+                call(&record.contig, record.start, over)?;
+            }
         }
         drop(random);
         writer.finish(parser)?;

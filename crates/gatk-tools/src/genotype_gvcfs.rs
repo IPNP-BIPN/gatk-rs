@@ -32,6 +32,11 @@
 //! run. [`Engine::call_region`] therefore takes the generator from its caller, so that the value a
 //! site gets depends on how many draws the sites before it took, as it does in the reference.
 
+use crate::genotyping_engine::{
+    EngineError, GenotypingEngine, AS_QUAL_KEY, MLE_ALLELE_COUNT_KEY, MLE_ALLELE_FREQUENCY_KEY,
+    NUMBER_OF_DISCOVERED_ALLELES_KEY,
+};
+use crate::reference_confidence_merger::{MergeNotes, Merger};
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_annotation::info_annotation::{AnnotationValue, InfoFieldAnnotation};
 use gatk_engine::java_random::JavaRandom;
@@ -39,12 +44,6 @@ use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, VcfHeader};
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
-
-use crate::genotyping_engine::{
-    EngineError, GenotypingEngine, AS_QUAL_KEY, MLE_ALLELE_COUNT_KEY, MLE_ALLELE_FREQUENCY_KEY,
-    NUMBER_OF_DISCOVERED_ALLELES_KEY,
-};
-use crate::reference_confidence_merger::{MergeNotes, Merger};
 
 /// `GATKVCFConstants.REFERENCE_GENOTYPE_QUALITY`.
 pub const REFERENCE_GENOTYPE_QUALITY: &str = "RGQ";
@@ -695,25 +694,28 @@ pub struct Engine<'a> {
 }
 
 /// `getVariantSubsetToProcess`: with non-variants included, a record starting at the locus wins.
-fn variant_subset_to_process(
+fn variant_subset_to_process<V: std::borrow::Borrow<VariantContext>>(
     start: i64,
-    variants: &[VariantContext],
+    variants: &[V],
     include_non_variants: bool,
-) -> Result<&[VariantContext], EngineError> {
+) -> Result<&[V], EngineError> {
     if !include_non_variants {
         return Ok(variants);
     }
-    let matching: Vec<&VariantContext> = variants.iter().filter(|vc| vc.start == start).collect();
-    match matching.len() {
-        0 => Ok(variants),
-        1 => Ok(std::slice::from_ref(matching[0])),
-        _ => Err(EngineError::Runtime {
-            class: "java.lang.IllegalStateException".to_string(),
-            message: format!(
-                "Variant input contains more than one variant starting at location: {}:{}-{}",
-                matching[0].contig, matching[0].start, matching[0].stop
-            ),
-        }),
+    let mut matching = variants.iter().filter(|vc| (*vc).borrow().start == start);
+    match (matching.next(), matching.next()) {
+        (None, _) => Ok(variants),
+        (Some(one), None) => Ok(std::slice::from_ref(one)),
+        (Some(first), Some(_)) => {
+            let first: &VariantContext = first.borrow();
+            Err(EngineError::Runtime {
+                class: "java.lang.IllegalStateException".to_string(),
+                message: format!(
+                    "Variant input contains more than one variant starting at location: {}:{}-{}",
+                    first.contig, first.start, first.stop
+                ),
+            })
+        }
     }
 }
 
@@ -852,11 +854,11 @@ fn annotation_value_vector(number: &Cardinality, values: &[Value], indices: &[us
 
 impl Engine<'_> {
     /// `callRegion(loc, variants, ref, ...)`: merge, then re-genotype.
-    pub fn call_region(
+    pub fn call_region<V: std::borrow::Borrow<VariantContext>>(
         &mut self,
         contig: &str,
         start: i64,
-        variants: &[VariantContext],
+        variants: &[V],
         reference_base: u8,
         force_output: bool,
         random: &mut JavaRandom,
@@ -867,7 +869,7 @@ impl Engine<'_> {
             && variants.len() == 1
             && self
                 .merger
-                .is_inert_reference_block(&variants[0], contig, start)
+                .is_inert_reference_block(variants[0].borrow(), contig, start)
         {
             return Ok(None);
         }
@@ -1042,6 +1044,76 @@ pub struct WalkFailure {
     pub record: Option<(String, i64, bool)>,
 }
 
+/// The records over each base, for the walk by locus: they come by start, and one is let go once
+/// the walk is past its last base.
+pub struct LocusWindow<V> {
+    over: Vec<V>,
+    locus: i64,
+}
+
+impl<V> Default for LocusWindow<V> {
+    fn default() -> Self {
+        LocusWindow {
+            over: Vec::new(),
+            locus: 0,
+        }
+    }
+}
+
+impl<V: std::borrow::Borrow<VariantContext>> LocusWindow<V> {
+    /// Visits every base before `until` that a record held covers, from the start of the last one
+    /// pushed, with the records over it in the order they were pushed.
+    pub fn walk_to<E>(
+        &mut self,
+        until: i64,
+        mut visit: impl FnMut(i64, &[V]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        while self.locus < until {
+            let locus = self.locus;
+            self.over.retain(|record| {
+                let record: &VariantContext = record.borrow();
+                locus <= record.stop.max(record.start)
+            });
+            if self.over.is_empty() {
+                break;
+            }
+            visit(locus, &self.over)?;
+            self.locus += 1;
+        }
+        Ok(())
+    }
+
+    /// One more record of the contig, once the walk has reached its start. `false`: it starts
+    /// before the last one pushed.
+    pub fn push(&mut self, record: V) -> bool {
+        let start = record.borrow().start;
+        let in_order = self.locus <= start;
+        self.locus = start;
+        self.over.push(record);
+        in_order
+    }
+}
+
+/// Visits every base of `contig` some of `records` covers, with those records in file order,
+/// whatever the order of their starts.
+fn each_locus<E>(
+    records: &[VariantContext],
+    contig: &str,
+    mut visit: impl FnMut(i64, &[&VariantContext]) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut on_contig: Vec<&VariantContext> =
+        records.iter().filter(|r| r.contig == contig).collect();
+    on_contig.sort_by_key(|record| record.start);
+    let mut window = LocusWindow::default();
+    for record in on_contig {
+        window.walk_to(record.start, &mut visit)?;
+        window.push(record);
+        // The slice's own order is the file's.
+        window.over.sort_by_key(|record| *record as *const _);
+    }
+    window.walk_to(i64::MAX, visit)
+}
+
 /// `VariantLocusWalker.traverse` and `GenotypeGVCFs.apply` over records already restricted to the
 /// traversal intervals, in file order.
 ///
@@ -1062,7 +1134,7 @@ pub fn walk(
     let mut emit = |engine: &mut Engine<'_>,
                     contig: &str,
                     start: i64,
-                    overlapping: &[VariantContext],
+                    overlapping: &[&VariantContext],
                     random: &mut JavaRandom,
                     out: &mut Vec<VariantContext>|
      -> Result<(), WalkFailure> {
@@ -1099,7 +1171,7 @@ pub fn walk(
                 engine,
                 &record.contig,
                 record.start,
-                std::slice::from_ref(record),
+                &[record],
                 random,
                 &mut out,
             )?;
@@ -1115,24 +1187,58 @@ pub fn walk(
         }
     }
     for contig in contigs {
-        let on_contig: Vec<&VariantContext> =
-            records.iter().filter(|r| r.contig == contig).collect();
-        let mut loci: Vec<i64> = on_contig
-            .iter()
-            .flat_map(|record| record.start..=record.stop.max(record.start))
-            .collect();
-        loci.sort_unstable();
-        loci.dedup();
-        for locus in loci.into_iter().filter(|locus| traversed(contig, *locus)) {
-            let overlapping: Vec<VariantContext> = on_contig
-                .iter()
-                .filter(|record| record.start <= locus && locus <= record.stop.max(record.start))
-                .map(|record| (*record).clone())
-                .collect();
-            emit(engine, contig, locus, &overlapping, random, &mut out)?;
-        }
+        each_locus(records, contig, |locus, overlapping| {
+            if !traversed(contig, locus) {
+                return Ok(());
+            }
+            emit(engine, contig, locus, overlapping, random, &mut out)
+        })?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod locus_tests {
+    use super::*;
+
+    #[test]
+    fn each_base_gets_the_records_a_scan_of_the_file_finds() {
+        let mut random = JavaRandom::new(11);
+        for sorted in [true, false] {
+            let mut starts: Vec<i32> = (0..200).map(|_| 1 + random.next_int_bound(900)).collect();
+            if sorted {
+                starts.sort_unstable();
+            }
+            let mut text = String::from(
+                "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+            );
+            for (index, start) in starts.iter().enumerate() {
+                let contig = if sorted { index / 100 } else { index % 2 };
+                let end = start + random.next_int_bound(if index % 9 == 0 { 60 } else { 3 });
+                text += &format!("chr{contig}\t{start}\t{index}\tA\t<NON_REF>\t.\t.\tEND={end}\n");
+            }
+            let records = htsjdk_vcf::reader::read_vcf(&text).unwrap().records;
+            for contig in ["chr0", "chr1"] {
+                let mut found = Vec::new();
+                each_locus(&records, contig, |locus, over| {
+                    let ids: Vec<String> = over.iter().map(|r| r.id.clone()).collect();
+                    found.push((locus, ids));
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+                let scanned: Vec<(i64, Vec<String>)> = (1..1000)
+                    .map(|locus| {
+                        let over = records
+                            .iter()
+                            .filter(|r| r.contig == contig && r.start <= locus && locus <= r.stop);
+                        (locus, over.map(|r| r.id.clone()).collect::<Vec<_>>())
+                    })
+                    .filter(|(_, ids)| !ids.is_empty())
+                    .collect();
+                assert_eq!(found, scanned);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
