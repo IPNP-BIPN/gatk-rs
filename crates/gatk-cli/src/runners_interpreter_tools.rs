@@ -1614,11 +1614,7 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     } = variant_walker_startup(parser, "ScoreVariantAnnotations")?;
     let keep = crate::runners::variant_output_filter(parser, intervals.as_deref())?;
     let prefix = require(parser, "output");
-    let mut file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(failure.error.message()),
-    })?;
+    let mut file = parsed_vcf(&input, &text)?;
     // The records are not held while the resources load: each pass reads them again from the
     // text, which this read has already refused if it is malformed.
     let records_read = std::mem::take(&mut file.records).len();

@@ -94,11 +94,7 @@ pub fn open_unchecked(
         let path = input.raw.clone();
         super::feature_index_refusal(&input.display(), &path)?;
         let (codec, text) = super::open_feature_input(&path)?;
-        let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-            failure: Failure::User,
-            exception: "htsjdk.tribble.TribbleException",
-            message: Some(failure.error.message()),
-        })?;
+        let file = super::parsed_vcf(&path, &text)?;
         opened.push(Driving {
             input,
             path,

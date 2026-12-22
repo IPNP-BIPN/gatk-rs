@@ -498,12 +498,8 @@ fn read_feature_vcf_at(
         read_feature_vcf(path)?.records.into_iter().for_each(keep);
         return Ok(());
     };
-    let refused = |text: &str| match htsjdk_vcf::reader::read_vcf(text) {
-        Err(failure) => Thrown {
-            failure: Failure::User,
-            exception: "htsjdk.tribble.TribbleException",
-            message: Some(failure.error.message()),
-        },
+    let refused = |text: &str| match parsed_vcf(path, text) {
+        Err(refusal) => refusal,
         Ok(_) => Thrown::non_user(PORT_FAILURE, "a record the whole read accepts was refused"),
     };
     // The records one at a time, as `read_vcf` decodes them; any refusal is the whole read's.
@@ -522,11 +518,7 @@ fn read_feature_vcf_at(
 
 fn read_feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
     let (_, text) = open_feature_input(path)?;
-    htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(failure.error.message()),
-    })
+    parsed_vcf(path, &text)
 }
 
 /// The run's arguments, read once.
