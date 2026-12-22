@@ -95,12 +95,15 @@ use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
 use crate::genotyping_engine::EngineError;
+use crate::multi_variant::Located;
 use crate::reference_confidence_model::{RefRecord, RefSite, RefSites};
 
 mod fold;
 mod lines;
+mod ref_block;
 pub use fold::Folded;
 pub use lines::{AddLine, RecordLines};
+pub use ref_block::{number, GvcfLine, RefBlock};
 
 /// `VCFConstants.MAX_GENOTYPE_QUAL`.
 pub const MAX_GENOTYPE_QUAL: i32 = 99;
@@ -606,20 +609,32 @@ impl HomRefBlock {
         let (site, position) = (&run.sites[at], run.start + at as i64);
         let width = run.ploidy + 1;
         let pls = &run.pls[at * width..][..width];
-        let reference = site.ref_allele();
+        let place = (run.contig.as_str(), position, position);
+        HomRefBlock::of_values(place, site.ref_allele(), bounds, site.depth(), pls)
+    }
+
+    /// The block `HomRefBlock`'s constructor makes of a record with these values and nothing more to
+    /// it. Two alleles give a genotype of ploidy n its n + 1 PLs, so their number tells the ploidy.
+    fn of_values(
+        (contig, start, stop): (&str, i64, i64),
+        reference: Allele,
+        bounds: (i32, i32),
+        depth: i32,
+        pls: &[i32],
+    ) -> Result<HomRefBlock, EngineError> {
         let alleles = vec![reference.clone(), non_ref().clone()];
         Ok(HomRefBlock {
             starting: VariantContext {
-                stop: position,
-                ..VariantContext::new(&run.contig, position, alleles)
+                stop,
+                ..VariantContext::new(contig, start, alleles)
             },
             min_gq_bound: bounds.0,
             max_gq_bound: bounds.1,
             reference,
-            dps: vec![site.depth().max(0)],
-            end: position,
-            ploidy: run.ploidy,
-            // `minGQ = GATKVariantContextUtils.calculateGQFromPLs(minPLs)`, not the site's own GQ.
+            dps: vec![depth.max(0)],
+            end: stop,
+            ploidy: pls.len() - 1,
+            // `minGQ = GATKVariantContextUtils.calculateGQFromPLs(minPLs)`, not the record's GQ.
             min_gq: calculate_gq_from_pls(pls)?,
             min_pls: Some(pls.to_vec()),
             min_pps: None,
@@ -740,6 +755,15 @@ pub struct ReblockingOptions {
     pub drop_low_quals: bool,
     pub allow_missing_hom_ref_data: bool,
     pub rgq_threshold: f64,
+}
+
+impl ReblockingOptions {
+    /// `!genotype.hasGQ() || genotype.getGQ() < rgqThreshold || genotype.getGQ() == 0`, which
+    /// `--drop-low-quals` drops. The `int` is compared to the `double` threshold after widening, as
+    /// Java's `<` does.
+    fn drops(&self, gq: Option<i32>) -> bool {
+        self.drop_low_quals && gq.is_none_or(|gq| f64::from(gq) < self.rgq_threshold || gq == 0)
+    }
 }
 
 /// A record a combiner is done with.
@@ -875,15 +899,8 @@ impl BlockCombiner {
         vc: &VariantContext,
         g: &Genotype,
     ) -> Result<Option<HomRefBlock>, EngineError> {
-        if self.next_available_start != -1 {
-            if vc.start <= self.next_available_start
-                && self.contig_of_next_available_start.as_deref() == Some(vc.contig.as_str())
-                && vc.stop <= self.next_available_start
-            {
-                return Ok(None);
-            }
-            self.next_available_start = -1;
-            self.contig_of_next_available_start = None;
+        if self.is_covered(&vc.contig, vc.start, vc.stop) {
+            return Ok(None);
         }
         if self.can_merge(g) {
             let end = end_attribute(vc).unwrap_or(vc.start);
@@ -898,6 +915,32 @@ impl BlockCombiner {
             let block = self.create_new_block(vc, g)?;
             Ok(self.current_block.replace(block))
         }
+    }
+
+    /// Whether the last variant written covers a hom-ref record; one it does not clears the marker.
+    ///
+    /// ```java
+    /// //there's a use case here related to ReblockGVCFs for overlapping deletions on different haplotypes
+    /// if ( vc.getStart() <= nextAvailableStart && vc.getContig().equals(contigOfNextAvailableStart) ) {
+    ///     if (vc.getEnd() <= nextAvailableStart) {
+    ///         return null;
+    ///     }
+    /// }
+    /// // otherwise, reset to non-relevant
+    /// nextAvailableStart = -1;
+    /// contigOfNextAvailableStart = null;
+    /// ```
+    fn is_covered(&mut self, contig: &str, start: i64, stop: i64) -> bool {
+        if self.next_available_start == -1 {
+            return false;
+        }
+        let covered = start.max(stop) <= self.next_available_start
+            && self.contig_of_next_available_start.as_deref() == Some(contig);
+        if !covered {
+            self.next_available_start = -1;
+            self.contig_of_next_available_start = None;
+        }
+        covered
     }
 
     /// `ReblockingGVCFBlockCombiner.addHomRefSite`, or the plain one.
@@ -923,13 +966,7 @@ impl BlockCombiner {
             return self.add_hom_ref_site_base(vc, g);
         };
         let genotype = &vc.genotypes[0];
-        // `!genotype.hasGQ() || genotype.getGQ() < rgqThreshold || genotype.getGQ() == 0`. The
-        // `int` is compared to the `double` threshold after widening, as Java's `<` does.
-        if options.drop_low_quals
-            && genotype
-                .gq
-                .is_none_or(|gq| f64::from(gq) < options.rgq_threshold || gq == 0)
-        {
+        if options.drops(genotype.gq) {
             return Ok(None);
         }
         if is_hom_ref_reblocking(g) {
@@ -1233,7 +1270,7 @@ pub fn move_start(vc: &mut VariantContext, new_start: i64, reference: &mut dyn R
 pub struct ReblockingWriter {
     pub combiner: BlockCombiner,
     /// `homRefBlockBuffer`: reference records held back, kept sorted by start.
-    buffer: Vec<VariantContext>,
+    buffer: Vec<GvcfLine>,
     /// `vcfOutputEnd`: the last position handed to the combiner on this contig, 0 for none.
     vcf_output_end: i64,
     /// `bufferEnd`: the furthest stop of a record added to the buffer since the last flush.
@@ -1241,18 +1278,23 @@ pub struct ReblockingWriter {
     /// No buffered block ends after it, which `bufferEnd` does not promise.
     reach: i64,
     current_contig: Option<String>,
-    /// What reached the underlying writer, in order.
-    pub written: Vec<VariantContext>,
+    /// What reached the underlying writer, in order, since it was last drained.
+    written: Vec<Ready>,
 }
 
 impl ReblockingWriter {
+    /// The writer of the records of `sample`. The Java takes the name from the first record; it is
+    /// given here, because a [`RefBlock`] does not carry it.
     pub fn new(
         partitions: Vec<(i32, i32)>,
         floor_blocks: bool,
         options: ReblockingOptions,
+        sample: &str,
     ) -> Self {
+        let mut combiner = BlockCombiner::new(partitions, floor_blocks, Some(options));
+        combiner.sample_name = Some(sample.to_string());
         ReblockingWriter {
-            combiner: BlockCombiner::new(partitions, floor_blocks, Some(options)),
+            combiner,
             buffer: Vec::new(),
             vcf_output_end: 0,
             buffer_end: 0,
@@ -1287,7 +1329,28 @@ impl ReblockingWriter {
         };
         self.current_contig.as_deref() == Some(vc.contig.as_str())
             && vc.start <= self.buffer_end
-            && vc.start >= first.start
+            && vc.start >= first.start()
+    }
+
+    /// Whether anything reached the underlying writer since it was last drained.
+    pub fn has_written(&self) -> bool {
+        !self.written.is_empty()
+    }
+
+    /// What reached the underlying writer, its records made now.
+    pub fn drain(&mut self) -> Vec<VariantContext> {
+        let written = std::mem::take(&mut self.written).into_iter();
+        written.map(|one| self.combiner.record(one)).collect()
+    }
+
+    /// [`Self::drain`], the records' lines added to `out`, up to the first that is refused.
+    pub fn drain_lines<E>(
+        &mut self,
+        lines: &RecordLines<'_, E>,
+        out: &mut String,
+    ) -> Result<(), E> {
+        let mut written = std::mem::take(&mut self.written).into_iter();
+        written.try_for_each(|one| self.combiner.write_line(one, lines, out))
     }
 
     /// Whether nothing of what was added reaches `start` of `contig`: a variant written there leaves
@@ -1306,19 +1369,22 @@ impl ReblockingWriter {
 
     /// `super.submit(vc)` followed by the writer's `output()`: block it, and collect whatever the
     /// combiner finished.
-    fn submit_to_combiner(&mut self, vc: VariantContext) -> Result<(), EngineError> {
-        self.combiner.submit(vc)?;
-        self.written.extend(self.combiner.drain());
+    fn submit_to_combiner(&mut self, line: GvcfLine) -> Result<(), EngineError> {
+        match line {
+            GvcfLine::Block(block) => self.combiner.submit_block(&block),
+            GvcfLine::Record(record) => self.combiner.submit(*record),
+        }?;
+        self.written.append(&mut self.combiner.to_output);
         Ok(())
     }
 
     /// The buffer stays sorted: trimming a block moves its start no further than the next one's. So
     /// adding a record and `Comparator.comparingLong(getStart)` over a stable `List.sort` put it
     /// after every block that starts no later.
-    fn buffer_block(&mut self, vc: VariantContext) {
-        self.reach = self.reach.max(vc.stop);
-        let after = |block: &VariantContext| block.start <= vc.start;
-        self.buffer.insert(self.buffer.partition_point(after), vc);
+    fn buffer_block(&mut self, line: GvcfLine) {
+        self.reach = self.reach.max(line.end());
+        let after = |block: &GvcfLine| block.start() <= line.start();
+        self.buffer.insert(self.buffer.partition_point(after), line);
     }
 
     /// `ReblockingGVCFWriter.add`, which is `ReblockingGVCFBlockCombiner.submit`.
@@ -1343,60 +1409,56 @@ impl ReblockingWriter {
     /// ```
     pub fn add(
         &mut self,
-        mut vc: VariantContext,
+        mut line: GvcfLine,
         reference: &mut dyn ReferenceBase,
     ) -> Result<(), EngineError> {
-        if vc.start > vc.stop {
+        let (variant_start, variant_end) = (line.start(), line.end());
+        if variant_start > variant_end {
             return Err(EngineError::Runtime {
                 class: "java.lang.IllegalStateException".to_string(),
                 message: format!(
-                    "Input variant context at position {}:{} has negative length: start={} end={}",
-                    self.current_contig
-                        .clone()
-                        .unwrap_or_else(|| "null".to_string()),
-                    vc.start,
-                    vc.start,
-                    vc.stop
+                    "Input variant context at position {}:{variant_start} has negative length: \
+                     start={variant_start} end={variant_end}",
+                    self.current_contig.as_deref().unwrap_or("null"),
                 ),
             });
         }
         match &self.current_contig {
-            None => self.current_contig = Some(vc.contig.clone()),
-            Some(contig) if *contig != vc.contig => {
+            None => self.current_contig = Some(line.contig().to_string()),
+            Some(contig) if contig != line.contig() => {
                 self.flush_buffer()?;
-                self.current_contig = Some(vc.contig.clone());
+                self.current_contig = Some(line.contig().to_string());
                 self.vcf_output_end = 0;
             }
             Some(_) => {}
         }
-        let (variant_start, variant_end) = (vc.start, vc.stop);
-        let hom_ref = is_hom_ref_reblocking(&vc.genotypes[0]);
+        let hom_ref = line.is_hom_ref();
         // `newHomRefBlock`, the record itself: only its span is asked of a reference record below.
         if hom_ref && variant_start <= self.vcf_output_end {
             if variant_end <= self.vcf_output_end {
                 return Ok(());
             }
-            move_start(&mut vc, self.vcf_output_end + 1, reference);
+            line.move_start(self.vcf_output_end + 1, reference);
         }
 
         // The Java walks the buffer in place and collects `completedBlocks` to remove and
         // `tailBuffer` to add; here the blocks that stay are `kept`. A reference record past the
         // end of every block, which most are, touches none of them.
-        let mut tails: Vec<VariantContext> = Vec::new();
+        let mut tails: Vec<GvcfLine> = Vec::new();
         // Whether a block wholly after the record ended the walk.
         let mut ended = false;
         if !hom_ref || variant_start <= self.reach {
             let mut blocks = std::mem::take(&mut self.buffer).into_iter();
             let mut kept = Vec::new();
             for mut block in blocks.by_ref() {
-                let block_start = block.start;
+                let block_start = block.start();
                 if block_start > variant_end {
                     kept.push(block);
                     ended = true;
                     break;
                 }
                 // "then trim out overlap".
-                let mut block_end = block.stop;
+                let mut block_end = block.end();
                 let mut covered = false;
                 if block_end >= variant_start {
                     let span = (variant_start, variant_end);
@@ -1417,9 +1479,7 @@ impl ReblockingWriter {
             // The Java returns from inside its for-each when a block ended the walk: the record
             // is added WITHOUT raising `bufferEnd`, which only the path after the loop does.
             if !ended {
-                // `ReblockGVCF.isHomRefBlock(vc)`: one ALT and it is `<NON_REF>`.
-                let is_block = vc.alleles.len() == 2 && is_non_ref(&vc.alleles[1]);
-                if is_block && vc.start < self.vcf_output_end {
+                if line.is_block() && line.start() < self.vcf_output_end {
                     return Err(EngineError::Runtime {
                         class: "java.lang.IllegalStateException".to_string(),
                         message: format!(
@@ -1431,13 +1491,13 @@ impl ReblockingWriter {
                         ),
                     });
                 }
-                self.buffer_end = self.buffer_end.max(vc.stop);
+                self.buffer_end = self.buffer_end.max(line.end());
             }
-            self.buffer_block(vc);
+            self.buffer_block(line);
         } else if ended || self.buffer_end >= variant_end || self.buffer.is_empty() {
             // The Java's `else if` has no `else`: a variant meeting none of the tests is not
             // handed over on this path.
-            self.submit_to_combiner(vc)?;
+            self.submit_to_combiner(line)?;
             self.vcf_output_end = self.vcf_output_end.max(variant_end);
         }
         for tail in tails {
@@ -1466,7 +1526,8 @@ impl ReblockingWriter {
         // the loop owns each record and can hand it over.
         let buffer = std::mem::take(&mut self.buffer);
         for builder in buffer {
-            let (contig, start, stop) = (builder.contig.clone(), builder.start, builder.stop);
+            let (contig, start, stop) =
+                (builder.contig().to_string(), builder.start(), builder.end());
             // `map_err` rewrites the error of a failed call and leaves a success alone.
             self.submit_to_combiner(builder).map_err(|error| {
                 let cause = match &error {
@@ -1492,8 +1553,7 @@ impl ReblockingWriter {
     pub fn close(&mut self) -> Result<(), EngineError> {
         self.flush_buffer()?;
         self.combiner.end_of_input();
-        let drained = self.combiner.drain();
-        self.written.extend(drained);
+        self.written.append(&mut self.combiner.to_output);
         Ok(())
     }
 }
@@ -1515,33 +1575,33 @@ impl ReblockingWriter {
 /// `builder.stop(..)` do, so the written `END` follows, but answers the end the block had: the
 /// Java updates `blockEnd` only when it splits.
 fn trim_block(
-    builder: &mut VariantContext,
+    builder: &mut GvcfLine,
     (variant_start, variant_end): (i64, i64),
-    tails: &mut Vec<VariantContext>,
+    tails: &mut Vec<GvcfLine>,
     reference: &mut dyn ReferenceBase,
 ) -> Result<(i64, bool), EngineError> {
-    let block_start = builder.start;
-    let mut block_end = builder.stop;
+    let block_start = builder.start();
+    let mut block_end = builder.end();
     let mut covered = false;
     if block_start < variant_start {
         if block_end > variant_end {
             let mut tail = builder.clone();
-            move_start(&mut tail, variant_end + 1, reference);
+            tail.move_start(variant_end + 1, reference);
             tails.push(tail);
             block_end = variant_start - 1;
         }
-        put_attribute(builder, "END", Value::Int(variant_start - 1));
-        builder.stop = variant_start - 1;
+        builder.move_end(variant_start - 1);
     } else if block_end <= variant_end {
         // "if block is entirely overlapped by VC to output, then remove it from the buffer"
         covered = true;
     } else {
-        move_start(builder, variant_end + 1, reference);
+        builder.move_start(variant_end + 1, reference);
     }
-    if builder.start > builder.stop {
+    if builder.start() > builder.end() {
         return Err(should_never_reach_here(format!(
             "builder start follows stop; current builder: {} to {}",
-            builder.start, builder.stop
+            builder.start(),
+            builder.end()
         )));
     }
     Ok((block_end, covered))
@@ -1568,8 +1628,9 @@ mod tests {
         assert_eq!(calculate_gq_from_pls(&[40, 0, 10]).unwrap(), 10);
     }
 
-    /// Two writers are given the same records: one takes the short way out of `add` when it can, the
-    /// other always walks its buffer. They hold as many records after each, and write the same ones.
+    /// Three writers are given the same records: one takes the short way out of `add` when it can,
+    /// one always walks its buffer, and one is given the blocks' lines. They hold as many records
+    /// after each, and write the same ones.
     #[test]
     fn a_block_past_the_buffer_goes_where_the_walk_puts_it() {
         struct Bases;
@@ -1579,13 +1640,13 @@ mod tests {
             }
         }
         let options = ReblockingOptions {
-            drop_low_quals: false,
+            drop_low_quals: true,
             allow_missing_hom_ref_data: false,
-            rgq_threshold: 0.0,
+            rgq_threshold: 5.0,
         };
         let bands = parse_partitions(&[20, 60]).unwrap();
-        let mut writer = ReblockingWriter::new(bands, false, options);
-        let mut walked = writer.clone();
+        let mut writer = ReblockingWriter::new(bands, false, options, "s");
+        let (mut walked, mut read) = (writer.clone(), writer.clone());
         let [base, other, any] = [("A", true), ("C", false), ("<NON_REF>", false)]
             .map(|(bases, reference)| Allele::from_str(bases, reference).unwrap());
         let mut start = 1;
@@ -1596,27 +1657,43 @@ mod tests {
             } else {
                 (vec![&base, &any], [&base, &base], [0, 30, 40])
             };
+            let (gq, dp) = ((number * 7 % 90) as i32, (number % 31) as i32);
             let mut genotype = Genotype::new("s", called.map(Allele::clone).to_vec());
-            genotype.gq = Some((number * 7 % 90) as i32);
+            (genotype.gq, genotype.dp) = (Some(gq), Some(dp));
             genotype.pl = Some(pl.to_vec());
-            let alleles = alleles.into_iter().cloned().collect();
-            let mut record = VariantContext::new("chr1", start, alleles);
+            let contig = if number < 1_500 { "chr1" } else { "chr2" };
+            let alleles: Vec<Allele> = alleles.into_iter().cloned().collect();
+            let mut record = VariantContext::new(contig, start, alleles);
             record.stop = start + number % 11;
             record.attributes = vec![("END".to_string(), Value::Int(record.stop))];
             record.genotypes = GenotypesContext::new(vec![genotype]);
+            let line = if record.alleles.len() > 2 {
+                record.clone().into()
+            } else {
+                let line = format!(
+                    "{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={}\tGT:DP:GQ:MIN_DP:PL\t\
+                     0/0:{dp}:{gq}:{dp}:0,30,40",
+                    record.stop
+                );
+                GvcfLine::Block(RefBlock::of_line(&line, &mut "".into()).expect(&line))
+            };
             // One record in seven is reached by the one before it.
             start = record.stop + i64::from(number % 7 != 0);
             // No record starts after this, so this writer has no short way.
             walked.reach = i64::MAX;
-            walked.add(record.clone(), &mut Bases).unwrap();
-            writer.add(record, &mut Bases).unwrap();
+            walked.add(record.clone().into(), &mut Bases).unwrap();
+            writer.add(record.into(), &mut Bases).unwrap();
+            read.add(line, &mut Bases).unwrap();
             assert_eq!(writer.buffer.len(), walked.buffer.len());
+            assert_eq!(writer.buffer.len(), read.buffer.len());
         }
-        writer.close().unwrap();
-        walked.close().unwrap();
-        assert!(writer.written.len() > 100);
-        let [short, long] = [&writer, &walked].map(|writer| format!("{:?}", writer.written));
+        let [short, long, read] = [writer, walked, read].map(|mut writer| {
+            writer.close().unwrap();
+            assert!(writer.written.len() > 100);
+            format!("{:?}", writer.written)
+        });
         assert_eq!(short, long);
+        assert_eq!(short, read);
     }
 
     #[test]

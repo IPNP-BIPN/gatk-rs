@@ -7,6 +7,7 @@
 
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::variant_source::intervals_for_traversal;
+use gatk_tools::gvcf_blocks::number;
 use htsjdk_vcf::genotype_parse::{
     parse_genotypes, DeferredVcfGenotypes, GenotypeContext, VcfGenotypeSource,
 };
@@ -402,7 +403,7 @@ impl Records<'_> {
     }
 
     /// The line read last, whose record no one asks for, refused when it does not decode. `ends` is
-    /// where the record stops, when no `END` can move it.
+    /// where the record stops, if [`line_span`] tells.
     fn pass_over(&mut self, ends: Option<i64>) -> Result<(), Failure> {
         if ends.is_none()
             || !self.decoder.samples_were_already_sorted
@@ -422,20 +423,26 @@ impl Records<'_> {
     }
 }
 
-/// A record line's contig, start and, when no `END` can move it, stop.
+/// A record line's contig, start and, unless it takes decoding an `END`, stop.
 fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     let mut fields = line.split('\t');
     let contig = fields.next()?;
     let start: i64 = fields.next()?.parse().ok()?;
     let reference = fields.nth(1)?;
     let info = fields.nth(3)?;
+    // A GVCF's block has its `END` there and nothing else.
+    let end = info.strip_prefix("END=").and_then(number).map(i64::from);
     let has_end = info.split(';').any(|field| field.starts_with("END"));
-    let stop = (!has_end).then(|| start + reference.len() as i64 - 1);
-    Some((contig, start, stop))
+    let stop = match end {
+        Some(end) if start <= end => end,
+        _ if has_end => return Some((contig, start, None)),
+        _ => start + reference.len() as i64 - 1,
+    };
+    Some((contig, start, Some(stop)))
 }
 
-/// Whether a record line without an `END` is one the codec decodes, whatever its genotypes: the
-/// shapes nearly every line has. `false` only means that decoding it will tell.
+/// Whether a record line whose stop [`line_span`] tells is one the codec decodes, whatever its
+/// genotypes: the shapes nearly every line has. `false` only means that decoding it will tell.
 fn ordinary(line: &str, genotypes: bool) -> bool {
     let bases = |allele: &str| {
         let plain =
@@ -756,7 +763,7 @@ impl<'a> Window<'a> {
         }
     }
 
-    /// The next record line's rank and start, and its stop when no `END` can move it, or what is
+    /// The next record line's rank and start, and its stop if [`line_span`] tells it, or what is
     /// pending; `None` at the end. The outer `None` is [`Self::reach`]'s.
     #[allow(clippy::type_complexity)]
     fn next_line(&mut self) -> Option<Option<((usize, i64), Option<i64>)>> {
@@ -976,6 +983,7 @@ mod tests {
             ".\tA\tC\t.\t.\t.",
             "rs1\tac\tT,<DEL>,*\t50.1\tq10;q20\tDP=1;AF=0.1,0.2",
             ".\tN\t.\t-1\tPASS\tEND=70",
+            ".\tA\tC\t.\t.\tEND=70",
             ".\tA\tA[2:7[\t1e3\tPASS\tDB",
         ];
         let bad = [
