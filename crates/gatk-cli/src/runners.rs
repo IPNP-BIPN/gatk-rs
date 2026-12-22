@@ -11826,6 +11826,10 @@ fn java_gzip(data: &[u8], level: u32) -> Vec<u8> {
 /// The three model inputs, `--contamination-table`, `--tumor-segmentation` and `--ob-priors`, are
 /// read where the engine's constructor reads them: after the header, before the stats check.
 pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
+    streamed_walk(parser, |stream| filter_mutect_calls_run(parser, stream))
+}
+
+fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_engine::accumulate_data::AccumulationAllele;
     use gatk_engine::allele_filter::GenotypeData;
     use gatk_engine::filtering_engine::{EngineArguments, Record};
@@ -11841,7 +11845,11 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
         text,
         intervals,
         ..
-    } = variant_walker_startup(parser, "FilterMutectCalls")?;
+    } = if stream {
+        variant_walker_startup_streamed(parser, "FilterMutectCalls")?.0
+    } else {
+        variant_walker_startup(parser, "FilterMutectCalls")?
+    };
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -12034,11 +12042,16 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
         .collect();
 
     drop(text);
-    let kept_indices = traversal_indices(&file.records, intervals.as_deref(), &input)?;
-    let kept: Vec<&htsjdk_vcf::variant::VariantContext> = kept_indices
-        .iter()
-        .map(|&index| &file.records[index])
-        .collect();
+    // The calls, for the engine and then for the output: read twice, or held whole.
+    let calls = || -> Result<Driven<'_>, Thrown> {
+        if stream {
+            return driven(&input, &file, intervals.as_deref(), false);
+        }
+        let kept = traversal_indices(&file.records, intervals.as_deref(), &input)?;
+        Ok(Box::new(kept.into_iter().map(|index| {
+            Ok(std::borrow::Cow::Borrowed(&file.records[index]))
+        })))
+    };
     let text_of = |value: &Value| value.format().unwrap_or_default();
     let values_of = |value: &Value| -> Vec<String> {
         match value {
@@ -12071,7 +12084,8 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
     };
 
     let mut records: Vec<Record> = Vec::new();
-    for variant in &kept {
+    for variant in calls()? {
+        let variant = &*variant?;
         variant.genotypes.decode();
         let reference = variant.reference();
         let reference_length = reference.len() as i32;
@@ -12320,26 +12334,16 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
     };
 
     drop(records);
-    drop(kept);
-    // Each input record moves into the output at its last emission and is cloned before then,
-    // so one copy of the calls is held rather than three.
-    let mut last_emission = vec![usize::MAX; file.records.len()];
-    for (emission, &index) in kept_indices.iter().enumerate() {
-        last_emission[index] = emission;
-    }
-    let mut slots: Vec<Option<htsjdk_vcf::variant::VariantContext>> =
-        file.records.into_iter().map(Some).collect();
-    let mut written = Vec::with_capacity(kept_indices.len());
-    for (emission, (&index, applied)) in kept_indices.iter().zip(&result.records).enumerate() {
-        let mut out = if last_emission[index] == emission {
-            slots[index]
-                .take()
-                .expect("moved at its last emission only")
-        } else {
-            slots[index]
-                .clone()
-                .expect("still held before its last emission")
-        };
+    let keep = variant_output_filter(parser, intervals.as_deref())?;
+    apply_sites_only(parser, &mut header, &mut []);
+    let sites_only = flag(parser, "sites-only-vcf-output");
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
+    let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
+    for (call, applied) in calls()?.zip(&result.records) {
+        let mut out = call?.into_owned();
+        if !keep(&out) {
+            continue;
+        }
         let mut filters = applied.filters.clone();
         filters.sort();
         filters.dedup();
@@ -12354,10 +12358,12 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
             out.attributes
                 .push((key.clone(), Value::Int(i64::from(*quality))));
         }
-        written.push(out);
+        if sites_only {
+            out.genotypes = Vec::new().into();
+        }
+        writer.write(&encoder, &out)?;
     }
-    drop(slots);
-    write_records(written)?;
+    writer.finish(parser)?;
     let stats_output = argument(parser, "filtering-stats")
         .unwrap_or_else(|| format!("{output}.filteringStats.tsv"));
     write_file(&stats_output, result.filtering_stats.as_bytes())?;
