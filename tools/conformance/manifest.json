@@ -8904,11 +8904,15 @@
         "Pileup",
         "PostProcessReadsForRSEM",
         "PrintDistantMates",
+        "PrintFileDiagnostics",
         "PrintReads",
         "PrintReadsSpark",
         "ReadAnonymizer",
+        "SplitCRAM",
         "SplitNCigarReads",
-        "SplitReads"
+        "SplitReads",
+        "UpdateVCFSequenceDictionary",
+        "UpdateVcfSequenceDictionary"
       ],
       "compare": {
         "mode": "lines"

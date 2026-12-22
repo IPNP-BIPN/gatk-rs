@@ -967,19 +967,37 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
 }
 
-/// `--sequence-dictionary`: the MASTER dictionary, read off a `.dict` file.
+/// `--sequence-dictionary`: the MASTER dictionary, which `ReferenceUtils.loadFastaDictionary` reads
+/// as SAM text whatever the file is.
 ///
-/// A `.dict` is a SAM header with `@SQ` lines and no records, so it parses as one. `None` where
-/// the argument was not given, which is what `masterSequenceDictionary == null` means.
+/// `None` where the argument was not given, which is what `masterSequenceDictionary == null` means.
 fn master_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let Some(path) = argument(parser, "sequence-dictionary") else {
         return Ok(None);
     };
-    // `SAMSequenceDictionaryExtractor` wraps the missing file in a bare `RuntimeException` with the
-    // path it was given for a message.
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| Thrown::non_user("java.lang.RuntimeException", path.clone()))?;
-    Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
+    let file = std::fs::File::open(&path).map_err(|_| no_input_stream(&path))?;
+    let header = text_header(std::io::BufReader::new(file)).map_err(|error| {
+        Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            format!("java.io.IOException: {error}"),
+        )
+    })?;
+    if header.sequences.is_empty() {
+        return Err(Thrown::user(format!(
+            "Unknown file is malformed: Could not read sequence dictionary from given fasta file \
+             {path}"
+        )));
+    }
+    Ok(Some(header))
+}
+
+/// `GATKPath.getInputStream` for a file that cannot be opened.
+fn no_input_stream(path: &str) -> Thrown {
+    let uri = gatk_tools::gatk_path::file_uri(path);
+    Thrown::non_user(
+        "java.lang.RuntimeException",
+        format!("Could not create open input stream for {path} (as URI {uri})"),
+    )
 }
 
 pub(crate) use gatk_tools::gatk_path::absolute_path as java_absolute_path;
@@ -15826,10 +15844,17 @@ pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
     };
     // `HTSAnalyzerFactory.getFileAnalyzer` prints the input as given before it chooses anything.
     println!("{input}");
-    let analyzer = analyzer_for(&input).map_err(refused)?;
+    // A directory's URI ends in a slash, so its name has no extension.
+    let slash = if std::path::Path::new(&input).is_dir() {
+        "/"
+    } else {
+        ""
+    };
+    let analyzer = analyzer_for(&format!("{input}{slash}")).map_err(refused)?;
     if analyzer == Analyzer::Bai {
-        let bytes = std::fs::read(&input)
-            .map_err(|error| Thrown::user(format!("Couldn't read {input}: {error}")))?;
+        let bytes = std::fs::read(&input).map_err(|_| {
+            Thrown::non_user("htsjdk.samtools.util.RuntimeIOException", input.clone())
+        })?;
         let report = bai_report(&bytes).map_err(refused)?;
         std::fs::write(&output, report).map_err(unwritten)?;
         // `BAIAnalyzer.doAnalysis` prints where it wrote, `analyze` then emits an empty line, and
@@ -15841,6 +15866,9 @@ pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
 
     let mut out = std::io::BufWriter::new(std::fs::File::create(&output).map_err(unwritten)?);
     let file = std::io::BufReader::new(std::fs::File::open(&input).map_err(|error| {
+        if analyzer == Analyzer::Crai {
+            return no_input_stream(&input);
+        }
         Thrown::non_user(
             "htsjdk.samtools.util.RuntimeIOException",
             match error.kind() {
@@ -28182,15 +28210,20 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
         .take(4)
         .read_to_end(&mut magic)
         .map_err(failed)?;
-    let mut input = std::io::Cursor::new(&magic).chain(input);
+    let input = std::io::Cursor::new(&magic).chain(input);
     if magic == gatk_tools::read_walker_refusal::BAM_MAGIC {
         return htsjdk_bam::reader::BamStreamReader::new(input)
             .map(|reader| reader.header.text)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error:?}")));
     }
+    text_header(input).map_err(failed)
+}
+
+/// `SAMTextHeaderCodec.decode`, which reads a text's leading `@` lines.
+fn text_header(mut input: impl std::io::BufRead) -> std::io::Result<SamHeader> {
     let mut leading = Vec::new();
-    while input.fill_buf().map_err(failed)?.starts_with(b"@") {
-        input.read_until(b'\n', &mut leading).map_err(failed)?;
+    while input.fill_buf()?.starts_with(b"@") {
+        input.read_until(b'\n', &mut leading)?;
     }
     let leading = String::from_utf8_lossy(&leading);
     // `SAMTextHeaderCodec.decode` fills a `new SAMFileHeader()`, whose constructor has already set

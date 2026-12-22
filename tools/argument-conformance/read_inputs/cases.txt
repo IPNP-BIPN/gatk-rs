@@ -159,3 +159,37 @@ long-cigar-short|PrintReads -I inputs/short_tag_cigar.bam -O {out}/o.sam
 cram-codecs-30|PrintReads -I inputs/codecs_30.cram -R inputs/r.fasta -O {out}/o.sam
 cram-codecs-31|PrintReads -I inputs/codecs_31.cram -R inputs/r.fasta -O {out}/o.sam
 cram-embedded|PrintReads -I inputs/ten_embedded.cram -R inputs/r.fasta -O {out}/o.sam
+dictionary-master-cram|CountReads -I inputs/bqsr.sam --sequence-dictionary inputs/ten.cram
+dictionary-master-absent|CountReads -I inputs/bqsr.sam --sequence-dictionary inputs/absent.dict
+dictionary-source-cram|UpdateVCFSequenceDictionary -V inputs/no_contigs.vcf --source-dictionary inputs/ten.cram -O {out}/o.vcf
+dictionary-source-cram-read|VcfToIntervalList -I read-inputs/dictionary-source-cram/o.vcf -O {out}/o.txt
+dictionary-update-cram|UpdateVcfSequenceDictionary -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/ten.cram -O {out}/o.vcf
+dictionary-update-cram-read|VcfToIntervalList -I read-inputs/dictionary-update-cram/o.vcf -O {out}/o.txt
+dictionary-sort-cram|SortVcf -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/ten.cram -O {out}/o.vcf
+dictionary-sort-cram-read|VcfToIntervalList -I read-inputs/dictionary-sort-cram/o.vcf -O {out}/o.txt
+dictionary-merge-cram|MergeVcfs -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/ten.cram -O {out}/o.vcf
+dictionary-merge-cram-read|VcfToIntervalList -I read-inputs/dictionary-merge-cram/o.vcf -O {out}/o.txt
+diagnose|PrintFileDiagnostics -I inputs/ten.cram -O {out}/o.txt
+diagnose-v21|PrintFileDiagnostics -I inputs/ten_v21.cram -O {out}/o.txt
+diagnose-v31|PrintFileDiagnostics -I inputs/ten_v31.cram -O {out}/o.txt
+diagnose-slices|PrintFileDiagnostics -I inputs/ten_slices.cram -O {out}/o.txt
+diagnose-slices-limit|PrintFileDiagnostics -I inputs/ten_slices.cram --count-limit 2 -O {out}/o.txt
+diagnose-embedded|PrintFileDiagnostics -I inputs/ten_embedded.cram -O {out}/o.txt
+diagnose-no-reference|PrintFileDiagnostics -I inputs/ten_noref.cram -O {out}/o.txt
+diagnose-codecs-30|PrintFileDiagnostics -I inputs/codecs_30.cram -O {out}/o.txt
+diagnose-codecs-31|PrintFileDiagnostics -I inputs/codecs_31.cram -O {out}/o.txt
+diagnose-cut|PrintFileDiagnostics -I inputs/ten_cut.cram -O {out}/o.txt
+diagnose-flipped|PrintFileDiagnostics -I inputs/ten_flipped.cram -O {out}/o.txt
+diagnose-crai|PrintFileDiagnostics -I inputs/ten.cram.crai -O {out}/o.txt
+diagnose-crai-absent|PrintFileDiagnostics -I inputs/absent.crai -O {out}/o.txt
+diagnose-bai-absent|PrintFileDiagnostics -I inputs/absent.bai -O {out}/o.txt
+diagnose-directory.cram|PrintFileDiagnostics -I {out} -O {out}/o.txt
+split-cram|SplitCRAM -I inputs/ten_slices.cram --shard-records 20 -O {out}/s%04d.cram
+split-cram-read|PrintFileDiagnostics -I read-inputs/split-cram/s0001.cram -O {out}/o.txt
+split-cram-v21|SplitCRAM -I inputs/ten_v21.cram --shard-records 20 -O {out}/s%04d.cram
+split-cram-v21-read|PrintFileDiagnostics -I read-inputs/split-cram-v21/s0001.cram -O {out}/o.txt
+split-cram-cut|SplitCRAM -I inputs/ten_cut.cram -O {out}/s%04d.cram
+cram-flipped|PrintReads -I inputs/ten_flipped.cram -R inputs/r.fasta -O {out}/o.sam
+cram-flipped-count|CountReads -I inputs/ten_flipped.cram -R inputs/r.fasta
+cram-flipped-query|PrintReads -I inputs/ten_flipped.cram -R inputs/r.fasta -L chr1:3000-3100 -O {out}/o.sam
+cram-cut|PrintReads -I inputs/ten_cut.cram -R inputs/r.fasta -O {out}/o.sam

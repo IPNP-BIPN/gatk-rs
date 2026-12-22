@@ -10,7 +10,7 @@ use gatk_tools::main_entry::Thrown;
 use gatk_tools::picard_update_vcf_dictionary::{read_dictionary, update, updated_header, Sequence};
 
 use super::{assert_readable, assert_writable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream};
-use crate::runners::{argument, flag};
+use crate::runners::{argument, dictionary_from_any, flag};
 use crate::vcf_stream::{Body, Records};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -92,6 +92,15 @@ fn extract_dictionary(path: &str) -> Result<Option<Vec<Sequence>>, Thrown> {
                     .collect()
             }),
         );
+    }
+    if lower.ends_with(".bam") || lower.ends_with(".cram") {
+        let sequences = dictionary_from_any(path)?.into_iter();
+        let sequences = sequences.map(|record| Sequence {
+            length: record.length.into(),
+            assembly: record.attributes.get("AS").map(str::to_string),
+            name: record.name,
+        });
+        return Ok(Some(sequences.collect()));
     }
     Ok(Some(read_dictionary(&read(path)?)))
 }
