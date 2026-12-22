@@ -186,15 +186,11 @@ pub fn quality_score_distribution<R: std::borrow::Borrow<BamRecord>>(
     for record in records {
         let record = record.borrow();
         let original = original_qualities(record)?;
-        // `qCounts` is indexed by a signed byte.
-        if let Some(quality) = record.base_qualities.iter().find(|q| !q.is_ascii()) {
-            return Err(out_of_bounds(i64::from(*quality as i8), 128));
-        }
         let calls = record.read_bases.len() == record.base_qualities.len()
             && !record.read_bases.iter().fold(false, |seen, base| {
                 seen | matches!(base, b'N' | b'n' | b'.')
             });
-        if original.is_none() && (include_no_calls || calls) {
+        if original.is_none() && (include_no_calls || calls) && record.base_qualities.is_ascii() {
             let (fours, rest) = record.base_qualities.as_chunks::<4>();
             for four in fours {
                 for (lane, quality) in lanes.iter_mut().zip(four) {
@@ -209,7 +205,10 @@ pub fn quality_score_distribution<R: std::borrow::Borrow<BamRecord>>(
         for (index, quality) in record.base_qualities.iter().enumerate() {
             let base = record.read_bases.get(index).copied().unwrap_or(b'N');
             if include_no_calls || !matches!(base, b'N' | b'n' | b'.') {
-                lanes[0][usize::from(*quality)] += 1;
+                // `qCounts` is indexed by a signed byte.
+                *lanes[0]
+                    .get_mut(usize::from(*quality))
+                    .ok_or_else(|| out_of_bounds(i64::from(*quality as i8), 128))? += 1;
                 if let Some(original) = &original {
                     let original = original
                         .get(index)

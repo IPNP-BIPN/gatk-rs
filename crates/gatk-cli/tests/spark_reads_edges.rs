@@ -47,6 +47,37 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     (outcome.status, outcome.stderr, output)
 }
 
+/// [`run`] where `{in}` is an indexed BAM of `sam`, each read changed into what no SAM text spells.
+fn run_bam(
+    case: &str,
+    sam: &str,
+    change: impl Fn(&mut htsjdk_bam::record::BamRecord),
+    args: &[&str],
+) -> (i32, String, String) {
+    let (header, mut records) = htsjdk_bam::sam_file::read_sam(sam).expect("the SAM text");
+    let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header)
+        .expect("a writer")
+        .with_index();
+    for record in &mut records {
+        change(record);
+        writer.write(record).expect("a record");
+    }
+    let (bytes, index) = writer.finish_with_index().expect("the BAM");
+    let bam = std::env::temp_dir().join(format!("gatk-cli-{case}-{}.bam", std::process::id()));
+    let bam = bam.to_string_lossy().to_string();
+    let bai = format!("{bam}.bai");
+    std::fs::write(&bam, bytes).expect("the BAM file");
+    std::fs::write(&bai, index).expect("the index file");
+    let args: Vec<&str> = args
+        .iter()
+        .map(|arg| if *arg == "{in}" { &bam } else { *arg })
+        .collect();
+    let outcome = run(case, sam, &args);
+    let _ = std::fs::remove_file(&bam);
+    let _ = std::fs::remove_file(&bai);
+    outcome
+}
+
 #[test]
 fn quality_yield_wants_a_coordinate_order() {
     let sam = format!("{HEADER}a\t0\t{READ}\n").replace("SO:coordinate", "SO:queryname");
@@ -331,23 +362,10 @@ fn the_table_is_made_of_the_arguments_as_given() {
 #[test]
 fn a_pileup_of_no_interval_is_empty() {
     let sam = matching(9, "10M", 10, "RG:Z:g1");
-    let (header, records) = htsjdk_bam::sam_file::read_sam(&sam).expect("the SAM text");
-    let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header)
-        .expect("a writer")
-        .with_index();
-    for record in &records {
-        writer.write(record).expect("a record");
-    }
-    let (bytes, index) = writer.finish_with_index().expect("the BAM");
-    let bam = std::env::temp_dir().join(format!("gatk-cli-indexed-{}.bam", std::process::id()));
-    let bam = bam.to_string_lossy().to_string();
-    let bai = format!("{bam}.bai");
-    std::fs::write(&bam, bytes).expect("the BAM file");
-    std::fs::write(&bai, index).expect("the index file");
     let pileup = [
         "PileupSpark",
         "-I",
-        &bam,
+        "{in}",
         "-R",
         "{ref}",
         "-O",
@@ -356,11 +374,10 @@ fn a_pileup_of_no_interval_is_empty() {
     ];
     // An interval without a read is a shard, and refused.
     for (interval, expected) in [("unmapped", 0), ("chr1:500-510", 3)] {
-        let (status, stderr, _) = run("interval", &sam, &[&pileup[..], &[interval]].concat());
+        let args = [&pileup[..], &[interval]].concat();
+        let (status, stderr, _) = run_bam("interval", &sam, |_| {}, &args);
         assert_eq!(status, expected, "{interval}: {stderr}");
     }
-    let _ = std::fs::remove_file(&bam);
-    let _ = std::fs::remove_file(&bai);
 }
 
 /// The writer of a single BAM asks for the references in order, for its index, and no more.
@@ -410,4 +427,28 @@ fn a_bam_whose_references_go_back_is_not_indexed() {
         }
     }
     let _ = std::fs::remove_file(&bam);
+}
+
+/// A no-call is passed over before its quality is looked at, and a quality is a signed byte.
+#[test]
+fn a_quality_no_count_holds_is_refused_under_a_called_base_alone() {
+    let args = ["QualityScoreDistributionSpark", "-I", "{in}", "-O", "{out}"];
+    let sam = matching(9, "10M", 10, "RG:Z:g1");
+    let high_at = |at: usize| {
+        let change = move |read: &mut htsjdk_bam::record::BamRecord| {
+            read.read_bases[4] = b'N';
+            read.base_qualities[at] = 200;
+        };
+        run_bam("high", &sam, change, &args)
+    };
+    let (status, stderr, output) = high_at(4);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(
+        output.ends_with("QUALITY\tCOUNT_OF_Q\n30\t9\n\n"),
+        "{output}"
+    );
+    let (status, stderr, _) = high_at(5);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = "Index -56 out of bounds for length 128";
+    assert!(stderr.contains(refusal), "{stderr}");
 }
