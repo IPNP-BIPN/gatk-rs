@@ -24,9 +24,13 @@ pub trait Spill: Sized {
     fn unspill(input: &mut impl BufRead) -> std::io::Result<Option<Self>>;
 }
 
+/// A number for each item of a run, that settles the order of two where theirs differ.
+pub type Keys<T> = fn(&[T]) -> Vec<u128>;
+
 /// Items pushed in input order, sorted with `compare` when [`Self::finish`] is called.
 pub struct ExternalSorter<T, F> {
     compare: F,
+    keys: Option<Keys<T>>,
     budget: usize,
     dir: PathBuf,
     buffer: Vec<T>,
@@ -40,12 +44,21 @@ impl<T: Spill, F: Fn(&T, &T) -> Ordering + Copy> ExternalSorter<T, F> {
     pub fn new(compare: F, budget: usize, dir: impl Into<PathBuf>) -> Self {
         ExternalSorter {
             compare,
+            keys: None,
             budget,
             dir: dir.into(),
             buffer: Vec::new(),
             used: 0,
             runs: Vec::new(),
             len: 0,
+        }
+    }
+
+    /// The same order, with `keys` asked before `compare`, which has to look the items up in memory.
+    pub fn with_keys(self, keys: Keys<T>) -> Self {
+        ExternalSorter {
+            keys: Some(keys),
+            ..self
         }
     }
 
@@ -68,8 +81,19 @@ impl<T: Spill, F: Fn(&T, &T) -> Ordering + Copy> ExternalSorter<T, F> {
         self.len == 0
     }
 
+    fn sort(&mut self) {
+        let compare = self.compare;
+        let Some(keys) = self.keys else {
+            return self.buffer.sort_by(compare);
+        };
+        let keys = keys(&self.buffer);
+        let mut keyed: Vec<_> = keys.into_iter().zip(self.buffer.drain(..)).collect();
+        keyed.sort_by(|(a, left), (b, right)| a.cmp(b).then_with(|| compare(left, right)));
+        self.buffer.extend(keyed.into_iter().map(|(_, item)| item));
+    }
+
     fn spill(&mut self) -> std::io::Result<()> {
-        self.buffer.sort_by(self.compare);
+        self.sort();
         let run = write_run(&self.dir, self.buffer.drain(..).map(Ok))?;
         self.runs.push(run);
         self.used = 0;
@@ -87,7 +111,7 @@ impl<T: Spill, F: Fn(&T, &T) -> Ordering + Copy> ExternalSorter<T, F> {
     /// The items in order. Nothing spilled: the buffer, sorted in place. Otherwise a k-way merge of
     /// the runs and of what is left in memory, which is the last run.
     pub fn finish(mut self) -> std::io::Result<Sorted<T, F>> {
-        self.buffer.sort_by(self.compare);
+        self.sort();
         merge(self.runs, self.buffer, self.compare)
     }
 }
@@ -375,14 +399,57 @@ impl SortedRead {
         htsjdk_bam::coordinate::compare(&self.clone().into_record(), &other.clone().into_record())
     }
 
+    /// The names' first 128 bits that are not the same in all of them: the names of a run of the
+    /// sequencer share most of theirs. A number per read, in the order of the names.
+    pub fn name_keys(reads: &[Self]) -> Vec<u128> {
+        let first = reads.first().map_or(&[][..], Self::name);
+        let mut differs = vec![0u8; 256.max(first.len())];
+        for name in reads.iter().map(Self::name) {
+            if name.len() > differs.len() {
+                differs.resize(name.len(), 0);
+            }
+            let paired = name.len().min(first.len());
+            for ((differs, a), b) in differs.iter_mut().zip(name).zip(first) {
+                *differs |= a ^ b;
+            }
+            // Past the end of a name there is a zero, less than any letter.
+            for (differs, letter) in differs[paired..].iter_mut().zip(&name[paired..]) {
+                *differs |= letter;
+            }
+            for (differs, letter) in differs[paired..].iter_mut().zip(&first[paired..]) {
+                *differs |= letter;
+            }
+        }
+        // Of each place, the bits from the highest that differs down.
+        let mut left = 128;
+        let mut places = Vec::new();
+        for (at, differs) in differs.into_iter().enumerate() {
+            let bits = 8 - differs.leading_zeros();
+            if bits > left {
+                break;
+            }
+            if bits > 0 {
+                left -= bits;
+                places.push((at, bits));
+            }
+        }
+        let key = |name: &[u8]| {
+            places.iter().fold(0, |key, &(at, bits)| {
+                let letter = name.get(at).copied().unwrap_or(0);
+                key << bits | u128::from(letter & (u8::MAX >> (8 - bits)))
+            })
+        };
+        reads.iter().map(|read| key(read.name())).collect()
+    }
+
     /// `SAMRecordQueryNameComparator.compare`, whose last tie-break is a tag.
     pub fn by_query_name(&self, other: &Self) -> Ordering {
         if let Some(reads) = self.both(other) {
             let [left, right] = reads.map(name);
-            let [a, b] = reads.map(fields);
-            let order = left
-                .cmp(right)
-                .then_with(|| htsjdk_bam::query_name::compare(&a, &b));
+            let order = left.cmp(right).then_with(|| {
+                let [a, b] = reads.map(fields);
+                htsjdk_bam::query_name::compare(&a, &b)
+            });
             if order != Ordering::Equal {
                 return order;
             }
@@ -711,8 +778,13 @@ mod tests {
         });
         sorted.push(SortedRead::new(whole[whole.len() - 1].clone()));
         assert!(sorted[sorted.len() - 1].encoded().is_none());
-        for (a, left) in whole.iter().zip(&sorted) {
-            for (b, right) in whole.iter().zip(&sorted) {
+        let keys = SortedRead::name_keys(&sorted);
+        assert!(keys.iter().any(|key| *key != keys[0]));
+        for ((a, left), key) in whole.iter().zip(&sorted).zip(&keys) {
+            for ((b, right), other) in whole.iter().zip(&sorted).zip(&keys) {
+                if key != other {
+                    assert_eq!(key.cmp(other), a.read_name.cmp(&b.read_name));
+                }
                 assert_eq!(
                     left.by_coordinate(right),
                     htsjdk_bam::coordinate::compare(a, b),

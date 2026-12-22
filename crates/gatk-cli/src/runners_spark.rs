@@ -4415,6 +4415,9 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     };
     let mut by_name =
         gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, tmp_dir(parser));
+    if !name_grouped {
+        by_name = by_name.with_keys(SortedRead::name_keys);
+    }
     // `createReadGroupFormatMap`, over the reads before any is dropped.
     let mut ranges: Vec<(&str, QualityRange)> = driver
         .read_groups
@@ -6898,6 +6901,9 @@ fn take_reads(
     };
     let mut sorter =
         gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, tmp_dir(parser));
+    if sort_order == Some("queryname") {
+        sorter = sorter.with_keys(SortedRead::name_keys);
+    }
     for record in records {
         sorter.push(record?.into()).map_err(sort_failure(output))?;
     }
