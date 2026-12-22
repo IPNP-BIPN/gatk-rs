@@ -258,7 +258,7 @@ pub fn calculate_ref_confidence_records(
         if let Some(call) = *call {
             results.extend(open.take().map(RefRecord::Sites));
             results.push(RefRecord::Call(match population {
-                Some(priors) => priors.apply(call).map_err(runtime)?,
+                Some(priors) => priors.apply(call)?,
                 None => call.clone(),
             }));
             continue;
@@ -286,7 +286,7 @@ pub fn calculate_ref_confidence_records(
         run.sites.push(site);
         if let Some(priors) = population {
             let record = run.records().next().expect("the one site");
-            results.push(RefRecord::Call(priors.apply(&record).map_err(runtime)?));
+            results.push(RefRecord::Call(priors.apply(&record)?));
             open = None;
         }
     }

@@ -9897,10 +9897,7 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
         )
         .map_err(|refusal| match refusal {
             posteriors::Refused::Counts { .. } => Thrown::user(refusal.message(&vc.contig)),
-            posteriors::Refused::References { .. } => Thrown::non_user(
-                "java.lang.IllegalStateException",
-                refusal.message(&vc.contig),
-            ),
+            _ => Thrown::non_user(refusal.class(), refusal.message(&vc.contig)),
         })?;
 
         if let Some(prior) = &answer.prior {
