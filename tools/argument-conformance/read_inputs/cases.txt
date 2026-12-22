@@ -251,6 +251,10 @@ text-utf8-of-bam|PrintReads -I inputs/bam_utf8.bam --disable-read-filter Wellfor
 text-utf8-header|PrintReadsHeader -I inputs/bam_utf8.bam -O {out}/o.txt
 text-latin1|PrintReads -I inputs/text_latin1.sam --disable-read-filter WellformedReadFilter -O {out}/o.sam
 text-quality-94|PrintReads -I inputs/bam_quality_94.bam -O {out}/o.sam
+bqsr-quality-94|BaseRecalibrator -I inputs/bam_quality_94.bam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+apply-quality-94-emit|ApplyBQSR -I inputs/bam_quality_94.bam -bqsr read-inputs/bqsr-table/o.table --emit-original-quals -O {out}/o.sam
+apply-quality-94-missing|ApplyBQSR -I inputs/bam_quality_94.bam -bqsr read-inputs/bqsr-table/o.table --allow-missing-read-group -O {out}/o.sam
+apply-quality-94-static|ApplyBQSR -I inputs/bam_quality_94.bam -bqsr read-inputs/bqsr-table/o.table --allow-missing-read-group --static-quantized-quals 10 -O {out}/o.sam
 text-gzip-cut|CountReads -I inputs/text_cut.sam.gz
 past-window|PrintReads -I inputs/past_window.sam --disable-read-filter WellformedReadFilter -O {out}/o.bam
 past-window-unindexed|PrintReads -I inputs/past_window.sam --disable-read-filter WellformedReadFilter --create-output-bam-index false -O {out}/o.bam
