@@ -272,8 +272,14 @@ pub fn features(read: &Read, reference: &[u8], surround: Surround) -> Vec<Featur
 ///
 /// Only a band around the diagonal is filled: a path that leaves a band `width` wide on each side
 /// has more than `width` edits, so a distance within the band's width is the distance, and a
-/// greater one is asked again of a band twice as wide.
+/// greater one is asked again of a band twice as wide. What the two begin and end with alike costs
+/// nothing, which on most reads leaves the bases between their first and last difference.
 pub fn edit_distance(a: &[u8], b: &[u8]) -> i32 {
+    let alike = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[alike..], &b[alike..]);
+    let alike = a.iter().rev().zip(b.iter().rev());
+    let alike = alike.take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[..a.len() - alike], &b[..b.len() - alike]);
     let longest = a.len().max(b.len());
     let mut width = a.len().abs_diff(b.len()).max(8);
     loop {
@@ -877,23 +883,36 @@ pub fn compute_likelihood_local(
         .iter()
         .position(|base| *base == first)
         .unwrap_or(0);
-    let mut result = 0.0;
-    for i in 0..read.key.len() {
-        let index = i + starting_point;
-        if index >= hap_key_length {
-            break;
-        }
-        let location = (haplotype.key[index] & 0xff).min(read.max_hmer + 1);
-        let mut prob = read.prob(i, location);
-        // Precision.equals(prob, 0.0): within one ulp of zero.
-        if prob.abs() <= f64::from_bits(1) {
-            prob = LOWEST_PROB;
-        }
-        // `Math.log10`, whose HotSpot intrinsic is correctly rounded (htsjdk-rs decision 0006);
-        // the platform's is not, and the score is printed to its last digit by GroundTruthScorer.
-        result += jmath::math::log10(prob);
+    thread_local! {
+        /// The logarithms last taken: the cells of a matrix come from the base qualities, so few
+        /// are distinct.
+        static LOGS: std::cell::RefCell<Vec<(f64, f64)>> =
+            std::cell::RefCell::new(vec![(1.0, 0.0); 1 << 10]);
     }
-    Ok(result)
+    LOGS.with_borrow_mut(|logs| {
+        let mut result = 0.0;
+        for i in 0..read.key.len() {
+            let index = i + starting_point;
+            if index >= hap_key_length {
+                break;
+            }
+            let location = (haplotype.key[index] & 0xff).min(read.max_hmer + 1);
+            let mut prob = read.prob(i, location);
+            // Precision.equals(prob, 0.0): within one ulp of zero.
+            if prob.abs() <= f64::from_bits(1) {
+                prob = LOWEST_PROB;
+            }
+            // `Math.log10`, whose HotSpot intrinsic is correctly rounded (htsjdk-rs decision 0006);
+            // the platform's is not, and the score is printed to its last digit by GroundTruthScorer.
+            let slot =
+                &mut logs[(prob.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize];
+            if slot.0 != prob {
+                *slot = (prob, jmath::math::log10(prob));
+            }
+            result += slot.1;
+        }
+        Ok(result)
+    })
 }
 
 /// `scoreFeature(fr, altBase)`: the read's haplotype against the reference's, from the hmer before

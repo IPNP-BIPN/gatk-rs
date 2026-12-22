@@ -15436,7 +15436,7 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
         let end = read.alignment_start + read.cigar.reference_length() as i32 - 1;
         let bases = match reference.as_mut() {
             Some(reference) => reference
-                .query(&contig, read.alignment_start, end)
+                .query_windowed(&contig, read.alignment_start, end)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
             None => Vec::new(),
         };
@@ -15951,7 +15951,7 @@ fn ground_truth_scorer_traverse(
         };
         let window = match reference.as_mut() {
             Some(reference) => reference
-                .query(&contig, window_start, window_end)
+                .query_windowed(&contig, window_start, window_end)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
             None => Vec::new(),
         };

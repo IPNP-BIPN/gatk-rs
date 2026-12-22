@@ -136,7 +136,9 @@ impl ReferenceFileSource {
     }
 
     /// [`ReferenceFileSource::query`] for a caller whose queries mostly move forward a little at
-    /// a time: each miss reads a mebibase ahead, and the queries inside it are answered from it.
+    /// a time: a miss a little further on than the bases held reads four times as many of them, up
+    /// to a mebibase, and the queries inside them are answered from them. Any other miss reads what
+    /// was asked for, so queries in no order cost no more than `query`.
     /// The flattening is base by base, so a slice of a longer query is the shorter query; a
     /// query `query` refuses, or a read ahead that fails, goes to `query` itself.
     pub fn query_windowed(
@@ -158,7 +160,17 @@ impl ReferenceFileSource {
         if start < 1 || stop < start || stop as usize > length {
             return self.query(contig, start, stop);
         }
-        let end = (stop.max(start.saturating_add(WINDOW - 1)) as usize).min(length) as i32;
+        let ahead = match &self.window {
+            Some((name, first, bases))
+                if name == contig
+                    && (*first..=(first + bases.len() as i32).saturating_add(WINDOW))
+                        .contains(&start) =>
+            {
+                (bases.len() as i32).saturating_mul(4).min(WINDOW)
+            }
+            _ => 1,
+        };
+        let end = (stop.max(start.saturating_add(ahead - 1)) as usize).min(length) as i32;
         match self.query(contig, start, end) {
             Ok(bases) => {
                 let answer = bases[..(stop - start + 1) as usize].to_vec();

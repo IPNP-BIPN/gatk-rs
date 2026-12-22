@@ -355,7 +355,7 @@ fn ground_truth_reads_builder_traverse(
                  start: i32,
                  end: i32| {
         source
-            .query(contig, start, end)
+            .query_windowed(contig, start, end)
             .map_err(|error| Thrown::user(format!("{error:?}")))
     };
     let mut count = 0i32;
