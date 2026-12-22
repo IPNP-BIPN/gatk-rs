@@ -14,6 +14,7 @@
  *     error\t<case>\t<the exception class>:<its message>
  *     kind\t<case>\t<commandline, user or other>
  *     line\t<case>\t<a text file the run left>\t<a line of it>
+ *     line\t<case>\t<a BAM the run left>\t<the bytes of a record of it, in hexadecimal>
  *
  * A text file's header lines are left out where they name the run (`@PG`, `##`), and so is what a
  * refused run left. The name of a SAM's columns is not checked: they are the record's text.
@@ -21,13 +22,18 @@
  * Usage: ReadInputsDump
  */
 
+import htsjdk.samtools.util.BlockCompressedInputStream;
+
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 
 public class ReadInputsDump {
@@ -88,6 +94,9 @@ public class ReadInputsDump {
         try (final var files = Files.list(dir)) {
             for (final Path file : files.sorted().toList()) {
                 final String relative = file.getFileName().toString();
+                if (relative.endsWith(".bam")) {
+                    records(file).forEach(record -> System.out.printf("line\t%s\t%s\t%s%n", name, relative, record));
+                }
                 if (!relative.matches(".*\\.(sam|table|txt|csv)")) {
                     continue;
                 }
@@ -98,5 +107,25 @@ public class ReadInputsDump {
                 }
             }
         }
+    }
+
+    /** What a BAM holds past its header, which names the run. */
+    static List<String> records(final Path file) throws Exception {
+        final ByteBuffer bam;
+        try (final var stream = new BlockCompressedInputStream(file.toFile())) {
+            bam = ByteBuffer.wrap(stream.readAllBytes()).order(ByteOrder.LITTLE_ENDIAN);
+        }
+        bam.position(4);
+        bam.get(new byte[bam.getInt()]);
+        for (int references = bam.getInt(); references > 0; references--) {
+            bam.get(new byte[bam.getInt() + 4]);
+        }
+        final List<String> records = new ArrayList<>();
+        while (bam.hasRemaining()) {
+            final byte[] record = new byte[bam.getInt()];
+            bam.get(record);
+            records.add(HexFormat.of().formatHex(record));
+        }
+        return records;
     }
 }

@@ -579,6 +579,55 @@ pub(crate) fn pedigree_thrown(error: gatk_engine::sample_db::PedigreeError) -> T
     }
 }
 
+/// Whether `filters`, as the tools' own do, look at no more of a read than its fields, its cigar,
+/// its qualities, its length and its read group.
+fn looks_at_no_more(filters: &[gatk_tools::filter_resolution::ResolvedFilter]) -> bool {
+    const LEAN: [&str; 11] = [
+        "AllowAllReadsReadFilter",
+        "FirstOfPairReadFilter",
+        "MappedReadFilter",
+        "MappingQualityReadFilter",
+        "NonZeroFragmentLengthReadFilter",
+        "NotDuplicateReadFilter",
+        "NotSecondaryAlignmentReadFilter",
+        "NotSupplementaryAlignmentReadFilter",
+        "PairedReadFilter",
+        "ProperlyPairedReadFilter",
+        "WellformedReadFilter",
+    ];
+    filters
+        .iter()
+        .all(|filter| LEAN.contains(&filter.name.as_str()))
+}
+
+/// What `filters` are to `gatk_tools::sam_output::copy_to` as `lean`. Only `WellformedReadFilter` asks
+/// for a tag, and so does the validation of every read when it is not SILENT.
+fn lean(
+    parser: &Parser,
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+) -> Option<&'static [[u8; 2]]> {
+    const GROUP: &[[u8; 2]] = &[*b"RG"];
+    let silent = argument(parser, "read-validation-stringency").is_none_or(|it| it == "SILENT");
+    let asks = |filter: &gatk_tools::filter_resolution::ResolvedFilter| {
+        filter.name == "WellformedReadFilter"
+    };
+    let tags = match silent && !filters.iter().any(asks) {
+        true => &[],
+        false => GROUP,
+    };
+    looks_at_no_more(filters).then_some(tags)
+}
+
+/// Tells the source of a tool that only counts its reads so, unless a filter looks at more of them.
+fn only_counts(
+    source: &mut ReadsDataSource,
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+) {
+    if looks_at_no_more(filters) {
+        source.only_count();
+    }
+}
+
 /// The predicate the resolved list becomes, once a header exists to read a filter against.
 fn read_filter<'a>(
     parser: &'a Parser,
@@ -1541,11 +1590,12 @@ pub fn count_reads(parser: &Parser) -> Outcome {
     // The plugin descriptor is validated while the command line is PARSED, so its refusals come
     // before the input is even opened.
     let ReadWalkerStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = read_walker_startup(parser, "CountReads")?;
+    only_counts(&mut source, &filters);
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
@@ -2419,10 +2469,23 @@ pub fn print_reads(parser: &Parser) -> Outcome {
     // The tool returns nothing, so `handleResult` prints nothing.
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::print_reads::print_reads_to(
-            path, &source, &options, &filter, level, deflater, md5,
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            level,
+            deflater,
+            md5,
         )
-        .map_err(reads_traversal_error)?
-        .map_err(|error| could_not_write(&output, error))
+        .map_err(|error| {
+            rewrite_failure(
+                &output,
+                error,
+                reads_traversal_error,
+                |never| match never {},
+            )
+        })
     })
 }
 
@@ -3101,11 +3164,12 @@ fn number_or(parser: &Parser, long_name: &str, default: i32) -> i32 {
 /// what is printed.
 pub fn count_bases(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = read_walker_startup(parser, "CountBases")?;
+    only_counts(&mut source, &filters);
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_bases(&source, &intervals, &filter)
@@ -3125,11 +3189,12 @@ pub fn count_bases(parser: &Parser) -> Outcome {
 /// is on a different one, so the traversal carries the header's names rather than the indices.
 pub fn flag_stat(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = read_walker_startup(parser, "FlagStat")?;
+    only_counts(&mut source, &filters);
 
     let filter = read_filter(parser, &filters, &header)?;
     let mut status = gatk_tools::counting_walkers::FlagStatus::default();
@@ -14224,7 +14289,14 @@ pub fn unmark_duplicates(parser: &Parser) -> Outcome {
     };
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::unmark_duplicates::unmark_duplicates_to(
-            path, &source, &options, &filter, level, deflater, md5,
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            level,
+            deflater,
+            md5,
         )
         .map_err(|error| {
             rewrite_failure(
@@ -15794,7 +15866,7 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
     // dictionary it prints is the REFERENCE's, which is why this is formatted here. Measured on
     // row 6 of this tool's array, where the reads are on `chr1` and `--reference` is the fasta
     // that carries `chrOther`; the port answered a `SAMFormatException` at three.
-    let traversal_failure = |error| match error {
+    let reference_failure = |error| match error {
         gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
             "Contig {contig} not present in the sequence dictionary {}\n",
             gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
@@ -15802,19 +15874,24 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
         other => reads_traversal_error(other),
     };
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        use gatk_tools::left_align_indels::Refusal;
         gatk_tools::left_align_indels::left_align_indels_to(
             path,
             &source,
             &mut reference,
             &options,
             &filter,
+            lean(parser, &filters),
             level,
             deflater,
             md5,
         )
         .map_err(|error| {
-            rewrite_failure(&output, error, traversal_failure, |error| {
-                Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
+            rewrite_failure(&output, error, reads_traversal_error, |error| match error {
+                Refusal::Reference(error) => reference_failure(error),
+                Refusal::Alignment(error) => {
+                    Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
+                }
             })
         })
     })
