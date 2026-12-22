@@ -9,7 +9,7 @@
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::integer_type;
+use htsjdk_bam::tag::{integer_type, TagValue};
 use htsjdk_cram::block::{BlockHeader, CompressionMethod};
 use htsjdk_cram::compression_header::CompressionHeader;
 use htsjdk_cram::container::ContainerHeader;
@@ -21,7 +21,7 @@ use htsjdk_cram::varint::read_unsigned_itf8;
 use noodles_cram::io::reader::Container;
 use noodles_fasta::repository::Sequence;
 use noodles_sam::alignment::record::cigar::op::Kind;
-use noodles_sam::alignment::record::data::field::{value::Array, Value};
+use noodles_sam::alignment::record::data::field::{value::Array, Tag, Value};
 use noodles_sam::alignment::record::{QualityScoresRef, SequenceRef};
 use noodles_sam::alignment::Record as _;
 use std::borrow::Cow;
@@ -71,6 +71,7 @@ pub(super) struct Decoder {
     repository: noodles_fasta::Repository,
     last: Region,
     tags: TagBlock,
+    counted: bool,
 }
 
 thread_local! {
@@ -79,8 +80,13 @@ thread_local! {
 }
 
 impl Decoder {
-    /// `None` for a header noodles would number otherwise.
-    pub(super) fn new(header: &SamHeader, reference: &std::path::Path) -> Option<Decoder> {
+    /// `None` for a header noodles would number otherwise. The records of a decoder for reads that
+    /// are only `counted` hold what `ReadsDataSource::only_count` says.
+    pub(super) fn new(
+        header: &SamHeader,
+        reference: &std::path::Path,
+        counted: bool,
+    ) -> Option<Decoder> {
         use noodles_sam::header::record::value::{map, Map};
         let mut builder = noodles_sam::Header::builder();
         for sequence in &header.sequences {
@@ -108,6 +114,7 @@ impl Decoder {
             repository: noodles_fasta::Repository::new(spans),
             last,
             tags: TagBlock::default(),
+            counted,
         })
     }
 
@@ -132,6 +139,9 @@ impl Decoder {
 
     fn records(&mut self, bytes: &[u8]) -> io::Result<Vec<BamRecord>> {
         let (encodings, preservation, slices) = headers(bytes).ok_or_else(|| left("headers"))?;
+        if self.counted && !passes(&preservation.tag_id_dictionary) {
+            return Err(left("tags to look at"));
+        }
         let mut container = Container::default();
         noodles_cram::io::Reader::new(bytes).read_container(&mut container)?;
         let compression = container.compression_header()?;
@@ -155,8 +165,14 @@ impl Decoder {
             last();
             let (core, external) = slice.decode_blocks()?;
             // Without names kept, a read whose mate is elsewhere still has its own.
-            if holds_a_star(&encodings, &external).unwrap_or(preservation.preserve_read_names) {
+            let star = || holds_a_star(&encodings, &external);
+            if !self.counted && star().unwrap_or(preservation.preserve_read_names) {
                 return Err(left("a read named *"));
+            }
+            // Which htsjdk refuses, and of which noodles takes the lowest two bits.
+            let codes = block(b"BS", &encodings, &external);
+            if codes.is_some_and(|codes| codes.iter().any(|code| *code > 3)) {
+                return Err(left("a substitution of no base"));
             }
             let records = slice.records(
                 &self.repository,
@@ -175,7 +191,8 @@ impl Decoder {
             };
             let first = out.len();
             for record in records.iter() {
-                out.push(bam_record(&record, &self.header, region, &mut self.tags)?);
+                let tags = (!self.counted).then_some(&mut self.tags);
+                out.push(bam_record(&record, &self.header, region, tags)?);
             }
             join_mates(&mut out[first..], &encodings, &external)
                 .ok_or_else(|| left("mates joined otherwise"))?;
@@ -193,6 +210,19 @@ fn holds_a_star(encodings: &EncodingMap, external: &[(i32, Cow<'_, [u8]>)]) -> O
     let (_, names) = external.iter().find(|(block, _)| *block == id)?;
     let star = || names.split(|byte| byte == stop).any(|name| name == b"*");
     (encoding.id == EncodingId::ByteArrayStop).then(|| names.contains(&b'*') && star())
+}
+
+/// Whether [`bam_record`] takes the tags of any read of the container, for reads whose tags it does
+/// not look at: none that it leaves to htsjdk-cram, and no read group but the one a read has a series
+/// for.
+fn passes(dictionary: &[Vec<[u8; 3]>]) -> bool {
+    dictionary.iter().all(|tags| {
+        let mut names: Vec<_> = tags.iter().map(|[one, other, _]| [*one, *other]).collect();
+        names.sort_unstable();
+        let twice = names.windows(2).any(|pair| pair[0] == pair[1]);
+        let hexadecimal = tags.iter().any(|[_, _, ty]| *ty == b'H');
+        !twice && !hexadecimal && !names.contains(b"RG") && !names.contains(b"cF")
+    })
 }
 
 /// What noodles keeps to itself of a container's headers: how its series are encoded, what it
@@ -214,6 +244,18 @@ fn headers(bytes: &[u8]) -> Option<(EncodingMap, PreservationMap, Vec<SliceHeade
         .map(slice)
         .collect::<Option<_>>()?;
     Some((compression.encodings, compression.preservation, slices))
+}
+
+/// The block of a series that has one of its own.
+fn block<'a>(
+    name: &[u8; 2],
+    encodings: &EncodingMap,
+    external: &'a [(i32, Cow<'_, [u8]>)],
+) -> Option<&'a [u8]> {
+    let encoding = encodings.get(DataSeries::by_canonical_name(name)?)?;
+    let (id, _) = read_unsigned_itf8(&encoding.parameters).ok()?;
+    let (_, block) = external.iter().find(|(block, _)| *block == id)?;
+    (encoding.id == EncodingId::External).then_some(block)
 }
 
 /// The `count` numbers of a series that has a block of its own or is one number throughout, as
@@ -238,9 +280,8 @@ fn series(
     }
     let encoding = encodings.get(DataSeries::by_canonical_name(name)?)?;
     match (encoding.id, &numbers(&encoding.parameters)?[..]) {
-        (EncodingId::External, [id]) => {
-            let (_, block) = external.iter().find(|(block, _)| block == id)?;
-            numbers(block).filter(|numbers| numbers.len() == count)
+        (EncodingId::External, [_]) => {
+            numbers(block(name, encodings, external)?).filter(|numbers| numbers.len() == count)
         }
         // One symbol, of a code of no bits.
         (EncodingId::Huffman, [1, number, 1, 0]) => Some(vec![*number; count]),
@@ -262,34 +303,39 @@ fn join_mates(
 ) -> Option<()> {
     const DETACHED: i32 = 2;
     const MATE_DOWNSTREAM: i32 = 4;
-    let flags = series(b"CF", records.len(), encodings, external)?;
-    let detached = flags.iter().filter(|&flags| flags & DETACHED != 0).count();
-    let mut mate_flags = series(b"MF", detached, encodings, external)?.into_iter();
+    let mut flags = series(b"CF", records.len(), encodings, external)?;
+    for flags in &mut flags {
+        *flags &= DETACHED | MATE_DOWNSTREAM;
+    }
+    let of = |wanted: i32, name| {
+        let count = flags.iter().filter(|&flags| flags & wanted != 0).count();
+        Some(series(name, count, encodings, external)?.into_iter())
+    };
+    let mut mate_flags = of(DETACHED, b"MF")?;
+    if flags.contains(&(DETACHED | MATE_DOWNSTREAM)) {
+        return None;
+    }
+    let mut between = of(MATE_DOWNSTREAM, b"NF")?;
 
     let mut pairs = Vec::new();
-    let mut waiting = std::collections::HashMap::new();
-    for (i, (record, flags)) in records.iter().zip(&flags).enumerate() {
-        if flags & DETACHED != 0 {
+    let mut joined = vec![false; records.len()];
+    for (first, flag) in flags.iter().enumerate() {
+        if *flag != MATE_DOWNSTREAM {
             continue;
         }
-        let downstream = flags & MATE_DOWNSTREAM != 0;
-        match waiting.remove(record.read_name.as_str()) {
-            None if downstream && record.flags & 1 != 0 => {
-                waiting.insert(record.read_name.as_str(), i);
-            }
-            Some(first) if !downstream => pairs.push((first, i)),
-            None if !downstream => {}
-            _ => return None,
+        let second = first + 1 + usize::try_from(between.next()?).ok()?;
+        let joined = std::mem::replace(joined.get_mut(second)?, true);
+        let alike = records[first].read_name == records[second].read_name;
+        if joined || !alike || flags[second] != 0 || records[first].flags & 1 == 0 {
+            return None;
         }
-    }
-    if !waiting.is_empty() {
-        return None;
+        pairs.push((first, second));
     }
 
     for (record, flags) in records.iter_mut().zip(&flags) {
-        let mate = match flags & DETACHED {
-            0 => 0,
-            _ => mate_flags.next()?,
+        let mate = match *flags {
+            DETACHED => mate_flags.next()?,
+            _ => 0,
         };
         if record.flags & 1 != 0 {
             record.flags = record.flags & !0x28 | (mate as u16 & 1) << 5 | (mate as u16 & 2) << 2;
@@ -338,12 +384,13 @@ const BAM_BASE: [u8; 256] = {
     table
 };
 
-/// `region` is where the slice's reference bases start and the bases.
+/// `region` is where the slice's reference bases start and the bases. Without `tags`, the read is
+/// only counted.
 fn bam_record(
     record: &noodles_cram::Record<'_>,
     header: &noodles_sam::Header,
     region: Option<(usize, &[u8])>,
-    tags: &mut TagBlock,
+    tags: Option<&mut TagBlock>,
 ) -> io::Result<BamRecord> {
     let index = |id: Option<io::Result<usize>>| match id {
         Some(id) => i32::try_from(id?).map_err(io::Error::other),
@@ -355,12 +402,7 @@ fn bam_record(
     };
     let flags = record.flags()?;
     let unmapped = flags.is_unmapped();
-    let name = record.name().ok_or_else(|| left("no name"))?;
-    if !name.is_ascii() {
-        return Err(left("a name in Latin-1"));
-    }
     let mut out = BamRecord {
-        read_name: name.to_string(),
         flags: u16::from(flags),
         reference_index: index(record.reference_sequence_id(header))?,
         inferred_insert_size: record.template_length()?,
@@ -381,13 +423,9 @@ fn bam_record(
         out.flags &= !0x28;
     }
 
-    match (record.sequence_ref(), unmapped) {
-        (SequenceRef::Raw(bases), true) => out.read_bases = bases.to_vec(),
-        (SequenceRef::Sequence(bases), false) => bases.clone_into_vec(&mut out.read_bases),
-        _ => return Err(left("a mapped read without bases")),
-    }
-    for base in &mut out.read_bases {
-        *base = BAM_BASE[*base as usize];
+    let bases = record.sequence_ref();
+    if matches!(bases, SequenceRef::Raw(_)) != unmapped {
+        return Err(left("a mapped read without bases"));
     }
     match record.quality_scores_ref() {
         QualityScoresRef::Raw(scores) if !scores.contains(&0xFF) => {
@@ -397,8 +435,38 @@ fn bam_record(
     }
     if !unmapped {
         out.cigar = cigar(record)?;
+        // htsjdk refuses what stands past the end of a read, and noodles makes the read longer.
+        if bases.is_empty() || out.cigar.read_length() as usize != bases.len() {
+            return Err(left("a cigar of another length"));
+        }
     }
 
+    let Some(tags) = tags else {
+        out.read_bases.resize(bases.len(), b'N');
+        if !unmapped {
+            // Where noodles panics as it restores the bases.
+            offset(&out, region)?;
+        }
+        if let Some(group) = record.data().get(&Tag::READ_GROUP) {
+            let Value::String(group) = group? else {
+                return Err(left("a read group without a name"));
+            };
+            let group = String::from_utf8_lossy(group).into_owned();
+            let tag = htsjdk_bam::tag::Tag::new(b"RG");
+            out.tags.insert(tag, TagValue::Str(group));
+        }
+        return Ok(out);
+    };
+
+    let name = record.name().ok_or_else(|| left("no name"))?;
+    let name = std::str::from_utf8(name)
+        .ok()
+        .filter(|name| name.is_ascii());
+    out.read_name = name.ok_or_else(|| left("a name in Latin-1"))?.to_string();
+    bases.clone_into_vec(&mut out.read_bases);
+    for base in &mut out.read_bases {
+        *base = BAM_BASE[*base as usize];
+    }
     tags.clear();
     let (mut md, mut nm) = (false, false);
     for field in record.data().iter() {
@@ -413,8 +481,7 @@ fn bam_record(
         tags.push(tag, &value)?;
     }
     if !unmapped && !(md && nm) && !out.read_bases.is_empty() {
-        let (start, bases) = region.ok_or_else(|| left("no reference bases"))?;
-        let (text, count) = md_and_nm(&out, bases, start)?;
+        let (text, count) = md_and_nm(&out, region)?;
         if !md {
             tags.text(*b"MD", text.as_bytes());
         }
@@ -448,18 +515,31 @@ fn cigar(record: &noodles_cram::Record<'_>) -> io::Result<Cigar> {
     Ok(Cigar::new(elements))
 }
 
-/// The two tags of a read over `region`, whose first base is the reference's `start`th.
-fn md_and_nm(record: &BamRecord, region: &[u8], start: usize) -> io::Result<(String, i32)> {
-    let end = |at: &usize| at + record.cigar.reference_length() as usize;
-    let at = usize::try_from(record.alignment_start)
+/// The bases of `region` and where the read starts in them.
+fn offset<'a>(
+    record: &BamRecord,
+    region: Option<(usize, &'a [u8])>,
+) -> io::Result<(usize, &'a [u8])> {
+    let (start, bases) = region.ok_or_else(|| left("no reference bases"))?;
+    let last = bases
+        .len()
+        .checked_sub(record.cigar.reference_length() as usize);
+    usize::try_from(record.alignment_start)
         .ok()
         .and_then(|at| at.checked_sub(start))
-        .filter(|at| end(at) <= region.len())
-        .ok_or_else(|| left("a read outside its slice"))?;
+        .filter(|at| last.is_some_and(|last| *at <= last))
+        .map(|at| (at, bases))
+        .ok_or_else(|| left("a read outside its slice"))
+}
+
+/// The two tags of a read over `region`.
+fn md_and_nm(record: &BamRecord, region: Option<(usize, &[u8])>) -> io::Result<(String, i32)> {
+    let (at, region) = offset(record, region)?;
+    let end = at + record.cigar.reference_length() as usize;
     // htsjdk does not count what is inserted past the last reference base it has.
     let after = |last: &&CigarElement| !last.op.consumes_reference_bases();
     let mut after = record.cigar.elements.iter().rev().take_while(after);
-    if end(&at) == region.len() && after.any(|last| last.op == Op::I) {
+    if end == region.len() && after.any(|last| last.op == Op::I) {
         return Err(left("an insertion that ends the slice"));
     }
     let bases = &record.read_bases[..];
@@ -577,11 +657,28 @@ impl TagBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use htsjdk_bam::tag::Tags;
     use htsjdk_cram::reader::CramReader;
 
+    /// What a read that is only counted keeps of its record.
+    fn counted(record: BamRecord) -> BamRecord {
+        let group = htsjdk_bam::tag::Tag::new(b"RG");
+        let mut tags = Tags::new();
+        if let Some(name) = record.tags.get(group) {
+            tags.insert(group, name.clone());
+        }
+        BamRecord {
+            read_name: String::new(),
+            read_bases: vec![b'N'; record.read_bases.len()],
+            tags,
+            ..record
+        }
+    }
+
     /// The containers htsjdk's writer makes of `lines` over one contig, decoded here and by
-    /// htsjdk-cram: every one here, to the same records, unless `certain` says otherwise.
-    fn check(name: &str, certain: bool, lines: &str) {
+    /// htsjdk-cram: every one here, to the same records, unless `certain` says otherwise of whole
+    /// records and of those of reads that are only counted.
+    fn check(name: &str, certain: [bool; 2], lines: &str) {
         let dir = std::env::temp_dir().join(format!("gatk-rs-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fasta = dir.join("r.fasta");
@@ -596,7 +693,7 @@ mod tests {
             htsjdk_cram::writer::write_cram(&header, &records, "id", &mut reference).unwrap();
 
         let (_, _, start) = htsjdk_cram::file::read_preamble(&cram).unwrap();
-        let mut decoder = Decoder::new(&header, &fasta).unwrap();
+        let mut decoders = [false, true].map(|only| Decoder::new(&header, &fasta, only).unwrap());
         let (mut at, mut decoded) = (start, 0);
         loop {
             let container = ContainerHeader::read(&cram[at..], 3).unwrap();
@@ -609,12 +706,17 @@ mod tests {
                 .unwrap()
                 .next_container(&mut reference)
                 .unwrap();
-            let records = decoder.decode(&cram[at..end]);
-            assert_eq!(records.is_some(), certain, "{lines}");
-            if certain {
-                assert_eq!(records, expected);
+            let records = decoders.each_mut().map(|it| it.decode(&cram[at..end]));
+            assert_eq!(records.each_ref().map(Option::is_some), certain, "{lines}");
+            decoded += expected.as_ref().map_or(0, Vec::len);
+            let [whole, only] = records;
+            if certain[0] {
+                assert_eq!(whole, expected);
             }
-            decoded += expected.map_or(0, |records| records.len());
+            if certain[1] {
+                let expected = expected.map(|records| records.into_iter().map(counted).collect());
+                assert_eq!(only, expected);
+            }
             at = end;
         }
         assert_eq!(decoded, records.len());
@@ -625,7 +727,7 @@ mod tests {
     fn the_records_are_htsjdks() {
         check(
             "cram-decode",
-            true,
+            [true, true],
             "a\t99\tchr1\t1\t60\t10M\t=\t1\t12\tACGTTGCAAC\tIIIIIIIIII\tRG:Z:g\n\
              a\t147\tchr1\t1\t60\t5M2D5M\t=\t1\t-12\tACGTTAACAC\tIIIIIIIIII\n\
              b\t163\tchr1\t1\t60\t5M2I3M\t=\t1\t-10\tACGTTGGGCA\tIIIIIIIIII\tXB:B:S,1,2\n\
@@ -641,7 +743,7 @@ mod tests {
     fn unplaced_records_are_htsjdks() {
         check(
             "cram-decode-unplaced",
-            true,
+            [true, true],
             "f\t77\t*\t0\t0\t*\t*\t0\t0\tACGTTGCAAC\tIIIIIIIIII\n\
              f\t141\t*\t0\t0\t*\t*\t0\t0\tACGTTGCAAC\tIIIIIIIIII\n",
         );
@@ -654,12 +756,12 @@ mod tests {
             |name: &str| format!("{name}\t0\tchr1\t1\t60\t10M\t*\t0\t0\tACGTTGCAAC\tIIIIIIIIII\n");
         check(
             "cram-decode-numbered",
-            true,
+            [true, true],
             &(read("1") + &read("0*") + &read("a")),
         );
         check(
             "cram-left-star",
-            false,
+            [false, true],
             &(read("a")
                 + "*\t99\tchr1\t11\t60\t10M\t=\t21\t20\tACGTTGCAAC\tIIIIIIIIII\n\
                    *\t147\tchr1\t21\t60\t10M\t=\t11\t-20\tACGTTGCAAC\tIIIIIIIIII\n"),
@@ -670,13 +772,44 @@ mod tests {
     #[test]
     fn only_an_uncertain_container_is_left() {
         for (name, certain, line) in [
-            ("bases", false, "10M\t*\t0\t0\t*\t*"),
-            ("scores", true, "4M\t*\t0\t0\tACGT\t*"),
-            ("end", false, "4M1I\t*\t0\t0\tACGTA\tIIIII"),
-            ("inside", true, "3M1I1M\t*\t0\t0\tACGAT\tIIIII"),
+            ("bases", [false, false], "10M\t*\t0\t0\t*\t*"),
+            ("scores", [true, true], "4M\t*\t0\t0\tACGT\t*"),
+            ("end", [false, true], "4M1I\t*\t0\t0\tACGTA\tIIIII"),
+            ("inside", [true, true], "3M1I1M\t*\t0\t0\tACGAT\tIIIII"),
         ] {
             let line = format!("a\t0\tchr1\t1\t60\t{line}\n");
             check(&format!("cram-left-{name}"), certain, &line);
         }
+    }
+
+    /// The tags of a read that is only counted are not looked at, so what `bam_record` would leave
+    /// to htsjdk-cram is told from the container's dictionary of them.
+    #[test]
+    fn a_container_with_tags_to_look_at_is_left_when_counted() {
+        assert!(passes(&[vec![], vec![*b"NMc", *b"MDZ"]]));
+        for tags in [
+            vec![*b"RGZ"],
+            vec![*b"NMc", *b"cFc"],
+            vec![*b"XHH"],
+            vec![*b"NMc", *b"MDZ", *b"NMs"],
+        ] {
+            assert!(!passes(&[vec![], tags]));
+        }
+    }
+
+    /// Nor are its bases restored, where noodles would find that the slice has no reference for them.
+    #[test]
+    fn a_read_outside_the_bases_of_its_slice_is_left() {
+        let read = |start| BamRecord {
+            alignment_start: start,
+            cigar: Cigar::new(vec![CigarElement {
+                length: 4,
+                op: Op::M,
+            }]),
+            ..BamRecord::default()
+        };
+        let region = Some((11, &b"ACGTAC"[..]));
+        let offset = |start| offset(&read(start), region).ok().map(|(at, _)| at);
+        assert_eq!([10, 11, 13, 14].map(offset), [None, Some(0), Some(2), None]);
     }
 }
