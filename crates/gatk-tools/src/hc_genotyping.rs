@@ -48,6 +48,7 @@ use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
+use crate::genotype_gvcfs::RecordsAt;
 use crate::genotyping_engine::{EngineError, GenotypePriors, GenotypingEngine};
 use crate::variant_annotator_engine::{Engine as AnnotatorEngine, Site};
 use crate::variant_trim::reverse_trim_alleles;
@@ -114,16 +115,13 @@ impl ContaminationDownsampling {
 }
 
 /// The feature inputs the annotator's overlap annotator queries at each call.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct VariantResources {
-    /// Each overlap name's records, in the annotator's `overlap_names` order.
-    pub overlaps: Vec<FeatureRecords>,
-    pub dbsnp: Option<FeatureRecords>,
+    /// Each overlap name's input, in the annotator's `overlap_names` order: the `--dbsnp` file is
+    /// one input under two names.
+    pub overlaps: Vec<RecordsAt>,
+    pub dbsnp: Option<RecordsAt>,
 }
-
-/// One feature input's records by where they start, read as the calls advance when it is indexed.
-/// The `--dbsnp` file is one input under two names.
-pub type FeatureRecords = std::rc::Rc<crate::genotype_gvcfs::Dbsnp>;
 
 /// The DRAGEN genotype models' switches.
 #[derive(Debug, Clone)]
@@ -227,6 +225,7 @@ pub fn assign_genotype_likelihoods_annotated(
         reference,
         ref_loc,
         active_region_window,
+        active_region_window,
         contig_length,
         annotator,
         &[],
@@ -237,9 +236,9 @@ pub fn assign_genotype_likelihoods_annotated(
     )
 }
 
-/// `assignGenotypeLikelihoods` as `callRegion` runs it: with the annotations, and with each
-/// sample's reads filtered before genotyping, which the annotations still see
-/// (`addEvidence(overlappingFilteredReads, 0)`) wherever they overlap a call.
+/// `assignGenotypeLikelihoods` as `callRegion` runs it: with the annotations, whose features are
+/// asked for over `features`, and with each sample's reads filtered before genotyping, which the
+/// annotations still see (`addEvidence(overlappingFilteredReads, 0)`) wherever they overlap a call.
 #[allow(clippy::too_many_arguments)]
 pub fn assign_genotype_likelihoods_full(
     engine: &mut GenotypingEngine,
@@ -250,6 +249,7 @@ pub fn assign_genotype_likelihoods_full(
     reference: &[u8],
     ref_loc: &SimpleInterval,
     active_region_window: &SimpleInterval,
+    features: &SimpleInterval,
     contig_length: i32,
     mut annotator: Option<CallAnnotator<'_>>,
     filtered_reads: &[Vec<BamRecord>],
@@ -555,23 +555,16 @@ pub fn assign_genotype_likelihoods_full(
                             .collect();
                         for_annotation.add_evidence(s, &overlapping, 0.0);
                     }
-                    // `featureContext.getValues(input, start)`: the records that start where the
-                    // call does.
-                    let found = |records: &FeatureRecords| {
-                        records
-                            .starting_at(&call.contig, call.start)
-                            .map_err(|message| EngineError::Runtime {
-                                class: "htsjdk.tribble.TribbleException".to_string(),
-                                message,
-                            })
-                    };
+                    // `annotateRsID`, then `annotateOverlaps`, over the region's features.
+                    let over = (i64::from(features.start), i64::from(features.end));
+                    let found = |records: &RecordsAt| records(&call.contig, over, call.start);
                     let resources = annotator.resources;
+                    let dbsnp = resources.dbsnp.as_ref().map(found).transpose()?;
                     let overlaps: Vec<Vec<VariantContext>> = resources
                         .overlaps
                         .iter()
                         .map(found)
                         .collect::<Result<_, _>>()?;
-                    let dbsnp = resources.dbsnp.as_ref().map(found).transpose()?;
                     let site = Site {
                         likelihoods: &for_annotation,
                         window: (i64::from(ref_loc.start), reference),

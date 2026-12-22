@@ -1111,8 +1111,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         Ok(Some(read))
     };
     // Each shard is queried, and a read the transformers refuse refuses when the traversal reaches
-    // it, its class kept here.
-    let refused = std::cell::RefCell::new(None);
+    // it, as does a line of a side file: its class is kept here.
+    let refused = super::Refused::default();
     let shard_size = number_or(parser, "read-shard-size", 5000).max(1);
     let shard_padding = number_or(parser, "read-shard-padding", 100).max(0);
     let (reads, queried) = match pipeline_reads {
@@ -1214,20 +1214,16 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             ));
         }
     }
-    let (overlap_names, resources, population) = super::variant_resources(parser)?;
-    // The Spark caller passes a `FeatureContext` over no features, so the lines stay and nothing
-    // on them is found.
+    // The Spark caller passes a `FeatureContext` over no features: the inputs are opened, their
+    // lines are in the header, and nothing is asked of them.
+    let asked = if pipeline { &[][..] } else { &traversal };
+    let (overlap_names, resources, population) =
+        super::variant_resources(parser, tool, asked, &refused)?;
     let resources = if pipeline {
         gatk_tools::hc_genotyping::VariantResources::default()
     } else {
         resources
     };
-    let population = population.map(|mut priors| {
-        if pipeline {
-            priors.records.clear();
-        }
-        priors
-    });
     let arguments = HaplotypeCallerArguments {
         trimmer: TrimmerArguments {
             assembly_region_padding: region.assembly_region_padding,
@@ -1244,8 +1240,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         assembler: assembler_arguments(parser, flag(parser, "adaptive-pruning")),
         pileup_detection: super::pileup_detection_arguments(parser),
         track_pileups: !spark || (pipeline && !flag(parser, "strict")),
-        // The pipeline hands its regions no features, so the file is read and then has nothing to say.
-        given_alleles: super::given_alleles(parser)?.filter(|_| !pipeline),
+        given_alleles: super::given_alleles(parser, tool, asked)?.filter(|_| !pipeline),
         assembly_region_out: argument(parser, "assembly-region-out").map(std::path::PathBuf::from),
         keep_rg: scalar(parser, "keep-rg"),
         just_determine_active_regions: flag(parser, "just-determine-active-regions"),

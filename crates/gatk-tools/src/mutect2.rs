@@ -785,6 +785,8 @@ pub enum Resource {
     Held(Held),
     /// The records near the last locus asked about, from a file read as the loci advance.
     Near(Box<std::cell::RefCell<Near>>),
+    /// A file without an index, and what the first query of it throws.
+    Unindexed(String),
 }
 
 impl Default for Resource {
@@ -922,6 +924,9 @@ impl Resource {
     ) -> Result<Vec<VariantContext>, Mutect2Error> {
         match self {
             Resource::Held(held) => Ok(held.overlapping(contig, start, end)),
+            Resource::Unindexed(message) => {
+                Err(failure(crate::main_entry::USER_EXCEPTION, message.clone()))
+            }
             Resource::Near(near) => near
                 .borrow_mut()
                 .overlapping(contig, start, end)

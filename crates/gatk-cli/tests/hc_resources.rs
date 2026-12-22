@@ -33,8 +33,8 @@ fn section(text: &str, kind: &str, name: &str) -> String {
     )
 }
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-hc-resources");
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -76,10 +76,16 @@ fn write_bam(dir: &std::path::Path, sam: &str) -> String {
     dir.join("input.bam").to_string_lossy().to_string()
 }
 
+/// The index the dump gave the file, without which GATK refuses to query it.
+fn index(path: &str) {
+    let outcome = gatk_cli::run(&["IndexFeatureFile", "-I", path].map(str::to_string));
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+}
+
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
-    let dir = scratch();
+    let dir = scratch("gatk-cli-hc-resources");
     let e2e_contigs: Vec<(&str, String)> = ["chr1", "chr2"]
         .iter()
         .map(|&contig| (contig, section(&text, "fasta", &format!("e2e:{contig}"))))
@@ -92,7 +98,9 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     let resource = |name: &str| {
         let path = dir.join(format!("{name}.vcf"));
         std::fs::write(&path, section(&text, "vcf", name)).expect("a resource");
-        path.to_string_lossy().to_string()
+        let path = path.to_string_lossy().to_string();
+        index(&path);
+        path
     };
     let (db, co, po) = (resource("dbsnp"), resource("comp"), resource("population"));
     let (db, co, po) = (db.as_str(), co.as_str(), po.as_str());
@@ -234,5 +242,83 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             section(&text, "out", case).replace(oracle_dir, &our_dir),
             "{case}"
         );
+    }
+}
+
+/// A side file is asked for what overlaps each region, a kilobase ahead: a line the codec refuses
+/// ends the run there and nowhere else, and a file without an index at the first query.
+#[test]
+fn a_side_file_is_read_where_the_regions_are() {
+    let text = golden();
+    let dir = scratch("gatk-cli-hc-side-files");
+    let contigs: Vec<(&str, String)> = ["chr1", "chr2"]
+        .iter()
+        .map(|&contig| (contig, section(&text, "fasta", &format!("e2e:{contig}"))))
+        .collect();
+    let reference = write_reference(&dir, &contigs);
+    let bam = write_bam(&dir, &section(&text, "sam", "e2e"));
+    let side = dir.join("side.vcf").to_string_lossy().to_string();
+    let output = dir.join("out.vcf").to_string_lossy().to_string();
+    for (argument, name) in [
+        ("--dbsnp", "dbsnp"),
+        ("--comparison:truth", "comp"),
+        ("--population-callset", "population"),
+        ("--alleles", "comp"),
+    ] {
+        let plain = section(&text, "vcf", name);
+        let run = |side_text: &str| {
+            std::fs::write(&side, side_text).expect("a side file");
+            let args = [
+                "HaplotypeCaller",
+                "-I",
+                &bam,
+                "-O",
+                &output,
+                "-R",
+                &reference,
+                "-L",
+                "chr1",
+                argument,
+                &side,
+            ];
+            // A process of its own: the golden's runs draw from this one's generator.
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"));
+            let outcome = command.args(args).output().expect("a run");
+            let stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+            let written = std::fs::read_to_string(&output).unwrap_or_default();
+            let records: Vec<String> = (written.lines())
+                .filter(|line| !line.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+            (outcome.status.code(), stderr, records)
+        };
+        let (status, stderr, _) = run(&plain);
+        assert_eq!(status, Some(2), "{argument}: {stderr}");
+        assert!(
+            stderr.contains("must support random access to enable queries by interval"),
+            "{argument}: {stderr}"
+        );
+        index(&side);
+        let (status, stderr, called) = run(&plain);
+        assert_eq!(status, Some(0), "{argument}: {stderr}");
+        assert!(!called.is_empty());
+        // One base changed for another keeps the index right.
+        let (far, near) = ("chr2\t400\t", "chr1\t300\t");
+        let refused = |at: &str| {
+            let line = (plain.lines().find(|line| line.starts_with(at))).expect("a record");
+            let mut fields: Vec<&str> = line.split('\t').collect();
+            fields[4] = "Q";
+            plain.replacen(line, &fields.join("\t"), 1)
+        };
+        let (status, stderr, records) = run(&refused(far));
+        assert_eq!(status, Some(0), "{argument}: {stderr}");
+        assert_eq!(records, called, "{argument}");
+        let (status, stderr, _) = run(&refused(near));
+        assert_eq!(status, Some(3), "{argument}: {stderr}");
+        assert!(
+            stderr.contains("unparsable vcf record with allele Q"),
+            "{argument}: {stderr}"
+        );
+        std::fs::remove_file(format!("{side}.idx")).expect("the index");
     }
 }

@@ -1194,6 +1194,7 @@ fn finish_region(
         assembly.full_reference_with_padding(),
         ref_loc,
         genotyping_region.span(),
+        region.padded_span(),
         contig_length,
         annotator,
         filtered,

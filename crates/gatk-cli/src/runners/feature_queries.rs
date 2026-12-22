@@ -20,6 +20,10 @@ const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
 /// that the feature cache does not answer reads.
 const LOOKAHEAD: i32 = 100_000;
 
+/// `ReadWalker.FEATURE_CACHE_LOOKAHEAD` and `FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES`: the
+/// same for a read or a locus walker, a caller or a Spark tool.
+const READS_LOOKAHEAD: i32 = 1000;
+
 /// A codec, with what the file's header gives it.
 enum Codec {
     Vcf(Box<htsjdk_vcf::reader::VcfFile>),
@@ -272,10 +276,9 @@ impl FeatureQueries {
         }
     }
 
-    /// The same file for a read or a locus walker, or a Spark tool: `ReadWalker
-    /// .FEATURE_CACHE_LOOKAHEAD` and `FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES`.
+    /// The same file with [`READS_LOOKAHEAD`].
     pub(super) fn for_reads(mut self) -> Self {
-        self.lookahead = 1000;
+        self.lookahead = READS_LOOKAHEAD;
         self
     }
 
@@ -496,6 +499,8 @@ impl VariantInput {
             records: calls.of(records, &self.file),
             cached: None,
             cut: None,
+            lookahead: LOOKAHEAD,
+            stretch: None,
             most: HELD_TEXT,
             held: VecDeque::new(),
         }
@@ -516,6 +521,8 @@ pub(super) struct VariantQueries<'a> {
     cached: Option<(String, i32, i32)>,
     /// The start of the first record of it that is not held, past `most` bytes of the others.
     cut: Option<i64>,
+    lookahead: i32,
+    stretch: Option<Stretch>,
     most: usize,
     /// Its records, but for those a driving record has gone past, in the file's order.
     held: VecDeque<Held>,
@@ -528,7 +535,81 @@ struct Held {
     record: Option<VariantContext>,
 }
 
+/// The lines of a block compressed VCF where a caller's queries are: they come in order and read a
+/// kilobase or two each, so the file is read once for the 64 kb of them, and not from the start of
+/// the index's window for each.
+#[derive(Default)]
+struct Stretch {
+    over: Option<(String, i32, i32)>,
+    /// Each line's start and stop, and the furthest stop up to it, in the file's order.
+    lines: Vec<(i64, i64, i64, String)>,
+}
+
+impl Stretch {
+    /// [`Index::read`] of `contig:start-end`, about `most` bytes of lines past it being held.
+    fn read(
+        &mut self,
+        index: &mut Index,
+        path: &str,
+        (contig, start, end): (&str, i32, i32),
+        most: usize,
+        take: &mut dyn FnMut(usize, &str) -> Result<bool, Thrown>,
+    ) -> Result<(), Thrown> {
+        let within =
+            |(name, from, to): &(String, i32, i32)| name == contig && *from <= start && end <= *to;
+        if !self.over.as_ref().is_some_and(within) {
+            self.lines.clear();
+            let mut to = end.saturating_add(1 << 16);
+            let (mut reach, mut text) = (0, 0);
+            let read = index.read(path, (contig, start, to), &mut |_, line| {
+                let (from, stop) = tabix_span(line).ok_or_else(streamed_run_restart)?;
+                if text > most && from > i64::from(end) {
+                    to = from as i32 - 1;
+                    return Ok(false);
+                }
+                text += line.len();
+                reach = stop.max(reach);
+                self.lines.push((from, stop, reach, line.to_string()));
+                Ok(true)
+            });
+            self.over = read.is_ok().then(|| (contig.to_string(), start, to));
+        }
+        if self.over.is_none() {
+            // What cannot be read may be past the query.
+            return index.read(path, (contig, start, end), take);
+        }
+        let (start, end) = (i64::from(start), i64::from(end));
+        let first = (self.lines).partition_point(|&(_, _, reach, _)| reach < start);
+        for (from, stop, _, line) in &self.lines[first..] {
+            if *from > end || (*stop >= start && !take(0, line)?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The first and last bases of a VCF's line as `TabixReader.getIntv` has them.
+fn tabix_span(line: &str) -> Option<(i64, i64)> {
+    let mut fields = line.split('\t');
+    let start: i64 = fields.nth(1)?.parse().ok()?;
+    let reference = fields.nth(1)?;
+    let info = fields.nth(3)?;
+    let end = (info.strip_prefix("END=")).or_else(|| Some(info.split_once(";END=")?.1));
+    let stop = match end {
+        Some(end) => end.split(';').next()?.parse().ok()?,
+        None => start + reference.len() as i64 - 1,
+    };
+    Some((start, stop))
+}
+
 impl VariantQueries<'_> {
+    /// See [`FeatureQueries::for_reads`].
+    pub(super) fn look_ahead_for_reads(&mut self) {
+        self.lookahead = READS_LOOKAHEAD;
+        self.stretch = matches!(self.index, Some(Index::BlockCompressed(_))).then(Default::default);
+    }
+
     /// The query of `contig:start-end`, whose answer is in [`Self::found`].
     pub(super) fn query(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
         match &mut self.cached {
@@ -577,6 +658,8 @@ impl VariantQueries<'_> {
             index: Some(index),
             records,
             cut,
+            lookahead,
+            stretch,
             most,
             held,
             ..
@@ -584,7 +667,7 @@ impl VariantQueries<'_> {
         else {
             return Err(unindexed(self.path));
         };
-        let to = covered.map_or_else(|| add_exact(end, LOOKAHEAD), Ok)?;
+        let to = covered.map_or_else(|| add_exact(end, *lookahead), Ok)?;
         held.clear();
         *cut = None;
         let mut text = 0;
@@ -592,7 +675,7 @@ impl VariantQueries<'_> {
         // ends the block; so does one past the query.
         let mut named: Option<String> = None;
         let mut last = None;
-        index.read(path, (contig, start, to), &mut |_, line| {
+        let mut take = |_: usize, line: &str| -> Result<bool, Thrown> {
             if covered.is_some() && cut.is_some() {
                 return Ok(false);
             }
@@ -635,7 +718,12 @@ impl VariantQueries<'_> {
                 });
             }
             Ok(true)
-        })?;
+        };
+        let place = (contig, start, to);
+        match stretch {
+            Some(stretch) => stretch.read(index, path, place, *most, &mut take)?,
+            None => index.read(path, place, &mut take)?,
+        }
         self.cached = Some((contig.to_string(), start, to));
         Ok(())
     }
@@ -795,8 +883,8 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// A query finds what a scan of the records does, through either index and however little text
-    /// past it is held.
+    /// A query finds what a scan of the records does, through either index, however little text past
+    /// it is held and however far it looks ahead.
     #[test]
     fn a_query_finds_what_a_scan_does() {
         let mut text = "##fileformat=VCFv4.2\n\
@@ -825,10 +913,14 @@ mod tests {
             }
             let indexed = crate::run(&["IndexFeatureFile".into(), "-I".into(), path.clone()]);
             assert_eq!(indexed.status, 0, "{}", indexed.stderr);
-            for most in [HELD_TEXT, 3000, 0] {
+            let ways = [HELD_TEXT, 3000, 0].map(|most| [(most, false), (most, true)]);
+            for (most, for_reads) in ways.concat() {
                 let mut input = VariantInput::open(&path).ok().unwrap();
                 let mut queries = input.queries(Calls::Read);
                 queries.most = most;
+                if for_reads {
+                    queries.look_ahead_for_reads();
+                }
                 for contig in ["1", "2", "3"] {
                     for start in (1..300_000).step_by(1_234) {
                         let end = start + start % 900;
@@ -839,7 +931,8 @@ mod tests {
                             .filter(|record| record.contig == contig)
                             .filter(|record| record.start <= to && record.stop >= from)
                             .collect();
-                        assert_eq!(found, expected, "{name} {most} {contig}:{start}-{end}");
+                        let way = format!("{name} {most} {for_reads}");
+                        assert_eq!(found, expected, "{way} {contig}:{start}-{end}");
                     }
                 }
             }
