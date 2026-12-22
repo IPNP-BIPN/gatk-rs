@@ -42,3 +42,30 @@ order-split-unsorted|SplitNCigarReads -I inputs/spliced_unsorted.sam -R inputs/r
 order-split-reads|SplitReads -I inputs/unsorted.sam --split-read-group true -O {out}
 order-split-reads-sam|SplitReads -I inputs/ties.sam --split-read-group true -O {out}
 order-rsem|PostProcessReadsForRSEM -I inputs/pairs_names.sam -O {out}/o.sam
+cram-names-star|PrintReads -I inputs/names_star.cram -R inputs/r.fasta -O {out}/o.sam
+cram-query|PrintReads -I inputs/ten.cram -R inputs/r.fasta -L chr1:1100-1110 -L chr2:60-70 -O {out}/o.sam
+cram-write-gap|PrintReads -I inputs/gap.sam -R inputs/r.fasta -O {out}/o.cram
+cram-query-gap|PrintReads -I read-inputs/cram-write-gap/o.cram --read-index read-inputs/cram-write-gap/o.cram.bai -R inputs/r.fasta -L chr1:2490-2510 -O {out}/o.sam
+cram-query-read-index|PrintReads -I inputs/ten_noindex.cram --read-index inputs/ten_elsewhere.crai -R inputs/r.fasta -L chr1:1100-1110 -O {out}/o.sam
+cram-query-read-index-bqsr|BaseRecalibrator -I inputs/ten_noindex.cram --read-index inputs/ten_elsewhere.crai -R inputs/r.fasta -L chr1:1100-1110 --known-sites inputs/known.vcf -O {out}/o.table
+cram-query-read-index-apply|ApplyBQSR -I inputs/ten_noindex.cram --read-index inputs/ten_elsewhere.crai -R inputs/r.fasta -L chr1:1100-1110 -bqsr read-inputs/bqsr-table/o.table -O {out}/o.sam
+cram-query-no-index|PrintReads -I inputs/ten_noindex.cram -R inputs/r.fasta -L chr1:1100-1110 -O {out}/o.sam
+cram-index-empty|PrintReads -I inputs/ten.cram --read-index inputs/index_empty.crai -R inputs/r.fasta -O {out}/o.sam
+cram-index-text|CountReads -I inputs/ten.cram --read-index inputs/index_text.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-gzip|CountReads -I inputs/ten.cram --read-index inputs/index_gzip.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-columns|CountReads -I inputs/ten.cram --read-index inputs/index_columns.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-number|CountReads -I inputs/ten.cram --read-index inputs/index_number.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-multiple|CountReads -I inputs/ten.cram --read-index inputs/index_multiple.crai -R inputs/r.fasta -L chr1:1100-1110
+cram-index-apply|ApplyBQSR -I inputs/ten.cram --read-index inputs/index_text.crai -R inputs/r.fasta -bqsr read-inputs/bqsr-table/o.table -O {out}/o.sam
+cram-noend|PrintReads -I inputs/ten_noend.cram -R inputs/r.fasta -O {out}/o.sam
+cram-noend-count|CountReads -I inputs/ten_noend.cram -R inputs/r.fasta -O {out}/o.txt
+cram-noend-flagstat|FlagStat -I inputs/ten_noend.cram -R inputs/r.fasta
+cram-noend-bqsr|BaseRecalibrator -I inputs/ten_noend.cram -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+cram-noend-apply|ApplyBQSR -I inputs/ten_noend.cram -R inputs/r.fasta -bqsr read-inputs/bqsr-table/o.table -O {out}/o.sam
+cram-noend-spark|CountReadsSpark -I inputs/ten_noend.cram -R inputs/r.fasta -O {out}/o.txt
+cram-noend-query|PrintReads -I inputs/ten_noend.cram -R inputs/r.fasta -L chr1:1100-1110 -O {out}/o.sam
+cram-noend-query-past|PrintReads -I inputs/ten_noend.cram -R inputs/r.fasta -L chr2:60-70 -O {out}/o.sam
+cram-noend-noindex-spark|CountReadsSpark -I inputs/bare_noend.cram -R inputs/r.fasta -O {out}/o.txt
+cram-noend-query-spark|PrintReadsSpark -I inputs/ten_noend.cram -R inputs/r.fasta -L chr2:60-70 -O {out}/o.sam
+cram-noend-detector|CRAMIssue8768Detector -I inputs/ten_noend.cram -R inputs/r.fasta -O {out}/o.txt
+cram-noindex-assembly|HaplotypeCaller -I inputs/bare_noend.cram -R inputs/r.fasta -O {out}/o.vcf

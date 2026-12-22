@@ -179,20 +179,12 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
     // `ReadsPathDataSource.query` refuses unless every input is indexed, which SAM text never is,
     // and names every file that is not. It queries when `MultiVariantWalkerGroupedOnStart` hands a
     // group to `apply`: when the next variant starts one of its own, or at the end of the traversal.
-    let unindexed: Vec<String> = arguments(parser, "input")
-        .into_iter()
-        .filter(|path| !reads_input::is_indexed(std::path::Path::new(path)))
-        .collect();
+    let unindexed = reads_input::unindexed_inputs(parser);
     let unqueryable = || {
-        Thrown::user(format!(
-            "Cannot query reads data source by interval unless all files are indexed\nPlease \
-             index all input files:\n\n{}\n",
-            unindexed
-                .iter()
-                .map(|path| format!("samtools index {}", java_absolute_path(path)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ))
+        reads_input::missing_index(
+            parser,
+            "Cannot query reads data source by interval unless all files are indexed",
+        )
     };
     let combine = i64::from(number_or(parser, "combine-variants-distance", 0));
     let max_span = i64::from(number_or(parser, "max-distance", i32::MAX));

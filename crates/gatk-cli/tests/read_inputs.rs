@@ -69,6 +69,11 @@ fn every_case_is_the_reference_s_answer() {
                 match kind.as_str() {
                     "commandline" => (main_entry::exit_status(Failure::CommandLine), message),
                     "user" => (main_entry::exit_status(Failure::User), message),
+                    // `Throwable.toString`, which leaves out a message there is none of.
+                    _ if message == "null" => (
+                        main_entry::exit_status(Failure::Other),
+                        format!("{class}\n"),
+                    ),
                     _ => (
                         main_entry::exit_status(Failure::Other),
                         format!("{class}: {message}"),

@@ -163,7 +163,7 @@ fn spark_reads_open(
     let path = std::path::Path::new(input);
     // SAM text, and CRAM decoded against `--reference`, are read as the BAM they transcode to.
     if lower.ends_with(".sam") || lower.ends_with(".cram") {
-        if let Some(transcoded) = transcode_reads(parser, path)? {
+        if let Some(transcoded) = transcode_reads(parser, path, None)? {
             return Ok(transcoded.source);
         }
     }

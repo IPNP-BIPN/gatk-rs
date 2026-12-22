@@ -1038,10 +1038,22 @@ impl ReadsDataSource {
             return Ok(self.records(Kind::Done));
         }
 
+        if !self.has_index() {
+            // An answer of no reads would pass for one: the tools refuse such an input before they
+            // query it, in words of their own.
+            return Err(ReadsError::Thrown {
+                class: "org.broadinstitute.hellbender.exceptions.UserException",
+                message: format!(
+                    "Cannot query reads data source by interval unless all files are \
+                     indexed\nPlease index all input files:\n\nsamtools index {}\n",
+                    std::path::absolute(&self.path)
+                        .unwrap_or_else(|_| self.path.clone().into())
+                        .display()
+                ),
+            });
+        }
+
         if let Some(decoded) = self.decoding() {
-            if !decoded.indexed {
-                return Ok(self.records(Kind::Done));
-            }
             // A walker asks once, for all its intervals. A caller asking again is seeking about,
             // which decodes a whole container each time, so it is given the BAM.
             let first = (from, to) == (0, u64::MAX)

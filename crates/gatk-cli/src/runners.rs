@@ -1141,7 +1141,13 @@ struct Transcoded {
 /// (whose refusal is `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK
 /// refuses it, and one that does not decode, or a line that does not parse, where the traversal
 /// reaches it.
-fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Transcoded>, Thrown> {
+/// It is the `at`th of so many inputs, which is what gives a CRAM its `--read-index`; `None` for
+/// Disq, which looks for an index beside the file and nowhere else.
+fn transcode_reads(
+    parser: &Parser,
+    path: &std::path::Path,
+    at: Option<(usize, usize)>,
+) -> Result<Option<Transcoded>, Thrown> {
     let Some(start) = gatk_engine::reads::file_start(path) else {
         return Ok(None);
     };
@@ -1162,8 +1168,13 @@ fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Tra
                  with the -R command line argument.",
             ));
         };
-        let indexed = gatk_engine::reads::find_index(path).is_some();
-        let source = reads_input::cram_source(path, Some(reference), indexed)?;
+        let index = match at {
+            Some((at, inputs)) => read_index_at(parser, inputs, at, true, true)?,
+            None => None,
+        };
+        let index = index.or_else(|| gatk_engine::reads::find_index(path));
+        let source =
+            reads_input::cram_source(path, Some(reference), index.as_deref(), at.is_none())?;
         // `initializeReference` and then `validateCRAMDictionaryAgainstReference`, which asks the
         // reference to carry every contig the reads name, all before the traversal decodes a read.
         if let Some(dictionary) = reference_dictionary(parser)? {
@@ -1274,7 +1285,7 @@ fn open_walker_reads(
                 && !start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
                 && !gatk_tools::read_walker_refusal::is_block_compressed(start) =>
         {
-            transcode_reads(parser, path)?
+            transcode_reads(parser, path, Some((at, count)))?
         }
         _ => None,
     };
@@ -1513,9 +1524,13 @@ fn read_walker_startup_with(
     // find: the reference traversed the whole file and the port refused every row.
     // `hasUserSuppliedIntervals` is `intervalsSpecified`, which an exclusion alone satisfies: an
     // unindexed input given `-XL` and no `-L` is refused the same way.
-    let intervals_specified = intervals_given || !arguments(parser, "exclude-intervals").is_empty();
-    if intervals_specified && index.is_none() && sets_traversal_bounds(tool) {
-        return Err(Thrown::user(
+    // `AssemblyRegionWalker` traverses the reference's own intervals when it is given none.
+    let bounded = intervals_given
+        || !arguments(parser, "exclude-intervals").is_empty()
+        || matches!(tool, "HaplotypeCaller" | "Mutect2");
+    if bounded && index.is_none() && sets_traversal_bounds(tool) {
+        return Err(reads_input::missing_index(
+            parser,
             "Traversal by intervals was requested but some input files are not indexed.",
         ));
     }
@@ -2399,7 +2414,7 @@ pub fn print_reads(parser: &Parser) -> Outcome {
         || bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
         || gatk_tools::read_walker_refusal::is_block_compressed(&bytes))
     {
-        if let Some(transcoded) = transcode_reads(parser, path)? {
+        if let Some(transcoded) = transcode_reads(parser, path, Some((0, 1)))? {
             read_index(parser, 1, bytes.starts_with(b"CRAM"), false)?;
             let source = transcoded.source;
             let indexed = source.has_index();
@@ -2488,7 +2503,8 @@ fn print_reads_from(
     }
     // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
     if (!intervals.is_empty() || traverse_unmapped) && !indexed {
-        return Err(Thrown::user(
+        return Err(reads_input::missing_index(
+            parser,
             "Traversal by intervals was requested but some input files are not indexed.",
         ));
     }
@@ -3156,18 +3172,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
             });
             (source, bad_index)
         }
-        Some(index) => match open_reads(parser, path, Some(index)) {
-            Ok(source) => (source, None),
-            Err(_) => (
-                open_reads(parser, path, None)?,
-                Some(
-                    index
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                ),
-            ),
-        },
+        Some(index) => (open_reads(parser, path, Some(index))?, None),
         None if is_binary => (
             ReadsDataSource::open_unindexed(path)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
@@ -3197,7 +3202,8 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     )?;
     // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
     if (!intervals.is_empty() || traverse_unmapped) && index.is_none() {
-        return Err(Thrown::user(
+        return Err(reads_input::missing_index(
+            parser,
             "Traversal by intervals was requested but some input files are not indexed.",
         ));
     }
@@ -11087,7 +11093,7 @@ impl From<htsjdk_cram::file::FileError> for CramWalkError {
 impl CramWalkError {
     fn thrown(self) -> Thrown {
         match self {
-            CramWalkError::File(error) => Thrown::non_user(PORT_FAILURE, error.message()),
+            CramWalkError::File(error) => reads_input::cram_refusal(error.into()),
             CramWalkError::Checksum(message) => {
                 Thrown::non_user("java.lang.RuntimeException", message)
             }
@@ -11179,7 +11185,7 @@ impl CramFile {
             };
         let major = definition.major;
         let mut containers = Vec::new();
-        while at < self.length {
+        loop {
             let header = self.grown(at, 0, |bytes| {
                 ContainerHeader::read(bytes, major).map_err(FileError::from)
             })?;
@@ -12328,6 +12334,10 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         } else {
             intervals
         };
+    let unindexed = reads_input::missing_index(
+        parser,
+        "Cannot query reads data source by interval unless all files are indexed",
+    );
     // One unit of work: the sites of `interval` that start in `shard`, with the reads the
     // sequential run would have seen for them (the query runs from the shard's start to the end of
     // its interval, lazily). Each case comes with its site's index in the table.
@@ -12387,9 +12397,7 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         // Each interval is a query, so an input without an index is refused at the first one,
         // sorted or not, as `ReadsPathDataSource.query` refuses it (measured on an unsorted BAM).
         if !source.has_index() {
-            return Err(Thrown::user(
-                "Cannot query reads data source by interval unless all files are indexed",
-            ));
+            return Err(unindexed.clone());
         }
         let records = gatk_tools::read_walker::traverse_iter(
             &source,
@@ -18499,7 +18507,7 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
 
     let read = |path: &str| -> Result<Vec<htsjdk_bam::record::BamRecord>, Thrown> {
         let path = std::path::Path::new(path);
-        let source = match transcode_reads(parser, path)? {
+        let source = match transcode_reads(parser, path, Some((0, 1)))? {
             Some(transcoded) => transcoded.source,
             None => gatk_engine::reads::ReadsDataSource::open_unindexed(path)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
@@ -20631,13 +20639,12 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
     let reads = match reads_paths.first() {
         Some(path) => {
             let path = std::path::Path::new(path);
-            let source = open_reads(
-                parser,
-                path,
-                gatk_engine::reads::find_index(path).as_deref(),
-            )?;
-            let indexed = gatk_engine::reads::find_index(path).is_some();
-            Some((source, indexed))
+            let text = reads_input::is_sam_text(path);
+            let index = read_index(parser, 1, !text, false)?
+                .or_else(|| gatk_engine::reads::find_index(path))
+                .filter(|_| !text);
+            let source = open_reads(parser, path, index.as_deref())?;
+            Some((source, index.is_some()))
         }
         None => None,
     };
@@ -20876,7 +20883,8 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
         let overlapping: Vec<htsjdk_bam::record::BamRecord> = match (&reads, &filter) {
             (Some((source, indexed)), Some(filter)) => {
                 if !indexed {
-                    return Err(Thrown::user(
+                    return Err(reads_input::missing_index(
+                        parser,
                         "Cannot query reads data source by interval unless all files are indexed",
                     ));
                 }
