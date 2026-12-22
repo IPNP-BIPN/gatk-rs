@@ -31266,9 +31266,12 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
 pub fn filter_funcotations(parser: &Parser) -> Outcome {
     use gatk_tools::filter_funcotations as ff;
 
-    // Without `-L` the two passes are two readings of the file.
+    // Without intervals, `-XL` included, the two passes are two readings of the file.
     let streamed = variants_streamed(parser, "FilterFuncotations", |file| {
-        if !arguments(parser, "intervals").is_empty() {
+        if ["intervals", "exclude-intervals"]
+            .iter()
+            .any(|name| !arguments(parser, name).is_empty())
+        {
             return None;
         }
         let (header, filters) = FuncotationFilters::start(parser, &file.header).ok()?;
