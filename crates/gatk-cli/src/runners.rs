@@ -12004,15 +12004,9 @@ fn fmc_models(parser: &Parser, germline_dropped: bool) -> Result<FmcModels, Thro
     // earlier one, as `put` does.
     let mut priors = std::collections::HashMap::new();
     for path in arguments(parser, "orientation-bias-artifact-priors") {
-        let bytes =
-            std::fs::read(&path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        let mut tar = Vec::new();
-        std::io::Read::read_to_end(
-            &mut flate2::read::MultiGzDecoder::new(bytes.as_slice()),
-            &mut tar,
-        )
-        .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        for (name, data) in tar_members(&tar) {
+        let files =
+            tar_gz_files(&path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+        for (name, data) in files {
             let table = gatk_tools::filter_mutect_calls::read_artifact_priors(
                 &String::from_utf8_lossy(&data),
                 &name,
@@ -12859,22 +12853,12 @@ pub fn learn_read_orientation_model(parser: &Parser) -> Outcome {
     let mut records_by_sample: HashMap<String, Vec<lrom::AltSite>> = HashMap::new();
     let mut sample_order: Vec<String> = Vec::new();
     for input in &inputs {
-        let bytes = std::fs::read(input)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{input}: {error}")))?;
-        let tar = {
-            use std::io::Read;
-            let mut out = Vec::new();
-            flate2::read::MultiGzDecoder::new(bytes.as_slice())
-                .read_to_end(&mut out)
-                .map_err(|_| {
-                    Thrown::user(format!(
-                        "Could not extract data from: file://{}",
-                        java_absolute_path(input)
-                    ))
-                })?;
-            out
-        };
-        let mut members = tar_members(&tar);
+        let mut members = tar_gz_files(input).map_err(|_| {
+            Thrown::user(format!(
+                "Could not extract data from: file://{}",
+                java_absolute_path(input)
+            ))
+        })?;
         members.sort_by(|left, right| left.0.cmp(&right.0));
         for (name, data) in members {
             let text = String::from_utf8_lossy(&data).into_owned();
@@ -13057,35 +13041,21 @@ pub fn learn_read_orientation_model(parser: &Parser) -> Outcome {
     Ok(Some("SUCCESS".to_string()))
 }
 
-/// Every regular entry of an uncompressed tar stream, by name, GNU long names followed.
-fn tar_members(tar: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let field = |block: &[u8], from: usize, to: usize| -> String {
-        let raw = &block[from..to];
-        let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
-        String::from_utf8_lossy(&raw[..end]).into_owned()
-    };
-    let mut out = Vec::new();
-    let mut offset = 0;
-    let mut long_name: Option<String> = None;
-    while offset + 512 <= tar.len() {
-        let block = &tar[offset..offset + 512];
-        if block.iter().all(|byte| *byte == 0) {
-            break;
+/// The files of a `.tar.gz`, by name, in its order.
+fn tar_gz_files(path: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    use std::io::Read;
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut files = Vec::new();
+    for entry in tar::Archive::new(flate2::read::MultiGzDecoder::new(file)).entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_file() {
+            let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            files.push((name, data));
         }
-        let size = usize::from_str_radix(field(block, 124, 136).trim(), 8).unwrap_or(0);
-        let data_start = offset + 512;
-        let data = &tar[data_start..(data_start + size).min(tar.len())];
-        match block[156] {
-            b'L' => long_name = Some(field(data, 0, data.len())),
-            b'0' | 0 => {
-                let name = long_name.take().unwrap_or_else(|| field(block, 0, 100));
-                out.push((name, data.to_vec()));
-            }
-            _ => {}
-        }
-        offset = data_start + size.div_ceil(512) * 512;
     }
-    out
+    Ok(files)
 }
 
 /// Labelled histograms: each one's value label and its counts by bin.
@@ -24209,97 +24179,27 @@ fn gunzip(bytes: &[u8]) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
-/// `getBufferedReaderTarGz`: one entry of a gzipped tarball, found by walking its headers.
+/// `getBufferedReaderTarGz`: the first entry of that name in a gzipped tarball.
 fn tar_gz_entry(tar_path: &str, name: &str) -> Result<String, Thrown> {
-    let cannot_open = || {
+    use std::io::Read;
+    let cannot_open = |_: std::io::Error| {
         bad_input(format!(
             "Could not open compressed tarball file {name} in {tar_path}"
         ))
     };
-    let bytes = std::fs::read(tar_path).map_err(|_| cannot_open())?;
-    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
-        return Err(cannot_open());
-    }
-    let tar = {
-        use std::io::Read;
-        let mut out = Vec::new();
-        flate2::read::MultiGzDecoder::new(bytes.as_slice())
-            .read_to_end(&mut out)
-            .map_err(|_| cannot_open())?;
-        out
-    };
-    tar_entry(&tar, name)
-        .map(|entry| String::from_utf8_lossy(entry).into_owned())
-        .ok_or_else(|| bad_input(format!("Could not find file {name} in tarball {tar_path}")))
-}
-
-/// The data of the first entry named `name` in an uncompressed tar stream.
-///
-/// A ustar header is 512 bytes: the name in the first hundred, the size in octal at 124, the type
-/// at 156, and a ustar prefix at 345 that the name is joined to. A GNU `L` entry carries the NEXT
-/// entry's long name as its data, and a pax `x` entry may carry it as `path=`. An all-zero block
-/// ends the archive.
-fn tar_entry<'a>(tar: &'a [u8], name: &str) -> Option<&'a [u8]> {
-    let field = |block: &[u8], from: usize, to: usize| -> String {
-        let raw = &block[from..to];
-        let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
-        String::from_utf8_lossy(&raw[..end]).into_owned()
-    };
-    let mut offset = 0;
-    let mut long_name: Option<String> = None;
-    while offset + 512 <= tar.len() {
-        let block = &tar[offset..offset + 512];
-        if block.iter().all(|byte| *byte == 0) {
-            return None;
+    let file = std::io::BufReader::new(std::fs::File::open(tar_path).map_err(cannot_open)?);
+    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
+    for entry in tar.entries().map_err(cannot_open)? {
+        let mut entry = entry.map_err(cannot_open)?;
+        if *entry.path_bytes() == *name.as_bytes() {
+            let mut text = Vec::new();
+            entry.read_to_end(&mut text).map_err(cannot_open)?;
+            return Ok(String::from_utf8_lossy(&text).into_owned());
         }
-        let size = if block[124] & 0x80 != 0 {
-            block[125..136]
-                .iter()
-                .fold(0usize, |acc, byte| (acc << 8) | *byte as usize)
-        } else {
-            usize::from_str_radix(field(block, 124, 136).trim(), 8).unwrap_or(0)
-        };
-        let data_start = offset + 512;
-        let data_end = (data_start + size).min(tar.len());
-        let data = &tar[data_start..data_end];
-        let next = data_start + size.div_ceil(512) * 512;
-        match block[156] {
-            b'L' => {
-                long_name = Some(field(data, 0, data.len()));
-            }
-            b'x' => {
-                let text = String::from_utf8_lossy(data);
-                for record in text.lines() {
-                    if let Some((_, rest)) = record.split_once(' ') {
-                        if let Some(path) = rest.strip_prefix("path=") {
-                            long_name = Some(path.to_string());
-                        }
-                    }
-                }
-            }
-            b'g' => {}
-            _ => {
-                let entry_name = long_name.take().unwrap_or_else(|| {
-                    let short = field(block, 0, 100);
-                    let prefix = if &block[257..262] == b"ustar" {
-                        field(block, 345, 500)
-                    } else {
-                        String::new()
-                    };
-                    if prefix.is_empty() {
-                        short
-                    } else {
-                        format!("{prefix}/{short}")
-                    }
-                });
-                if entry_name == name {
-                    return Some(data);
-                }
-            }
-        }
-        offset = next;
     }
-    None
+    Err(bad_input(format!(
+        "Could not find file {name} in tarball {tar_path}"
+    )))
 }
 
 /// `IOUtils.writeTarGz`: regular files in a gzipped ustar stream, as commons-compress lays them
