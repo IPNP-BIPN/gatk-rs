@@ -339,7 +339,7 @@ From `tools/reports/limits.json`.
 
 Verdict: bio-identical in the debug outputs of suite `hc-debug-outputs`; no suite of the three tools sets aside anything else.
 
-Vertex ids and labels in the dot files, junction-tree node names and the genotyper debug's `double[]` renderings are `System.identityHashCode`, and the files holding junction trees print them from identity-keyed `HashMap`s, so in an order those hashes decide. Measured 2026-11-19: the suite's dump ran twice in a row in `gatk-rs-oracle:4.7.0.0` on one arm64 Mac under emulation (`python3 tools/conformance/run_suite.py --suites hc-debug-outputs`, twice). The two dumps and the CI golden, three runs of the reference on the same input, differ pairwise on 129 of 214 rows; with `mask_identity_hashes` alone on 3 of them, the junction-tree files; with both rules on none. Nothing outside those shapes moves, and those shapes move in every run: no port can be byte-identical to a reference that is not byte-identical to itself.
+Vertex ids and labels in the dot files, junction-tree node names and the genotyper debug's `double[]` renderings are `System.identityHashCode`, and the files holding junction trees print them from identity-keyed `HashMap`s, so in an order those hashes decide. Measured 2026-11-19: the suite's dump ran twice in a row in `gatk-rs-oracle:4.7.0.0` on one arm64 Mac under emulation (`python3 tools/conformance/run_suite.py --suites hc-debug-outputs`, twice). The two dumps and the CI golden, three runs of the reference on the same input, differ pairwise on 129 of 214 rows; with `mask_identity_hashes` alone on 3 of them, the junction-tree files; with both rules on none. Nothing outside those shapes moves. The hashes are not redrawn in every run: HotSpot seeds each thread's generator the same way in every JVM, so the CPUs and the threads' schedule decide them, and two runs on one quiet runner can agree (run 50667221613, Xeon 8573C, did). Measured 2026-12-21 with the same jar on native arm64: seven runs with `--cpus 1` wrote one set of hashes, eight with 4 wrote three, and every 1-CPU run differed from every 4-CPU one on 129 of 215 lines. The proof (`tools/reports/prove_limits.py`) therefore runs the dump once as it is and once under HotSpot's other generator (`-XX:hashCode=0`): what moves is what identity hashes decide. No port can be byte-identical to a reference its machine's CPUs change.
 
 ### hdf5-clock
 
@@ -419,7 +419,7 @@ Verdict: byte-identical in the refusal's message; the task, stage and TID number
 
 Verdict: byte-identical once CollectF1R2Counts' histogram columns are put in label order and LocalAssembler's traversals are sorted in one orientation.
 
-CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a `HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the reference twice (`tools/reports/prove_limits.py`), LocalAssembler's with 1 and 4 CPUs: on native x86-64 (run 50627869058, AMD EPYC 9V74) eight runs with the same CPUs drew one order.
+CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a `HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the reference twice (`tools/reports/prove_limits.py`), LocalAssembler's second time under HotSpot's other identity-hash generator (`-XX:hashCode=0`): on native x86-64 eight runs with the same CPUs drew one order (run 50627869058, AMD EPYC 9V74), and so did runs with 1 and with 4 CPUs (run 50667221613, Xeon 8573C).
 
 ### array-scorer-pickle
 
@@ -428,6 +428,14 @@ CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holdin
 Verdict: byte-identical outside the pickle's frame markers and the random digits of the script's temporary file.
 
 The scorer is pickled by the reference's python with protocol framing, and the pickled script names a `File.createTempFile` path whose digits are random. The witness runs the reference twice (`tools/reports/prove_limits.py`).
+
+### as-mq-missing-element
+
+**gatk-rs writes a missing AS_MQ element as `.`, where GATK leaves it empty.** Tools: none named. Rules: `run_array:as-mq-missing-element`.
+
+Verdict: a decision, not an instability: `AS_MQ=57.52,` and `AS_MQ=57.52,.` are read as one value, both meaning missing; every other byte of the line is compared as written, and a `.md5` must be the digest of the file so read.
+
+GATK 4.7.0.0 leaves the element of an allele without informative reads empty, usually `<NON_REF>`'s. VCF 4.5 section 1 asks for a dot there and noodles refuses the line (zaeleus/noodles#514), so Benjamin decided on 2026-12-09 that the port writes the dot (#1737, `docs/known-limits.md` section 5), and on 2026-12-22 that the arrays follow the specification too. Replayed against gatk-rs-oracle:4.7.0.0, the Mutect2 t=2 array goes from 35 rows of 39 to 39 of 39 with this rule alone: nothing else differed.
 
 ### bgzf-deflate
 

@@ -2000,10 +2000,6 @@ impl<'a> StreamedVcf<'a> {
                 self.encoding = Some(super::encode_refusal(error));
                 return;
             }
-            // The held Spark text went through this; the walker's never has.
-            if self.spark {
-                super::fill_empty_list_elements(&mut self.line);
-            }
             self.line.push('\n');
             let line = std::mem::take(&mut self.line);
             self.open().write_line(&line);
