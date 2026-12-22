@@ -601,7 +601,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             gap_continuation_penalty: number_or(parser, "pair-hmm-gap-continuation-penalty", 10)
                 as i8,
             log10_global_read_mismapping_rate: if mismapping < 0.0 {
-                -f64::MAX
+                f64::NEG_INFINITY
             } else {
                 mismapping / -10.0
             },

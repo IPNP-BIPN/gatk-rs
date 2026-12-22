@@ -825,7 +825,7 @@ fn refuse_unported(parser: &Parser, tool: &str) -> Result<(), Thrown> {
     Ok(())
 }
 
-fn pcr_model(parser: &Parser) -> PcrErrorModel {
+pub(crate) fn pcr_model(parser: &Parser) -> PcrErrorModel {
     match scalar(parser, "pcr-indel-model").as_deref() {
         Some("NONE") => PcrErrorModel::None,
         Some("HOSTILE") => PcrErrorModel::Hostile,
@@ -1298,7 +1298,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             gap_continuation_penalty: number_or(parser, "pair-hmm-gap-continuation-penalty", 10)
                 as i8,
             log10_global_read_mismapping_rate: if mismapping < 0.0 {
-                -f64::MAX
+                f64::NEG_INFINITY
             } else {
                 mismapping / -10.0
             },
@@ -2225,7 +2225,7 @@ pub(crate) fn dragstr_params(
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
+pub(crate) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
     matches!(
         scalar(parser, "pair-hmm-implementation").as_deref(),
         Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
