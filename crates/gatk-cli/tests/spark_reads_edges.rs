@@ -1,5 +1,6 @@
 //! What GATK 4.7.0.0 refuses, or sees otherwise than the file spells it, in the reads of the tools
-//! that decode no more of a read than they look at. Every expected answer was measured there.
+//! that decode no more of a read than they look at. The expected answers were measured there, but
+//! for those a test says are from the source: read in GATK's or htsjdk's, and not run.
 
 use htsjdk_bam::record::BamRecord;
 
@@ -112,6 +113,7 @@ fn quality_yield_wants_a_coordinate_order() {
     assert!(stderr.contains(refusal), "{stderr}");
 }
 
+/// Measured from 254 libraries on; 128 and 129, and `CompareDuplicatesSpark`, are from the source.
 #[test]
 fn more_libraries_than_a_key_holds_are_refused() {
     let mark = &["MarkDuplicatesSpark", "-I", "{in}", "-O", "{bam}"][..];
@@ -358,7 +360,8 @@ fn a_value_no_task_looks_at_is_refused_on_the_command_line() {
     }
 }
 
-/// What GATK throws after the last read, on the driver, and the bytes its table spells.
+/// What GATK throws after the last read, on the driver, and the bytes its table spells. The
+/// insertions' default is from the source.
 #[test]
 fn the_table_is_made_of_the_arguments_as_given() {
     let sam = matching(9, "10M", 10, "RG:Z:g1");
@@ -414,7 +417,7 @@ fn a_pileup_of_no_interval_is_empty() {
 }
 
 /// The shards of the Spark walkers are compared with the contig of each read, which an unmapped one
-/// does not have.
+/// does not have. Measured in `PileupSpark`; the other two are from the source.
 #[test]
 fn an_unmapped_read_stops_the_sharding() {
     let read = "b\t4\tchr1\t120\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
@@ -508,7 +511,8 @@ fn a_quality_no_count_holds_is_refused_under_a_called_base_alone() {
 }
 
 /// A first quality of 0xFF is no quality at all, and Java's own index into none is what refuses
-/// the read: where a quality is asked for, and no earlier.
+/// the read: where a quality is asked for, and no earlier. Measured in `PileupSpark`; the others are
+/// from the source.
 #[test]
 fn a_read_without_qualities_is_refused_where_one_is_asked_for() {
     let sam = matching(100, "10M", 10, "RG:Z:g1");
@@ -559,6 +563,7 @@ fn a_read_without_qualities_is_refused_where_one_is_asked_for() {
 }
 
 /// `ReadAnonymizer` makes an interval of every read before anything else, its default filters off.
+/// From the source.
 #[test]
 fn a_read_with_no_interval_is_not_anonymized() {
     let args = [
@@ -586,7 +591,8 @@ fn a_read_with_no_interval_is_not_anonymized() {
 }
 
 /// htsjdk refuses a CIGAR that its `CG` tag belies once it is asked for, and looks for one in the
-/// tags of a BAM alone.
+/// tags of a BAM alone. The refusals of the Spark tools were measured; what is taken, and
+/// `CountReads`, are from the source.
 #[test]
 fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
     let sam = matching(100, "10S10N", 10, "RG:Z:g1\tCG:B:I,80,80");
@@ -616,7 +622,8 @@ fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
 }
 
 /// To Java a quality of 128 or more is negative: too low to be recalibrated or counted, and refused
-/// where a read is given its qualities.
+/// where a read is given its qualities. Measured in the recalibration tools and
+/// `PathSeqFilterSpark`; the others are from the source.
 #[test]
 fn a_negative_quality_is_not_counted_and_not_given_to_a_read() {
     let sam = matching(9, "10M", 10, "RG:Z:g1");
@@ -684,7 +691,7 @@ fn a_negative_quality_is_added_as_one() {
     }
 }
 
-/// SAM text has no character for a quality above 93.
+/// SAM text has no character for a quality above 93. `PrintReads` is from the source.
 #[test]
 fn a_quality_no_character_stands_for_is_not_written_as_text() {
     let sam = matching(9, "10M", 10, "RG:Z:g1");
@@ -800,7 +807,8 @@ fn a_reverted_read_is_not_written_with_the_tags_as_they_were_read() {
     }
 }
 
-/// An output that is a link stays one, and the file it leads to holds the reads.
+/// An output that is a link stays one, and the file it leads to holds the reads. Not measured: Java
+/// opens the output by its name, and so writes through the link.
 #[test]
 fn reads_are_written_through_a_link() {
     let dir = std::env::temp_dir().join(format!("gatk-cli-links-{}", std::process::id()));
@@ -830,7 +838,7 @@ fn reads_are_written_through_a_link() {
 }
 
 /// `CollectAllelicCounts` names its sample before the traversal looks at its depth, and the Spark
-/// tools look at the depth before anything of their own.
+/// tools look at the depth before anything of their own. `-L unmapped` is from the source.
 #[test]
 fn a_bad_depth_and_two_samples_are_refused_in_the_order_the_tool_meets_them() {
     let one = matching(9, "10M", 10, "RG:Z:g1");

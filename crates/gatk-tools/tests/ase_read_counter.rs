@@ -228,7 +228,8 @@ fn the_quality_thresholds_match_the_golden() {
     assert_eq!(mine, expected[1..]);
 }
 
-/// To Java a quality of 128 or more is negative: under every threshold, and under its mate's.
+/// To Java a quality of 128 or more is negative: under every threshold, and under its mate's. From
+/// the source, not run.
 #[test]
 fn a_negative_quality_is_low() {
     let mut records = reads();
