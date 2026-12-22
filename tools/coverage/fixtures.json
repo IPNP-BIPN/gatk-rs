@@ -4441,7 +4441,8 @@
         "engine's read and interval arguments are held out.",
         "--stratify-config, --clustering-config and --track-intervals have no fixture, so the three",
         "--stratify-* thresholds they would use are varied without a stratification to reach.",
-        "Returned to the array (#1454 criteria, 2026-12-16): --reference is unset or sv_reference.fasta, whose dictionary is sv.dict's. --confidence is unset or sv_rm.bed: AbstractConcordanceWalker declares it and never reads it, so the pair measures that it changes nothing. --input is unset or reads.bam, whose chr1 at 100 kb is a subset of the master dictionary, and --read-index unset or reads.bai, inert without reads. --intervals and --exclude-intervals stay out until the port bounds both sources: the runner ignores them."
+        "Returned to the array (#1454 criteria, 2026-12-16): --reference is unset or sv_reference.fasta, whose dictionary is sv.dict's. --confidence is unset or sv_rm.bed: AbstractConcordanceWalker declares it and never reads it, so the pair measures that it changes nothing. --input is unset or reads.bam, whose chr1 at 100 kb is a subset of the master dictionary, and --read-index unset or reads.bai, inert without reads. --intervals and --exclude-intervals stay out until the port bounds both sources: the runner ignores them.",
+        "The --stratify-* thresholds carry values inside their ranges, as for SVStratify, and one outside: stepped past both ends, they refused 26 of 41 rows at the parser."
       ],
       "--evaluation": [
         "/work/fixtures/sv_eval.vcf",
@@ -4533,6 +4534,19 @@
       ],
       "--add-output-vcf-command-line": [
         "false"
+      ],
+      "--stratify-overlap-fraction": [
+        "0.0",
+        "0.5"
+      ],
+      "--stratify-num-breakpoint-overlaps": [
+        "1",
+        "2"
+      ],
+      "--stratify-num-breakpoint-overlaps-interchromosomal": [
+        "1",
+        "2",
+        "3"
       ]
     },
     "ConvertHeaderlessHadoopBamShardToBam": {
@@ -18284,7 +18298,7 @@
       ],
       "--truth-vcf": [
         "<unset>",
-        "/work/fixtures/sv_truth.vcf"
+        "/work/fixtures/sv_truth_breakpoints.vcf"
       ],
       "--truth-interval-padding": [
         "50",
@@ -18390,7 +18404,7 @@
       ],
       "--truth-vcf": [
         "<unset>",
-        "/work/fixtures/sv_truth.vcf"
+        "/work/fixtures/sv_truth_breakpoints.vcf"
       ],
       "--truth-interval-padding": [
         "50",
@@ -18495,7 +18509,7 @@
       ],
       "--truth-vcf": [
         "<unset>",
-        "/work/fixtures/sv_truth.vcf"
+        "/work/fixtures/sv_truth_breakpoints.vcf"
       ],
       "--truth-interval-padding": [
         "50",
