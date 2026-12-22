@@ -183,8 +183,10 @@ fn end_attribute(info: &str) -> Option<i32> {
 /// `VCFHeader.checkForDeprecatedGenotypeLikelihoodsKey`: a header that declares `GL` and no `PL`
 /// declares `PL` last, the key htsjdk holds a genotype's likelihoods under.
 ///
-/// shortcut: a malformed record of a text read whole is then said to be one line further; drop this
-/// once htsjdk-rs's own reader adds the line.
+/// Here and not in htsjdk-rs's reader, where decision 0056 stops new work.
+///
+/// shortcut: a malformed record of a text read whole is then said to be one line further; count the
+/// added line out of the message if a refusal is ever compared to the line number.
 pub fn declare_pl(mut text: String) -> String {
     let (mut end, mut gl, mut pl) = (0, false, false);
     for line in text

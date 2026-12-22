@@ -331,8 +331,15 @@ fn a_query_on_threads_is_the_query() {
     import.push(workspace.clone());
     let imported = gatk_cli::run(&import);
     assert_eq!(imported.status, 0, "{}", imported.stderr);
+    // The same samples again, a fragment for each: the pieces of every fragment meet in the query.
+    let batched = format!("{workspace}-batched");
+    import.pop();
+    import.extend([batched.clone(), "--batch-size".to_string(), "1".to_string()]);
+    let imported = gatk_cli::run(&import);
+    assert_eq!(imported.status, 0, "{}", imported.stderr);
 
-    let workspace = Workspace::open(std::path::Path::new(&workspace)).expect("the workspace");
+    let open = |path: &str| Workspace::open(std::path::Path::new(path)).expect("the workspace");
+    let (workspace, batched) = (open(&workspace), open(&batched));
     let options = ExportOptions {
         produce_gt: true,
         max_diploid_alt_alleles: 50,
@@ -351,7 +358,15 @@ fn a_query_on_threads_is_the_query() {
             workspace
                 .stream(array, begin, end, &options, &mut Bases, &mut expected)
                 .expect("the query");
-            for threads in [1, 4] {
+            for (workspace, threads) in [
+                (&workspace, 1),
+                (&workspace, 4),
+                (&batched, 1),
+                (&batched, 4),
+            ] {
+                let array = (workspace.arrays().iter())
+                    .find(|other| other.contig == array.contig)
+                    .expect("the array");
                 let mut text = String::new();
                 let (pieces, again) = workspace
                     .stream_on(
