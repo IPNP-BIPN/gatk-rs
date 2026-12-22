@@ -207,6 +207,7 @@ fn a_context_row_is_the_sum_over_the_reported_qualities() {
 }
 
 /// The arguments that only the table carries are compared all the same, in the reference's order.
+/// From the source, not run.
 #[test]
 fn reports_that_differ_in_what_no_covariate_reads_are_refused() {
     let plain = unescape(&labelled(&golden(), "report", "plain"));

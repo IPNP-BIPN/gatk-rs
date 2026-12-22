@@ -467,6 +467,9 @@ pub fn write_file<T, E>(
     path: &std::path::Path,
     write: impl FnOnce(&mut (dyn std::io::Write + Send)) -> Result<T, E>,
 ) -> Result<Result<T, std::io::Error>, E> {
+    // A link is written through, as `Files.newOutputStream` does, where a rename would replace it.
+    let target = std::fs::canonicalize(path);
+    let path = target.as_deref().unwrap_or(path);
     // A device, a pipe or a directory is written, or refused, where it is: there is nothing to
     // rename over it.
     let in_place = std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file());
