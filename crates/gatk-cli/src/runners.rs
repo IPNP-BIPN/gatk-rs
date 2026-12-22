@@ -19270,18 +19270,26 @@ fn walk_streamed<S: Send>(
         &mut Vec<S>,
     ) -> Option<()>,
 ) -> Option<Outcome> {
-    use crate::vcf_stream::{decode_piece, made_ahead, piece_size, Failure, Pieces, Traversal};
-    use gatk_tools::in_order::{threads, with_pool, write_behind};
+    use crate::vcf_stream::{decode_piece, made_ahead, piece_size, Failure, Pieces};
+    use gatk_tools::in_order::{threads, with_pool, write_behind, Numbered};
     enum Job<S> {
-        Decode(usize, String, Option<Traversal>),
+        /// The piece of that number of an input.
+        Decode(usize, usize),
         Make(Vec<S>),
     }
     enum Answer {
-        Decoded(Result<Vec<htsjdk_vcf::variant::VariantContext>, Failure>),
+        Decoded(Result<Option<Vec<htsjdk_vcf::variant::VariantContext>>, Failure>),
         /// The records' lines, unless one is refused.
         Made(Option<String>),
     }
     let files: Vec<_> = driving.inputs.iter().map(|input| &input.file).collect();
+    let size = piece_size(files.len());
+    let inputs: Vec<_> = (driving.reached_readers(readers, intervals)?.into_iter())
+        .map(|(lines, traversal)| {
+            let pieces = Pieces::new(lines, traversal.clone(), size);
+            (Numbered::new(pieces), traversal)
+        })
+        .collect();
     let (encoder, sites_only) = (&sink.encoder, sink.sites_only);
     let encoded = |found: Vec<S>| -> Option<String> {
         let mut lines = String::new();
@@ -19299,8 +19307,12 @@ fn walk_streamed<S: Send>(
         Some(lines)
     };
     let work = |job: Job<S>| match job {
-        Job::Decode(input, piece, traversal) => {
-            Answer::Decoded(decode_piece(&piece, files[input], traversal))
+        Job::Decode(input, number) => {
+            let (pieces, traversal) = &inputs[input];
+            let decode = |piece: Result<String, Failure>| {
+                decode_piece(&piece?, files[input], traversal.clone())
+            };
+            Answer::Decoded(pieces.take(number).map(decode).transpose())
         }
         Job::Make(found) => Answer::Made(encoded(found)),
     };
@@ -19316,18 +19328,16 @@ fn walk_streamed<S: Send>(
     };
     with_pool(threads, work, |pool| {
         write_behind(write, |write| -> Option<()> {
-            let records = driving.stream_by(readers, intervals, |input, lines, traversal| {
-                let through = traversal.clone();
+            let records = driving.merge((0..files.len()).map(|input| {
                 made_ahead(
-                    Pieces::new(lines, traversal, piece_size(files.len())),
                     ahead,
-                    move |piece| pool.put(Job::Decode(input, piece, through.clone())),
+                    move |number| pool.put(Job::Decode(input, number)),
                     move |ticket| match pool.take(ticket) {
                         Answer::Decoded(records) => records,
                         Answer::Made(_) => unreachable!("a piece's ticket"),
                     },
                 )
-            })?;
+            }));
             let mut asked = std::collections::VecDeque::new();
             let mut finish = |ticket| match pool.take(ticket) {
                 Answer::Made(lines) => lines.map(&mut *write),
@@ -21422,7 +21432,7 @@ fn dbsnp_cursor(path: &str) -> Option<gatk_tools::genotype_gvcfs::Dbsnp> {
     let seek = move |contig: &str, start: i64| {
         // A contig the index does not name has no record.
         let Some((_, offsets)) = index.as_ref()?.iter().find(|(name, _)| name == contig) else {
-            return Some(Box::new(|_, _| None) as DbsnpRecords);
+            return Some(Box::new(|_: &str, _| None) as DbsnpRecords);
         };
         let start = i32::try_from(start).ok()?;
         genomicsdb_import_runner::open_at(&path, offsets, start).map(records)
@@ -21779,9 +21789,15 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
                 streamed_walk_lines(&input, lines.0, traversal.as_deref()).ok_or_else(stopped)?;
             // The writer's thread names the calls: `--dbsnp` is asked about them alone, in order.
             let mut dbsnp = engine.annotations.dbsnp.take();
-            let work = |piece: String| -> Result<_, genotyping::EngineError> {
+            use gatk_tools::in_order::{each_in_order, threads, write_behind, Numbered};
+            let pieces = crate::vcf_stream::Pieces::new(lines, traversal.clone(), 1 << 18);
+            let pieces = Numbered::new(pieces);
+            let work = |number: usize| -> Result<_, genotyping::EngineError> {
                 use crate::vcf_stream::{Body, Records};
                 let failed = |failure| genotyping::EngineError::Limitation(format!("{failure:?}"));
+                let Some(piece) = pieces.take(number).transpose().map_err(failed)? else {
+                    return Ok(None);
+                };
                 let records = Records::new(Body::Text(piece.lines()), &file, 0)
                     .through(traversal.clone())
                     .skipping(|line| {
@@ -21795,7 +21811,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
                         calls.push(answer);
                     }
                 })?;
-                Ok((calls, engine.genotyping))
+                Ok(Some((calls, engine.genotyping)))
             };
             let mut unwritten = None;
             let write = |calls: Vec<htsjdk_vcf::variant::VariantContext>| {
@@ -21813,19 +21829,14 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
                     unwritten = (named.and_then(|vc| writer.write(&encoder, &vc))).err();
                 }
             };
-            let mut unread = None;
-            let mut pieces = crate::vcf_stream::Pieces::new(lines, traversal.clone(), 1 << 18);
-            let pieces = std::iter::from_fn(|| match pieces.next()? {
-                Ok(piece) => Some(piece),
-                Err(failure) => {
-                    unread = Some(failure);
-                    None
-                }
-            });
-            use gatk_tools::in_order::{each_in_order, threads, write_behind};
+            let over = std::cell::Cell::new(false);
+            let numbers = (0..).take_while(|_| !over.get());
             write_behind(write, |write| {
-                each_in_order(threads(), pieces, work, |answers| -> Result<(), Thrown> {
-                    let (answers, after) = answers.map_err(|_| stopped())?;
+                each_in_order(threads(), numbers, work, |answers| -> Result<(), Thrown> {
+                    let Some((answers, after)) = answers.map_err(|_| stopped())? else {
+                        over.set(true);
+                        return Ok(());
+                    };
                     let mut calls = Vec::new();
                     for answer in answers {
                         let called = match answer {
@@ -21854,9 +21865,6 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
                     Ok(())
                 })
             })?;
-            if unread.is_some() {
-                return Err(stopped());
-            }
             if let Some(thrown) = unwritten {
                 return Err(thrown);
             }

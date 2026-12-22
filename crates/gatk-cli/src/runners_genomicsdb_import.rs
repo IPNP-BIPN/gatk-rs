@@ -1250,23 +1250,28 @@ fn write_fragment(
     directory: PathBuf,
 ) -> Result<bool, Thrown> {
     use crate::vcf_stream::{made_ahead, piece_size};
-    use gatk_tools::in_order::{threads, with_pool, write_behind};
+    use gatk_tools::in_order::{threads, with_pool, write_behind, Numbered};
     enum Job {
-        Cells(usize, Lines),
+        /// Those of the piece of that number of a row's lines.
+        Cells(usize, usize),
         Tile(gdb::Tile),
     }
     enum Answer {
-        Cells(Vec<Result<gdb::Cell, End>>),
+        Cells(Result<Option<Vec<Result<gdb::Cell, End>>>, End>),
         Tile(gdb::EncodedTile),
     }
     let plain = schema.plain_cells();
+    let inputs = (rows.iter())
+        .map(|row| row.lines(piece_size(rows.len())).map(Numbered::new))
+        .collect::<Result<Vec<_>, _>>()?;
     let work = |job: Job| match job {
-        Job::Cells(row, lines) => Answer::Cells(rows[row].cells(schema, plain.as_ref(), &lines)),
+        Job::Cells(row, number) => {
+            let lines = inputs[row].take(number).transpose();
+            let cells = |lines: Lines| rows[row].cells(schema, plain.as_ref(), &lines);
+            Answer::Cells(lines.map(|lines| lines.map(cells)))
+        }
         Job::Tile(tile) => Answer::Tile(schema.encode(&tile)),
     };
-    let inputs = (rows.iter())
-        .map(|row| row.lines(piece_size(rows.len())))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut writer = gdb::FragmentWriter::new(schema, directory);
     let mut unwritten = None;
     let write = |tile| {
@@ -1281,13 +1286,12 @@ fn write_fragment(
         write_behind(write, |write| -> Result<(), gdb::Reason> {
             let mut cells: Vec<Box<dyn Iterator<Item = Result<gdb::Cell, String>> + '_>> =
                 Vec::with_capacity(rows.len());
-            for (row, lines) in inputs.into_iter().enumerate() {
+            for row in 0..rows.len() {
                 let mut made = made_ahead(
-                    lines,
                     most.div_ceil(rows.len()),
-                    move |lines| pool.put(Job::Cells(row, lines)),
+                    move |number| pool.put(Job::Cells(row, number)),
                     move |ticket| match pool.take(ticket) {
-                        Answer::Cells(cells) => Ok(cells),
+                        Answer::Cells(cells) => cells,
                         Answer::Tile(_) => unreachable!("the lines' ticket"),
                     },
                 );

@@ -141,22 +141,9 @@ pub fn open_streamed(
     Some((assemble(opened, cross_validate).ok()?, readers))
 }
 
-/// The records of the VCF at `path` that a traversal of `intervals` reaches, `lines` being its
-/// reader past the header and `file` that header: read from where the index puts the first
-/// interval, to the last. `None` when there is no index to query or the intervals are out of order,
-/// which the whole read answers.
-pub(super) fn reached_records<'a>(
-    path: &str,
-    (lines, header_lines): (crate::vcf_stream::LineReader, usize),
-    file: &'a htsjdk_vcf::reader::VcfFile,
-    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
-) -> Option<crate::vcf_stream::Records<'a>> {
-    let lines = reached_lines(path, lines, intervals)?;
-    crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(lines), file, header_lines)
-        .within(intervals)
-}
-
-/// The lines [`reached_records`] decodes, some before the first interval's among them.
+/// The lines of the VCF at `path` that a traversal of `intervals` reaches, some before the first
+/// interval's among them, `lines` being its reader past the header: read from where the index puts
+/// the first interval. `None` when there is no index to query, which the whole read answers.
 pub(super) fn reached_lines(
     path: &str,
     mut lines: crate::vcf_stream::LineReader,
@@ -377,7 +364,7 @@ impl DrivingVariants {
     /// [`merged`](Self::merged) over inputs opened by [`open_streamed`]: each record read when the
     /// merge needs it. A reader's refusal is `MergeStop::Input`, which the whole open would have
     /// made before the traversal: the caller starts again from [`open`], as it does on `None`,
-    /// where [`reached_records`] leaves `-L` to the whole read.
+    /// where [`reached_lines`] leaves `-L` to the whole read.
     pub fn stream<'a>(
         &'a self,
         readers: Vec<(crate::vcf_stream::LineReader, usize)>,
@@ -392,53 +379,61 @@ impl DrivingVariants {
     > {
         use crate::vcf_stream::{Body, Records};
         let header_lines: Vec<usize> = readers.iter().map(|(_, lines)| *lines).collect();
-        self.stream_by(readers, intervals, move |input, lines, traversal| {
-            let file = &self.inputs[input].file;
-            Records::new(Body::Stream(lines), file, header_lines[input]).through(traversal)
-        })
+        let reached = self.reached_readers(readers, intervals)?;
+        let inputs = reached.into_iter().zip(header_lines).zip(&self.inputs);
+        Some(
+            self.merge(inputs.map(|(((lines, traversal), header_lines), input)| {
+                Records::new(Body::Stream(lines), &input.file, header_lines).through(traversal)
+            })),
+        )
     }
 
-    /// [`stream`](Self::stream) with each input's records made by `records` of its number, the
-    /// lines past its header and the traversal they go through.
-    pub fn stream_by<'a, I>(
-        &'a self,
+    /// Each input's lines past its header, some before the first interval's among them, and the
+    /// traversal its records go through.
+    pub fn reached_readers(
+        &self,
         readers: Vec<(crate::vcf_stream::LineReader, usize)>,
         intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
-        records: impl Fn(
-            usize,
+    ) -> Option<
+        Vec<(
             crate::vcf_stream::LineReader,
             Option<crate::vcf_stream::Traversal>,
-        ) -> I,
-    ) -> Option<
-        impl Iterator<
-                Item = Result<
-                    (usize, VariantContext),
-                    engine::MergeStop<crate::vcf_stream::Failure>,
-                >,
-            > + 'a,
-    >
+        )>,
+    > {
+        let inputs = readers.into_iter().zip(&self.inputs);
+        inputs
+            .map(|((lines, _), input)| {
+                Some((
+                    reached_lines(&input.path, lines, intervals)?,
+                    crate::vcf_stream::Traversal::of(intervals)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// The inputs' records in the merged order, each with the number of its input.
+    pub fn merge<'a, I>(
+        &self,
+        inputs: impl Iterator<Item = I>,
+    ) -> impl Iterator<
+        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
+    > + 'a
     where
         I: Iterator<Item = Result<VariantContext, crate::vcf_stream::Failure>> + 'a,
     {
         let contigs = self.merged.contigs();
-        let inputs: Vec<_> = readers
-            .into_iter()
-            .enumerate()
-            .map(|(input, (lines, _))| {
-                let contigs = contigs.clone();
-                let lines = reached_lines(&self.inputs[input].path, lines, intervals)?;
-                let traversal = crate::vcf_stream::Traversal::of(intervals)?;
-                Some(records(input, lines, traversal).map(move |record| {
-                    record.map(|record| {
-                        (
-                            engine::key_of(&contigs, &record.contig, record.start),
-                            record,
-                        )
-                    })
-                }))
+        let keyed = inputs.map(|records| {
+            let contigs = contigs.clone();
+            records.map(move |record| {
+                record.map(|record| {
+                    (
+                        engine::key_of(&contigs, &record.contig, record.start),
+                        record,
+                    )
+                })
             })
-            .collect::<Option<_>>()?;
-        Some(engine::Merging::new(inputs))
+        });
+        engine::Merging::new(keyed.collect())
     }
 
     /// `MultiVariantWalker.traverse`'s wrapper around a failure inside `apply`.
@@ -506,7 +501,10 @@ mod tests {
             let (_, mut reader) = crate::runners::open_feature_stream(&path).ok().unwrap();
             let (header, lines) = reader.read_header().ok().unwrap();
             let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
-            super::reached_records(&path, (reader, lines), &file, Some(&intervals))
+            let reached = super::reached_lines(&path, reader, Some(&intervals));
+            let body = crate::vcf_stream::Body::Stream(reached.expect("an indexed file"));
+            crate::vcf_stream::Records::new(body, &file, lines)
+                .within(Some(&intervals))
                 .expect("a streamed file")
                 .map(|record| record.ok().map(|record| (record.contig, record.start)))
                 .collect()

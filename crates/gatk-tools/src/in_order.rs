@@ -255,6 +255,40 @@ pub fn each_in_order<J: Send, R: Send, E>(
     })
 }
 
+/// An iterator any thread takes from, each item by its number.
+pub struct Numbered<I> {
+    /// The number of the next item.
+    items: Mutex<(usize, I)>,
+    taken: Condvar,
+}
+
+impl<I: Iterator> Numbered<I> {
+    pub fn new(items: I) -> Self {
+        Numbered {
+            items: Mutex::new((0, items)),
+            taken: Condvar::new(),
+        }
+    }
+
+    /// The item of that number, which is taken once those before it are: a thread that waits needs
+    /// others to ask for them.
+    pub fn take(&self, number: usize) -> Option<I::Item> {
+        /// Wakes the waiting threads even if the iterator panics, which ends them as well.
+        struct Told<'t>(&'t Condvar);
+        impl Drop for Told<'_> {
+            fn drop(&mut self) {
+                self.0.notify_all();
+            }
+        }
+        let items = self.items.lock().expect("no iterator panics");
+        let waited = (self.taken).wait_while(items, |(next, _)| *next != number);
+        let mut items = waited.expect("no iterator panics");
+        let _told = Told(&self.taken);
+        items.0 += 1;
+        items.1.next()
+    }
+}
+
 enum Job<T> {
     Window(Window),
     Region(T),
@@ -580,6 +614,35 @@ mod tests {
             assert_eq!(outcome, Err("150"));
             assert_eq!(seen, (0..=150u64).map(|job| job * job).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn a_numbered_item_is_the_same_on_any_thread() {
+        for threads in [1, 3] {
+            let items = Numbered::new((0..500u32).map(|item| item * 3));
+            let mut seen = Vec::new();
+            let outcome: Result<(), ()> = each_in_order(
+                threads,
+                0..510,
+                |number| (number, items.take(number)),
+                |taken| {
+                    seen.push(taken);
+                    Ok(())
+                },
+            );
+            assert_eq!(outcome, Ok(()));
+            let expected = (0..510).map(|number| (number, (0..500).nth(number).map(|n| n * 3)));
+            assert_eq!(seen, expected.collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_numbered_iterator_reaches_the_caller() {
+        let items = Numbered::new((0..9).inspect(|item| assert_ne!(*item, 4, "an item's")));
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            each_in_order(4, 0..9, |number| items.take(number), |_| Ok::<(), ()>(()))
+        }));
+        assert!(caught.is_err());
     }
 
     #[test]

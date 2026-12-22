@@ -357,34 +357,25 @@ pub fn piece_size(inputs: usize) -> usize {
     ((1 << 20) / inputs.max(1)).clamp(1 << 13, 1 << 16)
 }
 
-/// What `take` makes of each of `pieces`, `ahead` of them in the making while one is used: `put`
-/// hands a piece over and `take` waits for what became of it.
-pub fn made_ahead<P, T, R, E>(
-    mut pieces: impl Iterator<Item = Result<P, E>>,
+/// What `take` waits for of each piece, asked for by its number with `put`, `ahead` of them in the
+/// making while one is used. `None` is made of what comes after the last.
+pub fn made_ahead<T, R, E>(
     ahead: usize,
-    put: impl Fn(P) -> T,
-    take: impl Fn(T) -> Result<Vec<R>, E>,
+    put: impl Fn(usize) -> T,
+    take: impl Fn(T) -> Result<Option<Vec<R>>, E>,
 ) -> impl Iterator<Item = Result<R, E>> {
-    let mut asked = VecDeque::new();
-    let mut made = Vec::new().into_iter();
-    // Refused after the pieces before it.
-    let mut refused = None;
+    let (mut asked, mut numbers) = (VecDeque::new(), 0..);
+    let (mut made, mut over) = (Vec::new().into_iter(), false);
     std::iter::from_fn(move || loop {
         if let Some(one) = made.next() {
             return Some(Ok(one));
         }
-        while asked.len() <= ahead && refused.is_none() {
-            match pieces.next() {
-                Some(Ok(piece)) => asked.push_back(put(piece)),
-                Some(Err(failure)) => refused = Some(failure),
-                None => break,
-            }
+        while !over && asked.len() <= ahead {
+            asked.extend(numbers.next().map(&put));
         }
-        let Some(next) = asked.pop_front() else {
-            return refused.take().map(Err);
-        };
-        match take(next) {
-            Ok(next) => made = next.into_iter(),
+        match take(asked.pop_front()?) {
+            Ok(Some(next)) => made = next.into_iter(),
+            Ok(None) => over = true,
             Err(failure) => return Some(Err(failure)),
         }
     })
