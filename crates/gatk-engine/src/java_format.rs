@@ -192,6 +192,15 @@ pub fn format_scientific_upper(value: f64, places: usize) -> String {
     format!("{sign}{body}E{exponent_sign}{:02}", scientific.abs())
 }
 
+/// `String.format("%.Ne", value)`: [`format_scientific_upper`] in small letters, and the words of
+/// `%f` for no number.
+pub fn format_scientific(value: f64, places: usize) -> String {
+    if !value.is_finite() {
+        return format_decimals(value, places);
+    }
+    format_scientific_upper(value, places).replace('E', "e")
+}
+
 /// `Double.toString(value)` laid out as a plain decimal, with at least `places` fraction digits.
 ///
 /// `Double.toString` answers `1.0E300` for a large value and `4.9E-324` for a tiny one; the
@@ -246,6 +255,22 @@ mod tests {
     fn the_formatter_rounds_half_up_where_rust_would_round_to_even() {
         assert_eq!(format_decimals(0.0625, 3), "0.063");
         assert_eq!(format!("{:.3}", 0.0625_f64), "0.062", "which is not Java's");
+    }
+
+    /// A tie is one of the digits: 0.1025 is a little less than that, and Java still rounds it up.
+    #[test]
+    fn the_exponent_form_rounds_the_digits_half_up() {
+        assert_eq!(format_scientific(0.1025, 2), "1.03e-01");
+        assert_eq!(format_scientific(0.01005, 2), "1.01e-02");
+        assert_eq!(format_scientific(9.995e-5, 2), "1.00e-04");
+        assert_eq!(format_scientific(1.0000015, 6), "1.000002e+00");
+        assert_eq!(format_scientific(0.0, 2), "0.00e+00");
+        assert_eq!(format_scientific(f64::NEG_INFINITY, 6), "-Infinity");
+        assert_eq!(
+            format!("{:.2e}", 0.1025_f64),
+            "1.02e-1",
+            "which is not Java's"
+        );
     }
 
     #[test]

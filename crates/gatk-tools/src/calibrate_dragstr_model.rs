@@ -11,6 +11,7 @@
 //! `org.broadinstitute.hellbender.tools.dragstr.DragstrHyperParameters` and
 //! `org.broadinstitute.hellbender.utils.dragstr.DragstrParams` in GATK 4.6.2.0.
 
+use gatk_engine::java_format::format_decimals;
 use gatk_engine::math_utils::{java_math_pow, log10_sum_log10};
 use gatk_engine::natural_log_utils::java_math_exp;
 
@@ -449,7 +450,7 @@ pub const COLUMN_SEPARATOR: &str = "  ";
 pub fn row(values: &[f64]) -> String {
     values
         .iter()
-        .map(|value| format!("{value:>COLUMN_WIDTH$.2}"))
+        .map(|value| format!("{:>COLUMN_WIDTH$}", format_decimals(*value, 2)))
         .collect::<Vec<_>>()
         .join(COLUMN_SEPARATOR)
 }

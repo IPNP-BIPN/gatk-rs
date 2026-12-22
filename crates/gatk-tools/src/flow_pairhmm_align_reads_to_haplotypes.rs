@@ -37,13 +37,7 @@ impl Haplotype {
 /// An infinity is printed by name rather than as a number, so the concise format's reference
 /// column can read `Infinity` and its score column `-Infinity`.
 pub fn three_decimals(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    format!("{value:.3}")
+    gatk_engine::java_format::format_decimals(value, 3)
 }
 
 // ================================================================================================

@@ -957,7 +957,8 @@ fn flow_values(
         }
         "GcContent" => {
             if let Some(gc) = computed.gc_content {
-                out.push(("X_GCC".to_string(), Value::Str(java_float_string(gc))));
+                let text = jmath::to_string::float_to_string(gc);
+                out.push(("X_GCC".to_string(), Value::Str(text)));
             }
         }
         _ => {
@@ -967,14 +968,6 @@ fn flow_values(
         }
     }
     Ok(out)
-}
-
-/// `Float.toString`, which the encoder reaches for a `Float` attribute.
-fn java_float_string(value: f32) -> String {
-    if value == value.trunc() && value.abs() < 1e7 {
-        return format!("{value:.1}");
-    }
-    format!("{value}")
 }
 
 /// `GenotypeUtils.computeDiploidGenotypeCounts`' refusal of a called genotype with a GQ and no

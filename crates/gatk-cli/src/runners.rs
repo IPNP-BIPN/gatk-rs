@@ -28664,7 +28664,7 @@ fn java_variant_context_string(
         format!("{}:{}-{}", record.contig, record.start, record.stop)
     };
     let qual = if record.has_log10_p_error() {
-        format!("{:.2}", record.phred_scaled_qual())
+        gatk_engine::java_format::format_decimals(record.phred_scaled_qual(), 2)
     } else {
         ".".to_string()
     };

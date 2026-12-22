@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use gatk_engine::java_format::format_decimals;
+
 /// A `Double` key ordered the way `java.lang.Double.compareTo` orders it: -0.0 BEFORE 0.0, and NaN
 /// after everything.
 #[derive(Debug, Clone, Copy)]
@@ -203,7 +205,7 @@ impl SeriesStats {
             if integers {
                 out.push_str(&format!("{},{size}\n", key.0 as i32));
             } else {
-                out.push_str(&format!("{:.6},{size}\n", key.0));
+                out.push_str(&format!("{},{size}\n", format_decimals(key.0, 6)));
             }
         }
         out
@@ -226,11 +228,11 @@ impl SeriesStats {
             )
         } else {
             format!(
-                "count={}, min={:.6}, max={:.6}, median={:.6}, bin.count={}",
+                "count={}, min={}, max={}, median={}, bin.count={}",
                 self.count,
-                self.min(),
-                self.max(),
-                self.median(),
+                format_decimals(self.min(), 6),
+                format_decimals(self.max(), 6),
+                format_decimals(self.median(), 6),
                 self.bins.len()
             )
         }

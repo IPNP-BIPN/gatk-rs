@@ -35,6 +35,7 @@ use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
 use crate::haplotype::Haplotype;
 use crate::idle::{part, spread};
+use crate::java_format::format_scientific;
 use crate::pair_hmm::{
     cells, fast_round, reads_likelihoods_given_haplotypes_log10, HmmRead, JAVA_ORDER_PART,
 };
@@ -434,7 +435,7 @@ impl PairHmmLikelihoodEngine {
                             fastq(read.insertion_quals),
                             fastq(read.deletion_quals),
                             fastq(read.gap_continuation),
-                            java_scientific(likelihood),
+                            format_scientific(likelihood, 6),
                         );
                         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
                             let _ = std::io::Write::write_all(&mut file, line.as_bytes());
@@ -687,7 +688,7 @@ impl PairHmmLikelihoodEngine {
                             fastq(read.insertion_quals),
                             fastq(read.deletion_quals),
                             fastq(read.gap_continuation),
-                            java_scientific(likelihood),
+                            format_scientific(likelihood, 6),
                         ));
                     }
                 }
@@ -715,21 +716,6 @@ impl PairHmmLikelihoodEngine {
         self.filter_poorly_modeled(&mut result, &hmm_qualities)?;
         Ok(result)
     }
-}
-
-/// `String.format("%e", value)`: six decimals and an exponent of at least two digits.
-pub fn java_scientific(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    let text = format!("{value:.6e}");
-    let (mantissa, exponent) = text.split_once('e').expect("an exponent");
-    let exponent: i32 = exponent.parse().expect("a number");
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exponent.abs())
 }
 
 pub fn log10_min_true_likelihood(length: usize, maximum_error_per_base: f64, cap: bool) -> f64 {

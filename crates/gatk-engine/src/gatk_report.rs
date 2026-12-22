@@ -37,7 +37,7 @@
 
 use std::fmt::Write as _;
 
-use crate::java_format::format_decimals;
+use crate::java_format::{format_decimals, format_scientific};
 
 /// `GATKReport.GATKREPORT_HEADER_PREFIX` and the version this port writes.
 pub const REPORT_VERSION: &str = "v1.1";
@@ -282,53 +282,6 @@ fn apply_format(format: &str, number: f64) -> String {
     }
     // `%s` on a Double is `Double.toString`, which this port only needs for whole values.
     format_decimals(number, 0).trim_end_matches('.').to_string()
-}
-
-/// `String.format("%.Ne", value)`: the exact decimal expansion rounded HALF_UP to `places`
-/// digits after the point, and an exponent of at least two digits with its sign.
-pub fn format_scientific(value: f64, places: usize) -> String {
-    if value == 0.0 {
-        let sign = if value.is_sign_negative() { "-" } else { "" };
-        return format!("{sign}{:.*}e+00", places, 0.0);
-    }
-    // Enough digits to hold the double's exact binary value, which is what BigDecimal rounds.
-    let exact = format!("{:.80e}", value.abs());
-    let (mantissa, exponent) = exact.split_once('e').expect("an exponent");
-    let mut exponent: i32 = exponent.parse().expect("a numeric exponent");
-    let digits: Vec<u8> = mantissa.bytes().filter(|b| b.is_ascii_digit()).collect();
-    let mut kept: Vec<u8> = digits[..=places].to_vec();
-    if digits[places + 1] >= b'5' {
-        let mut index = kept.len();
-        loop {
-            if index == 0 {
-                kept.insert(0, b'1');
-                kept.pop();
-                exponent += 1;
-                break;
-            }
-            index -= 1;
-            if kept[index] == b'9' {
-                kept[index] = b'0';
-            } else {
-                kept[index] += 1;
-                break;
-            }
-        }
-    }
-    let mut out = String::new();
-    if value < 0.0 {
-        out.push('-');
-    }
-    out.push(kept[0] as char);
-    if places > 0 {
-        out.push('.');
-        for digit in &kept[1..] {
-            out.push(*digit as char);
-        }
-    }
-    let sign = if exponent < 0 { '-' } else { '+' };
-    out.push_str(&format!("e{sign}{:02}", exponent.abs()));
-    out
 }
 
 /// `GATKReportTable.Sorting`.

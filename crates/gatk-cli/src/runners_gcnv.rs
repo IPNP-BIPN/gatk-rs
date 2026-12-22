@@ -22,10 +22,7 @@ const DIVERGED_INFERENCE_EXIT_CODE: i32 = 239;
 
 /// `String.format("%e", value)`.
 fn percent_e(value: f64) -> String {
-    if !value.is_finite() {
-        return gatk_engine::pair_hmm_likelihood_engine::java_scientific(value);
-    }
-    gatk_engine::java_format::format_scientific_upper(value, 6).replace('E', "e")
+    gatk_engine::java_format::format_scientific(value, 6)
 }
 
 fn double(parser: &Parser, name: &str, default: f64) -> f64 {
