@@ -130,6 +130,9 @@ pub enum ParseError {
     Ambiguous(String),
     /// The positions are not a valid interval, or did not parse as numbers.
     MalformedPositions(String),
+    /// A whole contig whose length the dictionary does not say, as one read from a feature index
+    /// or from a `##contig` line without one: `SimpleInterval` refuses `1-0`.
+    NoLength(String),
 }
 
 /// `IntervalUtils.getResolvedIntervals`: every valid reading of one query string.
@@ -187,6 +190,9 @@ pub fn resolved_intervals(query: &str, header: &SamHeader) -> Vec<SimpleInterval
 pub fn parse_interval(query: &str, header: &SamHeader) -> Result<SimpleInterval, ParseError> {
     let query = query.trim();
     let resolved = resolved_intervals(query, header);
+    if resolved.iter().any(|interval| interval.end < 1) {
+        return Err(ParseError::NoLength(query.to_string()));
+    }
     match resolved.len() {
         // The reference distinguishes these two: an unknown contig and a malformed position are
         // different messages, and the second only surfaces when nothing else parsed.

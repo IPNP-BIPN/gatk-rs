@@ -1506,11 +1506,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
         intervals,
         ..
     } = variant_walker_startup(parser, "Funcotator")?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: failure.error.class(),
-        message: Some(failure.error.message()),
-    })?;
+    let file = parsed_vcf(&input, &text)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
 
     // `onTraversalStart`.

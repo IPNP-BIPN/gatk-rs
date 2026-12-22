@@ -45,6 +45,32 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 
 `grep -rn PORT_LIMITATION crates/` lists every site with its message.
 
+**Feature inputs.** What GATK takes as "any file with features" (`FeatureInput<Feature>`) is read
+through its codecs' rules, with these gaps, of which the last is silent:
+
+- `VariantFiltration --mask` reads VCF, BCF, BED, interval_list, table and GFF3, through the index as
+  GATK does. The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
+  `PortLimitation`.
+- BaseRecalibrator `--known-sites`, Pileup `--metadata` and VariantEval `--strat-intervals` and
+  `--known-cnvs` read VCF, BCF and BED. GATK takes the formats above there too.
+- A line its codec refuses ends the run wherever it is in these files, and in the VCFs that
+  HaplotypeCaller and Mutect2 take beside the reads. GATK reads by the index and never meets a line
+  its queries stay short of, nor parses a genotype nobody asks for: BaseRecalibrator `--known-sites`
+  with a `GT` of `0/7` beside one `ALT` is exit 0 there and exit 3 in the port.
+- An unreadable line is refused in GATK's words, but for two details of a run with `-L`: over a plain
+  VCF the port names the record before the line in the file ("just after record at: c1:598-598")
+  where GATK names the last one of the interval ("at the first queried after c1:1200"), and a `POS`
+  that is no number in a `.vcf.gz` is a bare `java.lang.NumberFormatException` in GATK.
+- Only `--mask` and CalculateGenotypePosteriors `--supporting-callsets` are compared with the run's
+  sequence dictionary. A VCF whose contigs have other lengths, given as VariantAnnotator `--dbsnp` or
+  SelectVariants `--concordance`, is exit 2 in GATK ("Input files best available and features have
+  incompatible contigs") and exit 0 in the port.
+
+**VCF fields htsjdk 5.0.0 reads and the port refuses.** `QUAL` goes through Java's
+`Double.parseDouble`, which takes `50f` and ` 50 `, and an `ALT` of `C,` loses its empty last allele.
+`VariantsToTable -F POS -F QUAL` over such a record is exit 0 in GATK 4.7.0.0 and exit 3 in the port,
+as in every tool that reads a VCF. The parser is htsjdk-rs's, at the revision pinned in `Cargo.toml`.
+
 picard-rs and htsjdk-rs have no such type: they refuse through `Failure::Escaped` ("not ported"),
 about 52 sites in picard-rs and 9 in htsjdk-rs.
 
@@ -143,6 +169,11 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
 - **Upstream.** Fixes are prepared for GATK (`AS_RMSMappingQuality`, `AS_StrandBiasTest`) and for
   htsjdk (`VCFEncoder` writing an empty element read back from a file). Once they are accepted,
   the divergence goes away.
+
+**A total above 2^31 is not negative.** GATK's `MathUtils.sum(long[])` adds in an `int`. On a chr20
+genome (2.63 G bases) its `CompareBaseQualities` writes `-156.2881` as the `%total` of the equal
+qualities; the port writes the percentage, and the same counts. `DepthOfCoverage` takes its quartiles
+with the same sum. Fix open upstream: broadinstitute/gatk#9146.
 
 ## 6. Covering arrays that compare refusals only
 

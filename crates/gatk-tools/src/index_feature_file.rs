@@ -521,7 +521,11 @@ pub fn build_from(
         }
     })?;
 
-    let indexed_path = format!("file://{}", source.path);
+    // `Path.toUri()`, which is absolute: htsjdk does not open an index that names `file://a/b.vcf`.
+    let absolute = std::env::current_dir()
+        .unwrap_or_default()
+        .join(&source.path);
+    let indexed_path = format!("file://{}", absolute.display());
     let (index_type, properties, contigs, interval_contigs) = match index_kind(file_name) {
         IndexKind::Tabix => {
             // A tabix index is not a Tribble index with a different header, and it is not built

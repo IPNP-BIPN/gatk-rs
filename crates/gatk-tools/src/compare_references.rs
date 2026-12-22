@@ -449,16 +449,16 @@ pub fn sequence_names(references: &[Reference]) -> Vec<String> {
     names
 }
 
-/// `ReferenceUtils.calculateMD5`: every base upper-cased, and the digest printed as a
+/// `ReferenceUtils.calculateMD5` of a sequence read in `pieces`: every base upper-cased, and the digest printed as a
 /// `BigInteger` left-padded to thirty-two characters rather than as fixed-width hex.
 ///
 /// The two agree on every digest whose leading bytes are non-zero and differ on the rest, which is
 /// why the padding is written out rather than left to a formatter.
-pub fn calculate_md5(bases: &[u8]) -> String {
+pub fn calculate_md5<E>(pieces: impl Iterator<Item = Result<Vec<u8>, E>>) -> Result<String, E> {
     use md5::Digest;
     let mut digest = md5::Md5::new();
-    for base in bases {
-        digest.update([base.to_ascii_uppercase()]);
+    for piece in pieces {
+        digest.update(piece?.to_ascii_uppercase());
     }
     let bytes = digest.finalize();
     let hash = bytes
@@ -466,5 +466,5 @@ pub fn calculate_md5(bases: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let trimmed = hash.trim_start_matches('0');
-    format!("{:0>32}", trimmed)
+    Ok(format!("{:0>32}", trimmed))
 }

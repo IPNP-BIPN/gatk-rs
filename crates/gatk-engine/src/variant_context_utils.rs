@@ -219,31 +219,67 @@ pub fn left_align_and_trim_reporting(
             Alignment::Complete
         };
 
-        let alleles: Vec<Allele> = variant
-            .alleles
+        // `alleles(alleleMap.values())`: a `HashMap` keyed by the record's own alleles, so the
+        // order is the map's over their `hashCode`, with `makeAlleles` moving the reference first.
+        let order = java_allele_order(&variant.alleles);
+        let alleles: Vec<Allele> = order
             .iter()
-            .enumerate()
-            .map(|(index, allele)| {
+            .map(|&index| {
+                let allele = &variant.alleles[index];
                 let from = (variant_offset - left) as usize;
                 let to = (variant_offset - right) as usize + allele.len();
-                Allele::new(&sequences[index][from..to], index == 0)
+                Allele::new(&sequences[index][from..to], allele.is_reference)
             })
             .collect();
+        // The calls keep their alleles, so each index follows its allele to its new place. The
+        // likelihoods and depths are carried as they were, which is what `GenotypeBuilder` does.
+        let mut moved = vec![0; order.len()];
+        for (to, &from) in order.iter().enumerate() {
+            moved[from] = to;
+        }
+        let mut genotypes = variant.genotypes.clone();
+        for genotype in &mut genotypes {
+            for allele in genotype.alleles.iter_mut().flatten() {
+                *allele = moved.get(*allele).copied().unwrap_or(*allele);
+            }
+        }
 
         return Ok((
             Variant {
                 contig: variant.contig.clone(),
                 start: variant.start - left,
                 stop: variant.stop - right,
-                // The reference builds this list from a HashMap's values, so the order is the
-                // map's. Rebuilding it in record order is what the golden shows, and all it shows.
                 alleles,
-                genotypes: variant.genotypes.clone(),
+                genotypes,
                 attributes: variant.attributes.clone(),
             },
             alignment,
         ));
     }
+}
+
+/// The order `HashMap.values()` gives the record's alleles as keys, the reference first.
+///
+/// `Allele.hashCode` is `Arrays.hashCode(bases) * 31 + Boolean.hashCode(isRef)`. A bucket deep
+/// enough to treeify, which distinct alleles of one record do not reach, keeps the record's order.
+fn java_allele_order(alleles: &[Allele]) -> Vec<usize> {
+    let keyed: Vec<(usize, i32)> = alleles
+        .iter()
+        .enumerate()
+        .map(|(index, allele)| {
+            let hash = crate::java_hash::byte_array_hash_code(&allele.bases)
+                .wrapping_mul(31)
+                .wrapping_add(if allele.is_reference { 1231 } else { 1237 });
+            (index, hash)
+        })
+        .collect();
+    let mut order =
+        crate::java_hash::hash_map_order(&keyed).unwrap_or_else(|_| (0..alleles.len()).collect());
+    if let Some(at) = order.iter().position(|&index| alleles[index].is_reference) {
+        let reference = order.remove(at);
+        order.insert(0, reference);
+    }
+    order
 }
 
 /// Whether one more base of window would move the record further left.
@@ -286,6 +322,14 @@ fn would_shift_further(
     Ok(left > leading_bases)
 }
 
+/// Whether [`trim_alleles`] hands a record with these alleles back as it is.
+pub fn never_trimmed(alleles: &[Allele]) -> bool {
+    alleles.len() <= 1
+        || alleles
+            .iter()
+            .any(|allele| allele.len() == 1 && !allele.is_span_del())
+}
+
 /// `trimAlleles(inputVC, trimForward, trimReverse)`: cut the bases every allele shares.
 ///
 /// ```java
@@ -303,12 +347,7 @@ pub fn trim_alleles(
     trim_forward: bool,
     trim_reverse: bool,
 ) -> Result<Variant, AlignmentError> {
-    if variant.alleles.len() <= 1
-        || variant
-            .alleles
-            .iter()
-            .any(|allele| allele.len() == 1 && !allele.is_span_del())
-    {
+    if never_trimmed(&variant.alleles) {
         return Ok(variant.clone());
     }
 
@@ -481,11 +520,13 @@ pub fn split_variant_context_to_biallelics_keeping_counts(
         )
         .map_err(SplitError::GenotypeIndex)?;
         // And then they are recomputed from the genotypes, which is why a record with none loses
-        // all three however well they survived the filter.
+        // all three however well they survived the filter. The genotypes are the ORIGINAL ones: the
+        // builder is given the subset after `addInfoFieldAnnotations`, so a call the subset turns
+        // into a no-call is still counted.
         let mut attributes = if no_annotations {
             attributes
         } else {
-            chromosome_counts(&genotypes, variant.genotypes.len())
+            chromosome_counts(&variant.genotypes, alternate)
         };
         if keep_original_chr_counts && !no_annotations {
             attributes.extend(original_chr_counts(variant, alternate)?);
@@ -569,16 +610,13 @@ fn has_het_non_ref(variant: &Variant) -> bool {
 /// AN is every called allele, AC is the alternate's, and AF is the one over the other. A record
 /// with no genotypes gets none of the three, which is why they vanish however well they survived
 /// the attribute filter.
-fn chromosome_counts(genotypes: &[Genotype], original_samples: usize) -> Vec<(String, String)> {
-    if original_samples == 0 {
-        return Vec::new();
-    }
+fn chromosome_counts(genotypes: &[Genotype], alternate: usize) -> Vec<(String, String)> {
     let mut allele_number = 0;
     let mut allele_count = 0;
     for genotype in genotypes {
         for allele in genotype.alleles.iter().flatten() {
             allele_number += 1;
-            if *allele == 1 {
+            if *allele == alternate {
                 allele_count += 1;
             }
         }
@@ -872,6 +910,18 @@ pub fn choose_allele_for_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `HashMap.values()` keyed by dbSNP's `GGG G,GCATAAACTAATGG` at chr20:159499: GATK writes
+    /// the aligned record as `TGG TGCATAAACTAATG,T`, the alternates swapped.
+    #[test]
+    fn alleles_come_out_in_the_maps_order() {
+        let alleles = [
+            Allele::new(b"GGG", true),
+            Allele::new(b"G", false),
+            Allele::new(b"GCATAAACTAATGG", false),
+        ];
+        assert_eq!(java_allele_order(&alleles), vec![0, 2, 1]);
+    }
 
     /// Ten G, eight A, twelve G, thirty T, ten G, a CA repeat, ten G: the dump's reference.
     fn reference() -> Vec<u8> {

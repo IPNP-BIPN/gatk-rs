@@ -109,24 +109,37 @@ pub struct Element {
 ///
 /// `reference_base` is the base at the locus; an N there is answered before any depth is counted.
 pub fn state_at(reference_base: u8, pileup: &[Element], arguments: &Arguments) -> State {
-    if reference_base.eq_ignore_ascii_case(&b'N') {
-        return State::RefN;
-    }
-    let mut raw_depth = 0;
-    let mut qc_depth = 0;
-    let mut low_mapq_depth = 0;
+    let mut depths = Depths::default();
     for element in pileup {
-        raw_depth += 1;
+        depths.raw += 1;
         // `<=` here and `>=` below, so thresholds set equal count a read in both.
         if element.mapping_quality <= arguments.max_low_mapq {
-            low_mapq_depth += 1;
+            depths.low_mapq += 1;
         }
         if element.mapping_quality >= arguments.min_mapping_quality
             && (element.base_quality >= arguments.min_base_quality || element.is_deletion)
         {
-            qc_depth += 1;
+            depths.qc += 1;
         }
     }
+    state_of(reference_base, depths, arguments)
+}
+
+/// The three depths a state is decided on: every element, those of a low mapping quality, and
+/// those of a high enough mapping quality that are a deletion or of a high enough base quality.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Depths {
+    pub raw: i32,
+    pub low_mapq: i32,
+    pub qc: i32,
+}
+
+/// [`state_at`] from the depths its pileup counts to.
+pub fn state_of(reference_base: u8, depths: Depths, arguments: &Arguments) -> State {
+    if reference_base.eq_ignore_ascii_case(&b'N') {
+        return State::RefN;
+    }
+    let (raw_depth, low_mapq_depth, qc_depth) = (depths.raw, depths.low_mapq, depths.qc);
     if raw_depth == 0 {
         return State::NoCoverage;
     }
@@ -213,6 +226,13 @@ impl Writer {
             .iter()
             .position(|s| *s == state)
             .expect("a state")] += 1;
+        // The contig is not part of this test, which is what merges runs across contigs.
+        if let Some(run) = &mut self.current {
+            if position == run.end + 1 && run.state == state {
+                run.end = position;
+                return;
+            }
+        }
         let this = Run {
             contig: contig.to_string(),
             start: position,
@@ -224,18 +244,12 @@ impl Writer {
                 bed.push_str(&this.bed_line());
                 bed.push('\n');
             }
-            OutputFormat::Bed => match &mut self.current {
-                None => self.current = Some(this),
-                // The contig is not part of this test, which is what merges runs across contigs.
-                Some(run) if this.start == run.end + 1 && run.state == this.state => {
-                    run.end = this.end;
-                }
-                Some(run) => {
+            OutputFormat::Bed => {
+                if let Some(run) = self.current.replace(this) {
                     bed.push_str(&run.bed_line());
                     bed.push('\n');
-                    self.current = Some(this);
                 }
-            },
+            }
         }
     }
 

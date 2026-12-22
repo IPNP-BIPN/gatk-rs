@@ -1,13 +1,14 @@
 //! A VCF written as its records arrive (#1452): the file, the md5 and the index
 //! [`super::write_variant_file`] writes, without the records or the text ever held whole.
 //!
-//! The bytes go to a file beside the output and are renamed onto it when the run finishes, so a
-//! run that ends in a refusal before the old writer would have written anything still leaves the
-//! output as it found it. The index is built as the lines go out: a `.idx` from each line's byte
+//! The bytes wait in a [`Scratch`] file and are put in place when the run finishes, so a run that
+//! ends in a refusal before the old writer would have written anything still leaves the output as
+//! it found it. The index is built as the lines go out: a `.idx` from each line's byte
 //! offset, a `.tbi` from the virtual offset the block writer reports before each line, which is
 //! what [`super::write_variant_file`] recovers by reading the file back.
 
 use std::io::Write;
+use std::path::Path;
 
 use gatk_engine::bgzf::WriterExt as _;
 
@@ -16,6 +17,7 @@ use md5::{Digest, Md5};
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE};
+use gatk_tools::output_file::Scratch;
 
 /// The file's bytes as they reach it, counted and, when asked, digested.
 struct Counted {
@@ -60,9 +62,9 @@ enum Index {
 
 pub(crate) struct VcfStream {
     output: String,
-    /// Where the bytes go until [`VcfStream::finish`]: [`waiting_path`].
-    partial: String,
-    body: Option<Body>,
+    /// Where the bytes wait for [`VcfStream::finish`], and what writes them there; `None` when the
+    /// file could not be made.
+    body: Option<(Scratch, Body)>,
     index: Index,
     dictionary: Vec<(String, i32)>,
     level: u32,
@@ -91,7 +93,6 @@ impl VcfStream {
             super::flag(parser, "create-output-variant-index") && (!spark || block_compressed);
         let create_md5 = super::flag(parser, "create-output-variant-md5") && !spark;
         let (level, _) = super::output_compression(parser);
-        let partial = waiting_path(output);
         let index = if !create_index {
             Index::None
         } else {
@@ -114,7 +115,6 @@ impl VcfStream {
         };
         let mut stream = VcfStream {
             output: output.to_string(),
-            partial,
             body: None,
             index,
             // The header's `##contig` lines, as `write_variant_file` reads them.
@@ -136,33 +136,35 @@ impl VcfStream {
             lists: gatk_engine::vcf_text::ListFiller::new(header_text),
             failed: None,
         };
-        match std::fs::File::create(&stream.partial) {
-            Ok(_) if !spark && crate::bcf::is_bcf(output) => {
+        match Scratch::create(Path::new(output)) {
+            Ok((scratch, _)) if !spark && crate::bcf::is_bcf(output) => {
                 stream.index = Index::None;
-                stream.body = Some(Body::Bcf {
+                let body = Body::Bcf {
                     text: String::new(),
                     create_index,
                     create_md5,
-                });
+                };
+                stream.body = Some((scratch, body));
             }
-            Ok(file) => {
+            Ok((scratch, file)) => {
                 let counted = Counted {
                     file: std::io::BufWriter::with_capacity(1 << 20, file),
                     written: 0,
                     md5: create_md5.then(Md5::new),
                 };
-                stream.body = Some(if block_compressed {
+                let body = if block_compressed {
                     Body::Block(Box::new(gatk_engine::bgzf::writer(counted, level)))
                 } else {
                     Body::Plain(counted)
-                });
+                };
+                stream.body = Some((scratch, body));
             }
             Err(error) => stream.failed = Some(error),
         }
         for line in header_text.split_inclusive('\n') {
             stream.write_line(line);
         }
-        if let (true, Some(Body::Block(writer))) = (spark, &mut stream.body) {
+        if let (true, Some((_, Body::Block(writer)))) = (spark, &mut stream.body) {
             if let Err(error) = writer.flush() {
                 stream.failed.get_or_insert(error);
             }
@@ -175,7 +177,9 @@ impl VcfStream {
         if self.failed.is_some() {
             return;
         }
-        let Some(body) = &mut self.body else { return };
+        let Some((_, body)) = &mut self.body else {
+            return;
+        };
         let line = &*self.lists.line(line);
         let written = match body {
             Body::Plain(counted) => {
@@ -210,64 +214,45 @@ impl VcfStream {
         }
     }
 
-    /// The run ends without the file: what was written goes.
-    pub(crate) fn abandon(self) {
-        drop(self.body);
-        let _ = std::fs::remove_file(&self.partial);
-    }
-
     /// The file closed and put in place, then its md5, then its index: the order and the
     /// refusals of [`super::write_variant_file`].
-    pub(crate) fn finish(mut self) -> Result<(), Thrown> {
-        let output = self.output.clone();
+    pub(crate) fn finish(self) -> Result<(), Thrown> {
+        let output = self.output;
         let could_not = |error: std::io::Error| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
         };
-        let (counted, end) = match self.body.take() {
-            Some(Body::Plain(counted)) => (counted, None),
-            Some(Body::Bcf {
+        if let Some(error) = self.failed {
+            return Err(could_not(error));
+        }
+        let (scratch, body) = self.body.expect("a file, or why there is none");
+        let (counted, end) = match body {
+            Body::Plain(counted) => (counted, None),
+            Body::Bcf {
                 text,
                 create_index,
                 create_md5,
-            }) => {
-                let dictionary = create_index.then(|| std::mem::take(&mut self.dictionary));
-                self.abandon();
+            } => {
+                let dictionary = create_index.then_some(self.dictionary);
                 return crate::bcf::write_text(&output, &text, dictionary.as_deref(), create_md5);
             }
-            Some(Body::Block(mut writer)) => {
+            Body::Block(mut writer) => {
                 // The index ends where the last block ends, before the empty block that closes
                 // the file.
-                let end = writer
-                    .flush()
-                    .and_then(|()| writer.file_pointer())
-                    .map_err(|error| self.failed.get_or_insert(error).kind());
-                let counted = (*writer).finish();
-                match (end, counted) {
-                    (Ok(end), Ok(counted)) => (counted, Some(end as i64)),
-                    (_, Err(error)) => {
-                        self.failed.get_or_insert(error);
-                        return Err(self.fail());
-                    }
-                    (Err(_), Ok(_)) => return Err(self.fail()),
-                }
+                writer.flush().map_err(could_not)?;
+                let end = writer.file_pointer().map_err(could_not)?;
+                ((*writer).finish().map_err(could_not)?, Some(end as i64))
             }
-            None => return Err(self.fail()),
         };
-        if let Some(error) = self.failed.take() {
-            self.abandon();
-            return Err(could_not(error));
-        }
         let Counted {
             mut file,
             written,
             md5,
         } = counted;
-        if let Err(error) = file.flush() {
-            self.abandon();
-            return Err(could_not(error));
-        }
+        file.flush().map_err(could_not)?;
         drop(file);
-        put_in_place(&self.partial, &output).map_err(could_not)?;
+        scratch
+            .put_in_place(Path::new(&output))
+            .map_err(could_not)?;
         if let Some(md5) = md5 {
             let digest = u128::from_be_bytes(md5.finalize().into());
             super::write_file(
@@ -299,58 +284,6 @@ impl VcfStream {
             )
         })
     }
-
-    fn fail(self) -> Thrown {
-        let message = format!(
-            "could not write {}: {}",
-            self.output,
-            self.failed
-                .as_ref()
-                .map_or_else(|| "no file".to_string(), ToString::to_string)
-        );
-        self.abandon();
-        Thrown::non_user(PORT_FAILURE, message)
-    }
-}
-
-/// Whether `output` is not a file to rename onto: a pipe, a device, or this process's own standard
-/// output, which stays `/dev/stdout` when the shell sent it to a regular file.
-pub(crate) fn special(output: &str) -> bool {
-    ["/dev/stdout", "/dev/stderr"].contains(&output)
-        || output.starts_with("/dev/fd/")
-        || output.starts_with("/proc/")
-        || std::fs::metadata(output).is_ok_and(|meta| !meta.is_file())
-}
-
-/// Where an output being written waits for its end: beside it, or in the temporary directory for a
-/// [`special`] one, which a run that starts again would otherwise write twice.
-pub(super) fn waiting_path(output: &str) -> String {
-    static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let process = std::process::id();
-    if special(output) {
-        let n = WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("gatk-rs-{process}-{n}.partial");
-        return std::env::temp_dir().join(name).display().to_string();
-    }
-    format!("{output}.partial-{process}")
-}
-
-/// The finished file at `partial` becomes `output`.
-pub(super) fn put_in_place(partial: &str, output: &str) -> std::io::Result<()> {
-    if !special(output) {
-        return std::fs::rename(partial, output);
-    }
-    let copied = std::fs::File::open(partial).and_then(|mut from| {
-        if output == "/dev/stdout" {
-            // Not opened again: on Linux that would start over what is already in the file.
-            let mut to = std::io::stdout().lock();
-            return std::io::copy(&mut from, &mut to).and_then(|_| to.flush());
-        }
-        let mut to = std::fs::OpenOptions::new().write(true).open(output)?;
-        std::io::copy(&mut from, &mut to).map(drop)
-    });
-    let _ = std::fs::remove_file(partial);
-    copied
 }
 
 /// htsjdk writes the records to a pipe and then refuses the index it was asked for.

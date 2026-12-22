@@ -284,3 +284,22 @@ fn the_counts_are_recomputed_per_record() {
         ("2".into(), "1.0".into())
     );
 }
+
+/// The counts are taken before the genotypes are subset, so a call the subset empties still counts.
+/// GATK 4.7.0.0 on NA18939's 0/0 at chr20:5765769, whose likelihoods are all zero.
+#[test]
+fn a_call_the_subset_empties_is_still_counted() {
+    let text = golden();
+    let mut input = variant(&row(&text, "in", "two-samples"));
+    let called: usize = input.genotypes.iter().map(|g| g.alleles.len()).sum();
+    let empty = &mut input.genotypes[0];
+    empty.alleles = vec![Some(0), Some(0)];
+    empty.gq = Some(0);
+    empty.pl = Some(vec![0; 6]);
+    let ours = split_variant_context_to_biallelics(&input, false).expect("two records");
+    for record in &ours {
+        assert_eq!(record.genotypes[0].alleles, vec![None, None], "a no-call");
+        let number = record.attributes.iter().find(|(key, _)| key == "AN");
+        assert_eq!(number.expect("AN").1, called.to_string());
+    }
+}

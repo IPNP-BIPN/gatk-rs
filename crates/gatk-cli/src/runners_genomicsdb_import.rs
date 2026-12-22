@@ -994,6 +994,13 @@ fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<S
         .map(|(key, _)| key.to_string())
 }
 
+/// The contigs the `.tbi` at `index` lists, in the file's order: htsjdk and htslib both name a
+/// contig when they meet its first record.
+pub(crate) fn tabix_contigs(index: &str) -> Option<Vec<String>> {
+    let contigs = linear_index(index)?;
+    Some(contigs.into_iter().map(|(name, _)| name).collect())
+}
+
 /// A reader of `path` from the first record tabix's linear index at `index` says can overlap
 /// `contig:start`; `None` when there is no index or it does not say, and the read starts at the
 /// header. The records before the interval that it still reads are filtered as any others.

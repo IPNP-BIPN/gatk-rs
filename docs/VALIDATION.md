@@ -176,7 +176,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | FlowPairHMMAlignReadsToHaplotypes | gatk-rs | oracle-backed | 16 suite | 0 suite | 38/38 (100.0%) | 2 | 2872 probes (+0), 0/13 diverge | 8 | 0 | none | tests |
 | FuncotateSegments | gatk-rs | oracle-backed | 11 suite | 0 suite | 25/25 (100.0%) | 2 | 6441 probes (+49), 0/18 diverge | 13 | 0 | run_array:start-time | tests, quarantine |
 | Funcotator | gatk-rs | oracle-backed | 15 suite | 0 suite | 32/32 (100.0%) | 2 | 6050 probes (+2), 0/19 diverge | 13 | 0 | run_array:md5-of-compressed, run_array:start-time | tests, quarantine |
-| FuncotatorDataSourceDownloader | gatk-rs | oracle-backed | 54 suite | 10 suite | 18/18 (100.0%) | 2 | 1287 probes (+0), 0/7 diverge | 2 | 0 | none | tests |
+| FuncotatorDataSourceDownloader | gatk-rs | oracle-backed | 63 suite | 11 suite | 18/18 (100.0%) | 2 | 1287 probes (+0), 0/7 diverge | 2 | 0 | none | tests |
 | GatherBQSRReports | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 1907 probes (+0), 0/3 diverge | 2 | 0 | none | tests |
 | GatherBamFiles | gatk-rs | oracle-backed | 28 suite | 0 suite | 11/11 (100.0%) | 2 | 871 probes (+13), 0/5 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | GatherNormalArtifactData | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1106 probes (+0), 0/3 diverge | 2 | 0 | none | tests |
