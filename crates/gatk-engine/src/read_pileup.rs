@@ -175,19 +175,21 @@ impl<'a> ReadPileup<'a> {
 
     /// `getPileupString`: the samtools-like line a tool prints.
     pub fn pileup_string(&self, reference_base: char) -> String {
-        format!(
-            "{} {} {} {} {}",
-            self.contig,
-            self.start,
-            reference_base,
-            String::from_utf8_lossy(&self.bases()),
-            self.quals_string(),
-        )
-    }
-
-    /// `getQualsString`: the qualities as printable SAM characters.
-    fn quals_string(&self) -> String {
-        self.quals().iter().map(|q| (q + 33) as char).collect()
+        use std::fmt::Write;
+        let bases = self.bases();
+        // Room for the line and what a tool adds to it, so that it is not grown a piece at a time.
+        let mut text = String::with_capacity(self.contig.len() + 2 * bases.len() + 64);
+        let (contig, start) = (&self.contig, self.start);
+        let _ = write!(text, "{contig} {start} {reference_base} ");
+        text.push_str(&String::from_utf8_lossy(&bases));
+        text.push(' ');
+        // `getQualsString`: the qualities as printable SAM characters.
+        text.extend(
+            self.elements
+                .iter()
+                .map(|element| (element.qual() + 33) as char),
+        );
+        text
     }
 }
 
