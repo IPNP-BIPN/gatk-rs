@@ -343,9 +343,6 @@ pub fn downsample_with(
         .transpose()
 }
 
-/// What a sorted output holds before it spills.
-const SORT_BUDGET: usize = 128 << 20;
-
 /// The same run, its reads handed to `write` one at a time, and the walk's refusal if it stopped.
 pub fn downsample_to<R>(
     source: &ReadsDataSource,
