@@ -37,7 +37,7 @@
 
 use std::borrow::Borrow;
 use std::collections::VecDeque;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
@@ -412,6 +412,17 @@ impl Read for At<'_> {
     }
 }
 
+impl Seek for At<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.pos = match to {
+            SeekFrom::Start(at) => at,
+            SeekFrom::Current(by) => self.pos.saturating_add_signed(by),
+            SeekFrom::End(by) => self.file.len()?.saturating_add_signed(by),
+        };
+        Ok(self.pos)
+    }
+}
+
 /// A block's worth twice over, so a header and its body are one read.
 const READ_BUFFER: usize = 1 << 17;
 
@@ -469,8 +480,8 @@ fn malformed(error: impl std::fmt::Debug) -> ReadsError {
 }
 
 impl CompressedFile {
-    /// What `BinaryCodec` lets out of a block `BlockCompressedInputStream` refuses.
-    fn refused(&self, error: BgzfError) -> ReadsError {
+    /// What `BinaryCodec` lets out of the block at `at`, which `BlockCompressedInputStream` refuses.
+    fn refused(&self, error: BgzfError, at: u64) -> ReadsError {
         let file = &self.name;
         let (class, message) = match error {
             BgzfError::PrematureEnd => (
@@ -484,7 +495,14 @@ impl CompressedFile {
                 "htsjdk.samtools.util.RuntimeIOException",
                 format!("Read error; BinaryCodec in readmode; file: {file}"),
             ),
-            BgzfError::InvalidGzipHeader => (SAM_FORMAT, "Invalid GZIP header".to_string()),
+            // `inflateBlock` looks at the size before `unzipBlock` looks at the header.
+            BgzfError::InvalidGzipHeader => match self.declared_size(at) {
+                Some(size) if size < 0 => (
+                    "htsjdk.samtools.util.RuntimeIOException",
+                    format!("{file} has invalid uncompressedLength: {size}"),
+                ),
+                _ => (SAM_FORMAT, "Invalid GZIP header".to_string()),
+            },
             BgzfError::BlockSizeDisagreement { declared, .. } if declared > i32::MAX as usize => (
                 "htsjdk.samtools.util.RuntimeIOException",
                 format!(
@@ -514,6 +532,43 @@ impl CompressedFile {
             }
         };
         ReadsError::Thrown { class, message }
+    }
+
+    /// The length of the block at `at`, as its header's bytes give it, whatever they are.
+    fn block_length(&self, at: u64) -> Option<u64> {
+        let header = self.get(at, 18).ok()??;
+        Some(u64::from(u16::from_le_bytes([header[16], header[17]])) + 1)
+    }
+
+    /// The inflated size the block at `at` ends with.
+    fn declared_size(&self, at: u64) -> Option<i32> {
+        let last = (at + self.block_length(at)?).checked_sub(4)?;
+        let size = self.get(last, 4).ok()??;
+        Some(i32::from_le_bytes(size.try_into().ok()?))
+    }
+
+    /// What `BlockCompressedInputStream.seek` refuses at `at`, whose `IOException` a
+    /// `BAMFileReader`'s iterator wraps under its own message.
+    fn seek_refused(&self, error: BgzfError, at: u64) -> ReadsError {
+        let file = &self.name;
+        let message = match error {
+            BgzfError::InvalidFilePointer(at) => format!("Invalid file pointer: {at} for {file}"),
+            BgzfError::IncorrectHeaderSize => format!("Incorrect header size for file: {file}"),
+            BgzfError::UnexpectedBlockLength(length) => {
+                format!("Unexpected compressed block length: {length} for {file}")
+            }
+            // A block too short for its own header is passed over for the bytes after that header.
+            // shortcut: so is an empty one, for which `at` stays; only a file with something else
+            // than a block after a terminator the index points at would tell.
+            other => {
+                let short = self.block_length(at).is_some_and(|length| length < 18);
+                return self.refused(other, if short { at + 18 } else { at });
+            }
+        };
+        ReadsError::Thrown {
+            class: "htsjdk.samtools.util.RuntimeIOException",
+            message,
+        }
     }
 }
 
@@ -620,7 +675,7 @@ impl Prefetch {
                         }
                         Ok(None) => ended = true,
                         Err(error) => {
-                            refusal = Some(file.refused(error));
+                            refusal = Some(file.refused(error, at));
                             ended = true;
                         }
                     }
@@ -662,15 +717,19 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
     let mut blocks = compressed.blocks_from(0);
     let mut inflated = Vec::new();
     // `BinaryCodec.readBytes`, whose stream the header's reader gives no name.
-    let mut at = 0;
+    let (mut at, mut address) = (0, 0);
     let mut read = |length: i32| -> Result<Vec<u8>, ReadsError> {
         let length = usize::try_from(length).map_err(|_| ReadsError::Thrown {
             class: "java.lang.StringIndexOutOfBoundsException",
             message: format!("offset 0, count {length}, length 16"),
         })?;
         while inflated.len() - at < length {
-            match blocks.next_block().map_err(|e| compressed.refused(e))? {
-                Some(block) => inflated.extend_from_slice(&block.data),
+            let block = blocks.next_block();
+            match block.map_err(|error| compressed.refused(error, address))? {
+                Some(block) => {
+                    inflated.extend_from_slice(&block.data);
+                    address += block.block_compressed_size as u64;
+                }
                 None => {
                     return Err(ReadsError::Thrown {
                         class: "htsjdk.samtools.util.RuntimeEOFException",
@@ -1295,7 +1354,17 @@ impl ReadsDataSource {
             // No mapped reads in the file, so start at the first record.
             None => self.first_record_pointer()?,
         };
-        let cursor = BlockCursor::seek(&bam.compressed, start, u64::MAX)?;
+        let cursor =
+            BlockCursor::seek(&bam.compressed, start, u64::MAX).map_err(|error| match error {
+                ReadsError::Thrown {
+                    class: class @ "htsjdk.samtools.util.RuntimeIOException",
+                    ..
+                } => ReadsError::Thrown {
+                    class,
+                    message: "IOException seeking to unmapped reads".to_string(),
+                },
+                other => other,
+            })?;
         Ok(self.records(Kind::Unmapped {
             cursor,
             reached: false,
@@ -1705,9 +1774,9 @@ impl<'a> Kind<'a> {
                     *cursor = None;
                     continue;
                 }
+                // The stream's end is the iteration's, whatever chunks are left.
                 let Some(record) = source.resolved(reading.next_record(decode))? else {
-                    *cursor = None;
-                    continue;
+                    return Ok(None);
                 };
                 let Some(filter) = filter else {
                     return Ok(Some(record));
@@ -2489,8 +2558,28 @@ impl<'a> BlockCursor<'a> {
             batched: false,
             scratch: Vec::new(),
         };
-        cursor.load_block(address)?;
+        let loaded = cursor.load_block(address);
         cursor.offset = vfp::block_offset(pointer) as usize;
+        if loaded.is_err() || cursor.offset >= cursor.block.len() {
+            // No record starts here: the pointer is another file's, as an index that is not this
+            // file's gives. `BlockCompressedInputStream.seek` takes some of those, and says where
+            // it stands then.
+            let mut reader = data.blocks_from(address);
+            // `eof()` is the very end, and past it no pointer is good.
+            let sought = match address > data.len() {
+                true => Err(BgzfError::InvalidFilePointer(pointer)),
+                false => reader.seek_virtual(pointer),
+            };
+            sought.map_err(|error| data.seek_refused(error, address))?;
+            let pointer = reader.virtual_pos();
+            cursor.ahead = None;
+            cursor.reader = None;
+            cursor.block.clear();
+            cursor.next_address = vfp::block_address(pointer);
+            cursor.block_address = cursor.next_address;
+            cursor.load_block(cursor.next_address)?;
+            cursor.offset = vfp::block_offset(pointer) as usize;
+        }
         Ok(cursor)
     }
 
@@ -2537,7 +2626,10 @@ impl<'a> BlockCursor<'a> {
             Some(reader) if address == self.next_address && self.block_address != address => reader,
             reader => reader.insert(self.data.blocks_from(address)),
         };
-        match reader.next_block().map_err(|e| self.data.refused(e))? {
+        match reader
+            .next_block()
+            .map_err(|e| self.data.refused(e, address))?
+        {
             None => Ok(false),
             Some(block) => {
                 self.block_address = address;
@@ -2834,6 +2926,102 @@ mod tests {
                 }),
                 "cut {cut}, short"
             );
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// An index made for another file points anywhere: into the middle of a block, at a block's
+    /// end, past the file. The answers are htsjdk 5.0.0's over this very file
+    /// (`SamReader.indexing().iterator`), the records read and how the reading ends.
+    #[test]
+    fn a_pointer_that_is_no_records_start_is_answered_as_htsjdk_does() {
+        // A block of `data` as it is, stored; htsjdk reads no CRC unless it is told to.
+        let block = |data: &[u8]| {
+            let size = data.len() as u16;
+            let mut block = b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0".to_vec();
+            block.extend((size + 30).to_le_bytes());
+            block.push(1);
+            block.extend([size.to_le_bytes(), (!size).to_le_bytes()].concat());
+            block.extend([data, &[0; 4], &u32::from(size).to_le_bytes()].concat());
+            block
+        };
+        // Inside a record's qualities, what reads as a block of `length` bytes that inflate to
+        // `size`, under a header that is not GZIP's.
+        let inner = |length: u16, size: i32| {
+            let mut block = vec![b'!'; 16];
+            block.extend((length - 1).to_le_bytes());
+            block.resize(usize::from(length.max(18)), b'!');
+            if length > 22 {
+                block.splice(usize::from(length) - 4.., size.to_le_bytes());
+            }
+            block
+        };
+        let record = |qualities: Vec<u8>| {
+            let record = BamRecord {
+                read_name: "r".to_string(),
+                flags: 4,
+                read_bases: vec![b'A'; qualities.len()],
+                base_qualities: qualities,
+                ..BamRecord::default()
+            };
+            record.encode().unwrap()
+        };
+        let header = b"BAM\x01\0\0\0\0\x01\0\0\0\x05\0\0\0chr1\0\xa0\x86\x01\0";
+        let odd = [inner(5, 0), inner(30, -1), inner(30, 0)].concat();
+        let (first, second) = (record(vec![30; 40]), record(odd));
+        let blocks = [
+            block(header),
+            block(&[&first[..], &second].concat()),
+            block(&record(vec![30; 20])),
+            htsjdk_bgzf::EMPTY_GZIP_BLOCK.to_vec(),
+        ];
+        let path = std::env::temp_dir().join(format!("odd-pointers-{}.bam", std::process::id()));
+        std::fs::write(&path, blocks.concat()).unwrap();
+        let source = ReadsDataSource::open_unindexed(&path).unwrap();
+        // The blocks start at 0, 56, 340 and 439, and the file ends at 467.
+        for (address, offset, read, end) in [
+            (56, 0, 3, ""),
+            (56, 98, 2, ""),
+            // At a block's end and past it: good only where nothing but the terminator is left.
+            (56, 253, 0, "Invalid file pointer: 3670269 for FILE"),
+            (56, 254, 0, "Invalid file pointer: 3670270 for FILE"),
+            (340, 68, 0, ""),
+            (340, 69, 0, "Invalid file pointer: 22282309 for FILE"),
+            // The three odd blocks; the first is too short, and passed over for the second.
+            (254, 0, 0, "FILE has invalid uncompressedLength: -1"),
+            (272, 0, 0, "FILE has invalid uncompressedLength: -1"),
+            (302, 0, 0, "Invalid GZIP header"),
+            // A fault of the block sought is passed over; one of the block after it is not.
+            (57, 0, 0, "Invalid GZIP header"),
+            (58, 0, 0, ""),
+            (420, 0, 0, "Premature end of file: FILE"),
+            (430, 0, 0, "Unexpected compressed block length: 1 for FILE"),
+            (433, 0, 0, "Incorrect header size for file: FILE"),
+            (450, 0, 0, ""),
+            (467, 0, 0, ""),
+            (468, 0, 0, "Invalid file pointer: 30670848 for FILE"),
+        ] {
+            let start = vfp::make_file_pointer(address, offset).unwrap();
+            let chunks = vec![Chunk {
+                start,
+                end: u64::MAX,
+            }];
+            let records = source.records(Kind::Chunks {
+                chunks: chunks.into_iter(),
+                clip: None,
+                cursor: None,
+                filter: None,
+            });
+            let (mut count, mut refusal) = (0, String::new());
+            for record in records {
+                match record {
+                    Ok(_) => count += 1,
+                    Err(ReadsError::Thrown { message, .. }) => refusal = message,
+                    Err(other) => panic!("{address} {offset}: {other:?}"),
+                }
+            }
+            let end = end.replace("FILE", &path.to_string_lossy());
+            assert_eq!((count, refusal), (read, end), "{address} {offset}");
         }
         std::fs::remove_file(&path).unwrap();
     }
