@@ -201,7 +201,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
         readers.push(source);
     } else {
         for (at, input) in inputs.iter().enumerate() {
-            readers.extend(open_reads(parser, input, at, inputs.len(), false, false)?.0);
+            readers.extend(open_walker_reads(parser, input, at, inputs.len(), false, false)?.0);
         }
     }
     let filter = read_filter(
