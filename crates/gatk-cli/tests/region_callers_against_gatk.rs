@@ -85,6 +85,16 @@ impl Inputs {
         args.extend(extra);
         gatk_cli::run(&args.into_iter().map(String::from).collect::<Vec<_>>())
     }
+
+    /// The records of `{output}.vcf`.
+    fn records(&self, output: &str) -> Vec<String> {
+        std::fs::read_to_string(self.path(&format!("{output}.vcf")))
+            .expect("the output")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 /// `tagReadsBySupportedAllele` appends to the `XA` a read brings, and tags that very read: two
@@ -166,4 +176,24 @@ fn reads_without_an_index_are_refused_with_no_intervals() {
         assert_eq!(outcome.status, status, "{tool}: {}", outcome.stderr);
         assert!(outcome.stderr.contains(message), "{}", outcome.stderr);
     }
+}
+
+/// `AssemblyRegionWalkerSpark` finds its regions without tracking the pileups, so
+/// HaplotypeCallerSpark's detection has none to read.
+#[test]
+fn the_spark_caller_detects_nothing_in_pileups() {
+    let inputs = inputs("spark-pileup");
+    let bam = inputs.bam("input", &inputs.sam, true);
+    // An assembler that finds nothing: only the pileups can make a call.
+    let blind = ["--min-pruning", "1000"];
+    let calls = |tool: &str, detect: bool| {
+        let mut extra = blind.to_vec();
+        extra.extend(detect.then_some("--pileup-detection"));
+        let outcome = inputs.run(tool, &bam, "calls", &extra);
+        assert_eq!(outcome.status, 0, "{tool}: {}", outcome.stderr);
+        inputs.records("calls").len()
+    };
+    assert_eq!(calls("HaplotypeCaller", false), 0);
+    assert_ne!(calls("HaplotypeCaller", true), 0);
+    assert_eq!(calls("HaplotypeCallerSpark", true), 0);
 }

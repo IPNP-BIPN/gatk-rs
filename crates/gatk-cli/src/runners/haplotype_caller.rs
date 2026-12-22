@@ -1254,6 +1254,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         region,
         assembler: assembler_arguments(parser, flag(parser, "adaptive-pruning")),
         pileup_detection: super::pileup_detection_arguments(parser),
+        track_pileups: !spark || (pipeline && !flag(parser, "strict")),
         // The pipeline hands its regions no features, so the file is read and then has nothing to say.
         given_alleles: super::given_alleles(parser)?.filter(|_| !pipeline),
         assembly_region_out: argument(parser, "assembly-region-out").map(std::path::PathBuf::from),
