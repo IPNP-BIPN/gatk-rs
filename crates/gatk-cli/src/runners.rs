@@ -17288,6 +17288,49 @@ fn write_bam(
     reads_output::write_reads(parser, output, bytes, bai)
 }
 
+/// `reads` to `output` as they come, and the files that follow a BAM. Text and CRAM still go
+/// through the finished BAM, which `createSAMWriter`'s rules re-encode.
+fn write_read_stream(
+    parser: &Parser,
+    output: &str,
+    header: &SamHeader,
+    reads: &mut gatk_tools::sam_output::Reads,
+    create_index: bool,
+) -> Outcome {
+    let (level, deflater) = output_compression(parser);
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        let (bytes, bai) = gatk_tools::sam_output::write_stream(
+            Vec::new(),
+            header,
+            reads,
+            create_index,
+            level,
+            deflater,
+        )
+        .map_err(reads_traversal_error)?;
+        return write_bam(parser, output, &bytes, bai);
+    }
+    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+    reads_output::cram_minor_version(parser)?;
+    let written = gatk_tools::sam_output::write_bam_file(
+        std::path::Path::new(output),
+        header,
+        reads,
+        create_index,
+        level,
+        deflater,
+        flag(parser, "create-output-bam-md5"),
+    )
+    .map_err(reads_traversal_error)?
+    .map_err(|error| could_not_write(output, error))?;
+    write_bam_companions(parser, output, written)
+}
+
+/// `--tmp-dir`, or the platform's: where a sort spills.
+fn temporary_directory(parser: &Parser) -> std::path::PathBuf {
+    argument(parser, "tmp-dir").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+}
+
 /// A BAM written a read at a time that could not be, in [`reads_output::write_file`]'s words.
 fn could_not_write(output: &str, error: std::io::Error) -> Thrown {
     Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
@@ -18296,18 +18339,16 @@ pub fn transfer_read_tags(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::transfer_read_tags::transfer_read_tags_with(
-        &source, &unmapped, &read_tags, &options, level, deflater,
+    let run = gatk_tools::transfer_read_tags::transfer_read_tags_to(
+        &source,
+        &unmapped,
+        &read_tags,
+        &options,
+        |header, reads| write_read_stream(parser, &output, header, reads, false),
     )
     .map_err(reads_traversal_error)?;
-    match run {
-        Ok((bytes, bai)) => {
-            write_bam(parser, &output, &bytes, bai)?;
-            Ok(Some("SUCCESS".to_string()))
-        }
-        Err(refusal) => Err(transfer_error(refusal)),
-    }
+    run.map_err(transfer_error)??;
+    Ok(Some("SUCCESS".to_string()))
 }
 
 /// Which exception each of `TransferReadTags`' refusals arrives as.
@@ -26715,10 +26756,19 @@ pub fn downsample_by_duplicate_set(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    match downsample::downsample_with(&source, &options, &filter, level, deflater, &arguments)
-        .map_err(reads_traversal_error)?
-    {
+    let run = downsample::downsample_to(
+        &source,
+        &options,
+        &filter,
+        &arguments,
+        &temporary_directory(parser),
+        |header, reads| {
+            let index = options.create_output_bam_index;
+            write_read_stream(parser, &output, header, reads, index)
+        },
+    )
+    .map_err(reads_traversal_error)?;
+    match run {
         // `getAttributeAsString` renders a numeric array through `Object.toString`, whose
         // identity hash is the JVM's and not the file's.
         None => Err(Thrown::non_user(
@@ -26726,9 +26776,9 @@ pub fn downsample_by_duplicate_set(parser: &Parser) -> Outcome {
             "DownsampleByDuplicateSet met an MI tag that is a numeric array, which the reference \
              renders as an identity hash. This message is the port's own and not GATK's.",
         )),
-        Some(((bytes, bai), error)) => {
+        Some((written, error)) => {
             // `closeTool` closes the writer whether or not the walk threw.
-            write_bam(parser, &output, &bytes, bai)?;
+            written?;
             match error {
                 None => Ok(Some("SUCCESS".to_string())),
                 Some(error @ downsample::DownsampleError::NotSortedByMoleculeId) => {

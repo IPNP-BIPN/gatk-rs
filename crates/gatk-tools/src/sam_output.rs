@@ -175,6 +175,15 @@ pub fn write_stream<W: std::io::Write>(
     }
 }
 
+/// Reads on their way to a writer, one at a time.
+pub type Reads<'a> = dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a;
+
+/// What ends a stream of reads when the tool has refused: the writer stops, and the refusal the
+/// tool kept is what the run answers with.
+pub fn refused() -> ReadsError {
+    ReadsError::Io("the tool refused".to_string())
+}
+
 /// What a BAM written to disk leaves: its `.bai` when one was asked for, and the MD5 of its bytes
 /// when one was, taken as they were written rather than read back.
 pub struct Written {
