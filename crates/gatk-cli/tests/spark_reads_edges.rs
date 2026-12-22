@@ -700,6 +700,29 @@ fn the_metrics_read_where_a_mate_ends_from_its_cigar() {
     }
 }
 
+/// A record decoded for one of the `Fields` holds the tags they name, and nothing says of another
+/// that it was in the file: each tag that these modules read is named by one of them. That it is
+/// the one of the tool at hand is for that tool's own test.
+#[test]
+fn the_tags_the_spark_tools_read_are_named_by_their_fields() {
+    let runners = include_str!("../src/runners_spark.rs");
+    for module in [
+        include_str!("../../gatk-tools/src/mark_duplicates_spark.rs"),
+        include_str!("../../gatk-tools/src/read_metadata.rs"),
+        include_str!("../../gatk-tools/src/spark_metrics.rs"),
+    ] {
+        let code = module.split("#[cfg(test)]").next().expect("the code");
+        for read in code.split("Tag::new(b\"").skip(1) {
+            let tag = &read[..2];
+            let named = runners.contains(&format!("*b\"{tag}\""));
+            assert!(
+                named,
+                "{tag} is read, and no `Fields` of runners_spark.rs names it"
+            );
+        }
+    }
+}
+
 /// A known site whose line the codec refuses is met by the first read of its contig that is no
 /// further from it than a query reads: a thousand bases in the walker, a hundred thousand on Spark.
 /// Each file is asked in the order given, so one without an index is refused first or never.
