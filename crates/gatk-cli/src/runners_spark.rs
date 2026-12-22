@@ -187,7 +187,11 @@ fn spark_reads_open(
     }
     // SAM text, and CRAM decoded against `--reference`, are read as the BAM they transcode to.
     if lower.ends_with(".sam") || lower.ends_with(".cram") {
-        if let Some(transcoded) = transcode_reads(parser, path, None)? {
+        if let Some(mut transcoded) = transcode_reads(parser, path, None)? {
+            // Disq reads all the lines of a SAM, under intervals too, and asks for no index.
+            if lower.ends_with(".sam") {
+                transcoded.source.scan();
+            }
             return Ok(transcoded.source);
         }
     }
@@ -404,7 +408,7 @@ fn spark_split_source(
     input: &str,
     source: ReadsDataSource,
 ) -> Result<ReadsDataSource, Thrown> {
-    if !intervals_specified(parser) {
+    if !intervals_specified(parser) || source.scans() {
         return Ok(source);
     }
     let path = std::path::Path::new(input);
@@ -424,6 +428,9 @@ fn spark_traversal_source(
     source: ReadsDataSource,
     region_walker: bool,
 ) -> Result<ReadsDataSource, Thrown> {
+    if source.scans() {
+        return Ok(source);
+    }
     let given = intervals_specified(parser);
     let source = if given || region_walker {
         let path = std::path::Path::new(input);
@@ -431,7 +438,7 @@ fn spark_traversal_source(
             // The transcoded source already carries the index its CRAM's `.crai` gave it.
             Some(_) if is_transcoded(input) => source,
             Some(index) => ReadsDataSource::open(path, &index).map_err(reads_traversal_error)?,
-            // Refused, or a SAM read whole, once the region walker has checked its arguments.
+            // Refused once the region walker has checked its arguments.
             None if !given => source,
             None => return Err(no_spark_index(input)),
         }
@@ -1574,7 +1581,7 @@ impl<'a> DisqReads<'a> {
         let (mut mapped, mut tail) = (None, None);
         if let Some(chunk) = &self.chunks[partition] {
             // With traversal parameters, `-L unmapped` alone queries no mapped reads at all.
-            if !self.intervals.is_empty() {
+            if !self.intervals.is_empty() || (unmapped && source.scans()) {
                 mapped = Some(source.query_within_iter(self.intervals, chunk.start, chunk.end)?);
             } else if !unmapped {
                 mapped = Some(source.read_chunk_iter(chunk));

@@ -940,6 +940,8 @@ struct Decoded {
     indexed: bool,
     /// Whether an interval query was already answered by decoding; a second one transcodes.
     queried: std::sync::Mutex<bool>,
+    /// See [`ReadsDataSource::scan`].
+    scanned: bool,
 }
 
 /// What `SamFileHeaderMerger` maps an input's ids to, for the records `MergingSamRecordIterator`
@@ -1012,6 +1014,7 @@ impl ReadsDataSource {
                 transcode,
                 indexed,
                 queried: std::sync::Mutex::new(false),
+                scanned: false,
             }),
             header,
             path: named_path(path),
@@ -1039,6 +1042,19 @@ impl ReadsDataSource {
     /// How to decode the records, while that is cheaper than going through a BAM.
     fn decoding(&self) -> Option<&Decoded> {
         self.decoded.as_ref().filter(|_| self.bam.get().is_none())
+    }
+
+    /// Answers an interval query as Disq does over SAM text: the whole file read, with no index, and
+    /// the reads kept that the intervals overlap, unplaced ones among them when those are wanted.
+    pub fn scan(&mut self) {
+        if let Some(decoded) = &mut self.decoded {
+            decoded.scanned = true;
+        }
+    }
+
+    /// Whether [`Self::scan`] was asked for, so that a query also gives the unplaced reads.
+    pub fn scans(&self) -> bool {
+        self.decoded.as_ref().is_some_and(|decoded| decoded.scanned)
     }
 
     /// The half of `setTraversalBounds` that says whether the unplaced unmapped reads are wanted.
@@ -1303,10 +1319,22 @@ impl ReadsDataSource {
         from: u64,
         to: u64,
     ) -> Result<Records<'_>, ReadsError> {
-        let converted: Result<Vec<_>, _> = intervals
+        let converted = intervals
             .iter()
-            .map(|i| convert_simple_interval_to_query_interval(i, &self.header))
-            .collect();
+            .map(|i| convert_simple_interval_to_query_interval(i, &self.header));
+        if self.scans() {
+            let records = match (from, to) {
+                (0, u64::MAX) => self.records_all_one()?,
+                (start, end) => self.read_chunk_iter(&Chunk { start, end }),
+            };
+            // An interval on a contig the file does not know overlaps nothing.
+            let known: Vec<_> = converted.filter_map(Result::ok).collect();
+            return Ok(self.records(Kind::Scan {
+                records: Box::new(records),
+                intervals: optimize_intervals(&known),
+            }));
+        }
+        let converted: Result<Vec<_>, _> = converted.collect();
         let optimized = optimize_intervals(&converted?);
         if optimized.is_empty() {
             return Ok(self.records(Kind::Done));
@@ -1464,6 +1492,21 @@ impl ReadsDataSource {
             &bam.compressed,
             bam.records_start,
         )?)))
+    }
+
+    /// Disq's `TraversalOverlapDetector`: an unmapped read has no contig, whatever its place, and
+    /// `intervals` are in order and apart.
+    fn is_wanted(&self, record: &BamRecord, intervals: &[QueryInterval]) -> bool {
+        let (start, end) = (record.alignment_start, record.alignment_end());
+        if record.read_unmapped() {
+            return self.traverse_unmapped && start == 0;
+        }
+        let place = (record.reference_index, start);
+        let first = intervals.partition_point(|at| (at.reference_index, at.end) < place);
+        start <= end
+            && intervals
+                .get(first)
+                .is_some_and(|at| at.reference_index == record.reference_index && at.start <= end)
     }
 
     fn records<'a>(&'a self, kind: Kind<'a>) -> Records<'a> {
@@ -1753,6 +1796,11 @@ enum Kind<'a> {
         records: DecodedRecords,
         filter: Option<IntervalFilter>,
     },
+    /// The records that overlap the intervals, of a source that [`ReadsDataSource::scans`].
+    Scan {
+        records: Box<Records<'a>>,
+        intervals: Vec<QueryInterval>,
+    },
     /// Several inputs' records, merged.
     Merge(Box<Merging<'a>>),
     Done,
@@ -1768,7 +1816,7 @@ impl Iterator for Records<'_> {
             Kind::Stream(_) | Kind::Tail(_) => 1,
             Kind::Chunks { filter: None, .. } => 1,
             Kind::Chunks { .. } | Kind::Unmapped { .. } => 3,
-            Kind::Decoded { .. } | Kind::Merge(_) | Kind::Done => 0,
+            Kind::Decoded { .. } | Kind::Scan { .. } | Kind::Merge(_) | Kind::Done => 0,
         };
         let mut sorter = self.sorter.take();
         let mut decode = |bytes: &[u8]| decoded(sorted_tags(&mut sorter, bytes));
@@ -1899,6 +1947,14 @@ impl<'a> Records<'a> {
                     None | Some(FilterState::MatchesFilter) => return Ok(Some(record.into())),
                     Some(FilterState::ContinueIteration) => {}
                     Some(FilterState::StopIteration) => return Ok(None),
+                }
+            },
+            Kind::Scan { records, intervals } => loop {
+                let Some(record) = records.advance(decode)? else {
+                    return Ok(None);
+                };
+                if source.is_wanted(record.borrow(), intervals) {
+                    return Ok(Some(record));
                 }
             },
             Kind::Unmapped { cursor, reached } => loop {

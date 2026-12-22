@@ -175,12 +175,12 @@ where
     let bounded = !intervals.is_empty() || traverse_unmapped;
     let first = if !bounded {
         Some(source.records_all()?)
-    } else if intervals.is_empty() {
+    } else if intervals.is_empty() && !source.scans() {
         None
     } else {
         Some(source.query_iter(intervals)?)
     };
-    let mut unmapped = (bounded && traverse_unmapped).then_some(());
+    let mut unmapped = (bounded && traverse_unmapped && !source.scans()).then_some(());
     let mut current = first.map(&read);
     let records = std::iter::from_fn(move || loop {
         if let Some(records) = &mut current {

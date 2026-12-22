@@ -13,23 +13,40 @@ const BASES: &str = "ACGTTGCA";
 const SHORT: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n\
                      @RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n";
 
-/// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{bam}` and
-/// `{sam}` for one of that name, `{ref}` and `{sites}` for a reference and for no known site: the
-/// exit status, the standard error and the output, empty where there is none.
+/// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{bam}`, `{sam}`,
+/// `{cram}` and `{vcf}` for one of that name, `{ref}`, `{wide}` and `{turned}` for a reference of
+/// chr1, of chr1 and chr2, and of chr2 and chr1, and `{sites}` and `{unindexed}` for no known site,
+/// with an index and without: the exit status, the standard error and the output, empty where there
+/// is none.
 fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let dir = std::env::temp_dir().join(format!("gatk-cli-reads-{case}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let path = |name: &str| dir.join(name).to_string_lossy().to_string();
     let sites = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-    for (name, text) in [
-        ("in.sam", sam),
-        ("ref.fasta", &format!(">chr1\n{}\n", BASES.repeat(75))),
-        ("ref.fasta.fai", "chr1\t600\t6\t600\t601\n"),
-        ("ref.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:600\n"),
-        ("sites.vcf", sites),
-    ] {
+    for (name, text) in [("in.sam", sam), ("sites.vcf", sites)] {
         std::fs::write(path(name), text).expect("an input");
+    }
+    for (name, contigs) in [
+        ("ref", &["chr1"][..]),
+        ("wide", &["chr1", "chr2"]),
+        ("turned", &["chr2", "chr1"]),
+    ] {
+        let (mut fasta, mut fai, mut dict) = <(String, String, String)>::default();
+        dict += "@HD\tVN:1.6\n";
+        for contig in contigs {
+            fasta += &format!(">{contig}\n");
+            fai += &format!("{contig}\t600\t{}\t600\t601\n", fasta.len());
+            fasta += &format!("{}\n", BASES.repeat(75));
+            dict += &format!("@SQ\tSN:{contig}\tLN:600\n");
+        }
+        for (extension, text) in [("fasta", fasta), ("fasta.fai", fai), ("dict", dict)] {
+            std::fs::write(path(&format!("{name}.{extension}")), text).expect("a reference");
+        }
+    }
+    if args.contains(&"{sites}") {
+        let index = ["IndexFeatureFile", "-I", &path("sites.vcf")].map(String::from);
+        assert_eq!(gatk_cli::run(&index).status, 0, "{case}: the known sites");
     }
     let args: Vec<String> = args
         .iter()
@@ -38,8 +55,12 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
             "{out}" => path("out"),
             "{bam}" => path("out.bam"),
             "{sam}" => path("out.sam"),
+            "{cram}" => path("out.cram"),
+            "{vcf}" => path("out.vcf"),
             "{ref}" => path("ref.fasta"),
-            "{sites}" => path("sites.vcf"),
+            "{wide}" => path("wide.fasta"),
+            "{turned}" => path("turned.fasta"),
+            "{sites}" | "{unindexed}" => path("sites.vcf"),
             arg => arg.to_string(),
         })
         .collect();
@@ -51,6 +72,8 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     };
     let output = std::fs::read_to_string(path("out"))
         .or_else(|_| std::fs::read_to_string(path("out.qualityYieldMetrics.txt")))
+        .or_else(|_| std::fs::read_to_string(path("out.sam")))
+        .or_else(|_| std::fs::read_to_string(path("out.vcf")))
         .or_else(|_| std::fs::read_to_string(path("out/g1.sam")))
         .or_else(|_| std::fs::read_to_string(path("out/part-00000")))
         .or_else(|_| bam())
@@ -61,6 +84,8 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
         name.to_string_lossy().ends_with(".partial")
     });
     assert!(partial.is_none(), "{case}: {partial:?}");
+    let part = dir.join("out").join("part-r-00000.bam");
+    assert!(outcome.status == 0 || !part.exists(), "{case}: a part");
     let _ = std::fs::remove_dir_all(&dir);
     (outcome.status, outcome.stderr, output)
 }
@@ -434,6 +459,48 @@ fn an_unmapped_read_stops_the_sharding() {
         let refusal =
             "Can't do comparison because Locatables' contigs not found in sequence dictionary";
         assert!(stderr.contains(refusal), "{tool}: {stderr}");
+    }
+}
+
+/// Disq reads every line of SAM text, and keeps the mapped reads that an interval overlaps and,
+/// under `unmapped`, the ones without a place. An index also gives the reads that its bins hold with
+/// no base on the reference.
+#[test]
+fn sam_text_is_read_whole_under_an_interval() {
+    let mapped = matching(100, "10M", 10, "RG:Z:g1");
+    let (header, read) = mapped.split_at(SHORT.len());
+    let as_read = |fields: &str| read.replace("a\t0\tchr1\t100\t60\t10M", fields);
+    let [placed, inserted, after] = [
+        "p\t4\tchr1\t100\t0\t*",
+        "i\t0\tchr1\t100\t60\t10I",
+        "o\t0\tchr1\t300\t60\t10M",
+    ]
+    .map(as_read);
+    let [early, late] = ["u\t4\t*\t0\t0\t*", "v\t4\t*\t0\t0\t*"].map(as_read);
+    let bam = format!("{header}{read}{placed}{inserted}{after}");
+    let text = format!("{header}{early}{read}{placed}{inserted}{after}{late}");
+    for (sam, intervals, expected) in [
+        (&text, &["-L", "chr1:95-105"][..], &["a"][..]),
+        (&text, &["-L", "unmapped"], &["u", "v"]),
+        (
+            &text,
+            &["-L", "chr1:95-105", "-L", "unmapped"],
+            &["u", "a", "v"],
+        ),
+        (&bam, &["-L", "chr1:95-105"], &["a", "p", "i"]),
+    ] {
+        let print = ["PrintReadsSpark", "-I", "{in}", "-O", "{sam}"];
+        let unfiltered = ["--disable-tool-default-read-filters", "true"];
+        let args = [&print[..], &unfiltered, intervals].concat();
+        let (status, stderr, printed) = if sam == &bam {
+            run_bam("scanned", sam, |_| {}, &args)
+        } else {
+            run("scanned", sam, &args)
+        };
+        assert_eq!(status, 0, "{intervals:?}: {stderr}");
+        let reads = printed.lines().filter(|line| !line.starts_with('@'));
+        let names: Vec<_> = reads.map(|line| &line[..1]).collect();
+        assert_eq!(names, expected, "{intervals:?}");
     }
 }
 
