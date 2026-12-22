@@ -975,10 +975,13 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
 }
 
 /// The `part-NNNNN` files after the first that `saveAsTextFile` writes, one per partition: a BAM
-/// is read in splits of `--bam-partition-size`, 32 MiB when it is 0, and every split is a partition.
+/// is read in splits of `--bam-partition-size`, 32 MiB when it is 0, and every split is a partition,
+/// with `--shuffle` too (`groupByKey` keeps its parent's count). `--num-reducers` is
+/// `lines.coalesce(numReducers)`, which only ever lowers that count.
 ///
 /// shortcut: every locus is written to part-00000, which is GATK's answer only when the traversed
-/// loci all fall in the first split; map each shard to the split its reads start in to upgrade.
+/// loci all fall in the first split, or with `--num-reducers 1`; and `--shuffle` over several
+/// shards orders them by hash in GATK. Map each shard to its partition to upgrade.
 fn empty_parts(parser: &Parser, directory: &std::path::Path) -> std::io::Result<()> {
     let input = arguments(parser, "input")
         .into_iter()
@@ -994,7 +997,11 @@ fn empty_parts(parser: &Parser, directory: &std::path::Path) -> std::io::Result<
     let length = std::fs::metadata(&input)
         .map(|file| file.len())
         .unwrap_or(0);
-    for part in 1..length.div_ceil(split) {
+    let parts = match number_or(parser, "num-reducers", 0) {
+        reducers if reducers > 0 => length.div_ceil(split).min(reducers as u64),
+        _ => length.div_ceil(split),
+    };
+    for part in 1..parts {
         std::fs::write(directory.join(format!("part-{part:05}")), b"")?;
     }
     Ok(())
