@@ -139,7 +139,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CrosscheckReadGroupFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | DenoiseReadCounts | gatk-rs | oracle-backed | 18 suite | 0 suite | 20/20 (100.0%) | 2 | 1915 probes (+133), 0/9 diverge | 8 | 0 | none | tests |
 | DepthOfCoverage | gatk-rs | oracle-backed | 82 suite | 0 suite | 20/20 (100.0%) | 2 | 3024 probes (+74), 0/14 diverge | 3 | 0 | none | tests |
-| DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 306 suite | 150 suite | 18/18 (100.0%) | 2 | 1048 probes (+0), 0/2 diverge | 4 | 0 | none | tests |
+| DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 521 suite | 317 suite | 18/18 (100.0%) | 2 | 1048 probes (+0), 0/2 diverge | 4 | 0 | none | tests |
 | DiscoverVariantsFromContigAlignmentsSAMSpark | gatk-rs | oracle-backed | 96 | 12 | 19/19 (100.0%) | 2 | 3993 probes (+0), 0/7 diverge | 7 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests |
 | DownsampleByDuplicateSet | gatk-rs | oracle-backed | 76 suite | 22 suite | 28/28 (100.0%) | 2 | 2413 probes (+69), 0/20 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | DownsampleSam | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -1122,7 +1122,7 @@ A SMALL window, chr1:101-200, because every base of the interval is a row whethe
 
 ### DetermineGermlineContigPloidy
 
-Suites: `interpreter-tools`, `gcnv-frozen`.
+Suites: `interpreter-tools`, `gcnv-frozen`, `gcnv-ploidy-paths`.
 
 Inputs: `intervals.interval_list`, `p-model`, `priors.tsv`, `sample3.counts.tsv`.
 

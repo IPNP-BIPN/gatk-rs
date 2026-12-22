@@ -1,9 +1,11 @@
 //! `DetermineGermlineContigPloidy` against the frozen reference: the fixture of
 //! `tools/python-tools/make_gcnv_fixture.py` (stdlib only, seeded), the command line of
 //! `measure_gcnv.sh`, and every `ploidy/` file of the `gcnv-frozen` golden, byte for byte. Then the
-//! paths that golden does not reach, against `gcnv_ploidy_paths.txt` (`ploidy_paths.sh`): a
+//! paths that golden does not reach, against `gcnv_ploidy_paths.txt.gz` (`ploidy_paths.sh`): a
 //! convergence window short enough for the ELBO tracker to stop ADVI, a mean-bias deviation of 0.5,
-//! case mode on the first run's model, 24 contigs, and GATK's defaults throughout.
+//! 24 contigs, case mode on both models, with one sample and two, and GATK's defaults throughout;
+//! and the edges of `make_ploidy_edges.py`, what gcnvkernel's assertions refuse and what they let
+//! through.
 //!
 //! The CLI runs the ploidy scripts natively (`gatk_tools::gcnv_ploidy::run_script`), so the run
 //! has nothing on `PATH`: no python is there to reach. `PATH` is process-wide, so this file holds
@@ -13,8 +15,9 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const GOLDEN: &str = "../gatk-tools/tests/data/gcnv_frozen.txt.gz";
-const PATHS: &str = "../gatk-tools/tests/data/gcnv_ploidy_paths.txt";
+const PATHS: &str = "../gatk-tools/tests/data/gcnv_ploidy_paths.txt.gz";
 const FIXTURE: &str = "../../tools/python-tools/make_gcnv_fixture.py";
+const EDGES: &str = "../../tools/python-tools/make_ploidy_edges.py";
 
 /// `measure_gcnv.sh`'s command line.
 fn ploidy(fixture: &Path) -> Result<(), String> {
@@ -65,9 +68,8 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// `ploidy_paths.sh`'s five command lines, in its order; `wide` is its 24-contig fixture.
+/// `ploidy_paths.sh`'s six command lines, in its order; `wide` is its 24-contig fixture.
 fn paths(fixture: &Path, wide: &Path) -> Result<(), String> {
-    let f = |name: &str| fixture.join(name).display().to_string();
     let common = "--max-advi-iter-first-epoch 60 --max-advi-iter-subsequent-epochs 30 \
                   --num-thermal-advi-iters 30 --max-training-epochs 4 --min-training-epochs 1 \
                   --max-calling-iters 3 --convergence-snr-averaging-window 20 \
@@ -87,14 +89,19 @@ fn paths(fixture: &Path, wide: &Path) -> Result<(), String> {
         argv.extend(rest.split_whitespace().map(String::from));
         argv
     };
-    let case: Vec<String> = format!(
-        "DetermineGermlineContigPloidy -I {} -I {} --model a/p-model --output b --output-prefix q {common}",
-        f("sample0.counts.tsv"),
-        f("sample3.counts.tsv")
-    )
-    .split_whitespace()
-    .map(String::from)
-    .collect();
+    let case = |fixture: &Path, samples: &[usize], model: &str, output: &str| -> Vec<String> {
+        let inputs: String = samples
+            .iter()
+            .map(|i| format!("-I {}/sample{i}.counts.tsv ", fixture.display()))
+            .collect();
+        format!(
+            "DetermineGermlineContigPloidy {inputs}--model {model}/p-model --output {output} \
+             --output-prefix q {common}"
+        )
+        .split_whitespace()
+        .map(String::from)
+        .collect()
+    };
     for argv in [
         cohort(
             fixture,
@@ -102,8 +109,9 @@ fn paths(fixture: &Path, wide: &Path) -> Result<(), String> {
             &format!("--mean-bias-standard-deviation 0.5 {common}"),
         ),
         cohort(fixture, "c", common),
-        case,
+        case(fixture, &[0, 3], "a", "b"),
         cohort(wide, "e", common),
+        case(wide, &[3], "e", "f"),
         cohort(fixture, "d", ""),
     ] {
         let ran = gatk_cli::run(&argv);
@@ -112,6 +120,58 @@ fn paths(fixture: &Path, wide: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn gunzipped(golden: &Path) -> String {
+    use std::io::Read;
+    let bytes = std::fs::read(golden).expect("the golden");
+    let mut text = String::new();
+    flate2::read::MultiGzDecoder::new(&bytes[..])
+        .read_to_string(&mut text)
+        .expect("a gzip");
+    text
+}
+
+/// The golden's `edge` lines: a name, the reference's exit status, a digest of its files when it
+/// ended well, and the arguments. Gives those the port answers otherwise.
+fn edges(golden: &str, root: &Path, fixture: &Path) -> Vec<String> {
+    let mut failures = Vec::new();
+    std::fs::create_dir(root.join("edge")).expect("a directory");
+    for line in golden
+        .lines()
+        .filter_map(|line| line.strip_prefix("edge\t"))
+    {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [name, status, digest, arguments] = f[..] else {
+            panic!("a malformed edge: {line}");
+        };
+        let argv: Vec<String> = format!(
+            "DetermineGermlineContigPloidy {} --output edge/{name} --output-prefix p",
+            arguments.replace("@F@", &fixture.display().to_string())
+        )
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+        let ran = gatk_cli::run(&argv);
+        let ours = if ran.status == 0 {
+            let dir = root.join("edge").join(name);
+            let mut got = Vec::new();
+            files(&dir, &dir, &mut got);
+            got.sort();
+            let list: String = got
+                .iter()
+                .map(|(name, bytes)| format!("{name} {}\n", sha256(bytes)))
+                .collect();
+            sha256(list.as_bytes())
+        } else {
+            "-".to_string()
+        };
+        if ran.status.to_string() != status || ours != digest {
+            let said = ran.stderr.lines().find(|line| !line.starts_with('*'));
+            failures.push(format!("{name}: {} for {status}, {said:?}", ran.status));
+        }
+    }
+    failures
 }
 
 /// Every file under `dir`, by its path relative to `root`.
@@ -159,14 +219,7 @@ fn without_python() {
         }
     }
 
-    let bytes = std::fs::read(&golden).expect("the golden");
-    let mut text = String::new();
-    {
-        use std::io::Read;
-        flate2::read::MultiGzDecoder::new(&bytes[..])
-            .read_to_string(&mut text)
-            .expect("a gzip");
-    }
+    let text = gunzipped(&golden);
     let wanted: Vec<(String, String, String)> = text
         .lines()
         .filter(|line| line.starts_with("file\tploidy/"))
@@ -178,13 +231,24 @@ fn without_python() {
     assert_eq!(wanted.len(), 38, "the ploidy files of the golden");
 
     std::env::set_current_dir(&root).expect("the scratch directory");
+    let path = std::env::var_os("PATH").expect("a PATH");
     // SAFETY: this file holds one test, so nothing else in the process reads the environment.
     unsafe { std::env::set_var("PATH", &bin) };
     let ran = ploidy(&fixture).and_then(|()| paths(&fixture, &wide));
+    let paths_golden = gunzipped(&previous.join(PATHS));
+    let made = std::process::Command::new("python3")
+        .env("PATH", path)
+        .arg(previous.join(EDGES))
+        .arg(&fixture)
+        .arg("a/p-model")
+        .output()
+        .expect("python3");
+    assert!(made.status.success(), "{made:?}");
+    let refused = edges(&paths_golden, &root, &fixture);
     std::env::set_current_dir(&previous).expect("the directory");
     ran.expect("the runs");
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
 
-    let paths_golden = std::fs::read_to_string(previous.join(PATHS)).expect("the paths golden");
     let wanted: Vec<(String, String, String)> = wanted
         .into_iter()
         .chain(paths_golden.lines().filter_map(|line| {
@@ -193,7 +257,7 @@ fn without_python() {
         }))
         .collect();
     let mut got = Vec::new();
-    for run in ["ploidy", "a", "b", "c", "d", "e"] {
+    for run in ["ploidy", "a", "b", "c", "d", "e", "f"] {
         files(&root, &root.join(run), &mut got);
     }
     let _ = std::fs::remove_dir_all(&scratch);

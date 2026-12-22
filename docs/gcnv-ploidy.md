@@ -45,7 +45,11 @@ and outputs):
   of the log emission, `np.median` of the relative updates, `np.mean` (pairwise) of the caller's
   Hellinger distances;
 * case mode: the model's `mu_*`/`std_*` read by pandas' `precise_xstrtod`, `rho = log(exp(std) - 1)`,
-  and Adamax on the samples' coordinates only (`inc_subtensor` of `-step`, which is `mu - step`);
+  and Adamax on the samples' coordinates only (`inc_subtensor` of `-step`, which is `mu - step`),
+  where pytensor writes the step `(lr * m) / ((1 - beta1^t) * (1e-8 + u))` and not
+  `(lr / (1 - beta1^t) * m) / (1e-8 + u)`: a last bit apart, which only the trace shows;
+* a run on one sample: pytensor folds the sum over the samples away, so the sample's two terms join
+  the prior before the emission does;
 * Python's `repr` of floats, `write_ndarray_to_tsv`, `json.dump(indent=1)`.
 
 The tracker's `λ^k` is numpy's scalar `pow`, glibc's, which is not correctly rounded; the port is
@@ -54,15 +58,33 @@ numpy on 309,669 image cases. `np.linalg.inv` stays on MKL's LAPACK in the froze
 port follows reference LAPACK's `dgesv`, which gave MKL's bits on the 43 windows measured. With
 both, gcnvkernel's tracker and the port's give the same SNR bits on a synthetic loss sequence
 (`gcnv_ploidy`'s unit test). On `ploidy_paths.sh`'s runs the reference stops at 43, 27, 5 and 17
-steps (cohort) and 50, 21, 17 and 5 (case), and the golden below checks that the port's files,
-which depend on every step, are the same.
+steps (cohort), 50, 21, 17 and 5 (case) and 33, 30 and 14 (case, one sample), and the port at the
+same ones, each step's loss, `mu` and `rho` the same bits as the trace's.
 
-## Out of the library's reach
+## What is refused
 
-No argument is refused that the reference accepts; whether every one gives the reference's bytes
-waits for the covering array to pass on CI. `--disable-caller` and `--disable-sampler` are accepted
-and, as in gcnvkernel's ploidy task, change nothing; `--disable-annealing` keeps the initial
-temperature.
+What gcnvkernel refuses, with GATK's exit status (3, `PythonScriptExecutorException`) and the port's
+own message. The Java checks none of the inference arguments
+(`HybridADVIArgumentCollection.validate` says so), so the port has the script's checks:
+
+* `HybridInferenceParameters._assert_params`: every rate, count, threshold and window positive, the
+  median error in `]0, 1[`, an initial temperature of 1 or more, as many training epochs as the
+  minimum, and no more thermal iterations than the epochs hold (`first + (epochs - 1) * next`): the
+  default 5000 is too many for a run shortened by its other arguments. The convergence tracker adds a
+  window over 10;
+* the inputs: two samples of one name, a sample with no read, a contig without priors, a negative or
+  absent prior, fewer than two ploidy states, a priors row longer than the header;
+* the model of a case run: no `gcnvkernel_version.json` (another version is only a warning), a vector
+  of another length than the contigs.
+
+And taken as gcnvkernel takes them: a contig listed twice in the priors keeps its last row, priors that
+do not sum to 1 are scaled, comments are the `@` lines above the header, and a contig's count is a
+`uint32`. `--disable-caller` and `--disable-sampler` change nothing, as in gcnvkernel's ploidy task;
+`--disable-annealing` keeps the initial temperature.
+
+Not followed: pandas reads a sample named `NA`, `null` or the like as a missing value, on which the
+script fails, and the port takes the name as it is; and where the script had written part of its
+files before failing, the port leaves none.
 
 ## What is proven, and where
 
@@ -70,20 +92,19 @@ temperature.
   runs the CLI with nothing on `PATH`, and compares:
   * all 38 `ploidy/` files of the `gcnv-frozen` golden, byte for byte (`measure_gcnv.sh`'s command
     line: GATK's defaults but the iteration counts, so the tracker never reaches its window);
-  * the 162 files of `gcnv_ploidy_paths.txt` (`ploidy_paths.sh`: a window of 20 so that the tracker
-    stops ADVI, a deviation of 0.5 and of 1, case mode on the first run's model, a fixture of 24
-    contigs, and GATK's defaults throughout).
+  * the 167 files of the `gcnv-ploidy-paths` golden (`ploidy_paths.sh`: a window of 20 so that the
+    tracker stops ADVI, a deviation of 0.5 and of 1, case mode on the first run's model, a fixture of
+    24 contigs, case mode with one sample on its model, and GATK's defaults throughout);
+  * its 48 edges (`make_ploidy_edges.py`), one run on each side of a bound above: 31 refusals and the
+    files of 17 runs.
 * `crates/gatk-tools/tests/gcnv_ploidy_trace.rs` replays a cohort trace of the reference
-  (`GCNV_PLOIDY_TRACE=<ploidy_trace.sh or ploidy_paths.sh output>/trace`) call by call: every
-  step's loss, `mu` and `rho`, every draw, every caller update. It is a debugging aid and skips
-  without the variable.
+  (`GCNV_PLOIDY_TRACE=<ploidy_trace.sh output>/trace`, `<ploidy_paths.sh output>/trace/<run>`)
+  call by call: every step's loss, `mu` and `rho`, every draw, every caller update. It is a
+  debugging aid and skips without the variable.
 * The covering array (`tools/coverage`) runs both sides in the Broad image under the frozen
   environment, case mode and short convergence windows included.
 
-`gcnv_ploidy_paths.txt` was made under amd64 emulation, like the first `gcnv-frozen` measurement;
-the frozen environment gave the same bytes there and on two x86-64 CPU families
-([gcnv-reproducible-oracle.md](gcnv-reproducible-oracle.md)), and its runs are to join the
-`gcnv-frozen` suite so that CI confirms them.
+The `gcnv-ploidy-paths` golden was made under amd64 emulation, and its suite compares it with what a
+real x86-64 runner computes.
 
-Not shown: more than three contigs (where the `dot`'s order starts to matter), other fixtures, or
-GATK's default iteration counts.
+Not shown: other fixtures than these two.

@@ -1,9 +1,10 @@
 //! The ploidy model against a trace of the reference's compiled graphs, call by call: every ADVI
 //! step's loss, `mu` and `rho`, every log-emission draw, every caller update.
 //!
-//! The trace comes from `tools/python-tools/ploidy_trace.sh` (`trace/` under its output). It is a
-//! debugging aid, not a golden: without `GCNV_PLOIDY_TRACE` this test says so and passes; the
-//! golden check is `crates/gatk-cli/tests/gcnv_ploidy_end_to_end.rs`.
+//! The trace comes from `tools/python-tools/ploidy_trace.sh` (`trace/` under its output) or
+//! `ploidy_paths.sh` (`trace/<run>/`). It is a debugging aid, not a golden: without
+//! `GCNV_PLOIDY_TRACE` this test says so and passes; the golden check is
+//! `crates/gatk-cli/tests/gcnv_ploidy_end_to_end.rs`.
 
 use gatk_tools::gcnv_ploidy::{run_watched, Cohort, Event, Settings};
 use std::path::Path;
@@ -26,13 +27,26 @@ fn settings(argv: &str) -> Settings {
     Settings::from_arguments(&args).expect("the script's arguments")
 }
 
+/// In case mode the model's directory, which the trace does not copy, is `GCNV_PLOIDY_MODEL`.
 fn cohort(dir: &Path) -> Cohort {
-    Cohort::from_tables(
-        &find(dir, "in.samples-by-coverage"),
-        &find(dir, "in.intervals"),
-        find(dir, "in.priors"),
+    let coverage = find(dir, "in.samples-by-coverage");
+    let Some(model) = std::env::var_os("GCNV_PLOIDY_MODEL") else {
+        return Cohort::from_tables(
+            &coverage,
+            &find(dir, "in.intervals"),
+            find(dir, "in.priors"),
+        )
+        .expect("the tables");
+    };
+    let model = Path::new(&model);
+    let mut cohort = Cohort::from_tables(
+        &coverage,
+        &find(model, "interval_list"),
+        find(model, "contig_ploidy_prior"),
     )
-    .expect("the tables")
+    .expect("the tables");
+    cohort.read_model(model).expect("the model");
+    cohort
 }
 
 fn bits(values: &[f64]) -> Vec<u64> {

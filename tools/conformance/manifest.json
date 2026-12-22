@@ -8801,7 +8801,7 @@
         "GermlineCNVCaller",
         "PostprocessGermlineCNVCalls"
       ],
-      "image": "broadinstitute/gatk:4.7.0.0",
+      "image": "broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891",
       "command": "bash /harness/gcnv_dump.sh",
       "why": "A MEASUREMENT, NOT A PORT TARGET YET (docs/gcnv-reproducible-oracle.md). Under GATK's own flags pytensor compiles its C with the host's -march and -mfma, MKL picks kernels per CPU and glibc's libm takes FMA variants, and on one emulated AVX2 CPU those choices move 80 of the 132 files. gcnv_frozen_env.sh pins them: baseline x86-64 with -ffp-contract=off for pytensor, Ubuntu's reference BLAS preloaded over MKL, numpy's baseline loops, glibc's libm without FMA or AVX2. The dump is one sha256 per output file; the comment lines name the CPU. The golden is only worth something once runners of different CPU families have produced the same lines. It also carries PostprocessGermlineCNVCalls on every sample (post-s<i>/, plain VCFs) and the shards' bytes (`input` lines), which crates/gatk-cli/tests/gcnv_postprocess_end_to_end.rs replays through the native segmenter and the CLI's Java (docs/gcnv-postprocess.md). Its ploidy/ files are what crates/gatk-cli/tests/gcnv_ploidy_end_to_end.rs compares the native DetermineGermlineContigPloidy with, fed what the CLI hands the script, from the same fixture (docs/gcnv-ploidy.md).",
       "compare": {
@@ -8853,7 +8853,7 @@
         "TrainVariantAnnotationsModel",
         "ScoreVariantAnnotations"
       ],
-      "image": "broadinstitute/gatk:4.7.0.0",
+      "image": "broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891",
       "command": "bash /harness/vets_dump.sh",
       "why": "The pinned image has no python, so the only image in which the reference gets past its interpreter is the publisher's own. EVERY NUMBER HERE IS scikit-learn 1.3.2's AND numpy 1.26.2's: an MT19937, a tree builder over float32 with a seeded per-tree generator, and a pow and a log that are glibc's on a CPU without AVX-512. A CPU WITH AVX-512 TAKES NUMPY'S OTHER LOOPS, so the dump sets NPY_DISABLE_CPU_FEATURES to the AVX-512 family and the reference computes on any runner what it computes on an AVX2 CPU; the dump's comment line shows which features numpy kept. THE SCORER IS COMPARED WITHOUT ITS FRAMES AND ITS NAME, because the lambda's code object names the temporary file the script ran from and that is random in every run; the rest of the pickle is a function of the fit. THE SCORES JAVA WRITES HOLD THE TIME, so their doubles are what is compared.",
       "compare": {
@@ -8964,6 +8964,36 @@
         "-XX:-OmitStackTraceInFastThrow"
       ],
       "$java_props_why": "The defaults, and the module openings Spark 3.5 needs under Java 17 for the Spark tools' cases, as spark-walkers gives them."
+    },
+    {
+      "id": "gcnv-ploidy-paths",
+      "status": "oracle-backed",
+      "title": "DetermineGermlineContigPloidy where gcnv-frozen does not reach: ADVI stopped by the ELBO tracker, case mode, 24 contigs, GATK's defaults, and both sides of every bound gcnvkernel asserts",
+      "harness": "tools/python-tools",
+      "tools": [
+        "DetermineGermlineContigPloidy"
+      ],
+      "image": "broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891",
+      "command": "bash /harness/ploidy_paths.sh",
+      "why": "Under gcnv_frozen_env.sh, like gcnv-frozen. The Java checks none of the inference arguments (HybridADVIArgumentCollection.validate says so): the bounds are HybridInferenceParameters._assert_params', and those of the inputs are spread over gcnvkernel. An edge line is a run at one of them (make_ploidy_edges.py), with GATK's exit status and, when it ended well, a digest of its files. crates/gatk-cli/tests/gcnv_ploidy_end_to_end.rs replays every line (docs/gcnv-ploidy.md).",
+      "compare": {
+        "mode": "lines"
+      },
+      "expect_rows": 215,
+      "expect_contains": [
+        "file\ta/p-model/mu_psi_j_log__.tsv\t",
+        "file\tb/q-calls/SAMPLE_1/contig_ploidy.tsv\t",
+        "file\td/p-calls/SAMPLE_5/contig_ploidy.tsv\t",
+        "edge\tnum-thermal-advi-iters=150\t0\t",
+        "edge\tnum-thermal-advi-iters=151\t3\t-\t"
+      ],
+      "cases": [
+        {
+          "dump": "GcnvPloidyPathsDump",
+          "golden": "crates/gatk-tools/tests/data/gcnv_ploidy_paths.txt.gz",
+          "why": "Made under amd64 emulation, and compared here with what a real x86-64 runner computes."
+        }
+      ]
     }
   ],
   "probes": []

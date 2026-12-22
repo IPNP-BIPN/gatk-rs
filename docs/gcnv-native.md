@@ -168,14 +168,10 @@ Three layers, strongest first.
    scripts leave `crates/gatk-cli/src/python/`; the import check goes, and the three
    `interpreter-tools` rows where the reference stops at the missing python are listed divergences.
 5. Proof: `gcnv_ploidy_end_to_end.rs` drives the CLI with nothing on `PATH` against the 38
-   `gcnv-frozen` files and the 162 of `gcnv_ploidy_paths.txt` (`ploidy_paths.sh`: the tracker
-   stopping ADVI, a deviation of 0.5, case mode, 24 contigs, GATK's defaults throughout); the
-   covering array runs past the interpreter on CI. None of this has run before CI: locally only
-   `cargo check` and the libm and tracker vectors in a scratch build.
-
-Left for later: `gcnv_ploidy_paths.txt`'s runs added to the `gcnv-frozen` suite so that CI, not one
-emulated run, stands behind them (the file is plain text, so `audit_goldens.py`, which audits the
-gzipped goldens, does not see it).
+   `gcnv-frozen` files and the 167 of the `gcnv-ploidy-paths` suite (`ploidy_paths.sh`: the tracker
+   stopping ADVI, a deviation of 0.5, case mode, 24 contigs, GATK's defaults throughout), and the
+   suite's 48 runs at the bounds gcnvkernel asserts; the covering array runs past the interpreter on
+   CI.
 
 ## Upstream
 
