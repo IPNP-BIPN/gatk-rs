@@ -52,8 +52,8 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 
-use crate::external_sort::ExternalSorter;
-use crate::sam_output::{header_for_sam_writer, Options};
+use crate::external_sort::SortedRead;
+use crate::sam_output::{header_for_sam_writer, sorter_as_written, Options};
 
 /// `GATKTool.getToolName()` for this tool.
 pub const TOOL_NAME: &str = "GATK SplitNCigarReads";
@@ -97,7 +97,7 @@ impl SplitError {
                 "Cannot split this read (might be an empty section between Ns, for example 1N1D1N): {cigar}"
             ),
             SplitError::Overhang(error) => error.message(),
-            SplitError::Clip(error) => format!("{error:?}"),
+            SplitError::Clip(error) => error.message(),
         }
     }
 }
@@ -334,13 +334,10 @@ fn out_header(source: &ReadsDataSource, options: &Options) -> SamHeader {
     header_for_sam_writer(&once, TOOL_NAME, options)
 }
 
-/// What the sort holds before it spills.
-const SORT_BUDGET: usize = 128 << 20;
-
 /// Both passes over the reads, and what the manager handed to the writer, in the writer's order.
 ///
 /// That is **not** the order it was handed over in: `createSAMWriter(OUTPUT, false)` tells the
-/// writer the reads are NOT sorted, so htsjdk's sorting collection puts them in coordinate order
+/// writer the reads are NOT sorted, so htsjdk's sorting collection puts them in the header's order
 /// before they reach the file. The manager hands over whole families at once, so without this the
 /// second piece of a family comes out beside the first instead of where its own coordinate puts it.
 fn split_and_sort(
@@ -360,7 +357,7 @@ fn split_and_sort(
     let sort_error =
         |error: std::io::Error| SplitToolError::Reads(ReadsError::Io(error.to_string()));
     let mut manager = OverhangFixingManager::new(header, overhang);
-    let mut sorter = ExternalSorter::new(htsjdk_bam::coordinate::compare, SORT_BUDGET, directory);
+    let mut sorter = sorter_as_written(header, directory);
 
     // The first pass records which reads the clipper moved; the second writes them out.
     for pass in 0..2 {
@@ -412,18 +409,20 @@ fn split_and_sort(
             }
             manager.add_read_group(family).map_err(overhang_error)?;
             for piece in manager.written.drain(..) {
-                sorter.push(piece).map_err(sort_error)?;
+                sorter.push(SortedRead::new(piece)).map_err(sort_error)?;
             }
         }
         manager.flush().map_err(overhang_error)?;
     }
     for piece in manager.written {
-        sorter.push(piece).map_err(sort_error)?;
+        sorter.push(SortedRead::new(piece)).map_err(sort_error)?;
     }
-    Ok(sorter
-        .finish()
-        .map_err(sort_error)?
-        .map(|piece| piece.map_err(|error| ReadsError::Io(error.to_string()))))
+    let sorted = sorter.finish().map_err(sort_error)?;
+    Ok(sorted.map(|piece| {
+        piece
+            .map(SortedRead::into_record)
+            .map_err(|error| ReadsError::Io(error.to_string()))
+    }))
 }
 
 /// What the tool as a whole can fail with.

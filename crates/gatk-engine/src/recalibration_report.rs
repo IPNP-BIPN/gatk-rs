@@ -512,7 +512,22 @@ fn parse_arguments(
                 arguments.maximum_cycle_value = value.parse().unwrap_or(500);
             }
             ("low_quality_tail", Some(value)) => {
-                arguments.low_qual_tail = value.parse().unwrap_or(2);
+                arguments.low_qual_tail = value.parse::<i8>().unwrap_or(2) as u8;
+            }
+            ("mismatches_default_quality", Some(value)) => {
+                arguments.mismatches_default_quality = value.parse().unwrap_or(-1);
+            }
+            ("deletions_default_quality", Some(value)) => {
+                arguments.deletions_default_quality = value.parse().unwrap_or(45);
+            }
+            ("insertions_default_quality", Some(value)) => {
+                arguments.insertions_default_quality = value.parse().unwrap_or(45);
+            }
+            ("default_platform", value) => {
+                arguments.default_platform = value.map(str::to_string);
+            }
+            ("force_platform", value) => {
+                arguments.force_platform = value.map(str::to_string);
             }
             ("binary_tag_name", value) => {
                 arguments.binary_tag_name = value.map(str::to_string);

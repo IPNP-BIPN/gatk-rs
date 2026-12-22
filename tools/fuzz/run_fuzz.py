@@ -32,8 +32,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "coverage"))
 import run_array  # noqa: E402
 
-# The branch probes run in the pinned image, which has no python, so the replay must as well.
-run_array.PAST_THE_INTERPRETER = False
+# The branch probes run in the pinned image, which has no python, so the replay must as well, but
+# for a tool the port answers without python: there the reference could only refuse for want of it,
+# so its cases are replayed where its array's rows are, in the Broad's image.
+NEEDS_NO_PYTHON = {"DetermineGermlineContigPloidy"}
 
 REPO = Path(__file__).resolve().parents[2]
 FINDINGS = REPO / "tools" / "fuzz" / "findings"
@@ -157,6 +159,7 @@ def run(options):
         raise SystemExit(f"no t={options.t} array for {options.tool}; generate it with covering.py")
     array = json.loads(array_path.read_text())
     run_array.FIXTURES_DIR = options.fixtures_dir
+    run_array.PAST_THE_INTERPRETER = options.tool in NEEDS_NO_PYTHON
     config = (
         run_array.positional_values(options.tool),
         run_array.tagged_arguments(options.tool),
@@ -172,6 +175,8 @@ def run(options):
         try:
             if run_array.FIXTURES_DIR is None:
                 run_array.build_fixtures(workdir)
+            if run_array.PAST_THE_INTERPRETER and run_array.uses_gcnv(options.tool):
+                run_array.build_gcnv(run_array.fixtures_of(workdir))
             seeds, varied = seed_file(options.tool, array, workdir / "fuzz" / "seed.txt")
             print(f"{options.tool}: {seeds} seed rows from the t={options.t} array")
             # A tool under `$seeds_only` replays its array and is not mutated: a mutant can leave

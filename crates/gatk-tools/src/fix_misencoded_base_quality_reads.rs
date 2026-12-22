@@ -55,9 +55,9 @@ impl MisencodedError {
     /// The reference's message, which says the read "was correctly encoded": the tool has been
     /// asked to fix an encoding the read does not have.
     pub fn message(&self) -> String {
-        "while fixing mis-encoded base qualities we encountered a read that was correctly encoded; \
-         we cannot handle such a mixture of reads so unfortunately the BAM must be fixed with some \
-         other tool"
+        "Bad input: while fixing mis-encoded base qualities we encountered a read that was \
+         correctly encoded; we cannot handle such a mixture of reads so unfortunately the BAM \
+         must be fixed with some other tool"
             .to_string()
     }
 
@@ -135,6 +135,35 @@ pub fn fix_misencoded_base_quality_reads_with(
         level,
         deflater,
     )?))
+}
+
+/// [`fix_misencoded_base_quality_reads_with`] straight to `output`, a read at a time: see
+/// [`crate::sam_output::rewrite_to`]. The first misencoded quality stops the run where it comes.
+pub fn fix_misencoded_base_quality_reads_to(
+    output: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<crate::sam_output::Written, crate::sam_output::RewriteError<MisencodedError>> {
+    let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
+        .map_err(crate::sam_output::RewriteError::Traversal)?;
+    let input_header = source.header();
+    let header = crate::sam_output::header_for_sam_writer(input_header, TOOL_NAME, options);
+    // `write_bam` indexed only a coordinate-sorted output; the rewrite is told the same rule.
+    let create_index = options.create_output_bam_index && crate::sam_output::indexes(&header);
+    crate::sam_output::rewrite_to(
+        output,
+        &header,
+        records,
+        fix,
+        create_index,
+        level,
+        deflater,
+        md5,
+    )
 }
 
 fn fixed_records_to_bam(

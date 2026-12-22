@@ -37,8 +37,10 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::Tag;
 
-use crate::external_sort::ExternalSorter;
-use crate::sam_output::{header_for_sam_writer, refused, write_stream, Options, Reads};
+use crate::external_sort::SortedRead;
+use crate::sam_output::{
+    header_for_sam_writer, refused, sorter_as_written, write_stream, Options, Reads,
+};
 use crate::transfer_read_tags::attribute_as_string;
 
 /// `RANDOM_SEED`.
@@ -403,33 +405,23 @@ pub fn downsample_to<R>(
     // `createSAMWriter(outputBam, false)`: not presorted, so htsjdk's sorting collection puts the
     // reads in the header's order, stably. Coordinate ties break on the read name, which is how
     // the reference writes read10 before read9 at one position of one molecule.
-    let compare: Option<fn(&BamRecord, &BamRecord) -> std::cmp::Ordering> =
-        match source.header().attributes.get("SO") {
-            Some("coordinate") => Some(htsjdk_bam::coordinate::compare),
-            Some("queryname") => Some(htsjdk_bam::query_name::compare),
-            _ => None,
-        };
-    let written = match compare {
-        None => write(&header, &mut kept),
-        Some(compare) => {
-            let io = |error: std::io::Error| ReadsError::Io(error.to_string());
-            let mut sorter = ExternalSorter::new(compare, SORT_BUDGET, directory);
-            let mut stopped = None;
-            for read in &mut kept {
-                match read {
-                    Ok(read) => sorter.push(read).map_err(io)?,
-                    Err(error) => {
-                        stopped = Some(error);
-                        break;
-                    }
-                }
-            }
-            let sorted = sorter.finish().map_err(io)?.map(|read| read.map_err(io));
-            match stopped {
-                Some(error) => write(&header, &mut std::iter::once(Err(error))),
-                None => write(&header, &mut { sorted }),
+    let io = |error: std::io::Error| ReadsError::Io(error.to_string());
+    let mut sorter = sorter_as_written(source.header(), directory);
+    let mut stopped = None;
+    for read in &mut kept {
+        match read {
+            Ok(read) => sorter.push(SortedRead::new(read)).map_err(io)?,
+            Err(error) => {
+                stopped = Some(error);
+                break;
             }
         }
+    }
+    let sorted = sorter.finish().map_err(io)?;
+    let mut sorted = sorted.map(|read| read.map(SortedRead::into_record).map_err(io));
+    let written = match stopped {
+        Some(error) => write(&header, &mut std::iter::once(Err(error))),
+        None => write(&header, &mut sorted),
     };
     Ok((!unrenderable).then(|| (written, ended.flatten())))
 }

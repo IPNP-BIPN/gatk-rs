@@ -39,10 +39,15 @@ and turned back into an unaligned BAM with one read group.
 | Thread independence, 200,000 pairs | 1, 3 and 16 threads give the same BAM (MD5 `60597c79…`), equal to bwa-mem4's; `--single-end-alignment` likewise |
 | GATK 4.7.0.0 goldens | `spark_walkers` (BwaSpark, BwaAndMarkDuplicatesPipelineSpark, PathSeq), `sv_evidence` and `sv_partitions` pass |
 
-The rows above were measured with the partition's records and alignments held, which made the peak
-RSS, and the image's bases indexed again. Reads no longer go through FASTQ and SAM text:
-bwa-mem3-rs takes the bases and returns packed BAM records, which `BamRecord::decode` reads
-directly. The speed-up was not broken down between that and the aligner itself.
+Reads no longer go through FASTQ and SAM text: bwa-mem3-rs takes the bases and returns packed BAM
+records, which `BamRecord::decode` reads directly. The speed-up was not broken down between that and
+the aligner itself.
+
+That peak RSS was gatk-rs holding the partition, which it no longer does: the bases and the packed
+records go through a file each. What stays in memory is bwa-mem3's own: the index and, for pairs,
+what seeding found for every read, which the one insert-size model is inferred from. The numbers are
+in [speed/targets.md](speed/targets.md), Scale AF. The rows above also built the index again from the
+image's bases, which the port no longer does either.
 
 ## How it is called
 
@@ -52,13 +57,10 @@ directly. The speed-up was not broken down between that and the aligner itself.
   (`.bwt.2bit.64`, `.amb`, `.ann`, `.pac`; it never opens `.0123`), byte for byte the index
   builder's, into a temporary directory that goes once they are loaded. Nothing is built or sorted.
   A tool loads its image once, when it has a first read to align.
-- **What is held.** The bases of the batch, and of a paired one what seeding found, until the
-  insert-size model is known. The records go to a temporary file as they come and are read back one
-  read at a time.
-- **The batch is the call**, as the JNI's is. `RAYON_NUM_THREADS` threads take it 2,048 reads at a
-  time for `seed_extend` and for `pair_emit`, with one `MemPeStat::infer_cohort` over every
-  pair in between. Global read numbers (`IdBases`) throughout make the answer independent of the
-  thread count.
+- **The batch is the call**, as the JNI's is. `align_batch` splits it, `kernel_batch_size()` reads
+  or pairs at a time, over `RAYON_NUM_THREADS` threads for `seed_extend` and for `pair_emit`, with
+  one `MemPeStat::infer_cohort` over every pair in between. Global read numbers (`IdBases`)
+  throughout make the answer independent of the thread count.
 - **Options.** GATK's tools call three setters on `BwaMemAligner`
   (`setMaxXAHits[Alt]Option`, `setMinSeedLengthOption`, `setOutputScoreThresholdOption`).
   `AlignerOptions` maps them to `MemOpts`. The JNI path maps `mem_opt_t` field by field through

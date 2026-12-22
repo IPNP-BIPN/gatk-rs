@@ -925,13 +925,6 @@ fn score_feature(
 ) -> Result<f64, FlowReadError> {
     use crate::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype;
     let read = &feature.entry.read;
-    if !crate::flow_based_read::has_flow_tags(read) {
-        return Err(FlowReadError {
-            class: "java.lang.IllegalArgumentException",
-            message: "a read without flow tags".to_string(),
-            port_limitation: true,
-        });
-    }
     let info = crate::flow_based_read::read_group_info(read, header)?;
 
     // buildHaplotypes

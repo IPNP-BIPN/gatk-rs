@@ -296,38 +296,24 @@ pub type RunResult = Result<Result<(Vec<u8>, Option<Vec<u8>>), RsemError>, Reads
 
 /// `PostProcessReadsForRSEM`: the query-name groups that survive, reordered for RSEM.
 pub fn post_process_reads_for_rsem(source: &ReadsDataSource, options: &Options) -> RunResult {
-    post_process_reads_for_rsem_with(
-        source,
-        options,
-        &default_read_filter,
-        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
-        htsjdk_bgzf::Deflater::Jdk,
-    )
-}
-
-/// The same run, with the filter chain the command line resolved and the block compression it
-/// chose.
-///
-/// The filter is a parameter and not this module's own, because `traverse()` calls
-/// `makeReadFilter()`: the single default filter is what a command line ADDS to, inverts or
-/// disables, and a run whose chain kept no read writes a header and nothing else.
-pub fn post_process_reads_for_rsem_with(
-    source: &ReadsDataSource,
-    options: &Options,
-    filter: &dyn Fn(&BamRecord) -> bool,
-    level: u32,
-    deflater: htsjdk_bgzf::Deflater,
-) -> RunResult {
+    let filter = &default_read_filter;
     let run = post_process_reads_for_rsem_to(source, options, filter, |header, records| {
-        write_stream(Vec::new(), header, records, false, level, deflater)
+        let level = gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL;
+        let jdk = htsjdk_bgzf::Deflater::Jdk;
+        write_stream(Vec::new(), header, records, false, level, jdk)
     })?;
     run.map_or_else(|refusal| Ok(Err(refusal)), |written| written.map(Ok))
 }
 
-/// The same run, its reads handed to `write` one at a time.
+/// The same run, with the filter chain the command line resolved and its reads handed to `write`
+/// one at a time.
+///
+/// The filter is a parameter and not this module's own, because `traverse()` calls
+/// `makeReadFilter()`: the single default filter is what a command line ADDS to, inverts or
+/// disables, and a run whose chain kept no read writes a header and nothing else.
 ///
 /// `createSAMWriter(outSam, true)`: presorted, so nothing is re-ordered on the way out, and a
-/// queryname file has nothing to index.
+/// queryname file has nothing to index. `write` is what refuses a read out of the header's order.
 pub fn post_process_reads_for_rsem_to<R>(
     source: &ReadsDataSource,
     options: &Options,
@@ -343,23 +329,26 @@ pub fn post_process_reads_for_rsem_to<R>(
         .filter(|read| read.as_ref().map_or(true, filter))
         .fuse();
     let mut current: Option<ReadPair> = None;
+    let mut opens_next = None;
     // The records of the next query-name group that has any, `None` once the reads have run out.
     let mut group = || -> Option<Result<Vec<BamRecord>, Refused>> {
         loop {
-            let written = match reads.next() {
+            let written = match opens_next.take().map(Ok).or_else(|| reads.next()) {
                 Some(Err(error)) => return Some(Err(Refused::Reads(error))),
                 Some(Ok(read)) => match &mut current {
+                    None => ReadPair::new(read).map(|pair| {
+                        current = Some(pair);
+                        Vec::new()
+                    }),
                     Some(pair) if pair.query_name == read.read_name => {
                         pair.add(read).map(|()| Vec::new())
                     }
-                    // The group that closes is refused before the read that opens the next.
-                    _ => match current.take().map_or(Ok(Vec::new()), write_reads) {
-                        Ok(written) => ReadPair::new(read).map(|pair| {
-                            current = Some(pair);
-                            written
-                        }),
-                        refused => refused,
-                    },
+                    // The group that closes is written before the read that opens the next is
+                    // looked at, either of which may be refused.
+                    Some(_) => {
+                        opens_next = Some(read);
+                        current.take().map_or(Ok(Vec::new()), write_reads)
+                    }
                 },
                 None => write_reads(current.take()?),
             };

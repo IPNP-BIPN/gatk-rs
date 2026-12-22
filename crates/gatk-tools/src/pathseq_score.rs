@@ -399,12 +399,12 @@ fn entry<'a>(
     })
 }
 
-/// `computeTaxScores` over one template of a partition.
-fn add_tax_scores(
-    scores: &mut HashMap<i32, TaxonScore>,
+/// `computeTaxScores` over one hit of a partition, whose scores are `scores`.
+fn compute_tax_scores(
     hit: &AlignmentHit,
     tree: &PsTree,
     divide_by_genome_length: bool,
+    scores: &mut HashMap<i32, TaxonScore>,
 ) {
     let mut set: JavaHashMap<i32, ()> = JavaHashMap::copy_of(hit.tax_ids.iter());
     set.retain(|id, _| tree.has_node(*id) && tree.length_of(*id) != 0);
@@ -579,62 +579,54 @@ pub fn missing_accessions(contigs: &[String], database: &TaxonomyDatabase) -> St
     set.keys().map(String::as_str).collect()
 }
 
-/// `scoreReads`, a template at a time.
+/// What `scoreReads` is told.
+pub struct Scoring<'a> {
+    pub contigs: &'a [String],
+    pub database: &'a TaxonomyDatabase,
+    pub min_identity: f64,
+    pub identity_margin: f64,
+    pub divide_by_genome_length: bool,
+    pub not_normalized_by_kingdom: bool,
+}
+
+/// `scoreReads`, a template at a time: each Spark partition has its own map, and `reduceByKey` adds
+/// them in partition order, which the last digit of a score shows.
 pub struct Scorer<'a> {
-    contigs: &'a [String],
-    database: &'a TaxonomyDatabase,
-    min_identity: f64,
-    identity_margin: f64,
-    divide_by_genome_length: bool,
-    /// The partition being read, and the ones before it added up.
+    scoring: Scoring<'a>,
     partition: HashMap<i32, TaxonScore>,
     totals: HashMap<i32, TaxonScore>,
-    pub metrics: ScoreMetrics,
+    metrics: ScoreMetrics,
 }
 
 impl<'a> Scorer<'a> {
-    pub fn new(
-        contigs: &'a [String],
-        database: &'a TaxonomyDatabase,
-        min_identity: f64,
-        identity_margin: f64,
-        divide_by_genome_length: bool,
-    ) -> Scorer<'a> {
+    pub fn new(scoring: Scoring<'a>) -> Self {
         Scorer {
-            contigs,
-            database,
-            min_identity,
-            identity_margin,
-            divide_by_genome_length,
+            scoring,
             partition: HashMap::new(),
             totals: HashMap::new(),
             metrics: ScoreMetrics::default(),
         }
     }
 
-    /// `mapGroupedReadsToTax` and `computeTaxScores` over the reads of one template, which take its
-    /// tag: a pair of the paired input, or one read of the other.
-    pub fn add(&mut self, template: &mut [BamRecord], paired: bool) -> Result<(), ScoreError> {
+    /// The next template of the partition, two reads of the paired input unless its last has lost
+    /// its mate, or one of the other: its reads are given their tag.
+    pub fn score(&mut self, template: &mut [BamRecord], paired: bool) -> Result<(), ScoreError> {
         if paired && (template.len() < 2 || template[0].read_name != template[1].read_name) {
             return Err(ScoreError::BadInput(format!(
                 "Found an unpaired read but expected all reads to be paired: {}",
                 template[0].read_name
             )));
         }
+        let scoring = &self.scoring;
         let hit = map_template(
             template,
-            self.contigs,
-            self.database,
-            self.min_identity,
-            self.identity_margin,
+            scoring.contigs,
+            scoring.database,
+            scoring.min_identity,
+            scoring.identity_margin,
         )?;
-        let tree = &self.database.tree;
-        add_tax_scores(
-            &mut self.partition,
-            &hit,
-            tree,
-            self.divide_by_genome_length,
-        );
+        let (tree, divide) = (&scoring.database.tree, scoring.divide_by_genome_length);
+        compute_tax_scores(&hit, tree, divide, &mut self.partition);
         for read in template {
             match read.tags.get(Tag::new(b"YP")) {
                 Some(_) => self.metrics.mapped += 1,
@@ -644,8 +636,7 @@ impl<'a> Scorer<'a> {
         Ok(())
     }
 
-    /// Each Spark partition is scored on its own, and `reduceByKey` adds their maps in partition
-    /// order, which the last digit of a score shows.
+    /// No template of the partition is left.
     pub fn end_partition(&mut self) {
         for (id, score) in self.partition.drain() {
             match self.totals.get_mut(&id) {
@@ -662,10 +653,12 @@ impl<'a> Scorer<'a> {
         }
     }
 
-    /// The scores file, past the last partition.
-    pub fn scores_file(&mut self, not_normalized_by_kingdom: bool) -> String {
-        let totals = std::mem::take(&mut self.totals);
-        scores_file(totals, &self.database.tree, not_normalized_by_kingdom)
+    /// The scores file and the metrics, past the end of the last partition.
+    pub fn finish(self) -> (String, ScoreMetrics) {
+        let scoring = self.scoring;
+        let by_kingdom = scoring.not_normalized_by_kingdom;
+        let scores = scores_file(self.totals, &scoring.database.tree, by_kingdom);
+        (scores, self.metrics)
     }
 }
 
@@ -710,16 +703,23 @@ mod tests {
         read.tags.insert(Tag::new(b"NM"), TagValue::Int(0));
         let alternate = TagValue::Str("v,+1,4M,0;".to_string());
         read.tags.insert(Tag::new(b"XA"), alternate);
+        let contigs = ["b".to_string()];
         let score = |partitions: &[usize]| {
-            let contigs = ["b".to_string()];
-            let mut scorer = Scorer::new(&contigs, &database, 0.9, 0.02, true);
+            let mut scorer = Scorer::new(Scoring {
+                contigs: &contigs,
+                database: &database,
+                min_identity: 0.9,
+                identity_margin: 0.02,
+                divide_by_genome_length: true,
+                not_normalized_by_kingdom: true,
+            });
             for reads in partitions {
                 for _ in 0..*reads {
-                    scorer.add(&mut [read.clone()], false).unwrap();
+                    scorer.score(&mut [read.clone()], false).unwrap();
                 }
                 scorer.end_partition();
             }
-            scorer.scores_file(true)
+            scorer.finish().0
         };
         assert!(score(&[3, 9, 3]).contains("\t1363.6363636363635\t"));
         assert!(score(&[15]).contains("\t1363.6363636363637\t"));

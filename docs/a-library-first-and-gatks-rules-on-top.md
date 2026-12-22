@@ -84,6 +84,29 @@ filter that places an unmapped read with its mate's coordinate. The index itself
 library. Whether noodles-csi's query returns the same records as that code is measured in the pull
 request that moves `reads.rs` onto it.
 
+## CRAM
+
+A CRAM is read by noodles-cram a container at a time, with htsjdk's rules on top in
+`crates/gatk-cli/src/runners_cram_decode.rs`: `MD` and `NM` made where a record carries none, the
+mates of a slice joined, an unmapped read's mapping quality of zero, the bases of a BAM. A container
+that needs a rule not written there is decoded by htsjdk-cram: one of several references, an
+embedded reference or none, reads without bases, scores of some bases only, a `cF` or hexadecimal
+tag, a template of three reads, an insertion that ends the slice. So is one that noodles refuses, so
+that the refusals stay htsjdk's. CRAM 2.1 and every CRAM output are htsjdk-cram's.
+
+Of two reads that start together, noodles gives the positive template length to the one that ends
+first, as htslib does; htsjdk 5.0.0, which GATK 4.7.0.0 reads with, to the first of the pair. noodles
+does not say which lengths it made, so the flags that say it are read from the slice's `CF` and `MF`
+series. htsjdk has htslib's rule since samtools/htsjdk#1843, so that part goes when GATK takes it.
+
+Measured on NA12878 chr20 (303 MB CRAM 3.1, 1,772 containers, 17.7 million reads): every record as
+htsjdk-cram's, and FlagStat at 307 G instructions against 525 G. The same comparison over the 226
+CRAMs of htsjdk's and GATK's test resources: 256 containers decoded here, none different.
+
+htsjdk-cram decodes neither LZMA blocks nor bzip2 inside the arithmetic codec; GATK reads both. A
+container decoded here may have LZMA blocks (`0903_comp_lzma.cram`), one left to htsjdk-cram may
+not: hts-specs' two `level-4.cram`, whose reference is embedded, are still refused.
+
 ## Pinning
 
 Each noodles crate is pinned to its minor version (`noodles = "0.121.0"` is `^0.121.0`), and

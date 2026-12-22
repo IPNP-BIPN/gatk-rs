@@ -175,6 +175,9 @@ pub(super) fn write_reads(
     let mut order = PresortCheck::new(header, &name);
     records.iter().try_for_each(|record| order.check(record))?;
     let bytes = if output.ends_with(".sam") {
+        records
+            .iter()
+            .for_each(gatk_engine::read::ask_for_quality_string);
         htsjdk_bam::sam_file::write_sam(header, records)
             .ok_or_else(|| Thrown::non_user(PORT_FAILURE, "records failed to encode as SAM"))?
             .into_bytes()

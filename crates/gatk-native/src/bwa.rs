@@ -350,10 +350,13 @@ pub struct Index {
 impl Index {
     pub fn open(image: &Path) -> Result<Index, String> {
         let bytes = std::fs::read(image).map_err(|e| format!("{}: {e}", image.display()))?;
-        let index = ImageIndex::from_image(&bytes)?;
+        let index = ImageIndex::from_image(bytes)?;
+        let names = (0..index.index.n_contigs())
+            .map(|i| index.index.contig_name(i).to_string())
+            .collect();
         Ok(Index {
             image: image.to_path_buf(),
-            names: index.contigs(),
+            names,
             index,
             contig_aligners: Mutex::new(HashMap::new()),
         })
@@ -378,9 +381,14 @@ impl Index {
         }
         let mut opts = options.mem_opts()?;
         let paired = options.flag & (MEM_F_PE | MEM_F_SMARTPE) != 0;
-        let reads = self
-            .index
-            .align_sequences(&mut opts, sequences, paired, 1)?;
+        let sequences: Vec<&[u8]> = sequences.iter().map(Vec::as_slice).collect();
+        let reads = gatk_tools::bwa_aligner::align_sequences(
+            &self.index.index,
+            &mut opts,
+            &sequences,
+            paired,
+            1,
+        )?;
         for read in &reads {
             put(&mut out, read.len() as i32);
             for (which, record) in read.iter().enumerate() {

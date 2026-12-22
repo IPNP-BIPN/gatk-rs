@@ -44,9 +44,10 @@
 //! htsjdk, before the tool's own check can run. The valid range is `!` (33) to `~` (126)
 //! inclusive, both endpoints measured.
 
+use gatk_engine::read_utils::{original_base_qualities, InvalidFastqCharacter};
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::Tag;
 
 use crate::sam_output::{header_for_sam_writer, Options};
 
@@ -90,42 +91,15 @@ impl RevertError {
             RevertError::NoOriginalQualities { .. } => {
                 "org.broadinstitute.hellbender.exceptions.UserException"
             }
-            RevertError::InvalidFastqCharacter { .. } => "java.lang.IllegalArgumentException",
+            RevertError::InvalidFastqCharacter { .. } => InvalidFastqCharacter::JAVA_CLASS,
         }
     }
 }
 
-/// `SAMUtils.fastqToPhred`: ASCII minus 33, refusing anything outside the printable range.
-pub fn fastq_to_phred(text: &str) -> Result<Vec<u8>, RevertError> {
-    let mut phred = Vec::with_capacity(text.len());
-    for character in text.chars() {
-        let code = character as u32;
-        if !(33..=126).contains(&code) {
-            return Err(RevertError::InvalidFastqCharacter { character });
-        }
-        phred.push((code - 33) as u8);
+impl From<InvalidFastqCharacter> for RevertError {
+    fn from(InvalidFastqCharacter(character): InvalidFastqCharacter) -> Self {
+        RevertError::InvalidFastqCharacter { character }
     }
-    Ok(phred)
-}
-
-/// `ReadUtils.getOriginalBaseQualities`.
-///
-/// `None` covers both an absent tag and a present-but-empty one, which is the reference's own
-/// conflation and is what sends both to the same exception.
-pub fn original_base_qualities(read: &BamRecord) -> Result<Option<Vec<u8>>, RevertError> {
-    let Some(value) = read.tags.get(original_base_qualities_tag()) else {
-        return Ok(None);
-    };
-    // `getAttributeAsString` on anything other than a string would stringify it; nothing in this
-    // archetype's corpus writes `OQ` as another type, and a port that invented a conversion would
-    // be guessing.
-    let TagValue::Str(text) = value else {
-        return Ok(None);
-    };
-    if text.is_empty() {
-        return Ok(None);
-    }
-    fastq_to_phred(text).map(Some)
 }
 
 /// `apply`: revert one read, or fail the run.
@@ -220,7 +194,7 @@ pub fn revert_base_quality_scores_to(
         if let Err(error) = revert(&mut read) {
             refusal = Some(error);
             // Only stops the writer; the refusal itself is the one kept above.
-            return Err(ReadsError::Malformed(String::new()));
+            return Err(crate::sam_output::refused());
         }
         Ok(read)
     });
@@ -234,17 +208,14 @@ pub fn revert_base_quality_scores_to(
         deflater,
         md5,
     );
-    match (written, refusal) {
-        (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
-        (Err(error), None) => Err(RewriteError::Traversal(error)),
-        (Ok(Err(error)), _) => Err(RewriteError::Io(error)),
-        (Ok(Ok(written)), _) => Ok(written),
-    }
+    crate::sam_output::rewritten(written, refusal)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gatk_engine::read_utils::fastq_to_phred;
+    use htsjdk_bam::tag::TagValue;
 
     fn read_with(oq: Option<&str>) -> BamRecord {
         let mut read = BamRecord {
@@ -270,10 +241,10 @@ mod tests {
     #[test]
     fn a_character_outside_the_printable_range_is_htsjdks_error_not_the_tools() {
         let space = fastq_to_phred(" ").expect_err("space is one below '!'");
+        let space = RevertError::from(space);
         assert_eq!(space, RevertError::InvalidFastqCharacter { character: ' ' });
         assert_eq!(space.class(), "java.lang.IllegalArgumentException");
-        let del = fastq_to_phred("\u{7f}").expect_err("del is one past '~'");
-        assert!(matches!(del, RevertError::InvalidFastqCharacter { .. }));
+        fastq_to_phred("\u{7f}").expect_err("del is one past '~'");
     }
 
     /// A read whose qualities are already the original ones is set, and so re-encoded, all the same.
