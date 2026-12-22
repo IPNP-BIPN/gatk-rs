@@ -774,6 +774,24 @@ impl Expression {
     ) -> Result<Value, JexlError> {
         evaluate(&self.root, context, Some(methods))
     }
+
+    /// Whether it looks `name` up: a context without the other names answers alike.
+    pub fn reads(&self, name: &str) -> bool {
+        fn reads(node: &Node, name: &str) -> bool {
+            match node {
+                Node::Literal(_) => false,
+                Node::Identifier(read) => read == name,
+                Node::Not(inner) | Node::Negate(inner) | Node::Empty(inner) => reads(inner, name),
+                Node::And(left, right) | Node::Or(left, right) | Node::Binary(_, left, right) => {
+                    reads(left, name) || reads(right, name)
+                }
+                Node::Call(receiver, _, arguments) => {
+                    reads(receiver, name) || arguments.iter().any(|one| reads(one, name))
+                }
+            }
+        }
+        reads(&self.root, name)
+    }
 }
 
 /// Answers a chain of method calls: the context name the chain starts from, then each call's method

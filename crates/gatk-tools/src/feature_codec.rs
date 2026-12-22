@@ -84,7 +84,7 @@ fn codec_by_name(file_name: &str) -> Option<Codec> {
     // its features are the VCF codec's; only an index of the file needs its own offsets.
     if stripped.ends_with(".vcf") || file_name.ends_with(".bcf") {
         Some(Codec::Vcf)
-    } else if stripped.ends_with(".bed") {
+    } else if htsjdk_tribble::bed::can_decode(file_name) {
         Some(Codec::Bed)
     } else {
         None

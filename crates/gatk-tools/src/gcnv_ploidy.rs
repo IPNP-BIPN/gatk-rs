@@ -18,7 +18,7 @@
 
 use crate::gcnv_ploidy_io::{json_floats, ndarray_tsv, python_repr};
 use crate::gcnv_segments::{np_sum, precise_xstrtod};
-use crate::glibc_libm::{exp, expm1, log, log1p};
+use crate::glibc_libm::{erfc, exp, expm1, log, log1p, pow};
 use crate::numpy_random::{reseed, Pcg64, RandomState};
 
 /// The script's arguments, as Java hands them over (`%e`, read back by Python's `float`).
@@ -45,6 +45,8 @@ pub struct Settings {
     pub convergence_snr_countdown_window: i64,
     pub max_calling_iters: i64,
     pub caller_update_convergence_threshold: f64,
+    /// Only asserted on, as in gcnvkernel's ploidy task.
+    pub caller_internal_admixing_rate: f64,
     pub caller_external_admixing_rate: f64,
     pub disable_annealing: bool,
     pub disable_caller: bool,
@@ -58,6 +60,9 @@ pub struct Cohort {
     pub intervals_per_contig: Vec<u64>,
     pub samples: Vec<(String, Vec<i64>)>,
     pub priors_text: String,
+    /// Case mode: the model's global posteriors, `mean_bias_j_interval__` then `psi_j_log__`, as
+    /// `(mu, std)` read from its `mu_*.tsv` and `std_*.tsv`; Adamax then moves only the samples'.
+    pub global: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 /// The files the script writes besides the two it copies: `(name, text)` under the model
@@ -325,6 +330,13 @@ struct Model {
     log_p_jk: Vec<f64>,
     lgamma_1n: Vec<f64>,
     switch_n: Vec<f64>,
+    /// `mean_bias_j`'s truncated normal as pytensor folded it: `1/sd`, `-(1/sd)²` in the gradient,
+    /// and the normalizing constant.
+    bias_scale: f64,
+    bias_gradient: f64,
+    bias_constant: f64,
+    /// The first coordinate Adamax moves: 0, or `2j` in case mode (`sample_specific_only`).
+    first_updated: usize,
 }
 
 /// The approximation, the optimizer's slots, and the discrete sector's shared values.
@@ -402,12 +414,12 @@ impl Model {
             let ex = exp(x);
             let positive = ex >= 0.0;
             let grad = if positive { (-lam * ex) * -1.0 } else { 0.0 };
-            let logp = (if positive {
+            let density = if positive {
                 log_lam - lam * ex
             } else {
                 f64::NEG_INFINITY
-            }) + x;
-            (ex, grad, logp)
+            };
+            (ex, grad, density)
         };
         let psi_s: Vec<(f64, f64, f64)> = (0..s)
             .map(|i| exponential(z[2 * j + i], self.lam_s, self.log_lam_s))
@@ -424,19 +436,26 @@ impl Model {
                 let grad = if negative {
                     0.0
                 } else {
-                    ((-1.0 * em) * ex) * -1.0
+                    ((self.bias_gradient * em) * ex) * -1.0
                 };
+                // With a deviation of 1 the graph has no `1/sd` factor; `1.0 * em` is `em`.
+                let scaled = self.bias_scale * em;
                 let logp = (if negative {
                     f64::NEG_INFINITY
                 } else {
-                    (-0.5 * (em * em)) - 0.7461847591032866
+                    (-0.5 * (scaled * scaled)) - self.bias_constant
                 }) + x;
                 (ex, grad, logp)
             })
             .collect();
-        let sum_psi_s = seq_sum(psi_s.iter().map(|p| p.2));
-        let sum_psi_j = seq_sum(psi_j.iter().map(|p| p.2));
-        let sum_bias = seq_sum(bias.iter().map(|p| p.2));
+        let sum_psi_j = seq_sum((0..j).map(|i| psi_j[i].2 + z[j + i]));
+        let prior = seq_sum(bias.iter().map(|p| p.2)) + sum_psi_j;
+        // Over a single sample there is no sum left, and its two terms join the others.
+        let prior = if s == 1 {
+            (prior + psi_s[0].2) + z[2 * j]
+        } else {
+            prior + seq_sum((0..s).map(|i| psi_s[i].2 + z[2 * j + i]))
+        };
 
         // n75: over-dispersion.
         let mut psi_sum = vec![0.0; s * j];
@@ -600,18 +619,26 @@ impl Model {
             let v = (psi_s[si].1 + -1.0) + (n103[si] * psi_s[si].0);
             grad[2 * j + si] = 0.0 + (0.0 + v);
         }
-        let logp = ((sum_bias + sum_psi_j) + sum_psi_s) + nb_logp;
-        let loss = (temperature * log_q_z) - logp;
+        let loss = (temperature * log_q_z) - (prior + nb_logp);
 
-        // n127, n128: Adamax.
-        for i in 0..d {
+        // n127, n128: Adamax; in case mode `inc_subtensor` on the samples' coordinates, which adds
+        // `-step` and so gives `mu - step`'s bits, and whose graph divides once.
+        let moved = |m: f64, u: f64| {
+            let u = 1e-08 + u;
+            if self.first_updated > 0 {
+                (settings.learning_rate * m) / ((1.0 - beta1_power) * u)
+            } else {
+                (a * m) / u
+            }
+        };
+        for i in self.first_updated..d {
             let g_rho = grad_entropy[i] + (grad[i] * (0.0 + e[i])) * sigmoid[i];
             st.u_rho[i] = maximum(g_rho.abs(), b2 * st.u_rho[i]);
             st.m_rho[i] = (b1 * st.m_rho[i]) + ((1.0 - b1) * g_rho);
-            st.rho[i] -= (a * st.m_rho[i]) / (1e-08 + st.u_rho[i]);
+            st.rho[i] -= moved(st.m_rho[i], st.u_rho[i]);
             st.u_mu[i] = maximum(grad[i].abs(), b2 * st.u_mu[i]);
             st.m_mu[i] = (b1 * st.m_mu[i]) + ((1.0 - b1) * grad[i]);
-            st.mu[i] -= (a * st.m_mu[i]) / (1e-08 + st.u_mu[i]);
+            st.mu[i] -= moved(st.m_mu[i], st.u_mu[i]);
         }
         st.beta1_power = beta1_power;
         if let Some(drop) = drop {
@@ -748,17 +775,165 @@ impl Model {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The ELBO convergence tracker.
+
+/// `np.linalg.inv` of a 2×2 matrix as LAPACK's `dgesv` gets it: `dgetrf2`'s partial pivoting
+/// (the multiplier through the pivot's reciprocal, `dscal`), then `dgetrs`' two `dtrsm`s on the
+/// permuted identity.
+// The frozen reference's LAPACK is still MKL (only libblas is preloaded); this order, reference
+// LAPACK 3.10's, gave MKL's bits in the image for the 43 windows 2 to 40, 100, 500, 1000, 5000.
+fn inverse_2x2(m: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
+    let mut a = m;
+    let pivot = if m[1][0].abs() > m[0][0].abs() { 1 } else { 0 };
+    a.swap(0, pivot);
+    if a[0][0] != 0.0 {
+        a[1][0] *= 1.0 / a[0][0];
+    }
+    a[1][1] += -a[0][1] * a[1][0];
+    let rows = if pivot == 1 { [1, 0] } else { [0, 1] };
+    let mut x = [[0.0; 2]; 2];
+    for j in 0..2 {
+        let mut b = rows.map(|row| if row == j { 1.0 } else { 0.0 });
+        if b[0] != 0.0 {
+            b[1] -= b[0] * a[1][0];
+        }
+        if b[1] != 0.0 {
+            b[1] /= a[1][1];
+            b[0] -= b[1] * a[0][1];
+        }
+        if b[0] != 0.0 {
+            b[0] /= a[0][0];
+        }
+        x[0][j] = b[0];
+        x[1][j] = b[1];
+    }
+    x
+}
+
+/// gcnvkernel's `NoisyELBOConvergenceTracker` over `NonStationaryLinearRegression`: a weighted
+/// line through the last `window` normalized losses, and a countdown while its signal-to-noise
+/// ratio stays under the threshold.
+struct Tracker {
+    window: usize,
+    threshold: f64,
+    countdown: i64,
+    buffer: std::collections::VecDeque<f64>,
+    observed: usize,
+    weights: Vec<f64>,
+    summed_weights: f64,
+    kern: [[f64; 2]; 2],
+    under: i64,
+    snr: f64,
+}
+
+impl Tracker {
+    fn new(window: i64, threshold: f64, countdown: i64) -> Result<Tracker, String> {
+        // The tracker's own asserts.
+        if window <= 10 {
+            return Err("ELBO linear regression window size is too small (minimum is 10)".into());
+        }
+        if threshold.is_nan() || threshold <= 0.0 {
+            return Err("Bad SNR stop trigger threshold (must be positive)".into());
+        }
+        if countdown < 1 {
+            return Err("Bad SNR-under-threshold countdown window (must be >= 1)".into());
+        }
+        Ok(Tracker {
+            window: window as usize,
+            threshold,
+            countdown,
+            buffer: std::collections::VecDeque::new(),
+            observed: 0,
+            weights: Vec::new(),
+            summed_weights: 0.0,
+            kern: [[0.0; 2]; 2],
+            under: 0,
+            snr: f64::NAN,
+        })
+    }
+
+    /// `__call__`: true where it raises `StopIteration`.
+    fn observe(&mut self, loss: f64, i_advi: i64) -> bool {
+        self.observed += 1;
+        if self.buffer.len() == self.window {
+            self.buffer.pop_front();
+        }
+        self.buffer.push_back(loss);
+        if self.observed < 2 {
+            return false;
+        }
+        let n = self.buffer.len();
+        if self.observed <= self.window {
+            // `_generate_auxiliary_vars(_get_lambda(n), n)`.
+            let lam = exp(-log(2.0) / n as f64);
+            self.weights = (1..=n).map(|i| pow(lam, (n - i) as f64)).collect();
+            let x: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+            let wx: Vec<f64> = self.weights.iter().zip(&x).map(|(w, x)| w * x).collect();
+            let wxx: Vec<f64> = wx.iter().zip(&x).map(|(wx, x)| wx * x).collect();
+            self.summed_weights = np_sum(&self.weights);
+            let sum_wx = np_sum(&wx);
+            self.kern = inverse_2x2([[self.summed_weights, sum_wx], [sum_wx, np_sum(&wxx)]]);
+        }
+        // `_update_regression`.
+        let y: Vec<f64> = self.buffer.iter().copied().collect();
+        let x = |i: usize| (i + 1) as f64;
+        let wy = np_sum(
+            &y.iter()
+                .zip(&self.weights)
+                .map(|(y, w)| w * y)
+                .collect::<Vec<_>>(),
+        );
+        let wxy = np_sum(
+            &y.iter()
+                .zip(&self.weights)
+                .enumerate()
+                .map(|(i, (y, w))| (w * x(i)) * y)
+                .collect::<Vec<_>>(),
+        );
+        let intercept = self.kern[0][0] * wy + self.kern[0][1] * wxy;
+        let slope = self.kern[1][0] * wy + self.kern[1][1] * wxy;
+        let squares: Vec<f64> = y
+            .iter()
+            .zip(&self.weights)
+            .enumerate()
+            .map(|(i, (y, w))| {
+                let dev = (y - intercept) - slope * x(i);
+                w * (dev * dev)
+            })
+            .collect();
+        let variance = (np_sum(&squares) / self.summed_weights).abs();
+        let drift = (-slope).abs() * self.window as f64;
+        let snr = drift / (2.0 * variance).sqrt();
+        self.snr = snr;
+        if snr < self.threshold && i_advi > self.window as i64 {
+            self.under += 1;
+        } else {
+            self.under = 0;
+        }
+        self.under >= self.countdown
+    }
+
+    fn reset(&mut self) {
+        self.under = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The script.
 
 /// `io_ploidy.get_contig_ploidy_prior_map_from_tsv_file`, then `PloidyModelConfig`'s validation.
 /// Each contig's prior, and the number of ploidy states.
 type Priors = (Vec<(String, Vec<f64>)>, usize);
 
+/// `io_commons.read_csv`'s lines: the header and the rows, past the leading `@` lines.
+fn table_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .skip_while(|line| line.starts_with('@'))
+        .filter(|line| !line.is_empty())
+}
+
 fn priors(text: &str) -> Result<Priors, String> {
-    let mut lines = text
-        .lines()
-        .map(|line| line.split('@').next().unwrap_or(""))
-        .filter(|line| !line.is_empty());
+    let mut lines = table_lines(text);
     let header: Vec<&str> = lines
         .next()
         .ok_or("an empty priors table")?
@@ -776,9 +951,16 @@ fn priors(text: &str) -> Result<Priors, String> {
         ploidies.push(k);
     }
     let states = ploidies.iter().max().copied().unwrap_or(0) + 1;
+    if states < 2 {
+        return Err("At least two states are required for genotyping".into());
+    }
     let mut map = Vec::new();
     for line in lines {
         let fields: Vec<&str> = line.split('\t').collect();
+        // pandas would take the first column for an index, and so no contig for its name.
+        if fields.len() > header.len() {
+            return Err("a priors row longer than the header".into());
+        }
         let mut prior = vec![0.0; states];
         for (column, &k) in ploidies.iter().enumerate() {
             let text = fields.get(column + 1).ok_or("a short priors row")?;
@@ -799,27 +981,69 @@ fn priors(text: &str) -> Result<Priors, String> {
     Ok((map, states))
 }
 
-/// The configurations the port follows; the rest it refuses rather than guess.
-fn refusals(settings: &Settings) -> Result<(), String> {
-    if settings.disable_annealing || settings.disable_caller || settings.disable_sampler {
-        return Err("Disabling the annealing, the caller or the sampler".into());
-    }
-    // The truncated normal's normalizing constant is folded for this deviation only.
-    if settings.mean_bias_sd != 1.0 {
-        return Err("A --mean-bias-standard-deviation other than 1".into());
-    }
-    // shortcut: the ELBO convergence tracker (a recursive least squares through MKL's matrix
-    // inverse) is not ported, so runs where it could stop ADVI are refused; port it to lift this.
-    let total = settings.max_advi_iter_first_epoch
-        + (settings.max_training_epochs - 1).max(0) * settings.max_advi_iter_subsequent_epochs;
-    if total + 1 > settings.convergence_snr_averaging_window {
-        return Err(format!(
-            "More ADVI iterations in all ({total}) than --convergence-snr-averaging-window ({})",
-            settings.convergence_snr_averaging_window
-        ));
-    }
-    if settings.log_emission_sampling_rounds < 1 || settings.log_emission_samples_per_round < 1 {
-        return Err("No log-emission sampling round".into());
+/// `HybridInferenceParameters._assert_params`, to which the Java leaves these bounds
+/// (`HybridADVIArgumentCollection.validate`). The ploidy task never reads `disable_caller` or
+/// `disable_sampler` (only the denoising tasks do).
+fn assert_params(s: &Settings) -> Result<(), String> {
+    let median = s.log_emission_sampling_median_rel_error;
+    let total_max_advi_iters = s.max_advi_iter_first_epoch
+        + (s.max_training_epochs - 1) * s.max_advi_iter_subsequent_epochs;
+    for (holds, what) in [
+        (s.learning_rate > 0.0, "learning_rate > 0"),
+        (s.adamax_beta1 > 0.0, "adamax_beta1 > 0"),
+        (s.adamax_beta2 > 0.0, "adamax_beta2 > 0"),
+        (
+            s.log_emission_samples_per_round > 0,
+            "log_emission_samples_per_round > 0",
+        ),
+        (
+            0.0 < median && median < 1.0,
+            "0.0 < log_emission_sampling_median_rel_error < 1.0",
+        ),
+        (
+            s.log_emission_sampling_rounds > 0,
+            "log_emission_sampling_rounds > 0",
+        ),
+        (s.min_training_epochs > 0, "min_training_epochs > 0"),
+        (s.max_training_epochs > 0, "max_training_epochs > 0"),
+        (
+            s.max_training_epochs >= s.min_training_epochs,
+            "max_training_epochs >= min_training_epochs",
+        ),
+        (
+            s.num_thermal_advi_iters <= total_max_advi_iters,
+            "num_thermal_advi_iters <= total_max_advi_iters",
+        ),
+        (s.initial_temperature >= 1.0, "initial_temperature >= 1.0"),
+        (
+            s.disable_annealing || s.num_thermal_advi_iters > 0,
+            "disable_annealing or num_thermal_advi_iters > 0",
+        ),
+        (
+            s.convergence_snr_averaging_window > 0,
+            "convergence_snr_averaging_window > 0",
+        ),
+        (
+            s.convergence_snr_trigger_threshold > 0.0,
+            "convergence_snr_trigger_threshold > 0",
+        ),
+        (s.max_calling_iters > 0, "max_calling_iters > 0"),
+        (
+            s.caller_update_convergence_threshold > 0.0,
+            "caller_update_convergence_threshold > 0",
+        ),
+        (
+            s.caller_internal_admixing_rate > 0.0,
+            "caller_internal_admixing_rate > 0",
+        ),
+        (
+            s.caller_external_admixing_rate > 0.0,
+            "caller_external_admixing_rate > 0",
+        ),
+    ] {
+        if !holds {
+            return Err(format!("AssertionError: {what}"));
+        }
     }
     Ok(())
 }
@@ -845,7 +1069,7 @@ pub fn run_watched(
     settings: &Settings,
     watch: &mut dyn FnMut(Event),
 ) -> Result<Files, String> {
-    refusals(settings)?;
+    assert_params(settings)?;
     let (prior_map, k) = priors(&cohort.priors_text)?;
     if k < 2 {
         return Err("At least two ploidy states are required for genotyping".into());
@@ -854,9 +1078,10 @@ pub fn run_watched(
     let j = cohort.contigs.len();
     let mut log_p_jk = Vec::with_capacity(j * k);
     for contig in &cohort.contigs {
+        // A dictionary: a contig's last row is the one kept.
         let (_, prior) = prior_map
             .iter()
-            .find(|(c, _)| c == contig)
+            .rfind(|(c, _)| c == contig)
             .ok_or("Some contigs do not have ploidy priors")?;
         log_p_jk.extend(
             prior
@@ -880,6 +1105,14 @@ pub fn run_watched(
     // pymc keeps each Exponential's scale in float32.
     let scale_s = settings.psi_s_scale as f32 as f64;
     let scale_j = settings.psi_j_scale as f32 as f64;
+    // pymc's `TruncatedNormal(1, sd, lower=0)`: `-0.5 * sqr((x - 1) / sd) - log(sqrt(2 pi)) - log(sd)
+    // - normal_lccdf(1, sd, 0)`, the constants folded in float64 but `sqrt(2.0)`, which pytensor
+    // autocasts to float32, and `erfc` and `log1p` glibc's (checked on nine deviations).
+    let sd = settings.mean_bias_sd;
+    let bias_scale = 1.0 / sd;
+    let sqrt2 = f64::from(2.0f32.sqrt());
+    let lccdf = log1p(-erfc(bias_scale / sqrt2) / 2.0);
+    let bias_constant = (0.9189385332046727 + log(sd)) - -lccdf;
     let model = Model {
         s,
         j,
@@ -902,6 +1135,10 @@ pub fn run_watched(
         t_j,
         n_sj,
         log_p_jk,
+        first_updated: if cohort.global.is_some() { 2 * j } else { 0 },
+        bias_scale,
+        bias_gradient: -(bias_scale * bias_scale),
+        bias_constant,
     };
     let d = model.d();
     let mut mu = vec![0.0; d];
@@ -911,9 +1148,17 @@ pub fn run_watched(
     for i in 0..s {
         mu[2 * j + i] = log(scale_s);
     }
+    let mut rho = vec![0.0; d];
+    if let Some((global_mu, global_std)) = &cohort.global {
+        // `read_mean_field_global_params`: `rho = log(exp(std) - 1)`, pymc's `sd2rho`.
+        for i in 0..2 * j {
+            mu[i] = global_mu[i];
+            rho[i] = log(exp(global_std[i]) - 1.0);
+        }
+    }
     let mut st = State {
         mu,
-        rho: vec![0.0; d],
+        rho,
         m_mu: vec![0.0; d],
         u_mu: vec![0.0; d],
         m_rho: vec![0.0; d],
@@ -932,15 +1177,28 @@ pub fn run_watched(
     let mut step_rng = reseed(approx_rng.randint(0, 1 << 30) as u32, 1).remove(0);
     let mut sampler_rng = reseed(approx_rng.randint(0, 1 << 30) as u32, 4).remove(0);
 
-    let drop = ((settings.initial_temperature - 1.0).abs() >= 1e-6)
+    let drop = ((settings.initial_temperature - 1.0).abs() >= 1e-6 && !settings.disable_annealing)
         .then(|| (settings.initial_temperature - 1.0) / settings.num_thermal_advi_iters as f64);
     let normalization = (s * j) as f64;
-    for epoch in 1..=settings.max_training_epochs {
+    let mut tracker = Tracker::new(
+        settings.convergence_snr_averaging_window,
+        settings.convergence_snr_trigger_threshold,
+        settings.convergence_snr_countdown_window,
+    )?;
+    // `HybridInferenceTask.engage`: epochs until all three steps converged, unless prematurely.
+    let premature = |epoch: i64, temperature: f64| {
+        epoch < settings.min_training_epochs
+            || ((temperature - 1.0).abs() > 1e-6 && !settings.disable_annealing)
+    };
+    let mut i_advi: i64 = 1;
+    let mut epoch = 1;
+    while epoch <= settings.max_training_epochs {
         let iterations = if epoch > 1 {
             settings.max_advi_iter_subsequent_epochs
         } else {
             settings.max_advi_iter_first_epoch
         };
+        let mut converged = false;
         for _ in 0..iterations {
             let loss = model.step(&mut st, &mut step_rng, settings, drop);
             watch(Event::Step {
@@ -948,13 +1206,23 @@ pub fn run_watched(
                 mu: &st.mu,
                 rho: &st.rho,
             });
-            if (loss / normalization).is_nan() {
+            let loss = loss / normalization;
+            if loss.is_nan() {
                 return Err("ADVI's loss is NaN (gcnvkernel's ConvergenceError)".into());
+            }
+            i_advi += 1;
+            if tracker.observe(loss, i_advi) {
+                if !premature(epoch, st.temperature) {
+                    converged = true;
+                    break;
+                }
+                tracker.reset();
             }
         }
         if epoch == 1 {
             st.log_emission = vec![0.0; s * j * k];
         }
+        let mut sampled = false;
         for round in 0..settings.log_emission_sampling_rounds {
             let draw = model.sample(
                 &st,
@@ -977,37 +1245,52 @@ pub fn run_watched(
                 });
             }
             if np_median(&mut relative) < settings.log_emission_sampling_median_rel_error {
+                sampled = true;
                 break;
             }
         }
+        let mut called = false;
         for _ in 0..settings.max_calling_iters {
             let hellinger = model.call(&mut st, settings.caller_external_admixing_rate);
             watch(Event::Call(&hellinger));
             let mean = np_sum(&hellinger) / (hellinger.len() as f64);
             if mean < settings.caller_update_convergence_threshold {
+                called = true;
                 break;
             }
         }
+        epoch += 1;
+        if converged && sampled && called && !premature(epoch, st.temperature) {
+            break;
+        }
+        tracker.reset();
     }
 
     // The writers.
     let std: Vec<f64> = st.rho.iter().map(|&r| softplus(r)).collect();
-    let mut model_files = vec![
-        (
-            "gcnvkernel_version.json".to_string(),
-            "{\n \"version\": \"0.9\"\n}\n".to_string(),
-        ),
-        (
-            "ploidy_config.json".to_string(),
-            json_floats(&[
-                ("mapping_error_rate", settings.mapping_error_rate),
-                ("mean_bias_sd", settings.mean_bias_sd),
-                ("psi_j_scale", settings.psi_j_scale),
-                ("psi_s_scale", settings.psi_s_scale),
-            ]),
-        ),
-    ];
-    for (name, range) in [("mean_bias_j_interval__", 0..j), ("psi_j_log__", j..2 * j)] {
+    let mut model_files = if cohort.global.is_some() {
+        Vec::new()
+    } else {
+        vec![
+            (
+                "gcnvkernel_version.json".to_string(),
+                "{\n \"version\": \"0.9\"\n}\n".to_string(),
+            ),
+            (
+                "ploidy_config.json".to_string(),
+                json_floats(&[
+                    ("mapping_error_rate", settings.mapping_error_rate),
+                    ("mean_bias_sd", settings.mean_bias_sd),
+                    ("psi_j_scale", settings.psi_j_scale),
+                    ("psi_s_scale", settings.psi_s_scale),
+                ]),
+            ),
+        ]
+    };
+    for (name, range) in [("mean_bias_j_interval__", 0..j), ("psi_j_log__", j..2 * j)]
+        .into_iter()
+        .filter(|_| cohort.global.is_none())
+    {
         model_files.push((
             format!("mu_{name}.tsv"),
             ndarray_tsv(&st.mu[range.clone()], &[]),
@@ -1024,10 +1307,19 @@ pub fn run_watched(
         for (jj, contig) in cohort.contigs.iter().enumerate() {
             let log_q = &st.log_q[(si * j + jj) * k..(si * j + jj + 1) * k];
             let mut order: Vec<usize> = (0..k).collect();
-            order.sort_by(|&a, &b| (-log_q[a]).partial_cmp(&-log_q[b]).expect("no NaN"));
+            // Python's sort leaves NaNs where they are, which calls ploidy 0 and ends below.
+            order.sort_by(|&a, &b| {
+                (-log_q[a])
+                    .partial_cmp(&-log_q[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
             let gq = 4.342944819032518 * (log_q[order[0]] - log_q[order[1]]);
             copies += cohort.intervals_per_contig[jj] * order[0] as u64;
             ploidy_table.push_str(&format!("{contig}\t{}\t{}\n", order[0], python_repr(gq)));
+        }
+        // `SampleReadDepthMetadata`'s asserts, after a division Python refuses by zero.
+        if n_total[si] == 0 || copies == 0 {
+            return Err(format!("sample {name} has no read depth or no ploidy"));
         }
         let depth = n_total[si] as f64 / copies as f64;
         let average = copies as f64 / total_intervals as f64;
@@ -1057,9 +1349,308 @@ pub fn run_watched(
     })
 }
 
+impl Settings {
+    /// The script's arguments as argparse reads them: `--name=value`, as Java composes them. In
+    /// case mode Java leaves out `mean_bias_sd` and `psi_j_scale`, so `PloidyModelConfig`'s
+    /// defaults hold.
+    pub fn from_arguments(args: &[String]) -> Result<Settings, String> {
+        let get = |name: &str| {
+            args.iter()
+                .find_map(|a| a.strip_prefix(&format!("--{name}=")))
+                .ok_or_else(|| format!("--{name} is missing"))
+        };
+        let f = |name: &str| -> Result<f64, String> {
+            let text = get(name)?;
+            text.parse()
+                .map_err(|_| format!("--{name}: {text} is not a float"))
+        };
+        let f_or = |name: &str, default: f64| {
+            if get(name).is_ok() {
+                f(name)
+            } else {
+                Ok(default)
+            }
+        };
+        let i = |name: &str| -> Result<i64, String> {
+            let text = get(name)?;
+            text.parse()
+                .map_err(|_| format!("--{name}: {text} is not an integer"))
+        };
+        let b = |name: &str| get(name).map(|v| v == "true");
+        Ok(Settings {
+            mapping_error_rate: f("mapping_error_rate")?,
+            psi_s_scale: f("psi_s_scale")?,
+            mean_bias_sd: f_or("mean_bias_sd", 1.0)?,
+            psi_j_scale: f_or("psi_j_scale", 1e-3)?,
+            learning_rate: f("learning_rate")?,
+            adamax_beta1: f("adamax_beta1")?,
+            adamax_beta2: f("adamax_beta2")?,
+            log_emission_samples_per_round: i("log_emission_samples_per_round")?,
+            log_emission_sampling_rounds: i("log_emission_sampling_rounds")?,
+            log_emission_sampling_median_rel_error: f("log_emission_sampling_median_rel_error")?,
+            max_advi_iter_first_epoch: i("max_advi_iter_first_epoch")?,
+            max_advi_iter_subsequent_epochs: i("max_advi_iter_subsequent_epochs")?,
+            min_training_epochs: i("min_training_epochs")?,
+            max_training_epochs: i("max_training_epochs")?,
+            initial_temperature: f("initial_temperature")?,
+            num_thermal_advi_iters: i("num_thermal_advi_iters")?,
+            convergence_snr_averaging_window: i("convergence_snr_averaging_window")?,
+            convergence_snr_trigger_threshold: f("convergence_snr_trigger_threshold")?,
+            convergence_snr_countdown_window: i("convergence_snr_countdown_window")?,
+            max_calling_iters: i("max_calling_iters")?,
+            caller_update_convergence_threshold: f("caller_update_convergence_threshold")?,
+            caller_internal_admixing_rate: f("caller_internal_admixing_rate")?,
+            caller_external_admixing_rate: f("caller_external_admixing_rate")?,
+            disable_annealing: b("disable_annealing")?,
+            disable_caller: b("disable_caller")?,
+            disable_sampler: b("disable_sampler")?,
+        })
+    }
+}
+
+impl Cohort {
+    /// What the script reads: the samples-by-coverage-per-contig table, the interval list (whose
+    /// order of first appearance is the contigs'), and the priors table's text.
+    pub fn from_tables(
+        coverage: &str,
+        intervals: &str,
+        priors_text: String,
+    ) -> Result<Cohort, String> {
+        let mut contigs: Vec<String> = Vec::new();
+        let mut intervals_per_contig: Vec<u64> = Vec::new();
+        for line in table_lines(intervals).skip(1) {
+            let contig = line.split('\t').next().unwrap_or_default();
+            match contigs.iter().position(|c| c == contig) {
+                Some(at) => intervals_per_contig[at] += 1,
+                None => {
+                    contigs.push(contig.to_string());
+                    intervals_per_contig.push(1);
+                }
+            }
+        }
+        let mut lines = table_lines(coverage);
+        let columns: Vec<&str> = lines
+            .next()
+            .ok_or("an empty coverage table")?
+            .split('\t')
+            .collect();
+        let at: Vec<usize> = contigs
+            .iter()
+            .map(|c| {
+                columns
+                    .iter()
+                    .position(|column| column == c)
+                    .ok_or_else(|| format!("contig {c} is not in the coverage table"))
+            })
+            .collect::<Result<_, _>>()?;
+        let samples = lines
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                let counts = at
+                    .iter()
+                    .map(|&k| {
+                        let text = fields.get(k).ok_or("a short coverage row")?;
+                        let count: i64 = text.parse().map_err(|_| format!("bad count {text}"))?;
+                        // gcnvkernel keeps uint32, which undoes the wrap of Java's int sum.
+                        Ok(i64::from(count as u32))
+                    })
+                    .collect::<Result<_, String>>()?;
+                Ok((fields[0].to_string(), counts))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        for (i, (name, _)) in samples.iter().enumerate() {
+            if samples[..i].iter().any(|(other, _)| other == name) {
+                return Err(format!(
+                    "Sample \"{name}\" already has coverage metadata annotations"
+                ));
+            }
+        }
+        Ok(Cohort {
+            contigs,
+            intervals_per_contig,
+            samples,
+            priors_text,
+            global: None,
+        })
+    }
+
+    /// Case mode: the global posteriors under the model directory.
+    pub fn read_model(&mut self, model: &std::path::Path) -> Result<(), String> {
+        // `check_gcnvkernel_version_from_path`: another version is only a warning.
+        let path = model.join("gcnvkernel_version.json");
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|json| json.get("version").cloned())
+            .ok_or("no version in the model's gcnvkernel_version.json")?;
+        let mut mu = Vec::new();
+        let mut std = Vec::new();
+        let j = self.contigs.len();
+        for name in ["mean_bias_j_interval__", "psi_j_log__"] {
+            mu.extend(read_vector(&model.join(format!("mu_{name}.tsv")), j)?);
+            std.extend(read_vector(&model.join(format!("std_{name}.tsv")), j)?);
+        }
+        self.global = Some((mu, std));
+        Ok(())
+    }
+}
+
+/// `io_commons.read_ndarray_from_tsv` of a float64 vector of `len`: the values under `VALUE_0`,
+/// parsed by pandas.
+fn read_vector(path: &std::path::Path, len: usize) -> Result<Vec<f64>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let values: Vec<f64> = table_lines(&text)
+        .skip(1)
+        .map(|v| precise_xstrtod(v).ok_or_else(|| format!("{}: bad value {v}", path.display())))
+        .collect::<Result<_, _>>()?;
+    if values.len() != len {
+        return Err(format!("{} has an unexpected shape", path.display()));
+    }
+    Ok(values)
+}
+
+/// `cohort_determine_ploidy_and_depth.py` or, given `--input_model_path`,
+/// `case_determine_ploidy_and_depth.py`: the argument list Java composes, the files they read,
+/// and the directories they write.
+pub fn run_script(args: &[String]) -> Result<(), String> {
+    use std::path::Path;
+    let get = |name: &str| {
+        args.iter()
+            .find_map(|a| a.strip_prefix(&format!("--{name}=")))
+            .ok_or_else(|| format!("--{name} is missing"))
+    };
+    let read =
+        |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    let write = |path: &Path, text: &str| -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let settings = Settings::from_arguments(args)?;
+    let coverage = read(Path::new(get("sample_coverage_metadata")?))?;
+    let model_in = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--input_model_path="))
+        .map(Path::new);
+    let (intervals, priors) = match model_in {
+        Some(model) => (
+            model.join("interval_list.tsv"),
+            model.join("contig_ploidy_prior.tsv"),
+        ),
+        None => (
+            Path::new(get("interval_list")?).to_path_buf(),
+            Path::new(get("contig_ploidy_prior_table")?).to_path_buf(),
+        ),
+    };
+    let (intervals_text, priors_text) = (read(&intervals)?, read(&priors)?);
+    let model_out = match model_in {
+        None => {
+            // The script copies its intervals and priors first.
+            let out = Path::new(get("output_model_path")?);
+            write(&out.join("interval_list.tsv"), &intervals_text)?;
+            write(&out.join("contig_ploidy_prior.tsv"), &priors_text)?;
+            Some(out)
+        }
+        Some(_) => None,
+    };
+    let mut cohort = Cohort::from_tables(&coverage, &intervals_text, priors_text)?;
+    if let Some(model) = model_in {
+        cohort.read_model(model)?;
+    }
+    let files = run(&cohort, &settings)?;
+    if let Some(out) = model_out {
+        for (name, text) in &files.model {
+            write(&out.join(name), text)?;
+        }
+    }
+    let calls = Path::new(get("output_calls_path")?);
+    for (name, text) in &files.calls {
+        write(&calls.join(name), text)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gcnvkernel's `NoisyELBOConvergenceTracker` in the frozen image, fed
+    /// `100 + 5000/(i+1) + ((7919 i) % 113)/10` at `i = 1..=n` and reset after each `StopIteration`:
+    /// how often it raised, its first and last raise, and the SNR's bits at some observations.
+    #[test]
+    fn the_tracker_stops_where_gcnvkernels_does() {
+        type Case = (
+            (i64, f64, i64, usize),
+            (usize, usize, usize),
+            &'static [(usize, u64)],
+        );
+        let cases: [Case; 3] = [
+            (
+                (20, 0.5, 5, 400),
+                (19, 199, 399),
+                &[
+                    (2, 0x433bce16f6319f19),
+                    (3, 0x40562ee7283a8560),
+                    (11, 0x402071cf5bb78a44),
+                    (12, 0x401cc806b3e64d65),
+                    (20, 0x400b4d429c01c137),
+                    (21, 0x4010c7264edc9077),
+                    (100, 0x3ffe5a1d6d75fd4c),
+                    (101, 0x40013c6a430cf378),
+                    (300, 0x3fd50d6b0401f100),
+                ],
+            ),
+            (
+                (100, 0.5, 10, 1500),
+                (90, 595, 1495),
+                &[
+                    (2, 0x436160ce59df0370),
+                    (3, 0x407bbaa0f24926b8),
+                    (11, 0x40448e4332a56cd5),
+                    (12, 0x4041fd04306ff05f),
+                    (20, 0x40311049a18118c3),
+                    (21, 0x402fc3b3d19b1762),
+                    (100, 0x3ffcec0234f0c082),
+                    (101, 0x40012f84d8e8fdae),
+                    (300, 0x3ff76e595994302e),
+                    (1500, 0x3fc6d86aa8f147d5),
+                ],
+            ),
+            (
+                (11, 2.0, 1, 300),
+                (132, 72, 298),
+                &[
+                    (2, 0x432e95e60ed02f02),
+                    (3, 0x404866cb12a6c5e9),
+                    (11, 0x401216ca7e7d1818),
+                    (12, 0x4016a8f7b9d33cee),
+                    (20, 0x4026c3f1053a367a),
+                    (21, 0x4026e420e4eecd56),
+                    (100, 0x404c544a6268dd81),
+                    (101, 0x3fe3c3ba0db0fdfa),
+                    (300, 0x40ae708c8242bf9a),
+                ],
+            ),
+        ];
+        for ((window, threshold, countdown, n), (count, first, last), snrs) in cases {
+            let mut tracker = Tracker::new(window, threshold, countdown).unwrap();
+            let mut fired = Vec::new();
+            for i in 1..=n {
+                let loss = 100.0 + 5000.0 / (i + 1) as f64 + ((i * 7919) % 113) as f64 / 10.0;
+                if tracker.observe(loss, i as i64) {
+                    fired.push(i);
+                    tracker.reset();
+                }
+                if let Some((_, bits)) = snrs.iter().find(|(at, _)| *at == i) {
+                    assert_eq!(tracker.snr.to_bits(), *bits, "window {window}, SNR at {i}");
+                }
+            }
+            let summary = (fired.len(), fired[0], fired[fired.len() - 1]);
+            assert_eq!(summary, (count, first, last), "window {window}");
+        }
+    }
 
     #[test]
     fn the_folded_constants_are_the_references() {

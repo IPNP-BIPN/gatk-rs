@@ -46,6 +46,8 @@ use crate::reference_confidence_merger::{
 };
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
+use std::collections::HashSet;
+use std::rc::Rc;
 
 /// What the tool's own arguments and its walker's say.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,11 +107,17 @@ impl Context {
         );
     }
 
-    fn bases(&self, reference: &mut dyn Reference) -> Vec<u8> {
-        if self.window.1 < self.window.0 {
-            return Vec::new();
+    fn bases(&self, reference: &mut dyn Reference) -> Result<Vec<u8>, Failure> {
+        if reference.length(&self.contig) == 0 {
+            return Err(Failure::User(format!(
+                "Given reference file does not have data at the requested contig({})!",
+                self.contig
+            )));
         }
-        reference.bases(&self.contig, self.window.0, self.window.1)
+        if self.window.1 < self.window.0 {
+            return Ok(Vec::new());
+        }
+        Ok(reference.bases(&self.contig, self.window.0, self.window.1))
     }
 }
 
@@ -156,8 +164,8 @@ pub struct Sourced {
 }
 
 /// The sample names a record carries, `getSampleNames()`.
-fn samples_of(vc: &VariantContext) -> Vec<String> {
-    vc.genotypes.iter().map(|g| g.sample_name.clone()).collect()
+fn samples_of(vc: &VariantContext) -> impl Iterator<Item = &str> {
+    vc.genotypes.iter().map(|g| g.sample_name.as_str())
 }
 
 /// The walk, fed one record at a time in the merged order.
@@ -176,8 +184,9 @@ pub struct Walker<'a, 'r> {
     last_current_start: i64,
 
     // `CombineGVCFs`.
-    overlapping: Vec<Sourced>,
-    samples: Vec<String>,
+    overlapping: Vec<Rc<VariantContext>>,
+    /// The samples of the overlapping records.
+    samples: HashSet<String>,
     previous: Option<(String, i64)>,
     reference_after_previous: u8,
     stored: Option<Context>,
@@ -211,7 +220,7 @@ impl<'a, 'r> Walker<'a, 'r> {
             first_current_start: 0,
             last_current_start: 0,
             overlapping: Vec::new(),
-            samples: Vec::new(),
+            samples: HashSet::new(),
             previous: None,
             reference_after_previous: 0,
             stored: None,
@@ -265,13 +274,13 @@ impl<'a, 'r> Walker<'a, 'r> {
             return Ok(());
         }
         if !self.overlapping.is_empty() {
-            let first = &self.overlapping[0].record;
+            let first = &self.overlapping[0];
             let contig = first.contig.clone();
             let start = first.start;
             let end = self
                 .overlapping
                 .iter()
-                .map(|s| s.record.stop)
+                .map(|vc| vc.stop)
                 .max()
                 .expect("an overlapping record");
             self.create_intermediate_variants(&contig, start, end)?;
@@ -325,7 +334,7 @@ impl<'a, 'r> Walker<'a, 'r> {
         }
 
         if !self.overlapping.is_empty() {
-            let first = &self.overlapping[0].record;
+            let first = &self.overlapping[0];
             let (last_contig, last_start) = match &self.previous {
                 Some((contig, start)) if *contig == first.contig => (contig.clone(), *start),
                 _ => (first.contig.clone(), first.start),
@@ -335,7 +344,7 @@ impl<'a, 'r> Walker<'a, 'r> {
             } else {
                 self.overlapping
                     .iter()
-                    .map(|s| s.record.stop)
+                    .map(|vc| vc.stop)
                     .max()
                     .expect("an overlapping record")
             };
@@ -380,8 +389,7 @@ impl<'a, 'r> Walker<'a, 'r> {
 
         let mut stops =
             intermediate_stop_sites(start, end, self.arguments.break_bands_at_multiples_of);
-        for sourced in &self.overlapping {
-            let vc = &sourced.record;
+        for vc in &self.overlapping {
             if vc.alleles.len() > 2 {
                 for position in vc.start..=vc.stop {
                     stops.insert(position);
@@ -391,7 +399,7 @@ impl<'a, 'r> Walker<'a, 'r> {
             }
         }
 
-        let bases = stored.bases(self.reference);
+        let bases = stored.bases(self.reference)?;
         for stop in stops {
             if stop <= end && stop >= start && self.is_within_interval(contig, stop, stop) {
                 let offset = stop - stored.window.0;
@@ -410,7 +418,7 @@ impl<'a, 'r> Walker<'a, 'r> {
         if !self.okay_to_skip(&group, context) {
             let start = context.interval.0;
             if start - 1 > 0 {
-                let bases = context.bases(self.reference);
+                let bases = context.bases(self.reference)?;
                 let reference_bases = copy_of_range(&bases, 1, bases.len() as i64)?;
                 if reference_bases.is_empty() {
                     return Err(Failure::Runtime {
@@ -427,11 +435,12 @@ impl<'a, 'r> Walker<'a, 'r> {
                 )?;
             }
         }
-        self.overlapping.extend(group);
-        for sourced in &self.overlapping {
-            for sample in samples_of(&sourced.record) {
-                if !self.samples.contains(&sample) {
-                    self.samples.push(sample);
+        self.overlapping
+            .extend(group.into_iter().map(|sourced| Rc::new(sourced.record)));
+        for vc in &self.overlapping {
+            for sample in samples_of(vc) {
+                if !self.samples.contains(sample) {
+                    self.samples.insert(sample.to_string());
                 }
             }
         }
@@ -444,7 +453,7 @@ impl<'a, 'r> Walker<'a, 'r> {
         let shares = group
             .iter()
             .flat_map(|s| samples_of(&s.record))
-            .any(|sample| self.samples.contains(&sample));
+            .any(|sample| self.samples.contains(sample));
         matches!(&self.previous, Some((_, start)) if context.interval.0 == start + 1) && !shares
     }
 
@@ -477,7 +486,7 @@ impl<'a, 'r> Walker<'a, 'r> {
         group: &[Sourced],
         force: bool,
     ) -> Result<(), Failure> {
-        let new_samples: Vec<String> = group.iter().flat_map(|s| samples_of(&s.record)).collect();
+        let new_samples: HashSet<&str> = group.iter().flat_map(|s| samples_of(&s.record)).collect();
         let reference_base = reference_bases[0];
         let next_base = if force {
             reference_bases.get(1).copied().unwrap_or(b'N')
@@ -485,20 +494,25 @@ impl<'a, 'r> Walker<'a, 'r> {
             reference_base
         };
 
-        let mut stopped: Vec<Sourced> = Vec::new();
+        let mut stopped: Vec<Rc<VariantContext>> = Vec::new();
         let mut index = self.overlapping.len();
         while index > 0 {
             index -= 1;
-            let vc = &self.overlapping[index].record;
+            let vc = &self.overlapping[index];
             if vc.start <= position || vc.contig != contig {
-                stopped.push(self.overlapping[index].clone());
-                let names = samples_of(vc);
-                let covered = !group.is_empty()
-                    && !force
-                    && names.iter().all(|name| new_samples.contains(name));
-                if vc.stop == position || covered {
-                    self.samples.retain(|sample| !names.contains(sample));
-                    self.overlapping.remove(index);
+                let covered = || {
+                    !group.is_empty()
+                        && !force
+                        && samples_of(vc).all(|name| new_samples.contains(name))
+                };
+                if vc.stop == position || covered() {
+                    let vc = self.overlapping.remove(index);
+                    for name in samples_of(&vc) {
+                        self.samples.remove(name);
+                    }
+                    stopped.push(vc);
+                } else {
+                    stopped.push(Rc::clone(vc));
                 }
             }
         }
@@ -508,12 +522,11 @@ impl<'a, 'r> Walker<'a, 'r> {
             Some(previous) => self.is_after(contig, position, previous)?,
         };
         if !stopped.is_empty() && after {
-            let closing_contig = stopped[0].record.contig.clone();
-            let records: Vec<VariantContext> = stopped.iter().map(|s| s.record.clone()).collect();
-            let merged = if records.iter().any(|vc| vc.alleles.len() > 2) {
+            let closing_contig = stopped[0].contig.clone();
+            let merged = if stopped.iter().any(|vc| vc.alleles.len() > 2) {
                 self.merger
                     .merge(
-                        &records,
+                        &stopped,
                         &closing_contig,
                         position,
                         Some(reference_base),
@@ -522,7 +535,7 @@ impl<'a, 'r> Walker<'a, 'r> {
                     )?
                     .expect("a reference base was given")
             } else {
-                self.reference_block_merge(&records, position)?
+                self.reference_block_merge(&stopped, position)?
             };
             self.written.push(merged);
             self.previous = Some((closing_contig, position));
@@ -535,7 +548,7 @@ impl<'a, 'r> Walker<'a, 'r> {
     /// again against the reference and `<NON_REF>`.
     fn reference_block_merge(
         &self,
-        records: &[VariantContext],
+        records: &[Rc<VariantContext>],
         end: i64,
     ) -> Result<VariantContext, Failure> {
         let first = &records[0];

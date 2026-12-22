@@ -34,6 +34,24 @@ use gatk_tools::hdf5_writer::Hdf5File;
 /// Where the golden lands once a CI run has produced it.
 const GOLDEN: &str = "../gatk-tools/tests/data/interpreter_tools.txt.gz";
 
+/// Listed divergences (decision 0056): rows where the reference stops at the missing python and
+/// the port, whose ploidy model is native (docs/gcnv-native.md), goes on to `doWork`'s own checks,
+/// as GATK does where gcnvkernel imports. Each replaces the golden's `error` row.
+const NATIVE: [(&str, &str); 3] = [
+    (
+        "ploidy-happy",
+        "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile:It doesn't exist.",
+    ),
+    (
+        "ploidy-empty-prefix",
+        "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile:It doesn't exist.",
+    ),
+    (
+        "ploidy-duplicates",
+        "java.lang.IllegalArgumentException:List of input read-count files cannot contain duplicates.",
+    ),
+];
+
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut characters = text.chars();
@@ -246,7 +264,11 @@ fn replay(text: &str, root: &std::path::Path) {
             ));
         }
         let stderr = ran.stderr.replace(&cwd, "<cwd>");
-        match row("error", label) {
+        let native = NATIVE
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, e)| e.to_string());
+        match native.or_else(|| row("error", label)) {
             Some(error) => {
                 let class = error
                     .split_once(':')

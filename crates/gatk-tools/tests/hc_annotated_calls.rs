@@ -148,6 +148,7 @@ fn run(case: &Case) -> Vec<String> {
         5000,
         Some(CallAnnotator {
             engine: &annotator,
+            resources: &Default::default(),
             random: &mut random,
         }),
     )

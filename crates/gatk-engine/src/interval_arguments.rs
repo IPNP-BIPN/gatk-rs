@@ -122,6 +122,10 @@ impl IntervalArgumentError {
                 "Badly formed genome unclippedLoc: Query interval \"{query}\" is not valid for \
                  this input."
             ),
+            IntervalArgumentError::Parse(ParseError::NoLength(contig)) => format!(
+                "Badly formed genome unclippedLoc: Failed to parse Genome Location string: \
+                 {contig}: Invalid interval. Contig:{contig} start:1 end:0"
+            ),
             IntervalArgumentError::Parse(error) => format!("{error:?}"),
             IntervalArgumentError::EmptyIntersection { include, rule } => format!(
                 "Argument -L, --interval-set-rule has a bad value: {},{}. The specified intervals \

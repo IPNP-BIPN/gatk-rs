@@ -557,6 +557,28 @@ pub fn decode_data_uri(uri: &str) -> Result<Vec<u8>, DataFailure> {
     java_base64_decode(&uri.as_bytes()[at + marker.len()..]).map_err(DataFailure::Decode)
 }
 
+/// `Base64.getEncoder().encodeToString`: the standard alphabet, padded.
+pub fn java_base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> shift) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// `Base64.getDecoder().decode`, refusing what it refuses and saying what it says.
 pub fn java_base64_decode(source: &[u8]) -> Result<Vec<u8>, String> {
     if source.is_empty() {

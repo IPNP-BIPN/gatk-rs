@@ -5153,7 +5153,7 @@
       "tools": [
         "PrintFileDiagnostics"
       ],
-      "why": "THE ANALYZER IS CHOSEN BY THE EXTENSION and nothing else, anything unrecognised being a RuntimeException naming the raw argument. THE BAI BRANCH READS AN EXISTING .bai AND REWRITES IT AS TEXT through TextualBAMIndexWriter, which no other tool reaches, so its input is an index and never a BAM. EVERY REFERENCE IS PRINTED, including one with no bins, which gets its own spacing: n_bin=0 and n_intv=0 with NO SPACE after the =, where every other line writes n_bin= 4 with one. THE BIN COUNT INCLUDES THE METADATA BIN though that bin is printed separately and out of numeric order. EVERY BIN IS PRINTED WITH ITS RANGE SUMMARY and every chunk with its offsets IN HEXADECIMAL, lower case and unpadded. THE METADATA BIN IS ALWAYS 37450 AND ALWAYS CLAIMS TWO CHUNKS, one of which holds counts rather than offsets. THE LINEAR INDEX PRINTS ONLY ITS NON-ZERO ENTRIES. THE NO-COORDINATE COUNT IS THE LAST LINE, printed even when zero. AND THE CRAI BRANCH PRINTS A HEADER LINE AND ONE LINE PER ENTRY, which is CRAIEntry.toString and a different shape from the file it read.",
+      "why": "THE ANALYZER IS CHOSEN BY THE EXTENSION and nothing else, anything unrecognised being a RuntimeException naming the raw argument. THE BAI BRANCH READS AN EXISTING .bai AND REWRITES IT AS TEXT through TextualBAMIndexWriter, which no other tool reaches, so its input is an index and never a BAM. EVERY REFERENCE IS PRINTED, including one with no bins, which gets its own spacing: n_bin=0 and n_intv=0 with NO SPACE after the =, where every other line writes n_bin= 4 with one. THE BIN COUNT INCLUDES THE METADATA BIN though that bin is printed separately and out of numeric order. EVERY BIN IS PRINTED WITH ITS RANGE SUMMARY and every chunk with its offsets IN HEXADECIMAL, lower case and unpadded. THE METADATA BIN IS ALWAYS 37450 AND ALWAYS CLAIMS TWO CHUNKS, one of which holds counts rather than offsets. THE LINEAR INDEX PRINTS ONLY ITS NON-ZERO ENTRIES. THE NO-COORDINATE COUNT IS THE LAST LINE, printed even when zero. THE CRAI BRANCH PRINTS A HEADER LINE AND ONE LINE PER ENTRY, which is CRAIEntry.toString and a different shape from the file it read. THE CRAM BRANCH DESCRIBES EVERY CONTAINER, SLICE AND BLOCK and sums the compressed blocks per data series and per tag; --count-limit counts containers, the end-of-file one included. A CRAM CUT SHORT LEAVES THE REPORT OF THE CONTAINERS BEFORE THE CUT. AND A CONTAINER IS CHECKED AS IT IS READ: a block given twice, a reference index below -2 or a compressed header is refused though the report would show none of its content.",
       "compare": {
         "mode": "lines"
       },
@@ -5161,7 +5161,7 @@
         {
           "dump": "PrintFileDiagnosticsDump",
           "golden": "crates/gatk-tools/tests/data/print_file_diagnostics.txt.gz",
-          "why": "Three runs: the .bai of a BAM over three contigs, one of which holds no read at all, with reads far enough apart to leave holes in the linear index and two unmapped reads at the end; a .crai written by hand holding three entries over two sequences; and a file whose extension no analyzer claims. Both index files travel as base64. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 32504621626, and byte for byte what this laptop produced."
+          "why": "Twenty-four runs: the .bai of a BAM over three contigs, one of which holds no read at all, with reads far enough apart to leave holes in the linear index and two unmapped reads at the end; a .crai written by hand holding three entries over two sequences; a file whose extension no analyzer claims; a CRAM of containers of one contig, of two and of unmapped reads, whole and with --count-limit 2 and 0; and that CRAM cut before a block, in a checksum, in a block's content and in the file header, with one bit changed, a text file named .cram and an absent one; and eleven files no writer makes, that CRAM's first slice alone with one thing changed. Every file but the cuts travels as base64. The .bai and .crai rows are from a real x86-64 runner, the golden-pending artefact of run 32504621626; the CRAM rows were made under amd64 emulation, and are compared here with what a real x86-64 runner computes."
         }
       ]
     },
@@ -5687,7 +5687,7 @@
       "tools": [
         "FuncotatorDataSourceDownloader"
       ],
-      "why": "THE DESTINATION WITH NO -O IS THE WORKING DIRECTORY, not the source's directory: getOutputLocation falls back to dataSourcesPath.getFileName(), a RELATIVE path, so the copy lands wherever the process happens to be running. THE COPIER DOES NOT CREATE THE DIRECTORY IT IS POINTED AT, so a destination whose parent is missing is a refusal rather than a mkdir. THE CHECKSUM FILE IS CLEANED BEFORE COMPARISON: trimmed, lower-cased, then truncated at the first SPACE and then at the first TAB, in that order and on the already truncated string. ONLY THE FIRST LINE IS READ, and a file with no lines is a UserException naming the path as a URI. THE COMPUTED CHECKSUM IS UPPER-CASE HEX and the comparison lower-cases both sides, but the failure message prints them AS THEY ARE, so it reads as an upper-case sum against a lower-case one. A MISMATCH LEAVES THE FILE ON DISK, because validation happens after the copy rather than during it. THE COPY REFUSES AN EXISTING DESTINATION unless --overwrite-output-file, and that refusal is a CouldNotCreateOutputFile from the copier rather than from the tool. --extract-after-download UNPACKS INTO THE DESTINATION'S PARENT. THE TWO TESTING ARGUMENTS ARE ALL-OR-NOTHING, and the onStartup checks run in a fixed order, so the sha256 path alone is reported as a missing data source rather than as a missing pair. AND THE BUCKET PATHS ARE BUILT FROM A VERSION STRING THAT ENCODES THE REFERENCE, the same major, minor and date with 38 or 19 in the middle.",
+      "why": "THE DESTINATION WITH NO -O IS THE WORKING DIRECTORY, not the source's directory: getOutputLocation falls back to dataSourcesPath.getFileName(), a RELATIVE path, so the copy lands wherever the process happens to be running. THE COPIER DOES NOT CREATE THE DIRECTORY IT IS POINTED AT, so a destination whose parent is missing is a refusal rather than a mkdir. THE CHECKSUM FILE IS CLEANED BEFORE COMPARISON: trimmed, lower-cased, then truncated at the first SPACE and then at the first TAB, in that order and on the already truncated string. ONLY THE FIRST LINE IS READ, and a file with no lines is a UserException naming the path as a URI. THE COMPUTED CHECKSUM IS UPPER-CASE HEX and the comparison lower-cases both sides, but the failure message prints them AS THEY ARE, so it reads as an upper-case sum against a lower-case one. A MISMATCH LEAVES THE FILE ON DISK, because validation happens after the copy rather than during it. THE COPY REFUSES AN EXISTING DESTINATION unless --overwrite-output-file, and that refusal is a CouldNotCreateOutputFile from the copier rather than from the tool. --extract-after-download UNPACKS INTO THE DESTINATION'S PARENT. A NAME TOO LONG FOR ITS HEADER is read whole, from a GNU entry as from a pax one, and A LINK IS MADE. THE TWO TESTING ARGUMENTS ARE ALL-OR-NOTHING, and the onStartup checks run in a fixed order, so the sha256 path alone is reported as a missing data source rather than as a missing pair. AND THE BUCKET PATHS ARE BUILT FROM A VERSION STRING THAT ENCODES THE REFERENCE, the same major, minor and date with 38 or 19 in the middle.",
       "compare": {
         "mode": "lines"
       },
@@ -5695,7 +5695,7 @@
         {
           "dump": "FuncotatorDataSourceDownloaderDump",
           "golden": "crates/gatk-tools/tests/data/funcotator_data_source_downloader.txt.gz",
-          "why": "Eighteen runs against a hand-written one-entry tar.gz and six spellings of its sha256, through the tool's own testing override so the bucket is never reached: an explicit destination, a missing one, the default one, four checksum spellings that all have to match, a wrong checksum, an empty checksum file, an existing destination with and without --overwrite-output-file, extraction, and six argument refusals. The four bucket paths and the constants they are built from are reported beside the runs. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 32959158621, and byte for byte what this laptop produced."
+          "why": "Nineteen runs, through the tool's own testing override so the bucket is never reached. Eighteen take a hand-written one-entry tar.gz and six spellings of its sha256: an explicit destination, a missing one, the default one, four checksum spellings that all have to match, a wrong checksum, an empty checksum file, an existing destination with and without --overwrite-output-file, extraction, and six argument refusals. One unpacks an archive with two long names and a link, whose tree crates/gatk-cli/tests/funcotator_data_source_downloader_end_to_end.rs replays. The four bucket paths and the constants they are built from are reported beside the runs. From the pinned container on a real x86-64 runner, the golden-pending artefact of run 32959158621, but the archive's rows, made under amd64 emulation and compared here with what a real x86-64 runner computes."
         }
       ]
     },
@@ -8567,7 +8567,7 @@
       "tools": [
         "GenomicsDBImport"
       ],
-      "why": "The importer is native, but what it writes turned out to be deterministic: of two runs of the reference, only the names of the fragments and row-bounds files (UUID, thread id, wall clock) and the Date of the command line in vcfheader.vcf differ, and those are masked. The port composes htsjdk's BCF2 encoding, GenomicsDB's VCF2Binary and LoaderArrayWriter and TileDB's tile writer rather than linking them; the fragments go through C zlib because the workspace's flate2 is not byte-identical to it. What the suite cannot reach is refused by the port in its own words, and the end-to-end test checks those as well: an update of an existing workspace, the bypass of the feature reader, the contig merge, consolidation over several batches, and inputs whose values the native loader fails on.",
+      "why": "The importer is native, but what it writes turned out to be deterministic: of two runs of the reference, only the names of the fragments and row-bounds files (UUID, thread id, wall clock) and the Date of the command line in vcfheader.vcf differ, and those are masked. The port composes htsjdk's BCF2 encoding, GenomicsDB's VCF2Binary and LoaderArrayWriter and TileDB's tile writer rather than linking them; the fragments go through zlib-rs, whose deflate streams are not C zlib's, so the tiles are compared as what they inflate to (decision 0056), with the book-keeping's offsets into them renumbered by stream. What the suite cannot reach is refused by the port in its own words, and the end-to-end test checks those as well: an update of an existing workspace, the bypass of the feature reader, the contig merge, consolidation over several batches, and inputs whose values the native loader fails on.",
       "compare": {
         "mode": "lines"
       },
@@ -8801,7 +8801,7 @@
         "GermlineCNVCaller",
         "PostprocessGermlineCNVCalls"
       ],
-      "image": "broadinstitute/gatk:4.7.0.0",
+      "image": "broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891",
       "command": "bash /harness/gcnv_dump.sh",
       "why": "A MEASUREMENT, NOT A PORT TARGET YET (docs/gcnv-reproducible-oracle.md). Under GATK's own flags pytensor compiles its C with the host's -march and -mfma, MKL picks kernels per CPU and glibc's libm takes FMA variants, and on one emulated AVX2 CPU those choices move 80 of the 132 files. gcnv_frozen_env.sh pins them: baseline x86-64 with -ffp-contract=off for pytensor, Ubuntu's reference BLAS preloaded over MKL, numpy's baseline loops, glibc's libm without FMA or AVX2. The dump is one sha256 per output file; the comment lines name the CPU. The golden is only worth something once runners of different CPU families have produced the same lines. It also carries PostprocessGermlineCNVCalls on every sample (post-s<i>/, plain VCFs) and the shards' bytes (`input` lines), which crates/gatk-cli/tests/gcnv_postprocess_end_to_end.rs replays through the native segmenter and the CLI's Java (docs/gcnv-postprocess.md). Its ploidy/ files are what crates/gatk-cli/tests/gcnv_ploidy_end_to_end.rs compares the native DetermineGermlineContigPloidy with, fed what the CLI hands the script, from the same fixture (docs/gcnv-ploidy.md).",
       "compare": {
@@ -8853,7 +8853,7 @@
         "TrainVariantAnnotationsModel",
         "ScoreVariantAnnotations"
       ],
-      "image": "broadinstitute/gatk:4.7.0.0",
+      "image": "broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891",
       "command": "bash /harness/vets_dump.sh",
       "why": "The pinned image has no python, so the only image in which the reference gets past its interpreter is the publisher's own. EVERY NUMBER HERE IS scikit-learn 1.3.2's AND numpy 1.26.2's: an MT19937, a tree builder over float32 with a seeded per-tree generator, and a pow and a log that are glibc's on a CPU without AVX-512. A CPU WITH AVX-512 TAKES NUMPY'S OTHER LOOPS, so the dump sets NPY_DISABLE_CPU_FEATURES to the AVX-512 family and the reference computes on any runner what it computes on an AVX2 CPU; the dump's comment line shows which features numpy kept. THE SCORER IS COMPARED WITHOUT ITS FRAMES AND ITS NAME, because the lambda's code object names the temporary file the script ran from and that is random in every run; the rest of the pickle is a function of the fit. THE SCORES JAVA WRITES HOLD THE TIME, so their doubles are what is compared.",
       "compare": {
@@ -8964,6 +8964,36 @@
         "-XX:-OmitStackTraceInFastThrow"
       ],
       "$java_props_why": "The defaults, and the module openings Spark 3.5 needs under Java 17 for the Spark tools' cases, as spark-walkers gives them."
+    },
+    {
+      "id": "gcnv-ploidy-paths",
+      "status": "oracle-backed",
+      "title": "DetermineGermlineContigPloidy where gcnv-frozen does not reach: ADVI stopped by the ELBO tracker, case mode, 24 contigs, GATK's defaults, and both sides of every bound gcnvkernel asserts",
+      "harness": "tools/python-tools",
+      "tools": [
+        "DetermineGermlineContigPloidy"
+      ],
+      "image": "broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891",
+      "command": "bash /harness/ploidy_paths.sh",
+      "why": "Under gcnv_frozen_env.sh, like gcnv-frozen. The Java checks none of the inference arguments (HybridADVIArgumentCollection.validate says so): the bounds are HybridInferenceParameters._assert_params', and those of the inputs are spread over gcnvkernel. An edge line is a run at one of them (make_ploidy_edges.py), with GATK's exit status and, when it ended well, a digest of its files. crates/gatk-cli/tests/gcnv_ploidy_end_to_end.rs replays every line (docs/gcnv-ploidy.md).",
+      "compare": {
+        "mode": "lines"
+      },
+      "expect_rows": 215,
+      "expect_contains": [
+        "file\ta/p-model/mu_psi_j_log__.tsv\t",
+        "file\tb/q-calls/SAMPLE_1/contig_ploidy.tsv\t",
+        "file\td/p-calls/SAMPLE_5/contig_ploidy.tsv\t",
+        "edge\tnum-thermal-advi-iters=150\t0\t",
+        "edge\tnum-thermal-advi-iters=151\t3\t-\t"
+      ],
+      "cases": [
+        {
+          "dump": "GcnvPloidyPathsDump",
+          "golden": "crates/gatk-tools/tests/data/gcnv_ploidy_paths.txt.gz",
+          "why": "Made under amd64 emulation, and compared here with what a real x86-64 runner computes."
+        }
+      ]
     }
   ],
   "probes": []

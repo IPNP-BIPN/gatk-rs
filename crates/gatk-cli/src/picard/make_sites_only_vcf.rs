@@ -3,8 +3,10 @@
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::Thrown;
 
-use super::{assert_readable, assert_writable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream};
-use crate::runners::{argument, arguments, flag};
+use super::{
+    absolute, assert_readable, assert_writable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream,
+};
+use crate::runners::{argument, arguments, flag, unread_vcf};
 use crate::vcf_stream::{Body, Records};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -19,7 +21,10 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     }
     let text = vcf_text(&input)?;
     let written = gatk_tools::make_sites_only_vcf::make_sites_only(&text, &samples, create_index)
-        .map_err(|error| thrown(error.java_class(), error.message()))?;
+        .map_err(|error| match htsjdk_vcf::reader::read_vcf(&text) {
+        Err(failure) => unread_vcf(&format!("file://{}", absolute(&input)), &text, failure),
+        Ok(_) => thrown(error.java_class(), error.message()),
+    })?;
     write_vcf(parser, &output, &written, create_index)?;
     Ok(0)
 }
@@ -48,7 +53,11 @@ fn streamed(
     let mut header = file.header.clone();
     header.samples = wanted.clone();
     let mut out = VcfStream::create(parser, output, &header, create_index, None)?;
-    for record in Records::new(Body::Stream(lines), &file, header_lines) {
+    let mut records = Records::new(Body::Stream(lines), &file, header_lines);
+    if wanted.is_empty() {
+        records = records.sites();
+    }
+    for record in records {
         let mut record = record.ok()?;
         record
             .genotypes

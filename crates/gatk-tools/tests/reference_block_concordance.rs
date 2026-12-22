@@ -18,8 +18,8 @@
 //! `concordance-walker`; this suite drives it and compares what the tool builds on top.
 
 use gatk_corpus as corpus;
-use gatk_engine::concordance_walker::{concordance, ConcordanceRecord};
-use gatk_tools::reference_block_concordance::{accumulate, write_histogram, Block, MultiSample};
+use gatk_engine::concordance_walker::concordance_stream;
+use gatk_tools::reference_block_concordance::{write_histogram, Block, Histograms, MultiSample};
 
 fn golden() -> String {
     corpus::read_golden(
@@ -86,11 +86,14 @@ fn blocks(gvcf: &str) -> Vec<Block> {
             continue;
         }
         found.push(Block {
-            contig: columns[0].to_string(),
+            contig: columns[0].into(),
             start,
             end,
             gq,
             is_hom_ref,
+            // The tool's filters read the genotype alone, so nothing here is ever "filtered" as
+            // far as the walker is concerned.
+            filtered: false,
             genotypes,
             rendered: String::new(),
         });
@@ -98,35 +101,19 @@ fn blocks(gvcf: &str) -> Vec<Block> {
     found
 }
 
-/// The blocks as the walker reads them, which needs only three fields.
-struct Step(Block);
-
-impl ConcordanceRecord for Step {
-    fn contig(&self) -> &str {
-        &self.0.contig
-    }
-    fn start(&self) -> i32 {
-        self.0.start
-    }
-    fn is_filtered(&self) -> bool {
-        // The tool's filters read the genotype alone, so nothing here is ever "filtered" as far
-        // as the walker is concerned.
-        false
-    }
-}
-
 fn run(text: &str, label: &str) -> (String, String, String) {
     let truth = blocks(&value(text, "truth", label));
     let eval = blocks(&value(text, "eval", label));
-    let truth_steps: Vec<Step> = truth.iter().cloned().map(Step).collect();
-    let eval_steps: Vec<Step> = eval.iter().cloned().map(Step).collect();
+    let mut histograms = Histograms::default();
     // `areVariantsAtSameLocusConcordant` is `true` for this tool.
-    let steps = concordance(&truth_steps, &eval_steps, &["chr1".to_string()], |_, _| {
-        true
-    });
-    let pairs: Vec<(Option<usize>, Option<usize>)> =
-        steps.iter().map(|step| (step.truth, step.eval)).collect();
-    let histograms = accumulate(&truth, &eval, &pairs).expect("a run the tool allows");
+    concordance_stream(
+        truth.into_iter().map(Ok::<_, MultiSample>),
+        eval.into_iter().map(Ok),
+        &["chr1".to_string()],
+        |_, _| true,
+        |truth, eval, _| histograms.apply(truth, eval),
+    )
+    .expect("a run the tool allows");
     // The two headers the engine writes, which the golden masks.
     let headers = vec!["MASKED".to_string(), "MASKED".to_string()];
     (
@@ -242,6 +229,6 @@ fn a_multi_sample_record_is_refused_after_the_filter() {
     assert_eq!(parsed.len(), 1);
     assert!(parsed[0].is_hom_ref);
     assert_eq!(parsed[0].genotypes, 2);
-    let steps = vec![(Some(0usize), Some(0usize))];
-    assert!(accumulate(&parsed, &parsed, &steps).is_err());
+    let block = parsed.into_iter().next();
+    assert!(Histograms::default().apply(block.clone(), block).is_err());
 }

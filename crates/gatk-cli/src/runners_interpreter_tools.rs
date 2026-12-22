@@ -33,11 +33,11 @@
 //! reference's answer on such a machine. What the script does not get is the temporary name of
 //! its own file, so the pickle holds zeros where the reference's holds a random number.
 //!
-//! The gCNV tools hand gcnvkernel GATK's own five scripts (`src/python/`, verbatim), as the
-//! reference does: `runners_gcnv.rs` is `DetermineGermlineContigPloidy`'s and `GermlineCNVCaller`'s
-//! Java, `runners_postprocess_gcnv.rs` `PostprocessGermlineCNVCalls`'. The native ports of the
-//! ploidy model and of the segmenter (`gatk_tools::gcnv_ploidy`, `gcnv_segments`) stay a library,
-//! checked against the frozen reference (docs/python-tools.md).
+//! `runners_gcnv.rs` is `DetermineGermlineContigPloidy`'s and `GermlineCNVCaller`'s Java,
+//! `runners_postprocess_gcnv.rs` `PostprocessGermlineCNVCalls`'. `DetermineGermlineContigPloidy`
+//! runs its scripts natively (`gatk_tools::gcnv_ploidy`, docs/gcnv-native.md); the other two hand
+//! gcnvkernel GATK's own scripts (`src/python/`, verbatim), as the reference does, and the
+//! segmenter's native port (`gatk_tools::gcnv_segments`) stays a library for now.
 use super::extract_variant_annotations_runner::{
     labelled_walker_start, matrix, metadata, reduced, validate_output_files, LabelledStart,
 };
@@ -862,9 +862,9 @@ pub fn plot_modeled_segments(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// `DetermineGermlineContigPloidy`: `onStartup`'s import, then `doWork`.
+/// `DetermineGermlineContigPloidy`: `doWork`. The ploidy model is native, so `onStartup`'s import
+/// of gcnvkernel has nothing to check (docs/gcnv-native.md).
 pub fn determine_germline_contig_ploidy(parser: &Parser) -> Outcome {
-    check_python_packages(&["gcnvkernel"])?;
     gcnv::ploidy(parser)
 }
 
@@ -1614,11 +1614,7 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     } = variant_walker_startup(parser, "ScoreVariantAnnotations")?;
     let keep = crate::runners::variant_output_filter(parser, intervals.as_deref())?;
     let prefix = require(parser, "output");
-    let mut file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(failure.error.message()),
-    })?;
+    let mut file = parsed_vcf(&input, &text)?;
     // The records are not held while the resources load: each pass reads them again from the
     // text, which this read has already refused if it is malformed.
     let records_read = std::mem::take(&mut file.records).len();

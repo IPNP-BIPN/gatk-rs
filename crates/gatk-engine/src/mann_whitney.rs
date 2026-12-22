@@ -127,15 +127,7 @@ struct Rank {
 /// by the band size; the true average is an integer or half-integer, so the division is exact.
 /// `#[allow(clippy::if_same_then_else)]` silences the lint that flags the two equal branches.
 #[allow(clippy::if_same_then_else)]
-fn calculate_rank(series1: &[f64], series2: &[f64]) -> (Vec<Rank>, Vec<usize>) {
-    let mut a = series1.to_vec();
-    let mut b = series2.to_vec();
-    // `Arrays.sort(double[])`: -0.0 before 0.0, NaN last.
-    // `|x, y| ...` is a closure, Java's lambda. `total_cmp` agrees with `Arrays.sort` on every
-    // input except a NaN with its sign bit set, which it orders first where Java puts all NaN last.
-    a.sort_by(|x, y| x.total_cmp(y));
-    b.sort_by(|x, y| x.total_cmp(y));
-
+fn calculate_rank(a: &[f64], b: &[f64]) -> (Vec<Rank>, Vec<usize>) {
     let mut ranks: Vec<Rank> = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0usize, 0usize);
     // Java's write index `r` is `ranks.len()`: each `push` appends one element.
@@ -206,6 +198,14 @@ fn calculate_rank(series1: &[f64], series2: &[f64]) -> (Vec<Rank>, Vec<usize>) {
     (ranks, num_of_ties)
 }
 
+/// `Arrays.sort(double[])` on a copy: -0.0 before 0.0, NaN last. `total_cmp` agrees with it on every
+/// input except a NaN with its sign bit set, which it orders first where Java puts all NaN last.
+fn sorted(series: &[f64]) -> Vec<f64> {
+    let mut sorted = series.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted
+}
+
 /// `transformTies`: the tie term of sigma, and zero when *everything* is tied.
 ///
 /// ```java
@@ -246,13 +246,12 @@ fn transform_ties(num_of_ranks: usize, num_of_ties: &[usize]) -> f64 {
 /// can round, and a port that summed in double could then report a different U and Z. No golden row
 /// reaches that size: the largest fixture in `tests/data/mann_whitney.txt.gz`,
 /// `large-interleaved`, has 1,200.
-fn u1_and_u2(series1: &[f64], series2: &[f64]) -> (f64, f64, f64) {
-    let (ranks, num_of_ties) = calculate_rank(series1, series2);
-    let ties_for_sigma = transform_ties(ranks.len(), &num_of_ties);
+fn u1_and_u2(ranks: &[Rank], num_of_ties: &[usize], n1: usize, n2: usize) -> (f64, f64, f64) {
+    let ties_for_sigma = transform_ties(ranks.len(), num_of_ties);
 
     // Single precision, as in the reference.
     let (mut r1, mut r2) = (0.0f32, 0.0f32);
-    for rank in &ranks {
+    for rank in ranks {
         if rank.series == 1 {
             r1 += rank.rank;
         } else {
@@ -260,8 +259,8 @@ fn u1_and_u2(series1: &[f64], series2: &[f64]) -> (f64, f64, f64) {
         }
     }
 
-    let n1 = series1.len() as f64;
-    let n2 = series2.len() as f64;
+    let n1 = n1 as f64;
+    let n2 = n2 as f64;
     let u1 = r1 as f64 - ((n1 * (n1 + 1.0)) / 2.0);
     let u2 = r2 as f64 - ((n2 * (n2 + 1.0)) / 2.0);
     (u1, u2, ties_for_sigma)
@@ -333,108 +332,70 @@ pub fn median(sorted: &[f64]) -> f64 {
     }
 }
 
-/// Every distinct permutation of a multiset of labels, in the order the reference's
-/// next-permutation walk produces them.
-///
-/// The reference collects them into a `HashSet<List<Integer>>` first, which changes nothing here:
-/// the walk already yields each permutation once, and the histogram they feed does not care about
-/// order.
-///
-/// The walk is `calculatePermutations`, the lexicographic next-permutation algorithm: find the
-/// last `k` with `current[k] < current[k + 1]`, the last `l > k` with `current[k] < current[l]`,
-/// swap them, reverse the tail. Started from the sorted labels it reaches every distinct
-/// arrangement once.
-/// The reference's static `PERMUTATIONS` cache is dropped; it only avoids recomputing the set.
-fn permutations(labels: &[u8]) -> Vec<Vec<u8>> {
-    let mut current = labels.to_vec();
-    let mut out = vec![current.clone()];
-    loop {
-        let mut k = None;
-        // `i` from `len - 2` down to 0, Java's `for (int i = temp.length - 2; i >= 0; i--)`.
-        // `saturating_sub` stops at 0 instead of wrapping the unsigned `usize`, so a list of
-        // fewer than two labels runs no iterations.
-        for i in (0..current.len().saturating_sub(1)).rev() {
-            if current[i] < current[i + 1] {
-                k = Some(i);
-                break;
-            }
-        }
-        let Some(k) = k else { break };
-        // Java starts `l` at -1. Since `current[k] < current[k + 1]`, the search below always
-        // finds an `l`, so the starting value is never used.
-        let mut l = k + 1;
-        for i in (k + 1..current.len()).rev() {
-            if current[k] < current[i] {
-                l = i;
-                break;
-            }
-        }
-        current.swap(k, l);
-        // `current[k + 1..]` is the tail from `k + 1`, reversed in place: Java's swap loop.
-        current[k + 1..].reverse();
-        out.push(current.clone());
-    }
-    out
-}
-
 /// `permutationTest`: the exact test, used when both series are shorter than ten.
 ///
-/// The reference's `Histogram<Long>` (htsjdk) is a `TreeMap` from twice U to a count, read in key
-/// order; here it is a list of `(key, count)` pairs in first-seen order. Every count and every
-/// partial sum is a multiple of one half far below 2^53 (at most C(18, 9) = 48,620
-/// permutations), so the order of the additions cannot change the result.
-fn permutation_test(series1: &[f64], series2: &[f64], test_stat_u: f64) -> f64 {
-    let n1 = series1.len();
-    let n2 = series2.len();
-    let (ranks, _) = calculate_rank(series1, series2);
-
-    // The first permutation is `n1` zeroes then `n2` ones, which is the smallest arrangement, so
-    // the walk enumerates all of them.
-    let mut labels = vec![0u8; n1 + n2];
-    for label in labels.iter_mut().skip(n1) {
-        *label = 1;
-    }
-
-    // A histogram of **twice** U, because U is integer or half-integer.
-    let mut histogram: Vec<(i64, f64)> = Vec::new();
-    for permutation in permutations(&labels) {
-        let mut sum = 0.0f64;
-        for (index, group) in permutation.iter().enumerate() {
-            if *group == 0 {
-                // `MathUtils.sum` over the ranks assigned to group one, in permutation order.
-                sum += ranks[index].rank as f64;
+/// `permutationTest`: the exact p-value of `U` for small samples.
+///
+/// ```java
+/// for (List<Integer> currPerm : allPermutations) {
+///     // newSeries1 takes ranks[i].rank wherever currPerm.get(i) is 0
+///     double newU = MathUtils.sum(newSeries1) - ((n1 * (n1 + 1)) / 2.0);
+///     histo.increment(FastMath.round(2 * newU));
+/// }
+/// double sumOfAllSmallerBins = histo.get(FastMath.round(2 * testStatU)).getValue() / 2.0;
+/// for (final Histogram.Bin<Long> bin : histo.values()) {
+///     if (bin.getId() < FastMath.round(2 * testStatU)) sumOfAllSmallerBins += bin.getValue();
+/// }
+/// return sumOfAllSmallerBins / histo.getCount();
+/// ```
+///
+/// The reference walks every way to give `n1` of the ranks to series 1 (up to C(18, 9) = 48,620
+/// lists, kept in a static cache) and counts them in a `Histogram` of twice the U each gives.
+/// Those counts are the numbers of `n1`-element subsets of the ranks with each rank sum, so they
+/// are built one rank at a time here: `ways[k][s]` is how many `k`-subsets of the ranks seen so
+/// far have a doubled sum of `s`. Every count and every partial sum is a multiple of one half far
+/// below 2^53, so the p-value has the same bits.
+fn permutation_test(ranks: &[Rank], n1: usize, test_stat_u: f64) -> f64 {
+    // Ranks are integers or half-integers, so twice a rank is exact, and so is U. A tie band of
+    // three or more has the mean of consecutive integers, which is one or the other too.
+    let doubled = |rank: &Rank| (2.0 * rank.rank) as usize;
+    let width = ranks.iter().map(doubled).sum::<usize>() + 1;
+    let mut ways = vec![0u32; (n1 + 1) * width];
+    ways[0] = 1;
+    for rank in ranks {
+        let rank = doubled(rank);
+        // A subset of `k` ranks either leaves this one out (its count is already there) or is a
+        // subset of `k - 1` earlier ranks and this one. Downwards, so that a rank is taken once:
+        // `ways[k - 1]` still speaks of the earlier ranks alone when `ways[k]` reads it.
+        for k in (1..=n1).rev() {
+            let (fewer, these) = ways[(k - 1) * width..(k + 1) * width].split_at_mut(width);
+            for (slot, &count) in these[rank..].iter_mut().zip(fewer.iter()) {
+                *slot += count;
             }
         }
-        let new_u = sum - ((n1 * (n1 + 1)) as f64 / 2.0);
-        let key = jmath::fast_math::round(2.0 * new_u);
-        // `find` returns an `Option` holding a writable reference to the matching bin, if any:
-        // increment it, or add the bin. Java's `histo.increment(FastMath.round(2 * newU))`.
-        match histogram.iter_mut().find(|(id, _)| *id == key) {
-            Some((_, value)) => *value += 1.0,
-            None => histogram.push((key, 1.0)),
-        }
     }
+    let histogram = &ways[n1 * width..];
 
-    let observed = jmath::fast_math::round(2.0 * test_stat_u);
+    // The bins are doubled rank sums, the reference's are doubled Us. The two differ by the
+    // constant in `newU = sum - n1 * (n1 + 1) / 2`, added back here instead of taken off each bin.
+    let observed = jmath::fast_math::round(2.0 * test_stat_u) + (n1 * (n1 + 1)) as i64;
     // Half of the observed bin, plus everything more extreme. `histo.get(key)` would raise a
     // NullPointerException for a key the histogram does not hold. For `FirstDominates`, the only
     // side any caller asks for, the observed statistic is one of the permutations, so the bin is
     // there; for another side that argument does not hold, and where Java would raise, this
     // returns NaN.
-    let mut sum_of_all_smaller_bins = histogram
-        .iter()
-        .find(|(id, _)| *id == observed)
-        .map(|(_, value)| value / 2.0)
-        .unwrap_or(f64::NAN);
+    let bin = usize::try_from(observed)
+        .ok()
+        .and_then(|key| Some((key, *histogram.get(key)?)))
+        .filter(|(_, count)| *count > 0);
+    let Some((observed, count)) = bin else {
+        return f64::NAN;
+    };
     // Strictly smaller keys only, the FIRST_DOMINATES direction ("in the FIRST_DOMINATES case
     // the smaller bins", says the reference), whatever side the caller asked for.
-    for (id, value) in &histogram {
-        if *id < observed {
-            sum_of_all_smaller_bins += value;
-        }
-    }
-    let total: f64 = histogram.iter().map(|(_, value)| value).sum();
-    sum_of_all_smaller_bins / total
+    let smaller: u32 = histogram[..observed].iter().sum();
+    let total: u32 = histogram.iter().sum();
+    (f64::from(count) / 2.0 + f64::from(smaller)) / f64::from(total)
 }
 
 /// `MannWhitneyU.test(series1, series2, whichSide)`.
@@ -474,7 +435,10 @@ pub fn test(series1: &[f64], series2: &[f64], which_side: TestType) -> MannWhitn
     }
 
     // The reference's `calculateTwoSidedU` and `calculateOneSidedU` are the `match` below.
-    let (u1, u2, nties) = u1_and_u2(series1, series2);
+    // The arrays `calculateRank` sorts in place, which `median` then reads sorted.
+    let (sorted1, sorted2) = (sorted(series1), sorted(series2));
+    let (ranks, num_of_ties) = calculate_rank(&sorted1, &sorted2);
+    let (u1, u2, nties) = u1_and_u2(&ranks, &num_of_ties, n1, n2);
     let u = match which_side {
         TestType::TwoSided => u1.min(u2),
         TestType::FirstDominates => u1,
@@ -498,7 +462,7 @@ pub fn test(series1: &[f64], series2: &[f64], which_side: TestType) -> MannWhitn
         // Only the one-sided exact test exists; the reference logs a warning for the others and
         // runs it anyway. The warning's guard is `if (whichSide != TestType.FIRST_DOMINATES) {`,
         // so it covers `SecondDominates` too; the log line is not ported.
-        p = permutation_test(series1, series2, u);
+        p = permutation_test(&ranks, n1, u);
         // `None` would be the reference's `OutOfRangeException` for p outside [0, 1]. With
         // `FirstDominates` the permutation p is (half the observed bin + the smaller bins) / all
         // bins: above 0, and below 1 because half the observed bin is left out, so the fallback
@@ -508,12 +472,6 @@ pub fn test(series1: &[f64], series2: &[f64], which_side: TestType) -> MannWhitn
         z = normal.inverse_cumulative_probability(p).unwrap_or(f64::NAN);
     }
 
-    // The reference's `median(series1)` gets arrays that `calculateRank` already sorted in place,
-    // and `median` does not sort, so the copies here are sorted to match.
-    let mut sorted1 = series1.to_vec();
-    let mut sorted2 = series2.to_vec();
-    sorted1.sort_by(|a, b| a.total_cmp(b));
-    sorted2.sort_by(|a, b| a.total_cmp(b));
     MannWhitneyResult {
         u,
         z,
@@ -540,9 +498,55 @@ mod tests {
         assert!((result.p - 0.5).abs() < 1e-12, "p = {}", result.p);
     }
 
+    /// The reference's walk: every list of `n1` zeroes and `n2` ones, its U histogram, and the
+    /// p-value read off it.
+    fn walked(ranks: &[Rank], n1: usize, test_stat_u: f64) -> f64 {
+        let n = ranks.len();
+        let mut histogram = std::collections::BTreeMap::<i64, f64>::new();
+        for mask in 0u32..1 << n {
+            if mask.count_ones() as usize != n1 {
+                continue;
+            }
+            let sum: f64 = (0..n)
+                .filter(|i| mask >> i & 1 == 1)
+                .map(|i| f64::from(ranks[i].rank))
+                .sum();
+            let u = sum - (n1 * (n1 + 1)) as f64 / 2.0;
+            *histogram
+                .entry(jmath::fast_math::round(2.0 * u))
+                .or_default() += 1.0;
+        }
+        let observed = jmath::fast_math::round(2.0 * test_stat_u);
+        let Some(bin) = histogram.get(&observed) else {
+            return f64::NAN;
+        };
+        let smaller: f64 = histogram.range(..observed).map(|(_, count)| count).sum();
+        (bin / 2.0 + smaller) / histogram.values().sum::<f64>()
+    }
+
     #[test]
-    fn the_permutation_walk_produces_every_distinct_arrangement() {
-        let labels = [0u8, 0, 1, 1];
-        assert_eq!(permutations(&labels).len(), 6);
+    fn the_counted_p_value_is_the_one_every_permutation_gives() {
+        // A small generator, so that ties, half ranks and every size below ten are met.
+        let mut state = 1u32;
+        let mut draw = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % below
+        };
+        for n1 in 1..MINIMUM_NORMAL_N {
+            for n2 in 1..MINIMUM_NORMAL_N {
+                let spread = 1 + draw(40);
+                let mut series = |n: usize| -> Vec<f64> {
+                    sorted(&(0..n).map(|_| f64::from(draw(spread))).collect::<Vec<_>>())
+                };
+                let (a, b) = (series(n1), series(n2));
+                let (ranks, ties) = calculate_rank(&a, &b);
+                let (u1, u2, _) = u1_and_u2(&ranks, &ties, n1, n2);
+                for u in [u1, u2] {
+                    let (counted, walked) =
+                        (permutation_test(&ranks, n1, u), walked(&ranks, n1, u));
+                    assert_eq!(counted.to_bits(), walked.to_bits(), "{a:?} {b:?} {u}");
+                }
+            }
+        }
     }
 }

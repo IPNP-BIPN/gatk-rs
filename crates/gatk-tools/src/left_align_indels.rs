@@ -176,14 +176,16 @@ pub fn left_align_indels_to(
         let mut read = record?;
         // `traverse_with_reference`'s windowless context: the read's own span.
         let interval = crate::read_walker::read_interval(&read, source_header);
-        let mut context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
+        let context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
             .unwrap_or_else(|_| gatk_engine::context::ReferenceContext::empty());
-        let bases = context.bases(reference).map_err(|error| match error {
-            gatk_engine::context::ContextError::Reference(
-                gatk_engine::reference::ReferenceError::UnknownContig(contig),
-            ) => ReadsError::ContigNotInDictionary(contig),
-            other => ReadsError::Malformed(format!("{other:?}")),
-        })?;
+        let bases = context
+            .bases_ahead(reference)
+            .map_err(|error| match error {
+                gatk_engine::context::ContextError::Reference(
+                    gatk_engine::reference::ReferenceError::UnknownContig(contig),
+                ) => ReadsError::ContigNotInDictionary(contig),
+                other => ReadsError::Malformed(format!("{other:?}")),
+            })?;
         if let Err(error) = left_align(&mut read, &bases) {
             refusal = Some(error);
             // Only stops the writer; the refusal itself is the one kept above.

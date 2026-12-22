@@ -1,5 +1,8 @@
 # BWA through bwa-mem4, against the JNI GATK runs
 
+**Superseded for alignment by [bwa-mem3.md](bwa-mem3.md)** (2026-12-16). bwa-mem4 still builds the
+index, and still aligns the SV pipeline's contigs, as that page says.
+
 Issue #1390.
 
 **Verdict: adopted, and already landed in #1397.** bwa-mem4 at rev 41b4612 (MIT) replaced

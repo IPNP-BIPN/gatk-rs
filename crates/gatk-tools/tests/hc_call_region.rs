@@ -152,6 +152,7 @@ fn run(reference: &[u8], case: &[&str], reads: &[Vec<&str>]) -> Vec<String> {
         &mut engine,
         Some(CallAnnotator {
             engine: &annotator,
+            resources: &Default::default(),
             random: &mut random,
         }),
     )

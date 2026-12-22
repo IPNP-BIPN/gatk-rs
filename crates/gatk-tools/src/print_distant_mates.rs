@@ -171,8 +171,12 @@ fn sequence_index(header: &SamHeader, name: &str) -> Option<i32> {
 /// The `OA` is built from the read as it stands, before anything is cleared, and the copy is the
 /// thing that changes: the reference returns a copy and leaves its argument alone.
 pub fn do_distant_mate_alterations(read: &BamRecord, header: &SamHeader) -> BamRecord {
-    let mut copy = read.clone();
-    let original = original_alignment_value(read, header);
+    move_to_mate(read.clone(), header)
+}
+
+/// [`do_distant_mate_alterations`] for a caller with no more use for the read.
+fn move_to_mate(mut copy: BamRecord, header: &SamHeader) -> BamRecord {
+    let original = original_alignment_value(&copy, header);
     copy.tags.remove(Tag::new(EDIT_DISTANCE_TAG));
     copy.tags
         .insert(Tag::new(ORIGINAL_ALIGNMENT_TAG), TagValue::Str(original));
@@ -180,8 +184,8 @@ pub fn do_distant_mate_alterations(read: &BamRecord, header: &SamHeader) -> BamR
     copy.tags
         .insert(Tag::new(DISTANT_MATE_TAG), TagValue::Str(String::new()));
     // `setPosition` clears the unmapped flag and `setIsUnmapped` sets it again, in that order.
-    copy.reference_index = read.mate_reference_index;
-    copy.alignment_start = read.mate_alignment_start;
+    copy.reference_index = copy.mate_reference_index;
+    copy.alignment_start = copy.mate_alignment_start;
     copy.flags &= !READ_UNMAPPED;
     // `SAMRecord.NO_ALIGNMENT_CIGAR`.
     copy.cigar = htsjdk_bam::cigar::Cigar::default();
@@ -313,21 +317,64 @@ pub fn print_distant_mates_with(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), ReadsError> {
-    let records = crate::read_walker::traverse(source, &options.intervals, filter)?;
-    let input_header = source.header().clone();
-    let mut altered: Vec<BamRecord> = records
-        .iter()
-        .map(|record| do_distant_mate_alterations(record, &input_header))
-        .collect();
-    altered.sort_by(coordinate::compare);
+    let moved = moved_reads(source, options, filter, &std::env::temp_dir())?;
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
-    crate::sam_output::write_records_with(
+    crate::sam_output::write_stream(
+        Vec::new(),
         &header,
-        &altered,
+        moved,
         options.create_output_bam_index,
         level,
         deflater,
     )
+}
+
+/// [`print_distant_mates_with`] straight to `output`, holding neither the reads nor the BAM.
+#[allow(clippy::too_many_arguments)]
+pub fn print_distant_mates_to(
+    output: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<std::io::Result<crate::sam_output::Written>, ReadsError> {
+    let moved = moved_reads(source, options, filter, tmp_dir)?;
+    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    crate::sam_output::write_bam_file(
+        output,
+        &header,
+        moved,
+        options.create_output_bam_index,
+        level,
+        deflater,
+        md5,
+    )
+}
+
+/// What the sort holds before it spills to `tmp_dir`, as htsjdk's `SortingCollection` does past
+/// `maxRecordsInRam`.
+const SORT_BUDGET: usize = 64 << 20;
+
+/// Every read the traversal reaches, moved onto its mate, in coordinate order.
+fn moved_reads(
+    source: &ReadsDataSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
+) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>>, ReadsError> {
+    let unspilled = |error: std::io::Error| ReadsError::Io(error.to_string());
+    let mut sorter =
+        crate::external_sort::ExternalSorter::new(coordinate::compare, SORT_BUDGET, tmp_dir);
+    for read in crate::read_walker::traverse_iter(source, &options.intervals, false, filter)? {
+        sorter
+            .push(move_to_mate(read?, source.header()))
+            .map_err(unspilled)?;
+    }
+    let sorted = sorter.finish().map_err(unspilled)?;
+    Ok(sorted.map(move |read| read.map_err(unspilled)))
 }
 
 /// The output order of a set of altered records, for a caller that wants the order without the

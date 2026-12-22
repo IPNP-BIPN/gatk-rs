@@ -195,7 +195,8 @@ impl<'a> Element<'a> {
 /// One row of the alt table, as `AltSiteRecord` writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AltSiteRecord {
-    pub context: String,
+    /// Bytes and not a string: a genome has millions of these.
+    pub context: [u8; REFERENCE_CONTEXT_SIZE],
     pub ref_count: i32,
     pub alt_count: i32,
     pub ref_f1r2: i32,
@@ -213,7 +214,7 @@ impl AltSiteRecord {
     pub fn line(&self) -> String {
         format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            self.context,
+            self.context.escape_ascii(),
             self.ref_count,
             self.alt_count,
             self.ref_f1r2,
@@ -229,25 +230,59 @@ impl AltSiteRecord {
 pub struct Collector {
     args: Args,
     samples: Vec<String>,
-    /// Per sample, per context, the counts by depth bin.
-    ref_counts: HashMap<String, HashMap<String, HashMap<i32, i64>>>,
+    /// Per sample, in the order of `samples`, the counts by context and depth bin.
+    ref_counts: Vec<HashMap<([u8; REFERENCE_CONTEXT_SIZE], i32), i64>>,
     /// Per sample, per (context, alt base, orientation), the counts by depth bin.
     alt_counts: HashMap<String, AltCounts>,
     alt_tables: HashMap<String, Vec<AltSiteRecord>>,
+    /// The mapping qualities of the locus at hand.
+    mapping_qualities: Vec<i32>,
+}
+
+/// A place in a run to come back to: the counts there, and how many rows each alt table had.
+#[derive(Debug, Clone)]
+pub struct Mark {
+    counts: Collector,
+    rows: HashMap<String, usize>,
 }
 
 impl Collector {
+    pub fn mark(&mut self) -> Mark {
+        // The tables only grow, so their lengths do for a copy of them.
+        let tables = std::mem::take(&mut self.alt_tables);
+        let mark = Mark {
+            counts: self.clone(),
+            rows: (tables.iter())
+                .map(|(sample, rows)| (sample.clone(), rows.len()))
+                .collect(),
+        };
+        self.alt_tables = tables;
+        mark
+    }
+
+    /// Forgets every locus since `mark`.
+    pub fn undo_to(&mut self, mark: &Mark) {
+        let mut tables = std::mem::take(&mut self.alt_tables);
+        for (sample, rows) in &mut tables {
+            rows.truncate(mark.rows[sample]);
+        }
+        *self = Collector {
+            alt_tables: tables,
+            ..mark.counts.clone()
+        };
+    }
+
     pub fn new(args: Args, samples: &[String]) -> Self {
         let samples = sample_order(samples);
         let mut collector = Collector {
             args,
             samples: samples.clone(),
-            ref_counts: HashMap::new(),
+            ref_counts: vec![HashMap::new(); samples.len()],
             alt_counts: HashMap::new(),
             alt_tables: HashMap::new(),
+            mapping_qualities: Vec::new(),
         };
         for sample in &samples {
-            collector.ref_counts.insert(sample.clone(), HashMap::new());
             collector.alt_counts.insert(sample.clone(), HashMap::new());
             collector.alt_tables.insert(sample.clone(), Vec::new());
         }
@@ -262,10 +297,13 @@ impl Collector {
         let Some(context) = ref_context else {
             return;
         };
-        if context.contains('N') || context.len() != REFERENCE_CONTEXT_SIZE {
+        let Ok(bases) = <[u8; REFERENCE_CONTEXT_SIZE]>::try_from(context.as_bytes()) else {
+            return;
+        };
+        if bases.contains(&b'N') {
             return;
         }
-        let ref_base = context.as_bytes()[REF_CONTEXT_PADDING];
+        let ref_base = bases[REF_CONTEXT_PADDING];
 
         // One sample filters the pileup down to it; any other count splits the pileup by sample,
         // and the split holds only the samples that have a read HERE, in the hash order of that
@@ -285,16 +323,32 @@ impl Collector {
         };
 
         for sample in order {
-            let pileup: Vec<&Element> = elements
-                .iter()
-                .filter(|element| {
-                    element.sample == sample && element.qual as i32 > self.args.min_base_quality
+            let min_base_quality = self.args.min_base_quality;
+            let pileup = || {
+                elements.iter().filter(move |element| {
+                    element.sample == sample && element.qual as i32 > min_base_quality
                 })
-                .collect();
-            let base_counts = base_counts(&pileup);
+            };
+            let mut base_counts = [0; 4];
+            let mut indels = 0;
+            self.mapping_qualities.clear();
+            for element in pileup() {
+                if let Some(index) = base_index(element.base) {
+                    base_counts[index] += 1;
+                }
+                indels += i32::from(
+                    element.deletion || element.after_insertion || element.before_deletion_start,
+                );
+                self.mapping_qualities.push(element.mapping_quality);
+            }
             let depth: i32 = base_counts.iter().sum();
 
-            if !self.is_pileup_good(&pileup, &base_counts, depth) {
+            // `isPileupGood`. The indel threshold is a hundredth of the depth, truncated, so at any
+            // depth below a hundred a single indel element is enough.
+            let good = depth > 0
+                && indels <= depth / 100
+                && median(&mut self.mapping_qualities) >= f64::from(self.args.min_median_map_qual);
+            if !good {
                 // A return, not a continue: every sample after this one is skipped too.
                 return;
             }
@@ -306,15 +360,9 @@ impl Collector {
 
             if reference_site {
                 let capped = depth.min(self.args.max_depth);
-                let by_context = self.ref_counts.get_mut(sample).expect("a known sample");
-                // A context is a key once: only its first site pays for the string.
-                if !by_context.contains_key(context) {
-                    by_context.insert(context.to_string(), HashMap::new());
-                }
-                *by_context
-                    .get_mut(context)
-                    .expect("just inserted")
-                    .entry(capped)
+                let known = self.samples.iter().position(|known| known == sample);
+                *self.ref_counts[known.expect("a known sample")]
+                    .entry((bases, capped))
                     .or_insert(0) += 1;
                 return;
             }
@@ -322,8 +370,8 @@ impl Collector {
             let alt_base = BASES[alt_index];
             let ref_count = base_counts[base_index(ref_base).expect("a reference base")];
             let alt_count = base_counts[alt_index];
-            let ref_f1r2 = count_f1r2(&pileup, ref_base);
-            let alt_f1r2 = count_f1r2(&pileup, alt_base);
+            let ref_f1r2 = count_f1r2(pileup(), ref_base);
+            let alt_f1r2 = count_f1r2(pileup(), alt_base);
 
             if alt_count == 1 {
                 let orientation = if alt_f1r2 == 1 {
@@ -347,7 +395,7 @@ impl Collector {
                 .get_mut(sample)
                 .expect("a known sample")
                 .push(AltSiteRecord {
-                    context: context.to_string(),
+                    context: context.as_bytes().try_into().expect("three bases"),
                     ref_count,
                     alt_count,
                     ref_f1r2,
@@ -355,29 +403,6 @@ impl Collector {
                     alt: alt_base,
                 });
         }
-    }
-
-    /// `isPileupGood`, over the already quality-filtered pileup.
-    fn is_pileup_good(&self, pileup: &[&Element], base_counts: &[i32; 4], depth: i32) -> bool {
-        let mapping_qualities: Vec<f64> = pileup
-            .iter()
-            .map(|element| element.mapping_quality as f64)
-            .collect();
-        // A hundredth of the depth, truncated, so at any depth below a hundred a single indel
-        // element is enough.
-        let indel_threshold = depth / 100;
-        let indels = pileup
-            .iter()
-            .filter(|element| {
-                element.deletion || element.after_insertion || element.before_deletion_start
-            })
-            .count() as i32;
-        let mut is_indel = indels > indel_threshold;
-        is_indel = is_indel || (depth == 0 && !pileup.is_empty());
-        let _ = base_counts;
-        depth > 0
-            && !is_indel
-            && jmath::percentile::median(&mapping_qualities) >= self.args.min_median_map_qual as f64
     }
 
     /// The files `closeAndArchiveFiles` puts in the archive, by name, for every sample: the alt
@@ -425,14 +450,16 @@ impl Collector {
 
     /// The reference histograms, in the order the reference walks its map.
     pub fn ref_histograms(&self, sample: &str) -> Vec<Histogram> {
-        let counts = self.ref_counts.get(sample);
+        let known = self.samples.iter().position(|known| known == sample);
         ref_context_order()
             .into_iter()
             .map(|context| {
-                let bins = counts
-                    .and_then(|per_context| per_context.get(&context))
-                    .cloned()
-                    .unwrap_or_default();
+                let bins = known
+                    .iter()
+                    .flat_map(|sample| &self.ref_counts[*sample])
+                    .filter(|((bases, _), _)| bases == context.as_bytes())
+                    .map(|((_, depth), count)| (*depth, *count))
+                    .collect();
                 histogram(&context, &bins, self.args.max_depth)
             })
             .collect()
@@ -477,15 +504,16 @@ fn histogram(label: &str, counts: &HashMap<i32, i64>, max_depth: i32) -> Histogr
     }
 }
 
-/// `ReadPileup.getBaseCounts`, which counts only the four bases.
-fn base_counts(pileup: &[&Element]) -> [i32; 4] {
-    let mut counts = [0; 4];
-    for element in pileup {
-        if let Some(index) = base_index(element.base) {
-            counts[index] += 1;
-        }
+/// `new Median().evaluate(values)` of one value or more: the middle one, or the mean of the two.
+fn median(values: &mut [i32]) -> f64 {
+    let middle = values.len() / 2;
+    let odd = values.len() % 2 == 1;
+    let (lower, upper, _) = values.select_nth_unstable(middle);
+    let upper = f64::from(*upper);
+    match lower.iter().max() {
+        Some(lower) if !odd => (f64::from(*lower) + upper) / 2.0,
+        _ => upper,
     }
-    counts
 }
 
 /// `BaseUtils.simpleBaseToBaseIndex`, for the upper-case bases this sees.
@@ -505,9 +533,29 @@ fn max_element_index(counts: &[i32; 4]) -> usize {
     best
 }
 
-fn count_f1r2(pileup: &[&Element], base: u8) -> i32 {
+fn count_f1r2<'e>(pileup: impl Iterator<Item = &'e Element<'e>>, base: u8) -> i32 {
     pileup
-        .iter()
         .filter(|element| element.base == base && element.orientation() == ReadOrientation::F1R2)
         .count() as i32
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_median_is_commons_maths() {
+        let mut state = 7u32;
+        for length in 1..40 {
+            for _ in 0..50 {
+                let mut values: Vec<i32> = (0..length)
+                    .map(|_| {
+                        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                        (state >> 16) as i32 % 61
+                    })
+                    .collect();
+                let doubles: Vec<f64> = values.iter().map(|value| f64::from(*value)).collect();
+                let expected = jmath::percentile::median(&doubles);
+                assert_eq!(super::median(&mut values), expected, "{doubles:?}");
+            }
+        }
+    }
 }

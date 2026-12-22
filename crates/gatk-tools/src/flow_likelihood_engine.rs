@@ -416,6 +416,22 @@ impl ReadLikelihoodEngine {
         }
     }
 
+    /// [`Self::compute_read_likelihoods`], keeping the reads it is given where the engine can.
+    pub fn compute_read_likelihoods_owned(
+        &self,
+        haplotypes: &[Haplotype],
+        header: &SamHeader,
+        samples: &[String],
+        reads: Vec<Vec<BamRecord>>,
+    ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, String> {
+        match self {
+            ReadLikelihoodEngine::PairHmm(engine) => engine
+                .compute_read_likelihoods_owned(haplotypes, samples, reads)
+                .map_err(|e| format!("{e:?}")),
+            _ => self.compute_read_likelihoods(haplotypes, header, samples, &reads),
+        }
+    }
+
     /// The engine called with `filterPoorly` off, which the PairHMM does not heed.
     pub fn keeping_poorly_modeled_reads(mut self) -> Self {
         match &mut self {

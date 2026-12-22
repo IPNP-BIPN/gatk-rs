@@ -13,7 +13,7 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::variant_filtration::{
-    filter_records, rendered_filters, rendered_genotype_filter, Arguments, GenotypeFields,
+    filter_records, rendered_filters, rendered_genotype_filter, Arguments, GenotypeFields, Mask,
     MatchExp, Record,
 };
 
@@ -270,13 +270,13 @@ fn every_filter_column_is_the_reference_s() {
     for run in &all {
         let (arguments, site, genotype, label) = setup(run);
         let records = input(&text, label);
-        let mask = if run.starts_with("mask") {
+        let mask: Mask = if run.starts_with("mask") {
             input(&text, "mask")
                 .iter()
                 .map(|record| (record.contig.clone(), record.start, record.stop))
                 .collect()
         } else {
-            Vec::new()
+            Mask::default()
         };
 
         let ours = filter_records(&records, &site, &genotype, &mask, &arguments);
@@ -299,7 +299,7 @@ fn the_ft_column_is_per_record() {
     let text = golden();
     let (arguments, site, genotype, label) = setup("genotype-filter");
     let records = input(&text, label);
-    let ours = filter_records(&records, &site, &genotype, &[], &arguments);
+    let ours = filter_records(&records, &site, &genotype, &Mask::default(), &arguments);
     let expected = written(&text, "genotype-filter");
 
     for (index, filtered) in ours.iter().enumerate() {
@@ -335,7 +335,13 @@ fn an_empty_set_is_pass_or_a_dot() {
     let text = golden();
     for run in ["no-filters", "no-filters-invalidated"] {
         let (arguments, site, genotype, label) = setup(run);
-        let ours = filter_records(&input(&text, label), &site, &genotype, &[], &arguments);
+        let ours = filter_records(
+            &input(&text, label),
+            &site,
+            &genotype,
+            &Mask::default(),
+            &arguments,
+        );
         let expected = written(&text, run);
         for (index, filtered) in ours.iter().enumerate() {
             assert_eq!(rendered_filters(filtered), expected[index][6], "{run}");
