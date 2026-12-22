@@ -336,7 +336,11 @@ fn call_variants_with(
             window: None,
             strict_order: false,
         };
-        let before = (random.clone(), f1r2.clone(), callable_sites);
+        let before = (
+            random.clone(),
+            f1r2.as_mut().map(|f1r2| f1r2.mark()),
+            callable_sites,
+        );
         let mut attempt = &windowed;
         let regions = loop {
             loci.clear();
@@ -423,7 +427,10 @@ fn call_variants_with(
             );
             match walked {
                 Err(gatk_engine::assembly_region_walker::WalkerError::Unsorted) => {
-                    (*random, f1r2, callable_sites) = before.clone();
+                    (*random, callable_sites) = (before.0.clone(), before.2);
+                    if let (Some(f1r2), Some(mark)) = (&mut f1r2, &before.1) {
+                        f1r2.undo_to(mark);
+                    }
                     attempt = &whole;
                 }
                 walked => break walked,
