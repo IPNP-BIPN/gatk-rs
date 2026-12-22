@@ -14,7 +14,7 @@
 //! reverse-strand read around, and drops every other tag. It runs again after the pairing flags are
 //! set, so a read that lost its mate loses the mate flags too.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 use std::io::Read;
 
@@ -470,32 +470,34 @@ fn trim_adapters(record: &mut BamRecord, max_mismatches: i32, min_clip_length: i
 
 /// `SimpleRepeatMaskTransformer`.
 fn mask_simple_repeats(record: &mut BamRecord, thresh_at: i32, thresh_gc: i32, window: usize) {
-    let original = record.read_bases.clone();
-    let mut counts = [0i8; 256];
-    let is_repeat = |counts: &[i8; 256]| {
-        let count = |base: u8| counts[base as usize] as i32;
-        let n = count(b'N') + count(b'n');
-        let at = count(b'A') + count(b'a') + count(b'T') + count(b't') + n;
-        let gc = count(b'G') + count(b'g') + count(b'C') + count(b'c') + n;
-        at >= thresh_at || gc >= thresh_gc
+    // How many bases of the window are A, T or N, and how many G, C or N.
+    let counted = |base: u8| match base.to_ascii_uppercase() {
+        b'A' | b'T' => (1, 0),
+        b'G' | b'C' => (0, 1),
+        b'N' => (1, 1),
+        _ => (0, 0),
     };
+    let original = record.read_bases.clone();
     let mut window_start = 0;
     let mut window_end = window.min(original.len());
+    let (mut at, mut gc) = (0, 0);
     for base in &original[..window_end] {
-        counts[*base as usize] = counts[*base as usize].wrapping_add(1);
+        let entering = counted(*base);
+        (at, gc) = (at + entering.0, gc + entering.1);
     }
     let (mut mask_start, mut mask_end) = (0, 0);
-    if is_repeat(&counts) {
+    if at >= thresh_at || gc >= thresh_gc {
         mask_end = window_end;
     }
     while window_end < original.len() {
-        let leaving = original[window_start] as usize;
-        counts[leaving] = counts[leaving].wrapping_sub(1);
+        let (leaving, entering) = (
+            counted(original[window_start]),
+            counted(original[window_end]),
+        );
+        (at, gc) = (at + entering.0 - leaving.0, gc + entering.1 - leaving.1);
         window_start += 1;
-        let entering = original[window_end] as usize;
-        counts[entering] = counts[entering].wrapping_add(1);
         window_end += 1;
-        if is_repeat(&counts) {
+        if at >= thresh_at || gc >= thresh_gc {
             if window_end == mask_end + 1 {
                 mask_end += 1;
             } else {
@@ -547,7 +549,7 @@ fn save_masked_regions(perfect: &mut Vec<Perfect>, intervals: &mut Vec<(i32, i32
 /// `NoSuchElementException` a window of two or less pops from an empty list.
 fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
     let mut rng: Option<JavaRandom> = None;
-    let q: Vec<i32> = bases
+    let q: Vec<u8> = bases
         .iter()
         .map(|base| match base {
             b'A' | b'a' => 0,
@@ -556,35 +558,39 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
             b'G' | b'g' => 3,
             _ => rng
                 .get_or_insert_with(|| JavaRandom::new(0))
-                .next_int_bound(4),
+                .next_int_bound(4) as u8,
         })
+        .collect();
+    let all: Vec<u8> = q
+        .windows(3)
+        .map(|q| q[0] | (q[1] << 2) | (q[2] << 4))
         .collect();
     let mut intervals = Vec::new();
     let mut perfect: Vec<Perfect> = Vec::new();
     let mut count_suffix = [0i16; 64];
     let mut count_window = [0i16; 64];
     let (mut score_suffix, mut score_window) = (0i32, 0i32);
-    let mut triplets: VecDeque<usize> = VecDeque::new();
+    // The window's triplets are the ones from `first` to the last read.
+    let mut first = 0;
     let mut l = 0i32;
     let length = q.len() as i32;
 
-    let mut wfinish = 2;
-    while wfinish < length {
-        let wstart = (wfinish - window + 1).max(0);
+    for (at, &t) in all.iter().enumerate() {
+        let t = usize::from(t);
+        let wstart = (at as i32 + 2 - window + 1).max(0);
         save_masked_regions(&mut perfect, &mut intervals, wstart);
-        let at = wfinish as usize;
-        let mut t = (q[at - 2] | (q[at - 1] << 2) | (q[at] << 4)) as usize;
-        if triplets.len() as i32 >= window - 2 {
-            let s = triplets.pop_front()?;
+        if (at - first) as i32 >= window - 2 {
+            let s = usize::from(*all[first..at].first()?);
+            first += 1;
             count_window[s] -= 1;
             score_window -= count_window[s] as i32;
-            if l > triplets.len() as i32 {
+            if l > (at - first) as i32 {
                 l -= 1;
                 count_suffix[s] -= 1;
                 score_suffix -= count_suffix[s] as i32;
             }
         }
-        triplets.push_back(t);
+        let triplets = &all[first..=at];
         l += 1;
         score_window += count_window[t] as i32;
         count_window[t] += 1;
@@ -592,7 +598,7 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
         count_suffix[t] += 1;
         if count_suffix[t] as f64 * 10.0 > 2.0 * tscore {
             loop {
-                let s = triplets[triplets.len() - l as usize];
+                let s = usize::from(triplets[triplets.len() - l as usize]);
                 count_suffix[s] -= 1;
                 score_suffix -= count_suffix[s] as i32;
                 l -= 1;
@@ -615,9 +621,16 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
             };
             let mut perf = advance(&mut cursor, &perfect);
             let mut max_score = 0.0f64;
+            // No part of the window scores more than all of it, so one of more triplets than this
+            // is under the threshold. The one more is for the rounding.
+            let most = match tscore > 0.0 {
+                true => (score_window as f64 * 10.0 / tscore) as i32 + 1,
+                false => i32::MAX,
+            };
+            let last = (triplets.len() as i32 - 1).saturating_sub(most).max(0);
             let mut i = triplets.len() as i32 - l - 1;
-            while i >= 0 {
-                t = triplets[i as usize];
+            while i >= last {
+                let t = usize::from(triplets[i as usize]);
                 r += c[t] as i32;
                 c[t] += 1;
                 let new_score = r as f64 / (triplets.len() as i32 - i - 1) as f64;
@@ -649,7 +662,6 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
                 i -= 1;
             }
         }
-        wfinish += 1;
     }
     let mut wstart = (length - window + 1).max(0);
     while !perfect.is_empty() {
@@ -1060,5 +1072,19 @@ mod tests {
         assert_eq!(intervals, [(0, 59)]);
         let plain = b"ACGTTGCAAGGCTTAACCGATCGATGCATCGGATTACGCTAGCTAGGATCCTAGT";
         assert_eq!(run_dust(plain, 64, 20.0).unwrap(), []);
+    }
+
+    /// Reads with a part that scores under the threshold before the one that is masked: what
+    /// bounds the search leaves the intervals the whole search finds.
+    #[test]
+    fn dust_masks_repeats_beside_plain_bases() {
+        let repeats = b"ACACACACACACACACACACACACGTTGCATCGGATTACGCTAGCTAGGATCC";
+        assert_eq!(run_dust(repeats, 64, 20.0).unwrap(), [(0, 23)]);
+        let homopolymers = b"TTTTTTTTTTTTCCATTTTTTTTTAGCATCGACTACGACATCAGCATTTTTTTTTT";
+        assert_eq!(run_dust(homopolymers, 64, 20.0).unwrap(), [(0, 55)]);
+        assert_eq!(
+            run_dust(homopolymers, 20, 20.0).unwrap(),
+            [(0, 23), (46, 55)]
+        );
     }
 }
