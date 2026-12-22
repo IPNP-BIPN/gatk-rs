@@ -140,7 +140,8 @@ fn every_run_matches_the_golden() {
 
 /// A GVCF long enough to be reblocked in pieces gives what one walker makes of all of it, which is
 /// what the run that splits its output still does. Deletions run into the records after them, some
-/// blocks run past a variant, and a contig starts with blocks `--drop-low-quals` drops.
+/// blocks run past a variant, and a contig starts with blocks `--drop-low-quals` drops. A record
+/// that is refused late, pieces before it written, leaves the output and the error of one walker.
 #[test]
 fn a_long_gvcf_is_reblocked_in_pieces_as_in_one() {
     let dir = std::env::temp_dir().join("gatk-cli-reblock-gvcf-pieces");
@@ -221,7 +222,14 @@ fn a_long_gvcf_is_reblocked_in_pieces_as_in_one() {
         }
     }
     assert!(records > 20_000);
+    let refused = {
+        let at = text.len() - text.len() / 10;
+        let line = at + text[at..].find('\n').expect("a line's end") + 1;
+        let kept = text[line..].replacen("<NON_REF>", "<DEL>", 1);
+        format!("{}{kept}", &text[..line])
+    };
     write("in.g.vcf", text);
+    write("refused.g.vcf", refused);
     let body = |text: String| -> Vec<String> {
         let lines = text.lines().filter(|line| !line.starts_with("##"));
         lines.map(str::to_string).collect()
@@ -236,20 +244,34 @@ fn a_long_gvcf_is_reblocked_in_pieces_as_in_one() {
             "drop",
             &["--drop-low-quals", "--rgq-threshold-to-no-call", "10"],
         ),
+        ("refused", &[][..]),
     ] {
+        let input = if case == "refused" {
+            "refused.g.vcf"
+        } else {
+            "in.g.vcf"
+        };
         let run = |output: &str, more: &[&str]| {
-            let (input, reference, output) = (name("in.g.vcf"), name("r.fasta"), name(output));
+            let (input, reference, output) = (name(input), name("r.fasta"), name(output));
             let mut args = vec!["ReblockGVCF", "-V", &input, "-R", &reference, "-O", &output];
             args.extend(extra.iter().chain(more));
             let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
             let outcome = gatk_cli::run(&args);
-            assert_eq!(outcome.status, 0, "{case}: {}", outcome.stderr);
+            let failed = outcome.status != 0;
+            assert_eq!(failed, case == "refused", "{case}: {}", outcome.stderr);
+            let error = outcome
+                .stderr
+                .lines()
+                .find(|line| line.contains("Exception thrown at"));
+            error.map(str::to_string)
         };
-        run(&format!("{case}.vcf"), &[]);
-        run(
+        let error = run(&format!("{case}.vcf"), &[]);
+        let one = run(
             &format!("{case}.one"),
             &["--max-variants-per-shard", "1000000"],
         );
+        assert_eq!(error, one, "{case}");
+        assert_eq!(error.is_some(), case == "refused", "{case}");
         let pieces = std::fs::read_to_string(name(&format!("{case}.vcf"))).expect("the output");
         let whole = (std::fs::read_dir(&dir).expect("the directory").flatten())
             .map(|entry| entry.path())

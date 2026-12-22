@@ -103,7 +103,8 @@ impl<'a> Cuts<'a> {
     }
 
     /// Takes the next record, and gives the piece before it when it begins another: a variant that
-    /// nothing before it reaches and that is likely written, or any record after a long piece.
+    /// nothing before it reaches and that is likely written, or a block after a long piece, whose
+    /// records are then done in turn.
     pub fn take(&mut self, next: VariantContext) -> Option<Vec<VariantContext>> {
         if self.contig != next.contig {
             self.contig.clone_from(&next.contig);
@@ -111,7 +112,7 @@ impl<'a> Cuts<'a> {
         }
         let is_block = is_hom_ref_block(&next);
         let (least, most) = Self::PIECE;
-        let cut = self.piece.len() >= most
+        let cut = (self.piece.len() >= most && is_block)
             || (self.piece.len() >= least
                 && self.entered
                 && self.reached < next.start
@@ -1197,6 +1198,98 @@ mod tests {
         assert_eq!(remap_list(&values, &[0, 2, 3], 0, ""), vec!["", "b", "c"]);
         let alts: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
         assert_eq!(remap_list(&alts, &[0, 2, 3], 1, ""), vec!["b", "c"]);
+    }
+
+    #[test]
+    fn a_long_gvcf_is_cut_where_a_walker_can_begin() {
+        use crate::genotyping_engine::Configuration;
+        use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
+        let options = crate::gvcf_blocks::ReblockingOptions {
+            drop_low_quals: false,
+            allow_missing_hom_ref_data: false,
+            rgq_threshold: 0.0,
+        };
+        let walker = Reblocker::new(
+            Arguments {
+                drop_low_quals: false,
+                rgq_threshold: 0.0,
+                tree_score_threshold: 0.0,
+                annotations_to_keep: Vec::new(),
+                format_annotations_to_remove: Vec::new(),
+                do_qual_approx: false,
+                allow_missing_hom_ref_data: false,
+                keep_all_alts: false,
+                keep_filters: false,
+                add_filters_to_format_field: false,
+            },
+            GenotypingEngine::new(
+                Configuration {
+                    standard_confidence_for_calling: 30.0,
+                    max_alternate_alleles: 6,
+                    sample_ploidy: 2,
+                    annotate_number_of_alleles_discovered: false,
+                    emit_all_active_sites: false,
+                    allele_specific: false,
+                    emit_all_confident_sites: false,
+                    annotate_all_sites_with_pls: false,
+                    force_keep_all_alleles: false,
+                    force_keep_non_ref: false,
+                    assignment_method: SubsetMethod::UsePlsToAssign,
+                },
+                AlleleFrequencyCalculator::make_calculator(&Priors {
+                    snp_heterozygosity: 0.001,
+                    indel_heterozygosity: 0.000125,
+                    heterozygosity_standard_deviation: 0.01,
+                    sample_ploidy: 2,
+                }),
+            ),
+            &[],
+            Vec::new(),
+            ReblockingWriter::new(vec![(0, 100)], false, options),
+        );
+        let record = |contig: &str, (start, stop): (i64, i64), qual: Option<f64>| {
+            let base = Allele::create(b"A", true).unwrap();
+            let mut alleles = vec![base.clone(), non_ref()];
+            if qual.is_some() {
+                alleles.insert(1, Allele::create(b"C", false).unwrap());
+            }
+            let mut genotype = Genotype::new("s", vec![base.clone(), base]);
+            genotype.gq = Some(30);
+            let mut record = VariantContext::new(contig, start, alleles);
+            record.stop = stop;
+            record.log10_p_error = qual.map_or(NO_LOG10_PERROR, |qual| qual / -10.0);
+            record.genotypes = GenotypesContext::new(vec![genotype]);
+            record
+        };
+        let mut cuts = Cuts::new(&walker);
+        let mut take = |contig: &str, span: (i64, i64), qual: Option<f64>| {
+            let piece = cuts.take(record(contig, span, qual));
+            piece.map(|piece| piece.len())
+        };
+        let blocks = |from: i64, count: i64| (from..from + count).map(|at| (at, at));
+        // Too few records before it, then enough of them.
+        assert_eq!(take("chr1", (1, 1), Some(500.0)), None);
+        assert!(blocks(3, 1_100).all(|span| take("chr1", span, None).is_none()));
+        assert_eq!(take("chr1", (1_103, 1_110), Some(500.0)), Some(1_101));
+        // Weak, inside a deletion, against its end, past it.
+        assert!(blocks(1_111, 1_100).all(|span| take("chr1", span, None).is_none()));
+        assert_eq!(take("chr1", (2_211, 2_211), Some(50.0)), None);
+        assert_eq!(take("chr1", (2_220, 2_230), Some(90.0)), None);
+        assert_eq!(take("chr1", (2_225, 2_225), Some(500.0)), None);
+        assert_eq!(take("chr1", (2_231, 2_231), Some(500.0)), None);
+        assert_eq!(take("chr1", (2_233, 2_233), Some(500.0)), Some(1_105));
+        // The first record of a contig, then one after a block; at last a block, however long
+        // it has been.
+        assert!(blocks(2_234, 1_100).all(|span| take("chr1", span, None).is_none()));
+        assert_eq!(take("chr2", (1, 1), Some(500.0)), None);
+        assert_eq!(take("chr2", (3, 3), None), None);
+        assert_eq!(take("chr2", (4, 4), Some(500.0)), Some(1_103));
+        assert!(blocks(5, 16_383).all(|span| take("chr2", span, None).is_none()));
+        assert_eq!(take("chr2", (20_000, 20_009), Some(50.0)), None);
+        assert_eq!(take("chr2", (20_005, 20_005), Some(500.0)), None);
+        assert_eq!(take("chr2", (20_011, 20_011), None), Some(16_386));
+        assert_eq!(cuts.rest().map(|piece| piece.len()), Some(1));
+        assert!(cuts.rest().is_none());
     }
 
     #[test]
