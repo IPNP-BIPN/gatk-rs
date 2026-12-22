@@ -152,6 +152,9 @@ UNSET = "<unset>"
 # included; `None` builds a corpus of this run's own.
 FIXTURES_DIR = None
 
+# What else `test_resources.py` mounts into both sides' containers.
+MOUNTS = []
+
 
 def fixtures_of(workdir):
     """Where this run's corpus is: the shared one when there is one, else its own."""
@@ -402,6 +405,7 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setu
             "docker", "run", "--rm", "--platform", PLATFORM,
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
+            *MOUNTS,
             *frozen_environment(environment(tool), fixtures_of(workdir)),
             *(SERVER or []),
             "-w", "/work", *image,
@@ -420,7 +424,8 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setu
 
 
 def container_ran(result):
-    """Refuse a row whose container never started, rather than measure docker's refusal.
+    """Refuse a row whose container never started, or a replay whose set-up failed in it, rather
+    than measure docker's refusal or a missing file's.
 
     `docker run` exits 125 when docker itself fails (an image it cannot pull, a disk with no room
     for it, a bad flag), and its last line, `Run 'docker run --help'`, then became the row's answer
@@ -428,7 +433,7 @@ def container_ran(result):
     and counted a match where the port's container failed alike. No tool exits 125.
     """
     if result.returncode == 125:
-        raise SystemExit(f"docker could not run the container:\n{(result.stderr or result.stdout)[-2000:]}")
+        raise SystemExit(f"the container did not reach the tool:\n{(result.stderr or result.stdout)[-2000:]}")
 
 
 def read_output(out_dir, row_args=()):
@@ -1394,6 +1399,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
             "-v", f"{binary.parent}:/work/port-binary:ro",
+            *MOUNTS,
             *frozen_environment(environment(tool), fixtures_of(workdir)),
             *broad,
             *(SERVER or []),

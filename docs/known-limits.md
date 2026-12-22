@@ -81,11 +81,13 @@ a `FILTER` the header does not declare, and `FilterVariantTranches`' of resource
 
 ## 2. The reference's own tests
 
-`tools/coverage/test_resources.py` replays the tool runs GATK 4.7.0.0's `*IntegrationTest` classes
-make, on both sides: 2,412 invocations over 192 tools, and 103 tests not extracted, each with its
-reason. 102 of the invocations are of 27 tools gatk-rs does not carry (GATK's examples, the walkers
-its tests declare, Picard's NormalizeFasta) and are not replayed. The counts per tool are
-`tools/coverage/test_resources/measured.json`'s.
+`tools/coverage/test_resources.py` replays the tool runs GATK 4.7.0.0's tests make, on both sides:
+2,496 invocations over 196 tools, and 158 tests not extracted, each with its reason (88 of them make
+no command a port could be given). 102 of the invocations are of 27 tools gatk-rs does not carry
+(GATK's examples, the walkers its tests declare, Picard's NormalizeFasta) and are not replayed. The
+counts per tool are `tools/coverage/test_resources/measured.json`'s. A replay the reference refuses
+although its own test does not lacks something the test has: it is listed there under `refused`, and
+says nothing of the port.
 
 **42 invocations are excluded** (`exclusions.json`): the test asks for
 `-pairHMM AVX_LOGLESS_CACHING`, which the reference itself refuses on the CI runner ("Machine does
