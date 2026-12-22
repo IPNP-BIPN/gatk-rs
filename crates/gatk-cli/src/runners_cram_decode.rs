@@ -132,7 +132,8 @@ impl Decoder {
             let last = || self.last.lock().expect("no read panicked").take();
             last();
             let (core, external) = slice.decode_blocks()?;
-            if preservation.preserve_read_names && holds_a_star(&encodings, &external) {
+            // Without names kept, a read whose mate is elsewhere still has its own.
+            if holds_a_star(&encodings, &external).unwrap_or(preservation.preserve_read_names) {
                 return Err(left("a read named *"));
             }
             let records = slice.records(
@@ -158,18 +159,14 @@ impl Decoder {
 }
 
 /// Whether a read of the slice may be named `*`: a name like another to htsjdk, and to noodles none,
-/// which it replaces by the read's number.
-fn holds_a_star(encodings: &EncodingMap, external: &[(i32, Cow<'_, [u8]>)]) -> bool {
-    let names = || {
-        let encoding = encodings.get(DataSeries::by_canonical_name(b"RN")?)?;
-        let (stop, id) = encoding.parameters.split_first()?;
-        let (id, _) = read_unsigned_itf8(id).ok()?;
-        let (_, names) = external.iter().find(|(block, _)| *block == id)?;
-        (encoding.id == EncodingId::ByteArrayStop).then_some((*stop, names))
-    };
-    names().is_none_or(|(stop, names)| {
-        names.contains(&b'*') && names.split(|byte| *byte == stop).any(|name| name == b"*")
-    })
+/// which it replaces by the read's number. `None` without a block of names.
+fn holds_a_star(encodings: &EncodingMap, external: &[(i32, Cow<'_, [u8]>)]) -> Option<bool> {
+    let encoding = encodings.get(DataSeries::by_canonical_name(b"RN")?)?;
+    let (stop, id) = encoding.parameters.split_first()?;
+    let (id, _) = read_unsigned_itf8(id).ok()?;
+    let (_, names) = external.iter().find(|(block, _)| *block == id)?;
+    let star = || names.split(|byte| byte == stop).any(|name| name == b"*");
+    (encoding.id == EncodingId::ByteArrayStop).then(|| names.contains(&b'*') && star())
 }
 
 /// What noodles keeps to itself of a container's headers: how its series are encoded, what it
