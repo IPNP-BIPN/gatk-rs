@@ -2073,12 +2073,7 @@ fn write_sv_vcf(
         text.push('\n');
     }
     let text = gatk_engine::vcf_text::fill_text(&text);
-    std::fs::write(output, text.as_bytes()).map_err(|error| {
-        Thrown::user(format!(
-            "Could not create file at path:{output} due to {output} ({})",
-            java_io_reason(&error)
-        ))
-    })
+    create_file(output, text.as_bytes())
 }
 
 /// `DiscoverVariantsFromContigAlignmentsArgumentCollection.validate`.
@@ -2658,9 +2653,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     };
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     let database = pathseq_taxonomy(parser)?;
-    let write = |path: &str, text: &str| {
-        std::fs::write(path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))
-    };
+    let write = |path: &str, text: &str| create_file(path, text.as_bytes());
     if let Some(path) = argument(parser, "score-warnings") {
         write(&path, &score::missing_accessions(&contigs, &database))?;
     }
@@ -2853,7 +2846,7 @@ fn pathseq_run_filter(
             format!("Started on: {}", java_display_now()),
         ];
         let text = filter::metrics_file(&filtered.metrics, &headers);
-        std::fs::write(&path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+        create_file(&path, text.as_bytes())?;
     }
     Ok(filtered)
 }
@@ -2898,9 +2891,7 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let names: Vec<String> = microbe.sequences.iter().map(|s| s.name.clone()).collect();
 
     let database = pathseq_taxonomy(parser)?;
-    let write = |path: &str, text: &str| {
-        std::fs::write(path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))
-    };
+    let write = |path: &str, text: &str| create_file(path, text.as_bytes());
     if let Some(path) = argument(parser, "score-warnings") {
         write(&path, &score::missing_accessions(&names, &database))?;
     }
@@ -4990,9 +4981,7 @@ fn save_spark_metrics(parser: &Parser, text: &str) -> Result<(), Thrown> {
             "Null object is not allowed here.",
         ));
     };
-    std::fs::write(&output, text).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })
+    create_file(&output, text.as_bytes())
 }
 
 /// The `saveResults` of the three Spark metrics tools with a `--chart`: the metrics, then the
@@ -5219,9 +5208,7 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
 }
 
 fn write_multiple_metrics(output: &str, text: &str) -> Result<(), Thrown> {
-    std::fs::write(output, text).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })
+    create_file(output, text.as_bytes())
 }
 
 /// `CollectInsertSizeMetricsSpark.runTool`: `MetricsCollectorSparkTool`'s lifecycle over

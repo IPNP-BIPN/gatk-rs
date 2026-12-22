@@ -21013,8 +21013,9 @@ fn read_features(path: &str) -> Result<Vec<gatk_tools::variant_eval_engine::Feat
     })
 }
 
-/// `BucketUtils.createFile`, which `finalizeReport` opens the report with.
-fn write_variant_eval_report(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
+/// `BucketUtils.createFile`, whose refusal of a path it cannot open is a user's error, and what is
+/// written to it.
+pub(crate) fn create_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
     std::fs::write(path, bytes).map_err(|error| {
         Thrown::user(format!(
             "Could not create file at path:{path} due to {path} ({})",
@@ -21032,7 +21033,7 @@ pub fn variant_eval(parser: &Parser) -> Outcome {
     } else {
         report.into_bytes()
     };
-    write_variant_eval_report(&output, &bytes)?;
+    create_file(&output, &bytes)?;
     Ok(None)
 }
 
@@ -21517,7 +21518,7 @@ pub fn allele_frequency_qc(parser: &Parser) -> Outcome {
         }),
     )?;
     if let Some(debug) = argument(parser, "debugFile") {
-        write_variant_eval_report(&debug, report.as_bytes())?;
+        create_file(&debug, report.as_bytes())?;
     }
     // The report is the one this run just wrote, so a table it cannot be read back from is a bug
     // of the port's.
@@ -21542,8 +21543,8 @@ pub fn allele_frequency_qc(parser: &Parser) -> Outcome {
     }
     let sample = sample.unwrap_or_default();
     let variance = double_or(parser, "allowedVariance", qc::DEFAULT_ALLOWED_VARIANCE);
-    write_file(
-        &metrics_output,
+    create_file(
+        &java_absolute_path(&metrics_output),
         qc::metrics_file(&sample, &bins, variance).as_bytes(),
     )?;
 

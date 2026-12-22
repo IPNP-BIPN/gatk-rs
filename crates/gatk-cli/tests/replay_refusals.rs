@@ -101,6 +101,14 @@ fn the_reference_refuses_these_inputs() {
                  directory)"
             ),
         ),
+        // `MetricsUtils.saveMetrics`, which AlleleFrequencyQC writes its answer with too.
+        (
+            vec!["MeanQualityByCycleSpark", "-I", &bam, "-O", &not_there],
+            format!(
+                "Could not create file at path:{not_there} due to {not_there} (No such file or \
+                 directory)"
+            ),
+        ),
         // A field of a genotype decodes them all, which the message then prints by sample name.
         (
             vec![
