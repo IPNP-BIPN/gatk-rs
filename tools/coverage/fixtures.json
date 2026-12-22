@@ -372,12 +372,12 @@
         "write, and the fragment and row-bounds names are numbered in the comparison because they hold a UUID,",
         "a thread id and the wall clock. The arguments held out with no value are the ones the port refuses",
         "with its own message or that Barclay refuses beside --variant, which would measure that refusal on",
-        "every row that carries them: an update and its interval list, and --avoid-nio, which needs --header",
-        "and --bypass-feature-reader together. The refusals are in GenomicsDBImportDump, and GATK's own tests",
-        "of the update are replayed (test_resources).",
-        "Returned to the array (#1454 criteria, 2026-12-16): --variant gains <unset> and --sample-name-map is unset, gdb.sample_map (A and B as their headers name them) or gdb_renamed.sample_map (B imported as C); Barclay's mutex forbids the map beside --variant, and neither is the missing-input refusal, also forbidden. --validate-sample-name-map is unset or true: GATK hands it to GenomicsDB, which only warns at a renamed sample. --header is unset or gdb_a.g.vcf, beside a sample map only: the port refuses it beside --variant. --consolidate is unset or true. --read-filter GoodCigarReadFilter and --disable-read-filter WellformedReadFilter reach no read but are written into vcfheader.vcf's command line. Still out: an update workspace and its interval list, and --avoid-nio.",
+        "every row that carries them: an update and its interval list. The refusals are in",
+        "GenomicsDBImportDump, and GATK's own tests of the update are replayed (test_resources).",
+        "Returned to the array (#1454 criteria, 2026-12-16): --variant gains <unset> and --sample-name-map is unset, gdb.sample_map (A and B as their headers name them) or gdb_renamed.sample_map (B imported as C); Barclay's mutex forbids the map beside --variant, and neither is the missing-input refusal, also forbidden. --validate-sample-name-map is unset or true: GATK hands it to GenomicsDB, which only warns at a renamed sample. --header is unset or gdb_a.g.vcf, beside a sample map only: the port refuses it beside --variant. --consolidate is unset or true. --read-filter GoodCigarReadFilter and --disable-read-filter WellformedReadFilter reach no read but are written into vcfheader.vcf's command line. Still out: an update workspace and its interval list.",
         "--merge-contigs-into-num-partitions is unset or 1, over the whole of chr2: GATK refuses a part of a contig. GATK's tests of several contigs in several arrays are replayed (test_resources).",
-        "--bypass-feature-reader is unset or true, over the block-compressed copies of the two samples only: it refuses any other input."
+        "--bypass-feature-reader is unset or true, over the block-compressed copies of the two samples only: it refuses any other input.",
+        "--avoid-nio is unset or true, beside the --header and the --bypass-feature-reader it asks for, over gdb_gz.sample_map, which names the block-compressed copies."
       ],
       "$lists": [
         "--variant"
@@ -444,7 +444,8 @@
       "--sample-name-map": [
         "<unset>",
         "/work/fixtures/gdb.sample_map",
-        "/work/fixtures/gdb_renamed.sample_map"
+        "/work/fixtures/gdb_renamed.sample_map",
+        "/work/fixtures/gdb_gz.sample_map"
       ],
       "--validate-sample-name-map": [
         "<unset>",
@@ -458,7 +459,10 @@
         "<unset>",
         "true"
       ],
-      "--avoid-nio": [],
+      "--avoid-nio": [
+        "<unset>",
+        "true"
+      ],
       "--merge-contigs-into-num-partitions": [
         "<unset>",
         "1"
@@ -15457,8 +15461,8 @@
         "this tool adds is the sharding: --read-shard-size and --read-shard-padding cut the contig, --strict",
         "runs the band pass over it instead, and --shuffle moves the reads to the shards another way.",
         "--sharded-output and the splitting index (--create-output-bam-splitting-index,",
-        "--splitting-index-granularity) are held out: they name the output a directory of parts and an index",
-        "beside a BAM this tool refuses to write. --use-nio changes only how the input is opened.",
+        "--splitting-index-granularity) are about a BAM, which this tool refuses to write, and --use-nio",
+        "changes only how the input is opened: the four reach nothing.",
         "--enable-all-annotations stays off: the reference's Kryo cannot broadcast the annotation engine it",
         "builds, and which of two exceptions it reports (a lambda, a thread) moves from row to row. The port",
         "refuses it with the first. The engine's debug files (--graph-output, --debug-assembly-region-state,",
@@ -15470,7 +15474,7 @@
         "forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
         "--dragen-378-concordance-mode and --dragen-mode are mutually exclusive, so both take <unset> and the",
         "given pairs are forbidden.",
-        "Returned to the array (#1454 criteria, 2026-12-16): --sharded-output is unset or true: HaplotypeCallerSpark writes its VCF through VariantsSparkSink, which takes no sharding flag, so the argument reaches the parser and Barclay's mutex with --output-shard-tmp-dir (that pair is forbidden) and nothing else. The splitting index and --use-nio stay out until the port honours them on this tool. The engine's eight debug files stay out until the port writes what the reference leaves on disk: the histogram file is never created (only shutdown() writes it, and Spark never calls it), the assembly-variants VCF is empty (its header waits in a 128 KiB buffer nobody flushes), and the other six hold what each engine's unclosed buffer flushed, which is deterministic here because every row runs one partition."
+        "Returned to the array (#1454 criteria, 2026-12-16): --sharded-output is unset or true: HaplotypeCallerSpark writes its VCF through VariantsSparkSink, which takes no sharding flag, so the argument reaches the parser and Barclay's mutex with --output-shard-tmp-dir (that pair is forbidden) and nothing else. The engine's eight debug files stay out until the port writes what the reference leaves on disk: the histogram file is never created (only shutdown() writes it, and Spark never calls it), the assembly-variants VCF is empty (its header waits in a 128 KiB buffer nobody flushes), and the other six hold what each engine's unclosed buffer flushed, which is deterministic here because every row runs one partition."
       ],
       "--input": [
         "/work/fixtures/mutect_t.bam",
@@ -16655,9 +16659,6 @@
         "<unset>",
         "true"
       ],
-      "--create-output-bam-splitting-index": [],
-      "--splitting-index-granularity": [],
-      "--use-nio": [],
       "--dragen-mode": [
         "false",
         "true",
@@ -26569,10 +26570,110 @@
         "GenomicsDBImport"
       ],
       "forbid": {
-        "--header": "/work/fixtures/gdb_a.g.vcf",
-        "--bypass-feature-reader": "true"
+        "--variant": "/work/fixtures/gdb_a.g.vcf /work/fixtures/gdb_b.g.vcf",
+        "--sample-name-map": "/work/fixtures/gdb_gz.sample_map"
       },
-      "why": "Implied by the ones above: --header needs a sample map, and the maps here name plain files."
+      "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--variant": "/work/fixtures/gdb_a.g.vcf",
+        "--sample-name-map": "/work/fixtures/gdb_gz.sample_map"
+      },
+      "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--variant": "/work/fixtures/gdb_a.g.vcf.gz /work/fixtures/gdb_b.g.vcf.gz",
+        "--sample-name-map": "/work/fixtures/gdb_gz.sample_map"
+      },
+      "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--avoid-nio": "true",
+        "--bypass-feature-reader": "<unset>"
+      },
+      "why": "GATK refuses --avoid-nio without --bypass-feature-reader and --header."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--avoid-nio": "true",
+        "--header": "<unset>"
+      },
+      "why": "GATK refuses --avoid-nio without --bypass-feature-reader and --header."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--avoid-nio": "true",
+        "--variant": "/work/fixtures/gdb_a.g.vcf /work/fixtures/gdb_b.g.vcf"
+      },
+      "why": "Implied by the ones above: beside --avoid-nio the samples come from the map of block-compressed files."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--avoid-nio": "true",
+        "--variant": "/work/fixtures/gdb_a.g.vcf"
+      },
+      "why": "Implied by the ones above: beside --avoid-nio the samples come from the map of block-compressed files."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--avoid-nio": "true",
+        "--variant": "/work/fixtures/gdb_a.g.vcf.gz /work/fixtures/gdb_b.g.vcf.gz"
+      },
+      "why": "Implied by the ones above: beside --avoid-nio the samples come from the map of block-compressed files."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--avoid-nio": "true",
+        "--sample-name-map": "<unset>"
+      },
+      "why": "Implied by the ones above: beside --avoid-nio the samples come from the map of block-compressed files."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--avoid-nio": "true",
+        "--sample-name-map": "/work/fixtures/gdb.sample_map"
+      },
+      "why": "Implied by the ones above: beside --avoid-nio the samples come from the map of block-compressed files."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--avoid-nio": "true",
+        "--sample-name-map": "/work/fixtures/gdb_renamed.sample_map"
+      },
+      "why": "Implied by the ones above: beside --avoid-nio the samples come from the map of block-compressed files."
     },
     {
       "tools": [

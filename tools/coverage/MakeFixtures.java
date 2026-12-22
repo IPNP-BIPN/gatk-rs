@@ -7951,13 +7951,16 @@ public class MakeFixtures {
             new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                     .instanceMain(new String[] {"-I", path + ".gz"});
         }
-        // GenomicsDBImport --sample-name-map: the two samples as their headers name them, and B
-        // imported as C, which a map may do and --validate-sample-name-map only warns about.
-        // Container paths, as the depth lists elsewhere.
+        // GenomicsDBImport --sample-name-map: the two samples as their headers name them, B
+        // imported as C, which a map may do and --validate-sample-name-map only warns about, and the
+        // block-compressed copies --bypass-feature-reader and --avoid-nio read. Container paths, as
+        // the depth lists elsewhere.
         Files.writeString(dir.resolve("gdb.sample_map"),
                 "A\t/work/fixtures/gdb_a.g.vcf\nB\t/work/fixtures/gdb_b.g.vcf\n", StandardCharsets.UTF_8);
         Files.writeString(dir.resolve("gdb_renamed.sample_map"),
                 "A\t/work/fixtures/gdb_a.g.vcf\nC\t/work/fixtures/gdb_b.g.vcf\n", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("gdb_gz.sample_map"),
+                "A\t/work/fixtures/gdb_a.g.vcf.gz\nB\t/work/fixtures/gdb_b.g.vcf.gz\n", StandardCharsets.UTF_8);
         // RevertSamSpark --output-map: reads.bam's group rg1 and reads2.bam's rg2, each to its own
         // BAM under the writable /work/out, since the fixtures mount is read-only.
         Files.writeString(dir.resolve("revert_map.tsv"),
