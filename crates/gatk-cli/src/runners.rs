@@ -1153,15 +1153,22 @@ struct Transcoded {
 }
 
 /// `SamReaderFactory.open` for the two formats that are not BAM: `None` for a BAM, a block
-/// compressed or empty file, a file that cannot be read, and text that does not parse as SAM
+/// compressed or empty file, a file that cannot be read, and text that does not start as SAM
 /// (whose refusal is `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK
-/// refuses it, and one that does not decode where the traversal reaches it.
+/// refuses it, and one that does not decode, or a line that does not parse, where the traversal
+/// reaches it.
 fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Transcoded>, Thrown> {
     let Some(start) = gatk_engine::reads::file_start(path) else {
         return Ok(None);
     };
-    let failure = |error: gatk_engine::reads::ReadsError| {
-        Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
+    let transcoded = |source: ReadsDataSource| {
+        let (empty, _) = reads_input::write_scratch(source.header(), std::iter::empty(), false)?;
+        let inflated_start = gatk_engine::reads::inflated_start(&empty.0)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+        Ok(Transcoded {
+            source,
+            inflated_start,
+        })
     };
     if start.starts_with(b"CRAM") {
         let Some(reference) = argument(parser, "reference") else {
@@ -1192,12 +1199,7 @@ fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Tra
                 })?;
             }
         }
-        let (empty, _) = reads_input::write_scratch(source.header(), std::iter::empty(), false)?;
-        let inflated_start = gatk_engine::reads::inflated_start(&empty.0).map_err(failure)?;
-        return Ok(Some(Transcoded {
-            source,
-            inflated_start,
-        }));
+        return transcoded(source).map(Some);
     }
     if start.is_empty()
         || start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
@@ -1205,18 +1207,7 @@ fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Tra
     {
         return Ok(None);
     }
-    let Some((scratch, header)) = reads_input::transcode_sam(path)? else {
-        return Ok(None);
-    };
-    let inflated_start = gatk_engine::reads::inflated_start(&scratch.0).map_err(failure)?;
-    let source = ReadsDataSource::open_unindexed(&scratch.0)
-        .map_err(failure)?
-        .named(path)
-        .with_header(header);
-    Ok(Some(Transcoded {
-        source,
-        inflated_start,
-    }))
+    reads_input::sam_source(path)?.map(transcoded).transpose()
 }
 
 /// `validateSequenceDictionaries`, which the argument turns off wholesale. The master block
@@ -1561,98 +1552,6 @@ fn read_walker_startup_with(
         filters: resolved_filters,
     })
 }
-/// `CountReads` over SAM text with no traversal bounds, which is every record in file
-/// order: the same answer as [`read_walker_startup`] then a whole-file traversal, without the
-/// in-memory BAM that path transcodes to, so the cost is one record at a time.
-///
-/// `None` hands the command line to that path, which answers for everything this does not take:
-/// a BAM, a CRAM, intervals, a named index, more than one input, and text that is not SAM, so
-/// every refusal stays that path's own. The checks it makes before the reads are opened are made
-/// here in its order, so a refusal from one of those is the same refusal.
-fn streamed_count_reads(parser: &Parser) -> Result<Option<i64>, Thrown> {
-    use std::io::{BufRead, Read};
-    let filters = resolve_read_filters(parser, "CountReads")?;
-    let inputs = arguments(parser, "input");
-    if inputs.len() != 1
-        || !arguments(parser, "intervals").is_empty()
-        || !arguments(parser, "exclude-intervals").is_empty()
-        || argument(parser, "read-index").is_some()
-    {
-        return Ok(None);
-    }
-    let path = std::path::Path::new(&inputs[0]);
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Ok(None);
-    };
-    let mut magic = [0u8; 4];
-    if !path.is_file() || file.read_exact(&mut magic).is_err() {
-        return Ok(None);
-    }
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-
-    if &magic == b"CRAM"
-        || magic == gatk_tools::read_walker_refusal::BAM_MAGIC
-        || gatk_tools::read_walker_refusal::is_block_compressed(&magic)
-    {
-        return Ok(None);
-    }
-    let Ok(file) = std::fs::File::open(path) else {
-        return Ok(None);
-    };
-    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
-
-    // The dictionaries are validated against the reads' header, and the filter reads it too.
-    let prepare = |header: &SamHeader| {
-        validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), header)
-    };
-    let mut count = 0i64;
-    // The header lines, and the first record line, which is where the header read stops.
-    let mut line = Vec::new();
-    let mut text = String::new();
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line).is_err() {
-            return Ok(None);
-        }
-        if !line.starts_with(b"@") {
-            break;
-        }
-        let Ok(header_line) = std::str::from_utf8(&line) else {
-            return Ok(None);
-        };
-        text.push_str(header_line.trim_end_matches(['\n', '\r']));
-        text.push('\n');
-    }
-    let header = htsjdk_bam::reader::parse_header_text(&text);
-    prepare(&header)?;
-    let filter = read_filter(parser, &filters, &header)?;
-    let contigs: std::collections::HashMap<&str, i32> = header
-        .sequences
-        .iter()
-        .enumerate()
-        .map(|(index, sequence)| (sequence.name.as_str(), index as i32))
-        .collect();
-    while !line.is_empty() {
-        // `read_sam` skips blank lines, and `str::lines` drops a trailing `\r`.
-        let Ok(text) = std::str::from_utf8(&line) else {
-            return Ok(None);
-        };
-        let text = text.trim_end_matches('\n').trim_end_matches('\r');
-        if !text.is_empty() {
-            match htsjdk_bam::text_parse::parse_line(text, |name| contigs.get(name).copied()) {
-                Ok(record) => count += filter(&record) as i64,
-                Err(_) => return Ok(None),
-            }
-        }
-        line.clear();
-        if reader.read_until(b'\n', &mut line).is_err() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(count))
-}
-
 /// `CountReads.doWork`, with the input read and the output written.
 ///
 /// Three things the `count-reads-plumbing` golden pins and this reproduces: the tool RETURNS the
@@ -1667,19 +1566,11 @@ pub fn count_reads(parser: &Parser) -> Outcome {
         header,
         intervals,
         filters,
-    } = match streamed_count_reads(parser)? {
-        Some(count) => return count_reads_answer(parser, count),
-        None => read_walker_startup(parser, "CountReads")?,
-    };
+    } = read_walker_startup(parser, "CountReads")?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    count_reads_answer(parser, count)
-}
-
-/// What `CountReads` answers once it has its count.
-fn count_reads_answer(parser: &Parser, count: i64) -> Outcome {
     if let Some(output) = argument(parser, "output") {
         // `print`, not `println`: the file is the number's digits and nothing else.
         std::fs::write(&output, gatk_tools::count_reads::output(count))

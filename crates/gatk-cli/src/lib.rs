@@ -71,10 +71,10 @@ fn run_capturing(
     stdout: &mut String,
 ) -> Result<Option<String>, Thrown> {
     let _ = gatk_tools::tool_stdout::take();
-    let _ = runners::reads_input::take_cram_refusal();
+    let _ = runners::reads_input::take_decode_refusal();
     let result = runner(main_entry::tool_arguments(args));
     stdout.push_str(&gatk_tools::tool_stdout::take());
-    runners::reads_input::take_cram_refusal().map_or(result, Err)
+    runners::reads_input::take_decode_refusal().map_or(result, Err)
 }
 
 /// `Main.instanceMain`, with the two streams returned rather than written.

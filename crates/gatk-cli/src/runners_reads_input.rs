@@ -1,8 +1,7 @@
 //! `SamReaderFactory.open` for the tools that open their reads themselves rather than through
 //! [`super::read_walker_startup`]: a BAM is opened as it is, SAM text is parsed a line at a time
-//! into a scratch BAM, which the source then reads like any other, and a CRAM is decoded a
-//! container at a time where the source is traversed, into a scratch BAM only for the callers that
-//! seek about in it. Nothing holds the file.
+//! and a CRAM decoded a container at a time, where the source is traversed, and into a scratch BAM
+//! only for the callers that seek about in it. Nothing holds the file.
 
 use super::*;
 use std::io::{BufRead, Read};
@@ -12,8 +11,9 @@ use std::path::Path;
 ///
 /// For a BAM, `index` is its `.bai`, opened as [`ReadsDataSource::open`] does; for a CRAM, a
 /// `.crai` beside it, which only says that it can be queried. SAM text has no index. Text that does
-/// not parse as SAM, and anything else that is not CRAM, goes to the BAM open, so its refusal is
-/// the one it was. A CRAM that does not decode is refused where the traversal reaches it.
+/// not start as SAM, and anything else that is not CRAM, goes to the BAM open, so its refusal is
+/// the one it was. A CRAM or a SAM line that does not decode is refused where the traversal reaches
+/// it.
 pub(crate) fn open_reads(
     parser: &Parser,
     path: &Path,
@@ -61,60 +61,90 @@ fn open(
     if magic == b"CRAM" {
         return cram_source(path, cram_reference()?, index.is_some());
     }
-    let Some((scratch, header)) = transcode_sam(path)? else {
-        return as_bam();
-    };
-    // The file's own header, not the one the BAM writer stamps a sort order onto.
-    ReadsDataSource::open_unindexed(&scratch.0)
-        .map(|source| source.with_header(header))
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))
+    sam_source(path)?.map_or_else(as_bam, Ok)
 }
 
 thread_local! {
-    /// Where each CRAM opened by this thread's tool leaves the refusal its decode ended with.
-    static CRAM_REFUSALS: std::cell::RefCell<Vec<Refusal>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Where each CRAM or SAM text opened by this thread's tool leaves the refusal its decode ended
+    /// with.
+    static DECODE_REFUSALS: std::cell::RefCell<Vec<Refusal>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 type Refusal = std::sync::Arc<std::sync::Mutex<Option<Thrown>>>;
 
-/// The refusal of the CRAMs opened since the last call, if a traversal reached one: what the tool
+/// The refusal of the CRAMs and SAM texts opened since the last call, if a traversal reached one: what the tool
 /// ends with, whatever it made of the read error, since nothing in GATK catches htsjdk's.
-pub(crate) fn take_cram_refusal() -> Option<Thrown> {
-    CRAM_REFUSALS
+pub(crate) fn take_decode_refusal() -> Option<Thrown> {
+    DECODE_REFUSALS
         .take()
         .into_iter()
         .find_map(|refusal| refusal.lock().ok()?.take())
 }
 
-/// The CRAM at `path` as a source: decoded where it is traversed, and transcoded to a scratch BAM
-/// when it is asked for more than one traversal of its intervals. Only its header is read here.
+/// The CRAM at `path` as a source. Only its header is read here.
 pub(crate) fn cram_source(
     path: &Path,
     reference: Option<String>,
     indexed: bool,
 ) -> Result<ReadsDataSource, Thrown> {
     let header = open_cram(path, None)?.header;
+    let at = path.to_path_buf();
+    Ok(decoded_source(path, header, indexed, move |intervals| {
+        Ok(cram_records(&at, reference.as_deref(), intervals))
+    }))
+}
+
+/// The SAM text at `path` as a source, `None` when it has no header that parses or its first record
+/// does not. Only those are read here.
+pub(crate) fn sam_source(path: &Path) -> Result<Option<ReadsDataSource>, Thrown> {
+    let Some(mut text) = SamText::open(path)? else {
+        return Ok(None);
+    };
+    if matches!(text.next(), Some(Err(_))) {
+        return Ok(None);
+    }
+    let at = path.to_path_buf();
+    Ok(Some(decoded_source(path, text.header, false, move |_| {
+        SamText::open(&at)?.ok_or_else(|| Thrown::non_user(PORT_FAILURE, "the SAM text changed"))
+    })))
+}
+
+/// The file at `path` as a source: decoded where it is traversed, and transcoded to a scratch BAM
+/// when it is asked for more than one traversal of its intervals.
+fn decoded_source<I>(
+    path: &Path,
+    header: SamHeader,
+    indexed: bool,
+    records: impl Fn(Option<&[gatk_engine::reads::QueryInterval]>) -> Result<I, Thrown>
+        + Send
+        + Sync
+        + 'static,
+) -> ReadsDataSource
+where
+    I: Iterator<Item = Result<htsjdk_bam::record::BamRecord, Thrown>> + 'static,
+{
     let refusal = Refusal::default();
-    CRAM_REFUSALS.with_borrow_mut(|refusals| refusals.push(refusal.clone()));
+    DECODE_REFUSALS.with_borrow_mut(|refusals| refusals.push(refusal.clone()));
     let refused = move |thrown: Thrown| {
         let error = gatk_engine::reads::ReadsError::Malformed(format!("{thrown:?}"));
         *refusal.lock().expect("no decode panicked") = Some(thrown);
         error
     };
-    let (at, decode_reference, decode_refused) =
-        (path.to_path_buf(), reference.clone(), refused.clone());
+    let records = std::sync::Arc::new(records);
+    let (decoded, decode_refused) = (records.clone(), refused.clone());
     let decode = move |intervals: Option<&[gatk_engine::reads::QueryInterval]>| {
         let refused = decode_refused.clone();
-        let records = cram_records(&at, decode_reference.as_deref(), intervals);
+        let records = decoded(intervals).map_err(&refused)?;
         Ok(
             Box::new(records.map(move |record| record.map_err(&refused)))
                 as gatk_engine::reads::DecodedRecords,
         )
     };
-    let (at, own_header) = (path.to_path_buf(), header.clone());
+    let own_header = header.clone();
     let transcode = move || {
         let mut refusal = None;
-        let records = cram_records(&at, reference.as_deref(), None)
+        let records = records(None)
+            .map_err(&refused)?
             .map_while(|record| record.map_err(|error| refusal = Some(error)).ok());
         let (scratch, bai) = write_scratch(&own_header, records, indexed).map_err(&refused)?;
         if let Some(refusal) = refusal {
@@ -126,13 +156,7 @@ pub(crate) fn cram_source(
         }
         Ok(source)
     };
-    Ok(ReadsDataSource::decoded(
-        path,
-        header,
-        indexed,
-        Box::new(decode),
-        Box::new(transcode),
-    ))
+    ReadsDataSource::decoded(path, header, indexed, Box::new(decode), Box::new(transcode))
 }
 
 /// Whether `path` is SAM text: not a BAM, a CRAM or block compressed. htsjdk cannot query one,
@@ -451,62 +475,95 @@ impl Read for OverlappingContainers {
     }
 }
 
-/// SAM text read a line at a time, as `read_sam` reads it whole: the header is the leading `@`
-/// lines, blank lines are skipped. `None` for text that is not SAM.
-pub(crate) fn transcode_sam(path: &Path) -> Result<Option<(Scratch, SamHeader)>, Thrown> {
-    let file =
-        gatk_engine::reads::open_path(path).map_err(|error| Thrown::user(format!("{error}")))?;
-    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
-    let mut line = Vec::new();
-    let next = |reader: &mut std::io::BufReader<htsjdk_nio::Input>, line: &mut Vec<u8>| {
-        line.clear();
-        reader.read_until(b'\n', line).is_ok()
-    };
-    let Ok(Ok(text)) = leading_header_lines(&mut reader, &mut line).map(String::from_utf8) else {
-        return Ok(None);
-    };
-    let header = htsjdk_bam::reader::parse_header_text(&text);
-    let contigs: std::collections::HashMap<&str, i32> = header
-        .sequences
-        .iter()
-        .enumerate()
-        .map(|(index, sequence)| (sequence.name.as_str(), index as i32))
-        .collect();
-    // A line that does not parse makes the whole file not SAM, which is decided after the writing.
-    let mut not_sam = false;
-    let mut ended = false;
-    let records = std::iter::from_fn(|| loop {
-        if ended || line.is_empty() {
-            return None;
-        }
-        let parsed = std::str::from_utf8(&line).ok().and_then(|record_line| {
-            // `str::lines`, which `read_sam` splits by, drops a trailing `\r`.
-            let record_line = record_line.trim_end_matches('\n').trim_end_matches('\r');
-            if record_line.is_empty() {
-                return Some(None);
-            }
-            htsjdk_bam::text_parse::parse_line(record_line, |name| contigs.get(name).copied())
-                .ok()
-                .map(Some)
-        });
-        if !next(&mut reader, &mut line) {
-            not_sam = true;
-        }
-        match parsed {
-            None => not_sam = true,
-            Some(Some(record)) if !not_sam => return Some(record),
-            Some(_) => {}
-        }
-        if not_sam {
-            ended = true;
-            return None;
-        }
-    });
-    let (scratch, _) = write_scratch(&header, records, false)?;
-    if not_sam {
-        return Ok(None);
+/// The records of SAM text read a line at a time, as `read_sam` reads it whole: the header is the
+/// leading `@` lines and blank lines are skipped. A line that does not parse ends them.
+struct SamText {
+    reader: std::io::BufReader<htsjdk_nio::Input>,
+    path: std::path::PathBuf,
+    header: SamHeader,
+    contigs: std::collections::HashMap<String, i32>,
+    /// The next line, empty at the end, and its number from one.
+    line: Vec<u8>,
+    number: usize,
+}
+
+impl SamText {
+    /// `None` for a file whose header is not text.
+    fn open(path: &Path) -> Result<Option<SamText>, Thrown> {
+        let file =
+            gatk_engine::reads::open_path(path).map_err(|error| Thrown::user(error.to_string()))?;
+        let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+        let mut line = Vec::new();
+        let Ok(Ok(text)) = leading_header_lines(&mut reader, &mut line).map(String::from_utf8)
+        else {
+            return Ok(None);
+        };
+        let header = htsjdk_bam::reader::parse_header_text(&text);
+        let contigs = (0..)
+            .zip(&header.sequences)
+            .map(|(index, sequence)| (sequence.name.clone(), index))
+            .collect();
+        Ok(Some(SamText {
+            reader,
+            path: path.to_path_buf(),
+            header,
+            contigs,
+            line,
+            number: text.lines().count() + 1,
+        }))
     }
-    Ok(Some((scratch, header)))
+
+    /// The record of the line, `None` for a blank one.
+    fn parsed(&self) -> Result<Option<htsjdk_bam::record::BamRecord>, Thrown> {
+        use htsjdk_bam::text_parse::ParseError;
+        let refused = |reason: String| {
+            let refusal = gatk_tools::read_walker_refusal::Refusal::NotSamText {
+                reason,
+                file: Some(self.path.display().to_string()),
+                number: self.number,
+                line: String::from_utf8_lossy(&self.line)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_string(),
+            };
+            Thrown::non_user(refusal.exception(), refusal.message())
+        };
+        let line = std::str::from_utf8(&self.line).map_err(|error| refused(error.to_string()))?;
+        // `str::lines`, which `read_sam` splits by, drops a trailing `\r`.
+        let line = line.trim_end_matches('\n').trim_end_matches('\r');
+        if line.is_empty() {
+            return Ok(None);
+        }
+        htsjdk_bam::text_parse::parse_line(line, |name| self.contigs.get(name).copied())
+            .map(Some)
+            .map_err(|error| {
+                refused(match error {
+                    ParseError::NotEnoughFields(_) => "Not enough fields".to_string(),
+                    // shortcut: the port's own words for the other reasons, until one is pinned.
+                    error => format!("{error:?}"),
+                })
+            })
+    }
+}
+
+impl Iterator for SamText {
+    type Item = Result<htsjdk_bam::record::BamRecord, Thrown>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.line.is_empty() {
+            let parsed = self.parsed();
+            self.line.clear();
+            self.number += 1;
+            if parsed.is_ok() {
+                if let Err(error) = self.reader.read_until(b'\n', &mut self.line) {
+                    return Some(Err(Thrown::user(error.to_string())));
+                }
+            }
+            if let Some(record) = parsed.transpose() {
+                return Some(record);
+            }
+        }
+        None
+    }
 }
 
 /// The leading `@` lines of SAM text, each ended by a bare `\n`; `line` is left holding the first
@@ -556,10 +613,10 @@ pub(crate) fn non_bam_header(parser: &Parser, path: &Path) -> Result<SamHeader, 
 mod tests {
     use super::*;
 
-    /// The line-at-a-time transcode reads the records and the header `read_sam` reads whole,
-    /// blank lines and `\r\n` included.
+    /// SAM text read a line at a time, decoded or transcoded, is the records and the header
+    /// `read_sam` reads whole, blank lines and `\r\n` included, up to a line that is not SAM.
     #[test]
-    fn sam_text_transcodes_to_the_records_read_sam_reads() {
+    fn sam_text_is_the_records_read_sam_reads() {
         let text = "@HD\tVN:1.6\tSO:coordinate\r\n@SQ\tSN:chr1\tLN:100000\n@RG\tID:0\tSM:s\n\
                     a\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:0\r\n\n\
                     b\t16\tchr1\t20\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:0\n\
@@ -567,13 +624,27 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.sam", std::process::id()));
         std::fs::write(&path, text).unwrap();
-        let (scratch, header) = transcode_sam(&path).unwrap().expect("SAM text");
-        let source = ReadsDataSource::open_unindexed(&scratch.0).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let source = sam_source(&path).unwrap().expect("SAM text");
         let (expected_header, expected) =
             htsjdk_bam::sam_file::read_sam(&text.replace('\r', "")).unwrap();
-        assert_eq!(header, expected_header);
+        assert_eq!(source.header(), &expected_header);
         assert_eq!(source.iter_all().unwrap(), expected);
+        assert_eq!(source.iter_all().unwrap(), expected);
+        assert_eq!(take_decode_refusal(), None);
+
+        std::fs::write(&path, format!("{text}\nd\t4\n")).unwrap();
+        let source = sam_source(&path).unwrap().expect("SAM text");
+        assert!(source.iter_all().is_err());
+        let _ = std::fs::remove_file(&path);
+        let refusal = take_decode_refusal().unwrap();
+        assert_eq!(refusal.exception, "htsjdk.samtools.SAMFormatException");
+        assert_eq!(
+            refusal.message.unwrap(),
+            format!(
+                "Error parsing text SAM file. Not enough fields; File {}; Line 8\nLine: d\t4",
+                path.display()
+            )
+        );
     }
 
     /// Two contigs and unplaced reads, over the four containers htsjdk's writer makes of them.
@@ -686,21 +757,21 @@ mod tests {
             end: 50,
         };
         assert_eq!(open().query(std::slice::from_ref(&early)).unwrap().len(), 5);
-        assert_eq!(take_cram_refusal(), None);
+        assert_eq!(take_decode_refusal(), None);
         assert!(open().iter_all().is_err());
-        assert!(take_cram_refusal().is_some());
-        assert_eq!(take_cram_refusal(), None);
+        assert!(take_decode_refusal().is_some());
+        assert_eq!(take_decode_refusal(), None);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// Text that is not SAM is left to the BAM open, whose refusal it was.
     #[test]
-    fn text_that_is_not_sam_is_not_transcoded() {
+    fn text_that_is_not_sam_is_not_a_source() {
         let path =
             std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.vcf", std::process::id()));
         std::fs::write(&path, "##fileformat=VCFv4.2\n#CHROM\tPOS\n").unwrap();
-        let transcoded = transcode_sam(&path).unwrap();
+        let source = sam_source(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert!(transcoded.is_none());
+        assert!(source.is_none());
     }
 }
