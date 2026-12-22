@@ -89,7 +89,7 @@ SelectVariants, whose genotype arguments are the defaults), with a `BadInput`.
   port's own `GenomicsDBImport`;
 * the covering arrays of the three tools, which take `gendb:///work/fixtures/cg_ws` (the same
   three samples, imported by `MakeFixtures.java`) as one of their `--variant` values. The pair of
-  that value with `--genomicsdb-use-bcf-codec=true` is forbidden in `tools/coverage/fixtures.json`,
-  since every such row would measure the same refusal;
+  that value with `--genomicsdb-use-bcf-codec=true` is still forbidden in
+  `tools/coverage/fixtures.json`, from when the port refused it: its rows are not measured yet;
 * unit tests of `kputd`, the libstdc++ iteration order (both measured cases), and the genotype
   index order.
