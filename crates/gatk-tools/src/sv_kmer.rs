@@ -364,16 +364,16 @@ pub fn kmer_of(window: &[u8], k: i32) -> SvKmerLong {
         });
     }
     let mut bits = 0u128;
-    let mut eights = window.chunks_exact(8);
-    for eight in &mut eights {
-        let eight = u64::from_be_bytes(eight.try_into().expect("eight bytes"));
+    let (eights, rest) = window.as_chunks::<8>();
+    for eight in eights {
+        let eight = u64::from_be_bytes(*eight);
         let codes = (eight >> 1) & 0x0303_0303_0303_0303;
         let codes = codes ^ ((codes >> 1) & 0x0101_0101_0101_0101);
         let codes = (codes | (codes >> 6)) & 0x000f_000f_000f_000f;
         let codes = (codes | (codes >> 12)) & 0x0000_00ff_0000_00ff;
         bits = bits << 16 | u128::from((codes | (codes >> 24)) & 0xffff);
     }
-    for base in eights.remainder() {
+    for base in rest {
         bits = bits << 2 | u128::from(two_bits(*base));
     }
     SvKmerLong {

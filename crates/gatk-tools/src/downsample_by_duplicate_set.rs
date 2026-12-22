@@ -431,6 +431,5 @@ pub fn downsample_to<R>(
             }
         }
     };
-    drop(kept);
     Ok((!unrenderable).then(|| (written, ended.flatten())))
 }

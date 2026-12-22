@@ -37,7 +37,7 @@ enum ResourceRecords {
     /// By where they start, which is all a match compares first; in file order within a start.
     Whole(HashMap<(String, i32), Vec<ResourceRecord>>),
     /// Read along a callset that is read along with them.
-    Walked(std::cell::RefCell<crate::vcf_stream::FeatureWindow<'static>>),
+    Walked(Box<std::cell::RefCell<crate::vcf_stream::FeatureWindow<'static>>>),
 }
 
 /// A resource record, with `hasGenotypes` and `isPolymorphicInSamples`.
@@ -390,7 +390,7 @@ pub(super) fn labelled_walker_start(
                     move || open_vcf_stream(&path).map(|(_, lines, _)| lines)
                 },
             );
-            let records = ResourceRecords::Walked(window.into());
+            let records = ResourceRecords::Walked(Box::new(window.into()));
             resources.push((path.clone(), attributes.clone(), records));
             continue;
         }

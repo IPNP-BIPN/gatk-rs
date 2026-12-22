@@ -267,7 +267,7 @@ impl fmt::Display for Record {
 /// `FeatureOutputStream` over one codec: plain text, or block-compressed text and its tabix index.
 pub enum Sink<W: Write> {
     Text(W),
-    BlockCompressed(BlockCompressedFeatures<W>),
+    BlockCompressed(Box<BlockCompressedFeatures<W>>),
 }
 
 impl<W: Write> Sink<W> {
@@ -294,7 +294,7 @@ impl<W: Write> Sink<W> {
             if let Some(header) = header {
                 out.write_header(&header)?;
             }
-            return Ok(Sink::BlockCompressed(out));
+            return Ok(Sink::BlockCompressed(Box::new(out)));
         }
         if let Some(header) = header {
             writeln!(out, "{header}")?;
