@@ -42,6 +42,7 @@ pub mod contamination_segmenter;
 pub mod contamination_tables;
 pub mod context;
 pub mod context_iterator;
+pub mod contig_spans;
 pub mod copy_number_mcmc;
 pub mod covariates;
 pub mod downsampling;

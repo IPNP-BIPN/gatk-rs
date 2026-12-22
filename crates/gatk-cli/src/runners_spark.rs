@@ -1452,7 +1452,7 @@ pub fn calc_metadata_spark(parser: &Parser) -> Outcome {
 /// `ExtractSVEvidenceSpark`: the metadata and the high-coverage regions first, whatever becomes of
 /// the classification, then the evidence as a text file directory.
 pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
-    use gatk_tools::read_metadata::MetadataArguments;
+    use gatk_tools::read_metadata::{fold_partition, MetadataArguments, ReadPartitions};
     let SparkStart {
         source,
         header,
@@ -1462,17 +1462,6 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let input = arguments(parser, "input").remove(0);
-    let split = match number_or(parser, "bam-partition-size", 0) {
-        0 => 32 * 1024 * 1024,
-        size => i64::from(size),
-    };
-    if std::fs::metadata(&input).is_ok_and(|file| file.len() as i64 > split) {
-        return Err(Thrown::user(format!(
-            "{input} is larger than one partition, and this port reports a single partition's \
-             evidence."
-        )));
-    }
     let arguments_read = sv_evidence::EvidenceArguments {
         metadata: MetadataArguments {
             min_evidence_mapq: number_or(parser, "min-evidence-mapq", 20) as u8,
@@ -1498,9 +1487,10 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
             "The reads must be coordinate sorted.",
         ));
     }
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(reads_traversal_error)?;
-    let metadata = sv_read_metadata(parser, &header, &records, &arguments_read.metadata)?;
+    // `getUnfilteredReads`, a partition at a time at each of the three stages.
+    let reads = disq_reads(parser, &source, &intervals)?;
+    let refused = reads_traversal_error;
+    let metadata = sv_partitioned_metadata(parser, &header, &reads, &arguments_read.metadata)?;
     let write_text = |path: &str, text: String| {
         std::fs::write(path, text).map_err(|error| {
             Thrown::user(format!(
@@ -1518,23 +1508,32 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
         .iter()
         .map(|sequence| sequence.length)
         .collect();
-    let ignored =
-        sv_evidence::high_coverage_intervals(&records, &metadata, &lengths, &arguments_read);
+    let mut finder = sv_evidence::CoverageFinder::new(&metadata, &lengths, &arguments_read);
+    for number in 0..reads.count() {
+        fold_partition(&reads, number, |records| finder.add_partition(records)).map_err(refused)?;
+    }
+    let ignored = finder.finish();
     if let Some(path) = argument(parser, "high-coverage-intervals") {
         write_text(&path, sv_evidence::high_coverage_bed(&ignored, &metadata))?;
     }
-    let lines = sv_evidence::classify(&records, &metadata, &ignored, &arguments_read.metadata)
-        .map_err(|message| evidence_task_failure(&message))?;
-    let mut text = String::new();
-    for line in lines {
-        text.push_str(&line);
-        text.push('\n');
-    }
+    // `saveAsTextFile`: a file per partition, an empty one included.
     let directory = std::path::Path::new(&output);
-    std::fs::create_dir_all(directory)
-        .and_then(|()| std::fs::write(directory.join("part-00000"), &text))
-        .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+    let failed = |error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+    std::fs::create_dir_all(directory).map_err(failed)?;
+    for number in 0..reads.count() {
+        let lines = fold_partition(&reads, number, |records| {
+            sv_evidence::classify(records, &metadata, &ignored, &arguments_read.metadata)
+        })
+        .map_err(refused)?
+        .map_err(|message| evidence_task_failure(&message))?;
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        std::fs::write(directory.join(format!("part-{number:05}")), &text).map_err(failed)?;
+    }
+    std::fs::write(directory.join("_SUCCESS"), b"").map_err(failed)?;
     Ok(None)
 }
 
@@ -1810,8 +1809,11 @@ impl gatk_tools::read_metadata::ReadPartitions for DisqReads<'_> {
         self.chunks.len()
     }
 
-    fn reads(&self, partition: usize) -> Result<Vec<BamRecord>, gatk_engine::reads::ReadsError> {
-        self.iter(partition, |records| records)?.collect()
+    fn reads(
+        &self,
+        partition: usize,
+    ) -> Result<gatk_tools::read_metadata::PartitionReads<'_>, ReadsError> {
+        Ok(Box::new(self.iter(partition, |records| records)?))
     }
 }
 
@@ -1930,8 +1932,10 @@ fn gather_breakpoints(
         .collect();
     let mut finder = sv_evidence::CoverageFinder::new(&metadata, &lengths, scan);
     for partition in 0..reads.chunks.len() {
-        use gatk_tools::read_metadata::ReadPartitions;
-        finder.add_partition(&reads.reads(partition).map_err(reads_traversal_error)?);
+        gatk_tools::read_metadata::fold_partition(&reads, partition, |records| {
+            finder.add_partition(records);
+        })
+        .map_err(reads_traversal_error)?;
     }
     let ignored = finder.finish();
     if let Some(path) = argument(parser, "high-coverage-intervals") {
@@ -2209,19 +2213,6 @@ fn sv_metadata_failure(failure: gatk_tools::read_metadata::MetadataFailure) -> T
         MetadataFailure::NoReads => Thrown::non_user("java.lang.ArithmeticException", "/ by zero"),
         MetadataFailure::Order(error) => Thrown::user(format!("{error:?}")),
     }
-}
-
-/// `buildMetadata` as far as the file, which each tool writes where it writes the rest.
-fn sv_read_metadata(
-    parser: &Parser,
-    header: &SamHeader,
-    records: &[BamRecord],
-    arguments_read: &gatk_tools::read_metadata::MetadataArguments,
-) -> Result<gatk_tools::read_metadata::ReadMetadata, Thrown> {
-    use gatk_tools::read_metadata::ReadMetadata;
-    let ignored_contigs = cross_contigs_to_ignore(parser, header)?;
-    ReadMetadata::with_arguments(header, records, arguments_read, ignored_contigs)
-        .map_err(sv_metadata_failure)
 }
 
 /// Every partition into `builder`, its reads taken as they come. A read refused anywhere in a
@@ -2621,6 +2612,67 @@ fn sv_assembly_interpretation(
         number_or(parser, "min-align-length", 50),
     );
     write("merged_simple.vcf", &filtered)
+}
+
+/// `StructuralVariantDiscoverer.onTraversalSuccess` where some contig is a complex event: what
+/// [`sv_assembly_interpretation`] does, in one list and one file.
+///
+/// The walker compares no truth and stops on the classes' own exceptions, in no Spark task.
+pub(crate) fn sv_discovery_with_complex(
+    parser: &Parser,
+    tool: &str,
+    header: &SamHeader,
+    records: &[BamRecord],
+    canonical: &[String],
+    output: &str,
+) -> Result<(), Thrown> {
+    use gatk_tools::sv_discovery::assembly;
+    let failed = |message: String| {
+        Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            message,
+        )
+    };
+    let cnv_calls = match argument(parser, "cnv-calls") {
+        Some(path) => Some(load_cnv_calls(&path, header, &sv_sample_id(header)?)?),
+        None => None,
+    };
+    let reference = argument(parser, "reference").ok_or_else(|| {
+        Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
+    })?;
+    let reference = &mut SparkReference::open(&reference)?;
+
+    let classified = assembly::preprocess(records, header, canonical).map_err(failed)?;
+    let mut variants = assembly::simple_calls(&classified, header, reference)
+        .and_then(|calls| calls.variants(header, cnv_calls.as_deref()))
+        .map_err(failed)?;
+    let complex = assembly::complex_calls(&classified, header, reference).map_err(failed)?;
+    variants.extend(assembly::zero_or_one_segment_variants(&complex, reference).map_err(failed)?);
+    let from_segments = assembly::multi_segment_variants(&complex, reference).map_err(failed)?;
+    let from_pairs = assembly::pair_iteration_adjacencies(&complex, records, header, canonical)
+        .and_then(|pairs| {
+            assembly::pair_iteration_variants(
+                &pairs,
+                &complex,
+                header,
+                reference,
+                cnv_calls.as_deref(),
+            )
+        })
+        .map_err(failed)?;
+    variants.extend(assembly::remove_duplicates(from_segments, from_pairs).map_err(failed)?);
+    let kept = assembly::filter_merged(
+        variants,
+        number_or(parser, "min-mq", 30),
+        number_or(parser, "min-align-length", 50),
+    );
+    write_sv_vcf(
+        parser,
+        tool,
+        header,
+        &assembly::sorted(&kept, header),
+        output,
+    )
 }
 
 /// `SVUtils.getCanonicalChromosomes`.
@@ -3552,12 +3604,16 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let mut chunks = Vec::new();
+    let mut contigs = Vec::new();
     for sequence in &dictionary.sequences {
         let bases = reference
             .query(&sequence.name, 1, sequence.length)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        kmers::chunk_contig(&bases, k, &mut chunks);
+        contigs.push(bases);
+    }
+    let mut chunks = Vec::new();
+    for bases in &contigs {
+        kmers::chunk_contig(bases, k, &mut chunks);
     }
     if k < 0 {
         return Err(illegal("provided kmer size is non positive"));
@@ -3598,11 +3654,12 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
                 "String index out of range: 0",
             ),
             kmers::KmerFailure::Table(failed) => {
-                Thrown::non_user("java.lang.IllegalStateException", failed.0)
+                Thrown::non_user("java.lang.IllegalStateException", failed.message())
             }
         })?;
-        kill_list = kmers::uniquify(&kill_list, &extra)
-            .map_err(|failed| Thrown::non_user("java.lang.IllegalStateException", failed.0))?;
+        kill_list = kmers::uniquify(&kill_list, &extra).map_err(|failed| {
+            Thrown::non_user("java.lang.IllegalStateException", failed.message())
+        })?;
     }
     std::fs::write(&output, kmers::kmers_file(&kill_list, k)).map_err(|error| {
         Thrown::user(format!(
@@ -6930,21 +6987,15 @@ fn write_aligned_reads(
     }
 }
 
-/// The header `GATKSparkTool`'s merger makes of the input's, and its order: the current version,
-/// `GO` and then `SO` behind what else `@HD` holds.
+/// The header `GATKSparkTool`'s merger makes of the input's, and its order: of `@HD` the current
+/// version, `GO` and then `SO`, and nothing else the input's line held (`SS`, say).
 fn disq_header(header: &SamHeader) -> (SamHeader, Option<String>) {
-    let mut header = header.clone();
+    let mut written = header.clone();
+    written.attributes = SamHeader::default().attributes;
+    written.set_group_order(header.attributes.get("GO").unwrap_or("none"));
     let sort_order = header.attributes.get("SO").map(str::to_string);
-    let group_order = header.attributes.get("GO").unwrap_or("none").to_string();
-    header.attributes.remove("SO");
-    header.attributes.remove("GO");
-    header.attributes.set(
-        htsjdk_bam::header::VERSION_TAG,
-        htsjdk_bam::header::CURRENT_VERSION,
-    );
-    header.set_group_order(&group_order);
-    header.set_sort_order(sort_order.as_deref().unwrap_or("unsorted"));
-    (header, sort_order)
+    written.set_sort_order(sort_order.as_deref().unwrap_or("unsorted"));
+    (written, sort_order)
 }
 
 /// A read of the output and the partition it is written in, partitions in order; `None` opens a
@@ -8008,13 +8059,19 @@ pub fn bqsr_pipeline_spark(parser: &Parser) -> Outcome {
 }
 
 /// `addVCFsForSpark`: a known-sites file is shipped to the executors by its extension, so a BED,
-/// which the walker reads, is refused before a read is.
+/// which the walker reads, is refused before a read is, and so is a file that is not there.
 fn spark_known_sites(parser: &Parser) -> Result<(), Thrown> {
     for path in arguments(parser, "known-sites") {
         if !(path.ends_with(".vcf") || path.ends_with(".vcf.gz")) {
             return Err(Thrown::non_user(
                 "java.lang.IllegalArgumentException",
                 "Unrecognized known sites file extension. Must be .vcf or .vcf.gz",
+            ));
+        }
+        if !std::path::Path::new(&path).exists() {
+            return Err(Thrown::non_user(
+                "java.io.FileNotFoundException",
+                format!("File file:{} does not exist", absolute_path(&path)),
             ));
         }
     }

@@ -11,14 +11,14 @@
 //! holds one count per sample.
 
 use crate::print_read_counts::DepthEvidence;
-use crate::sv_evidence_text::{Evidence, Kind};
+use crate::sv_evidence_text::{Detail, Kind, Record};
 
 /// `BlockCompressedIntervalStream.FILE_POINTER_OFFSET`.
 const FILE_POINTER_OFFSET: usize = 22;
 
 /// What a `.bci` holds.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Bci<R = Evidence> {
+pub struct Bci<R = Record> {
     pub class_name: String,
     pub version: String,
     pub samples: Vec<String>,
@@ -104,41 +104,32 @@ pub enum BciError {
 /// An index into the header's samples or contigs, as the name it stands for.
 type Name<'a> = &'a dyn Fn(i32) -> Result<String, String>;
 
-/// Reads a `.bci` of `kind`.
+/// Reads a `.bci` of `kind`, which is pairs, split reads or B-allele fractions.
 pub fn read(bytes: &[u8], kind: Kind) -> Result<Bci, BciError> {
     read_any(bytes, |input, sample, contig| {
-        Ok(match kind {
-            Kind::Baf => {
-                let sample = sample(input.int()?)?;
-                Evidence::Baf {
-                    contig: contig(input.int()?)?,
-                    position: input.int()?,
-                    value: input.double()?,
-                    sample,
-                }
-            }
+        let sample = sample(input.int()?)?;
+        let (own_contig, start) = (contig(input.int()?)?, input.int()?);
+        let detail = match kind {
+            Kind::Baf => Detail::Baf(input.double()?),
             Kind::Split => {
-                let sample = sample(input.int()?)?;
-                Evidence::Split {
-                    contig: contig(input.int()?)?,
-                    position: input.int()?,
-                    count: input.int()?,
-                    right: input.boolean()?,
-                    sample,
-                }
+                let count = input.int()?;
+                let right = input.boolean()?;
+                Detail::Split { right, count }
             }
-            Kind::Pair => {
-                let sample = sample(input.int()?)?;
-                Evidence::Pair {
-                    contig: contig(input.int()?)?,
-                    start: input.int()?,
-                    start_strand: input.boolean()?,
-                    end_contig: contig(input.int()?)?,
-                    end: input.int()?,
-                    end_strand: input.boolean()?,
-                    sample,
-                }
-            }
+            Kind::Pair => Detail::Pair {
+                strand: input.boolean()?,
+                mate_contig: contig(input.int()?)?,
+                mate_start: input.int()?,
+                mate_strand: input.boolean()?,
+            },
+            Kind::Site | Kind::Depth => return Err(format!("{kind:?} evidence is not ported")),
+        };
+        Ok(Record {
+            contig: own_contig,
+            start,
+            end: start,
+            sample,
+            detail,
         })
     })
     .map_err(BciError::Malformed)?
@@ -277,23 +268,14 @@ mod tests {
         let bci = read(&file(&payload), Kind::Baf).expect("a .bci");
         assert_eq!(bci.samples, vec!["s1".to_string(), "s2".to_string()]);
         assert_eq!(bci.dictionary, vec![("chr1".to_string(), 1000)]);
-        assert_eq!(
-            bci.records,
-            vec![
-                Evidence::Baf {
-                    contig: "chr1".to_string(),
-                    position: 5,
-                    value: 0.25,
-                    sample: "s2".to_string()
-                },
-                Evidence::Baf {
-                    contig: "chr1".to_string(),
-                    position: 9,
-                    value: 0.5,
-                    sample: "s1".to_string()
-                },
-            ]
-        );
+        let baf = |position, value, sample: &str| Record {
+            contig: "chr1".to_string(),
+            start: position,
+            end: position,
+            sample: sample.to_string(),
+            detail: Detail::Baf(value),
+        };
+        assert_eq!(bci.records, vec![baf(5, 0.25, "s2"), baf(9, 0.5, "s1")]);
     }
 
     #[test]

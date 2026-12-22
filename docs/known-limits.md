@@ -29,7 +29,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 
 | kind | what is refused |
 |---|---|
-| formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; Funcotator `vcf`/`simpleXSV` data sources; an indexless `--features-file` |
+| formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; an indexless `--features-file` |
 | engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
 | second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT`; FilterAlignmentArtifacts realignment |
 | PairHMM | `-pairHMM ORIGINAL` and `EXACT` |
@@ -38,7 +38,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 | unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1; GroundTruthReadsBuilder `--subsampling-ratio` (an unseeded `java.util.Random` has no byte to match) |
 | unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
 | JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
-| remote storage | HDFS and remote GenomicsDB workspaces (`gendb.gs://`). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |
+| remote storage | HDFS, remote GenomicsDB workspaces (`gendb.gs://`) and Funcotator's remote data sources (its bundle's gnomAD, which is a `gs://` name in a config). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |
 | GenomicsDBImport | 18 options, among them `--merge-contigs-into-num-partitions` and `--consolidate` over an update |
 | Python-backed tools | a missing Python package, `--python-script`, gcnvkernel's host-compiled C |
 
@@ -102,7 +102,7 @@ stay, and why:
 | HaplotypeCaller `testPairHMMResultsFile[0]`, `testVCFModeIsConcordantWithGATK3_8Results` (2), HaplotypeCallerSpark's one | they ask for the AVX PairHMM: the reference refuses, the port runs it |
 | AlleleFrequencyQC, VariantRecalibrator `testInGatkLiteDocker` | they write into the test resources, which are mounted read-only |
 | Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | the Permutect training set is drawn with an unseeded shuffle: the reference differs from itself |
-| Funcotator (2), FuncotateSegments (3) | `simpleXSV` and `vcf` data sources (section 1) |
+| Funcotator (85 of 87) | they are counted as matches and are none: CI had not fetched the references' archives, so each side only failed to unpack them |
 | GenomicsDBImport `testGenomicsDBImportFileInputsAgainstCombineGVCFMergeContigsToSinglePartition` | the contig merge (section 1) |
 | FilterAlignmentArtifacts `testDreamTruthData` | the realignment (section 1) |
 | HaplotypeCaller `testPairHMMResultsFile[2]`, `[3]` | the `ORIGINAL` and `EXACT` PairHMM (section 1) |

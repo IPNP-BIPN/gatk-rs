@@ -126,54 +126,62 @@ fn adjacent(left: &DepthEvidence, right: &DepthEvidence) -> bool {
     left.contig == right.contig && left.end + 1 == right.start
 }
 
-/// `apply` over every record, then `onTraversalSuccess`: the records the sink was handed.
+/// The bin being accumulated, which the next one joins or sends to the sink.
 ///
 /// The counts are summed as Java ints, so a sum past `i32::MAX` wraps, and two adjacent bins with
 /// different numbers of counts are refused where they meet rather than widened.
+pub struct Condenser {
+    arguments: Arguments,
+    held: Option<DepthEvidence>,
+}
+
+impl Condenser {
+    pub fn new(arguments: Arguments) -> Self {
+        Condenser {
+            arguments,
+            held: None,
+        }
+    }
+
+    /// `apply`: the bin this record sends to the sink, if any.
+    pub fn apply(&mut self, record: DepthEvidence) -> Result<Option<DepthEvidence>, CondenseError> {
+        if let Some(held) = &mut self.held {
+            // The length of what is already held, tested BEFORE this record joins it.
+            if adjacent(held, &record) && held.length() < self.arguments.max_interval_length {
+                if held.counts.len() != record.counts.len() {
+                    return Err(CondenseError::CountMismatch);
+                }
+                for (sum, count) in held.counts.iter_mut().zip(&record.counts) {
+                    *sum = sum.wrapping_add(*count);
+                }
+                held.end = record.end;
+                return Ok(None);
+            }
+        }
+        let written = self.finish();
+        self.held = Some(record);
+        Ok(written)
+    }
+
+    /// `onTraversalSuccess`: the last bin, unless it is too short.
+    pub fn finish(&mut self) -> Option<DepthEvidence> {
+        self.held
+            .take()
+            .filter(|held| held.length() >= self.arguments.min_interval_length)
+    }
+}
+
+/// [`Condenser`] over every record: the records the sink was handed.
 pub fn condense(
     records: &[DepthEvidence],
     arguments: &Arguments,
 ) -> Result<Vec<DepthEvidence>, CondenseError> {
+    let mut condenser = Condenser::new(*arguments);
     let mut written = Vec::new();
-    let mut accumulator: Option<DepthEvidence> = None;
     for record in records {
-        let held = match accumulator {
-            None => {
-                accumulator = Some(record.clone());
-                continue;
-            }
-            Some(ref held) => held.clone(),
-        };
-        // The length of what is already held, tested BEFORE this record joins it.
-        let length = held.length();
-        if !adjacent(&held, record) || length >= arguments.max_interval_length {
-            if length >= arguments.min_interval_length {
-                written.push(held);
-            }
-            accumulator = Some(record.clone());
-            continue;
-        }
-        if held.counts.len() != record.counts.len() {
-            return Err(CondenseError::CountMismatch);
-        }
-        let counts = held
-            .counts
-            .iter()
-            .zip(&record.counts)
-            .map(|(left, right)| left.wrapping_add(*right))
-            .collect();
-        accumulator = Some(DepthEvidence {
-            contig: record.contig.clone(),
-            start: held.start,
-            end: record.end,
-            counts,
-        });
+        written.extend(condenser.apply(record.clone())?);
     }
-    if let Some(held) = accumulator {
-        if held.length() >= arguments.min_interval_length {
-            written.push(held);
-        }
-    }
+    written.extend(condenser.finish());
     Ok(written)
 }
 

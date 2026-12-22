@@ -1126,6 +1126,59 @@ fn a_read_without_an_interval_asks_for_no_known_site() {
     }
 }
 
+/// Known sites are queried, which takes their index. The Spark tools ask for it in a task, so its
+/// lack is no error of the user's, and with no read to query for it is not missed.
+#[test]
+fn known_sites_without_an_index_are_refused_by_a_task() {
+    let read = matching(9, "10M", 10, "RG:Z:g1");
+    let missing = "java.io.FileNotFoundException: File file:/none.vcf does not exist";
+    for (tool, sam, sites, expected, refusal) in [
+        (
+            "BaseRecalibratorSpark -O {out}",
+            &read[..],
+            "{unindexed}",
+            3,
+            RANDOM_ACCESS,
+        ),
+        (
+            "BQSRPipelineSpark -O {bam}",
+            &read,
+            "{unindexed}",
+            3,
+            RANDOM_ACCESS,
+        ),
+        (
+            "ReadsPipelineSpark -O {vcf}",
+            &read,
+            "{unindexed}",
+            3,
+            RANDOM_ACCESS,
+        ),
+        (
+            "BaseRecalibratorSpark -O {out}",
+            SHORT,
+            "{unindexed}",
+            0,
+            "",
+        ),
+        (
+            "BaseRecalibratorSpark -O {out}",
+            SHORT,
+            "/none.vcf",
+            3,
+            missing,
+        ),
+    ] {
+        let command = format!("{tool} -I {{in}} -R {{ref}} --known-sites {sites}");
+        let command: Vec<_> = command.split(' ').collect();
+        let (status, stderr, _) = run("unindexed", sam, &command);
+        assert_eq!(status, expected, "{command:?}: {stderr}");
+        assert!(stderr.contains(refusal), "{command:?}: {stderr}");
+    }
+}
+
+const RANDOM_ACCESS: &str = "must support random access to enable queries by interval";
+
 /// To Java a quality of 128 or more is negative: too low to be recalibrated or counted, and refused
 /// where a read is given its qualities. Measured in the recalibration tools and
 /// `PathSeqFilterSpark`; the others are from the source.

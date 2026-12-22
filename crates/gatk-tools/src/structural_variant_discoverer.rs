@@ -34,9 +34,6 @@ use crate::sv_novel_adjacency::{
 };
 use std::collections::BTreeMap;
 
-/// `gatk_rs::PortLimitation`, the class a refusal of the complex-event path is reported under.
-pub const PORT_LIMITATION: &str = crate::main_entry::PORT_LIMITATION;
-
 /// `StructuralVariationDiscoveryArgumentCollection.STRUCTURAL_VARIANT_SIZE_LOWER_BOUND`.
 const SIZE_LOWER_BOUND: i32 = 50;
 /// `CHIMERIC_ALIGNMENTS_HIGHMQ_THRESHOLD`, which `HQ_MAPPINGS` counts.
@@ -644,12 +641,14 @@ fn filter_merged_variant_list(
 }
 
 /// `processContigAlignments`: one contig's lines, interpreted, and what they add to the evidence.
+/// Whether it aligns as a complex event, which adds nothing here.
 fn process_contig(
     reads: &[ContigRead],
     dictionary: &Dictionary,
     canonical: &[String],
     evidence: &mut Vec<(NovelAdjacency, Vec<SimpleChimera>)>,
-) -> Result<(), SvError> {
+) -> Result<bool, SvError> {
+    let mut complex = false;
     let mut alignments = Vec::with_capacity(reads.len());
     let mut name = String::new();
     let mut sequence: Option<Vec<u8>> = None;
@@ -672,7 +671,7 @@ fn process_contig(
     };
     let contig = AlignedContig::new(&name, sequence, alignments);
     if !contig.has_good_mq() {
-        return Ok(());
+        return Ok(false);
     }
     for fine_tuned in contig.reconstruct_from_best_configuration(canonical, SCORE_DIFF_TOLERANCE)? {
         match fine_tuned.signature() {
@@ -697,23 +696,16 @@ fn process_contig(
                     None => evidence.push((adjacency, vec![chimera])),
                 }
             }
-            AlignmentSignature::Complex => {
-                return Err(SvError::new(
-                    PORT_LIMITATION,
-                    format!(
-                        "Contig {} aligns as a complex event, which StructuralVariantDiscoverer interprets through CpxVariantInterpreter; that path is a GATK feature this port does not carry yet. This message is the port's own and not GATK's.",
-                        fine_tuned.contig.name
-                    ),
-                ));
-            }
+            AlignmentSignature::Complex => complex = true,
             AlignmentSignature::Normal | AlignmentSignature::Unknown => {}
         }
     }
-    Ok(())
+    Ok(complex)
 }
 
 /// The whole tool from the reads that reached `apply` to the records `SVVCFWriter` is handed,
-/// in the order it writes them.
+/// in the order it writes them. `None` where a contig aligns as a complex event: the caller then
+/// takes [`crate::sv_discovery::assembly`], which has the classes for both kinds.
 ///
 /// `reference` answers `ReferenceContext.getBases(window)`, trimming included. The evidence map
 /// is walked in insertion order where the reference walks a `HashMap`; the records are sorted
@@ -725,16 +717,20 @@ pub fn discover(
     cnv_calls: Option<&[CnvCall]>,
     arguments: &DiscoveryArguments,
     reference: &mut dyn FnMut(&Interval) -> Result<Vec<u8>, SvError>,
-) -> Result<Vec<VariantRecord>, SvError> {
+) -> Result<Option<Vec<VariantRecord>>, SvError> {
     let mut evidence: Vec<(NovelAdjacency, Vec<SimpleChimera>)> = Vec::new();
+    let mut complex = false;
     let mut start = 0;
     while start < reads.len() {
         let mut end = start + 1;
         while end < reads.len() && reads[end].name == reads[start].name {
             end += 1;
         }
-        process_contig(&reads[start..end], dictionary, canonical, &mut evidence)?;
+        complex |= process_contig(&reads[start..end], dictionary, canonical, &mut evidence)?;
         start = end;
+    }
+    if complex {
+        return Ok(None);
     }
     let mut variants = Vec::new();
     for (adjacency, chimeras) in &evidence {
@@ -745,7 +741,7 @@ pub fn discover(
     }
     let mut kept = filter_merged_variant_list(variants, arguments)?;
     sort_variants(&mut kept, dictionary)?;
-    Ok(kept)
+    Ok(Some(kept))
 }
 
 /// `SVVCFWriter.sortVariantsByCoordinate`: position, then inserted sequence, then ID, stably.

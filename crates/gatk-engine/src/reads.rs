@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
-use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::header::{SamHeader, SequenceRecord};
 use htsjdk_bam::record::{cg_tag, is_sentinel_cigar, BamRecord, DecodeError, MAX_CIGAR_OPERATORS};
 use htsjdk_bam::tag::TagValue;
 use htsjdk_bgzf::read::{BgzfError, BgzfReader};
@@ -583,6 +583,7 @@ impl CompressedFile {
 }
 
 const SAM_FORMAT: &str = "htsjdk.samtools.SAMFormatException";
+const RUNTIME_EOF: &str = "htsjdk.samtools.util.RuntimeEOFException";
 
 /// What `BAMRecordCodec.decode` throws over a record [`BamRecord::decode`] refuses.
 fn record_refused(error: DecodeError) -> ReadsError {
@@ -721,6 +722,11 @@ impl Prefetch {
     }
 }
 
+/// [`read_header`] of the BAM at `path`, for a tool that copies its blocks and opens no source.
+pub fn bam_header(path: &Path) -> Result<(SamHeader, usize), ReadsError> {
+    read_header(&CompressedFile::open(path)?)
+}
+
 /// `BAMFileReader.readHeader`, inflating only the blocks the header spans: the header, and where
 /// the records start.
 fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsError> {
@@ -742,7 +748,7 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
                 }
                 None => {
                     return Err(ReadsError::Thrown {
-                        class: "htsjdk.samtools.util.RuntimeEOFException",
+                        class: RUNTIME_EOF,
                         message: format!(
                             "Premature EOF. Expected {length} but only received {}; BinaryCodec in \
                              readmode; streamed file (filename not available)",
@@ -764,6 +770,21 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
             message: format!("{message} file {}", compressed.name),
         })
     };
+    let illegal = |message: String| ReadsError::Thrown {
+        class: "java.lang.IllegalArgumentException",
+        message,
+    };
+    // `SAMSequenceDictionary.addSequence`, which takes a name once.
+    let each_once = |sequences: &[SequenceRecord]| {
+        let mut names = std::collections::HashSet::new();
+        match sequences.iter().find(|record| !names.insert(&record.name)) {
+            Some(again) => Err(illegal(format!(
+                "Cannot add sequence that already exists in SAMSequenceDictionary: {}",
+                again.name
+            ))),
+            None => Ok(()),
+        }
+    };
 
     if read(4)? != b"BAM\x01" {
         return Err(ReadsError::Thrown {
@@ -772,7 +793,14 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
         });
     }
     let length = int(read(4)?);
-    let mut header = htsjdk_bam::reader::parse_header_text(&string(read(length)?));
+    // `parseSQLine` passes over a line without either tag.
+    let named = |line: &&str| {
+        !line.starts_with("@SQ\t") || (line.contains("\tSN:") && line.contains("\tLN:"))
+    };
+    let text = string(read(length)?);
+    let text: String = text.split_inclusive('\n').filter(named).collect();
+    let mut header = htsjdk_bam::reader::parse_header_text(&text);
+    each_once(&header.sequences)?;
     let count = int(read(4)?);
     // The text may name no sequence, and then the binary ones are the header's.
     let binary_only = header.sequences.is_empty();
@@ -783,17 +811,30 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
             header.sequences.len()
         ));
     }
-    for index in 0..count.max(0) as usize {
+    if count < 0 {
+        return Err(illegal(format!("Illegal Capacity: {count}")));
+    }
+    for index in 0..count as usize {
         let length = int(read(4)?);
         if length <= 1 {
             return refused("Invalid BAM file header: missing sequence name in".to_string());
         }
         let name = string(read(length - 1)?);
-        read(1)?;
+        // `readByte`, whose own words count nothing.
+        read(1).map_err(|error| match error {
+            ReadsError::Thrown {
+                class: RUNTIME_EOF, ..
+            } => ReadsError::Thrown {
+                class: RUNTIME_EOF,
+                message: "Premature EOF; BinaryCodec in readmode; streamed file (filename not \
+                          available)"
+                    .to_string(),
+            },
+            error => error,
+        })?;
         let length = int(read(4)?);
         if binary_only {
-            let record = htsjdk_bam::header::SequenceRecord::new(&name, length);
-            header.sequences.push(record);
+            header.sequences.push(SequenceRecord::new(&name, length));
         } else if header.sequences[index].name != name {
             return refused(format!(
                 "For sequence {index}, text and binary have different names in"
@@ -803,6 +844,9 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
                 "For sequence {index}, text and binary have different lengths in"
             ));
         }
+    }
+    if binary_only {
+        each_once(&header.sequences)?;
     }
     Ok((header, at))
 }
@@ -926,9 +970,9 @@ struct Bam {
 pub type DecodedRecords = Box<dyn Iterator<Item = Result<BamRecord, ReadsError>>>;
 
 /// Decodes a file from its start: every record in file order, or at least the records that overlap
-/// the intervals.
+/// the intervals. The flag says that they are only counted: [`ReadsDataSource::only_count`].
 pub type Decode =
-    Box<dyn Fn(Option<&[QueryInterval]>) -> Result<DecodedRecords, ReadsError> + Send + Sync>;
+    Box<dyn Fn(Option<&[QueryInterval]>, bool) -> Result<DecodedRecords, ReadsError> + Send + Sync>;
 
 /// Writes the same records as a BAM and opens it, with its index when the file has one.
 pub type Transcode = Box<dyn Fn() -> Result<ReadsDataSource, ReadsError> + Send + Sync>;
@@ -943,6 +987,7 @@ struct Decoded {
     queried: std::sync::Mutex<bool>,
     /// See [`ReadsDataSource::scan`].
     scanned: bool,
+    counted: bool,
 }
 
 /// What `SamFileHeaderMerger` maps an input's ids to, for the records `MergingSamRecordIterator`
@@ -1016,6 +1061,7 @@ impl ReadsDataSource {
                 indexed,
                 queried: std::sync::Mutex::new(false),
                 scanned: false,
+                counted: false,
             }),
             header,
             path: named_path(path),
@@ -1078,6 +1124,21 @@ impl ReadsDataSource {
         if let Some(merge) = &mut self.merge {
             merge.others.iter_mut().for_each(Self::leave_cigars);
         }
+    }
+
+    /// For a tool that only counts reads. A file that is decoded is read and checked as whole as for
+    /// any other tool, but its records may hold no name, no tag but the read group, and an `N` for
+    /// each base; the flags, places, cigar, qualities and insert size are their own.
+    pub fn only_count(&mut self) {
+        // Several inputs are merged by the names too.
+        if let (Some(decoded), None) = (&mut self.decoded, &self.merge) {
+            decoded.counted = true;
+        }
+    }
+
+    /// Whether the records come from the bytes of one BAM, as they are there.
+    pub fn is_bam(&self) -> bool {
+        self.merge.is_none() && self.decoding().is_none() && !self.sorts_tags
     }
 
     /// Whether a walker's traversal of this source ends with the unplaced unmapped reads.
@@ -1238,8 +1299,7 @@ impl ReadsDataSource {
             }
             read => read?,
         };
-        if let Some(record) = &record {
-            let record: &BamRecord = record.borrow();
+        if let Some(record) = record.as_ref().map(T::borrow) {
             let known = -1..self.header.sequences.len() as i32;
             for index in [record.reference_index, record.mate_reference_index] {
                 if !known.contains(&index) {
@@ -1364,7 +1424,7 @@ impl ReadsDataSource {
                 );
             if first {
                 return Ok(self.records(Kind::Decoded {
-                    records: (decoded.decode)(Some(&optimized))?,
+                    records: (decoded.decode)(Some(&optimized), decoded.counted)?,
                     filter: Some(IntervalFilter::new(&optimized, false)),
                 }));
             }
@@ -1479,7 +1539,7 @@ impl ReadsDataSource {
     fn records_all_one(&self) -> Result<Records<'_>, ReadsError> {
         if let Some(decoded) = self.decoding() {
             return Ok(self.records(Kind::Decoded {
-                records: (decoded.decode)(None)?,
+                records: (decoded.decode)(None, decoded.counted)?,
                 filter: None,
             }));
         }
@@ -1812,37 +1872,34 @@ impl Iterator for Records<'_> {
     type Item = Result<BamRecord, ReadsError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // `BAMFileIterator.mNextRecord`, and under a query the two iterators around it that hold a
-        // record too. A merge holds one of each input, and a CRAM or SAM text none.
-        let held = match self.kind {
-            Kind::Stream(_) | Kind::Tail(_) => 1,
-            Kind::Chunks { filter: None, .. } => 1,
-            Kind::Chunks { .. } | Kind::Unmapped { .. } => 3,
-            Kind::Decoded { .. } | Kind::Scan { .. } | Kind::Merge(_) | Kind::Done => 0,
-        };
-        let mut sorter = self.sorter.take();
-        let mut decode = |bytes: &[u8]| decoded(sorted_tags(&mut sorter, bytes));
+        let held = self.held();
+        let Records {
+            source,
+            kind,
+            sorter,
+            ahead,
+        } = self;
+        let mut decode = |bytes: &[u8]| decoded(sorted_tags(sorter, bytes));
         let next = loop {
-            match self.advance(&mut decode) {
-                Ok(Some(record)) if self.ahead.len() < held => self.ahead.push_back(record),
+            match kind.advance(source, &mut decode) {
+                Ok(Some(record)) if ahead.len() < held => ahead.push_back(record),
                 Ok(Some(record)) => {
-                    self.ahead.push_back(record);
-                    break Ok(self.ahead.pop_front());
+                    ahead.push_back(record);
+                    break Ok(ahead.pop_front());
                 }
                 Ok(None) => {
-                    self.kind = Kind::Done;
-                    break Ok(self.ahead.pop_front());
+                    *kind = Kind::Done;
+                    break Ok(ahead.pop_front());
                 }
                 Err(error) => {
                     // An error ends the traversal, as the `Vec` forms' `?` did.
-                    self.kind = Kind::Done;
-                    self.ahead.clear();
+                    *kind = Kind::Done;
+                    ahead.clear();
                     break Err(error);
                 }
             }
         };
-        self.sorter = sorter;
-        if let (Ok(Some(record)), true) = (&next, self.source.asks_for_cigars) {
+        if let (Ok(Some(record)), true) = (&next, source.asks_for_cigars) {
             ask_for_cigar(record);
         }
         next.transpose()
@@ -1900,11 +1957,27 @@ impl<'a> Records<'a> {
         self.next_as(&mut decoded)
     }
 
-    fn next_as<T: Borrow<BamRecord> + From<BamRecord>>(
+    /// How many records are read before the first is handed out: `BAMFileIterator.mNextRecord`, and
+    /// under a query the two iterators around it that hold a record too. A merge holds one of each
+    /// input, and a CRAM or SAM text none.
+    pub fn held(&self) -> usize {
+        match self.kind {
+            Kind::Stream(_) | Kind::Tail(_) => 1,
+            Kind::Chunks { filter: None, .. } => 1,
+            Kind::Chunks { .. } | Kind::Unmapped { .. } => 3,
+            Kind::Decoded { .. } | Kind::Scan { .. } | Kind::Merge(_) | Kind::Done => 0,
+        }
+    }
+
+    /// The next record as `decode` makes it of its bytes, at once: a caller that is refused the one
+    /// after takes back the last [`Self::held`], which the iterator would not have handed out yet.
+    /// `decode` is given the records too that the intervals then leave out, and none of those a
+    /// source has decoded itself, for which [`ReadsDataSource::is_bam`] is false.
+    pub fn next_as<T: Borrow<BamRecord> + From<BamRecord>>(
         &mut self,
         decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
     ) -> Option<Result<T, ReadsError>> {
-        let next = self.advance(decode);
+        let next = self.kind.advance(self.source, decode);
         if let (Ok(Some(record)), true) = (&next, self.source.asks_for_cigars) {
             ask_for_cigar(record.borrow());
         }
@@ -1926,14 +1999,16 @@ impl<'a> Records<'a> {
             _ => None,
         }
     }
+}
 
+impl<'a> Kind<'a> {
     /// The next record, from `decode` where it is read from its blocks.
     fn advance<T: Borrow<BamRecord> + From<BamRecord>>(
         &mut self,
+        source: &'a ReadsDataSource,
         decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
     ) -> Result<Option<T>, ReadsError> {
-        let source = self.source;
-        match &mut self.kind {
+        match self {
             Kind::Done => Ok(None),
             Kind::Merge(merging) => Ok(merging.next_record()?.map(T::from)),
             Kind::Stream(stream) => source.resolved(stream.next_record(decode)),
@@ -1952,7 +2027,7 @@ impl<'a> Records<'a> {
                 }
             },
             Kind::Scan { records, intervals } => loop {
-                let Some(record) = records.advance(decode)? else {
+                let Some(record) = records.kind.advance(records.source, decode)? else {
                     return Ok(None);
                 };
                 if source.is_wanted(record.borrow(), intervals) {
@@ -3216,7 +3291,7 @@ pub fn ask_for_cigar(record: &BamRecord) {
 }
 
 /// `BAMRecordCodec.decode` on one record's bytes, its length word first.
-fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
+pub fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
     match decode_record(bytes) {
         Ok(Some((record, _))) => Ok(Some(record)),
         Ok(None) => Ok(None),

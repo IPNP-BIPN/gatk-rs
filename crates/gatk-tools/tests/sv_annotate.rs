@@ -19,8 +19,9 @@ use gatk_corpus as corpus;
 use gatk_tools::sv_annotate::{
     annotate_breakend, annotate_copy_number_variant, annotate_duplication,
     annotate_structural_variant, annotation_type_for_breakend, count_breakends_inside_feature,
-    promoter_interval, sv_segments, AnnotateError, Annotation, ComplexSubtype, Feature,
-    FeatureKind, Interval, NonCodingElement, SvType, Transcript, Variant,
+    non_coding_tree, promoter_interval, sv_segments, AnnotateError, Annotation, ComplexSubtype,
+    Feature, FeatureKind, GtfIntervalTrees, Interval, NonCodingElement, SvType, Transcript,
+    Variant,
 };
 
 fn golden() -> String {
@@ -226,18 +227,17 @@ fn every_annotation_matches_the_golden() {
     let non_coding = non_coding(&text);
     let variants = variants(&text);
     let mut compared = 0;
+    let bed = non_coding_tree(non_coding);
     for (label, window, max_breakend, have_gtf, have_bed) in runs() {
+        let gtf = GtfIntervalTrees::new(transcripts.clone(), window).expect("a promoter window");
         let produced: Vec<Measured> = variants
             .iter()
             .map(|variant| {
                 rendered(
                     &annotate_structural_variant(
                         variant,
-                        &transcripts,
-                        &non_coding,
-                        have_gtf,
-                        have_bed,
-                        window,
+                        have_gtf.then_some(&gtf),
+                        have_bed.then_some(&bed),
                         max_breakend,
                     )
                     .unwrap_or_else(|error| panic!("{label}/{}: {}", variant.id, error.message())),
@@ -248,6 +248,58 @@ fn every_annotation_matches_the_golden() {
         compared += 1;
     }
     assert_eq!(compared, 6, "the runs that wrote records");
+}
+
+/// `SVIntervalTree.put` keeps one value per interval: of two transcripts over the same bases the
+/// GTF's last is annotated, and the exon the first alone has is an intron.
+#[test]
+fn the_last_transcript_over_an_interval_is_the_one_kept() {
+    let transcript = |gene: &str, exons: &[(i32, i32)]| Transcript {
+        gene_name: gene.to_string(),
+        contig: "chr1".to_string(),
+        start: 1000,
+        end: 9000,
+        negative_strand: false,
+        features: std::iter::once((FeatureKind::Transcript, 1000, 9000))
+            .chain(
+                exons
+                    .iter()
+                    .map(|&(start, end)| (FeatureKind::Cds, start, end)),
+            )
+            .map(|(kind, start, end)| Feature { kind, start, end })
+            .collect(),
+    };
+    let long = transcript("LONG", &[(1000, 1100), (5000, 5100), (8900, 9000)]);
+    let short = transcript("SHORT", &[(1000, 1100), (8900, 9000)]);
+    let deletion = Variant {
+        id: "del".to_string(),
+        contig: "chr1".to_string(),
+        position: 4900,
+        end: 5200,
+        sv_type: SvType::Del,
+        sv_length: 300,
+        contig2: None,
+        end2: None,
+        strands: None,
+        complex_type: None,
+        complex_intervals: Vec::new(),
+    };
+    let consequences = |transcripts: Vec<Transcript>| {
+        let gtf = GtfIntervalTrees::new(transcripts, 100).expect("a promoter window");
+        annotate_structural_variant(&deletion, Some(&gtf), None, -1)
+            .expect("an annotation")
+            .consequences
+    };
+    let one =
+        |consequence: &str, gene: &str| vec![(consequence.to_string(), vec![gene.to_string()])];
+    assert_eq!(
+        consequences(vec![long.clone(), short.clone()]),
+        one("PREDICTED_INTRONIC", "SHORT")
+    );
+    assert_eq!(
+        consequences(vec![short, long]),
+        one("PREDICTED_LOF", "LONG")
+    );
 }
 
 /// The four duplication answers over the same gene, differing only in where the two breakpoints
