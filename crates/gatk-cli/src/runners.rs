@@ -15288,19 +15288,24 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
             let limitation = || {
                 Thrown::non_user(
                     PORT_LIMITATION,
-                    format!("--copy-attr {key}: this tag's type is not converted by the port. This message is the port's own and not GATK's."),
+                    format!("--copy-attr {key}: this tag's value is not converted by the port. This message is the port's own and not GATK's."),
                 )
             };
-            let converted = match (attribute.kind.as_str(), value) {
-                ("Integer", TagValue::Int(number)) => Value::Int(*number),
-                ("Integer", TagValue::Str(text)) => {
-                    Value::Int(text.parse::<i64>().map_err(|_| limitation())?)
-                }
-                ("Float", _) | ("Integer", _) => return Err(limitation()),
-                (_, TagValue::Str(text)) => Value::Str(text.clone()),
-                (_, TagValue::Int(number)) => Value::Str(number.to_string()),
-                (_, TagValue::Char(c)) => Value::Str((*c as char).to_string()),
+            // Every kind goes through the tag's `toString()`, a number of the kind asked for aside,
+            // which its own text gives back.
+            let text = match value {
+                TagValue::Str(text) => text.clone(),
+                TagValue::Int(number) => number.to_string(),
+                TagValue::Char(c) => (*c as char).to_string(),
+                TagValue::Float(number) => java_float_to_string(*number),
                 _ => return Err(limitation()),
+            };
+            let converted = match attribute.kind.as_str() {
+                "Integer" => Value::Int(text.parse().map_err(|_| limitation())?),
+                "Float" => Value::Str(java_float_to_string(
+                    text.parse().map_err(|_| limitation())?,
+                )),
+                _ => Value::Str(text),
             };
             attributes.push((key, converted));
         }
