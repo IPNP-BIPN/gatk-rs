@@ -285,8 +285,8 @@ pub fn ground_truth_reads_builder(parser: &Parser) -> Outcome {
             "must use a flow based likelihood calculation engine".to_string(),
         ));
     }
-    let mut csv = gtrb::header();
-    csv.push('\n');
+    let mut csv = CsvOutput::create(&output)?;
+    csv.row(&gtrb::header())?;
     let result = ground_truth_reads_builder_traverse(
         parser,
         &source,
@@ -297,12 +297,7 @@ pub fn ground_truth_reads_builder(parser: &Parser) -> Outcome {
         &mut translators,
         &mut csv,
     );
-    let bytes = if output.ends_with(".gz") {
-        java_gzip(csv.as_bytes(), 6)
-    } else {
-        csv.into_bytes()
-    };
-    write_file(&output, &bytes)?;
+    csv.close()?;
     result?;
     Ok(None)
 }
@@ -316,7 +311,7 @@ fn ground_truth_reads_builder_traverse(
     filter: &Filter,
     ancestors: [&mut gatk_engine::reference::ReferenceFileSource; 2],
     translators: &mut Translators,
-    csv: &mut String,
+    csv: &mut CsvOutput,
 ) -> Result<(), Thrown> {
     use gatk_engine::read_utils;
     let [maternal_reference, paternal_reference] = ancestors;
@@ -353,7 +348,7 @@ fn ground_truth_reads_builder_traverse(
         ),
         None => None,
     };
-    let reads = gatk_tools::read_walker::traverse(source, intervals, filter)
+    let reads = gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
         .map_err(reads_traversal_error)?;
     let query = |source: &mut gatk_engine::reference::ReferenceFileSource,
                  contig: &str,
@@ -364,10 +359,11 @@ fn ground_truth_reads_builder_traverse(
             .map_err(|error| Thrown::user(format!("{error:?}")))
     };
     let mut count = 0i32;
-    for read in &reads {
+    for read in reads {
         if max_output_reads != 0 && count >= max_output_reads {
             break;
         }
+        let read = &read.map_err(reads_traversal_error)?;
         if min_mq != 0.0 && f64::from(read.mapping_quality) < min_mq {
             continue;
         }
@@ -655,8 +651,7 @@ fn ground_truth_reads_builder_traverse(
             interval(&scored[0]),
         ];
         if !no_output {
-            csv.push_str(&columns.join(","));
-            csv.push('\n');
+            csv.row(&columns.join(","))?;
         }
     }
     Ok(())

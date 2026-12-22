@@ -4504,6 +4504,58 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))
 }
 
+/// A CSV written a row at a time, gzipped where its name ends in `.gz`.
+struct CsvOutput {
+    path: String,
+    file: CsvFile,
+}
+
+enum CsvFile {
+    Plain(std::io::BufWriter<std::fs::File>),
+    Gzip(flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>),
+}
+
+impl CsvOutput {
+    fn create(path: &str) -> Result<CsvOutput, Thrown> {
+        let path = path.to_string();
+        let file = match std::fs::File::create(&path) {
+            Ok(file) => std::io::BufWriter::with_capacity(1 << 16, file),
+            Err(error) => return Err(csv_failure(&path, error)),
+        };
+        let file = if path.ends_with(".gz") {
+            // `GZIPOutputStream`'s header: no time, and an operating system it does not know.
+            let header = flate2::GzBuilder::new().operating_system(255);
+            CsvFile::Gzip(header.write(file, flate2::Compression::new(6)))
+        } else {
+            CsvFile::Plain(file)
+        };
+        Ok(CsvOutput { path, file })
+    }
+
+    fn row(&mut self, row: &str) -> Result<(), Thrown> {
+        use std::io::Write;
+        match &mut self.file {
+            CsvFile::Plain(file) => writeln!(file, "{row}"),
+            CsvFile::Gzip(file) => writeln!(file, "{row}"),
+        }
+        .map_err(|error| csv_failure(&self.path, error))
+    }
+
+    fn close(self) -> Result<(), Thrown> {
+        use std::io::Write;
+        match self.file {
+            CsvFile::Plain(file) => Ok(file),
+            CsvFile::Gzip(file) => file.finish(),
+        }
+        .and_then(|mut file| file.flush())
+        .map_err(|error| csv_failure(&self.path, error))
+    }
+}
+
+fn csv_failure(path: &str, error: std::io::Error) -> Thrown {
+    Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
+}
+
 /// What `FastaReferenceMaker` refused with, told apart by whose refusal it is.
 fn fasta_maker_error(error: gatk_tools::fasta_reference_maker::MakerError) -> Thrown {
     match error {
@@ -15725,13 +15777,12 @@ pub fn ground_truth_scorer(parser: &Parser) -> Outcome {
         None => None,
     };
     let add_mean_call = flag(parser, "add-mean-call");
-    let mut csv = String::new();
     let mut fields: Vec<&str> = gts::CSV_FIELD_ORDER_BASIC.to_vec();
     if add_mean_call {
         fields.extend(gts::MEAN_CALL_COLUMNS);
     }
-    csv.push_str(&fields.join(","));
-    csv.push('\n');
+    let mut csv = CsvOutput::create(&output)?;
+    csv.row(&fields.join(","))?;
     let report_path = argument(parser, "report-file");
     let quality_percentiles = scalar(parser, "quality-percentiles")
         .unwrap_or_else(|| gts::DEFAULT_QUALITY_PERCENTILES.to_string());
@@ -15753,22 +15804,23 @@ pub fn ground_truth_scorer(parser: &Parser) -> Outcome {
     );
 
     // `closeTool`, which runs whether or not the traversal finished.
-    let bytes = if output.ends_with(".gz") {
-        java_gzip(csv.as_bytes(), 6)
-    } else {
-        csv.into_bytes()
-    };
-    write_file(&output, &bytes)?;
+    csv.close()?;
     if let (Some(path), Some(report), Some(percentiles)) =
         (&report_path, &qual_report, &percentiles)
     {
-        let text = gts::report_text(
-            report,
-            percentiles,
-            &quality_percentiles,
-            flag(parser, "omit-zeros-from-report"),
-        );
-        write_file(path, text.as_bytes())?;
+        std::fs::File::create(path)
+            .and_then(|file| {
+                let mut file = std::io::BufWriter::new(file);
+                gts::write_report(
+                    &mut file,
+                    report,
+                    percentiles,
+                    &quality_percentiles,
+                    flag(parser, "omit-zeros-from-report"),
+                )?;
+                std::io::Write::flush(&mut file)
+            })
+            .map_err(|error| csv_failure(path, error))?;
     }
     traversed?;
     Ok(None)
@@ -15783,7 +15835,7 @@ fn ground_truth_scorer_traverse(
     intervals: &[gatk_engine::interval::SimpleInterval],
     filter: &Filter,
     prior: Option<&gatk_tools::ground_truth_scorer::GenomePrior>,
-    csv: &mut String,
+    csv: &mut CsvOutput,
     mut qual_report: Option<&mut gatk_tools::ground_truth_scorer::QualReport>,
     mut percentiles: Option<&mut Vec<gatk_tools::ground_truth_scorer::PercentileReport>>,
     add_mean_call: bool,
@@ -15827,7 +15879,7 @@ fn ground_truth_scorer_traverse(
         ),
         None => None,
     };
-    let reads = gatk_tools::read_walker::traverse(source, intervals, filter)
+    let reads = gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
         .map_err(reads_traversal_error)?;
     let period_guard = |bases: &[u8], flow_order: &str| {
         Thrown::non_user(
@@ -15841,7 +15893,10 @@ fn ground_truth_scorer_traverse(
     let clip_failed = |error: gatk_engine::clipping::ClipError| {
         Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
     };
-    for read in &reads {
+    let mut error_values = gts::ErrorValues::default();
+    let mut row = String::new();
+    for read in reads {
+        let read = &read.map_err(reads_traversal_error)?;
         if read.flags & 0x4 != 0 {
             continue;
         }
@@ -15977,6 +16032,7 @@ fn ground_truth_scorer_traverse(
             prior,
             percentiles.as_deref_mut(),
             exclude_zero_flows,
+            &mut error_values,
         );
         // `getFlowOrder()`: the first four flows of the read's own order.
         let read_flow_order: String = flow_read
@@ -16006,13 +16062,13 @@ fn ground_truth_scorer_traverse(
                     read_flow_order.as_bytes(),
                     reverse,
                     &errors,
+                    &mut error_values,
                 );
             }
         }
 
         // `emit`.
         use htsjdk_bam::tag::{Tag, TagValue};
-        let join = |values: &mut dyn Iterator<Item = String>| values.collect::<Vec<_>>().join(",");
         let rq = match clipped.tags.get(Tag::new(b"rq")) {
             None => "null".to_string(),
             Some(TagValue::Float(value)) => java_float_to_string(*value),
@@ -16046,49 +16102,64 @@ fn ground_truth_scorer_traverse(
                 )
             },
         )?;
-        let mut columns = vec![
-            clipped.read_name.clone(),
-            format!(
-                "\"{}\"",
-                join(&mut flow_read.key.iter().map(|v| v.to_string()))
-            ),
-            if reverse { "1" } else { "0" }.to_string(),
-            clipped.mapping_quality.to_string(),
-            rq,
-            format!(
-                "\"{}\"",
-                join(&mut haplotype.key.iter().map(|v| v.to_string()))
-            ),
-            String::from_utf8_lossy(&clipped.read_bases).into_owned(),
-            gatk_engine::tsv_table::java_double_to_string(score),
-            gatk_engine::tsv_table::java_double_to_string(normalized),
-            format!(
-                "\"{}\"",
-                join(&mut errors.iter().map(|v| gts::error_format(*v)))
-            ),
-            flow_read.key.len().to_string(),
-            haplotype.key.len().to_string(),
-            cycle_skip.name().to_string(),
-            read.cigar.to_text(),
-            format!("\"{}\"", join(&mut lowest.iter().map(|v| v.to_string()))),
-        ];
+        if no_output {
+            continue;
+        }
+        row.clear();
+        row.push_str(&clipped.read_name);
+        quoted_column(&mut row, &flow_read.key, push_integer);
+        row.push_str(if reverse { ",1," } else { ",0," });
+        push_integer(&mut row, &i32::from(clipped.mapping_quality));
+        row.push(',');
+        row.push_str(&rq);
+        quoted_column(&mut row, &haplotype.key, push_integer);
+        row.push(',');
+        row.push_str(&String::from_utf8_lossy(&clipped.read_bases));
+        for score in [score, normalized] {
+            row.push(',');
+            row.push_str(&gatk_engine::tsv_table::java_double_to_string(score));
+        }
+        let mut push_error = |row: &mut String, v: &f64| row.push_str(&error_values.of(*v).text);
+        quoted_column(&mut row, &errors, &mut push_error);
+        for length in [flow_read.key.len(), haplotype.key.len()] {
+            row.push(',');
+            push_integer(&mut row, &(length as i32));
+        }
+        row.push(',');
+        row.push_str(cycle_skip.name());
+        row.push(',');
+        row.push_str(&read.cigar.to_text());
+        quoted_column(&mut row, &lowest, |row, v| {
+            push_integer(row, &i32::from(*v))
+        });
         if add_mean_call {
             let (probs, mean_call) = gts::read_probs(&flow_read);
-            columns.push(format!(
-                "\"{}\"",
-                join(&mut probs.iter().map(|v| gts::error_format(*v)))
-            ));
-            columns.push(format!(
-                "\"{}\"",
-                join(&mut mean_call.iter().map(|v| gts::error_format(*v)))
-            ));
+            quoted_column(&mut row, &probs, &mut push_error);
+            quoted_column(&mut row, &mean_call, &mut push_error);
         }
-        if !no_output {
-            csv.push_str(&columns.join(","));
-            csv.push('\n');
-        }
+        csv.row(&row)?;
     }
     Ok(())
+}
+
+/// A comma, and the values joined by commas between quotes.
+fn quoted_column<T>(row: &mut String, values: &[T], mut push: impl FnMut(&mut String, &T)) {
+    row.push_str(",\"");
+    for (at, value) in values.iter().enumerate() {
+        if at != 0 {
+            row.push(',');
+        }
+        push(row, value);
+    }
+    row.push('"');
+}
+
+/// The number in decimal, most of them a single digit.
+fn push_integer(row: &mut String, value: &i32) {
+    match value {
+        0..=9 => row.push((b'0' + *value as u8) as char),
+        _ => row.push_str(&value.to_string()),
+    }
 }
 
 /// `Float.toString` as the pinned Java 17 prints it (htsjdk-rs decision 0046).
