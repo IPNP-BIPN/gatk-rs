@@ -1157,6 +1157,31 @@ impl MafOutput {
     }
 }
 
+/// `SamplePairExtractor`: the tumor and its normal as Mutect2's header lines name them, else the one
+/// sample there is as a tumor with no normal, else each sample named as a tumor with each named as a
+/// normal.
+fn sample_pairs(header: &htsjdk_vcf::VcfHeader) -> Vec<(String, String)> {
+    use htsjdk_vcf::header::HeaderLine;
+    let line = |name: &str| {
+        header.lines.iter().find_map(|line| match line {
+            HeaderLine::Unstructured { key, value } if key == name => Some(value.clone()),
+            _ => None,
+        })
+    };
+    if let Some(tumor) = line("tumor_sample") {
+        return vec![(tumor, line("normal_sample").unwrap_or_default())];
+    }
+    if let [sample] = &header.samples[..] {
+        return vec![(sample.clone(), String::new())];
+    }
+    let mut samples = header.samples.clone();
+    samples.sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
+    let named = |names: &'static [&str]| samples.iter().filter(|s| names.contains(&s.as_str()));
+    named(&["TUMOR", "CASE", "MET"])
+        .flat_map(|tumor| named(&["NORMAL", "CONTROL"]).map(|n| (tumor.clone(), n.clone())))
+        .collect()
+}
+
 /// A `Match_Norm_Seq_Allele` column. In a record that is an indel, a deletion's is `-`, and where
 /// the normal carries the REFERENCE an insertion's is what the alternate inserts.
 fn match_norm_allele(
@@ -1903,28 +1928,11 @@ pub fn funcotator(parser: &Parser) -> Outcome {
     }
     let mut sources = start_engine(parser, &mut settings)?;
     let rendering = Rendering::new(parser, &sources, &defaults, &overrides);
-    // `SamplePairExtractor`: the one sample as the tumor with no normal, or TUMOR/NORMAL names.
-    let samples = &file.header.samples;
-    let pairs: Vec<(String, String)> = if samples.len() == 1 {
-        vec![(samples[0].clone(), String::new())]
-    } else {
-        let tumors: Vec<&String> = samples
-            .iter()
-            .filter(|s| ["TUMOR", "CASE", "MET"].contains(&s.as_str()))
-            .collect();
-        let normals: Vec<&String> = samples
-            .iter()
-            .filter(|s| ["NORMAL", "CONTROL"].contains(&s.as_str()))
-            .collect();
-        tumors
-            .iter()
-            .flat_map(|t| normals.iter().map(move |n| ((*t).clone(), (*n).clone())))
-            .collect()
-    };
+    let pairs = sample_pairs(&file.header);
     if format == "MAF" && pairs.len() > 1 {
         return Err(bad_input(format!(
             "Input files with more than one tumor normal pair are currently not supported.  Found: {}",
-            pairs.iter().map(|(t, n)| format!("TumorNormalPair{{tumor='{t}', normal='{n}'}}")).collect::<Vec<_>>().join("; ")
+            pairs.iter().map(|(t, n)| format!("Tumor: {t}, Normal: {n}")).collect::<Vec<_>>().join("; ")
         )));
     }
     let mut maf = rendering.maf(parser, "Funcotator", file.meta_data_in_input_order());
@@ -2046,7 +2054,8 @@ pub fn funcotator(parser: &Parser) -> Outcome {
 
 #[cfg(test)]
 mod data_source_tests {
-    use super::java_properties;
+    use super::{java_properties, sample_pairs};
+    use htsjdk_vcf::header::HeaderLine;
 
     #[test]
     fn a_config_is_read_as_properties_are() {
@@ -2066,6 +2075,29 @@ mod data_source_tests {
             ]
         );
         assert!(java_properties(b"a = \\u12").is_none());
+    }
+
+    #[test]
+    fn samples_are_paired_by_the_header_s_lines_first() {
+        let mut header = htsjdk_vcf::VcfHeader {
+            lines: Vec::new(),
+            samples: ["TUMOR", "NORMAL", "MET"].map(String::from).to_vec(),
+        };
+        let pair = |tumor: &str, normal: &str| (tumor.to_string(), normal.to_string());
+        let both = [pair("MET", "NORMAL"), pair("TUMOR", "NORMAL")];
+        assert_eq!(sample_pairs(&header), both);
+        for (key, value) in [("tumor_sample", "a"), ("normal_sample", "b")] {
+            let (key, value) = (key.to_string(), value.to_string());
+            header.lines.push(HeaderLine::Unstructured { key, value });
+        }
+        assert_eq!(sample_pairs(&header), [pair("a", "b")]);
+        header.lines.remove(1);
+        assert_eq!(sample_pairs(&header), [pair("a", "")]);
+        header.lines.clear();
+        header.samples = vec!["b".to_string(), "a".to_string()];
+        assert_eq!(sample_pairs(&header), []);
+        header.samples.pop();
+        assert_eq!(sample_pairs(&header), [pair("b", "")]);
     }
 }
 
