@@ -17,8 +17,8 @@ look by hand.
    `run_suite.py --oracle-image`, in 8 shards each. A divergence of `head` counts only where
    `gatk-head` still agrees with 4.7.0.0: a dependency head that breaks GATK (it happens, see
    below) then cannot hide GATK's own changes. It also runs the critical-path covering arrays
-   against 4.7.0.0 and `gatk-head` with `run_array.py` (`GATK_RS_ORACLE_IMAGE`) and compares the
-   two corpora row by row. Suites pinned to another image (the Broad's, for R) are left out: they
+   against 4.7.0.0 and `gatk-head` with `run_array.py` (`GATK_RS_ORACLE_IMAGE`), both over one set
+   of inputs made by 4.7.0.0, and compares the two corpora row by row. Suites pinned to another image (the Broad's, for R) are left out: they
    cannot follow upstream.
 3. **report**: for each divergence that no open issue holds yet, bisects over one sequence of
    commits: GATK's commits since 4.7.0.0, then htsjdk's since 5.0.0 with GATK at its head, then

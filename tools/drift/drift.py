@@ -48,6 +48,9 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools" / "coverage"))
+import run_array  # noqa: E402
+
 BASE_IMAGE = "gatk-rs-oracle:4.7.0.0"
 PINS = {"gatk": "4.7.0.0", "htsjdk": "5.0.0", "picard": "3.5.0"}
 ORDER = ("gatk", "htsjdk", "picard")
@@ -235,16 +238,17 @@ def replay_suite(image, suite):
 
 
 def first_difference(base, head):
-    """The first line where two outcomes of an array row part, both sides."""
+    """The first line where two outcomes of an array row part, both sides, from just before they part."""
     for a, b in itertools.zip_longest(base.split("\\n"), head.split("\\n"), fillvalue="(nothing)"):
         if a != b:
-            return f"`{a[:200]}` became `{b[:200]}`"
+            start = max(0, len(os.path.commonprefix([a, b])) - 60)
+            return f"`{a[start:start + 200]}` became `{b[start:start + 200]}`"
 
 
-def array_corpus(image, tool, t, out):
+def array_corpus(image, tool, t, out, fixtures):
     env = {"GATK_RS_ORACLE_IMAGE": image}
     sh([sys.executable, str(REPO / "tools/coverage/run_array.py"), "--tool", tool, "--t", str(t),
-        "--corpus", str(out)], env=env)
+        "--corpus", str(out), "--fixtures-dir", str(fixtures)], env=env)
     rows = {}
     for line in Path(out).read_text().splitlines():
         parts = line.split("\t", 2)
@@ -261,10 +265,14 @@ def replay(image, suites, arrays, t=2, baseline=BASE_IMAGE):
         print(f"suite {suite}: {kind}", flush=True)
         if kind != "pass":
             found[f"suite:{suite}"] = {"kind": kind, "detail": detail}
-    with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tempfile.mkdtemp(prefix="gatk-drift-"))
+    try:
+        # One set of inputs, made by the pinned GATK: made on each side, they carry two dates and
+        # another tool's changes into every row that passes their header on.
+        fixtures = run_array.build_fixtures(tmp) if arrays else None
         for tool in arrays:
-            base = array_corpus(baseline, tool, t, Path(tmp) / f"{tool}.base")
-            head = array_corpus(image, tool, t, Path(tmp) / f"{tool}.head")
+            base = array_corpus(baseline, tool, t, tmp / f"{tool}.base", fixtures)
+            head = array_corpus(image, tool, t, tmp / f"{tool}.head", fixtures)
             rows = sorted((r for r in base if base[r].get("reference") != head.get(r, {}).get("reference")),
                           key=int)
             print(f"array {tool}: {len(rows)}/{len(base)} rows differ", flush=True)
@@ -277,6 +285,8 @@ def replay(image, suites, arrays, t=2, baseline=BASE_IMAGE):
                                        head.get(rows[0], {}).get("reference", "")),
                     "rows": len(rows), "of": len(base),
                 }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)    # the containers' root owns part of it
     return found
 
 

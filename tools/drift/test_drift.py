@@ -123,6 +123,18 @@ class Replay(unittest.TestCase):
     def test_a_row_names_the_first_line_that_moved(self):
         self.assertEqual(drift.first_difference("a\\nb\\nc", "a\\nB"), "`b` became `B`")
         self.assertEqual(drift.first_difference("a", "a\\nb"), "`(nothing)` became `b`")
+        self.assertEqual(drift.first_difference("x" * 500 + "a", "x" * 500 + "b"),
+                         "`" + "x" * 60 + "a` became `" + "x" * 60 + "b`")
+
+    def test_both_sides_of_an_array_read_the_pinned_gatks_inputs(self):
+        calls = []
+        drift.run_array.build_fixtures = lambda workdir: calls.append("build") or workdir / "fixtures"
+        drift.sh = lambda cmd, env=None: (
+            calls.append((env["GATK_RS_ORACLE_IMAGE"], Path(cmd[cmd.index("--fixtures-dir") + 1]).name)),
+            Path(cmd[cmd.index("--corpus") + 1]).write_text(f"reference\t0\t{len(calls)}\n"))
+        found = drift.replay("head", [], ["T"])
+        self.assertEqual(calls, ["build", (drift.BASE_IMAGE, "fixtures"), ("head", "fixtures")])
+        self.assertEqual(found["array:T"]["detail"], "rows 0; row 0: `2` became `3`")
 
 
 class Report(unittest.TestCase):
