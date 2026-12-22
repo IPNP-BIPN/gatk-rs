@@ -191,7 +191,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GermlineCNVCaller | gatk-rs | oracle-backed | 297 suite | 150 suite | 19/19 (100.0%) | 2 | 1066 probes (+0), 0/4 diverge | 9/9 | 5 | 0 | none | yes |
 | GetNormalArtifactData | gatk-rs | oracle-backed | 7 suite | 0 suite | 19/19 (100.0%) | 2 | 2730 probes (+0), 0/6 diverge | 0/0 (1 unextracted) | 2 | 0 | none | tests |
 | GetPileupSummaries | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 3054 probes (+2), 0/10 diverge | 2/2 | 6 | 0 | none | yes |
-| GetSampleName | gatk-rs | oracle-backed | 35 suite | 0 suite | 21/21 (100.0%) | 2 | 1825 probes (+2), 0/9 diverge | 12/12 (1 unextracted) | 5 | 0 | none | tests |
+| GetSampleName | gatk-rs | oracle-backed | 35 suite | 0 suite | 21/21 (100.0%) | 2 | 1825 probes (+2), 0/9 diverge | 14/14 (1 unextracted) | 5 | 0 | none | tests |
 | GnarlyGenotyper | gatk-rs | oracle-backed | 53 suite | 0 suite | 37/37 (100.0%) | 2 | 3849 probes (+2), 0/18 diverge | 5/5 | 8 | 0 | none | yes |
 | GroundTruthReadsBuilder | gatk-rs | oracle-backed | 17 suite | 0 suite | 35/35 (100.0%) | 2 | 3133 probes (+3), 0/19 diverge | 0/2 | 9 | 0 | none | tests |
 | GroundTruthScorer | gatk-rs | oracle-backed | 59 suite | 0 suite | 35/35 (100.0%) | 2 | 4019 probes (+0), 0/14 diverge | 6/6 | 11 | 0 | none | yes |
