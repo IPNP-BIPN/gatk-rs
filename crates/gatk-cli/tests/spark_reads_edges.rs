@@ -926,9 +926,6 @@ fn a_sharded_output_is_held_to_its_order() {
         .last()
         .expect("a read")
         .replace("\t100\t", "\t200\t");
-    let refusal = "java.lang.IllegalArgumentException: Alignments added out of order in \
-                   SAMFileWriterImpl.addAlignment for null. Sort order is queryname. Offending \
-                   records are at [a] and [a]";
     let revert = &["RevertSamSpark", "-I", "{in}", "-O"][..];
     let sharded = &["{out}", "--sharded-output", "true"][..];
     for (first, output, expected) in [
@@ -940,7 +937,7 @@ fn a_sharded_output_is_held_to_its_order() {
         let args = [revert, output].concat();
         let (status, stderr, _) = run_bam("shards", &sam, |_| {}, &args);
         assert_eq!(status, expected, "{first} {output:?}: {stderr}");
-        assert_eq!(stderr.contains(refusal), expected == 3, "{stderr}");
+        assert_eq!(stderr.contains(WRITING), expected == 3, "{stderr}");
     }
 }
 

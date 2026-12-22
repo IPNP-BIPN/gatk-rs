@@ -1664,6 +1664,10 @@ fn read_walker_startup_with(
         .clone()
         .or_else(|| reference.clone())
         .unwrap_or_else(|| header.clone());
+    if best.sequences.is_empty() && intervals_specified(parser) {
+        let refusal = gatk_tools::read_walker_refusal::Refusal::EmptyDictionary;
+        return Err(Thrown::non_user(refusal.exception(), refusal.message()));
+    }
     let (intervals, traverse_unmapped) = match interval_arguments(parser, &best)? {
         Some(parameters) => (
             transform(parameters.intervals, &best)?,
