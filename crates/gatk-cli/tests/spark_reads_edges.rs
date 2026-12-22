@@ -554,6 +554,22 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
     }
 }
 
+/// A record of a contig that the header's dictionary lacks is no user error, whoever reads it.
+#[test]
+fn a_record_beyond_the_dictionary_is_an_illegal_argument() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    for tool in ["HaplotypeCaller", "Mutect2"] {
+        let args = [tool, "-I", "{in}", "-R", "{ref}", "-O", "{vcf}"];
+        // Its mate's contig: the index still leads to the read.
+        let beyond = |read: &mut BamRecord| read.mate_reference_index = 7;
+        let (status, stderr, _) = run_bam("beyond", &sam, beyond, &args);
+        assert_eq!(status, 3, "{tool}: {stderr}");
+        let said = "java.lang.IllegalArgumentException: Reference name for '7' not found in \
+                    sequence dictionary.";
+        assert!(stderr.contains(said), "{tool}: {stderr}");
+    }
+}
+
 /// Disq reads every line of SAM text, and keeps the mapped reads that an interval overlaps and,
 /// under `unmapped`, the ones without a place. An index also gives the reads that its bins hold with
 /// no base on the reference.

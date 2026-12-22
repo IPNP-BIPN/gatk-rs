@@ -550,19 +550,18 @@ fn walk_queried<O>(
     use gatk_engine::assembly_region_walker::{overlaps_shard, WalkerReads, WINDOW};
     use gatk_tools::in_order::Stream;
     let missing = (!source.has_index()).then(|| reads_input::missing_index(parser, NOT_INDEXED));
-    let unread = |error| Thrown::user(format!("{error:?}"));
     let read = |shard: &ReadShard| -> Stream<'_, BamRecord> {
         if let Some(refusal) = missing.clone() {
             return Box::new(std::iter::once(Err(refusal)));
         }
         let records = match source.query_iter(&shard.padded_intervals) {
             Ok(records) => records,
-            Err(error) => return Box::new(std::iter::once(Err(unread(error)))),
+            Err(error) => return Box::new(std::iter::once(Err(reads_traversal_error(error)))),
         };
         let shard = shard.clone();
         Box::new(
             records
-                .map(move |read| prepare(read.map_err(unread)?))
+                .map(move |read| prepare(read.map_err(reads_traversal_error)?))
                 .filter_map(Result::transpose)
                 .filter(move |read| {
                     read.as_ref()
