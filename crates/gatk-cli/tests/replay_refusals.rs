@@ -143,9 +143,12 @@ fn a_fragmented_deletion_is_one_call() {
     let dir = std::env::temp_dir().join(format!("replay-defragment-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let at = |name: &str| dir.join(name).display().to_string();
-    std::fs::write(at("r.fasta"), format!(">chr1\n{}\n", "ACGT".repeat(5000))).unwrap();
-    std::fs::write(at("r.fasta.fai"), "chr1\t20000\t6\t20000\t20001\n").unwrap();
-    std::fs::write(at("r.dict"), "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:20000\n").unwrap();
+    let fasta = format!(">chr1\n{}\n>chr2\nACGT\n", "ACGT".repeat(5000));
+    std::fs::write(at("r.fasta"), fasta).unwrap();
+    let fai = "chr1\t20000\t6\t20000\t20001\nchr2\t4\t20013\t4\t5\n";
+    std::fs::write(at("r.fasta.fai"), fai).unwrap();
+    let dict = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:20000\n@SQ\tSN:chr2\tLN:4\n";
+    std::fs::write(at("r.dict"), dict).unwrap();
     std::fs::write(at("ploidy.tsv"), "SAMPLE\tchr1\ns1\t2\n").unwrap();
     let call = |start: u32, end: u32| {
         format!(
@@ -192,6 +195,11 @@ fn a_fragmented_deletion_is_one_call() {
         })
         .collect();
     assert_eq!(spans, [("1000", "END=5300"), ("12000", "END=13000")]);
+    // The header lists the reference's contigs, the index the input's.
+    assert!(written.contains("##contig=<ID=chr2,"));
+    let index = std::fs::read(at("out.vcf.idx")).unwrap();
+    let index = String::from_utf8_lossy(&index);
+    assert!(index.contains("DICT:chr1") && !index.contains("DICT:chr2"));
     std::fs::remove_dir_all(&dir).ok();
 }
 

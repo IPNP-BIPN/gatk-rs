@@ -30083,6 +30083,8 @@ struct SvClusterWalker<'p> {
     sequences: Vec<(String, i32)>,
     ploidies: PloidyTable,
     header: htsjdk_vcf::header::VcfHeader,
+    /// The driving variants' own dictionary, which the output's index lists.
+    index_dictionary: Option<Vec<(String, i32)>>,
     has_cn_format: bool,
     /// The header the records are encoded under: `--sites-only-vcf-output` drops its samples.
     written: htsjdk_vcf::header::VcfHeader,
@@ -30166,6 +30168,7 @@ impl<'p> SvClusterWalker<'p> {
 
         // `createHeader`: the input's lines, the reference's contigs, and the tool's own lines.
         let mut header = driving.header();
+        let index_dictionary = driving_index_dictionary(&header);
         header.samples.sort();
         header.samples.dedup();
         header
@@ -30268,6 +30271,7 @@ impl<'p> SvClusterWalker<'p> {
             sequences,
             ploidies,
             header,
+            index_dictionary,
             has_cn_format,
             written,
             built: Vec::new(),
@@ -30541,7 +30545,12 @@ impl<'p> SvClusterWalker<'p> {
         let mut header = self.header.clone();
         apply_sites_only(self.parser, &mut header, &mut records);
         let out = write_vcf_honouring_lenient(self.parser, &header, &records)?;
-        write_variant_output(self.parser, &self.output, &out)
+        self.write_text(&out)
+    }
+
+    fn write_text(&self, out: &str) -> Result<(), Thrown> {
+        let dictionary = self.index_dictionary.clone();
+        write_variant_output_indexed_by(self.parser, &self.output, out, dictionary)
     }
 
     /// `onTraversalSuccess`: the sorting collection, by contig then start, stably. The first
@@ -30560,7 +30569,7 @@ impl<'p> SvClusterWalker<'p> {
                 }
             }
         }
-        write_variant_output(self.parser, &self.output, &out)
+        self.write_text(&out)
     }
 }
 
