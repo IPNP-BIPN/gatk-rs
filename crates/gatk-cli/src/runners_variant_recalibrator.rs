@@ -444,7 +444,7 @@ fn add_streamed_sites(path: &str, sites: &mut Sites) -> Option<()> {
 /// A feature input streamed, keeping its header and the records that start at a driving site.
 ///
 /// A record elsewhere is never queried, so it is never decoded, as with Java's indexed query.
-/// Anything the stream cannot read goes through [`read_feature_vcf`], whose refusal is the
+/// Anything the stream cannot read goes through [`super::feature_vcf`], whose refusal is the
 /// reference's.
 ///
 /// A resource's INFO is never read (its labels come from its alleles, filters and genotypes, and
@@ -457,6 +457,7 @@ fn read_feature_vcf_at(
     keep: &mut dyn FnMut(VariantContext),
 ) -> Result<(), Thrown> {
     use std::io::{BufRead, BufReader};
+    super::feature_file_refusal(path)?;
     let filtered = (|| -> Option<String> {
         gatk_tools::feature_codec::codec_for(path)?;
         let mut file = BufReader::new(std::fs::File::open(path).ok()?);
@@ -495,7 +496,11 @@ fn read_feature_vcf_at(
         Some(text)
     })();
     let Some(text) = filtered else {
-        read_feature_vcf(path)?.records.into_iter().for_each(keep);
+        super::feature_vcf(path)?
+            .1
+            .records
+            .into_iter()
+            .for_each(keep);
         return Ok(());
     };
     let refused = |text: &str| match parsed_vcf(path, text) {
@@ -514,11 +519,6 @@ fn read_feature_vcf_at(
         keep(record);
     }
     Ok(())
-}
-
-fn read_feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-    let (_, text) = open_feature_input(path)?;
-    parsed_vcf(path, &text)
 }
 
 /// The run's arguments, read once.

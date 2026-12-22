@@ -67,27 +67,7 @@ impl FeatureQueries {
                 format!("Error initializing feature reader for path {path}"),
             )
         };
-        // `IOUtils.assertFileIsReadable`.
-        let unreadable = match std::fs::metadata(path) {
-            Err(_) => Some("It doesn't exist."),
-            Ok(meta) if !meta.is_file() => Some("It isn't a regular file"),
-            Ok(_) if File::open(path).is_err() => {
-                Some("It is not readable, check the file permissions")
-            }
-            Ok(_) => None,
-        };
-        if let Some(why) = unreadable {
-            // `toUri` ends a directory's name with a slash.
-            let slash = if std::path::Path::new(path).is_dir() {
-                "/"
-            } else {
-                ""
-            };
-            return Err(Thrown::user(format!(
-                "Couldn't read file file://{}{slash}. Error was: {why}",
-                java_absolute_path(path)
-            )));
-        }
+        feature_file_refusal(path)?;
         let open = || File::open(path).map_err(|_| refused());
         let compressed = has_block_compressed_extension(path);
         let file = BufReader::new(open()?);

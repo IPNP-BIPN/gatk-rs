@@ -2418,13 +2418,6 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
 
 /// `new FeatureDataSource<>(path, ...)` on a VCF, whose refusal of a missing file names it as a URI.
 fn sv_feature_file(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-    if !std::path::Path::new(path).exists() {
-        let absolute = std::path::absolute(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
-        return Err(Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            absolute.display()
-        )));
-    }
     let (_, text) = open_feature_input(path)?;
     htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,

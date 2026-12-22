@@ -470,3 +470,91 @@ fn a_reader_that_leaves_ends_the_run() {
     );
     let _ = std::fs::remove_dir_all(path(""));
 }
+
+/// `IOUtils.assertFileIsReadable`: a feature input that is a pipe is refused and not read.
+#[test]
+fn a_pipe_is_no_feature_input() {
+    let path = scratch("input-pipe");
+    let (vcf, pipe, out) = (path("in.vcf"), path("pipe.vcf"), path("out"));
+    let reference = path("ref.fasta");
+    mkfifo(&pipe);
+    // It waits for a reader, and none comes.
+    let fed = pipe.clone();
+    std::thread::spawn(move || std::fs::write(fed, VCF));
+    let refusal = format!("Couldn't read file file://{pipe}. Error was: It isn't a regular file");
+    for args in [
+        &["VariantsToTable", "-V", &pipe, "-F", "POS", "-O", &out][..],
+        &["CalculateGenotypePosteriors", "-V", &pipe, "-O", &out],
+        &["VariantAnnotator", "-V", &pipe, "-O", &out],
+        &["CountVariants", "-V", &pipe],
+        &["ValidateVariants", "-V", &pipe],
+        &[
+            "LeftAlignAndTrimVariants",
+            "-R",
+            &reference,
+            "-V",
+            &pipe,
+            "-O",
+            &out,
+        ],
+        &["GenotypeGVCFs", "-R", &reference, "-V", &pipe, "-O", &out],
+        &["VariantEval", "-R", &reference, "--eval", &pipe, "-O", &out],
+        &[
+            "Concordance",
+            "--truth",
+            &pipe,
+            "--evaluation",
+            &vcf,
+            "--summary",
+            &out,
+        ],
+        &[
+            "EvaluateInfoFieldConcordance",
+            "--truth",
+            &vcf,
+            "--evaluation",
+            &pipe,
+            "--truth-info-key",
+            "DP",
+            "--eval-info-key",
+            "DP",
+            "--summary",
+            &out,
+        ],
+        &[
+            "FastaAlternateReferenceMaker",
+            "-R",
+            &reference,
+            "-V",
+            &pipe,
+            "-O",
+            &out,
+        ],
+        &[
+            "CalculateGenotypePosteriors",
+            "-V",
+            &vcf,
+            "--supporting-callsets",
+            &pipe,
+            "-O",
+            &out,
+        ],
+        &["VariantFiltration", "-V", &vcf, "--mask", &pipe, "-O", &out],
+        &["VariantAnnotator", "-V", &vcf, "--dbsnp", &pipe, "-O", &out],
+        &[
+            "SelectVariants",
+            "-V",
+            &vcf,
+            "--concordance",
+            &pipe,
+            "-O",
+            &out,
+        ],
+    ] {
+        let ran = gatk(args).output().expect("a run");
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(&refusal), "{args:?}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(path(""));
+}

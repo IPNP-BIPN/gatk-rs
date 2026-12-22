@@ -2080,11 +2080,15 @@ fn variant_walker_startup_over(
     variant_walker_validation(parser, input, text, codec, header)
 }
 
-/// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for.
-fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
+/// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for: a pipe is refused and
+/// never read.
+pub(crate) fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
     let problem = match std::fs::metadata(path) {
         Err(_) => "It doesn't exist.",
         Ok(meta) if !meta.is_file() => "It isn't a regular file",
+        Ok(_) if std::fs::File::open(path).is_err() => {
+            "It is not readable, check the file permissions"
+        }
         Ok(_) => return Ok(()),
     };
     Err(Thrown {
@@ -2097,32 +2101,34 @@ fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
     })
 }
 
-/// A driving feature file opened: the codec its name resolves to and its text, decompressed when
-/// it is block compressed.
-fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, String), Thrown> {
-    let input = input.to_string();
-    feature_file_refusal(&input)?;
-    let codec = gatk_tools::feature_codec::codec_for(&input).ok_or_else(|| {
-        Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: input.clone(),
-            }
-            .message(),
-        )
-    })?;
-    let bytes = std::fs::read(&input).map_err(|_| {
+/// `FeatureDataSource.getCodecForFeatureInput`: the codec that claims a file that can be read.
+fn feature_input_codec(input: &str) -> Result<gatk_tools::feature_codec::Codec, Thrown> {
+    feature_file_refusal(input)?;
+    gatk_tools::feature_codec::codec_for(input).ok_or_else(|| {
         Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            java_absolute_path(&input)
+            "Cannot read {} because no suitable codecs found",
+            java_path_uri(input)
         ))
-    })?;
+    })
+}
+
+/// A file that opens and does not read.
+fn broken_input(input: &str, error: std::io::Error) -> Thrown {
+    Thrown::non_user(PORT_FAILURE, format!("could not read {input}: {error}"))
+}
+
+/// A feature file opened: the codec that claims it and its text, decompressed when it is block
+/// compressed.
+fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, String), Thrown> {
+    let codec = feature_input_codec(input)?;
+    let bytes = std::fs::read(input).map_err(|error| broken_input(input, error))?;
     // A block compressed feature file is read through its own decompression, and its index is a
     // `.tbi` rather than a `.idx`; neither changes what the traversal counts.
-    if !crate::bcf::is_bcf(&input) {
-        crate::bcf::note_vcf(&input);
+    if !crate::bcf::is_bcf(input) {
+        crate::bcf::note_vcf(input);
     }
-    let text = if crate::bcf::is_bcf(&input) {
-        crate::bcf::read_as_text(&input)?
+    let text = if crate::bcf::is_bcf(input) {
+        crate::bcf::read_as_text(input)?
     } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
         gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
@@ -2137,6 +2143,13 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
         String::from_utf8_lossy(&bytes).into_owned()
     };
     Ok((codec, text))
+}
+
+/// A feature input that is a VCF, read whole: its text and its records.
+fn feature_vcf(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
+    let (_, text) = open_feature_input(path)?;
+    let file = parsed_vcf(path, &text)?;
+    Ok((text, file))
 }
 
 /// A driving record no traversal gets past.
@@ -2339,23 +2352,10 @@ fn open_feature_stream(
     ),
     Thrown,
 > {
-    feature_file_refusal(input)?;
-    let codec = gatk_tools::feature_codec::codec_for(input).ok_or_else(|| {
-        Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: input.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    let missing = || {
-        Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            java_absolute_path(input)
-        ))
-    };
-    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|_| missing())?);
-    let first = std::io::BufRead::fill_buf(&mut file).map_err(|_| missing())?;
+    let codec = feature_input_codec(input)?;
+    let broken = |error| broken_input(input, error);
+    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(broken)?);
+    let first = std::io::BufRead::fill_buf(&mut file).map_err(broken)?;
     let reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
         crate::vcf_stream::LineReader::new(
             Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
@@ -4883,7 +4883,7 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
     let (query_name, query) = if let Some(path) = reads.first() {
         (file_name(path), query_records)
     } else if let Some(path) = &vcf {
-        let text = feature_text(path)?;
+        let (_, text) = open_feature_input(path)?;
         // A VCF's dictionary is its `##contig` lines, and the record htsjdk builds from one
         // carries no `M5` whatever the line says.
         (file_name(path), vcf_dictionary(&text).sequences)
@@ -4988,46 +4988,6 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
         None => print!("{rendered}"),
     }
     Ok(None)
-}
-
-/// A feature file's text, decompressed when it is block compressed.
-///
-/// The codec is chosen as `FeatureManager` chooses it, by content for a VCF and by name for a BED,
-/// and a file no codec claims is the refusal `IndexFeatureFile` gives.
-fn feature_text(path: &str) -> Result<String, Thrown> {
-    if gatk_tools::feature_codec::codec_for(path).is_none() {
-        return Err(Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: path.to_string(),
-            }
-            .message(),
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: path.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    if crate::bcf::is_bcf(path) {
-        return crate::bcf::read_as_text(path);
-    }
-    crate::bcf::note_vcf(path);
-    if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })
-    } else {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
 }
 
 /// `getMissingSequencesIfSubset`: the reference's sequence names the input does not carry, in the
@@ -5673,19 +5633,8 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
         )
     })?;
 
-    // A missing file stays this tool's user error; a block-compressed one is read as VCFFileReader
-    // reads it, which `read_to_string` could not (the nightly's `.vcf.gz` inputs failed as UTF-8).
-    let text_of = |path: &str| -> Result<String, Thrown> {
-        std::fs::metadata(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        crate::picard::vcf_text(path)
-    };
-    let read = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let text = text_of(path)?;
-        let file = parsed_vcf(path, &text)?;
-        Ok((text, file))
-    };
-    let mut eval_input = VcfInput::open(&eval_path, stream, read)?;
-    let mut truth_input = VcfInput::open(&truth_path, stream, read)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
 
     // `onTraversalStart`'s two checks, which read the HEADERS and not the records: a key no header
     // declares is refused before the walk.
@@ -8225,35 +8174,6 @@ fn plain_reference_block(
     })
 }
 
-/// A concordance walker's input read whole.
-fn read_concordance_vcf(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-    let bytes = std::fs::read(path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: path.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    let text = if crate::bcf::is_bcf(path) {
-        crate::bcf::read_as_text(path)?
-    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })?
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    let file = parsed_vcf(path, &text)?;
-    Ok((text, file))
-}
-
 /// One record of either side, as the concordance iterator reads it.
 struct ConcordanceLocus {
     index: usize,
@@ -8339,8 +8259,8 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
             open_feature_input(path)?;
         }
     }
-    let mut truth_input = VcfInput::open(&truth_path, stream, read_concordance_vcf)?;
-    let mut eval_input = VcfInput::open(&eval_path, stream, read_concordance_vcf)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
     let truth_header = truth_input.file.header.clone();
     let eval_header = eval_input.file.header.clone();
 
@@ -9458,18 +9378,7 @@ fn streamed_supporting(
     path: &str,
     wanted: Option<&std::collections::HashSet<SupportingLocus>>,
 ) -> Option<StreamedSupporting> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let first = std::io::BufRead::fill_buf(&mut file).ok()?;
-    let mut reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            true,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
+    let (_, mut reader) = open_feature_stream(path).ok()?;
     let (header, lines) = reader.read_header().ok()?;
     let head = htsjdk_vcf::reader::read_vcf(&header).ok()?;
     let mut records = Vec::new();
@@ -9597,22 +9506,7 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
             continue;
         }
         // The whole file, as before: the path every refusal takes, with its own message.
-        let bytes = std::fs::read(&path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile { path: path.clone() }.message(),
-            )
-        })?;
-        let support_text = if crate::bcf::is_bcf(&path) {
-            crate::bcf::read_as_text(&path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default()
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let support = parsed_vcf(&path, &support_text)?;
+        let (_, support) = feature_vcf(&path)?;
         push_supporting_dictionary(&mut supporting_dictionaries, &support.header.lines, &path);
         supporting.extend(
             support
@@ -11290,7 +11184,7 @@ where
     };
     let mut dbsnp = match argument(parser, "dbsnp") {
         Some(path) => Some(VcfInput::open(&path, stream, |path| {
-            Ok((String::new(), feature_vcf(path)?))
+            Ok((String::new(), feature_vcf(path)?.1))
         })?),
         None => None,
     };
@@ -14633,7 +14527,7 @@ fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome
 
     let open = |path: &str| {
         VcfInput::open(path, stream, |path| {
-            feature_vcf(path).map(|file| (String::new(), file))
+            feature_vcf(path).map(|(_, file)| (String::new(), file))
         })
     };
     let mut variants = open(&variant)?;
@@ -14788,53 +14682,11 @@ pub(crate) fn variant_resources(
 }
 
 /// A `FeatureInput<VariantContext>`: the file's records and the samples its header declares.
-///
-/// The codec is chosen as `FeatureManager` chooses it, by content for a VCF and by name for a BED,
-/// and a file no codec claims is the same refusal `IndexFeatureFile` gives.
 fn feature_variants(
     path: &str,
 ) -> Result<(Vec<htsjdk_vcf::variant::VariantContext>, Vec<String>), Thrown> {
-    let file = feature_vcf(path)?;
+    let (_, file) = feature_vcf(path)?;
     Ok((file.records, file.header.samples))
-}
-
-/// [`feature_variants`]' file.
-fn feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-    if gatk_tools::feature_codec::codec_for(path).is_none() {
-        return Err(Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: path.to_string(),
-            }
-            .message(),
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: path.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    if !crate::bcf::is_bcf(path) {
-        crate::bcf::note_vcf(path);
-    }
-    let text = if crate::bcf::is_bcf(path) {
-        crate::bcf::read_as_text(path)?
-    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })?
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    parsed_vcf(path, &text)
 }
 
 /// What `FastaAlternateReferenceMaker` refused with, told apart by whose refusal it is.
@@ -17858,12 +17710,13 @@ fn read_known_sites(
 ) -> Result<bool, Thrown> {
     use crate::vcf_stream::{Body, LineReader, Records, Taken};
     use std::io::BufRead;
-    let cannot_read = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
+    feature_file_refusal(path)?;
+    let broken = |error| broken_input(path, error);
     // The Spark tools' `JoinReadsWithVariants` opens each one untagged; `BaseRecalibrator`'s are
     // `FeatureInput`s, already refused by the dispatcher with their tags.
     feature_index_refusal(&absolute_path(path), path)?;
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
-    let head = file.fill_buf().map_err(|_| cannot_read())?;
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(broken)?);
+    let head = file.fill_buf().map_err(broken)?;
     let bcf = head.starts_with(b"BCF\x02");
     let compressed = gatk_tools::read_walker_refusal::is_block_compressed(head);
     let reader: Box<dyn BufRead> = if compressed {
@@ -18250,6 +18103,7 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
     let variants = argument(parser, "variant").ok_or_else(|| {
         Thrown::command_line("Argument variant was missing: Argument 'variant' is required")
     })?;
+    feature_file_refusal(&variants)?;
 
     let minimum = fraction_or(parser, "minimum-population-allele-frequency", 0.01);
     let maximum = fraction_or(parser, "maximum-population-allele-frequency", 0.2);
@@ -18279,21 +18133,7 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
         return answer(text);
     }
 
-    // `read_vcf` takes the file's TEXT and not its path: the reader is the thing being compared,
-    // so the filesystem stays out of it and the runner does the reading.
-    // A `.vcf.gz` is read through the codec's inflating stream; any other file as it was.
-    let mut magic = Vec::new();
-    if let Ok(file) = std::fs::File::open(&variants) {
-        use std::io::Read;
-        file.take(64).read_to_end(&mut magic).ok();
-    }
-    let text = if gatk_tools::read_walker_refusal::is_block_compressed(&magic) {
-        feature_text(&variants)?
-    } else {
-        std::fs::read_to_string(&variants)
-            .map_err(|error| Thrown::user(format!("{variants}: {error}")))?
-    };
-    let file = parsed_vcf(&variants, &text)?;
+    let (_, file) = feature_vcf(&variants)?;
     // `getHeaderForFeatures(variants).getInfoHeaderLines()`, which is the check the tool makes
     // before it opens its writer.
     let declares_allele_frequency = file.header.lines.iter().any(|line| {
@@ -24385,11 +24225,10 @@ fn read_track(
     parser: &Parser,
     path: &str,
 ) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-    let text = if genomicsdb_query_runner::genomicsdb_path(path).is_some() {
-        genomicsdb_query_runner::genomicsdb_feature_text(parser, "SelectVariants", path)?
-    } else {
-        open_feature_input(path)?.1
-    };
+    if genomicsdb_query_runner::genomicsdb_path(path).is_none() {
+        return feature_vcf(path);
+    }
+    let text = genomicsdb_query_runner::genomicsdb_feature_text(parser, "SelectVariants", path)?;
     let file = parsed_vcf(path, &text)?;
     Ok((text, file))
 }
@@ -28137,34 +27976,9 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
     };
 
     // The resources are feature inputs, opened at startup.
-    let read_resource = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: java_absolute_path(path),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            let mut inflated = String::new();
-            std::io::Read::read_to_string(
-                &mut flate2::read::MultiGzDecoder::new(bytes.as_slice()),
-                &mut inflated,
-            )
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-            inflated
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let file = parsed_vcf(path, &text)?;
-        Ok((text, file))
-    };
     let mut resources = Vec::new();
     for path in distinct_feature_inputs(arguments(parser, "resource")) {
-        let input = VcfInput::open(&path, stream, read_resource)?;
+        let input = VcfInput::open(&path, stream, feature_vcf)?;
         resources.push((path, input));
     }
 
@@ -28541,7 +28355,7 @@ pub fn ase_read_counter(parser: &Parser) -> Outcome {
 
     let mut variants = Vec::new();
     for path in &variant_paths {
-        let file = parsed_vcf(path, &feature_text(path)?)?;
+        let (_, file) = feature_vcf(path)?;
         variants.push((path.clone(), file.records));
     }
     let mut reference = match argument(parser, "reference") {
@@ -28992,18 +28806,7 @@ fn open_recal_stream(
     crate::vcf_stream::LineReader,
     usize,
 )> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let first = std::io::BufRead::fill_buf(&mut file).ok()?;
-    let mut reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            true,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
+    let (_, mut reader) = open_feature_stream(path).ok()?;
     let (text, lines) = reader.read_header().ok()?;
     let header = htsjdk_vcf::reader::read_vcf(&text).ok()?;
     Some((header, reader, lines))
@@ -29088,30 +28891,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     };
     let recal_file = match recal_header {
         Some(_) => None,
-        None => Some({
-            let recal_bytes = std::fs::read(&recal_path).map_err(|_| {
-                Thrown::user(
-                    index_feature_file::Refusal::CouldNotReadInputFile {
-                        path: java_absolute_path(&recal_path),
-                    }
-                    .message(),
-                )
-            })?;
-            let recal_text = if gatk_tools::read_walker_refusal::is_block_compressed(&recal_bytes) {
-                let mut inflated = String::new();
-                std::io::Read::read_to_string(
-                    &mut flate2::read::MultiGzDecoder::new(recal_bytes.as_slice()),
-                    &mut inflated,
-                )
-                .map_err(|error| {
-                    Thrown::non_user(PORT_FAILURE, format!("{recal_path}: {error}"))
-                })?;
-                inflated
-            } else {
-                String::from_utf8_lossy(&recal_bytes).into_owned()
-            };
-            parsed_vcf(&recal_path, &recal_text)?
-        }),
+        None => Some(feature_vcf(&recal_path)?.1),
     };
     let recal_indexed = has_feature_index(&recal_path);
     // `getValues(recal, vc.getStart())` keeps the records starting where the variant starts: keyed
@@ -29837,35 +29617,8 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    let read_vcf = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: path.to_string(),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let file = parsed_vcf(path, &text)?;
-        Ok((text, file))
-    };
-    let (truth_text, truth_file) = read_vcf(&truth_path)?;
-    let (eval_text, eval_file) = read_vcf(&eval_path)?;
+    let (truth_text, truth_file) = feature_vcf(&truth_path)?;
+    let (eval_text, eval_file) = feature_vcf(&eval_path)?;
 
     // The engine's own validation. The walker's two VCFs are plain strings and not `FeatureInput`s,
     // so `FeatureManager` finds no features and neither is compared with anything here.
@@ -32156,8 +31909,8 @@ fn reference_block_concordance_run(parser: &Parser, stream: bool) -> Outcome {
     let eval_histogram = required("eval-block-histogram")?;
     let concordance_histogram = required("confidence-concordance-histogram")?;
 
-    let mut truth_input = VcfInput::open(&truth_path, stream, read_concordance_vcf)?;
-    let mut eval_input = VcfInput::open(&eval_path, stream, read_concordance_vcf)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
     let traversal = truth_input.dictionary();
     let dictionary: Vec<String> = traversal
         .sequences
@@ -32442,34 +32195,8 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
     let truth_path = required("truth")?;
     let eval_path = required("evaluation")?;
     let output = required("output")?;
-    let read_vcf = |path: &str| -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: path.to_string(),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        parsed_vcf(path, &text)
-    };
-    let truth_file = read_vcf(&truth_path)?;
-    let eval_file = read_vcf(&eval_path)?;
+    let (_, truth_file) = feature_vcf(&truth_path)?;
+    let (_, eval_file) = feature_vcf(&eval_path)?;
     let truth_dictionary = vcf_dictionary(&truth_file.header.write());
     let intervals = concordance_walker_startup(parser, &truth_path, &eval_path, truth_dictionary)?;
     let dictionary: Vec<String> = sequence_dictionary_of(&truth_file.header)
