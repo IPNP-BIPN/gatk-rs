@@ -1036,20 +1036,21 @@ struct TileFile {
     path: PathBuf,
     /// How much is read at a time.
     chunk: usize,
-    file: Option<fs::File>,
+    /// Where the next read starts, or `None` past the file's end. The file is open only while it is
+    /// read: the fragments of an array have more files than a process may hold open.
+    next: Option<u64>,
     compressed: Vec<u8>,
     at: usize,
     inflater: Inflater,
 }
 
 impl TileFile {
-    fn open(path: &Path) -> Result<TileFile, Reason> {
-        let file =
-            fs::File::open(path).map_err(|_| format!("{} cannot be read.", path.display()))?;
+    fn open(path: &Path, chunk: usize) -> Result<TileFile, Reason> {
+        fs::File::open(path).map_err(|_| format!("{} cannot be read.", path.display()))?;
         Ok(TileFile {
             path: path.to_path_buf(),
-            chunk: 256 << 10,
-            file: Some(file),
+            chunk,
+            next: Some(0),
             compressed: Vec::new(),
             at: 0,
             inflater: Inflater::new()?,
@@ -1057,18 +1058,10 @@ impl TileFile {
     }
 
     /// From the tile at `offset` in the file on.
-    fn seek(&mut self, offset: u64) -> Result<(), Reason> {
-        use std::io::Seek;
-        let unreadable = || format!("{} cannot be read.", self.path.display());
-        if self.file.is_none() {
-            self.file = Some(fs::File::open(&self.path).map_err(|_| unreadable())?);
-        }
-        let file = self.file.as_mut().expect("opened");
-        file.seek(std::io::SeekFrom::Start(offset))
-            .map_err(|_| unreadable())?;
+    fn seek(&mut self, offset: u64) {
+        self.next = Some(offset);
         self.compressed.clear();
         self.at = 0;
-        Ok(())
     }
 
     #[cfg(test)]
@@ -1079,7 +1072,7 @@ impl TileFile {
 
     /// The next tile appended to `out`, or `false` past the last.
     fn next_tile_into(&mut self, out: &mut Vec<u8>) -> Result<bool, Reason> {
-        use std::io::Read;
+        use std::os::unix::fs::FileExt;
         let corrupt = || "an array tile is not a zlib stream.".to_string();
         loop {
             if self.at < self.compressed.len() {
@@ -1093,7 +1086,7 @@ impl TileFile {
                     return Err(corrupt());
                 }
             }
-            let Some(file) = &mut self.file else {
+            let Some(next) = self.next else {
                 // What is left is a tile cut short, which the whole read refused too.
                 return if self.at < self.compressed.len() {
                     Err(corrupt())
@@ -1105,13 +1098,11 @@ impl TileFile {
             self.at = 0;
             let had = self.compressed.len();
             self.compressed.resize(had + self.chunk.max(had), 0);
-            let read = file
-                .read(&mut self.compressed[had..])
+            let read = fs::File::open(&self.path)
+                .and_then(|file| file.read_at(&mut self.compressed[had..], next))
                 .map_err(|_| format!("{} cannot be read.", self.path.display()))?;
             self.compressed.truncate(had + read);
-            if read == 0 {
-                self.file = None;
-            }
+            self.next = (read > 0).then(|| next + read as u64);
         }
     }
 }
@@ -1126,9 +1117,9 @@ struct Bytes {
 }
 
 impl Bytes {
-    fn open(path: &Path) -> Result<Bytes, Reason> {
+    fn open(path: &Path, chunk: usize) -> Result<Bytes, Reason> {
         Ok(Bytes {
-            tiles: TileFile::open(path)?,
+            tiles: TileFile::open(path, chunk)?,
             window: Vec::new(),
             base: 0,
             done: false,
@@ -1165,12 +1156,11 @@ impl Bytes {
     }
 
     /// From the tile at `offset` in the file on, which is byte `base` of the sequence.
-    fn seek(&mut self, offset: u64, base: u64) -> Result<(), Reason> {
-        self.tiles.seek(offset)?;
+    fn seek(&mut self, offset: u64, base: u64) {
+        self.tiles.seek(offset);
         self.window.clear();
         self.base = base;
         self.done = false;
-        Ok(())
     }
 
     /// The length of the whole sequence, every tile read.
@@ -1199,9 +1189,9 @@ struct Ints {
 }
 
 impl Ints {
-    fn open(path: &Path, stride: usize) -> Result<Ints, Reason> {
+    fn open(path: &Path, stride: usize, chunk: usize) -> Result<Ints, Reason> {
         Ok(Ints {
-            tiles: TileFile::open(path)?,
+            tiles: TileFile::open(path, chunk)?,
             stride,
             values: Vec::new(),
             at: 0,
@@ -1210,11 +1200,10 @@ impl Ints {
     }
 
     /// From the tile at `offset` in the file on.
-    fn seek(&mut self, offset: u64) -> Result<(), Reason> {
-        self.tiles.seek(offset)?;
+    fn seek(&mut self, offset: u64) {
+        self.tiles.seek(offset);
         self.values.clear();
         self.at = 0;
-        Ok(())
     }
 
     fn next(&mut self) -> Result<Option<i64>, Reason> {
@@ -1264,12 +1253,17 @@ impl<'a> Cells<'a> {
         begin: i64,
         capacity: u64,
     ) -> Result<Cells<'a>, Reason> {
-        let fragments = fs::read_dir(array)
+        let paths: Vec<PathBuf> = fs::read_dir(array)
             .map_err(|_| "an array cannot be listed.".to_string())?
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
-            .map(|path| Fragment::open(&path, schema, config, begin, capacity))
+            .collect();
+        // Every fragment holds a chunk of each of its files, so many of them hold less of each.
+        let chunk = ((256 << 10) / paths.len().max(1)).max(16 << 10);
+        let fragments = paths
+            .iter()
+            .map(|path| Fragment::open(path, schema, config, begin, capacity, chunk))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Cells {
             unread: (0..fragments.len()).collect(),
@@ -1320,8 +1314,9 @@ impl<'a> Fragment<'a> {
         config: &'a QueryConfig,
         begin: i64,
         capacity: u64,
+        chunk: usize,
     ) -> Result<Fragment<'a>, Reason> {
-        let coordinates = Ints::open(&fragment.join("__coords.tdb"), 2)?;
+        let coordinates = Ints::open(&fragment.join("__coords.tdb"), 2, chunk)?;
         let mut columns = Vec::with_capacity(schema.len());
         for attribute in schema {
             let size: u64 = match attribute.cell_type {
@@ -1338,16 +1333,19 @@ impl<'a> Fragment<'a> {
             };
             let file = fragment.join(format!("{}.tdb", attribute.name));
             columns.push(if attribute.values == i32::MAX {
-                let mut offsets = Ints::open(&file, 1)?;
+                let mut offsets = Ints::open(&file, 1, chunk)?;
                 let next = offsets.next()?;
                 Column::Var {
                     offsets,
                     next,
-                    bytes: Bytes::open(&fragment.join(format!("{}_var.tdb", attribute.name)))?,
+                    bytes: Bytes::open(
+                        &fragment.join(format!("{}_var.tdb", attribute.name)),
+                        chunk,
+                    )?,
                 }
             } else {
                 Column::Fixed {
-                    bytes: Bytes::open(&file)?,
+                    bytes: Bytes::open(&file, chunk)?,
                     width: (size * attribute.values.max(0) as u64).max(1),
                 }
             });
@@ -1376,19 +1374,19 @@ impl<'a> Fragment<'a> {
         let index = start.tile * capacity;
         self.index = index;
         if let Some(coordinates) = &mut self.coordinates {
-            coordinates.seek(start.offsets[self.columns.len()])?;
+            coordinates.seek(start.offsets[self.columns.len()]);
         }
         for (at, column) in self.columns.iter_mut().enumerate() {
             match column {
                 Column::Fixed { bytes, width } => {
-                    bytes.seek(start.offsets[at], index * *width)?;
+                    bytes.seek(start.offsets[at], index * *width);
                 }
                 Column::Var {
                     offsets,
                     next,
                     bytes,
                 } => {
-                    offsets.seek(start.offsets[at])?;
+                    offsets.seek(start.offsets[at]);
                     *next = offsets.next()?;
                     // Offsets are into the whole data, so the tile's first is where it starts.
                     let base = next.ok_or_else(|| {
@@ -1397,7 +1395,7 @@ impl<'a> Fragment<'a> {
                             self.names[at]
                         )
                     })?;
-                    bytes.seek(start.var_offsets[at], base.max(0) as u64)?;
+                    bytes.seek(start.var_offsets[at], base.max(0) as u64);
                 }
             }
         }
@@ -4113,8 +4111,7 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
         let path = dir.join("a.tdb");
         std::fs::write(&path, &file).unwrap();
         for chunk in [7, 4096, 1 << 20] {
-            let mut reader = TileFile::open(&path).unwrap();
-            reader.chunk = chunk;
+            let mut reader = TileFile::open(&path, chunk).unwrap();
             let mut read = Vec::new();
             while let Some(tile) = reader.next_tile().unwrap() {
                 read.push(tile);
@@ -4122,8 +4119,16 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
             assert_eq!(read, tiles, "chunk {chunk}");
         }
         let whole: Vec<u8> = tiles.concat();
-        let mut bytes = Bytes::open(&path).unwrap();
-        bytes.tiles.chunk = 1000;
+        // Between two reads the file is not held open, so one moved away is missed at the next.
+        let mut reader = TileFile::open(&path, 7).unwrap();
+        assert!(reader.next_tile().unwrap().is_some());
+        let away = dir.join("b.tdb");
+        std::fs::rename(&path, &away).unwrap();
+        let missed =
+            std::iter::from_fn(|| reader.next_tile().transpose()).any(|tile| tile.is_err());
+        assert!(missed);
+        std::fs::rename(&away, &path).unwrap();
+        let mut bytes = Bytes::open(&path, 1000).unwrap();
         let mut at = 0u64;
         while at + 50 <= whole.len() as u64 {
             let got = bytes
@@ -4138,7 +4143,7 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
         assert!(bytes.range(0, 1).unwrap().is_none());
         assert_eq!(bytes.total().unwrap(), whole.len() as u64);
         // A read that jumps tiles ahead of the window, as one past skipped cells does.
-        let mut bytes = Bytes::open(&path).unwrap();
+        let mut bytes = Bytes::open(&path, 256 << 10).unwrap();
         for at in [0u64, 10, 1_500_000, 1_500_001, 3_900_000] {
             let got = bytes
                 .range(at, at + 50)
@@ -4150,15 +4155,14 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
         assert!(bytes.range(5_000_000, 5_000_001).unwrap().is_none());
         // Seeking to a tile, as a query from mid-contig does, after a read from the front.
         let base: u64 = tiles[..17].iter().map(|tile| tile.len() as u64).sum();
-        bytes.seek(starts[17], base).unwrap();
+        bytes.seek(starts[17], base);
         let got = bytes
             .range(base + 3, base + 200_000)
             .unwrap()
             .expect("in range");
         assert_eq!(got, &whole[base as usize + 3..base as usize + 200_000]);
         std::fs::write(&path, &file[..file.len() - 3]).unwrap();
-        let mut reader = TileFile::open(&path).unwrap();
-        reader.chunk = 333;
+        let mut reader = TileFile::open(&path, 333).unwrap();
         let refused = loop {
             match reader.next_tile() {
                 Ok(Some(_)) => {}
