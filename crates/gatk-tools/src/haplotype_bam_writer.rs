@@ -120,7 +120,8 @@ impl HaplotypeBamWriter {
     /// `writeReadsAlignedToHaplotypes(haplotypes, paddedReferenceLoc, haplotypes,
     /// calledHaplotypes, readLikelihoods, callableRegion)`: `called` are the genotyping engine's
     /// called haplotypes in the order its set was filled, `extra_called` one added to the copy (the
-    /// reference, under `--disable-optimizations`), `supported` each read's `XA`.
+    /// reference, under `--disable-optimizations`), `supported` what the `XA` of the read at a
+    /// sample and evidence index of `likelihoods` gains.
     #[allow(clippy::too_many_arguments)]
     pub fn write_region(
         &mut self,
@@ -130,7 +131,7 @@ impl HaplotypeBamWriter {
         extra_called: Option<&Haplotype>,
         likelihoods: &AlleleLikelihoods<BamRecord, Haplotype>,
         callable: &SimpleInterval,
-        supported: &dyn Fn(&BamRecord) -> Option<String>,
+        supported: &dyn Fn(usize, usize) -> Option<String>,
     ) -> Result<(), String> {
         match self.kind {
             WriterType::CalledHaplotypes | WriterType::CalledHaplotypesNoReads => {
@@ -192,7 +193,12 @@ impl HaplotypeBamWriter {
                     set_tag(&mut read, b"AR", TagValue::Str(region));
                 }
                 set_tag(&mut read, b"CR", TagValue::Str(render(callable)));
-                if let Some(xa) = supported(&read) {
+                // Appended to the read's own `XA`, such as BWA's alternative hits.
+                if let Some(text) = supported(sample, index) {
+                    let xa = match crate::transfer_read_tags::attribute_as_string(&read, "XA") {
+                        Some(own) => format!("{own}, {text}"),
+                        None => text,
+                    };
                     set_tag(&mut read, b"XA", TagValue::Str(xa));
                 }
                 for tag in ORIGINAL_SOFTCLIP_TAGS {
