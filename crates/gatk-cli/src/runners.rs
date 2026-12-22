@@ -31620,6 +31620,8 @@ pub use interpreter_tools_runner::{
     score_variant_annotations, train_variant_annotations_model,
 };
 
+#[path = "runners_cram_decode.rs"]
+mod cram_decode;
 /// `FilterAlignmentArtifacts`, whose realignment is not ported and whose walker is.
 #[path = "runners_filter_alignment_artifacts.rs"]
 mod filter_alignment_artifacts_runner;

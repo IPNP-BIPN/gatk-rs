@@ -87,7 +87,7 @@ pub(crate) fn cram_source(
     reference: Option<String>,
     indexed: bool,
 ) -> Result<ReadsDataSource, Thrown> {
-    let header = open_cram(path, None)?.header;
+    let header = open_cram(path)?.header;
     let at = path.to_path_buf();
     Ok(decoded_source(path, header, indexed, move |intervals| {
         Ok(cram_records(&at, reference.as_deref(), intervals))
@@ -274,39 +274,26 @@ pub(crate) fn write_scratch(
     Ok((scratch, bai))
 }
 
-/// The CRAM at `path`, its header read; with `intervals`, without the containers they miss.
-fn open_cram(
-    path: &Path,
-    intervals: Option<&[gatk_engine::reads::QueryInterval]>,
-) -> Result<htsjdk_cram::reader::CramReader<'static>, Thrown> {
-    let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
-    let file = gatk_engine::reads::open_path(path).map_err(unreadable)?;
-    match intervals {
-        Some(intervals) => htsjdk_cram::reader::CramReader::from_read(
-            OverlappingContainers::new(file, intervals).map_err(unreadable)?,
-        ),
-        None => htsjdk_cram::reader::CramReader::from_read(std::io::BufReader::with_capacity(
-            1 << 20,
-            file,
-        )),
-    }
-    .map_err(cram_refusal)
+/// The CRAM at `path` as htsjdk-cram reads it, its header read.
+fn open_cram(path: &Path) -> Result<htsjdk_cram::reader::CramReader<'static>, Thrown> {
+    htsjdk_cram::reader::CramReader::from_read(Containers::open(path, None)?).map_err(cram_refusal)
 }
 
 fn cram_refusal(error: htsjdk_cram::reader::CramError) -> Thrown {
     Thrown::non_user(error.java_exception(), error.message())
 }
 
-/// The containers of a CRAM read ahead, and the threads its reader has. One beside its own keeps up
-/// with it: restoring the bases, which the reader does itself, takes as long as the decoding.
+/// The threads that decode a CRAM, and the containers decoded at once. Two keep up with a walker, and
+/// htsjdk-cram's reader, which holds as many as the pool of the thread it is on has threads, held
+/// eight on rayon's own, in twice the memory.
 const CRAM_THREADS: usize = 2;
 
 /// A CRAM decoded against `reference` one container at a time, ending with its refusal if it has
 /// one.
 ///
-/// htsjdk-cram's reader decodes as many containers ahead as the pool of the thread it is on has
-/// threads, so it is given a thread and a small pool of its own: on rayon's own pool it held eight,
-/// in twice the memory, and was no faster.
+/// [`cram_decode`](super::cram_decode) decodes the containers of one reference it is certain of,
+/// and htsjdk-cram the others, and the rest of the file once they are more: what makes a container
+/// uncertain is most often how the whole file was written.
 fn cram_records(
     path: &Path,
     reference: Option<&str>,
@@ -321,18 +308,70 @@ fn cram_records(
             .use_current_thread()
             .build()
             .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
-        let mut reader = open_cram(&path, intervals.as_deref())?;
-        let mut fasta: Box<dyn htsjdk_cram::reader::ReferenceSource> = match reference {
-            Some(reference) => Box::new(htsjdk_cram::reader::FastaReference::open(&reference)),
+        let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
+        let mut containers = Containers::open(&path, intervals.as_deref())?;
+        let mut fasta: Box<dyn htsjdk_cram::reader::ReferenceSource> = match &reference {
+            Some(reference) => Box::new(htsjdk_cram::reader::FastaReference::open(reference)),
             // `CRAMLazyReferenceSource`, which throws for the first sequence a slice needs.
             None => Box::new(htsjdk_cram::reader::LazyReference),
         };
-        while let Some(records) = reader
-            .next_container(fasta.as_mut())
-            .map_err(cram_refusal)?
-        {
-            if sender.send(records).is_err() {
-                // The traversal ended before the file.
+        let mut preamble = Vec::new();
+        let mut decoders = None;
+        if let (Some(reference), 3) = (&reference, containers.major) {
+            preamble = containers.take_kept().map_err(unreadable)?;
+            let header = htsjdk_cram::reader::CramReader::from_read(&preamble[..])
+                .map_err(cram_refusal)?
+                .header;
+            let decoder = || super::cram_decode::Decoder::new(&header, reference);
+            decoders = decoder().zip(decoder());
+        }
+        let (mut certain, mut uncertain) = (0, 0);
+        loop {
+            // The containers left to htsjdk-cram.
+            let mut left = Vec::new();
+            while let Some((one, other)) = &mut decoders {
+                let Some(first) = containers.take_single().map_err(unreadable)? else {
+                    break;
+                };
+                let second = containers.take_single().map_err(unreadable)?;
+                let decoded = rayon::join(
+                    || one.decode(&first),
+                    || second.as_deref().and_then(|second| other.decode(second)),
+                );
+                for (bytes, records) in [(Some(first), decoded.0), (second, decoded.1)] {
+                    match records {
+                        Some(records) if left.is_empty() => {
+                            certain += 1;
+                            if sender.send(records).is_err() {
+                                // The traversal ended before the file.
+                                return Ok(());
+                            }
+                        }
+                        _ => left.extend(bytes.unwrap_or_default()),
+                    }
+                }
+                if !left.is_empty() {
+                    uncertain += 1;
+                    break;
+                }
+            }
+            if uncertain > certain {
+                decoders = None;
+            }
+            containers.stops_at_single = decoders.is_some();
+            let input = preamble.chain(&left[..]).chain(&mut containers);
+            let mut reader =
+                htsjdk_cram::reader::CramReader::from_read(input).map_err(cram_refusal)?;
+            while let Some(records) = reader
+                .next_container(fasta.as_mut())
+                .map_err(cram_refusal)?
+            {
+                if sender.send(records).is_err() {
+                    return Ok(());
+                }
+            }
+            drop(reader);
+            if !containers.stopped() {
                 break;
             }
         }
@@ -356,37 +395,53 @@ fn cram_records(
     })
 }
 
-/// A CRAM's bytes without the containers whose headers say that no read of theirs overlaps the
-/// intervals. From the first header that does not parse on, every byte, so that the reader refuses
-/// what it refuses of the whole file.
+/// A CRAM's bytes, without the containers whose headers say that no read of theirs overlaps the
+/// intervals if there are any. From the first header that does not parse or that ends the file on,
+/// every byte, so that the reader refuses what it refuses of the whole file.
 ///
 /// htsjdk leaves the unmapped reads placed at their mates out of a container's span. The file is
 /// sorted, being indexed, so they lie between the starts of the containers before and after it.
-struct OverlappingContainers {
+struct Containers {
     file: htsjdk_nio::Input,
     length: u64,
-    intervals: Vec<gatk_engine::reads::QueryInterval>,
+    intervals: Option<Vec<gatk_engine::reads::QueryInterval>>,
+    /// Zero for a file whose start does not parse.
     major: u8,
     /// Where the next container starts, and the bytes before it still to hand over.
     at: u64,
     kept: std::ops::Range<u64>,
+    /// Whether `kept` is a whole container of one reference, or of none.
+    single: bool,
+    /// Whether reading ends before such a container.
+    stops_at_single: bool,
     /// The reference and start of the container before it.
     previous: Option<(i32, i32)>,
 }
 
-impl OverlappingContainers {
+impl Containers {
+    fn open(
+        path: &Path,
+        intervals: Option<&[gatk_engine::reads::QueryInterval]>,
+    ) -> Result<Self, Thrown> {
+        gatk_engine::reads::open_path(path)
+            .and_then(|file| Self::new(file, intervals))
+            .map_err(|error| Thrown::user(error.to_string()))
+    }
+
     fn new(
         file: htsjdk_nio::Input,
-        intervals: &[gatk_engine::reads::QueryInterval],
+        intervals: Option<&[gatk_engine::reads::QueryInterval]>,
     ) -> std::io::Result<Self> {
         let length = file.len()?;
-        let mut containers = OverlappingContainers {
+        let mut containers = Containers {
             file,
             length,
-            intervals: intervals.to_vec(),
+            intervals: intervals.map(<[_]>::to_vec),
             major: 0,
             at: length,
             kept: 0..length,
+            single: false,
+            stops_at_single: false,
             previous: None,
         };
         if let Some((definition, _, at)) =
@@ -423,17 +478,15 @@ impl OverlappingContainers {
         })
     }
 
-    /// Whether the container of `header` can hold a read of the intervals, `next` starting after it.
-    fn overlaps(
-        &self,
-        header: &htsjdk_cram::container::ContainerHeader,
-        next: Option<&htsjdk_cram::container::ContainerHeader>,
-    ) -> bool {
+    /// Whether the container of `header`, at `at`, can hold a read asked for.
+    fn overlaps(&self, header: &htsjdk_cram::container::ContainerHeader) -> std::io::Result<bool> {
         let id = header.reference_context_id;
-        if header.is_eof() || id < -1 {
-            // The end, or several references.
-            return true;
-        }
+        let Some(intervals) = self.intervals.as_ref().filter(|_| id >= -1) else {
+            // Everything is asked for, or it holds several references.
+            return Ok(true);
+        };
+        let size = header.byte_length as u64 + header.blocks_byte_size.max(0) as u64;
+        let next = self.header((self.at + size).min(self.length))?;
         let first = self
             .previous
             .filter(|(previous, _)| *previous == id)
@@ -444,29 +497,63 @@ impl OverlappingContainers {
                 let span = i64::from(header.alignment_start) + i64::from(header.alignment_span) - 1;
                 span.max(i64::from(next.alignment_start))
             });
-        self.intervals.iter().any(|interval| {
+        Ok(intervals.iter().any(|interval| {
             interval.reference_index == id
                 && (interval.end <= 0 || first <= interval.end)
                 && last >= i64::from(interval.start)
-        })
+        }))
     }
-}
 
-impl Read for OverlappingContainers {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+    /// Moves `kept`, once handed over, to the next container that can hold a read asked for.
+    fn advance(&mut self) -> std::io::Result<()> {
         while self.kept.is_empty() && self.at < self.length {
             let mut end = self.length;
             let mut keep = true;
-            if let Some(header) = self.header(self.at)? {
+            self.single = false;
+            let header = self.header(self.at)?;
+            if let Some(header) = header.filter(|header| !header.is_eof()) {
                 let size = header.byte_length as u64 + header.blocks_byte_size.max(0) as u64;
                 end = (self.at + size).min(self.length);
-                keep = self.overlaps(&header, self.header(end)?.as_ref());
+                keep = self.overlaps(&header)?;
+                self.single = header.reference_context_id >= -1 && end == self.at + size;
                 self.previous = Some((header.reference_context_id, header.alignment_start));
             }
             if keep {
                 self.kept = self.at..end;
             }
             self.at = end;
+        }
+        Ok(())
+    }
+
+    /// The bytes kept, all at once.
+    fn take_kept(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; (self.kept.end - self.kept.start) as usize];
+        self.file.read_exact_at(&mut bytes, self.kept.start)?;
+        self.kept.start = self.kept.end;
+        Ok(bytes)
+    }
+
+    /// The next container, if it is one of one reference or of none.
+    fn take_single(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        self.advance()?;
+        if self.kept.is_empty() || !self.single {
+            return Ok(None);
+        }
+        self.take_kept().map(Some)
+    }
+
+    /// Whether reading ended before a container of one reference, and not at the end.
+    fn stopped(&self) -> bool {
+        self.stops_at_single && self.single && !self.kept.is_empty()
+    }
+}
+
+impl Read for Containers {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.advance()?;
+        if self.stopped() {
+            return Ok(0);
         }
         let wanted = (self.kept.end - self.kept.start).min(buffer.len() as u64) as usize;
         let read = self.file.read_at(&mut buffer[..wanted], self.kept.start)?;
@@ -723,13 +810,13 @@ mod tests {
             assert_eq!(source.iter_all().unwrap(), all);
         }
         let mut bytes = Vec::new();
-        OverlappingContainers::new(
+        Containers::new(
             gatk_engine::reads::open_path(&path).unwrap(),
-            &[gatk_engine::reads::QueryInterval {
+            Some(&[gatk_engine::reads::QueryInterval {
                 reference_index: 1,
                 start: 1,
                 end: 1_000,
-            }],
+            }]),
         )
         .unwrap()
         .read_to_end(&mut bytes)
