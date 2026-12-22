@@ -149,9 +149,7 @@ pub(crate) fn sam_source(
     path: &Path,
     stringency: ValidationStringency,
 ) -> Result<Option<ReadsDataSource>, Thrown> {
-    let Some(mut text) = SamText::open(path, stringency)? else {
-        return Ok(None);
-    };
+    let mut text = SamText::open(path, stringency)?;
     if text.number == 1 && matches!(text.next(), Some(Err(_))) {
         return Ok(None);
     }
@@ -161,8 +159,7 @@ pub(crate) fn sam_source(
         text.header,
         false,
         move |_, counted| {
-            let text = SamText::open(&at, stringency)?
-                .ok_or_else(|| Thrown::non_user(PORT_FAILURE, "the SAM text changed"))?;
+            let text = SamText::open(&at, stringency)?;
             Ok(SamText { counted, ..text })
         },
     )))
@@ -821,21 +818,17 @@ struct SamText {
 }
 
 impl SamText {
-    /// `None` for a file whose header is not text.
-    fn open(path: &Path, stringency: ValidationStringency) -> Result<Option<SamText>, Thrown> {
-        let (mut reader, compressed) =
-            text(path).map_err(|error| Thrown::user(error.to_string()))?;
+    fn open(path: &Path, stringency: ValidationStringency) -> Result<SamText, Thrown> {
+        let (mut reader, compressed) = text(path).map_err(not_inflated)?;
         let mut line = Vec::new();
-        let Ok(Ok(text)) = leading_header_lines(&mut reader, &mut line).map(String::from_utf8)
-        else {
-            return Ok(None);
-        };
+        let text = leading_header_lines(&mut reader, &mut line).map_err(not_inflated)?;
+        let text = String::from_utf8_lossy(&text);
         let header = htsjdk_bam::reader::parse_header_text(&text);
         let contigs = (0..)
             .zip(&header.sequences)
             .map(|(index, sequence)| (sequence.name.clone(), index))
             .collect();
-        Ok(Some(SamText {
+        Ok(SamText {
             reader,
             file: (!compressed).then(|| path.display().to_string()),
             header,
@@ -844,13 +837,16 @@ impl SamText {
             counted: false,
             line,
             number: text.lines().count() + 1,
-        }))
+        })
     }
 
     /// The record of the line. At a stringency other than STRICT `SAMLineParser` reads on from most
     /// of what it finds wrong. `parse_line_with` does so for the first columns alone, so the bases,
     /// the qualities and the tags are read here.
     fn parsed(&self) -> Result<htsjdk_bam::record::BamRecord, Thrown> {
+        // A byte that is not UTF-8 is read as U+FFFD.
+        let line = String::from_utf8_lossy(&self.line);
+        let line = line.trim_end_matches('\n').trim_end_matches('\r');
         let refused = |(class, reason): (&'static str, String)| {
             if class != SAM_FORMAT {
                 return Thrown::non_user(class, reason);
@@ -859,18 +855,12 @@ impl SamText {
                 reason,
                 file: self.file.clone(),
                 number: self.number,
-                line: String::from_utf8_lossy(&self.line)
-                    .trim_end_matches(['\n', '\r'])
-                    .to_string(),
+                line: line.to_string(),
             };
             Thrown::non_user(refusal.exception(), refusal.message())
         };
         let format = |reason: &str| Err(refused((SAM_FORMAT, reason.to_string())));
         let strict = self.stringency == ValidationStringency::Strict;
-        let line = match std::str::from_utf8(&self.line) {
-            Ok(line) => line.trim_end_matches('\n').trim_end_matches('\r'),
-            Err(error) => return format(&error.to_string()),
-        };
         // `StringUtil.split` drops one empty field from the end.
         let line = line.strip_suffix('\t').unwrap_or(line);
         let mut tabs = line.match_indices('\t').map(|(at, _)| at);
@@ -1028,11 +1018,25 @@ impl Iterator for SamText {
         self.number += 1;
         if parsed.is_ok() {
             if let Err(error) = self.reader.read_until(b'\n', &mut self.line) {
-                return Some(Err(Thrown::user(error.to_string())));
+                return Some(Err(not_inflated(error)));
             }
         }
         Some(parsed)
     }
+}
+
+/// What reading SAM text throws where its compressed bytes end too soon or are damaged.
+fn not_inflated(error: std::io::Error) -> Thrown {
+    let cause = match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => {
+            "java.io.EOFException: Unexpected end of ZLIB input stream".to_string()
+        }
+        std::io::ErrorKind::InvalidInput => {
+            "java.util.zip.ZipException: Corrupt GZIP trailer".to_string()
+        }
+        _ => format!("java.io.IOException: {error}"),
+    };
+    Thrown::non_user("htsjdk.samtools.util.RuntimeIOException", cause)
 }
 
 /// The leading `@` lines of SAM text, each ended by a bare `\n`; `line` is left holding the first

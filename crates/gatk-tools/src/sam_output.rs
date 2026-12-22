@@ -428,7 +428,7 @@ pub fn write_text<W: std::io::Write>(
         htsjdk_bam::header::VERSION_TAG,
         htsjdk_bam::header::CURRENT_VERSION,
     );
-    out.write_all(header.encode().as_bytes()).map_err(io)?;
+    out.write_all(&ascii(&header.encode())).map_err(io)?;
     let name_of = |index: i32| {
         usize::try_from(index)
             .ok()
@@ -438,6 +438,12 @@ pub fn write_text<W: std::io::Write>(
     let mut line = String::new();
     for record in records {
         let record = record?;
+        if let Some(quality) = record.base_qualities.iter().find(|quality| **quality > 93) {
+            return Err(ReadsError::Thrown {
+                class: "java.lang.IllegalArgumentException",
+                message: format!("Cannot encode phred score: {quality}"),
+            });
+        }
         line.clear();
         htsjdk_bam::text::write_alignment_into(
             &record,
@@ -447,9 +453,18 @@ pub fn write_text<W: std::io::Write>(
         )
         .ok_or_else(|| ReadsError::Malformed(format!("{} has no SAM text", record.read_name)))?;
         line.push('\n');
-        out.write_all(line.as_bytes()).map_err(io)?;
+        out.write_all(&ascii(&line)).map_err(io)?;
     }
     Ok(out)
+}
+
+/// What `AsciiWriter` makes of `text`: the low byte of each character. Those of a BAM's text are its
+/// bytes, so UTF-8 in one comes out as it went in.
+fn ascii(text: &str) -> std::borrow::Cow<'_, [u8]> {
+    match text.is_ascii() {
+        true => text.as_bytes().into(),
+        false => text.chars().map(|each| each as u32 as u8).collect(),
+    }
 }
 
 /// The records handed to the writing thread at once: this many, or fewer of this many bases.

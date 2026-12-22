@@ -236,6 +236,13 @@ text-cigar|PrintReads -I inputs/text_cigar.sam -O {out}/o.sam
 text-unplaced|PrintReads -I inputs/text_unplaced.sam -O {out}/o.sam
 text-unplaced-bam|PrintReads -I inputs/text_unplaced.sam -O {out}/o.bam
 text-empty-name|PrintReads -I inputs/text_empty_name.sam -O {out}/o.sam
+text-utf8|PrintReads -I inputs/text_utf8.sam --disable-read-filter WellformedReadFilter -O {out}/o.sam
+text-utf8-bam|PrintReads -I inputs/text_utf8.sam --disable-read-filter WellformedReadFilter -O {out}/o.bam
+text-utf8-of-bam|PrintReads -I inputs/bam_utf8.bam --disable-read-filter WellformedReadFilter -O {out}/o.sam
+text-utf8-header|PrintReadsHeader -I inputs/bam_utf8.bam -O {out}/o.txt
+text-latin1|PrintReads -I inputs/text_latin1.sam --disable-read-filter WellformedReadFilter -O {out}/o.sam
+text-quality-94|PrintReads -I inputs/bam_quality_94.bam -O {out}/o.sam
+text-gzip-cut|CountReads -I inputs/text_cut.sam.gz
 past-window|PrintReads -I inputs/past_window.sam --disable-read-filter WellformedReadFilter -O {out}/o.bam
 past-window-unindexed|PrintReads -I inputs/past_window.sam --disable-read-filter WellformedReadFilter --create-output-bam-index false -O {out}/o.bam
 past-window-copied|PrintReads -I read-inputs/past-window-unindexed/o.bam --disable-read-filter WellformedReadFilter -O {out}/o.bam
