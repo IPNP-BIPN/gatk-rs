@@ -23565,8 +23565,7 @@ fn rebuild_contig_lines(
         });
     }
     if let Some(path) = &reference {
-        // `referencePath.toUri()`, which is an ABSOLUTE URI: the runner is handed whatever the
-        // command line wrote, so the path is resolved before it is rendered.
+        // `referencePath.toUri()`: absolute, escaped, and a symbolic link left as it is named.
         let value = if name_only {
             let name = std::path::Path::new(path)
                 .file_name()
@@ -23577,10 +23576,7 @@ fn rebuild_contig_lines(
                 None => name,
             }
         } else {
-            let absolute = std::path::Path::new(path)
-                .canonicalize()
-                .unwrap_or_else(|_| std::path::PathBuf::from(path));
-            format!("file://{}", absolute.display())
+            funcotator::java_file_uri(path)
         };
         header
             .lines
