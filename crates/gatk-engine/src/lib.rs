@@ -55,6 +55,7 @@ pub mod filtering_engine;
 pub mod filtering_stats;
 pub mod fisher_exact;
 pub mod fragment;
+pub mod fx_hash;
 pub mod gatk_report;
 pub mod genotype_index;
 pub mod genotype_likelihood_calculator;

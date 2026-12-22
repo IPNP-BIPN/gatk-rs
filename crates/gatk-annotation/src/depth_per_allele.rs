@@ -135,7 +135,7 @@ pub fn allele_depths(
         .iter()
         .map(|allele| (allele.clone(), vec![allele.clone()]))
         .collect();
-    let marginalised = likelihoods.marginalize(&new_to_old).ok()?;
+    let marginalised = likelihoods.marginalize_without_evidence(&new_to_old).ok()?;
 
     let sample_index = marginalised.index_of_sample(sample)?;
     let mut counts: Vec<(Allele, i32)> = vc
@@ -259,7 +259,7 @@ pub fn informative_depth(
         .iter()
         .map(|allele| (allele.clone(), vec![allele.clone()]))
         .collect();
-    let marginalised = likelihoods.marginalize(&new_to_old).ok()?;
+    let marginalised = likelihoods.marginalize_without_evidence(&new_to_old).ok()?;
     let sample_index = marginalised.index_of_sample(sample)?;
     Some(
         marginalised

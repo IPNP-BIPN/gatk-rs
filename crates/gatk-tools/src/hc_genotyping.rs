@@ -88,8 +88,6 @@ pub struct HcGenotypingArguments {
     pub filter_alleles: Option<crate::allele_filtering::AlleleFilterArguments>,
     /// `--population-callset`, which only the reference-confidence model reads.
     pub population: Option<crate::population_priors::PopulationPriors>,
-    /// `--comparison` (in the annotator's overlap order) and `--dbsnp`, read whole.
-    pub resources: VariantResources,
     /// `--contamination-fraction-to-filter` and `--contamination-fraction-per-sample-file`, when
     /// `isSampleContaminationPresent()`.
     pub contamination: Option<ContaminationDownsampling>,
@@ -122,18 +120,13 @@ impl ContaminationDownsampling {
 #[derive(Debug, Clone, Default)]
 pub struct VariantResources {
     /// Each overlap name's records, in the annotator's `overlap_names` order.
-    pub overlaps: Vec<Vec<VariantContext>>,
-    pub dbsnp: Option<Vec<VariantContext>>,
+    pub overlaps: Vec<FeatureRecords>,
+    pub dbsnp: Option<FeatureRecords>,
 }
 
-/// `featureContext.getValues(input, start)`: the records on the call's contig that start where it
-/// does.
-fn starting_at<'r>(records: &'r [VariantContext], vc: &VariantContext) -> Vec<&'r VariantContext> {
-    records
-        .iter()
-        .filter(|record| record.contig == vc.contig && record.start == vc.start)
-        .collect()
-}
+/// One feature input's records by where they start, read as the calls advance when it is indexed.
+/// The `--dbsnp` file is one input under two names.
+pub type FeatureRecords = std::rc::Rc<crate::genotype_gvcfs::Dbsnp>;
 
 /// The DRAGEN genotype models' switches.
 #[derive(Debug, Clone)]
@@ -173,7 +166,6 @@ impl Default for HcGenotypingArguments {
             dragstr: None,
             filter_alleles: None,
             population: None,
-            resources: VariantResources::default(),
             contamination: None,
         }
     }
@@ -210,6 +202,7 @@ pub fn assign_genotype_likelihoods(
 /// `QualByDepth` draws from.
 pub struct CallAnnotator<'a> {
     pub engine: &'a AnnotatorEngine,
+    pub resources: &'a VariantResources,
     pub random: &'a mut JavaRandom,
 }
 
@@ -368,9 +361,6 @@ pub fn assign_genotype_likelihoods_full(
                 )
             })
             .collect();
-        let mut marginal = read_likelihoods
-            .marginalize(&new_to_old)
-            .map_err(|e| refused(format!("{e:?}")))?;
         let overlap = SimpleInterval::new(&merged.contig, merged.start, merged.end)
             .and_then(|span| {
                 span.expand_within_contig(arguments.informative_read_overlap_margin, contig_length)
@@ -390,7 +380,9 @@ pub fn assign_genotype_likelihoods_full(
                 )
             }
         };
-        marginal.retain_evidence(qualifies);
+        let mut marginal = read_likelihoods
+            .marginalize_retaining(&new_to_old, qualifies)
+            .map_err(|e| refused(format!("{e:?}")))?;
         for reads in shared_filtered.iter_mut() {
             reads.retain(qualifies);
         }
@@ -510,21 +502,20 @@ pub fn assign_genotype_likelihoods_full(
             let annotation_base = match &arguments.contamination {
                 Some(contamination) if !contamination.use_filtered_reads_for_annotations => {
                     let mut fresh = read_likelihoods
-                        .marginalize(&new_to_old)
+                        .marginalize_retaining(&new_to_old, |read| {
+                            overlap.overlaps(
+                                &overlap.contig,
+                                read_utils::start(read),
+                                read_utils::end(read),
+                            )
+                        })
                         .map_err(|e| refused(format!("{e:?}")))?;
-                    fresh.retain_evidence(|read| {
-                        overlap.overlaps(
-                            &overlap.contig,
-                            read_utils::start(read),
-                            read_utils::end(read),
-                        )
-                    });
                     if arguments.emit_reference_confidence {
                         fresh.add_non_reference_allele();
                     }
                     fresh
                 }
-                _ => marginal.clone(),
+                _ => marginal,
             };
             // `annotateReadLikelihoodsWithSupportedAlleles(call, readAlleleLikelihoods)`, for the
             // bamout: the matrix the annotations read, marginalized to the call's alleles.
@@ -542,7 +533,7 @@ pub fn assign_genotype_likelihoods_full(
                 Some(annotator) => {
                     // `prepareReadAlleleLikelihoodsForAnnotation`: the genotyping matrix, with the
                     // filtered reads overlapping the call added at no likelihood.
-                    let mut for_annotation = annotation_base.clone();
+                    let mut for_annotation = annotation_base;
                     if call.alleles.len() != for_annotation.number_of_alleles() {
                         for_annotation.update_non_ref_allele_likelihoods(&call.alleles);
                     }
@@ -560,20 +551,31 @@ pub fn assign_genotype_likelihoods_full(
                             .collect();
                         for_annotation.add_evidence(s, &overlapping, 0.0);
                     }
+                    // `featureContext.getValues(input, start)`: the records that start where the
+                    // call does.
+                    let found = |records: &FeatureRecords| {
+                        records
+                            .starting_at(&call.contig, call.start)
+                            .map_err(|message| EngineError::Runtime {
+                                class: "htsjdk.tribble.TribbleException".to_string(),
+                                message,
+                            })
+                    };
+                    let resources = annotator.resources;
+                    let overlaps: Vec<Vec<VariantContext>> = resources
+                        .overlaps
+                        .iter()
+                        .map(found)
+                        .collect::<Result<_, _>>()?;
+                    let dbsnp = resources.dbsnp.as_ref().map(found).transpose()?;
                     let site = Site {
                         likelihoods: &for_annotation,
                         window: (i64::from(ref_loc.start), reference),
-                        overlaps: arguments
-                            .resources
-                            .overlaps
+                        overlaps: overlaps
                             .iter()
-                            .map(|records| starting_at(records, &call))
+                            .map(|found| found.iter().collect())
                             .collect(),
-                        dbsnp: arguments
-                            .resources
-                            .dbsnp
-                            .as_ref()
-                            .map(|records| starting_at(records, &call)),
+                        dbsnp: dbsnp.as_ref().map(|found| found.iter().collect()),
                         resources: Vec::new(),
                         // `preFilteringAlleleLikelihoods`, which without `--flow-filter-alleles`
                         // is the matrix genotyped here, its haplotypes the ones given event maps.

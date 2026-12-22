@@ -18,29 +18,68 @@ use gatk_engine::smith_waterman::{SmithWatermanAligner, SwParameters};
 use gatk_engine::variant_context_utils::{trim_alleles, Allele as TrimAllele, Variant};
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::variant::VariantContext;
+use std::collections::HashMap;
 
 /// `AssemblyBasedCallerUtils.NUM_HAPLOTYPES_TO_INJECT_FORCE_CALLING_ALLELES_INTO`.
 const NUM_HAPLOTYPES_TO_INJECT_INTO: usize = 5;
 
-/// `vc.isNotFiltered()`, or `--force-call-filtered-alleles`.
-fn usable(vc: &VariantContext, force_call_filtered: bool) -> bool {
-    force_call_filtered || !vc.is_filtered()
+/// The `--alleles` records force-calling uses, by position.
+#[derive(Debug, Clone)]
+pub struct GivenAlleles {
+    /// `vc.isNotFiltered()`, or every one with `--force-call-filtered-alleles`; in file order.
+    records: Vec<VariantContext>,
+    /// Each contig's records by start: start, index, and the largest stop up to there.
+    by_start: HashMap<String, Vec<(i64, usize, i64)>>,
 }
 
-fn overlaps(vc: &VariantContext, contig: &str, start: i32, end: i32) -> bool {
-    vc.contig == contig && vc.start <= i64::from(end) && i64::from(start) <= vc.stop
-}
+impl GivenAlleles {
+    // shortcut: the file is held whole, without its INFO and genotypes; read it near each locus as
+    // Mutect2's resources are if someone force-calls a whole database.
+    pub fn new(records: Vec<VariantContext>, force_call_filtered: bool) -> GivenAlleles {
+        let records: Vec<VariantContext> = records
+            .into_iter()
+            .filter(|vc| force_call_filtered || !vc.is_filtered())
+            .map(|mut vc| {
+                vc.attributes = Vec::new();
+                vc.genotypes = Default::default();
+                vc
+            })
+            .collect();
+        let mut by_start: HashMap<String, Vec<(i64, usize, i64)>> = HashMap::new();
+        for (index, vc) in records.iter().enumerate() {
+            let entry = (vc.start, index, vc.stop);
+            match by_start.get_mut(&vc.contig) {
+                Some(starts) => starts.push(entry),
+                None => drop(by_start.insert(vc.contig.clone(), vec![entry])),
+            }
+        }
+        for starts in by_start.values_mut() {
+            starts.sort_unstable();
+            let mut reach = i64::MIN;
+            for (_, _, stop) in starts {
+                reach = reach.max(*stop);
+                *stop = reach;
+            }
+        }
+        GivenAlleles { records, by_start }
+    }
 
-/// `isActive`'s test: a usable given record over the locus.
-pub fn forced_at(
-    alleles: &[VariantContext],
-    contig: &str,
-    position: i32,
-    force_call_filtered: bool,
-) -> bool {
-    alleles
-        .iter()
-        .any(|vc| overlaps(vc, contig, position, position) && usable(vc, force_call_filtered))
+    /// The indices of the records over `start..=end`, by their starts.
+    fn over(&self, contig: &str, start: i32, end: i32) -> impl Iterator<Item = usize> + '_ {
+        let (start, end) = (i64::from(start), i64::from(end));
+        let starts = self.by_start.get(contig).map_or(&[][..], |starts| starts);
+        let from = starts.partition_point(|&(_, _, reach)| reach < start);
+        starts[from..]
+            .iter()
+            .take_while(move |&&(first, _, _)| first <= end)
+            .map(|&(_, index, _)| index)
+            .filter(move |&index| start <= self.records[index].stop)
+    }
+
+    /// `isActive`'s test: a given record over the locus.
+    pub fn forced_at(&self, contig: &str, position: i32) -> bool {
+        self.over(contig, position, position).next().is_some()
+    }
 }
 
 /// `splitVariantContextToEvents(vc, false, BEST_MATCH_TO_ORIGINAL, false)`: one event per
@@ -82,21 +121,19 @@ fn split_to_events(vc: &VariantContext) -> Result<Vec<Event>, String> {
     Ok(out)
 }
 
-/// The region's given events: the usable records over `padded`, split, and those starting at or
-/// after `span_start`, in the order the file holds them.
+/// The region's given events: the records over `padded`, split, and those starting at or after
+/// `span_start`, in the order the file holds them.
 pub fn given_events(
-    alleles: &[VariantContext],
+    alleles: &GivenAlleles,
     contig: &str,
     padded: &SimpleInterval,
     span_start: i32,
-    force_call_filtered: bool,
 ) -> Result<Vec<Event>, String> {
+    let mut over: Vec<usize> = alleles.over(contig, padded.start, padded.end).collect();
+    over.sort_unstable();
     let mut out = Vec::new();
-    for vc in alleles {
-        if !overlaps(vc, contig, padded.start, padded.end) || !usable(vc, force_call_filtered) {
-            continue;
-        }
-        for event in split_to_events(vc)? {
+    for index in over {
+        for event in split_to_events(&alleles.records[index])? {
             if event.start() >= span_start {
                 out.push(event);
             }
@@ -186,4 +223,56 @@ pub fn add_given_alleles(
     }
     assembly.variation_events(max_mnp_distance).map_err(error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gatk_engine::java_random::JavaRandom;
+
+    #[test]
+    fn the_index_finds_what_a_scan_of_the_file_finds() {
+        let mut random = JavaRandom::new(7);
+        let mut text =
+            String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+        for _ in 0..300 {
+            // Unsorted, some long, some filtered.
+            let long = random.next_int_bound(8) == 0;
+            let reference = "ACGT".repeat(if long { 30 } else { 1 });
+            let bases = 1 + random.next_int_bound(reference.len() as i32) as usize;
+            text += &format!(
+                "chr{}\t{}\t.\t{}\t{}\t.\t{}\tDP=1\n",
+                1 + random.next_int_bound(2),
+                1 + random.next_int_bound(2000),
+                &reference[..bases],
+                ["T", "TT,G"][random.next_int_bound(2) as usize],
+                ["PASS", ".", "bad"][random.next_int_bound(3) as usize],
+            );
+        }
+        let records = htsjdk_vcf::reader::read_vcf(&text).unwrap().records;
+        for force in [false, true] {
+            let given = GivenAlleles::new(records.clone(), force);
+            for contig in ["chr1", "chr2", "chr3"] {
+                for start in 1..2200 {
+                    for end in [start, start + 150] {
+                        let scan: Vec<(i64, i64)> = (records.iter())
+                            .filter(|vc| {
+                                vc.contig == contig
+                                    && vc.start <= i64::from(end)
+                                    && i64::from(start) <= vc.stop
+                                    && (force || !vc.is_filtered())
+                            })
+                            .map(|vc| (vc.start, vc.stop))
+                            .collect();
+                        let mut over: Vec<usize> = given.over(contig, start, end).collect();
+                        over.sort_unstable();
+                        let found: Vec<(i64, i64)> = (over.iter())
+                            .map(|&index| (given.records[index].start, given.records[index].stop))
+                            .collect();
+                        assert_eq!(found, scan, "{contig}:{start}-{end}");
+                    }
+                }
+            }
+        }
+    }
 }

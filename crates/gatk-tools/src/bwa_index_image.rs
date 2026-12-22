@@ -15,8 +15,14 @@
 //!
 //! Ported from `bwa/bntseq.c`, `bwa/bwtindex.c`, `bwa/bwt.c`, `bwa/bwa.c` and `bwa/kseq.h` of the
 //! BWA that `gatk-bwamem-jni` 1.0.4 ships in GATK 4.6.2.0, each of which carries an MIT header.
-//! The suffix array is NOT ported from `is.c`: it is unique, and [`suffix_array`] is an
-//! independent implementation of the published induced-sorting algorithm.
+//! The transform is NOT ported from `bwt_gen.c`: it is unique, and [`burrows_wheeler`] is an
+//! independent construction of it.
+
+use std::io::{BufRead, Write};
+
+mod burrows_wheeler;
+
+use burrows_wheeler::{Strands, Transform};
 
 /// `sizeof(bwt_t)`: primary, `L2[5]`, `seq_len`, `bwt_size`, the `bwt` pointer, `cnt_table[256]`,
 /// `sa_intv` with its padding, `n_sa` and the `sa` pointer.
@@ -29,117 +35,8 @@ pub const ANN_STRUCT_BYTES: usize = 40;
 pub const AMB_STRUCT_BYTES: usize = 16;
 /// `bwa_idx_build`'s suffix-array sampling interval.
 pub const SA_INTERVAL: usize = 32;
-/// `OCC_INTERVAL`: one block of four counts per 128 bases of the transform.
-const OCC_INTERVAL: usize = 128;
 /// The seed `bns_fasta2bntseq` hands `srand48` before replacing ambiguous bases.
 pub const BNS_SEED: u32 = 11;
-
-/// One FASTA record as `kseq_read` returns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
-    pub name: Vec<u8>,
-    pub comment: Vec<u8>,
-    pub sequence: Vec<u8>,
-}
-
-/// `kseq_read` over a whole file, FASTA branch.
-///
-/// A record starts at the first `>` or `@` anywhere, its name runs to the first white-space
-/// character, and the comment is what follows it on the line. Sequence lines are read whole until a
-/// line starting with `>`, `+` or `@`; empty lines are skipped, anything else, spaces included, is a
-/// sequence character. A `+` line ends the record the way a FASTQ quality line would, and what
-/// follows it up to the next header is skipped here, which is where kseq's quality reading leaves
-/// the stream for a FASTA record.
-pub fn read_records(text: &[u8]) -> Vec<Record> {
-    let mut records = Vec::new();
-    let mut at = 0;
-    // Jump to the first header character.
-    while at < text.len() && text[at] != b'>' && text[at] != b'@' {
-        at += 1;
-    }
-    while at < text.len() {
-        // `at` is on a header character.
-        at += 1;
-        let start = at;
-        while at < text.len() && !is_c_space(text[at]) {
-            at += 1;
-        }
-        let name = text[start..at].to_vec();
-        let mut comment = Vec::new();
-        if at < text.len() && text[at] != b'\n' {
-            at += 1;
-            let start = at;
-            while at < text.len() && text[at] != b'\n' {
-                at += 1;
-            }
-            comment = strip_carriage_return(&text[start..at]).to_vec();
-        }
-        if at < text.len() {
-            at += 1;
-        }
-        let mut sequence = Vec::new();
-        let mut ended_on = None;
-        while at < text.len() {
-            let c = text[at];
-            if c == b'>' || c == b'+' || c == b'@' {
-                ended_on = Some(c);
-                break;
-            }
-            at += 1;
-            if c == b'\n' {
-                continue;
-            }
-            let start = at - 1;
-            while at < text.len() && text[at] != b'\n' {
-                at += 1;
-            }
-            sequence.extend_from_slice(strip_carriage_return(&text[start..at]));
-            if at < text.len() {
-                at += 1;
-            }
-        }
-        if ended_on == Some(b'+') {
-            // kseq reads a quality string: the rest of the `+` line is skipped, then whole lines
-            // are taken until there are as many characters as bases. A different count is an
-            // error, and `bns_fasta2bntseq` stops reading at the first one, record dropped.
-            while at < text.len() && text[at] != b'\n' {
-                at += 1;
-            }
-            if at < text.len() {
-                at += 1;
-            }
-            let mut quality = 0usize;
-            while at < text.len() && quality < sequence.len() {
-                let start = at;
-                while at < text.len() && text[at] != b'\n' {
-                    at += 1;
-                }
-                quality += strip_carriage_return(&text[start..at]).len();
-                if at < text.len() {
-                    at += 1;
-                }
-            }
-            if quality != sequence.len() {
-                break;
-            }
-            records.push(Record {
-                name,
-                comment,
-                sequence,
-            });
-            while at < text.len() && text[at] != b'>' && text[at] != b'@' {
-                at += 1;
-            }
-            continue;
-        }
-        records.push(Record {
-            name,
-            comment,
-            sequence,
-        });
-    }
-    records
-}
 
 /// `ks_getuntil2` with `KS_SEP_LINE` drops a trailing carriage return, so a CRLF file reads as the
 /// same bases.
@@ -210,69 +107,143 @@ pub struct Hole {
 /// by `lrand48() & 3`, and the contigs and holes the `.ann` and `.amb` files hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packed {
-    pub bases: Vec<u8>,
+    /// Four bases a byte, the first in the high bits, `length / 4 + 1` bytes.
+    pub pac: Vec<u8>,
+    pub length: usize,
     pub annotations: Vec<Annotation>,
     pub holes: Vec<Hole>,
 }
 
-/// What BWA refuses once the FASTA has been read.
+/// What BWA refuses once the FASTA has been read, and a FASTA that cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
     /// `bns_restore_core` cannot read back an `.amb` line whose base is white space, and calls
     /// `err_fatal`, which exits the process with status one.
     AmbiguousBaseIsWhiteSpace,
+    Unreadable(std::io::ErrorKind),
 }
 
-/// `bns_fasta2bntseq`, forward strand only, followed by the `.ann`/`.amb` round trip
-/// `bwa_idx_load_from_disk` makes.
-pub fn pack(records: &[Record]) -> Result<Packed, BuildError> {
+impl From<std::io::Error> for BuildError {
+    fn from(error: std::io::Error) -> Self {
+        BuildError::Unreadable(error.kind())
+    }
+}
+
+/// `bns_fasta2bntseq` over `kseq_read`'s records, forward strand only, followed by the
+/// `.ann`/`.amb` round trip `bwa_idx_load_from_disk` makes. The FASTA is read a line at a time and
+/// a base is kept as its two bits.
+///
+/// A record starts at the first `>` or `@` anywhere, its name runs to the first white-space
+/// character, and the comment is what follows it on the line. Sequence lines are read whole until a
+/// line starting with `>`, `+` or `@`; empty lines are skipped, anything else, spaces included, is a
+/// sequence character. A `+` line ends the record the way a FASTQ quality line would, and what
+/// follows it up to the next header is skipped here, which is where kseq's quality reading leaves
+/// the stream for a FASTA record.
+pub fn pack(mut text: impl BufRead) -> Result<Packed, BuildError> {
     let mut random = Rand48::new(BNS_SEED);
-    let mut bases = Vec::new();
-    let mut annotations = Vec::new();
-    let mut holes: Vec<Hole> = Vec::new();
-    for record in records {
-        let offset = bases.len() as i64;
-        let mut runs = 0;
-        let mut last = 0u8;
-        for (i, &c) in record.sequence.iter().enumerate() {
-            let mut code = nt4(c);
-            if code >= 4 {
-                if last == c {
-                    if let Some(hole) = holes.last_mut() {
-                        hole.length += 1;
-                    }
-                } else {
-                    holes.push(Hole {
-                        offset: offset + i as i64,
-                        length: 1,
-                        base: c,
-                    });
-                    runs += 1;
-                }
-            }
-            last = c;
-            if code >= 4 {
-                code = (random.next() & 3) as u8;
-            }
-            bases.push(code);
+    let mut packed = Packed {
+        pac: Vec::new(),
+        length: 0,
+        annotations: Vec::new(),
+        holes: Vec::new(),
+    };
+    let mut line = Vec::new();
+    // The line without its `\n`; `false` at the end of the text.
+    let next_line = |text: &mut dyn BufRead, line: &mut Vec<u8>| -> std::io::Result<bool> {
+        line.clear();
+        let read = text.read_until(b'\n', line)?;
+        if line.last() == Some(&b'\n') {
+            line.pop();
         }
-        let (name, annotation) = restored_name_and_annotation(&record.name, &record.comment);
-        annotations.push(Annotation {
-            offset,
-            length: record.sequence.len() as i32,
-            ambiguous_runs: runs,
+        Ok(read > 0)
+    };
+    while skip_to_header(&mut text)? {
+        next_line(&mut text, &mut line)?;
+        let header = &line[1..];
+        let end = header.iter().position(|&c| is_c_space(c));
+        let comment = end.map_or(&[][..], |end| strip_carriage_return(&header[end + 1..]));
+        let (name, annotation) =
+            restored_name_and_annotation(&header[..end.unwrap_or(header.len())], comment);
+        // What a record dropped below takes back.
+        let (start, holes) = (packed.length, packed.holes.len());
+        let mut last = 0u8;
+        let quality_follows = loop {
+            match text.fill_buf()?.first() {
+                None | Some(b'>' | b'@') => break false,
+                Some(b'+') => break true,
+                Some(_) => next_line(&mut text, &mut line)?,
+            };
+            for &c in strip_carriage_return(&line) {
+                let mut code = nt4(c);
+                if code >= 4 {
+                    match packed.holes.last_mut() {
+                        Some(hole) if last == c => hole.length += 1,
+                        _ if last == c => {}
+                        _ => packed.holes.push(Hole {
+                            offset: packed.length as i64,
+                            length: 1,
+                            base: c,
+                        }),
+                    }
+                    code = (random.next() & 3) as u8;
+                }
+                last = c;
+                if packed.length.is_multiple_of(4) {
+                    packed.pac.push(0);
+                }
+                packed.pac[packed.length >> 2] |= code << ((!packed.length & 3) << 1);
+                packed.length += 1;
+            }
+        };
+        let length = packed.length - start;
+        if quality_follows {
+            // kseq reads a quality string: the rest of the `+` line is skipped, then whole lines
+            // are taken until there are as many characters as bases. A different count is an
+            // error, and `bns_fasta2bntseq` stops reading at the first one, record dropped.
+            next_line(&mut text, &mut line)?;
+            let mut quality = 0;
+            while quality < length && next_line(&mut text, &mut line)? {
+                quality += strip_carriage_return(&line).len();
+            }
+            if quality != length {
+                packed.length = start;
+                packed.pac.truncate(start.div_ceil(4));
+                if !start.is_multiple_of(4) {
+                    packed.pac[start >> 2] &= !0u8 << (8 - 2 * (start & 3));
+                }
+                packed.holes.truncate(holes);
+                break;
+            }
+        }
+        packed.annotations.push(Annotation {
+            offset: start as i64,
+            length: length as i32,
+            ambiguous_runs: (packed.holes.len() - holes) as i32,
             name,
             annotation,
         });
     }
-    if holes.iter().any(|hole| is_c_space(hole.base)) {
+    if packed.holes.iter().any(|hole| is_c_space(hole.base)) {
         return Err(BuildError::AmbiguousBaseIsWhiteSpace);
     }
-    Ok(Packed {
-        bases,
-        annotations,
-        holes,
-    })
+    packed.pac.resize(packed.length / 4 + 1, 0);
+    Ok(packed)
+}
+
+/// Reads up to the next `>` or `@`; `false` at the end of the text.
+fn skip_to_header(text: &mut impl BufRead) -> std::io::Result<bool> {
+    loop {
+        let buffer = text.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(false);
+        }
+        if let Some(at) = buffer.iter().position(|&c| c == b'>' || c == b'@') {
+            text.consume(at);
+            return Ok(true);
+        }
+        let read = buffer.len();
+        text.consume(read);
+    }
 }
 
 /// The name and comment as `bns_restore_core` reads them back from the `.ann` line `bns_dump`
@@ -307,183 +278,6 @@ fn restored_name_and_annotation(name: &[u8], comment: &[u8]) -> (Vec<u8>, Vec<u8
     (restored, annotation)
 }
 
-/// The suffix array of `text`, whose last symbol is a unique smallest sentinel, by induced sorting
-/// (Nong, Zhang and Chan, 2009). The array is unique, so any correct construction gives BWA's.
-fn suffix_array(text: &[u32], alphabet: usize) -> Vec<usize> {
-    let n = text.len();
-    if n == 1 {
-        return vec![0];
-    }
-    // S-type is true, L-type false.
-    let mut small = vec![false; n];
-    small[n - 1] = true;
-    for i in (0..n - 1).rev() {
-        small[i] = text[i] < text[i + 1] || (text[i] == text[i + 1] && small[i + 1]);
-    }
-    let is_lms = |i: usize| i > 0 && small[i] && !small[i - 1];
-    let mut counts = vec![0usize; alphabet];
-    for &c in text {
-        counts[c as usize] += 1;
-    }
-    let heads = |counts: &[usize]| {
-        let mut out = vec![0usize; counts.len()];
-        let mut sum = 0;
-        for (c, &count) in counts.iter().enumerate() {
-            out[c] = sum;
-            sum += count;
-        }
-        out
-    };
-    let tails = |counts: &[usize]| {
-        let mut out = vec![0usize; counts.len()];
-        let mut sum = 0;
-        for (c, &count) in counts.iter().enumerate() {
-            sum += count;
-            out[c] = sum;
-        }
-        out
-    };
-    const EMPTY: usize = usize::MAX;
-    let induce = |order: &[usize]| {
-        let mut sa = vec![EMPTY; n];
-        let mut end = tails(&counts);
-        for &p in order.iter().rev() {
-            let c = text[p] as usize;
-            end[c] -= 1;
-            sa[end[c]] = p;
-        }
-        let mut head = heads(&counts);
-        for i in 0..n {
-            let j = sa[i];
-            if j != EMPTY && j > 0 && !small[j - 1] {
-                let c = text[j - 1] as usize;
-                sa[head[c]] = j - 1;
-                head[c] += 1;
-            }
-        }
-        let mut end = tails(&counts);
-        for i in (0..n).rev() {
-            let j = sa[i];
-            if j != EMPTY && j > 0 && small[j - 1] {
-                let c = text[j - 1] as usize;
-                end[c] -= 1;
-                sa[end[c]] = j - 1;
-            }
-        }
-        sa
-    };
-    let lms: Vec<usize> = (0..n).filter(|&i| is_lms(i)).collect();
-    let sa = induce(&lms);
-    let sorted: Vec<usize> = sa.into_iter().filter(|&i| is_lms(i)).collect();
-    // Name the LMS substrings in sorted order.
-    let mut names = vec![EMPTY; n];
-    let mut name = 0usize;
-    let mut previous: Option<usize> = None;
-    for &p in &sorted {
-        if let Some(q) = previous {
-            let mut d = 0;
-            let same = loop {
-                if text[p + d] != text[q + d] || small[p + d] != small[q + d] {
-                    break false;
-                }
-                if d > 0 && (is_lms(p + d) || is_lms(q + d)) {
-                    break is_lms(p + d) && is_lms(q + d);
-                }
-                d += 1;
-            };
-            if !same {
-                name += 1;
-            }
-        }
-        names[p] = name;
-        previous = Some(p);
-    }
-    let order = if name + 1 == sorted.len() {
-        sorted
-    } else {
-        let reduced: Vec<u32> = lms.iter().map(|&p| names[p] as u32).collect();
-        let reduced_sa = suffix_array(&reduced, name + 1);
-        reduced_sa.into_iter().map(|r| lms[r]).collect()
-    };
-    induce(&order)
-}
-
-/// `bwt_t` as `bwa_idx_load_from_disk` holds it after `bwt_restore_bwt` and `bwt_restore_sa`.
-struct Transform {
-    primary: u64,
-    l2: [u64; 5],
-    seq_len: u64,
-    /// The interleaved words: occurrence counts every 128 bases, then the bases 16 to a word.
-    words: Vec<u32>,
-    sa: Vec<u64>,
-}
-
-/// `bwt_pac2bwt` with `is_bwt`, `bwt_bwtupdate_core` and `bwt_cal_sa(bwt, 32)`, over the forward
-/// strand followed by its reverse complement.
-fn transform(forward: &[u8]) -> Transform {
-    let mut text: Vec<u8> = forward.to_vec();
-    text.extend(forward.iter().rev().map(|&b| 3 - b));
-    let n = text.len();
-    let mut l2 = [0u64; 5];
-    for &c in &text {
-        l2[1 + c as usize] += 1;
-    }
-    for i in 2..=4 {
-        l2[i] += l2[i - 1];
-    }
-    let shifted: Vec<u32> = text
-        .iter()
-        .map(|&c| c as u32 + 1)
-        .chain(std::iter::once(0))
-        .collect();
-    let sa = suffix_array(&shifted, 5);
-    let mut primary = 0usize;
-    let mut bwt = Vec::with_capacity(n);
-    for (rank, &position) in sa.iter().enumerate() {
-        if position == 0 {
-            primary = rank;
-        } else {
-            bwt.push(text[position - 1]);
-        }
-    }
-    let mut packed = vec![0u32; n.div_ceil(16)];
-    for (i, &c) in bwt.iter().enumerate() {
-        packed[i >> 4] |= (c as u32) << ((15 - (i & 15)) << 1);
-    }
-    let occurrences = n.div_ceil(OCC_INTERVAL) + 1;
-    let mut words = Vec::with_capacity(packed.len() + occurrences * 8);
-    let mut counts = [0u64; 4];
-    let push_counts = |words: &mut Vec<u32>, counts: &[u64; 4]| {
-        for &count in counts {
-            words.push(count as u32);
-            words.push((count >> 32) as u32);
-        }
-    };
-    for (i, &c) in bwt.iter().enumerate() {
-        if i % OCC_INTERVAL == 0 {
-            push_counts(&mut words, &counts);
-        }
-        if i % 16 == 0 {
-            words.push(packed[i / 16]);
-        }
-        counts[c as usize] += 1;
-    }
-    push_counts(&mut words, &counts);
-    let samples = (n + SA_INTERVAL) / SA_INTERVAL;
-    let mut sampled = Vec::with_capacity(samples);
-    sampled.push(u64::MAX);
-    for k in 1..samples {
-        sampled.push(sa[k * SA_INTERVAL] as u64);
-    }
-    Transform {
-        primary: primary as u64,
-        l2,
-        seq_len: n as u64,
-        words,
-        sa: sampled,
-    }
-}
-
 /// `bwt_gen_cnt_table`: for each byte of four 2-bit bases, how many of each base it holds.
 fn count_table() -> [u32; 256] {
     let mut table = [0u32; 256];
@@ -501,73 +295,92 @@ fn count_table() -> [u32; 256] {
     table
 }
 
-/// The whole image for a FASTA's bytes: `bwa_idx_build`, `bwa_idx_load_from_disk` and
-/// `bwa_idx2mem`, with zero where BWA writes an address.
+/// The whole image for a FASTA: `bwa_idx_build`, `bwa_idx_load_from_disk` and `bwa_idx2mem`, with
+/// zero where BWA writes an address.
+pub struct Image {
+    packed: Packed,
+    transform: Transform,
+    /// `sa`: the position of every 32nd suffix.
+    positions: Vec<u64>,
+}
+
+impl Image {
+    pub fn build(fasta: impl BufRead) -> Result<Image, BuildError> {
+        let packed = pack(fasta)?;
+        let strands = Strands {
+            pac: &packed.pac,
+            forward: packed.length,
+        };
+        let (transform, landmarks) = Transform::of(strands);
+        let positions = transform.sampled_positions(SA_INTERVAL, &landmarks);
+        Ok(Image {
+            packed,
+            transform,
+            positions,
+        })
+    }
+
+    pub fn write(&self, out: &mut impl Write) -> std::io::Result<()> {
+        let u64le = |out: &mut dyn Write, v: u64| out.write_all(&v.to_le_bytes());
+        let u32le = |out: &mut dyn Write, v: u32| out.write_all(&v.to_le_bytes());
+        // bwt_t
+        u64le(out, self.transform.primary() as u64)?;
+        for v in self.transform.cumulative() {
+            u64le(out, v)?;
+        }
+        u64le(out, 2 * self.packed.length as u64)?;
+        u64le(out, self.transform.word_count() as u64)?;
+        u64le(out, 0)?; // the `bwt` pointer, which `bwa_idx2mem` clears before the copy
+        for v in count_table() {
+            u32le(out, v)?;
+        }
+        u32le(out, SA_INTERVAL as u32)?;
+        u32le(out, 0)?; // padding
+        u64le(out, self.positions.len() as u64)?;
+        u64le(out, 0)?; // the `sa` pointer
+        for word in self.transform.words() {
+            out.write_all(&word.to_le_bytes())?;
+        }
+        for position in &self.positions {
+            out.write_all(&position.to_le_bytes())?;
+        }
+        // bntseq_t
+        u64le(out, self.packed.length as u64)?;
+        u32le(out, self.packed.annotations.len() as u32)?;
+        u32le(out, BNS_SEED)?;
+        u64le(out, 0)?; // anns
+        u32le(out, self.packed.holes.len() as u32)?;
+        u32le(out, 0)?; // padding
+        u64le(out, 0)?; // ambs
+        u64le(out, 0)?; // fp_pac
+        for hole in &self.packed.holes {
+            u64le(out, hole.offset as u64)?;
+            u32le(out, hole.length as u32)?;
+            out.write_all(&[hole.base, 0, 0, 0])?;
+        }
+        for ann in &self.packed.annotations {
+            u64le(out, ann.offset as u64)?;
+            u32le(out, ann.length as u32)?;
+            u32le(out, ann.ambiguous_runs as u32)?;
+            u32le(out, 0)?; // gi
+            u32le(out, 0)?; // is_alt
+            u64le(out, 0)?; // name
+            u64le(out, 0)?; // anno
+        }
+        for ann in &self.packed.annotations {
+            for text in [&ann.name, &ann.annotation] {
+                out.write_all(text)?;
+                out.write_all(&[0])?;
+            }
+        }
+        out.write_all(&self.packed.pac)
+    }
+}
+
+/// [`Image`] in memory.
 pub fn build_image(fasta: &[u8]) -> Result<Vec<u8>, BuildError> {
-    let packed = pack(&read_records(fasta))?;
-    let bwt = transform(&packed.bases);
     let mut out = Vec::new();
-    let u64le = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
-    let u32le = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
-    // bwt_t
-    u64le(&mut out, bwt.primary);
-    for v in bwt.l2 {
-        u64le(&mut out, v);
-    }
-    u64le(&mut out, bwt.seq_len);
-    u64le(&mut out, bwt.words.len() as u64);
-    u64le(&mut out, 0); // the `bwt` pointer, which `bwa_idx2mem` clears before the copy
-    for v in count_table() {
-        u32le(&mut out, v);
-    }
-    u32le(&mut out, SA_INTERVAL as u32);
-    u32le(&mut out, 0); // padding
-    u64le(&mut out, bwt.sa.len() as u64);
-    u64le(&mut out, 0); // the `sa` pointer
-    debug_assert_eq!(out.len(), BWT_STRUCT_BYTES);
-    for &w in &bwt.words {
-        u32le(&mut out, w);
-    }
-    for &s in &bwt.sa {
-        u64le(&mut out, s);
-    }
-    // bntseq_t
-    let l_pac = packed.bases.len();
-    u64le(&mut out, l_pac as u64);
-    u32le(&mut out, packed.annotations.len() as u32);
-    u32le(&mut out, BNS_SEED);
-    u64le(&mut out, 0); // anns
-    u32le(&mut out, packed.holes.len() as u32);
-    u32le(&mut out, 0); // padding
-    u64le(&mut out, 0); // ambs
-    u64le(&mut out, 0); // fp_pac
-    for hole in &packed.holes {
-        u64le(&mut out, hole.offset as u64);
-        u32le(&mut out, hole.length as u32);
-        out.push(hole.base);
-        out.extend_from_slice(&[0, 0, 0]);
-    }
-    for ann in &packed.annotations {
-        u64le(&mut out, ann.offset as u64);
-        u32le(&mut out, ann.length as u32);
-        u32le(&mut out, ann.ambiguous_runs as u32);
-        u32le(&mut out, 0); // gi
-        u32le(&mut out, 0); // is_alt
-        u64le(&mut out, 0); // name
-        u64le(&mut out, 0); // anno
-    }
-    for ann in &packed.annotations {
-        out.extend_from_slice(&ann.name);
-        out.push(0);
-        out.extend_from_slice(&ann.annotation);
-        out.push(0);
-    }
-    // The forward-only pac, `l_pac / 4 + 1` bytes.
-    let mut pac = vec![0u8; l_pac / 4 + 1];
-    for (i, &b) in packed.bases.iter().enumerate() {
-        pac[i >> 2] |= b << ((!i & 3) << 1);
-    }
-    out.extend_from_slice(&pac);
+    Image::build(fasta)?.write(&mut out)?;
     Ok(out)
 }
 
@@ -612,30 +425,6 @@ pub fn pointer_fields(image: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn naive(text: &[u32]) -> Vec<usize> {
-        let mut sa: Vec<usize> = (0..text.len()).collect();
-        sa.sort_by(|&a, &b| text[a..].cmp(&text[b..]));
-        sa
-    }
-
-    #[test]
-    fn induced_sorting_agrees_with_sorting_the_suffixes() {
-        let mut random = Rand48::new(7);
-        for length in [0usize, 1, 2, 3, 5, 17, 64, 200, 1000] {
-            for _ in 0..20 {
-                let text: Vec<u32> = (0..length)
-                    .map(|_| (random.next() % 4) as u32 + 1)
-                    .chain([0])
-                    .collect();
-                assert_eq!(suffix_array(&text, 5), naive(&text));
-            }
-        }
-        // Long runs, which is where the recursion is exercised.
-        let mut text: Vec<u32> = std::iter::repeat_n([1, 2, 1, 2, 3], 40).flatten().collect();
-        text.push(0);
-        assert_eq!(suffix_array(&text, 5), naive(&text));
-    }
 
     #[test]
     fn the_image_is_the_size_bwa_writes() {

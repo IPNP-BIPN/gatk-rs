@@ -6228,11 +6228,8 @@ fn take_reads(
                 .map(Taken::AsRead)
         }
     };
-    let directory = argument(parser, "tmp-dir")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
     let mut sorter =
-        gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, directory);
+        gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, tmp_dir(parser));
     for record in records {
         sorter.push(record?).map_err(sort_failure(output))?;
     }
