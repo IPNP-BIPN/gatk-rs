@@ -717,7 +717,10 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         .flatten()
     {
         Some((driving, readers)) => (driving, Some(readers)),
-        None => (multi_variant::open(inputs, cross_validate)?, None),
+        None => (
+            multi_variant::open(inputs, cross_validate, intervals_specified(parser))?,
+            None,
+        ),
     };
     let dictionary = driving.dictionary();
     let first = &driving.inputs[0];

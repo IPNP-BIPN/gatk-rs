@@ -107,11 +107,17 @@ impl Context {
         );
     }
 
-    fn bases(&self, reference: &mut dyn Reference) -> Vec<u8> {
-        if self.window.1 < self.window.0 {
-            return Vec::new();
+    fn bases(&self, reference: &mut dyn Reference) -> Result<Vec<u8>, Failure> {
+        if reference.length(&self.contig) == 0 {
+            return Err(Failure::User(format!(
+                "Given reference file does not have data at the requested contig({})!",
+                self.contig
+            )));
         }
-        reference.bases(&self.contig, self.window.0, self.window.1)
+        if self.window.1 < self.window.0 {
+            return Ok(Vec::new());
+        }
+        Ok(reference.bases(&self.contig, self.window.0, self.window.1))
     }
 }
 
@@ -393,7 +399,7 @@ impl<'a, 'r> Walker<'a, 'r> {
             }
         }
 
-        let bases = stored.bases(self.reference);
+        let bases = stored.bases(self.reference)?;
         for stop in stops {
             if stop <= end && stop >= start && self.is_within_interval(contig, stop, stop) {
                 let offset = stop - stored.window.0;
@@ -412,7 +418,7 @@ impl<'a, 'r> Walker<'a, 'r> {
         if !self.okay_to_skip(&group, context) {
             let start = context.interval.0;
             if start - 1 > 0 {
-                let bases = context.bases(self.reference);
+                let bases = context.bases(self.reference)?;
                 let reference_bases = copy_of_range(&bases, 1, bases.len() as i64)?;
                 if reference_bases.is_empty() {
                     return Err(Failure::Runtime {

@@ -369,8 +369,9 @@ fn vc_depth(vc: &VariantContext) -> Result<i64, MergeError> {
 /// `CHROM POS . REF <NON_REF> . . END=n FORMAT`, FORMAT `GT:DP:GQ:MIN_DP:PL` (the GVCF's) or
 /// `GT:GQ:MIN_DP:PL:DP` (the query's), then for each of `samples` samples a GT of `0`, `0/0`, `.`
 /// or `./.` (CombineGVCFs') and the other four values in FORMAT's order, PL one more number than the GT has alleles, and
-/// nothing after. INFO may be `.` (a query's one-base block). Every number is one to nine digits
-/// and every REF base one of `ACGTN`.
+/// nothing after. INFO may be `.` (a query's one-base block). Every number is one to nine digits,
+/// POS at least 1 and END at least POS (a walker refuses any other interval), and every REF base
+/// one of `ACGTN`.
 ///
 /// Such a line decodes without a refusal (no field the codec checks can fail: a position and END
 /// that parse, `.` ID, QUAL and FILTER, two distinct alleles, a GT of reference or no alleles, integer
@@ -381,6 +382,8 @@ fn vc_depth(vc: &VariantContext) -> Result<i64, MergeError> {
 pub fn is_plain_reference_block(line: &str, samples: usize) -> bool {
     // One pass over the bytes: a stream's every line comes through here.
     let number = |text: &[u8]| (1..=9).contains(&text.len()) && text.iter().all(u8::is_ascii_digit);
+    let value =
+        |number: &[u8]| (number.iter()).fold(0, |n, digit| n * 10 + u32::from(digit - b'0'));
     let mut fields = line.as_bytes().split(|byte| *byte == b'\t');
     let [chrom, pos, id, reference, alternate, qual, filter, info, format] =
         std::array::from_fn(|_| fields.next().unwrap_or(b""));
@@ -393,13 +396,16 @@ pub fn is_plain_reference_block(line: &str, samples: usize) -> bool {
     let site = !chrom.is_empty()
         && chrom[0] != b'#'
         && number(pos)
+        && value(pos) > 0
         && id == b"."
         && !reference.is_empty()
         && reference.iter().all(|base| b"ACGTN".contains(base))
         && alternate == b"<NON_REF>"
         && qual == b"."
         && filter == b"."
-        && (info == b"." || info.strip_prefix(b"END=").is_some_and(number));
+        && (info == b"."
+            || (info.strip_prefix(b"END="))
+                .is_some_and(|end| number(end) && value(pos) <= value(end)));
     let sample = |column: &[u8]| {
         let gt = column.iter().position(|byte| *byte == b':');
         let (ploidy, rest) = match gt.map(|end| (&column[..end], &column[end + 1..])) {
@@ -1597,13 +1603,17 @@ mod inert_reference_block_tests {
         let site = !chrom.is_empty()
             && !chrom.starts_with('#')
             && number(pos)
+            && pos.parse::<u32>().unwrap() > 0
             && id == "."
             && !reference.is_empty()
             && reference.bytes().all(|base| b"ACGTN".contains(&base))
             && alternate == "<NON_REF>"
             && qual == "."
             && filter == "."
-            && (info == "." || info.strip_prefix("END=").is_some_and(number));
+            && (info == "."
+                || info.strip_prefix("END=").is_some_and(|end| {
+                    number(end) && pos.parse::<u32>().unwrap() <= end.parse().unwrap()
+                }));
         let sample = |column: &str| {
             let mut values = column.split(':');
             let five: [&str; 5] = std::array::from_fn(|_| values.next().unwrap_or(""));

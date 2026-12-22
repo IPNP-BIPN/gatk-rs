@@ -58,6 +58,7 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
     let driving = multi_variant::open(
         inputs,
         !flag(parser, "disable-sequence-dictionary-validation"),
+        intervals_specified(parser),
     )?;
     let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {

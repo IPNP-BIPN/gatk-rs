@@ -78,9 +78,14 @@ pub fn feature_inputs(parser: &Parser) -> Vec<FeatureInput> {
 
 /// `initializeDrivingVariants` and the data source's constructor: the inputs checked for
 /// repeats, opened, their dictionaries cross-checked unless `cross_validate` is off, and merged.
-pub fn open(inputs: Vec<FeatureInput>, cross_validate: bool) -> Result<DrivingVariants, Thrown> {
+/// `queried`: the traversal will query them by interval.
+pub fn open(
+    inputs: Vec<FeatureInput>,
+    cross_validate: bool,
+    queried: bool,
+) -> Result<DrivingVariants, Thrown> {
     engine::require_unique(&inputs).map_err(thrown)?;
-    open_unchecked(inputs, cross_validate)
+    open_unchecked(inputs, cross_validate, queried)
 }
 
 /// [`open`] without the repeat check, which a tool that fills the driving inputs itself instead of
@@ -88,16 +93,16 @@ pub fn open(inputs: Vec<FeatureInput>, cross_validate: bool) -> Result<DrivingVa
 pub fn open_unchecked(
     inputs: Vec<FeatureInput>,
     cross_validate: bool,
+    queried: bool,
 ) -> Result<DrivingVariants, Thrown> {
     let mut opened = Vec::with_capacity(inputs.len());
     for input in inputs {
         let path = input.raw.clone();
         super::feature_index_refusal(&input.display(), &path)?;
         let (codec, text) = super::open_feature_input(&path)?;
-        let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-            failure: Failure::User,
-            exception: "htsjdk.tribble.TribbleException",
-            message: Some(failure.error.message()),
+        let file = super::read_driving_vcf(&path, &text, queried).map_err(|bad| match bad {
+            super::BadRecord::Line(thrown) => thrown,
+            super::BadRecord::Genotypes(record, _) => apply_failure(&input, &record),
         })?;
         opened.push(Driving {
             input,
@@ -245,7 +250,7 @@ pub fn open_from(parser: &Parser, tool_cross_validates: bool) -> Result<DrivingV
     }
     let cross_validate =
         tool_cross_validates && !super::flag(parser, "disable-sequence-dictionary-validation");
-    open(inputs, cross_validate)
+    open(inputs, cross_validate, super::intervals_specified(parser))
 }
 
 impl DrivingVariants {
@@ -327,7 +332,10 @@ impl DrivingVariants {
             .inputs
             .iter()
             .map(|driving| {
-                let loci: Vec<Spanned> = driving.file.records.iter().map(Spanned).collect();
+                let loci: Vec<Spanned> = (driving.file.records.iter())
+                    .filter(|record| super::iterated(&driving.path, record.stop))
+                    .map(Spanned)
+                    .collect();
                 gatk_engine::variant_source::traverse(&loci, spans)
                     .into_iter()
                     .map(|spanned| spanned.0)
@@ -356,11 +364,18 @@ impl DrivingVariants {
             })
             .collect();
         let merge = engine::merging_order(&keys);
-        let order = merge
+        let mut order: Vec<(usize, &VariantContext)> = merge
             .order
             .into_iter()
             .map(|(input, index)| (input, reached[input][index]))
             .collect();
+        // `traverse` makes each record's interval before it applies it.
+        let refused = (order.iter().enumerate())
+            .find_map(|(at, (_, record))| Some((at, super::check_variant_interval(record).err()?)));
+        if let Some((at, refused)) = refused {
+            order.truncate(at);
+            return Ok((order, Some(refused)));
+        }
         Ok((order, merge.failure.map(thrown)))
     }
 
@@ -388,29 +403,36 @@ impl DrivingVariants {
                 let contigs = contigs.clone();
                 let records = reached_records(&driving.path, lines, &driving.file, intervals)?;
                 Some(records.map(move |record| {
-                    record.map(|record| {
-                        (
-                            engine::key_of(&contigs, &record.contig, record.start),
-                            record,
-                        )
-                    })
+                    let record = record?;
+                    super::check_variant_interval(&record).map_err(|_| {
+                        crate::vcf_stream::Failure::Read(std::io::Error::other("no interval"))
+                    })?;
+                    Ok((
+                        engine::key_of(&contigs, &record.contig, record.start),
+                        record,
+                    ))
                 }))
             })
             .collect::<Option<_>>()?;
         Some(engine::Merging::new(inputs))
     }
 
-    /// `MultiVariantWalker.traverse`'s wrapper around a failure inside `apply`.
+    /// [`apply_failure`] for a record of the input at `input`.
     pub fn apply_failure(&self, input: usize, record: &VariantContext) -> Thrown {
-        Thrown::non_user(
-            "org.broadinstitute.hellbender.exceptions.GATKException",
-            engine::apply_failure_message(
-                &record.contig,
-                record.start,
-                &super::java_variant_context_string(record, self.inputs[input].input.name()),
-            ),
-        )
+        apply_failure(&self.inputs[input].input, record)
     }
+}
+
+/// `MultiVariantWalker.traverse`'s wrapper around a failure inside `apply`.
+fn apply_failure(input: &FeatureInput, record: &VariantContext) -> Thrown {
+    Thrown::non_user(
+        "org.broadinstitute.hellbender.exceptions.GATKException",
+        engine::apply_failure_message(
+            &record.contig,
+            record.start,
+            &super::java_variant_context_string(record, input.name()),
+        ),
+    )
 }
 
 /// A record as the per-input traversal sees it: its span, `END` included.

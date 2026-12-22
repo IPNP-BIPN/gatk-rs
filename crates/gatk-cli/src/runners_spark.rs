@@ -197,11 +197,6 @@ fn spark_context(parser: &Parser) -> Result<(), Thrown> {
     spark_verbosity(parser)
 }
 
-/// `-L` or `-XL` on the command line, which is what `intervalsSpecified` asks.
-fn intervals_specified(parser: &Parser) -> bool {
-    !arguments(parser, "intervals").is_empty() || !arguments(parser, "exclude-intervals").is_empty()
-}
-
 /// `validateSequenceDictionaries`: the reference against the reads, and nothing else.
 fn validate_reference_against_reads(
     reference: &SamHeader,
