@@ -7,6 +7,7 @@
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::Thrown;
+use gatk_tools::output_file::Scratch;
 use gatk_tools::picard_gather_vcfs::{assert_same_dictionary, dictionary, Sequence};
 use gatk_tools::sort_vcf::{contig_indexes, sort, Checks, SortError};
 use std::io::{BufRead, Write};
@@ -153,14 +154,13 @@ fn streamed(
 /// How much encoded text a run holds before it is sorted and written out.
 const RUN: usize = 128 << 20;
 
-/// The records' lines and their keys, and the runs already written beside the output, which are
-/// removed when it is dropped.
+/// The records' lines and their keys, and the runs already written.
 struct Sorter {
     text: String,
     /// Contig index, start, and where the line (with its newline) is in `text`.
     keys: Vec<(i32, i64, usize, usize)>,
-    base: String,
-    runs: Vec<String>,
+    output: std::path::PathBuf,
+    runs: Vec<Scratch>,
     run: usize,
 }
 
@@ -169,7 +169,7 @@ impl Sorter {
         Sorter {
             text: String::new(),
             keys: Vec::new(),
-            base: output.to_string(),
+            output: output.into(),
             runs: Vec::new(),
             run,
         }
@@ -194,9 +194,9 @@ impl Sorter {
 
     fn spill(&mut self) -> Option<()> {
         self.sort();
-        let path = format!("{}.sort{}.tmp", self.base, self.runs.len());
-        self.runs.push(path.clone());
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
+        let (run, file) = Scratch::create(&self.output).ok()?;
+        self.runs.push(run);
+        let mut out = std::io::BufWriter::new(file);
         for &(contig, start, from, to) in &self.keys {
             out.write_all(&contig.to_le_bytes()).ok()?;
             out.write_all(&start.to_le_bytes()).ok()?;
@@ -222,8 +222,10 @@ impl Sorter {
             self.spill()?;
         }
         let mut readers = Vec::new();
-        for path in &self.runs {
-            readers.push(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+        for run in &self.runs {
+            readers.push(std::io::BufReader::new(
+                std::fs::File::open(run.path()).ok()?,
+            ));
         }
         let mut heads: Vec<Option<(i32, i64, String)>> = Vec::new();
         for reader in &mut readers {
@@ -264,14 +266,6 @@ fn next_line(reader: &mut impl BufRead) -> Option<Option<(i32, i64, String)>> {
         i64::from_le_bytes(start),
         String::from_utf8(line).ok()?,
     )))
-}
-
-impl Drop for Sorter {
-    fn drop(&mut self) {
-        for path in &self.runs {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 /// `getSampleNamesInOrder()`, which is sorted.
@@ -336,9 +330,14 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(got, expected, "run size {run}");
-            let runs = sorter.runs.clone();
+            let runs: Vec<_> = sorter
+                .runs
+                .iter()
+                .map(|run| run.path().to_owned())
+                .collect();
+            assert!(runs.iter().all(|path| path.exists()));
             drop(sorter);
-            assert!(runs.iter().all(|path| !std::path::Path::new(path).exists()));
+            assert!(!runs.iter().any(|path| path.exists()));
         }
     }
 }
