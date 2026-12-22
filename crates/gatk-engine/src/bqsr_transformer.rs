@@ -43,7 +43,8 @@ use htsjdk_bam::header::{ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
 
 use crate::covariates::{
-    CovariateError, ReadGroupCovariate, StandardCovariateList, LENGTH_BITS, NUM_REQUIRED_COVARITES,
+    CovariateError, QualityScoreCovariate, ReadGroupCovariate, StandardCovariateList, LENGTH_BITS,
+    NUM_REQUIRED_COVARITES,
 };
 use crate::math_utils::{fast_round, qual_to_prob};
 use crate::qual_quantizer::{bound_qual, QuantizationInfo, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE};
@@ -110,6 +111,8 @@ pub enum BqsrError {
     NoReadGroupDatum(String),
     /// Anything the covariates refuse while computing the keys.
     Covariate(CovariateError),
+    /// `resetOriginalBaseQualities` on an `OQ` tag that is no FASTQ text.
+    OriginalQualities(crate::read_utils::InvalidFastqCharacter),
 }
 
 impl BqsrError {
@@ -124,6 +127,7 @@ impl BqsrError {
                 "org.broadinstitute.hellbender.exceptions.GATKException"
             }
             BqsrError::Covariate(error) => error.java_class(),
+            BqsrError::OriginalQualities(_) => crate::read_utils::InvalidFastqCharacter::JAVA_CLASS,
         }
     }
 
@@ -138,6 +142,7 @@ impl BqsrError {
                 format!("readGroupDatum for {identifier} is null")
             }
             BqsrError::Covariate(error) => error.message(),
+            BqsrError::OriginalQualities(error) => error.message(),
         }
     }
 }
@@ -385,7 +390,9 @@ impl<'a> BqsrReadTransformer<'a> {
         if self.use_original_base_qualities {
             // `ReadUtils.resetOriginalBaseQualities`, which puts the OQ tag back into the qualities
             // and leaves the read alone when there is no OQ.
-            if let Some(original_qualities) = read_original_qualities(&read) {
+            if let Some(original_qualities) = crate::read_utils::original_base_qualities(&read)
+                .map_err(BqsrError::OriginalQualities)?
+            {
                 read.base_qualities = original_qualities;
             }
         }
@@ -400,10 +407,11 @@ impl<'a> BqsrReadTransformer<'a> {
         }
 
         // `populateCovariateMatrix` without the indel keys, of which only the substitution keys
-        // are read here: refused where it refuses, the read group first, then the context, then
-        // the cycle. The quality key is the base's quality, read where it is used.
+        // are read here: refused where it refuses, the read group first, then the quality, the
+        // context and the cycle. The quality key is the base's quality, read where it is used.
         let group = read_group::resolve(&read, self.header)
             .ok_or(BqsrError::Covariate(CovariateError::NoReadGroupInHeader))?;
+        QualityScoreCovariate::in_read(&read).map_err(BqsrError::Covariate)?;
         let [context_keys, cycle_keys] = &mut self.special_keys;
         self.covariates
             .context
@@ -515,7 +523,6 @@ impl<'a> BqsrReadTransformer<'a> {
                     datum.borrow_mut().empirical_quality_with_prior(posterior) - posterior
                 })
         };
-        let read_length = read.read_bases.len();
         let [context_keys, cycle_keys] = &self.special_keys;
         let Estimates {
             read_group: _,
@@ -524,14 +531,6 @@ impl<'a> BqsrReadTransformer<'a> {
             answers,
             contexts,
         } = slab;
-        // The matrix's bounds: a quality past the read's bases has no keys.
-        assert!(
-            recalibrated
-                .iter()
-                .skip(read_length)
-                .all(|&quality| i32::from(quality) < self.preserve_q_less_than),
-            "index out of bounds"
-        );
         // A read clipped to nothing has 0 for its keys, which is no context's.
         let answers = match context_keys.first() {
             Some(0) => &mut [][..],
@@ -614,18 +613,6 @@ fn read_group_attribute(read: &BamRecord) -> Option<String> {
         (tag.name() == *b"RG").then(|| match value {
             htsjdk_bam::tag::TagValue::Str(text) => text.clone(),
             other => format!("{other:?}"),
-        })
-    })
-}
-
-/// `ReadUtils.resetOriginalBaseQualities`: the `OQ` tag decoded back into qualities.
-fn read_original_qualities(read: &BamRecord) -> Option<Vec<u8>> {
-    read.tags.iter().find_map(|(tag, value)| {
-        (tag.name() == *b"OQ").then(|| match value {
-            htsjdk_bam::tag::TagValue::Str(text) => {
-                text.bytes().map(|character| character - 33).collect()
-            }
-            _ => read.base_qualities.clone(),
         })
     })
 }

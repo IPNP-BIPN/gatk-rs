@@ -58,7 +58,9 @@ fn constant(text: &str, name: &str) -> String {
 fn java_exception(error: &CovariateError) -> &'static str {
     match error {
         CovariateError::NoReadGroupInHeader => "NullPointerException",
-        CovariateError::Clip(_) => "ArrayIndexOutOfBoundsException",
+        CovariateError::Clip(_) | CovariateError::QualityPastRead { .. } => {
+            "ArrayIndexOutOfBoundsException"
+        }
         CovariateError::CycleTooBig { .. } => "UserException",
         CovariateError::MissingKey(_) => "IllegalStateException",
         CovariateError::NegativeContextKey => "GATKException",

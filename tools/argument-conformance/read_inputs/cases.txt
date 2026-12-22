@@ -1,0 +1,24 @@
+# One command line per case: `name|arguments`. {out} is the case's own directory; a later case may
+# read what an earlier one wrote.
+bqsr-table|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-oq|BaseRecalibrator -I inputs/oq.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+bqsr-oq-space|BaseRecalibrator -I inputs/oq_space.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+bqsr-oq-int|BaseRecalibrator -I inputs/oq_int.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+bqsr-oq-long|BaseRecalibrator -I inputs/oq_long.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+bqsr-oq-short|BaseRecalibrator -I inputs/oq_short.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
+apply-oq|ApplyBQSR -I inputs/oq.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+apply-oq-space|ApplyBQSR -I inputs/oq_space.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+apply-oq-int|ApplyBQSR -I inputs/oq_int.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+apply-oq-long|ApplyBQSR -I inputs/oq_long.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+apply-oq-short|ApplyBQSR -I inputs/oq_short.sam -bqsr read-inputs/bqsr-table/o.table -OQ -O {out}/o.sam
+bqsr-past-contig-end|BaseRecalibrator -I inputs/past.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-undeclared-read-group|BaseRecalibrator -I inputs/badrg.sam -R inputs/r.fasta --known-sites inputs/known.vcf --disable-read-filter WellformedReadFilter -O {out}/o.table
+bqsr-no-read-groups|BaseRecalibrator -I inputs/norg.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-no-platform|BaseRecalibrator -I inputs/nopl.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bqsr-default-platform|BaseRecalibrator -I inputs/nopl.sam -R inputs/r.fasta --known-sites inputs/known.vcf --default-platform illumina -O {out}/o.table
+bqsr-force-platform|BaseRecalibrator -I inputs/nopl.sam -R inputs/r.fasta --known-sites inputs/known.vcf --force-platform illumina -O {out}/o.table
+bqsr-default-qualities|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf --mismatches-default-quality 20 --insertions-default-quality 21 --deletions-default-quality 22 -O {out}/o.table
+bqsr-baq|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf --enable-baq -O {out}/o.table
+bqsr-baq-gap-open|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf --enable-baq --bqsr-baq-gap-open-penalty 5 -O {out}/o.table
+bqsr-unindexed-sites|BaseRecalibrator -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/unindexed.vcf -O {out}/o.table
+covariates-differ|AnalyzeCovariates -before read-inputs/bqsr-table/o.table -after read-inputs/bqsr-default-qualities/o.table -csv {out}/o.csv

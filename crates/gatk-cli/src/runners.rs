@@ -3244,15 +3244,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     let refused = |error| match error {
         // A record that does not decode is htsjdk's, not a user error: the shared mapping.
         gatk_tools::apply_bqsr::ApplyBqsrError::Reads(reads) => reads_traversal_error(reads),
-        error => Thrown {
-            failure: if error.is_user() {
-                Failure::User
-            } else {
-                Failure::Other
-            },
-            exception: error.java_class(),
-            message: Some(error.message()),
-        },
+        error => Thrown::of_class(error.java_class(), error.message()),
     };
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::apply_bqsr::apply_bqsr_to(
@@ -15497,7 +15489,7 @@ fn ground_truth_scorer_traverse(
         )
     };
     let clip_failed = |error: gatk_engine::clipping::ClipError| {
-        Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
+        Thrown::non_user(error.java_class(), error.message())
     };
     for read in &reads {
         if read.flags & 0x4 != 0 {
@@ -16302,7 +16294,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
             format!("Badly formatted cyclesToClip argument: {argument}"),
         ),
         gatk_tools::clip_reads::ClipReadsError::Clip(error) => {
-            Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
+            Thrown::non_user(error.java_class(), error.message())
         }
     };
     let mut statistics = String::new();
@@ -16712,6 +16704,14 @@ pub(crate) fn recalibration_table_over(
         read_known_sites(path, &mut known_sites)?;
     }
     known_sites.sort();
+    // `FeatureDataSource` asks for the index at the first query, which is the walker's first read;
+    // the Spark tools read the sites whole.
+    let unindexed = match reads {
+        RecalibrationReads::Traversal { .. } => {
+            sites_paths.iter().find(|path| !has_feature_index(path))
+        }
+        RecalibrationReads::Chosen(_) => None,
+    };
 
     // The contig each READ is on, whole: the counting pass compares a read's bases against the
     // reference, so the contig it needs is its own and not whichever the reference lists first.
@@ -16722,49 +16722,72 @@ pub(crate) fn recalibration_table_over(
     // and read only once the traversal has produced reads, so a row that hands a BAM the wrong
     // index AND a reference without the reads' contig answers the read failure. Querying first
     // answered the contig instead.
-    let mut bases =
-        |wanted: &str,
-         start: usize,
-         end: usize|
-         -> Result<(Vec<u8>, usize), gatk_tools::base_recalibrator::BaseRecalibratorError> {
-            let length = dictionary
-                .sequences
-                .iter()
-                .find(|sequence| sequence.name == wanted)
-                .map(|sequence| sequence.length.max(0) as usize)
-                .ok_or_else(|| {
-                    gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
-                        gatk_engine::reads::ReadsError::ContigNotInDictionary(wanted.to_string()),
-                    )
-                })?;
-            // Zero-based and half-open, cut at the contig's end; the query is one-based and closed.
-            let end = end.min(length);
-            if start >= end {
-                return Ok((Vec::new(), length));
-            }
-            let bases = reference
-                .query(wanted, start as i32 + 1, end as i32)
-                .map_err(|error| {
-                    gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
-                        gatk_engine::reads::ReadsError::Malformed(format!("{error:?}")),
-                    )
-                })?;
-            Ok((bases, length))
-        };
+    let mut bases = |wanted: &str,
+                     start: usize,
+                     end: usize|
+     -> Result<
+        (Vec<u8>, usize),
+        gatk_tools::base_recalibrator::BaseRecalibratorError,
+    > {
+        if let Some(path) = unindexed {
+            return Err(
+                gatk_tools::base_recalibrator::BaseRecalibratorError::UnindexedSites(path.clone()),
+            );
+        }
+        let length = dictionary
+            .sequences
+            .iter()
+            .find(|sequence| sequence.name == wanted)
+            .map(|sequence| sequence.length.max(0) as usize)
+            .ok_or_else(|| {
+                gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
+                    gatk_engine::reads::ReadsError::ContigNotInDictionary(wanted.to_string()),
+                )
+            })?;
+        // Zero-based and half-open, cut at the contig's end; the query is one-based and closed.
+        let end = end.min(length);
+        if start >= end {
+            return Ok((Vec::new(), length));
+        }
+        let bases = reference
+            .query(wanted, start as i32 + 1, end as i32)
+            .map_err(|error| {
+                gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
+                    gatk_engine::reads::ReadsError::Malformed(format!("{error:?}")),
+                )
+            })?;
+        Ok((bases, length))
+    };
 
+    let byte = |name: &str, default: i8| {
+        i8::try_from(number_or(parser, name, default.into())).unwrap_or(default)
+    };
     let arguments_for_engine = gatk_engine::base_recalibration_engine::EngineArguments {
         covariates: gatk_engine::covariates::RecalibrationArguments {
             mismatches_context_size: number_or(parser, "mismatches-context-size", 2),
             indels_context_size: number_or(parser, "indels-context-size", 3),
             maximum_cycle_value: number_or(parser, "maximum-cycle-value", 500),
             low_qual_tail: u8::try_from(number_or(parser, "low-quality-tail", 2)).unwrap_or(2),
+            mismatches_default_quality: byte("mismatches-default-quality", -1),
+            deletions_default_quality: byte("deletions-default-quality", 45),
+            insertions_default_quality: byte("insertions-default-quality", 45),
+            // `BaseRecalibrator.onTraversalStart` makes a forced platform the default one too; the
+            // Spark tools do not.
+            default_platform: argument(parser, "force-platform")
+                .filter(|_| matches!(reads, RecalibrationReads::Traversal { .. }))
+                .or_else(|| argument(parser, "default-platform")),
+            force_platform: argument(parser, "force-platform"),
             binary_tag_name: argument(parser, "binary-tag-name"),
         },
+        baq_gap_open_penalty: fraction_or(
+            parser,
+            "bqsr-baq-gap-open-penalty",
+            gatk_engine::baq::DEFAULT_GOP,
+        ),
         enable_baq: flag(parser, "enable-baq"),
         compute_indel_bqsr_tables: flag(parser, "compute-indel-bqsr-tables"),
         preserve_qscores_less_than: number_or(parser, "preserve-qscores-less-than", 6),
-        default_base_qualities: i8::try_from(number_or(parser, "default-base-qualities", -1))
-            .unwrap_or(-1),
+        default_base_qualities: byte("default-base-qualities", -1),
         use_original_base_qualities: flag(parser, "use-original-qualities"),
     };
     let quantizing_levels = number_or(parser, "quantizing-levels", 16);
@@ -16806,7 +16829,7 @@ pub(crate) fn recalibration_table_over(
         gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(error) => {
             reads_traversal_error(error)
         }
-        other => Thrown::user(other.message()),
+        other => Thrown::of_class(other.java_class(), other.message()),
     })
 }
 

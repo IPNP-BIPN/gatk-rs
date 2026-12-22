@@ -45,20 +45,63 @@ pub enum ClippingRepresentation {
 /// What the reference throws rather than returning a read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipError {
-    /// `applySoftClipBases`: soft-clipping an unmapped read, or the middle of a read.
-    CannotSoftClip,
     /// A cigar the builder refuses; see [`CigarError`].
     Cigar(CigarError),
-    /// `clipByReferenceCoordinates`: the arguments do not describe one tail.
-    BadCoordinates,
-    /// An `arraycopy` past the end of the array the reference copies from.
-    IndexOutOfBounds,
+    /// The clippers' own refusals, and the JVM's on an index past an array.
+    Refused {
+        class: &'static str,
+        message: String,
+    },
+}
+
+const GATK_EXCEPTION: &str = "org.broadinstitute.hellbender.exceptions.GATKException";
+
+impl ClipError {
+    fn refused(class: &'static str, message: impl Into<String>) -> Self {
+        ClipError::Refused {
+            class,
+            message: message.into(),
+        }
+    }
+
+    fn out_of_bounds(message: String) -> Self {
+        Self::refused("java.lang.ArrayIndexOutOfBoundsException", message)
+    }
+
+    /// The Java class the reference throws.
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            ClipError::Cigar(error) => error.java_class(),
+            ClipError::Refused { class, .. } => class,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            ClipError::Cigar(error) => error.message().to_string(),
+            ClipError::Refused { message, .. } => message.clone(),
+        }
+    }
 }
 
 impl From<CigarError> for ClipError {
     fn from(error: CigarError) -> Self {
         ClipError::Cigar(error)
     }
+}
+
+/// `System.arraycopy(source, start, new byte[length], 0, length)` with its own refusal.
+fn array_copy(source: &[u8], start: usize, length: usize) -> Result<Vec<u8>, ClipError> {
+    source
+        .get(start..start + length)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| {
+            ClipError::out_of_bounds(format!(
+                "arraycopy: last source index {} out of bounds for byte[{}]",
+                start + length,
+                source.len()
+            ))
+        })
 }
 
 /// `FlowBasedRead.HARD_CLIPPED_TAGS`: the per-base tags a hard clip trims with the read.
@@ -205,7 +248,10 @@ impl ClippingOp {
     /// `applySoftClipBases`.
     fn soft_clip_bases(&self, record: &BamRecord) -> Result<BamRecord, ClipError> {
         if read::is_unmapped(record) {
-            return Err(ClipError::CannotSoftClip);
+            return Err(ClipError::refused(
+                "java.lang.IllegalArgumentException",
+                "Read Clipper cannot soft clip unmapped reads",
+            ));
         }
         let length = record.read_bases.len() as i32;
         // GATK issue #2022: a read cannot be entirely soft-clipped.
@@ -214,7 +260,13 @@ impl ClippingOp {
         }
         let my_stop = self.stop.min(self.start + length - 2);
         if !(self.start <= 0 || my_stop == length - 1) {
-            return Err(ClipError::CannotSoftClip);
+            return Err(ClipError::refused(
+                "java.lang.IllegalStateException",
+                format!(
+                    "Cannot apply soft clipping operator to the middle of a read: {} to be clipped at {}-{my_stop}",
+                    record.read_name, self.start
+                ),
+            ));
         }
         let mut copy = record.clone();
         let old_cigar = record.cigar.clone();
@@ -266,12 +318,8 @@ pub fn hard_clip_bases(
     // ArrayIndexOutOfBoundsException rather than producing a read with no qualities. Measured on
     // the corpus record that carries no qualities, which this port first got wrong by treating
     // absent qualities as a special case worth surviving.
-    let end = copy_start + new_length;
-    if record.read_bases.len() < end || record.base_qualities.len() < end {
-        return Err(ClipError::IndexOutOfBounds);
-    }
-    clipped.read_bases = record.read_bases[copy_start..end].to_vec();
-    clipped.base_qualities = record.base_qualities[copy_start..end].to_vec();
+    clipped.read_bases = array_copy(&record.read_bases, copy_start, new_length)?;
+    clipped.base_qualities = array_copy(&record.base_qualities, copy_start, new_length)?;
     // `hasBaseIndelQualities`: either tag present, and then BOTH are written back clipped, the
     // absent one from its Q45 default. Mutect2's overlapping-mate correction is what usually
     // writes them, and a region's clip then has to keep them aligned with the bases.
@@ -282,10 +330,7 @@ pub fn hard_clip_bases(
             (insertion, read_utils::base_insertion_qualities(record)),
             (deletion, read_utils::base_deletion_qualities(record)),
         ] {
-            if quals.len() < end {
-                return Err(ClipError::IndexOutOfBounds);
-            }
-            let text: String = quals[copy_start..end]
+            let text: String = array_copy(&quals, copy_start, new_length)?
                 .iter()
                 .map(|&q| (q + 33) as char)
                 .collect();
@@ -399,11 +444,22 @@ impl<'a> ReadClipper<'a> {
             return Ok(self.read.clone());
         }
         if algorithm == ClippingRepresentation::SoftclipBases && read::is_unmapped(self.read) {
-            return Err(ClipError::CannotSoftClip);
+            return Err(ClipError::refused(
+                GATK_EXCEPTION,
+                format!(
+                    "Cannot soft-clip read {} UNMAPPED by reference coordinates because it is unmapped",
+                    self.read.read_name
+                ),
+            ));
         }
         let (start, stop) = if ref_start < 0 {
             if ref_stop < 0 {
-                return Err(ClipError::BadCoordinates);
+                return Err(ClipError::refused(
+                    GATK_EXCEPTION,
+                    format!(
+                        "Only one of refStart or refStop must be < 0, not both ({ref_start}, {ref_stop})"
+                    ),
+                ));
             }
             let (index, operator) = read_utils::read_index_for_read(self.read, ref_stop);
             // A reference coordinate inside a deletion returns the position *after* it, and the
@@ -418,7 +474,10 @@ impl<'a> ReadClipper<'a> {
             (0, stop)
         } else {
             if ref_stop >= 0 {
-                return Err(ClipError::BadCoordinates);
+                return Err(ClipError::refused(
+                    GATK_EXCEPTION,
+                    format!("Either refStart or refStop must be < 0 ({ref_start}, {ref_stop})"),
+                ));
             }
             let (index, _) = read_utils::read_index_for_read(self.read, ref_start);
             (index, self.read.read_bases.len() as i32 - 1)
@@ -428,14 +487,31 @@ impl<'a> ReadClipper<'a> {
             return Ok(self.read.clone());
         }
         if start < 0 || stop > self.read.read_bases.len() as i32 - 1 {
-            return Err(ClipError::BadCoordinates);
+            return Err(ClipError::refused(
+                GATK_EXCEPTION,
+                "Trying to clip before the start or after the end of a read",
+            ));
         }
         if start > stop {
-            return Err(ClipError::BadCoordinates);
+            // shortcut: GATK follows the name with the read's span, which needs the header here.
+            return Err(ClipError::refused(
+                GATK_EXCEPTION,
+                format!(
+                    "START ({start}) > ({stop}) STOP -- this should never happen, please check read: {} (CIGAR: {})",
+                    self.read.read_name,
+                    self.read.cigar.to_text()
+                ),
+            ));
         }
         if start > 0 && stop < self.read.read_bases.len() as i32 - 1 {
             // Clipping the middle of a read is refused, whatever the representation.
-            return Err(ClipError::BadCoordinates);
+            return Err(ClipError::refused(
+                GATK_EXCEPTION,
+                format!(
+                    "Trying to clip the middle of the read: start {start}, stop {stop}, cigar: {}",
+                    self.read.cigar.to_text()
+                ),
+            ));
         }
         self.add_op(ClippingOp { start, stop });
         self.clip_read(algorithm)
@@ -544,23 +620,20 @@ pub fn clip_low_qual_ends(
     let read_length = read.read_bases.len() as i32;
     // Java compares `byte`s, signed: a threshold of -1 (`(byte) (0 - 1)`) clips nothing.
     let low_qual = low_qual as i8;
-    let quality =
-        |index: i32| -> Option<i8> { read.base_qualities.get(index as usize).map(|&q| q as i8) };
+    let quality = |index: i32| match read.base_qualities.get(index as usize) {
+        Some(&quality) => Ok(quality as i8),
+        None => Err(ClipError::out_of_bounds(format!(
+            "Index {index} out of bounds for length {}",
+            read.base_qualities.len()
+        ))),
+    };
     let mut right = read_length - 1;
-    while right >= 0 {
-        match quality(right) {
-            None => return Err(ClipError::IndexOutOfBounds),
-            Some(q) if q <= low_qual => right -= 1,
-            Some(_) => break,
-        }
+    while right >= 0 && quality(right)? <= low_qual {
+        right -= 1;
     }
     let mut left = 0;
-    while left < read_length {
-        match quality(left) {
-            None => return Err(ClipError::IndexOutOfBounds),
-            Some(q) if q <= low_qual => left += 1,
-            Some(_) => break,
-        }
+    while left < read_length && quality(left)? <= low_qual {
+        left += 1;
     }
     if left > right {
         return Ok(empty_read(read));

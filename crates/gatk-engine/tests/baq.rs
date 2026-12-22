@@ -284,7 +284,8 @@ fn the_tag_is_the_reference_in_both_directions() {
     ];
     for (index, values) in cases.iter().enumerate() {
         let quals = vec![40u8; values.len()];
-        let tag = encode_bq_tag(&quals, values);
+        let tag = encode_bq_tag(&quals, values, || panic!("no refusal")).unwrap();
+        let tag = String::from_utf8(tag).unwrap();
         let expected = rows(&text, "tag")
             .into_iter()
             .find(|row| row[0] == index.to_string())

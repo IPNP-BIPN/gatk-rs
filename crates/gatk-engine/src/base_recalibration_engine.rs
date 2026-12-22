@@ -78,6 +78,8 @@ pub struct EngineArguments {
     pub covariates: RecalibrationArguments,
     /// `--enable-baq`, whose default is **false**.
     pub enable_baq: bool,
+    /// `--bqsr-baq-gap-open-penalty`, Phred scaled, which only BAQ reads.
+    pub baq_gap_open_penalty: f64,
     /// `--compute-indel-bqsr-tables`, a hidden argument whose default is **false**.
     ///
     /// With it off, only `BASE_SUBSTITUTION` is counted, so the insertion and deletion tables exist
@@ -97,6 +99,7 @@ impl Default for EngineArguments {
         EngineArguments {
             covariates: RecalibrationArguments::default(),
             enable_baq: false,
+            baq_gap_open_penalty: crate::baq::DEFAULT_GOP,
             compute_indel_bqsr_tables: false,
             preserve_qscores_less_than: MIN_USABLE_Q_SCORE,
             default_base_qualities: -1,
@@ -116,12 +119,57 @@ pub enum EngineError {
     UnsupportedCigarOperator(String),
     /// `UserException.MalformedRead`: a read group with no platform, which nothing here defaults.
     NoPlatform(String),
+    /// The constructor's `UserException` on a header with no read group.
+    NoReadGroups,
+    /// `updatePlatformForRead` on a read whose `RG` names no group of the header.
+    NoReadGroup,
+    /// The reference query of a read that ends past its contig.
+    PastContigEnd {
+        contig: String,
+        start: i32,
+        stop: i32,
+        contig_length: usize,
+    },
+    /// `resetOriginalBaseQualities` on an `OQ` tag that is no FASTQ text.
+    OriginalQualities(crate::read_utils::InvalidFastqCharacter),
+    /// The BAQ model's own refusals and its tag's.
+    Baq(crate::baq::BaqError),
+    /// `consolidateCigar`.
+    Cigar(crate::cigar_builder::CigarError),
+    /// The adaptor's or the soft clips' hard clip.
+    Clip(crate::clipping::ClipError),
     Covariate(CovariateError),
     Nested(NestedArrayError),
     Datum(RecalDatumError),
 }
 
 impl EngineError {
+    /// The Java class the reference throws, which decides the exit status: a `UserException`
+    /// leaves 2 and anything else 3.
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            EngineError::ArrayLengthMismatch | EngineError::UnsupportedCigarOperator(_) => {
+                "org.broadinstitute.hellbender.exceptions.GATKException"
+            }
+            EngineError::NoPlatform(_) => {
+                "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead"
+            }
+            EngineError::NoReadGroups => "org.broadinstitute.hellbender.exceptions.UserException",
+            EngineError::NoReadGroup => "java.lang.NullPointerException",
+            EngineError::PastContigEnd { .. } => "htsjdk.samtools.SAMException",
+            EngineError::OriginalQualities(_) => {
+                crate::read_utils::InvalidFastqCharacter::JAVA_CLASS
+            }
+            EngineError::Baq(error) => error.java_class(),
+            EngineError::Cigar(error) => error.java_class(),
+            EngineError::Clip(error) => error.java_class(),
+            EngineError::Covariate(error) => error.java_class(),
+            EngineError::RoundToZeroPlaces | EngineError::Nested(_) | EngineError::Datum(_) => {
+                "java.lang.IllegalArgumentException"
+            }
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             EngineError::ArrayLengthMismatch => {
@@ -134,6 +182,24 @@ impl EngineError {
                 format!("Unsupported cigar operator: {op}")
             }
             EngineError::NoPlatform(message) => message.clone(),
+            EngineError::NoReadGroups => {
+                "Number of read groups must be >= 1, but is 0".to_string()
+            }
+            EngineError::NoReadGroup => {
+                "Cannot invoke \"htsjdk.samtools.SAMReadGroupRecord.getPlatform()\" because \"readGroup\" is null".to_string()
+            }
+            EngineError::PastContigEnd {
+                contig,
+                start,
+                stop,
+                contig_length,
+            } => format!(
+                "Query asks for data past end of contig. Query contig {contig} start:{start} stop:{stop} contigLength:{contig_length}"
+            ),
+            EngineError::OriginalQualities(error) => error.message(),
+            EngineError::Baq(error) => error.message(),
+            EngineError::Cigar(error) => error.message().to_string(),
+            EngineError::Clip(error) => error.message(),
             EngineError::Covariate(error) => error.message(),
             EngineError::Nested(error) => error.message(),
             EngineError::Datum(error) => error.message(),
@@ -418,7 +484,7 @@ pub struct BaseRecalibrationEngine {
     pub arguments: EngineArguments,
     pub covariates: StandardCovariateList,
     pub tables: RecalibrationTables,
-    /// `new BAQ()`, made the first time a read is BAQ'ed: its emission table is 49 MB, which a run
+    /// `new BAQ(BAQGOP)`, made the first time a read is BAQ'ed: its emission table is 49 MB, which a run
     /// without BAQ, the default, never reads.
     baq: std::cell::OnceCell<Baq>,
     /// What the counting pass has counted and not yet moved into `tables`: see [`Tally`].
@@ -435,6 +501,9 @@ impl BaseRecalibrationEngine {
     ) -> Result<BaseRecalibrationEngine, EngineError> {
         let covariates = StandardCovariateList::from_header(&arguments.covariates, header)
             .map_err(EngineError::Covariate)?;
+        if header.read_groups.is_empty() {
+            return Err(EngineError::NoReadGroups);
+        }
         let tables = RecalibrationTables::new(&covariates).map_err(EngineError::Nested)?;
         let tally = tables
             .all_tables
@@ -508,7 +577,7 @@ impl BaseRecalibrationEngine {
             // The whole read was inside the adaptor.
             return Ok(());
         }
-        no_platform_refusal(read, header)?;
+        no_platform_refusal(read, header, &self.arguments.covariates)?;
 
         let length = read.read_bases.len();
         // Buffers kept from read to read: the counting pass made a dozen vectors a read.
@@ -529,7 +598,16 @@ impl BaseRecalibrationEngine {
         } = &mut scratch;
         // `queryAndPrefetch(read.getContig(), read.getStart(), read.getEnd())`: the read's own span.
         let span_start = crate::read_utils::start(read).max(1) as usize - 1;
-        let span_end = (crate::read_utils::end(read) as usize).min(reference.contig_length);
+        let span_end = crate::read_utils::end(read) as usize;
+        if span_end > reference.contig_length {
+            self.scratch = scratch;
+            return Err(EngineError::PastContigEnd {
+                contig: contig_name(read, header).to_string(),
+                start: crate::read_utils::start(read),
+                stop: crate::read_utils::end(read),
+                contig_length: reference.contig_length,
+            });
+        }
         let reference_bases = reference.slice(span_start, span_end);
         let n_errors =
             calculate_is_snp_or_indel(read, reference_bases, is_snp, is_insertion, is_deletion);
@@ -547,12 +625,16 @@ impl BaseRecalibrationEngine {
         let baq_array = if n_errors == 0 || !self.arguments.enable_baq {
             None
         } else {
-            match self.calculate_baq_array(read, reference) {
-                Some(array) => Some(array),
+            match self.calculate_baq_array(read, header, reference) {
+                Err(error) => {
+                    self.scratch = scratch;
+                    return Err(error);
+                }
+                Ok(Some(array)) => Some(array),
                 // "some reads just can't be BAQ'ed". The read is still counted as processed and
                 // then dropped, because the reference's `if (baqArray != null)` guards only the
                 // counting and `numReadsProcessed++` is outside it.
-                None => {
+                Ok(None) => {
                     self.scratch = scratch;
                     self.num_reads_processed += 1;
                     return Ok(());
@@ -653,6 +735,7 @@ impl BaseRecalibrationEngine {
                 .key_for_read(read, header)
                 .map_err(EngineError::Covariate)?,
         };
+        crate::covariates::QualityScoreCovariate::in_read(read).map_err(EngineError::Covariate)?;
         covariates
             .context
             .substitution_keys(read, Some(header), &mut scratch.context)
@@ -752,31 +835,52 @@ impl BaseRecalibrationEngine {
     fn calculate_baq_array(
         &self,
         read: &BamRecord,
+        header: &SamHeader,
         reference: &ReferenceWindow<'_>,
-    ) -> Option<Vec<u8>> {
-        // `excludeReadFromBAQ`: unmapped, vendor-failed or duplicate reads never get a tag, so the
-        // caller sees a null and drops the read.
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        // `excludeReadFromBAQ`: unmapped, vendor-failed or duplicate reads are given no tag, so the
+        // caller drops the read, unless the file already gave it one.
         if crate::read::is_unmapped(read)
             || crate::read::fails_vendor_quality_check(read)
             || crate::read::is_duplicate(read)
         {
-            return None;
+            return Ok(read.tags.with_str(htsjdk_bam::tag::Tag::new(b"BQ"), |tag| {
+                tag.map(|tag| tag.as_bytes().to_vec())
+            }));
         }
-        let baq = self.baq.get_or_init(Baq::default);
-        let window = crate::baq::reference_window_for_read(read, "", baq.band_width())?;
+        let baq = self
+            .baq
+            .get_or_init(|| Baq::new(self.arguments.baq_gap_open_penalty));
+        let Some(window) = crate::baq::reference_window_for_read(read, "", baq.band_width()) else {
+            return Ok(None);
+        };
         if window.end as usize > reference.contig_length {
-            return None;
+            return Ok(None);
         }
         let from = window.start.max(1) as usize - 1;
         let to = window.end as usize;
         let offset = window.start - crate::read_utils::start(read);
-        let result = baq
-            .calc_baq_from_hmm(read, reference.slice(from, to), offset)
-            .ok()??;
-        Some(crate::baq::encode_bq_tag(&read.base_qualities, &result.bq).into_bytes())
+        baq.calc_baq_from_hmm(read, reference.slice(from, to), offset)
+            .and_then(|result| {
+                result
+                    .map(|result| {
+                        let locus = || {
+                            format!(
+                                "{} {}:{}-{}",
+                                read.read_name,
+                                contig_name(read, header),
+                                crate::read_utils::start(read),
+                                crate::read_utils::end(read)
+                            )
+                        };
+                        crate::baq::encode_bq_tag(&read.base_qualities, &result.bq, locus)
+                    })
+                    .transpose()
+            })
+            .map_err(EngineError::Baq)
     }
 
-    /// `makeReadTransform()`: four transforms in this order.
+    /// `makeReadTransform()`: five transforms in this order.
     fn transform<'r>(
         &self,
         read: &'r BamRecord,
@@ -788,26 +892,19 @@ impl BaseRecalibrationEngine {
             return Ok(std::borrow::Cow::Borrowed(read));
         }
         let mut out = read.clone();
-        // `consolidateCigar`, which collapses zero-length and repeated elements.
-        // `new CigarBuilder()`, whose no-argument form keeps deletions at the ends.
-        let mut builder = crate::cigar_builder::CigarBuilder::new(false);
-        let mut consolidated = Ok(out.cigar.clone());
-        for element in &out.cigar.elements {
-            if builder.add(*element).is_err() {
-                consolidated = Err(());
-                break;
-            }
-        }
-        if consolidated.is_ok() {
-            if let Ok(cigar) = builder.make(true) {
-                out.cigar = cigar;
-            }
-        }
+        out.cigar = consolidated_cigar(&out.cigar).map_err(EngineError::Cigar)?;
         if self.arguments.default_base_qualities >= 0
             && out.base_qualities.len() < out.read_bases.len()
         {
             out.base_qualities =
                 vec![self.arguments.default_base_qualities as u8; out.read_bases.len()];
+        }
+        if self.arguments.use_original_base_qualities {
+            let original = crate::read_utils::original_base_qualities(&out)
+                .map_err(EngineError::OriginalQualities)?;
+            if let Some(original) = original {
+                out.base_qualities = original;
+            }
         }
         // Both clips hand back a copy of the read when they have nothing to cut, which is most
         // reads: no soft clip and an adaptor boundary outside the read (or none). Such a read is
@@ -822,15 +919,21 @@ impl BaseRecalibrationEngine {
         if adaptor_outside && !soft_clipped {
             return Ok(std::borrow::Cow::Owned(out));
         }
-        let clipped = crate::clipping::hard_clip_adaptor_sequence(&out, Some(header))
-            .and_then(|read| crate::clipping::hard_clip_soft_clipped_bases(&read, Some(header), 0));
-        Ok(std::borrow::Cow::Owned(clipped.unwrap_or(out)))
+        crate::clipping::hard_clip_adaptor_sequence(&out, Some(header))
+            .and_then(|read| crate::clipping::hard_clip_soft_clipped_bases(&read, Some(header), 0))
+            .map(std::borrow::Cow::Owned)
+            .map_err(EngineError::Clip)
     }
 
     /// Whether [`transform`](Self::transform) would hand back a copy of `read` unchanged: its cigar
-    /// consolidates to itself, no default qualities are filled in, no soft clip and no adaptor
-    /// boundary inside the read. The same tests in the same order, on the read itself.
+    /// consolidates to itself, no default or original qualities are put in, no soft clip and no
+    /// adaptor boundary inside the read. The same tests in the same order, on the read itself.
     fn untouched(&self, read: &BamRecord) -> bool {
+        if self.arguments.use_original_base_qualities
+            && read.tags.contains(htsjdk_bam::tag::Tag::new(b"OQ"))
+        {
+            return false;
+        }
         if self.arguments.default_base_qualities >= 0
             && read.base_qualities.len() < read.read_bases.len()
         {
@@ -844,16 +947,8 @@ impl BaseRecalibrationEngine {
         {
             return false;
         }
-        let mut builder = crate::cigar_builder::CigarBuilder::new(false);
-        for element in &read.cigar.elements {
-            if builder.add(*element).is_err() {
-                // The transform keeps the cigar as it is then.
-                return crate::read_utils::adaptor_boundary(read)
-                    .is_none_or(|boundary| !crate::read_utils::is_inside_read(read, boundary));
-            }
-        }
-        // A cigar the builder refuses to make is kept as it is, as in the transform.
-        if builder.make(true).is_ok_and(|cigar| cigar != read.cigar) {
+        // A refused cigar is the transform's to refuse.
+        if consolidated_cigar(&read.cigar).as_ref() != Ok(&read.cigar) {
             return false;
         }
         crate::read_utils::adaptor_boundary(read)
@@ -1353,21 +1448,45 @@ fn increment_datum(
     Ok(())
 }
 
-/// `RecalUtils.updatePlatformForRead` with neither `FORCE_PLATFORM` nor `DEFAULT_PLATFORM`, which no
-/// tool here declares.
-fn no_platform_refusal(read: &BamRecord, header: &SamHeader) -> Result<(), EngineError> {
+/// `consolidateCigar`: `new CigarBuilder().addAll(cigar).make()`, which merges repeated elements
+/// and drops empty ones and deletions at the ends.
+fn consolidated_cigar(
+    cigar: &htsjdk_bam::cigar::Cigar,
+) -> Result<htsjdk_bam::cigar::Cigar, crate::cigar_builder::CigarError> {
+    let mut builder = crate::cigar_builder::CigarBuilder::default();
+    for element in &cigar.elements {
+        builder.add(*element)?;
+    }
+    builder.make(false)
+}
+
+/// `read.getContig()`.
+fn contig_name<'h>(read: &BamRecord, header: &'h SamHeader) -> &'h str {
+    usize::try_from(read.reference_index)
+        .ok()
+        .and_then(|index| header.sequences.get(index))
+        .map_or("*", |sequence| sequence.name.as_str())
+}
+
+/// `RecalUtils.updatePlatformForRead`, whose platform nothing reads: only its refusals are left.
+fn no_platform_refusal(
+    read: &BamRecord,
+    header: &SamHeader,
+    arguments: &RecalibrationArguments,
+) -> Result<(), EngineError> {
     let group = read
         .tags
         .with_str(htsjdk_bam::tag::Tag::new(b"RG"), |name| {
             let name = name?;
             header.read_groups.iter().find(|group| group.id == name)
         });
-    if group.is_some_and(|group| group.attributes.get("PL").is_none()) {
+    let group = group.ok_or(EngineError::NoReadGroup)?;
+    if group.attributes.get("PL").is_none()
+        && arguments.default_platform.is_none()
+        && arguments.force_platform.is_none()
+    {
         let name = &read.read_name;
-        let contig = usize::try_from(read.reference_index)
-            .ok()
-            .and_then(|index| header.sequences.get(index))
-            .map_or("*", |sequence| sequence.name.as_str());
+        let contig = contig_name(read, header);
         return Err(EngineError::NoPlatform(format!(
             "Read {name} {contig}:{}-{} is malformed: The input .bam file contains reads with no \
              platform information. First observed at read with name = {name}",

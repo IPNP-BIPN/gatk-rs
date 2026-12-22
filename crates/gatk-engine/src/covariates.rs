@@ -89,7 +89,18 @@ pub struct RecalibrationArguments {
     pub maximum_cycle_value: i32,
     /// `--low-quality-tail`, a byte, which the context covariate overwrites with N.
     pub low_qual_tail: u8,
-    /// `--binary-tag-name`, which no covariate reads: only the argument table carries it.
+    /// `--mismatches-default-quality`, which no covariate reads: only the argument table carries it,
+    /// and the four below with it.
+    pub mismatches_default_quality: i8,
+    /// `--deletions-default-quality`.
+    pub deletions_default_quality: i8,
+    /// `--insertions-default-quality`.
+    pub insertions_default_quality: i8,
+    /// `--default-platform`, for a read group without one.
+    pub default_platform: Option<String>,
+    /// `--force-platform`, for every read group.
+    pub force_platform: Option<String>,
+    /// `--binary-tag-name`, which no covariate reads either.
     pub binary_tag_name: Option<String>,
 }
 
@@ -100,6 +111,11 @@ impl Default for RecalibrationArguments {
             indels_context_size: 3,
             maximum_cycle_value: 500,
             low_qual_tail: 2,
+            mismatches_default_quality: -1,
+            deletions_default_quality: 45,
+            insertions_default_quality: 45,
+            default_platform: None,
+            force_platform: None,
             binary_tag_name: None,
         }
     }
@@ -127,6 +143,9 @@ pub enum CovariateError {
     /// The reference's `ArrayIndexOutOfBoundsException`: the low-quality clip indexes the quality
     /// array by the read's length, and a read with bases and no qualities runs off the end.
     Clip(ClipError),
+    /// The reference's `ArrayIndexOutOfBoundsException`: more qualities than bases, which an `OQ`
+    /// tag of another length can give, and the matrix has one place a base.
+    QualityPastRead { length: usize },
 }
 
 impl CovariateError {
@@ -153,7 +172,8 @@ impl CovariateError {
                 "org.broadinstitute.hellbender.exceptions.UserException"
             }
             CovariateError::NoReadGroupInHeader => "java.lang.NullPointerException",
-            CovariateError::Clip(_) => "java.lang.ArrayIndexOutOfBoundsException",
+            CovariateError::Clip(error) => error.java_class(),
+            CovariateError::QualityPastRead { .. } => "java.lang.ArrayIndexOutOfBoundsException",
         }
     }
 
@@ -182,7 +202,10 @@ impl CovariateError {
                  because \"rg\" is null"
                     .to_string()
             }
-            CovariateError::Clip(_) => "Index out of bounds".to_string(),
+            CovariateError::Clip(error) => error.message(),
+            CovariateError::QualityPastRead { length } => {
+                format!("Index {length} out of bounds for length {length}")
+            }
         }
     }
 }
@@ -385,7 +408,8 @@ impl QualityScoreCovariate {
         record: &BamRecord,
         values: &mut PerReadCovariateMatrix,
         record_indel_values: bool,
-    ) {
+    ) -> Result<(), CovariateError> {
+        Self::in_read(record)?;
         let base_quality_count = record.base_qualities.len();
         if record_indel_values {
             let insertions = read_utils::base_insertion_qualities(record);
@@ -403,6 +427,16 @@ impl QualityScoreCovariate {
                 values.add_covariate(quality as i32, 0, 0, i);
             }
         }
+        Ok(())
+    }
+
+    /// The refusal of a quality the read has no base for.
+    pub fn in_read(record: &BamRecord) -> Result<(), CovariateError> {
+        let length = record.read_bases.len();
+        if record.base_qualities.len() > length {
+            return Err(CovariateError::QualityPastRead { length });
+        }
+        Ok(())
     }
 
     pub fn format_key(&self, key: i32) -> String {
@@ -994,7 +1028,7 @@ impl StandardCovariateList {
             .record_values(record, header, values, record_indel_values)?;
         values.set_covariate_index(BASE_QUALITY_COVARIATE_DEFAULT_INDEX);
         self.quality_score
-            .record_values(record, values, record_indel_values);
+            .record_values(record, values, record_indel_values)?;
         values.set_covariate_index(CONTEXT_COVARIATE_DEFAULT_INDEX);
         self.context
             .record_values(record, Some(header), values, record_indel_values)?;

@@ -514,6 +514,21 @@ fn parse_arguments(
             ("low_quality_tail", Some(value)) => {
                 arguments.low_qual_tail = value.parse().unwrap_or(2);
             }
+            ("mismatches_default_quality", Some(value)) => {
+                arguments.mismatches_default_quality = value.parse().unwrap_or(-1);
+            }
+            ("deletions_default_quality", Some(value)) => {
+                arguments.deletions_default_quality = value.parse().unwrap_or(45);
+            }
+            ("insertions_default_quality", Some(value)) => {
+                arguments.insertions_default_quality = value.parse().unwrap_or(45);
+            }
+            ("default_platform", value) => {
+                arguments.default_platform = value.map(str::to_string);
+            }
+            ("force_platform", value) => {
+                arguments.force_platform = value.map(str::to_string);
+            }
             ("binary_tag_name", value) => {
                 arguments.binary_tag_name = value.map(str::to_string);
             }

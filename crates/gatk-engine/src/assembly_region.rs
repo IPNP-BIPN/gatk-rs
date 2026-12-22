@@ -136,7 +136,7 @@ impl RegionError {
                 "Attempting to add a read to ActiveRegion out of order w.r.t. other reads: \
                  lastRead {last} at {last_start} attempting to add {read} at {read_start}"
             ),
-            RegionError::Clip(error) => format!("{error:?}"),
+            RegionError::Clip(error) => error.message(),
         }
     }
 }

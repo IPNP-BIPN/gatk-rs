@@ -96,7 +96,7 @@ impl SplitError {
                 "Cannot split this read (might be an empty section between Ns, for example 1N1D1N): {cigar}"
             ),
             SplitError::Overhang(error) => error.message(),
-            SplitError::Clip(error) => format!("{error:?}"),
+            SplitError::Clip(error) => error.message(),
         }
     }
 }
