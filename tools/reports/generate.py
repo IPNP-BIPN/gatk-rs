@@ -105,7 +105,11 @@ def gather():
     measured_file = json.loads(MEASURED.read_text())
     measured = measured_file.get("tools", {})
     t3 = measured_file.get("t3", {})
-    replayed = json.loads(REPLAYED.read_text()).get("tools", {}) if REPLAYED.exists() else None
+    replayed_file = json.loads(REPLAYED.read_text()) if REPLAYED.exists() else {}
+    # GATK's tests (`tools`), and Picard's for the Picard tools carried here (`picard`, from
+    # `picard_tests.py`): each section is measured, or not, on its own.
+    replayed = replayed_file.get("tools")
+    replayed_picard = replayed_file.get("picard", {}).get("tools")
     # The stronger arrays, measured on the critical path only: `t3` beside the t=2 `tools`.
     stronger = {key: value for key, value in measured_file.items() if re.fullmatch(r"t\d+", key)}
     fixtures = json.loads(FIXTURES.read_text()).get("per_tool", {})
@@ -118,8 +122,8 @@ def gather():
                        # Absent from GATK's frozen replay, a GATK tool is one no integration test
                        # names. A Picard tool is measured by the replay of Picard's own tests, here
                        # or in the port that carries it, and is not measured until then.
-                       "tests": None if replayed is None else (
-                           replayed.get(name, {}) if entry["origin"] == "gatk" else replayed.get(name))}
+                       "tests": (None if replayed is None else replayed.get(name, {})) if entry["origin"] == "gatk"
+                       else (None if replayed_picard is None else replayed_picard.get(name))}
     for suite in manifest["suites"]:
         records, files, per_tool = count_suite(suite)
         for name in suite.get("tools", []):

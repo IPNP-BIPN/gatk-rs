@@ -10,7 +10,7 @@
 use std::io::{Read, Seek, Write};
 
 use gatk_barclay::Parser;
-use gatk_tools::main_entry::{Thrown, PORT_FAILURE, PORT_LIMITATION};
+use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
@@ -29,10 +29,10 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let create_md5 = flag(parser, "CREATE_MD5_FILE");
 
     if !inputs.iter().all(|input| input.ends_with(".bam")) {
-        let (header, _) = read_reads(&inputs[0])?;
+        let (header, _) = read_reads(parser, &inputs[0])?;
         let mut records = Vec::new();
         for input in &inputs {
-            records.extend(read_reads(input)?.1);
+            records.extend(read_reads(parser, input)?.1);
         }
         return write_reads(parser, &output, &header, &records, create_index, create_md5)
             .map(|()| 0);
@@ -138,16 +138,27 @@ fn unroll(inputs: &[String]) -> Result<Vec<String>, Thrown> {
     Ok(out)
 }
 
-/// `SamReaderFactory.open` over a BAM or a SAM text file: the header and every record.
-pub(super) fn read_reads(path: &str) -> Result<(SamHeader, Vec<BamRecord>), Thrown> {
+/// `SamReaderFactory.open` over a BAM, a SAM text file or a CRAM: the header and every record. A
+/// CRAM is decoded against `REFERENCE_SEQUENCE`, or against nothing, which refuses at the first
+/// mapped container as `CRAMLazyReferenceSource` does.
+pub(super) fn read_reads(
+    parser: &Parser,
+    path: &str,
+) -> Result<(SamHeader, Vec<BamRecord>), Thrown> {
     let malformed = |error: String| thrown("htsjdk.samtools.SAMFormatException", error);
     let raw = std::fs::read(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-    if path.ends_with(".cram") {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "A CRAM input to a Picard tool is not read by this port yet. This message is the port's own.",
-        ));
+    if raw.starts_with(b"CRAM") {
+        let refusal = |error: htsjdk_cram::reader::CramError| {
+            Thrown::non_user(error.java_exception(), error.message())
+        };
+        let mut reader = htsjdk_cram::reader::CramReader::new(&raw).map_err(refusal)?;
+        let records = match argument(parser, "REFERENCE_SEQUENCE") {
+            Some(reference) => reader.read_all(crate::runners::cram_reference(&reference).as_mut()),
+            None => reader.read_all(&mut htsjdk_cram::reader::NoReference),
+        }
+        .map_err(refusal)?;
+        return Ok((reader.header, records));
     }
     if !raw.starts_with(&[0x1f, 0x8b]) {
         return htsjdk_bam::sam_file::read_sam(&String::from_utf8_lossy(&raw))

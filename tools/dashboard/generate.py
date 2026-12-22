@@ -64,6 +64,8 @@ PORT_REF = "origin/main"
 MANIFEST_PATH = "tools/conformance/manifest.json"
 MEASURED_PATH = "tools/coverage/measured.json"
 FUZZED_PATH = "tools/fuzz/measured.json"
+# Picard's own tests replayed against the port (its tools/coverage/picard_tests.py).
+TESTS_PATH = "tools/coverage/picard_tests/measured.json"
 
 # This repository's own manifest is read in place, not vendored.
 #
@@ -135,6 +137,9 @@ def refresh():
         fuzzed = git(clone, "show", f"{PORT_REF}:{FUZZED_PATH}")
         if fuzzed is not None:
             summary["fuzz"] = json.loads(fuzzed).get("tools", {})
+        tested = git(clone, "show", f"{PORT_REF}:{TESTS_PATH}")
+        if tested is not None:
+            summary["tests"] = json.loads(tested).get("tools", {})
         out = VENDORED / f"{name}.json"
         out.write_text(json.dumps(summary, indent=2) + "\n")
         written.append((name, len(summary["suites"])))
