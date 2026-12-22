@@ -360,7 +360,60 @@ pub struct WalkedWindow<A> {
     failure: Option<WalkerError>,
 }
 
+/// One more locus answered, counted with those before it while nothing changes.
+fn push_answer<A: PartialEq>(answers: &mut Vec<(u32, bool, A)>, covered: bool, answer: A) {
+    match answers.last_mut() {
+        Some((loci, same, before)) if *same == covered && *before == answer => *loci += 1,
+        _ => answers.push((1, covered, answer)),
+    }
+}
+
 impl Window {
+    /// The loci to walk.
+    pub fn loci(&self) -> &[SimpleInterval] {
+        &self.loci
+    }
+
+    /// The reads in the order a pileup holds them, one of the samples after the other: at each
+    /// locus it has what [`locus_iterator::elements_of`] gives of each.
+    ///
+    /// `None` if they are not in the order of their starts, or one is of none of the samples: only
+    /// [`Self::walk`] tells what becomes of these.
+    pub fn reads_as_piled_up(
+        &self,
+        samples: &[Option<String>],
+        header: &SamHeader,
+    ) -> Option<Vec<&BamRecord>> {
+        let start = |read: &BamRecord| (read.reference_index, read.alignment_start);
+        if !self.reads.is_sorted_by_key(start) {
+            return None;
+        }
+        let mut by_sample = vec![Vec::new(); samples.len()];
+        for read in &self.reads {
+            let sample = crate::read_group::attribute(read, header, "SM");
+            let index = samples.iter().position(|s| s.as_deref() == sample)?;
+            by_sample[index].push(read);
+        }
+        Some(by_sample.concat())
+    }
+
+    /// The window as [`Self::walk`] leaves it, for a tool that worked out itself, of each locus in
+    /// turn, whether a read covers it and what it makes of it.
+    pub fn answered<A: PartialEq>(
+        self,
+        loci: impl IntoIterator<Item = (bool, A)>,
+    ) -> WalkedWindow<A> {
+        let mut answers = Vec::new();
+        for (covered, answer) in loci {
+            push_answer(&mut answers, covered, answer);
+        }
+        WalkedWindow {
+            window: self,
+            answers,
+            failure: None,
+        }
+    }
+
     /// `is_active` asked of each locus in turn, with its `AlignmentContext`, `None` where no read
     /// covers it.
     ///
@@ -414,16 +467,8 @@ impl Window {
                             // after the last one is missed; that matters only for a region readied
                             // in an interval's uncovered tail with a deep start in the gap or
                             // padding after it. Walk those contexts if a run ever disagrees.
-                            let covered = context.is_some();
                             let answer = is_active(&locus.interval, context);
-                            match answers.last_mut() {
-                                Some((loci, same, before))
-                                    if *same == covered && *before == answer =>
-                                {
-                                    *loci += 1;
-                                }
-                                _ => answers.push((1, covered, answer)),
-                            }
+                            push_answer(&mut answers, context.is_some(), answer);
                             Ok::<(), std::convert::Infallible>(())
                         },
                     );
