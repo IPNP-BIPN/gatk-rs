@@ -140,7 +140,7 @@
       "tools": [
         "GenomicsDBImport"
       ],
-      "verdict": "byte-identical outside the fragment and metadata names, the header's `Date` and the schema's absolute path, which the dump numbers or masks",
+      "verdict": "identical outside the fragment and metadata names, the header's `Date` and the schema's absolute path, which the dump numbers or masks; the tiles are compared as what they inflate to",
       "proof": [
         "Two reference runs on the same input wrote 134 files of which 133 are identical; what",
         "differs is the fragment and `genomicsdb_meta` file names (a UUID, a thread id and the wall",
@@ -428,7 +428,21 @@
         "JDK. The inflated bytes are GATK's; the compressed bytes, and any digest of them",
         "(`--create-output-variant-md5`, `--create-output-bam-md5`), are not. On run 49658985117",
         "every `.vcf.gz.md5` written through `VcfStream` differed and every other line of those rows",
-        "matched; the BAM writers still on htsjdk's deflater matched theirs."
+        "matched; the BAM writers still on htsjdk's deflater matched theirs.",
+        "The reference's own compressed bytes follow the machine too: SelectVariants and PrintReads of",
+        "one input write 2,317 and 237,287 bytes where Intel's library loads (x86-64), 2,335 and 239,297",
+        "where it does not (arm64, or x86-64 without it), with two `.md5` each and one content. The",
+        "witness runs the reference as it is and with that library out of reach (`USE_LIBRARY_PATH=1`)."
+      ],
+      "witness": [
+        {
+          "tool": "AddFlowBaseQuality",
+          "row": 2,
+          "env": [
+            "",
+            "USE_LIBRARY_PATH=1"
+          ]
+        }
       ]
     },
     {
