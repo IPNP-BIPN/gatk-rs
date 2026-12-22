@@ -2629,8 +2629,8 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
         records
     });
     let scored = score::score_reads(
-        paired.map(|(records, _)| records),
-        unpaired,
+        paired.map(|(records, _)| records).into_iter().collect(),
+        unpaired.into_iter().collect(),
         &contigs,
         &database,
         double_or(parser, "min-score-identity", 0.90),
@@ -2858,24 +2858,23 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let bytes = bwa_image(&image)?;
     let options = pathseq_bwa_options(parser);
     let threads = bwa_threads();
-    let align = |batches: Vec<Vec<BamRecord>>, paired: bool| -> Result<Vec<BamRecord>, Thrown> {
-        let mut aligned = Vec::new();
-        for batch in &batches {
-            aligned.extend(
+    let align = |batches: Vec<Vec<BamRecord>>, paired: bool| {
+        batches
+            .iter()
+            .map(|batch| {
                 gatk_tools::bwa_aligner::align_for_pathseq(
                     batch, paired, &bytes, &microbe, &options, threads,
                 )
-                .map_err(pathseq_task_failure)?,
-            );
-        }
-        Ok(aligned)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(pathseq_task_failure)
     };
     let aligned_paired = align(paired_batches, true)?;
     let aligned_unpaired = align(unpaired_batches, false)?;
 
     let scored = score::score_reads(
-        Some(aligned_paired),
-        Some(aligned_unpaired),
+        aligned_paired,
+        aligned_unpaired,
         &names,
         &database,
         double_or(parser, "min-score-identity", 0.90),
