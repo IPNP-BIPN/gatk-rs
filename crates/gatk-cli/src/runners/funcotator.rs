@@ -391,6 +391,7 @@ fn named_file(
 fn find_data_sources(
     directories: &[String],
     reference_version: &str,
+    warnings: &mut Warnings,
 ) -> Result<Vec<FoundSource>, Thrown> {
     let mut sorted = directories.to_vec();
     sorted.sort();
@@ -420,10 +421,12 @@ fn find_data_sources(
                     fs::VersionVerdict::DateUnrepresentable => {
                         // `LocalDate.of` threw inside the reader's catch-all, which logs the
                         // exception and keeps the folder.
-                        eprintln!(
-                            "WARN  DataSourceUtils - Could not read MANIFEST.txt: unable to log data sources version information.\n{}",
-                            local_date_exception(version.year, version.month, version.day)
-                        );
+                        if warnings.unseen() {
+                            eprintln!(
+                                "WARN  DataSourceUtils - Could not read MANIFEST.txt: unable to log data sources version information.\n{}",
+                                local_date_exception(version.year, version.month, version.day)
+                            );
+                        }
                     }
                     fs::VersionVerdict::Acceptable => {}
                 }
@@ -1425,10 +1428,11 @@ fn factory_settings(
 fn start_engine(
     parser: &Parser,
     settings: &mut FactorySettings,
+    warnings: &mut Warnings,
 ) -> Result<Vec<DataSource>, Thrown> {
     let reference_version = scalar(parser, "ref-version").unwrap_or_default();
     let directories = arguments(parser, "data-sources-path");
-    let found = find_data_sources(&directories, &reference_version)?;
+    let found = find_data_sources(&directories, &reference_version, warnings)?;
     let mut sources = create_factories(&found, settings)?;
     sources.sort_by(|a, b| {
         let gencode = |source: &DataSource| source.gencode().is_some();
@@ -1539,7 +1543,7 @@ pub fn funcotate_segments(parser: &Parser) -> Outcome {
     }
     let (mut settings, defaults, overrides) = factory_settings(parser, true)?;
     // `isSupportingSegmentFuncotation`: GENCODE's alone do.
-    let mut sources = start_engine(parser, &mut settings)?;
+    let mut sources = start_engine(parser, &mut settings, &mut Warnings::default())?;
     sources.retain(|source| source.gencode().is_some());
     let gencode: Vec<&GencodeSource> = sources.iter().filter_map(DataSource::gencode).collect();
     let mapping_raw = {
@@ -1944,14 +1948,17 @@ pub fn funcotator(parser: &Parser) -> Outcome {
     // The records annotated and written as they are read, or, for whatever stops that, the file
     // read whole, which refuses in the reference's order.
     let is_maf = scalar(parser, "output-file-format").as_deref() == Some("MAF");
+    let mut warnings = Warnings::default();
     let streamed = if is_maf {
-        funcotator_maf_streamed(parser, &output)
+        funcotator_maf_streamed(parser, &output, &mut warnings)
     } else {
         variants_streamed(parser, "Funcotator", Calls::Read, |input| {
             let walker = &input.walker;
-            let mut run =
-                FuncotatorRun::start(parser, &walker.input, &walker.text, &input.file).ok()?;
-            let header = run.header(parser, &input.file.header);
+            let file = &input.file;
+            let run =
+                FuncotatorRun::start(parser, &walker.input, &walker.text, file, &mut warnings);
+            let mut run = run.ok()?;
+            let header = run.header(parser, &file.header);
             Some((header, move |record| run.annotated(record).ok()))
         })
     };
@@ -1966,7 +1973,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
     } = variant_walker_startup(parser, "Funcotator")?;
     let file = parsed_vcf(&input, &text)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut run = FuncotatorRun::start(parser, &input, &text, &file)?;
+    let mut run = FuncotatorRun::start(parser, &input, &text, &file, &mut warnings)?;
     if is_maf {
         for record in kept {
             run.write_maf(record)?;
@@ -1988,11 +1995,16 @@ pub fn funcotator(parser: &Parser) -> Outcome {
 }
 
 /// A MAF of the records as they are read, as [`variants_streamed`] answers.
-fn funcotator_maf_streamed(parser: &Parser, output: &str) -> Option<Result<(), Thrown>> {
+fn funcotator_maf_streamed(
+    parser: &Parser,
+    output: &str,
+    warnings: &mut Warnings,
+) -> Option<Result<(), Thrown>> {
     use std::io::Write as _;
     let input = StreamedVariants::open(parser, "Funcotator", Calls::Read)?;
-    let walker = &input.walker;
-    let mut run = FuncotatorRun::start(parser, &walker.input, &walker.text, &input.file).ok()?;
+    let (walker, file) = (&input.walker, &input.file);
+    let run = FuncotatorRun::start(parser, &walker.input, &walker.text, file, warnings);
+    let mut run = run.ok()?;
     let path = std::path::Path::new(output);
     let (scratch, mut out) = Scratch::create(path).ok()?;
     input.each(|record| {
@@ -2030,7 +2042,9 @@ impl FuncotatorRun {
         input: &str,
         text: &str,
         file: &htsjdk_vcf::reader::VcfFile,
+        warnings: &mut Warnings,
     ) -> Result<Self, Thrown> {
+        warnings.start();
         // `onTraversalStart`.
         let variants = Some(vcf_dictionary(text)).filter(|header| !header.sequences.is_empty());
         let variants = variants.or_else(|| index_dictionary(input));
@@ -2069,7 +2083,7 @@ impl FuncotatorRun {
                 "Given VCF {input} has already been annotated!"
             )));
         }
-        let sources = start_engine(parser, &mut settings)?;
+        let sources = start_engine(parser, &mut settings, warnings)?;
         let rendering = Rendering::new(parser, &sources, &defaults, &overrides);
         let pairs = sample_pairs(&file.header);
         if format == "MAF" && pairs.len() > 1 {

@@ -212,3 +212,70 @@ fn sample_columns_nothing_reads_are_copied_unparsed() {
     }
     let _ = std::fs::remove_dir_all(at(""));
 }
+
+/// A run that starts again with its input read whole, the comparison at a record out of order and
+/// the annotation where no data source is found, has its warnings in the log already.
+#[test]
+fn a_run_that_starts_again_logs_its_warnings_once() {
+    let at = scratch("warnings");
+    let calls = |name: &str, sites: [(usize, usize); 4]| {
+        let mut text = String::from(
+            "##fileformat=VCFv4.2\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+             ##contig=<ID=chr1,length=1000>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\n",
+        );
+        for (position, quality) in sites {
+            text += &format!("chr1\t{position}\t.\tA\tG\t{quality}\tPASS\t.\tGT\t0/1\t0/1\n");
+        }
+        std::fs::write(at(name), text).expect("an input");
+    };
+    calls("expected.vcf", [(100, 50), (200, 50), (300, 50), (400, 50)]);
+    calls("actual.vcf", [(100, 50), (200, 90), (400, 50), (300, 50)]);
+    let reference = format!(">chr1\n{}\n", "A".repeat(1000));
+    for (name, text) in [
+        ("ref.fasta", &reference[..]),
+        ("ref.fasta.fai", "chr1\t1000\t6\t1000\t1001\n"),
+        ("ref.dict", "@SQ\tSN:chr1\tLN:1000\n"),
+        ("MANIFEST.txt", "Version: 1.8.hg38.20230908s\n"),
+    ] {
+        std::fs::write(at(name), text).expect("an input");
+    }
+    let annotation = format!(
+        "Funcotator -V {} --ref-version hg38 --data-sources-path {} -O {} --output-file-format",
+        at("expected.vcf"),
+        at(""),
+        at("annotated")
+    );
+    for (command, status, warning) in [
+        (
+            format!(
+                "VCFComparator --warn-on-errors -V:expected {} -V:actual {}",
+                at("expected.vcf"),
+                at("actual.vcf")
+            ),
+            3,
+            "WARN  VCFComparator - ***** At position chr1:200 qual scores differ by 40.0",
+        ),
+        (
+            format!("{annotation} VCF"),
+            2,
+            "WARN  DataSourceUtils - Could not read MANIFEST.txt",
+        ),
+        (
+            format!("{annotation} MAF"),
+            2,
+            "WARN  DataSourceUtils - Could not read MANIFEST.txt",
+        ),
+    ] {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+            .args(command.split_whitespace())
+            .args(["-R", &at("ref.fasta")])
+            .output()
+            .expect("the tool runs");
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(status), "{command}\n{log}");
+        assert_eq!(log.matches(warning).count(), 1, "{command}\n{log}");
+    }
+    let _ = std::fs::remove_dir_all(at(""));
+}

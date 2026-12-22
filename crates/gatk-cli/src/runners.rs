@@ -10531,15 +10531,16 @@ fn sv_depth_intervals(list: &str) -> Result<Vec<(String, i32, i32)>, Thrown> {
 /// * **a difference inside the traversal is wrapped** as a `GATKException` naming the record the
 ///   walker was on, and one in the last group is the plain user error.
 pub fn vcf_comparator(parser: &Parser) -> Outcome {
-    match vcf_comparator_run(parser, true) {
+    let mut warnings = Warnings::default();
+    match vcf_comparator_run(parser, true, &mut warnings) {
         Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => {
-            vcf_comparator_run(parser, false)
+            vcf_comparator_run(parser, false, &mut warnings)
         }
         outcome => outcome,
     }
 }
 
-fn vcf_comparator_run(parser: &Parser, stream: bool) -> Outcome {
+fn vcf_comparator_run(parser: &Parser, stream: bool, warnings: &mut Warnings) -> Outcome {
     use gatk_tools::vcf_comparator as comparator;
     use htsjdk_vcf::variant::VariantContext;
     use std::io::Write;
@@ -10689,6 +10690,7 @@ fn vcf_comparator_run(parser: &Parser, stream: bool) -> Outcome {
     };
     // Each warning is logged as it is made: a run can make millions.
     let mut log = std::io::BufWriter::new(std::io::stderr().lock());
+    warnings.start();
     let compared = comparator::compare_merged(
         &sources,
         &mut records,
@@ -10696,7 +10698,9 @@ fn vcf_comparator_run(parser: &Parser, stream: bool) -> Outcome {
         reference.as_deref(),
         &options,
         &mut |warning| {
-            let _ = writeln!(log, "WARN  VCFComparator - {warning}");
+            if warnings.unseen() {
+                let _ = writeln!(log, "WARN  VCFComparator - {warning}");
+            }
         },
         // A `PrintStream`, which reports no failure.
         &mut |message| {
@@ -19778,6 +19782,29 @@ const STREAMED_RUN_RESTART: &str = "gatk_rs::StreamedRunRestart";
 
 fn streamed_run_restart() -> Thrown {
     Thrown::non_user(STREAMED_RUN_RESTART, "the streamed traversal stopped")
+}
+
+/// The warnings of a tool whose run may start again, which makes those of the first run first:
+/// they are in the log already.
+#[derive(Default)]
+struct Warnings {
+    made: usize,
+    logged: usize,
+}
+
+impl Warnings {
+    /// A run starts.
+    fn start(&mut self) {
+        self.made = 0;
+    }
+
+    /// Counts one more warning of this run: whether no run has logged it.
+    fn unseen(&mut self) -> bool {
+        self.made += 1;
+        let unseen = self.made > self.logged;
+        self.logged = self.logged.max(self.made);
+        unseen
+    }
 }
 
 /// A walker's finished records written as they come, as [`write_vcf_honouring_lenient`] and
