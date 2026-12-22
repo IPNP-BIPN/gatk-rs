@@ -112,4 +112,26 @@ assert as_mq_answer("AS_MQ=57.52,")[0] != as_mq_answer("AS_MQ=57.53,.")[0]
 assert as_mq_answer("AS_FS=57.52,")[0] != as_mq_answer("AS_FS=57.52,.")[0]
 assert as_mq_answer("XAS_MQ=1,")[0] != as_mq_answer("XAS_MQ=1,.")[0]
 assert as_mq_answer("AS_MQ=57.52,", "0" * 32)[0] != port[0]
+
+# A dated VCF's tabix is compared whole: the same record behind dates of two widths, in one block or
+# in two, resolves to one position, and an index that points elsewhere still differs.
+def dated_tabix(date, split, offset=0):
+    head = b'##GATKCommandLine=<ID=X,Date="' + date + b'">\n'
+    record = b"1\t5\n"
+    blocks = [head, record] if split else [head + record]
+    first = (len(bgzf_block(head, 6)) << 16) if split else len(head)
+    end = (sum(len(bgzf_block(b, 6)) for b in blocks) << 16) + offset
+    ints = lambda *values: b"".join(v.to_bytes(4, "little") for v in values)  # noqa: E731
+    index = b"TBI\1" + ints(1, 2, 1, 2, 0, 35, 0, 2) + b"1\0" + ints(1, 4681, 1)
+    index += first.to_bytes(8, "little") + end.to_bytes(8, "little") + ints(1) + first.to_bytes(8, "little")
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "o.vcf.gz").write_bytes(b"".join(bgzf_block(b, 6) for b in blocks))
+        (Path(tmp) / "o.vcf.gz.tbi").write_bytes(bgzf_block(index, 6))
+        return fired(lambda: run_array.read_output(Path(tmp)))
+
+
+reference = dated_tabix(b"9:00 PM", True)
+assert "virtual offsets resolved" in reference[0] and "start-time" in reference[1], reference
+assert reference[0] == dated_tabix(b"10:00 PM", True)[0] == dated_tabix(b"10:00 PM", False)[0]
+assert reference[0] != dated_tabix(b"9:00 PM", True, offset=1)[0]
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")

@@ -487,14 +487,6 @@ def read_output(out_dir, row_args=()):
                 digest = hashlib.sha256(without_start_time(text).encode()).hexdigest()
                 parts.append(f"{name}: BGZF TEXT sha256={digest} (command line date masked)")
                 continue
-        if name.endswith(".tbi") and dated_bgzf(path.with_name(path.name.removesuffix(".tbi"))) and note("start-time"):
-            # Its virtual offsets follow the compressed size of the dated blocks it indexes, so only
-            # the header before the bins is compared: format, columns, meta, skip and contig names.
-            index = gzip.decompress(raw)
-            names_end = 36 + int.from_bytes(index[32:36], "little")
-            digest = hashlib.sha256(index[:names_end]).hexdigest()
-            parts.append(f"{name}: TABIX HEADER sha256={digest} (offsets into a dated VCF not compared)")
-            continue
         if name.endswith(".png") and note("png-shape"):
             parts.append(f"{name}: {png_shape(raw)}")
             continue
@@ -625,8 +617,9 @@ def bgzf_content(path, raw):
             body = gzip.decompress(raw) if raw[:4] == BGZF_MAGIC else raw
             if indexed is None:
                 return f"INDEX CONTENT sha256={hashlib.sha256(body).hexdigest()} (inflated; indexes an input)"
-            starts = bgzf_block_starts(indexed.read_bytes())
-            text = resolved_index(extension, body, starts)
+            whole = indexed.read_bytes()
+            dates = command_line_dates(whole) if extension == ".tbi" else []
+            text = resolved_index(extension, body, bgzf_block_starts(whole), dates)
             return f"INDEX CONTENT sha256={hashlib.sha256(text.encode()).hexdigest()} (virtual offsets resolved)"
     if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
         # Streamed: a chr20 BAM inflates to 7.4 GB, which held whole swapped a 16 GiB runner for hours.
@@ -651,7 +644,18 @@ def bgzf_content(path, raw):
     return None
 
 
-def resolved_index(extension, body, starts):
+def command_line_dates(raw):
+    """Where each `##GATKCommandLine` date of a BGZF VCF ends in its text, and how long it is.
+
+    The date is the run's wall clock, one character wider from ten o'clock on, so every position
+    after it moves with it; `resolved_index` takes the date's own length out.
+    """
+    dates = [(m.end(2) - 1, m.end(2) - 1 - m.end(1)) for m in COMMAND_LINE_DATE.finditer(
+        gzip.decompress(raw).decode("latin-1"))]
+    return dates if dates and note("start-time") else []
+
+
+def resolved_index(extension, body, starts, dates=()):
     """An index's fields as text, each virtual offset replaced by its position in the indexed text."""
     at = 0
 
@@ -664,7 +668,10 @@ def resolved_index(extension, body, starts):
     def offset():
         pointer = take(8)
         address, within = pointer >> 16, pointer & 0xFFFF
-        return str(starts[address] + within) if address in starts else f"UNRESOLVED {pointer}"
+        if address not in starts:
+            return f"UNRESOLVED {pointer}"
+        position = starts[address] + within
+        return str(position - sum(length for end, length in dates if end <= position))
 
     if extension == ".sbi":
         # magic, file length (the compressed size: left out), md5, uuid, records, granularity.
@@ -866,17 +873,6 @@ def traversals_unordered(raw):
         chosen = min(forward, backward)
         records.append(f"{prefix} {chosen[0]}\n{chosen[1]}")
     return "UNORDERED " + "\n".join(sorted(records))
-
-
-def dated_bgzf(path):
-    """Whether `path` is a block compressed VCF whose header carries a `##GATKCommandLine` date."""
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return False
-    return raw[:2] == b"\x1f\x8b" and bool(
-        COMMAND_LINE_DATE.search(gzip.decompress(raw).decode("utf-8", "replace"))
-    )
 
 
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)
