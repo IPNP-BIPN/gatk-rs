@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
-use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::header::{SamHeader, SequenceRecord};
 use htsjdk_bam::record::{cg_tag, is_sentinel_cigar, BamRecord, DecodeError, MAX_CIGAR_OPERATORS};
 use htsjdk_bam::tag::TagValue;
 use htsjdk_bgzf::read::{BgzfError, BgzfReader};
@@ -583,6 +583,7 @@ impl CompressedFile {
 }
 
 const SAM_FORMAT: &str = "htsjdk.samtools.SAMFormatException";
+const RUNTIME_EOF: &str = "htsjdk.samtools.util.RuntimeEOFException";
 
 /// What `BAMRecordCodec.decode` throws over a record [`BamRecord::decode`] refuses.
 fn record_refused(error: DecodeError) -> ReadsError {
@@ -721,6 +722,11 @@ impl Prefetch {
     }
 }
 
+/// [`read_header`] of the BAM at `path`, for a tool that copies its blocks and opens no source.
+pub fn bam_header(path: &Path) -> Result<(SamHeader, usize), ReadsError> {
+    read_header(&CompressedFile::open(path)?)
+}
+
 /// `BAMFileReader.readHeader`, inflating only the blocks the header spans: the header, and where
 /// the records start.
 fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsError> {
@@ -742,7 +748,7 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
                 }
                 None => {
                     return Err(ReadsError::Thrown {
-                        class: "htsjdk.samtools.util.RuntimeEOFException",
+                        class: RUNTIME_EOF,
                         message: format!(
                             "Premature EOF. Expected {length} but only received {}; BinaryCodec in \
                              readmode; streamed file (filename not available)",
@@ -764,6 +770,21 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
             message: format!("{message} file {}", compressed.name),
         })
     };
+    let illegal = |message: String| ReadsError::Thrown {
+        class: "java.lang.IllegalArgumentException",
+        message,
+    };
+    // `SAMSequenceDictionary.addSequence`, which takes a name once.
+    let each_once = |sequences: &[SequenceRecord]| {
+        let mut names = std::collections::HashSet::new();
+        match sequences.iter().find(|record| !names.insert(&record.name)) {
+            Some(again) => Err(illegal(format!(
+                "Cannot add sequence that already exists in SAMSequenceDictionary: {}",
+                again.name
+            ))),
+            None => Ok(()),
+        }
+    };
 
     if read(4)? != b"BAM\x01" {
         return Err(ReadsError::Thrown {
@@ -772,7 +793,14 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
         });
     }
     let length = int(read(4)?);
-    let mut header = htsjdk_bam::reader::parse_header_text(&string(read(length)?));
+    // `parseSQLine` passes over a line without either tag.
+    let named = |line: &&str| {
+        !line.starts_with("@SQ\t") || (line.contains("\tSN:") && line.contains("\tLN:"))
+    };
+    let text = string(read(length)?);
+    let text: String = text.split_inclusive('\n').filter(named).collect();
+    let mut header = htsjdk_bam::reader::parse_header_text(&text);
+    each_once(&header.sequences)?;
     let count = int(read(4)?);
     // The text may name no sequence, and then the binary ones are the header's.
     let binary_only = header.sequences.is_empty();
@@ -783,17 +811,30 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
             header.sequences.len()
         ));
     }
-    for index in 0..count.max(0) as usize {
+    if count < 0 {
+        return Err(illegal(format!("Illegal Capacity: {count}")));
+    }
+    for index in 0..count as usize {
         let length = int(read(4)?);
         if length <= 1 {
             return refused("Invalid BAM file header: missing sequence name in".to_string());
         }
         let name = string(read(length - 1)?);
-        read(1)?;
+        // `readByte`, whose own words count nothing.
+        read(1).map_err(|error| match error {
+            ReadsError::Thrown {
+                class: RUNTIME_EOF, ..
+            } => ReadsError::Thrown {
+                class: RUNTIME_EOF,
+                message: "Premature EOF; BinaryCodec in readmode; streamed file (filename not \
+                          available)"
+                    .to_string(),
+            },
+            error => error,
+        })?;
         let length = int(read(4)?);
         if binary_only {
-            let record = htsjdk_bam::header::SequenceRecord::new(&name, length);
-            header.sequences.push(record);
+            header.sequences.push(SequenceRecord::new(&name, length));
         } else if header.sequences[index].name != name {
             return refused(format!(
                 "For sequence {index}, text and binary have different names in"
@@ -803,6 +844,9 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
                 "For sequence {index}, text and binary have different lengths in"
             ));
         }
+    }
+    if binary_only {
+        each_once(&header.sequences)?;
     }
     Ok((header, at))
 }
