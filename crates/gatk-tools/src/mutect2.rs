@@ -1413,43 +1413,6 @@ fn remove_unmarked_duplicates(region: &mut AssemblyRegion, header: &SamHeader) {
     region.retain_reads(|read| !duplicates.contains(read));
 }
 
-#[cfg(test)]
-mod remove_unmarked_duplicates_tests {
-    use super::*;
-
-    #[test]
-    fn a_record_the_file_holds_twice_is_not_kept() {
-        let header =
-            htsjdk_bam::reader::parse_header_text("@SQ\tSN:20\tLN:900\n@SQ\tSN:1\tLN:900\n");
-        let left = |names: &[&str]| -> Vec<String> {
-            let span = SimpleInterval::new("20", 1, 100).unwrap();
-            let mut region = AssemblyRegion::new(span.clone(), span, true).unwrap();
-            for name in names {
-                let read = BamRecord {
-                    read_name: name.to_string(),
-                    // Paired, first of its pair, its mate on the other contig.
-                    flags: 65,
-                    reference_index: 0,
-                    alignment_start: 10,
-                    mate_reference_index: 1,
-                    mate_alignment_start: 10,
-                    cigar: htsjdk_bam::text_parse::parse_cigar("4M").unwrap(),
-                    read_bases: b"ACGT".to_vec(),
-                    base_qualities: vec![30; 4],
-                    ..Default::default()
-                };
-                region.add(read, &header).unwrap();
-            }
-            remove_unmarked_duplicates(&mut region, &header);
-            let kept = region.reads().iter();
-            kept.map(|read| read.read_name.clone()).collect()
-        };
-        assert_eq!(left(&["a", "b"]), ["a"]);
-        assert_eq!(left(&["a", "b", "b"]), ["a"]);
-        assert!(left(&["a", "a"]).is_empty());
-    }
-}
-
 /// A duplicate group's key: the sample and the signed unclipped start.
 type DuplicateKey = (Option<String>, i32);
 
@@ -2220,5 +2183,42 @@ pub fn palindrome_artifact_clip(
             .map_err(|e| format!("{e:?}"))
     } else {
         Ok(read.clone())
+    }
+}
+
+#[cfg(test)]
+mod remove_unmarked_duplicates_tests {
+    use super::*;
+
+    #[test]
+    fn a_record_the_file_holds_twice_is_not_kept() {
+        let header =
+            htsjdk_bam::reader::parse_header_text("@SQ\tSN:20\tLN:900\n@SQ\tSN:1\tLN:900\n");
+        let left = |names: &[&str]| -> Vec<String> {
+            let span = SimpleInterval::new("20", 1, 100).unwrap();
+            let mut region = AssemblyRegion::new(span.clone(), span, true).unwrap();
+            for name in names {
+                let read = BamRecord {
+                    read_name: name.to_string(),
+                    // Paired, first of its pair, its mate on the other contig.
+                    flags: 65,
+                    reference_index: 0,
+                    alignment_start: 10,
+                    mate_reference_index: 1,
+                    mate_alignment_start: 10,
+                    cigar: htsjdk_bam::text_parse::parse_cigar("4M").unwrap(),
+                    read_bases: b"ACGT".to_vec(),
+                    base_qualities: vec![30; 4],
+                    ..Default::default()
+                };
+                region.add(read, &header).unwrap();
+            }
+            remove_unmarked_duplicates(&mut region, &header);
+            let kept = region.reads().iter();
+            kept.map(|read| read.read_name.clone()).collect()
+        };
+        assert_eq!(left(&["a", "b"]), ["a"]);
+        assert_eq!(left(&["a", "b", "b"]), ["a"]);
+        assert!(left(&["a", "a"]).is_empty());
     }
 }

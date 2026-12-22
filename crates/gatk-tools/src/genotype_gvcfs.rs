@@ -924,23 +924,6 @@ fn annotation_value_vector(number: &Cardinality, value: &Value, indices: &[usize
     })
 }
 
-#[cfg(test)]
-mod annotation_value_vector_tests {
-    use super::*;
-
-    #[test]
-    fn a_field_read_as_text_is_cut_to_the_alleles_kept() {
-        let cut = |number, text: &str| {
-            let vector = annotation_value_vector(&number, &Value::Str(text.to_string()), &[0, 2]);
-            crate::reference_confidence_merger::value_to_string(&vector)
-        };
-        assert_eq!(cut(Cardinality::R, "16,10,3,0"), "[16, 3]");
-        assert_eq!(cut(Cardinality::A, "0.1,0.2,0.3"), "[0.2]");
-        assert_eq!(cut(Cardinality::R, "16,10"), "[16, .]");
-        assert_eq!(cut(Cardinality::Unbounded, "1,2,3"), "[1, 2, 3]");
-    }
-}
-
 impl Engine<'_> {
     /// `callRegion(loc, variants, ref, ...)`: merge, then re-genotype.
     pub fn call_region(
@@ -1400,6 +1383,23 @@ pub fn walk(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod annotation_value_vector_tests {
+    use super::*;
+
+    #[test]
+    fn a_field_read_as_text_is_cut_to_the_alleles_kept() {
+        let cut = |number, text: &str| {
+            let vector = annotation_value_vector(&number, &Value::Str(text.to_string()), &[0, 2]);
+            crate::reference_confidence_merger::value_to_string(&vector)
+        };
+        assert_eq!(cut(Cardinality::R, "16,10,3,0"), "[16, 3]");
+        assert_eq!(cut(Cardinality::A, "0.1,0.2,0.3"), "[0.2]");
+        assert_eq!(cut(Cardinality::R, "16,10"), "[16, .]");
+        assert_eq!(cut(Cardinality::Unbounded, "1,2,3"), "[1, 2, 3]");
+    }
 }
 
 #[cfg(test)]
