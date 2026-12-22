@@ -2,19 +2,24 @@
 //! variant.
 //!
 //! Ported from `org.broadinstitute.hellbender.tools.funcotator` (GATK 4.7.0.0):
-//! `DataSourceFuncotationFactory`, which they share, `dataSources.vcf.VcfFuncotationFactory`, and
+//! `DataSourceFuncotationFactory`, which they share, `dataSources.vcf.VcfFuncotationFactory`,
 //! `dataSources.xsv`'s `SimpleKeyXsvFuncotationFactory` and `LocatableXsvFuncotationFactory`, the
-//! last with `utils.codecs.xsvLocatableTable.XsvLocatableTableCodec`.
+//! last with `utils.codecs.xsvLocatableTable.XsvLocatableTableCodec`, and
+//! `dataSources.cosmic.CosmicFuncotationFactory`.
 
 use crate::funcotator::transcript_id_without_version_number;
 use crate::funcotator_engine::{
-    java_string_compare, put, table, Allele, EngineError, Funcotation, TableFuncotation,
+    java_string_compare, put, table, Allele, EngineError, Funcotation, TableFuncotation, Variant,
 };
+use crate::sqlite_rows::{self, Value as Column};
 use crate::sv_breakpoints::java_lines;
 use gatk_engine::java_hash::JavaHashMap;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
 use htsjdk_vcf::variant::{Value, VariantContext};
+use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// What every one of them has: `DataSourceFuncotationFactory`.
 pub struct Source {
@@ -446,7 +451,7 @@ impl KeyedTable {
 
 /// `String.split(regex)`: the pieces between the matches, less the empty ones at the end, and the
 /// whole text without a match.
-fn split_at_matches(text: &str, delimiter: &regex::Regex) -> Vec<String> {
+fn split_at_matches(text: &str, delimiter: &Regex) -> Vec<String> {
     let (mut pieces, mut from) = (Vec::new(), 0);
     // A match of nothing parts nothing before the first character.
     for found in delimiter.find_iter(text).filter(|found| found.end() > 0) {
@@ -500,7 +505,7 @@ impl LocatedTable {
             "\\t" => "\t",
             other => other,
         };
-        let delimiter = regex::Regex::new(delimiter).ok()?;
+        let delimiter = Regex::new(delimiter).ok()?;
         let comment = if text.starts_with("@HD\tVN:") {
             '@'
         } else {
@@ -614,6 +619,169 @@ impl LocatedTable {
         Ok((alternates.iter())
             .map(|alternate| table(&fields, alternate, &self.source.name))
             .collect())
+    }
+}
+
+/// `GENOME_POSITION_REGEX`, matched whole.
+static GENOME_POSITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]+):([0-9]+)-([0-9]+)$").expect("a pattern"));
+
+/// `PROTEIN_POSITION_REGEX`, matched whole.
+static PROTEIN_POSITION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[pP]\.\(?[A-Z]([0-9]+)\)?[A-Z]?_?(?:[A-Z]?([0-9]+)?.*)?$").expect("a pattern")
+});
+
+/// `CosmicFuncotationFactory`: how often COSMIC has each protein change at a variant.
+pub struct Cosmic {
+    pub source: Source,
+    path: PathBuf,
+    /// The database, from the first query on.
+    table: Option<sqlite_rows::Table>,
+    /// The gene last asked for, with its mutations.
+    last: Option<(String, Vec<Mutation>)>,
+}
+
+/// A row of COSMIC's: the protein change, and where it is on the genome and in the protein.
+struct Mutation {
+    change: String,
+    genome: Option<(String, i32, i32)>,
+    protein: Option<(i32, i32)>,
+}
+
+fn overlap(a: (i32, i32), b: (i32, i32)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+/// `parseProteinString`: none for what does not say where it is, or says nowhere.
+fn protein_position(change: &str) -> Option<(i32, i32)> {
+    let found = PROTEIN_POSITION.captures(change)?;
+    let start = found[1].parse().ok()?;
+    let end = match found.get(2) {
+        Some(end) => end.as_str().parse().ok()?,
+        None => start,
+    };
+    (start > 0 && start <= end).then_some((start, end))
+}
+
+impl Cosmic {
+    pub fn new(version: &str, path: &Path, overrides: &[(String, String)]) -> Cosmic {
+        let field = ("Cosmic_overlapping_mutations".to_string(), String::new());
+        Cosmic {
+            source: Source::new("Cosmic", version, vec![field], overrides),
+            path: path.to_path_buf(),
+            table: None,
+            last: None,
+        }
+    }
+
+    /// `createFuncotationsOnVariant`: the changes of the genes of the GENCODE `funcotations` that are
+    /// at the variant on the genome, or at what it changes in the protein.
+    pub fn funcotations(
+        &mut self,
+        variant: &Variant,
+        funcotations: &[Funcotation],
+    ) -> Result<Vec<Funcotation>, EngineError> {
+        let mut counts: Vec<(String, i32)> = Vec::new();
+        for funcotation in funcotations {
+            let Funcotation::Gencode(gencode) = funcotation else {
+                continue;
+            };
+            let protein = gencode.protein_change.as_deref().and_then(protein_position);
+            let here = (variant.start, variant.end);
+            for mutation in self.mutations(gencode.hugo_symbol.as_deref().unwrap_or("null"))? {
+                let on_genome = mutation
+                    .genome
+                    .as_ref()
+                    .is_some_and(|(contig, start, end)| {
+                        *contig == variant.contig && overlap(here, (*start, *end))
+                    });
+                let in_protein =
+                    (protein.zip(mutation.protein)).is_some_and(|(a, b)| overlap(a, b));
+                if !(on_genome || in_protein) || mutation.change.is_empty() {
+                    continue;
+                }
+                match counts.iter_mut().find(|(seen, _)| *seen == mutation.change) {
+                    Some((_, count)) => *count += 1,
+                    None => counts.push((mutation.change.clone(), 1)),
+                }
+            }
+        }
+        let counts: Vec<String> = (counts.iter())
+            .map(|(change, count)| format!("{change}({count})"))
+            .collect();
+        let fields = [(self.source.fields[0].0.clone(), counts.join("|"))];
+        Ok((variant.alternates.iter())
+            .map(|alternate| table(&fields, alternate, "Cosmic"))
+            .collect())
+    }
+
+    /// The mutations of a gene, in the database's order.
+    fn mutations(&mut self, gene: &str) -> Result<&[Mutation], EngineError> {
+        if self.last.as_ref().is_none_or(|(last, _)| last != gene) {
+            self.last = Some((gene.to_string(), self.queried(gene)?));
+        }
+        Ok(&self.last.as_ref().expect("just set").1)
+    }
+
+    fn queried(&mut self, gene: &str) -> Result<Vec<Mutation>, EngineError> {
+        const POSITION: &str = "Mutation genome position";
+        let refused = |message: String| EngineError {
+            class: "org.broadinstitute.hellbender.exceptions.GATKException",
+            message,
+        };
+        let unread = |_| refused(format!("Unable to query the database for geneName: {gene}"));
+        if self.table.is_none() {
+            let opened = sqlite_rows::Table::open(&self.path, "Cosmic", "Gene name");
+            self.table = Some(opened.map_err(unread)?);
+        }
+        let table = self.table.as_mut().expect("just opened");
+        let (change, position) = (table.column("Mutation AA"), table.column(POSITION));
+        let mut mutations = Vec::new();
+        for record in table.records(gene).map_err(unread)? {
+            // `ResultSet.getString`.
+            let text = |column: usize| {
+                Ok(match sqlite_rows::value(&record, column).map_err(unread)? {
+                    Column::Text(text) => Some(text),
+                    Column::Integer(number) => Some(number.to_string()),
+                    Column::Null => None,
+                })
+            };
+            let position = position.ok_or_else(|| {
+                refused(format!(
+                    "Cannot get Genome Position from column: {POSITION}"
+                ))
+            })?;
+            let position = text(position)?.ok_or_else(|| EngineError {
+                class: "java.lang.NullPointerException",
+                message:
+                    "Cannot invoke \"java.lang.CharSequence.length()\" because \"this.text\" is \
+                          null"
+                        .to_string(),
+            })?;
+            let mut genome = None;
+            if let Some(found) = GENOME_POSITION.captures(&position) {
+                let number = |text: &str| {
+                    text.parse::<i32>().map_err(|_| EngineError {
+                        class: "java.lang.NumberFormatException",
+                        message: format!("For input string: \"{text}\""),
+                    })
+                };
+                let (start, end) = (number(&found[2])?, number(&found[3])?);
+                if start > 0 && start <= end {
+                    genome = Some((format!("chr{}", &found[1]), start, end));
+                }
+            }
+            let change = change.ok_or_else(|| {
+                refused(format!("Cannot get protein change from column: {POSITION}"))
+            })?;
+            let change = text(change)?.unwrap_or_default();
+            mutations.push(Mutation {
+                genome,
+                protein: protein_position(&change),
+                change,
+            });
+        }
+        Ok(mutations)
     }
 }
 
@@ -823,6 +991,60 @@ mod tests {
             at(&table, "9", 1, 1).unwrap_err(),
             "Bad input: XSV file has a line with no delimiter at line number: 2"
         );
+    }
+
+    #[test]
+    fn cosmic_counts_the_changes_at_a_variant() {
+        let path = crate::sqlite_rows::tests::cosmic("source");
+        let mut cosmic = Cosmic::new("83", &path, &[]);
+        let mut found = |gene: &str, change: Option<&str>, contig: &str, start: i32| {
+            let mut gencode = crate::funcotator_engine::GencodeFuncotation::empty();
+            gencode.hugo_symbol = Some(gene.to_string());
+            gencode.protein_change = change.map(str::to_string);
+            let variant = Variant {
+                contig: contig.to_string(),
+                start,
+                end: start,
+                reference: Allele("A".to_string()),
+                alternates: vec![Allele("T".to_string())],
+            };
+            let gencode = [Funcotation::Gencode(Box::new(gencode))];
+            let found = cosmic.funcotations(&variant, &gencode);
+            found.map(|found| found[0].field("Cosmic_overlapping_mutations").unwrap())
+        };
+        // By the genome alone, by the protein alone, and by either; the row without a change and the
+        // one whose positions run backwards count for nothing on the genome.
+        let at = |place| found("BRAF", None, "chr7", place).unwrap();
+        assert_eq!(
+            [140453136, 6, 9].map(at),
+            ["p.V600_K601>E(1)", "p.V600E(1)", ""]
+        );
+        assert_eq!(found("BRAF", None, "7", 6).unwrap(), "");
+        assert_eq!(
+            found("BRAF", Some("p.K601N"), "chr1", 1).unwrap(),
+            "p.V600_K601>E(1)"
+        );
+        assert_eq!(
+            found("BRAF", Some("p.V600K"), "chr7", 5).unwrap(),
+            "p.V600_K601>E(1)|p.(V600E)(1)|p.V600E(2)"
+        );
+        assert_eq!(
+            found("KRAS", Some("p.G12D"), "chr12", 1).unwrap(),
+            "p.G12V(20)"
+        );
+        assert_eq!(found("Unknown", None, "chr7", 5).unwrap(), "");
+        // A row without a position is one GATK trips over.
+        assert!(found("NULL", None, "chr7", 5).is_err());
+        std::fs::remove_file(&path).unwrap();
+
+        let mut cosmic = Cosmic::new("83", &path, &[]);
+        assert_eq!(
+            cosmic.mutations("TP53").err().unwrap().message,
+            "Unable to query the database for geneName: TP53"
+        );
+        assert_eq!(protein_position("p.(E746_A750del)"), Some((746, 750)));
+        assert_eq!(protein_position("p.?"), None);
+        assert_eq!(protein_position("p.A9_A3dup"), None);
     }
 
     #[test]

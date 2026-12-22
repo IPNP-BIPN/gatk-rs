@@ -229,6 +229,7 @@ pub mod split_intervals;
 pub mod split_n_cigar_reads;
 pub mod split_reads;
 pub mod split_vcfs;
+pub mod sqlite_rows;
 pub mod structural_variant_discoverer;
 pub mod sv_annotate;
 pub mod sv_bci;
