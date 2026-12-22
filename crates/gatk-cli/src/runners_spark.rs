@@ -672,8 +672,10 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header);
     let mut line = String::new();
     let mut any = false;
+    let header_text = file.header.write();
+    let lists = gatk_engine::vcf_text::ListFiller::new(&header_text);
     let write_all = || -> Option<()> {
-        out.write_all(file.header.write().as_bytes()).ok()?;
+        out.write_all(header_text.as_bytes()).ok()?;
         let records = crate::vcf_stream::Records::new(
             crate::vcf_stream::Body::Stream(reader),
             &file,
@@ -683,7 +685,7 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
             line.clear();
             encoder.encode_into(&record.ok()?, &mut line).ok()?;
             line.push('\n');
-            out.write_all(line.as_bytes()).ok()?;
+            out.write_all(lists.line(&line).as_bytes()).ok()?;
             any = true;
         }
         out.flush().ok()
@@ -714,6 +716,7 @@ pub(super) fn write_spark_vcf(
     let failed = |error: String| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     };
+    let records_text = &*gatk_engine::vcf_text::ListFiller::new(header_text).text(records_text);
     let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     if !block_compressed {
         std::fs::write(output, format!("{header_text}{records_text}"))
@@ -2032,7 +2035,8 @@ fn write_sv_vcf(
             .map_err(|error| failed(format!("{error:?}")))?;
         text.push('\n');
     }
-    std::fs::write(output, text).map_err(|error| {
+    let text = gatk_engine::vcf_text::fill_text(&text);
+    std::fs::write(output, text.as_bytes()).map_err(|error| {
         Thrown::user(format!(
             "Could not create file at path:{output} due to {output} ({})",
             java_io_reason(&error)

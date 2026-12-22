@@ -23324,6 +23324,7 @@ fn write_variant_output_indexed_by(
     let index = flag(parser, "create-output-variant-index");
     let md5 = flag(parser, "create-output-variant-md5");
     let per_shard = number_or(parser, "max-variants-per-shard", 0);
+    let text = &*gatk_engine::vcf_text::fill_text(text);
     if per_shard <= 0 {
         return write_variant_file(parser, output, text, index, md5, dictionary);
     }
@@ -23358,7 +23359,7 @@ fn write_unsharded_variant_output(parser: &Parser, output: &str, text: &str) -> 
     write_variant_file(
         parser,
         output,
-        text,
+        &gatk_engine::vcf_text::fill_text(text),
         flag(parser, "create-output-variant-index"),
         flag(parser, "create-output-variant-md5"),
         None,
@@ -23604,6 +23605,9 @@ pub(crate) struct VariantStreamWriter {
     /// A text file's `.idx`, fed as the file is written, and the header's contig lines it lists
     /// when no dictionary is given.
     tribble: Option<(OnTheFlyIndex, Vec<(String, i32)>)>,
+    /// An empty INFO list element is written `.` (`docs/known-limits.md` section 5), but by a
+    /// Picard tool, which keeps its input's.
+    lists: Option<gatk_engine::vcf_text::ListFiller>,
     line: String,
     _partial: PartialFile,
 }
@@ -23737,6 +23741,7 @@ impl VariantStreamWriter {
             index_dictionary: None,
             refuse_unstreamed_tabix: false,
             tribble,
+            lists: Some(gatk_engine::vcf_text::ListFiller::new(header)),
             line: String::new(),
             _partial: partial,
         };
@@ -23764,6 +23769,7 @@ impl VariantStreamWriter {
     pub(crate) fn picard(mut self, index_dictionary: Option<Vec<(String, i32)>>) -> Self {
         self.index_dictionary = index_dictionary;
         self.refuse_unstreamed_tabix = true;
+        self.lists = None;
         self
     }
 
@@ -23789,6 +23795,8 @@ impl VariantStreamWriter {
 
     /// One record's line, already encoded and ending in its newline.
     pub(crate) fn write_line(&mut self, line: &str) -> Result<(), Thrown> {
+        let filled = self.lists.as_ref().map(|lists| lists.line(line));
+        let line = filled.as_deref().unwrap_or(line);
         if let (Some(tabix), VariantSink::Bgzf(writer)) = (&mut self.tabix, &mut self.sink) {
             if !tabix.failed {
                 let pointer = writer
@@ -29491,27 +29499,14 @@ pub(crate) fn encode_vcf_until_refused(
     records: &[htsjdk_vcf::variant::VariantContext],
 ) -> (String, Option<Thrown>) {
     use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
-    use htsjdk_vcf::header::{Cardinality, HeaderLine};
     let missing = if lenient {
         MissingFields::Allow
     } else {
         MissingFields::Refuse
     };
     let encoder = VcfEncoder::new(header).with_missing_fields(missing);
-    let single: std::collections::HashSet<&str> = header
-        .lines
-        .iter()
-        .filter_map(|line| match line {
-            HeaderLine::Compound {
-                key,
-                id,
-                number: Cardinality::Fixed(1),
-                ..
-            } if key == "INFO" => Some(id.as_str()),
-            _ => None,
-        })
-        .collect();
     let mut out = header.write();
+    let lists = gatk_engine::vcf_text::ListFiller::new(&out);
     for record in records {
         let written = out.len();
         let encoded = encoder
@@ -29524,11 +29519,7 @@ pub(crate) fn encode_vcf_until_refused(
         // Deliberate divergence from GATK 4.7.0.0 (decision 0056, Benjamin, 2026-12-09): an empty
         // list element (`AS_MQ=57.52,`) is written `.`, as VCF 4.5 §1 and §1.6.1.8 require
         // (zaeleus/noodles#514). Same value: both mean missing.
-        if let std::borrow::Cow::Owned(filled) =
-            gatk_engine::vcf_text::fill_empty_list_elements(&out[written..], |key| {
-                !single.contains(key)
-            })
-        {
+        if let std::borrow::Cow::Owned(filled) = lists.line(&out[written..]) {
             out.truncate(written);
             out.push_str(&filled);
         }
