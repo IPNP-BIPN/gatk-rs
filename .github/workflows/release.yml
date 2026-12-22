@@ -82,6 +82,13 @@ jobs:
           # zig turns off clang 18's `evex512` for a baseline CPU, and the aligner's AVX-512 tier asks for
           # -mavx512f alone, which does not turn it back on. Without AVX-512 the flag does nothing.
           case ${{ matrix.target }} in x86_64-*) CXXFLAGS+=" -mevex512" ;; esac
+          # It asks for `-lz` too, and zig takes nothing but a libz.so for that. An empty one does: the
+          # code comes from libz-sys, and a library that gives no symbol leaves no trace in the binary.
+          mkdir /tmp/zigbuild/empty
+          target=${{ matrix.target }}
+          /tmp/zigbuild/bin/python -m ziglang cc -target "${target/-unknown/}" -shared -x c /dev/null \
+            -o /tmp/zigbuild/empty/libz.so
+          export RUSTFLAGS="-L native=/tmp/zigbuild/empty"
           cargo zigbuild --profile dist --locked -p gatk-cli --target ${{ matrix.target }}.2.17
 
       - name: Build (macOS)
