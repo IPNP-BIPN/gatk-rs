@@ -68,6 +68,9 @@ through its codecs' rules, with these gaps, of which the last is silent:
   VariantAnnotator `--dbsnp` or SelectVariants `--concordance`, is exit 2 in GATK ("Input files best
   available and features have incompatible contigs") and exit 0 in the port.
 
+**Spark tools.** What they answer otherwise than GATK is at the end of
+[spark-parallel.md](spark-parallel.md).
+
 **VCF fields htsjdk 5.0.0 reads and the port refuses.** `QUAL` goes through Java's
 `Double.parseDouble`, which takes `50f` and ` 50 `, and an `ALT` of `C,` loses its empty last allele.
 `VariantsToTable -F POS -F QUAL` over such a record is exit 0 in GATK 4.7.0.0 and exit 3 in the port,
@@ -156,6 +159,18 @@ have moved the pin (gatk-rs #1527) was closed. Moving it is an open decision, li
 Already htsjdk 6.0.0's behaviour rather than 5.0.0's in htsjdk-rs main (not checked against
 gatk-rs's pin): an interior empty BGZF block does not end the file; ReferenceSource is keyed by contig name; `@RG DT` is copied as written. An empty interior SAM
 field is refused at every validation stringency (5.0.0 goes by stringency).
+
+**A defect of 5.0.0 that the port copies in its own code: the index of a Spark caller's `.vcf.gz`.**
+`AllRefsTabixIndexCreator` takes a record on the contig of the last one or on the header's next
+contig, and refuses any other. So `HaplotypeCallerSpark`, `ReadsPipelineSpark` and
+`PrintVariantsSpark` do all the work, end 3 ("Sequence … added out of order") and leave no VCF when
+a contig without a variant lies between two that have one. Contigs before the first variant or after
+the last may be empty. GATK 4.7.0.0 does so for the three tools (measured), and the port does the
+same (`DisqTabix` in `index_feature_file.rs`).
+
+- **To avoid it.** `--create-output-variant-index false`, then `IndexFeatureFile` on the file.
+- **Upstream.** Fixed in htsjdk 6.0.0: samtools/htsjdk#1806 rewrites the class without the refusal,
+  and samtools/htsjdk#1807 builds on it. The refusal goes from the port when the pin moves.
 
 ## 5. Deliberate divergences from GATK 4.7.0.0
 

@@ -548,27 +548,21 @@ fn walk_queried<O>(
 ) -> O {
     use gatk_engine::assembly_region_iterator::ReadShard;
     use gatk_engine::assembly_region_walker::{overlaps_shard, WalkerReads, WINDOW};
-    /// A read, or what the walk says it stopped at and `prepare`'s own refusal.
-    type Read = Result<BamRecord, (String, Option<Thrown>)>;
+    use gatk_tools::in_order::Stream;
     let missing = (!source.has_index()).then(|| reads_input::missing_index(parser, NOT_INDEXED));
-    let read = |shard: &ReadShard| -> Box<dyn Iterator<Item = Read> + '_> {
-        if missing.is_some() {
-            let refusal = (NOT_INDEXED.to_string(), missing.clone());
+    let unread = |error| Thrown::user(format!("{error:?}"));
+    let read = |shard: &ReadShard| -> Stream<'_, BamRecord> {
+        if let Some(refusal) = missing.clone() {
             return Box::new(std::iter::once(Err(refusal)));
         }
         let records = match source.query_iter(&shard.padded_intervals) {
             Ok(records) => records,
-            Err(error) => return Box::new(std::iter::once(Err((format!("{error:?}"), None)))),
+            Err(error) => return Box::new(std::iter::once(Err(unread(error)))),
         };
         let shard = shard.clone();
         Box::new(
             records
-                .map(move |read| {
-                    let read = read.map_err(|error| (format!("{error:?}"), None))?;
-                    prepare(read).map_err(|thrown| {
-                        (thrown.message.clone().unwrap_or_default(), Some(thrown))
-                    })
-                })
+                .map(move |read| prepare(read.map_err(unread)?))
                 .filter_map(Result::transpose)
                 .filter(move |read| {
                     read.as_ref()
@@ -580,10 +574,9 @@ fn walk_queried<O>(
         walk(&WalkerReads {
             query: Box::new(move |shard| {
                 Box::new(query(shard).map(move |read| {
-                    read.map_err(|(message, thrown)| {
-                        if let Some(thrown) = thrown {
-                            refused.borrow_mut().get_or_insert(thrown);
-                        }
+                    read.map_err(|thrown| {
+                        let message = thrown.message.clone().unwrap_or_default();
+                        refused.borrow_mut().get_or_insert(thrown);
                         message
                     })
                 }))
@@ -592,6 +585,17 @@ fn walk_queried<O>(
             strict_order,
         })
     })
+}
+
+/// What [`walk_queried`]'s walk ended with: `refused` only if it ended there, since a region before
+/// that read can fail once the read is met.
+fn walk_failure(refused: Option<Thrown>, class: &str, message: String) -> Thrown {
+    match refused {
+        Some(thrown) if thrown.message.as_deref().unwrap_or_default() == message => thrown,
+        // A `UserException` is reported as a user error, by its message alone.
+        _ if class.contains("UserException") => Thrown::user(message),
+        _ => Thrown::non_user(java_class_name(class), message),
+    }
 }
 
 /// `SampleDB.createSampleDBFromPedigree(file)`: the PED read with STRICT validation and no data

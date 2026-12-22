@@ -956,14 +956,11 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         Err(error) if error.class == m2::RESOURCE_UNREAD => return Err(streamed_run_restart()),
         Err(error) => (
             0,
-            // A `UserException` is reported as a user error, by its message alone.
-            Some(if let Some(thrown) = refused.take() {
-                thrown
-            } else if error.class.contains("UserException") {
-                Thrown::user(error.message)
-            } else {
-                Thrown::non_user(java_class_name(&error.class), error.message)
-            }),
+            Some(super::walk_failure(
+                refused.take(),
+                &error.class,
+                error.message,
+            )),
         ),
     };
 

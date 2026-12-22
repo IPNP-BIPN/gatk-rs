@@ -479,6 +479,43 @@ fn an_unmapped_read_stops_the_sharding() {
     }
 }
 
+/// `--strict` cuts the reads into shards for the activity and into regions for the calls, and
+/// `--shuffle` is for the first alone: the second stops at the reads that a shuffle passes over.
+#[test]
+fn the_regions_of_a_strict_caller_are_not_shuffled() {
+    let mapped = matching(100, "10M", 10, "RG:Z:g1");
+    let read = &mapped[SHORT.len()..];
+    let unmapped = |at| {
+        read.replace(
+            "a\t0\tchr1\t100\t60\t10M",
+            &format!("b\t4\tchr1\t{at}\t0\t*"),
+        )
+    };
+    let args = "HaplotypeCallerSpark -I {in} -R {ref} -O {vcf} --shuffle true \
+                --disable-tool-default-read-filters true";
+    let args: Vec<_> = args.split_whitespace().collect();
+    let no_contig = "Contig not found in sequence dictionary: null";
+    let too_long = "Max size of locatable exceeded. Max size is 5, but locatable size is 10.";
+    let not_compared =
+        "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+    for (reads, shard_size, refusal) in [
+        (read.to_string(), "5000", ""),
+        (read.to_string() + &unmapped(120), "5000", not_compared),
+        (unmapped(90) + read, "5000", no_contig),
+        (read.to_string(), "5", too_long),
+    ] {
+        let sam = SHORT.to_string() + &reads;
+        let args = [&args[..], &["--read-shard-size", shard_size]].concat();
+        let (status, stderr, _) = run_bam("regions", &sam, |_| {}, &args);
+        assert_eq!(status, 0, "{reads}: {stderr}");
+        let strict = [&args[..], &["--strict", "true"]].concat();
+        let (status, stderr, _) = run_bam("regions", &sam, |_| {}, &strict);
+        let expected = if refusal.is_empty() { 0 } else { 3 };
+        assert_eq!(status, expected, "{reads}: {stderr}");
+        assert!(stderr.contains(refusal), "{reads}: {stderr}");
+    }
+}
+
 /// Disq reads every line of SAM text, and keeps the mapped reads that an interval overlaps and,
 /// under `unmapped`, the ones without a place. An index also gives the reads that its bins hold with
 /// no base on the reference.
