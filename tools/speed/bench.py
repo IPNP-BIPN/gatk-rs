@@ -524,6 +524,36 @@ def one_file(path):
         return run_array.read_output(Path(tmp))
 
 
+def check_verdicts():
+    """What `target` says of runs whose answer is known: chance must decide none of them."""
+    def verdict(oracle, port, failed_repeat=False):
+        entry = {"runs": {side: [{"exit": 0, "wall": cpu, "cpu": cpu, "rss_kib": rss * 1048576} for cpu, rss in runs]
+                          for side, runs in (("oracle", oracle), ("port", port))}}
+        if failed_repeat:
+            entry["runs"]["port"][-1]["exit"] = 1
+        entry.update({side: median_run(runs) for side, runs in entry["runs"].items()})
+        return target(entry)
+
+    gatk = [(10, 4), (11, 4.2), (12, 4.4)]
+    cases = [
+        ("apart, both low", verdict(gatk, [(1, 0.1), (2, 0.2), (3, 0.3)]), "✅ met"),
+        ("apart, both high", verdict(gatk, [(13, 5), (14, 6), (15, 7)]), "❌ neither"),
+        ("CPU overlaps", verdict(gatk, [(9, 0.1), (9.5, 0.1), (10, 0.1)]),
+         "⚪ undecided: CPU (GATK n=3, 10.0–12.0; port n=3, 9.0–10.0 s), RSS met"),
+        ("RSS overlaps", verdict(gatk, [(13, 1), (13, 1), (13, 4.1)]),
+         "⚪ undecided: CPU not met, RSS (GATK n=3, 4.00–4.40; port n=3, 1.00–4.10 GiB)"),
+        ("two runs", verdict(gatk[:2], [(1, 0.1)] * 2),
+         "⚪ undecided: CPU (GATK n=2, 10.0–11.0; port n=2, 1.0–1.0 s), "
+         "RSS (GATK n=2, 4.00–4.20; port n=2, 0.10–0.10 GiB)"),
+        ("a repeat failed", verdict(gatk, [(1, 0.1)] * 3, True),
+         "⚪ undecided: CPU (GATK n=3, 10.0–12.0; port n=2, 1.0–1.0 s), "
+         "RSS (GATK n=3, 4.00–4.40; port n=2, 0.10–0.10 GiB)"),
+    ]
+    wrong = [f"{name}: {got!r}, not {want!r}" for name, got, want in cases if got != want]
+    if wrong:
+        raise SystemExit("bench.py calls these wrongly:\n  " + "\n  ".join(wrong))
+
+
 def first_difference(a, b):
     """Where two outputs first part: a line for text (gzipped or not), a byte offset otherwise."""
     import gzip
@@ -667,6 +697,34 @@ def side_state(run):
     return f"exit {run['exit']}"
 
 
+# With fewer finished runs than this on a side, chance may decide a comparison.
+ENOUGH_RUNS = 3
+
+
+def finished(entry, side, key):
+    """`key` of each run of `side` that finished."""
+    return [r[key] for r in entry.get("runs", {}).get(side) or [entry[side]] if r["exit"] == 0]
+
+
+def spread_of(values, key):
+    if not values:
+        return "n=0"
+    unit, digits = (1048576, 2) if key == "rss_kib" else (1, 1)
+    return f"n={len(values)}, {min(values) / unit:.{digits}f}–{max(values) / unit:.{digits}f}"
+
+
+def undecided(entry, key):
+    """Each side's n and range where the runs do not settle `key` between the sides, else None.
+
+    They do not when the two ranges overlap or a side has fewer than ENOUGH_RUNS finished runs:
+    the same binaries measured again could give the other answer.
+    """
+    o, p = (finished(entry, side, key) for side in ("oracle", "port"))
+    if min(len(o), len(p)) >= ENOUGH_RUNS and (max(p) < min(o) or max(o) < min(p)):
+        return None
+    return f"GATK {spread_of(o, key)}; port {spread_of(p, key)}{' GiB' if key == 'rss_kib' else ' s'}"
+
+
 def scale_row(name, entry):
     if "reason" in entry:
         return f"| {name} | not run: {entry['reason']} |"
@@ -679,10 +737,9 @@ def scale_row(name, entry):
         else:
             value = f"{run[key]:.0f} s"
         side = "oracle" if run is o else "port"
-        spread = [r[key] for r in entry.get("runs", {}).get(side, [])]
-        if len(spread) > 1:
-            scale = 1048576 if key == "rss_kib" else 1
-            value += f" (n={len(spread)}, {min(spread) / scale:.{2 if scale > 1 else 0}f}–{max(spread) / scale:.{2 if scale > 1 else 0}f})"
+        values = finished(entry, side, key)
+        if len(values) > 1:
+            value += f" ({spread_of(values, key)})"
         return f"{value}{' (' + state + ')' if state and key == 'wall' else ''}"
 
     ratio_wall = p["wall"] / o["wall"] if o["wall"] and not side_state(o) and not side_state(p) else None
@@ -690,21 +747,30 @@ def scale_row(name, entry):
     verdict = "-" if equal is None else ("yes" if equal else "**no**")
     return (f"| {name} | {cell(o, 'wall')} | {cell(p, 'wall')} | "
             f"{f'{ratio_wall:.2f}' if ratio_wall else '-'} | {cell(o, 'cpu')} | {cell(p, 'cpu')} | "
-            f"{cell(o, 'rss_kib')} | {cell(p, 'rss_kib')} | {verdict} | {target(o, p)} |")
+            f"{cell(o, 'rss_kib')} | {cell(p, 'rss_kib')} | {verdict} | {target(entry)} |")
 
 
 # The bar every tool is held to at scale: half GATK's CPU and a quarter of its peak RSS.
 CPU_BAR, RSS_BAR = 0.5, 0.25
 
 
-def target(o, p):
-    """CPU (user + system) at most half GATK's and peak RSS at most a quarter, at equal threads."""
+def target(entry):
+    """CPU (user + system) at most half GATK's and peak RSS at most a quarter, at equal threads.
+
+    Neither is called where the runs do not settle which side is lower: the row says undecided.
+    """
+    o, p = entry["oracle"], entry["port"]
     if side_state(o):
         return "-"
     if side_state(p):
         return "❌ port did not finish"
     cpu = p["cpu"] <= CPU_BAR * o["cpu"]
     rss = p["rss_kib"] <= RSS_BAR * o["rss_kib"]
+    doubts = {"CPU": undecided(entry, "cpu"), "RSS": undecided(entry, "rss_kib")}
+    if any(doubts.values()):
+        return "⚪ undecided: " + ", ".join(
+            f"{name} ({doubt})" if doubt else f"{name} {'met' if met else 'not met'}"
+            for (name, doubt), met in zip(doubts.items(), (cpu, rss)))
     if cpu and rss:
         return "✅ met"
     if cpu or rss:
@@ -736,8 +802,9 @@ def rank(paths):
 
     Each measurement is one CPU's merged scale run; a step measured on several CPUs gets a row per
     CPU. A row without a ratio (either side failed, or the bytes differ) ranks above every ratio,
-    since no ratio is a claim until the port finishes with GATK's bytes. Of a step measured twice
-    on one CPU, the measurement in the later path is kept.
+    since no ratio is a claim until the port finishes with GATK's bytes. A ratio the runs do not
+    settle is not printed either, but its row keeps the medians' place. Of a step measured twice on
+    one CPU, the measurement in the later path is kept.
     """
     rows = []
     for path in paths:
@@ -757,9 +824,11 @@ def rank(paths):
             state = side_state(p) or (differs(entry) if entry.get("bytes_equal") is False else None)
             key = (0, -o["rss_kib"]) if state else (1, -(rss or 0))
             reps = f"{min(o.get('reps', 1), p.get('reps', 1))}"
+            cpu = None if undecided(entry, "cpu") else cpu
+            rss = None if undecided(entry, "rss_kib") else rss
             cells = [f"{o['cpu']:.0f} s", f"{p['cpu']:.0f} s", f"{cpu:.2f}" if cpu else "-",
                      f"{o['rss_kib'] / 1048576:.2f} GiB", f"{p['rss_kib'] / 1048576:.2f} GiB",
-                     f"{rss:.2f}" if rss else "-", reps, state or target(o, p)]
+                     f"{rss:.2f}" if rss else "-", reps, state or target(entry)]
             rows.append((*key, name, where, f"| {name} | {where} | " + " | ".join(cells) + " |"))
     print("| step | host | GATK CPU | port CPU | CPU ratio | GATK peak RSS | port peak RSS | "
           "RSS ratio | reps | CPU ≤ 0.5x and RSS ≤ 0.25x |")
@@ -799,7 +868,7 @@ def across(paths):
 def scale_table(document):
     print(host_line(document.get("host")) + "\n")
     print("\n| step | reference wall | port wall | port / ref | reference CPU | port CPU | "
-          "reference peak RSS | port peak RSS | bytes equal | CPU and RSS ≤ GATK |")
+          "reference peak RSS | port peak RSS | bytes equal | CPU ≤ 0.5x and RSS ≤ 0.25x |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|:-:|:-:|")
     order = [s["name"] for s in json.loads(SCALE.read_text())["steps"]]
     for name in sorted(document["steps"], key=lambda n: order.index(n) if n in order else len(order)):
@@ -833,7 +902,7 @@ def main(argv):
     parser.add_argument("--across", nargs="+", help="scale measurements from other CPUs: do the bytes agree?")
     parser.add_argument("--image", help="with --scale: the oracle image (default gatk-rs-oracle:4.7.0.0)")
     parser.add_argument("--rank", nargs="+", help="merged scale measurements: the ranked table, worst RSS first")
-    parser.add_argument("--check", action="store_true", help="every tool is a scale step or has a reason")
+    parser.add_argument("--check", action="store_true", help="every tool is a scale step or has a reason, and chance decides no verdict")
     parser.add_argument("--scale-reps", type=int, help="with --scale: runs per side (default: the step's, else 3)")
     options = parser.parse_args(argv)
 
@@ -844,6 +913,7 @@ def main(argv):
     if options.rank:
         return rank(options.rank)
     if options.check:
+        check_verdicts()
         measured, reasons = check_catalogue()
         print(f"scale.json: {measured} tools as steps, {reasons} with a written reason")
         return 0
