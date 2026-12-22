@@ -14,7 +14,7 @@
 //! reverse-strand read around, and drops every other tag. It runs again after the pairing flags are
 //! set, so a read that lost its mate loses the mate flags too.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::io::Read;
 
@@ -474,21 +474,29 @@ fn trim_adapters(record: &mut BamRecord, max_mismatches: i32, min_clip_length: i
     hard_clip(record, best.1, length);
 }
 
+/// `of` each byte that is one of `letters`, in either case, and `other` of any other.
+const fn by_letter<const N: usize>(letters: [u8; N], of: [u64; N], other: u64) -> [u64; 256] {
+    let mut table = [other; 256];
+    let mut at = 0;
+    while at < N {
+        table[letters[at] as usize] = of[at];
+        table[(letters[at] | 0x20) as usize] = of[at];
+        at += 1;
+    }
+    table
+}
+
+/// Whether a base is A, T or N, and, 32 bits up, whether it is G, C or N: their sums count both.
+const COUNTED: [u64; 256] = by_letter(*b"ATGCN", [1, 1, 1 << 32, 1 << 32, 1 << 32 | 1], 0);
+
+/// The codes of the bases `DUSTReadTransformer` tells apart, and what stands for any other.
+const CODES: [u64; 256] = by_letter(*b"ATCG", [0, 1, 2, 3], NO_CODE as u64);
+const NO_CODE: u8 = 4;
+
 /// `SimpleRepeatMaskTransformer`.
 fn mask_simple_repeats(record: &mut BamRecord, thresh_at: i32, thresh_gc: i32, window: usize) {
-    // How many bases of the window are A, T or N, and, 32 bits up, how many G, C or N.
-    let counted: Vec<u64> = record
-        .read_bases
-        .iter()
-        .map(|base| {
-            let one_of = |letters: &[u8; 3]| {
-                letters
-                    .iter()
-                    .fold(false, |found, letter| found | (base & !0x20 == *letter))
-            };
-            u64::from(one_of(b"ATN")) | u64::from(one_of(b"GCN")) << 32
-        })
-        .collect();
+    let bases = record.read_bases.iter();
+    let counted: Vec<u64> = bases.map(|base| COUNTED[usize::from(*base)]).collect();
     let over = |counts: u64| counts as i32 >= thresh_at || (counts >> 32) as i32 >= thresh_gc;
     let window = window.min(counted.len());
     let mut counts: u64 = counted[..window].iter().sum();
@@ -524,8 +532,12 @@ struct Perfect {
     score: f64,
 }
 
-fn save_masked_regions(perfect: &mut Vec<Perfect>, intervals: &mut Vec<(i32, i32)>, wstart: i32) {
-    let Some(last) = perfect.last().copied() else {
+fn save_masked_regions(
+    perfect: &mut VecDeque<Perfect>,
+    intervals: &mut Vec<(i32, i32)>,
+    wstart: i32,
+) {
+    let Some(last) = perfect.back().copied() else {
         return;
     };
     if last.start >= wstart {
@@ -537,33 +549,28 @@ fn save_masked_regions(perfect: &mut Vec<Perfect>, intervals: &mut Vec<(i32, i32
         }
         _ => intervals.push((last.start, last.finish)),
     }
-    while perfect.last().is_some_and(|p| p.start < wstart) {
-        perfect.pop();
+    while perfect.back().is_some_and(|p| p.start < wstart) {
+        perfect.pop_back();
     }
 }
 
 /// `DUSTReadTransformer.runDUST`, the sDUST pseudocode as the reference wrote it. `None` is the
 /// `NoSuchElementException` a window of two or less pops from an empty list.
 fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
-    let mut rng: Option<JavaRandom> = None;
-    let q: Vec<u8> = bases
-        .iter()
-        .map(|base| match base {
-            b'A' | b'a' => 0,
-            b'T' | b't' => 1,
-            b'C' | b'c' => 2,
-            b'G' | b'g' => 3,
-            _ => rng
-                .get_or_insert_with(|| JavaRandom::new(0))
-                .next_int_bound(4) as u8,
-        })
-        .collect();
+    let codes = bases.iter().map(|base| CODES[usize::from(*base)] as u8);
+    let mut q: Vec<u8> = codes.collect();
+    if q.contains(&NO_CODE) {
+        let mut rng = JavaRandom::new(0);
+        for code in q.iter_mut().filter(|code| **code == NO_CODE) {
+            *code = rng.next_int_bound(4) as u8;
+        }
+    }
     let all: Vec<u8> = q
         .windows(3)
         .map(|q| q[0] | (q[1] << 2) | (q[2] << 4))
         .collect();
     let mut intervals = Vec::new();
-    let mut perfect: Vec<Perfect> = Vec::new();
+    let mut perfect: VecDeque<Perfect> = VecDeque::new();
     let mut count_suffix = [0i16; 64];
     let mut count_window = [0i16; 64];
     let (mut score_suffix, mut score_window) = (0i32, 0i32);
@@ -609,7 +616,7 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
             let mut r = score_suffix;
             // A `ListIterator`: the cursor is the index the next `next()` answers.
             let mut cursor = 0usize;
-            let advance = |cursor: &mut usize, perfect: &Vec<Perfect>| {
+            let advance = |cursor: &mut usize, perfect: &VecDeque<Perfect>| {
                 let next = perfect.get(*cursor).copied();
                 if next.is_some() {
                     *cursor += 1;
