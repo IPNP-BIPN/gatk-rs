@@ -32,7 +32,7 @@ use std::io::Read;
 
 use gatk_engine::bgzf::decompress_all;
 use gatk_engine::lean_record::{Fields, Lean};
-use gatk_engine::read_validation::Validation;
+use gatk_engine::read_validation::{decode_header, report, Validation};
 use gatk_engine::reads::{ask_for_cigar, decoded, ReadsError, SAM_FORMAT};
 use htsjdk_bam::build_index::BuildIndexError;
 use htsjdk_bam::index::{BamIndexer, Chunk};
@@ -143,8 +143,13 @@ pub fn is_bam(file: &[u8]) -> bool {
 
 /// `doWork()`: the index of one file, its reads indexed as they are read, or the refusal it earns.
 ///
-/// Unless `stringency` is SILENT every read is validated, its tags with it.
-pub fn build(file: impl Read, stringency: ValidationStringency) -> Result<Vec<u8>, IndexError> {
+/// Unless `stringency` is SILENT the header is validated, and every read, its tags with it. `name`
+/// is what a refusal of the header calls the file.
+pub fn build(
+    file: impl Read,
+    name: &str,
+    stringency: ValidationStringency,
+) -> Result<Vec<u8>, IndexError> {
     // `bam.type()` is decided by what the reader could open, so a file that is not bgzf at all is
     // not a BAM either: a sam file fails to decompress and earns the same refusal as one that
     // decompresses without the magic.
@@ -159,12 +164,22 @@ pub fn build(file: impl Read, stringency: ValidationStringency) -> Result<Vec<u8
             BamStreamError::Io(error) => IndexError::Unreadable(format!("{error:?}")),
         })?
         .header;
+    let text = decode_header(&header.raw_text, Some(name))
+        .and_then(|(text, errors)| report(&errors, stringency).map(|()| text))
+        .map_err(refused)?;
     // `getSortOrder()` reads `SO` and defaults to `unsorted` when the header has none.
-    if header.text.attributes.get("SO") != Some("coordinate") {
+    if text.attributes.get("SO") != Some("coordinate") {
         return Err(IndexError::NotCoordinateSorted);
     }
-    let validation = Validation::new(&header.text, stringency, false);
+    let validation = Validation::new(&text, stringency, false);
     index_reads(&mut reader, header.binary_sequences, validation.as_deref())
+}
+
+fn refused(error: ReadsError) -> IndexError {
+    match error {
+        ReadsError::Thrown { class, message } => IndexError::Read(class, message),
+        error => IndexError::Unreadable(format!("{error:?}")),
+    }
 }
 
 /// `BAMIndexer` over the reads `reader` stands at the first of, as
@@ -201,8 +216,7 @@ fn index_reads(
         let whole = || match decoded(&bytes) {
             Ok(Some(record)) => Ok(record),
             Ok(None) => Err(unreadable(BuildIndexError::Truncated)),
-            Err(ReadsError::Thrown { class, message }) => Err(IndexError::Read(class, message)),
-            Err(error) => Err(IndexError::Unreadable(format!("{error:?}"))),
+            Err(error) => Err(refused(error)),
         };
         let decoded;
         let record = match lean.decode(&bytes) {

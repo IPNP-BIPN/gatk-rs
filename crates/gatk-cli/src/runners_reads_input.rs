@@ -4,7 +4,7 @@
 //! only for the callers that seek about in it. Nothing holds the file.
 
 use super::*;
-use gatk_engine::read_validation::Validation;
+use gatk_engine::read_validation::{decode_header, report, HeaderError, Validation};
 use gatk_engine::reads::QueryInterval;
 use gatk_tools::read_walker_refusal::{ILLEGAL_ARGUMENT, SAM_FORMAT};
 use htsjdk_bam::tag::{Tag, TagValue};
@@ -80,7 +80,7 @@ fn open(
             Some(index) => ReadsDataSource::open(path, index),
             None => ReadsDataSource::open_unindexed(path),
         }
-        .map(|source| source.validating(stringency))
+        .and_then(|source| source.validating(stringency))
         .map_err(reads_traversal_error)
     };
     if magic(path) == b"CRAM" {
@@ -190,6 +190,7 @@ pub(crate) fn sam_source(
     disq: bool,
 ) -> Result<Option<ReadsDataSource>, Thrown> {
     let mut text = SamText::open(path, stringency)?;
+    report(&text.header_errors, stringency).map_err(reads_traversal_error)?;
     if text.number == 1 && matches!(text.next(), Some(Err(_))) {
         return Ok(None);
     }
@@ -863,6 +864,7 @@ struct SamText {
     /// The file its refusals name, which a compressed one has lost by then.
     file: Option<String>,
     header: SamHeader,
+    header_errors: Vec<HeaderError>,
     contigs: std::collections::HashMap<String, i32>,
     stringency: ValidationStringency,
     validation: Option<std::sync::Arc<Validation>>,
@@ -881,7 +883,7 @@ impl SamText {
         let mut line = Vec::new();
         let text = leading_header_lines(&mut reader, &mut line).map_err(not_inflated)?;
         let text = String::from_utf8_lossy(&text);
-        let header = htsjdk_bam::reader::parse_header_text(&text);
+        let (header, header_errors) = decode_header(&text, None).map_err(reads_traversal_error)?;
         let contigs = (0..)
             .zip(&header.sequences)
             .map(|(index, sequence)| (sequence.name.clone(), index))
@@ -891,6 +893,7 @@ impl SamText {
             file: (!compressed).then(|| path.display().to_string()),
             validation: Validation::new(&header, stringency, false),
             header,
+            header_errors,
             contigs,
             stringency,
             counted: false,
@@ -1262,9 +1265,9 @@ pub(crate) fn non_bam_header(parser: &Parser, path: &Path) -> Result<SamHeader, 
             .map_err(|error| Thrown::non_user(error.java_exception(), error.message()));
     }
     let text = leading_header_lines(&mut reader, &mut Vec::new()).map_err(unreadable)?;
-    Ok(htsjdk_bam::reader::parse_header_text(
-        &String::from_utf8_lossy(&text),
-    ))
+    decode_header(&String::from_utf8_lossy(&text), None)
+        .and_then(|(header, errors)| report(&errors, stringency(parser)).map(|()| header))
+        .map_err(reads_traversal_error)
 }
 
 #[cfg(test)]

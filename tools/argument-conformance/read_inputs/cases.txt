@@ -297,3 +297,18 @@ picard-tags-from-cram|PrintReads -I read-inputs/picard-tags-to-cram/o.cram -R in
 picard-gather-cram|GatherBamFiles -I inputs/ten.cram -I inputs/ten.cram -R inputs/r.fasta -O {out}/o.bam
 picard-gather-cram-no-reference|GatherBamFiles -I inputs/ten.cram -O {out}/o.sam
 picard-gather-out-of-order|GatherBamFiles -I inputs/ties.sam -I inputs/ties.sam -O {out}/o.sam
+header-ill|PrintReads -I inputs/ill_header.sam -O {out}/o.sam
+header-ill-lenient|PrintReads -I inputs/ill_header.sam -VS LENIENT -O {out}/o.sam
+header-ill-strict|PrintReads -I inputs/ill_header.sam -VS STRICT -O {out}/o.sam
+header-ill-bam|PrintReads -I inputs/ill_header.bam -O {out}/o.sam
+header-ill-bam-strict|CountReads -I inputs/ill_header.bam -VS STRICT
+header-ill-index|BuildBamIndex -I inputs/ill_header.bam -O {out}/o.bai
+header-ill-index-lenient|BuildBamIndex -I inputs/ill_header.bam --VALIDATION_STRINGENCY LENIENT -O {out}/o.bai
+header-ill-comments|AddCommentsToBam -I inputs/ill_header.bam -C note -O {out}/o.bam
+header-ill-spark|PrintReadsSpark -I inputs/ill_header.bam -VS STRICT -O {out}/o.sam
+header-order|PrintReads -I inputs/order_header.sam -O {out}/o.sam
+header-order-strict|PrintReads -I inputs/order_header.sam -VS STRICT -O {out}/o.sam
+header-twice|CountReads -I inputs/twice_header.sam
+header-twice-spark|CountReadsSpark -I inputs/twice_header.sam
+header-length|CountReads -I inputs/length_header.sam
+header-dictionary|CountReads -I inputs/ties.sam --sequence-dictionary inputs/twice_header.sam

@@ -166,11 +166,18 @@ fn spark_reads_open(
             "Failed to read bam header from {input}\n Caused by:{cause}"
         ))
     };
+    // `ReadsSparkSource.getHeader` catches an `IOException` and an `IllegalArgumentException`.
+    let caught = |thrown: Thrown| match thrown.exception {
+        "java.io.IOException"
+        | "java.lang.IllegalArgumentException"
+        | "java.lang.NumberFormatException" => failed(thrown.message.unwrap_or_default()),
+        _ => thrown,
+    };
     let lower = input.to_ascii_lowercase();
     let path = std::path::Path::new(input);
     // SAM text, and CRAM decoded against `--reference`, are read as the BAM they transcode to.
     if lower.ends_with(".sam") || lower.ends_with(".cram") {
-        if let Some(transcoded) = transcode_reads(parser, path, None)? {
+        if let Some(transcoded) = transcode_reads(parser, path, None).map_err(caught)? {
             return Ok(transcoded.source);
         }
     }
@@ -193,8 +200,11 @@ fn spark_reads_open(
         ReadsDataSource::open_unindexed(path)
     };
     source
-        .map(|source| source.validating(reads_input::stringency(parser)))
-        .map_err(|error| failed(format!("{error:?}")))
+        .and_then(|source| source.validating(reads_input::stringency(parser)))
+        .map_err(|error| match error {
+            ReadsError::Thrown { .. } => caught(reads_traversal_error(error)),
+            error => failed(format!("{error:?}")),
+        })
 }
 
 /// `SparkContextFactory.getSparkContext(name, getSparkProperties(), master)`: the properties are
@@ -405,7 +415,9 @@ fn spark_split_source(
     }
     let source =
         ReadsDataSource::open_for_splits(path, Some(&index)).map_err(reads_traversal_error)?;
-    Ok(source.validating(reads_input::stringency(parser)))
+    source
+        .validating(reads_input::stringency(parser))
+        .map_err(reads_traversal_error)
 }
 
 /// What `getUnfilteredReads` traverses: the BAM with its index under intervals, from Disq's first
@@ -421,8 +433,8 @@ fn spark_traversal_source(
             // The transcoded source already carries the index its CRAM's `.crai` gave it.
             Some(_) if is_transcoded(input) => source,
             Some(index) => ReadsDataSource::open(path, &index)
-                .map_err(reads_traversal_error)?
-                .validating(reads_input::stringency(parser)),
+                .and_then(|source| source.validating(reads_input::stringency(parser)))
+                .map_err(reads_traversal_error)?,
             None => return Err(no_spark_index(input)),
         }
     } else {

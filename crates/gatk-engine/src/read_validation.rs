@@ -1,6 +1,7 @@
 //! `SAMRecord.isValid`, which htsjdk asks of each read of a BAM and of a CRAM as it is read, and of
 //! each line of SAM text, unless the validation stringency is SILENT. No library has it: noodles
-//! says whether a record can be decoded, and nothing of what its fields say of each other.
+//! says whether a record can be decoded, and nothing of what its fields say of each other. And what
+//! htsjdk leaves out of an ill-formed header, which noodles refuses whole.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -10,6 +11,218 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::Tag;
 use htsjdk_bam::text_parse::ValidationStringency;
+
+use crate::reads::{ReadsError, SAM_FORMAT};
+
+/// What `SAMTextHeaderCodec.decode` says of a line, or of a field of one, that is not as it should
+/// be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderError {
+    /// What STRICT throws.
+    refusal: String,
+    /// What LENIENT prints; a sort order it only logs.
+    warning: Option<String>,
+}
+
+/// `SAMTextHeaderCodec.decode`: the header of the leading `@` lines of `text` without the lines and
+/// the fields it leaves out, and what is wrong with it, for [`report`]. The rest is refused at any
+/// stringency. `file` is what a refusal names.
+pub fn decode_header(
+    text: &str,
+    file: Option<&str>,
+) -> Result<(SamHeader, Vec<HeaderError>), ReadsError> {
+    let refused = |class, message| Err(ReadsError::Thrown { class, message });
+    const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
+    let mut errors = Vec::new();
+    let mut kept = String::new();
+    let (mut sequences, mut programs) = (HashSet::new(), HashSet::new());
+    let lines = text.lines().take_while(|line| line.starts_with('@'));
+    for (line, number) in lines.zip(1..) {
+        // `reportErrorParsingLine`.
+        let error = |kind: &str, reason: String| {
+            let severity = match kind {
+                "INVALID_DATE_STRING" => "WARNING",
+                _ => "ERROR",
+            };
+            let reason = format!("Error parsing SAM header. {reason}. Line:\n{line}");
+            let file = file.map_or(String::new(), |file| format!("File {file}"));
+            HeaderError {
+                refusal: format!("{reason}; {file}; Line number {number}"),
+                warning: Some(format!("{severity}::{kind}:{reason}")),
+            }
+        };
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        // `StringUtil.split` leaves out a last one that is empty.
+        if fields.len() > 1 && fields.ends_with(&[""]) {
+            fields.pop();
+        }
+        let record = &fields[0][1..];
+        let required: &[&str] = match record {
+            "CO" => {
+                kept.extend([line, "\n"]);
+                continue;
+            }
+            "HD" => &["VN"],
+            "SQ" => &["SN", "LN"],
+            "RG" | "PG" => &["ID"],
+            _ => {
+                let reason = "Unrecognized header record type".to_string();
+                errors.push(error("UNRECOGNIZED_HEADER_TYPE", reason));
+                continue;
+            }
+        };
+        let mut tags: Vec<(&str, &str)> = Vec::new();
+        for field in &fields[1..] {
+            let problem = format!("Problem parsing @{record} key:value pair");
+            let pair = field.split_once(':').filter(|(_, value)| !value.is_empty());
+            let Some((key, value)) = pair else {
+                errors.push(error("POORLY_FORMATTED_HEADER_TAG", problem));
+                continue;
+            };
+            match tags.iter().find(|(known, _)| *known == key) {
+                Some((_, known)) if *known == value => {}
+                Some((_, known)) => errors.push(error(
+                    "HEADER_TAG_MULTIPLY_DEFINED",
+                    format!("{problem} {key}:{value} clashes with {key}:{known}"),
+                )),
+                None if key.encode_utf16().count() != 2 => errors.push(error(
+                    "HEADER_TAG_INVALID_KEY",
+                    format!("{problem} {key}:<value> key is not two characters"),
+                )),
+                None if key == "SO" && !SORT_ORDERS.contains(&value) => {
+                    errors.push(HeaderError {
+                        refusal: format!(
+                            "Found non-conforming header SO tag: {value}, exiting because \
+                             VALIDATION_STRINGENCY=STRICT"
+                        ),
+                        warning: None,
+                    });
+                    tags.push((key, "unknown"));
+                }
+                None => tags.push((key, value)),
+            }
+        }
+        let value = |key: &str| Some(tags.iter().find(|(known, _)| *known == key)?.1);
+        let missing = |tag: &str| {
+            error(
+                "HEADER_RECORD_MISSING_REQUIRED_TAG",
+                format!("@{record} line missing {tag} tag"),
+            )
+        };
+        if let Some(tag) = required.iter().find(|tag| value(tag).is_none()) {
+            errors.push(missing(tag));
+            continue;
+        }
+        match record {
+            "HD" => {
+                let orders = ["none", "query", "reference"];
+                if let Some(order) = value("GO").filter(|order| !orders.contains(order)) {
+                    errors.push(error(
+                        "HEADER_TAG_NON_CONFORMING_VALUE",
+                        format!("@HD line has non-conforming GO tag value: {order}."),
+                    ));
+                }
+            }
+            "SQ" => {
+                let length = value("LN").unwrap_or_default();
+                if length.parse::<i32>().is_err() {
+                    let message = format!("For input string: \"{length}\"");
+                    return refused("java.lang.NumberFormatException", message);
+                }
+                // `truncateSequenceName`.
+                let blank = [' ', '\x0b', '\x0c', '\r'];
+                let name = value("SN").unwrap_or_default();
+                let name = name.split(blank).next().unwrap_or_default();
+                if !is_sequence_name(name) {
+                    let message =
+                        format!("Sequence name '{name}' doesn't match regex: '{SEQUENCE_NAME}' ");
+                    return refused("htsjdk.samtools.SAMException", message);
+                }
+                if !sequences.insert(name) {
+                    let message = format!(
+                        "Cannot add sequence that already exists in SAMSequenceDictionary: {name}"
+                    );
+                    return refused(ILLEGAL_ARGUMENT, message);
+                }
+                let given = tags.iter_mut().filter(|(key, _)| *key == "SN");
+                given.for_each(|(_, given)| *given = name);
+            }
+            "RG" => {
+                if value("SM").is_none() {
+                    errors.push(missing("SM"));
+                }
+                if let Some(size) = value("PI").filter(|size| size.parse::<i32>().is_err()) {
+                    errors.push(error(
+                        "INVALID_PREDICTED_MEDIAN_INSERT_SIZE",
+                        format!("PI is not numeric: {size}"),
+                    ));
+                }
+                // shortcut: a date of another form has its numbers and passes, which Java does only
+                // where `Date.parse` takes it. Port that if a file ever says otherwise.
+                let undated = |date: &&str| {
+                    htsjdk_bam::iso8601_date::normalize(date).is_none()
+                        && !date.contains(|c: char| c.is_ascii_digit())
+                };
+                if let Some(date) = value("DT").filter(undated) {
+                    errors.push(error(
+                        "INVALID_DATE_STRING",
+                        format!("DT tag value '{date}' is not parseable as a date"),
+                    ));
+                }
+            }
+            _ => {
+                let id = value("ID").unwrap_or_default();
+                if !programs.insert(id) {
+                    let message = format!(
+                        "Program record with group id {id} already exists in SAMFileHeader!"
+                    );
+                    return refused(ILLEGAL_ARGUMENT, message);
+                }
+            }
+        }
+        kept.extend(["@", record]);
+        for (key, value) in tags {
+            kept.extend(["\t", key, ":", value]);
+        }
+        kept.push('\n');
+    }
+    Ok((htsjdk_bam::reader::parse_header_text(&kept), errors))
+}
+
+/// What `stringency` makes of the `errors` of a header: STRICT refuses it for the first, and LENIENT
+/// prints them.
+pub fn report(errors: &[HeaderError], stringency: ValidationStringency) -> Result<(), ReadsError> {
+    match (stringency, errors.first()) {
+        (ValidationStringency::Strict, Some(error)) => Err(ReadsError::Thrown {
+            class: SAM_FORMAT,
+            message: error.refusal.clone(),
+        }),
+        (ValidationStringency::Lenient, _) => {
+            for warning in errors.iter().filter_map(|error| error.warning.as_ref()) {
+                eprintln!("Ignoring SAM validation error: {warning}");
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `SAMFileHeader.SortOrder`.
+const SORT_ORDERS: [&str; 5] = [
+    "unsorted",
+    "queryname",
+    "coordinate",
+    "duplicate",
+    "unknown",
+];
+
+/// `SAMSequenceRecord.LEGAL_RNAME_PATTERN`.
+const SEQUENCE_NAME: &str = "[0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*";
+
+fn is_sequence_name(name: &str) -> bool {
+    let legal = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&*+./:;=?@^_|~-".contains(&byte);
+    !name.is_empty() && !name.starts_with(['*', '=']) && name.bytes().all(legal)
+}
 
 /// One `SAMValidationError` of a read.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -9,6 +9,7 @@ use gatk_tools::add_comments_to_bam::{add_comments, is_refused_by_name, CommentE
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 
 use super::{absolute, assert_readable, assert_writable, thrown};
+use crate::runners::reads_input::{open_reads_against, stringency};
 use crate::runners::{argument, arguments, flag, is_coordinate_sorted, output_compression};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -20,6 +21,12 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let refuse = |error: CommentError| thrown(error.java_class(), error.message());
     if is_refused_by_name(&absolute(&input)) {
         return Err(refuse(CommentError::SamNotSupported));
+    }
+    // `getFileHeader`, which validates the header. What is no BAM is refused further down.
+    let path = std::path::Path::new(&input);
+    let start = gatk_engine::reads::inflated_start(path).unwrap_or_default();
+    if start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC) {
+        open_reads_against(path, None, stringency(parser))?;
     }
     if comments.iter().any(|comment| comment.contains('\n')) {
         return Err(refuse(CommentError::ContainsNewline));
@@ -64,7 +71,8 @@ fn reheader(
 ) -> Result<Vec<u8>, String> {
     let plain = gatk_engine::bgzf::decompress_all(bam).map_err(|e| format!("{e:?}"))?;
     let reader = htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| format!("{e:?}"))?;
-    let mut header = reader.header.text.clone();
+    let decoded = gatk_engine::read_validation::decode_header(&reader.header.raw_text, None);
+    let (mut header, _) = decoded.map_err(|error| format!("{error:?}"))?;
     for comment in comments {
         header.add_comment(comment);
     }

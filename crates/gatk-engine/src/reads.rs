@@ -55,7 +55,7 @@ use htsjdk_bgzf::vfp;
 use crate::interval::SimpleInterval;
 use crate::java_exception::{throw, JavaException};
 use crate::lean_record::{self, AsRead, Lean};
-use crate::read_validation::Validation;
+use crate::read_validation::{decode_header, report, HeaderError, Validation};
 
 /// `BAMFileConstants.FIXED_BLOCK_SIZE`: the part of a record before its name.
 const FIXED_BLOCK_SIZE: usize = 32;
@@ -718,9 +718,11 @@ impl Prefetch {
     }
 }
 
-/// `BAMFileReader.readHeader`, inflating only the blocks the header spans: the header, and where
-/// the records start.
-fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsError> {
+/// `BAMFileReader.readHeader`, inflating only the blocks the header spans: the header, what is wrong
+/// with it, and where the records start.
+fn read_header(
+    compressed: &CompressedFile,
+) -> Result<(SamHeader, Vec<HeaderError>, usize), ReadsError> {
     let mut blocks = compressed.blocks_from(0);
     let mut inflated = Vec::new();
     // `BinaryCodec.readBytes`, whose stream the header's reader gives no name.
@@ -769,7 +771,7 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
         });
     }
     let length = int(read(4)?);
-    let mut header = htsjdk_bam::reader::parse_header_text(&string(read(length)?));
+    let (mut header, errors) = decode_header(&string(read(length)?), Some(&compressed.name))?;
     let count = int(read(4)?);
     // The text may name no sequence, and then the binary ones are the header's.
     let binary_only = header.sequences.is_empty();
@@ -801,7 +803,7 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
             ));
         }
     }
-    Ok((header, at))
+    Ok((header, errors, at))
 }
 
 /// Whether `start` holds what a reader decides a stream by: the first line, and the four bytes a
@@ -891,6 +893,8 @@ pub struct ReadsDataSource {
     bam: std::sync::OnceLock<Bam>,
     decoded: Option<Decoded>,
     header: SamHeader,
+    /// What [`Self::validating`] says of a BAM's header.
+    header_errors: Vec<HeaderError>,
     /// The path the BAM was opened from, which a `RuntimeEOFException` names.
     path: String,
     /// The virtual pointer no record before which is read: Disq's guessed first record for a
@@ -982,11 +986,18 @@ impl ReadsDataSource {
         Ok(source)
     }
 
-    fn from_bam(bam: Bam, header: SamHeader, path: &Path) -> ReadsDataSource {
-        ReadsDataSource {
+    fn from_bam(compressed: CompressedFile, path: &Path) -> Result<ReadsDataSource, ReadsError> {
+        let (header, header_errors, records_start) = read_header(&compressed)?;
+        let bam = Bam {
+            compressed,
+            records_start,
+            index: Vec::new(),
+        };
+        Ok(ReadsDataSource {
             bam: bam.into(),
             decoded: None,
             header,
+            header_errors,
             path: named_path(path),
             split_start: 0,
             traverse_unmapped: false,
@@ -994,7 +1005,7 @@ impl ReadsDataSource {
             asks_for_cigars: true,
             validation: None,
             merge: None,
-        }
+        })
     }
 
     /// A source over the file at `path` that is not a BAM, `header` being the file's own and
@@ -1016,6 +1027,7 @@ impl ReadsDataSource {
                 counted: false,
             }),
             header,
+            header_errors: Vec::new(),
             path: named_path(path),
             split_start: 0,
             traverse_unmapped: false,
@@ -1058,11 +1070,12 @@ impl ReadsDataSource {
         }
     }
 
-    /// The source of a BAM, whose records are validated at `stringency` as they are read. To be asked
-    /// while the header is still the file's own.
-    pub fn validating(self, stringency: ValidationStringency) -> Self {
+    /// The source of a BAM, whose header is validated at `stringency`, and its records as they are
+    /// read. To be asked while the header is still the file's own.
+    pub fn validating(self, stringency: ValidationStringency) -> Result<Self, ReadsError> {
+        report(&self.header_errors, stringency)?;
         let validation = Validation::new(&self.header, stringency, false);
-        self.validated_by(validation)
+        Ok(self.validated_by(validation))
     }
 
     /// The source of a CRAM, of whose reads `validation` is asked once they are transcoded: its own
@@ -1150,14 +1163,7 @@ impl ReadsDataSource {
     /// Only the header is read, as `SamReaderFactory.open` reads it: a damaged block further on is
     /// refused when a traversal reaches it, and one an indexed query never reaches is never read.
     pub fn open_unindexed(path: &Path) -> Result<ReadsDataSource, ReadsError> {
-        let compressed = CompressedFile::open(path)?;
-        let (header, records_start) = read_header(&compressed)?;
-        let bam = Bam {
-            compressed,
-            records_start,
-            index: Vec::new(),
-        };
-        Ok(Self::from_bam(bam, header, path))
+        Self::from_bam(CompressedFile::open(path)?, path)
     }
 
     /// The `.bai` [`Self::open`] reads. On a refusal the source stays unindexed.
@@ -1212,17 +1218,10 @@ impl ReadsDataSource {
         std::fs::write(&scratch, bam).map_err(io)?;
         let opened = CompressedFile::open(&scratch);
         let _ = std::fs::remove_file(&scratch);
-        let compressed = opened?;
-        let (header, records_start) = read_header(&compressed)?;
-        let bam = Bam {
-            compressed,
-            records_start,
-            index: Vec::new(),
-        };
         Ok(ReadsDataSource {
             // Only a `BAMRecord` looks for its CIGAR in the tag.
             asks_for_cigars: false,
-            ..Self::from_bam(bam, header, path)
+            ..Self::from_bam(opened?, path)?
         })
     }
 
@@ -2050,18 +2049,10 @@ impl ReadsDataSource {
     /// A BAM and, under intervals, its `.bai`, inflating the header's blocks and no others: the
     /// whole file inflated at once is what a split exists to avoid.
     pub fn open_for_splits(path: &Path, bai: Option<&Path>) -> Result<ReadsDataSource, ReadsError> {
-        let compressed = CompressedFile::open(path)?;
-        let (header, records_start) = read_header(&compressed)?;
-        let index = match bai {
-            Some(bai) => Self::read_reference_indexes(bai)?,
-            None => Vec::new(),
-        };
-        let bam = Bam {
-            compressed,
-            records_start,
-            index,
-        };
-        Ok(Self::from_bam(bam, header, path))
+        match bai {
+            Some(bai) => Self::open(path, bai),
+            None => Self::open_unindexed(path),
+        }
     }
 
     /// `BamSource.getPathChunks`: a chunk for each split, or none for a split no record starts in,

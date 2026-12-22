@@ -1016,7 +1016,13 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let dictionary = std::path::Path::new(&path).with_extension("dict");
     let text = std::fs::read_to_string(&dictionary)
         .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&path, false)))?;
-    Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
+    decoded_header(&text).map(Some)
+}
+
+/// `SAMTextHeaderCodec.decode` of a dictionary or of another tool's text, which is SILENT.
+fn decoded_header(text: &str) -> Result<SamHeader, Thrown> {
+    let decoded = gatk_engine::read_validation::decode_header(text, None);
+    Ok(decoded.map_err(reads_traversal_error)?.0)
 }
 
 /// `--sequence-dictionary`: the MASTER dictionary, which `ReferenceUtils.loadFastaDictionary` reads
@@ -1033,7 +1039,7 @@ fn master_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
             "htsjdk.samtools.util.RuntimeIOException",
             format!("java.io.IOException: {error}"),
         )
-    })?;
+    })??;
     if header.sequences.is_empty() {
         return Err(Thrown::user(format!(
             "Unknown file is malformed: Could not read sequence dictionary from given fasta file \
@@ -1393,7 +1399,11 @@ fn open_walker_reads(
         if let Some(index) = &index {
             let _ = source.load_index(index);
         }
-        Some(source.validating(stringency))
+        Some(
+            source
+                .validating(stringency)
+                .map_err(reads_traversal_error)?,
+        )
     } else {
         let source = match &index {
             // An index that does not parse is not refused here: htsjdk opens it lazily, so the
@@ -1404,7 +1414,11 @@ fn open_walker_reads(
             },
             None => ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?,
         };
-        Some(source.validating(stringency))
+        Some(
+            source
+                .validating(stringency)
+                .map_err(reads_traversal_error)?,
+        )
     };
     Ok((source, index, deferred_parse_refusal))
 }
@@ -2412,7 +2426,9 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
     if flag(parser, "create-bai") {
         // Only the `.bai` path reads the records, so only it cares how they are sorted.
         let reads = open_file(&input).map_err(cannot_read)?;
-        let bai = build(reads, reads_input::stringency(parser)).map_err(|error| match error {
+        let name = java_absolute_path(&input);
+        let bai = build(reads, &name, reads_input::stringency(parser));
+        let bai = bai.map_err(|error| match error {
             IndexError::NotCoordinateSorted => bad_input(
                 "Cannot create a .bai index for a file that isn't coordinate sorted.".to_string(),
             ),
@@ -22111,7 +22127,7 @@ pub(crate) fn dictionary_from_any(
         let beside = dictionary_path(path);
         let text = std::fs::read_to_string(&beside)
             .map_err(|error| Thrown::user(format!("{beside}: {error}")))?;
-        return Ok(htsjdk_bam::reader::parse_header_text(&text).sequences);
+        return Ok(decoded_header(&text)?.sequences);
     }
     if lower.ends_with(".bam") {
         let source =
@@ -22125,7 +22141,7 @@ pub(crate) fn dictionary_from_any(
     }
     let text =
         std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-    Ok(htsjdk_bam::reader::parse_header_text(&text).sequences)
+    Ok(decoded_header(&text)?.sequences)
 }
 /// `SelectVariants.doWork`: the records the arguments select, written as a VCF.
 ///
@@ -28323,11 +28339,11 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
             .map(|reader| reader.header.text)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error:?}")));
     }
-    text_header(input).map_err(failed)
+    text_header(input).map_err(failed)?
 }
 
 /// `SAMTextHeaderCodec.decode`, which reads a text's leading `@` lines.
-fn text_header(mut input: impl std::io::BufRead) -> std::io::Result<SamHeader> {
+fn text_header(mut input: impl std::io::BufRead) -> std::io::Result<Result<SamHeader, Thrown>> {
     let mut leading = Vec::new();
     while input.fill_buf()?.starts_with(b"@") {
         input.read_until(b'\n', &mut leading)?;
@@ -28335,15 +28351,16 @@ fn text_header(mut input: impl std::io::BufRead) -> std::io::Result<SamHeader> {
     let leading = String::from_utf8_lossy(&leading);
     // `SAMTextHeaderCodec.decode` fills a `new SAMFileHeader()`, whose constructor has already set
     // `VN:1.6`: a text with no `@HD` keeps that line, and one with an `@HD` overwrites it in place.
-    let parsed = htsjdk_bam::reader::parse_header_text(&leading);
-    let mut header = SamHeader::default();
-    for (key, value) in parsed.attributes.iter() {
-        header.attributes.set(key, value);
-    }
-    Ok(SamHeader {
-        attributes: header.attributes,
-        ..parsed
-    })
+    Ok(decoded_header(&leading).map(|parsed| {
+        let mut header = SamHeader::default();
+        for (key, value) in parsed.attributes.iter() {
+            header.attributes.set(key, value);
+        }
+        SamHeader {
+            attributes: header.attributes,
+            ..parsed
+        }
+    }))
 }
 
 /// `SVCluster`: SV records grouped by the canonical linkage and each group written as one record.
