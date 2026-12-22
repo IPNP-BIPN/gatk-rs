@@ -80,21 +80,28 @@ pub(super) fn genomicsdb_startup(
         mut start,
         traversal,
         options,
-        mut source,
+        reference,
     } = genomicsdb_open(parser, tool, input)?;
-    let mut bases = ReferenceBases(&mut source);
-    let mut records = String::new();
     query_all(
+        gatk_tools::in_order::threads(),
         &workspace,
         traversal.as_deref(),
         &options,
-        &mut bases,
-        &mut records,
-        &mut |_| Ok(()),
+        &reference,
+        &mut |text| {
+            start.text.push_str(text);
+            text.clear();
+            Ok(())
+        },
     )
     .map_err(limitation)?;
-    start.text.push_str(&records);
     Ok(start)
+}
+
+/// The threads of a streamed query, out of those of the run: it is somewhat more work than calling
+/// what it reads.
+pub(super) fn query_threads() -> usize {
+    (gatk_tools::in_order::threads() * 3 / 5).max(1)
 }
 
 /// [`genomicsdb_startup`] with the records read as the traversal reaches them: the query runs on
@@ -117,39 +124,26 @@ pub(super) fn genomicsdb_startup_streamed(
         start,
         traversal,
         mut options,
-        source,
+        reference,
     } = genomicsdb_open(parser, tool, input)?;
-    drop(source);
-    let reference = argument(parser, "reference").expect("a reference, checked at the open");
     let header_lines = start.text.lines().count();
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Message>(4);
     let (decide, decision) = std::sync::mpsc::sync_channel::<Option<usize>>(1);
     std::thread::spawn(move || {
         options.drop_plain_reference_blocks = decision.recv().ok().flatten();
-        let run = || -> Result<(), String> {
-            let mut source =
-                gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-                    .map_err(|error| format!("{error:?}"))?;
-            let mut bases = ReferenceBases(&mut source);
-            let mut records = String::new();
-            query_all(
-                &workspace,
-                traversal.as_deref(),
-                &options,
-                &mut bases,
-                &mut records,
-                &mut |text| {
-                    let capacity = text.capacity();
-                    sender
-                        .send(Message::Text(std::mem::replace(
-                            text,
-                            String::with_capacity(capacity),
-                        )))
-                        .map_err(|_| "the reader of the query stopped.".to_string())
-                },
-            )
-        };
-        let _ = sender.send(match run() {
+        let made = query_all(
+            query_threads(),
+            &workspace,
+            traversal.as_deref(),
+            &options,
+            &reference,
+            &mut |text| {
+                sender
+                    .send(Message::Text(std::mem::take(text)))
+                    .map_err(|_| "the reader of the query stopped.".to_string())
+            },
+        );
+        let _ = sender.send(match made {
             Ok(()) => Message::Done,
             Err(reason) => Message::Refused(reason),
         });
@@ -229,37 +223,48 @@ fn limitation(what: String) -> Thrown {
 }
 
 /// The workspace opened and its header through the walker's validation, the traversal and the
-/// export options resolved, and the reference open: everything before the query.
+/// export options resolved, and the reference's path, which opens: everything before the query.
 struct Opened {
     workspace: Workspace,
     start: VariantWalkerStart,
     traversal: Option<Vec<gatk_engine::interval::SimpleInterval>>,
     options: ExportOptions,
-    source: gatk_engine::reference::ReferenceFileSource,
+    reference: String,
+}
+
+/// The reference's bases, for one thread of a query.
+struct Bases(gatk_engine::reference::ReferenceFileSource);
+
+impl gatk_tools::gvcf_blocks::ReferenceBase for Bases {
+    fn base(&mut self, contig: &str, position: i64) -> u8 {
+        gatk_tools::gvcf_blocks::ReferenceBase::base(
+            &mut ReferenceBases(&mut self.0),
+            contig,
+            position,
+        )
+    }
 }
 
 /// The query: every array over its whole span, or each interval's arrays clipped to it.
 fn query_all(
+    threads: usize,
     workspace: &Workspace,
     traversal: Option<&[gatk_engine::interval::SimpleInterval]>,
     options: &ExportOptions,
-    bases: &mut dyn gatk_tools::gvcf_blocks::ReferenceBase,
-    records: &mut String,
+    reference: &str,
     flush: &mut dyn FnMut(&mut String) -> Result<(), String>,
 ) -> Result<(), String> {
+    let bases = || {
+        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(reference))
+            .map(Bases)
+            .map_err(|error| format!("{error:?}"))
+    };
     match traversal {
         // `GenomicsDBFeatureReader.iterator`: every array over its whole span.
         None => {
             for array in workspace.arrays() {
-                workspace.stream_with(
-                    array,
-                    array.start,
-                    array.end,
-                    options,
-                    bases,
-                    records,
-                    flush,
-                )?;
+                let (begin, end) = (array.start, array.end);
+                workspace.stream_on(threads, array, begin, end, options, bases, flush)?;
             }
         }
         // `GenomicsDBFeatureReader.query`: each array of the contig the interval overlaps,
@@ -270,15 +275,8 @@ fn query_all(
                 for array in workspace.arrays().iter().filter(|array| {
                     array.contig == interval.contig && begin <= array.end && end >= array.start
                 }) {
-                    workspace.stream_with(
-                        array,
-                        begin.max(array.start),
-                        end.min(array.end),
-                        options,
-                        bases,
-                        records,
-                        flush,
-                    )?;
+                    let (begin, end) = (begin.max(array.start), end.min(array.end));
+                    workspace.stream_on(threads, array, begin, end, options, bases, flush)?;
                 }
             }
         }
@@ -352,15 +350,14 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
             }
             spanning
         });
-    let source =
-        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
+        .map_err(|error| Thrown::user(format!("{error:?}")))?;
     Ok(Opened {
         workspace,
         start,
         traversal,
         options,
-        source,
+        reference,
     })
 }
 

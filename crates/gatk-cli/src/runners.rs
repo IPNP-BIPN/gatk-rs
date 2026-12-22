@@ -21781,6 +21781,10 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
         let samples = file.header.samples.len();
         // By locus every record counts.
         let inert = !by_locus && engine.merger.plain_reference_blocks_are_inert(&file.header);
+        // A workspace's query has threads of its own.
+        let querying = decide
+            .as_ref()
+            .map_or(0, |_| genomicsdb_query_runner::query_threads());
         if let Some(decide) = decide {
             let _ = decide.send(inert.then_some(samples));
         }
@@ -21832,7 +21836,8 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
             let over = std::cell::Cell::new(false);
             let numbers = (0..).take_while(|_| !over.get());
             write_behind(write, |write| {
-                each_in_order(threads(), numbers, work, |answers| -> Result<(), Thrown> {
+                let calling = threads().saturating_sub(querying);
+                each_in_order(calling, numbers, work, |answers| -> Result<(), Thrown> {
                     let Some((answers, after)) = answers.map_err(|_| stopped())? else {
                         over.set(true);
                         return Ok(());
