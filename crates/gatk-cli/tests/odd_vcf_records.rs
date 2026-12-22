@@ -124,3 +124,55 @@ fn the_inputs_own_count_line_stays_beside_the_standard_one() {
     let lines = text.lines().filter(|line| line.contains("<ID=AC,"));
     assert_eq!(lines.count(), 2, "{text}");
 }
+
+#[test]
+fn filter_mutect_calls_writes_the_genotypes_it_read() {
+    let dir = std::env::temp_dir().join("gatk-cli-odd-vcf-records-mutect");
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name).to_string_lossy().to_string();
+        std::fs::write(&path, text).expect("an input");
+        path
+    };
+    let reference = file("r.fasta", &format!(">chr1\n{}\n", "ACGT".repeat(60)));
+    file("r.fasta.fai", "chr1\t240\t6\t240\t241\n");
+    file("r.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:240\n");
+    let input = file(
+        "calls.vcf",
+        "##fileformat=VCFv4.2\n\
+         ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"x\">\n\
+         ##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"x\">\n\
+         ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"x\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"x\">\n\
+         ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"x\">\n\
+         ##INFO=<ID=ECNT,Number=1,Type=Integer,Description=\"x\">\n\
+         ##INFO=<ID=GERMQ,Number=1,Type=Integer,Description=\"x\">\n\
+         ##INFO=<ID=MBQ,Number=R,Type=Integer,Description=\"x\">\n\
+         ##INFO=<ID=MFRL,Number=R,Type=Integer,Description=\"x\">\n\
+         ##INFO=<ID=MMQ,Number=R,Type=Integer,Description=\"x\">\n\
+         ##INFO=<ID=MPOS,Number=A,Type=Integer,Description=\"x\">\n\
+         ##INFO=<ID=POPAF,Number=A,Type=Float,Description=\"x\">\n\
+         ##INFO=<ID=TLOD,Number=A,Type=Float,Description=\"x\">\n\
+         ##INFO=<ID=AS_SB_TABLE,Number=1,Type=String,Description=\"x\">\n\
+         ##contig=<ID=chr1,length=240>\n\
+         ##tumor_sample=A\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\n\
+         chr1\t101\t.\tA\tC\t.\t.\tAS_SB_TABLE=12,13|3,3;DP=32;ECNT=1;MBQ=30,30;MFRL=373,370;\
+         MMQ=60,60;MPOS=49;POPAF=7.30;TLOD=13.47\tGT:AD:AF:DP\t0/1:25,6:.:31\n",
+    );
+    file("calls.vcf.stats", "statistic\tvalue\ncallable\t1000000.0\n");
+    let output = dir.join("out.vcf").to_string_lossy().to_string();
+    let (status, stderr) = run(&[
+        "FilterMutectCalls",
+        "-R",
+        &reference,
+        "-V",
+        &input,
+        "-O",
+        &output,
+    ]);
+    assert_eq!(status, 0, "{stderr}");
+    let text = std::fs::read_to_string(&output).expect("the output");
+    // AF is missing, so it leaves the FORMAT column.
+    assert!(text.ends_with("\tGT:AD:DP\t0/1:25,6:31\n"), "{text}");
+}

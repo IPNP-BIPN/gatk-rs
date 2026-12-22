@@ -12496,6 +12496,8 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
     for (call, applied) in calls()?.zip(&result.records) {
         let mut out = call?.into_owned();
+        // The filters have read the genotypes, so they are written anew rather than copied.
+        out.genotypes.decode();
         if !keep(&out) {
             continue;
         }
