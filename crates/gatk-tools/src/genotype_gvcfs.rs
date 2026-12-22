@@ -1053,18 +1053,19 @@ pub struct WalkFailure {
 pub struct LocusWindow<V> {
     over: Vec<V>,
     locus: i64,
-}
-
-impl<V> Default for LocusWindow<V> {
-    fn default() -> Self {
-        LocusWindow {
-            over: Vec::new(),
-            locus: 0,
-        }
-    }
+    last: i64,
 }
 
 impl<V: std::borrow::Borrow<VariantContext>> LocusWindow<V> {
+    /// Over a contig the traversal leaves after `last`, wherever a record's `END` is.
+    pub fn new(last: i64) -> Self {
+        LocusWindow {
+            over: Vec::new(),
+            locus: 0,
+            last,
+        }
+    }
+
     /// Visits every base before `until` that a record held covers, from the start of the last one
     /// pushed, with the records over it in the order they were pushed.
     pub fn walk_to<E>(
@@ -1072,7 +1073,7 @@ impl<V: std::borrow::Borrow<VariantContext>> LocusWindow<V> {
         until: i64,
         mut visit: impl FnMut(i64, &[V]) -> Result<(), E>,
     ) -> Result<(), E> {
-        while self.locus < until {
+        while self.locus < until && self.locus <= self.last {
             let locus = self.locus;
             self.over.retain(|record| {
                 let record: &VariantContext = record.borrow();
@@ -1098,17 +1099,18 @@ impl<V: std::borrow::Borrow<VariantContext>> LocusWindow<V> {
     }
 }
 
-/// Visits every base of `contig` some of `records` covers, with those records in file order,
-/// whatever the order of their starts.
+/// Visits every base of `contig` up to `last` some of `records` covers, with those records in file
+/// order, whatever the order of their starts.
 fn each_locus<E>(
     records: &[VariantContext],
     contig: &str,
+    last: i64,
     mut visit: impl FnMut(i64, &[&VariantContext]) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut on_contig: Vec<&VariantContext> =
         records.iter().filter(|r| r.contig == contig).collect();
     on_contig.sort_by_key(|record| record.start);
-    let mut window = LocusWindow::default();
+    let mut window = LocusWindow::new(last);
     for record in on_contig {
         window.walk_to(record.start, &mut visit)?;
         window.push(record);
@@ -1122,14 +1124,16 @@ fn each_locus<E>(
 /// traversal intervals, in file order.
 ///
 /// `by_locus` is the traversal `--include-non-variant-sites` and `--force-output-intervals`
-/// choose: every base some record covers and `traversed` accepts, with all the records covering
-/// it. `forced` answers whether a locus lies in `--force-output-intervals`, and `reference_base`
-/// the base the merger needs.
+/// choose: every base some record covers and `traversed` accepts, none of them past the `last` of
+/// its contig, with all the records covering it. `forced` answers whether a locus lies in
+/// `--force-output-intervals`, and `reference_base` the base the merger needs.
+#[allow(clippy::too_many_arguments)]
 pub fn walk(
     engine: &mut Engine<'_>,
     records: &[VariantContext],
     by_locus: bool,
     traversed: &dyn Fn(&str, i64) -> bool,
+    last: &dyn Fn(&str) -> i64,
     forced: &dyn Fn(&str, i64) -> bool,
     reference_base: &mut dyn FnMut(&str, i64) -> u8,
     random: &mut JavaRandom,
@@ -1191,7 +1195,7 @@ pub fn walk(
         }
     }
     for contig in contigs {
-        each_locus(records, contig, |locus, overlapping| {
+        each_locus(records, contig, last(contig), |locus, overlapping| {
             if !traversed(contig, locus) {
                 return Ok(());
             }
@@ -1224,13 +1228,13 @@ mod locus_tests {
             let records = htsjdk_vcf::reader::read_vcf(&text).unwrap().records;
             for contig in ["chr0", "chr1"] {
                 let mut found = Vec::new();
-                each_locus(&records, contig, |locus, over| {
+                each_locus(&records, contig, 900, |locus, over| {
                     let ids: Vec<String> = over.iter().map(|r| r.id.clone()).collect();
                     found.push((locus, ids));
                     Ok::<(), ()>(())
                 })
                 .unwrap();
-                let scanned: Vec<(i64, Vec<String>)> = (1..1000)
+                let scanned: Vec<(i64, Vec<String>)> = (1..=900)
                     .map(|locus| {
                         let over = records
                             .iter()

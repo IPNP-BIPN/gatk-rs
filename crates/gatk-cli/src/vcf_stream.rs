@@ -235,7 +235,9 @@ impl Records<'_> {
             }
             let mut unsure = false;
             if let Some(traversal) = &mut self.traversal {
-                if self.line.starts_with('#') {
+                // `TabixReader`'s query passes over an empty line as over a `#` one.
+                let tabix = matches!(&self.body, Body::Stream(lines) if lines.strict);
+                if self.line.starts_with('#') || (tabix && self.line.is_empty()) {
                     continue;
                 }
                 match traversal.place(&self.line) {

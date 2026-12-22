@@ -139,7 +139,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CrosscheckReadGroupFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | DenoiseReadCounts | gatk-rs | oracle-backed | 18 suite | 0 suite | 20/20 (100.0%) | 2 | 1915 probes (+133), 0/9 diverge | 8 | 0 | none | tests |
 | DepthOfCoverage | gatk-rs | oracle-backed | 82 suite | 0 suite | 20/20 (100.0%) | 2 | 3024 probes (+74), 0/14 diverge | 3 | 0 | none | tests |
-| DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 306 suite | 150 suite | 18/18 (100.0%) | 2 | 1048 probes (+0), 0/2 diverge | 4 | 0 | none | tests |
+| DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 521 suite | 317 suite | 18/18 (100.0%) | 2 | 1048 probes (+0), 0/2 diverge | 4 | 0 | none | tests |
 | DiscoverVariantsFromContigAlignmentsSAMSpark | gatk-rs | oracle-backed | 96 | 12 | 19/19 (100.0%) | 2 | 3993 probes (+0), 0/7 diverge | 7 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests |
 | DownsampleByDuplicateSet | gatk-rs | oracle-backed | 76 suite | 22 suite | 28/28 (100.0%) | 2 | 2413 probes (+69), 0/20 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | DownsampleSam | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -176,7 +176,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | FlowPairHMMAlignReadsToHaplotypes | gatk-rs | oracle-backed | 16 suite | 0 suite | 38/38 (100.0%) | 2 | 2872 probes (+0), 0/13 diverge | 8 | 0 | none | tests |
 | FuncotateSegments | gatk-rs | oracle-backed | 11 suite | 0 suite | 25/25 (100.0%) | 2 | 6441 probes (+49), 0/18 diverge | 13 | 0 | run_array:start-time | tests, quarantine |
 | Funcotator | gatk-rs | oracle-backed | 15 suite | 0 suite | 32/32 (100.0%) | 2 | 6050 probes (+2), 0/19 diverge | 13 | 0 | run_array:md5-of-compressed, run_array:start-time | tests, quarantine |
-| FuncotatorDataSourceDownloader | gatk-rs | oracle-backed | 54 suite | 10 suite | 18/18 (100.0%) | 2 | 1287 probes (+0), 0/7 diverge | 2 | 0 | none | tests |
+| FuncotatorDataSourceDownloader | gatk-rs | oracle-backed | 63 suite | 11 suite | 18/18 (100.0%) | 2 | 1287 probes (+0), 0/7 diverge | 2 | 0 | none | tests |
 | GatherBQSRReports | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 1907 probes (+0), 0/3 diverge | 2 | 0 | none | tests |
 | GatherBamFiles | gatk-rs | oracle-backed | 28 suite | 0 suite | 11/11 (100.0%) | 2 | 871 probes (+13), 0/5 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | GatherNormalArtifactData | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1106 probes (+0), 0/3 diverge | 2 | 0 | none | tests |
@@ -257,7 +257,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PreprocessIntervals | gatk-rs | oracle-backed | 21 suite | 0 suite | 20/20 (100.0%) | 2 | 2010 probes (+15), 0/8 diverge | 4 | 0 | none | tests |
 | PrintBGZFBlockInformation | gatk-rs | oracle-backed | 18 suite | 8 suite | 6/6 (100.0%) | 2 | 1005 probes (+4), 0/6 diverge | 0 | 0 | none | tests |
 | PrintDistantMates | gatk-rs | oracle-backed | 75 suite | 0 suite | 19/19 (100.0%) | 2 | 2227 probes (+0), 0/9 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
-| PrintFileDiagnostics | gatk-rs | oracle-backed | 38 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 5 | 0 | none | tests |
+| PrintFileDiagnostics | gatk-rs | oracle-backed | 81 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 5 | 0 | none | tests |
 | PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 18/18 (100.0%) | 2 | 2351 probes (+1), 0/9 diverge | 5 | 1 | none | tests, held-out |
 | PrintReads | gatk-rs | oracle-backed | 36322 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 4 | 0 | none | tests |
@@ -1124,13 +1124,13 @@ A SMALL window, chr1:101-200, because every base of the interval is a row whethe
 
 ### DetermineGermlineContigPloidy
 
-Suites: `interpreter-tools`, `gcnv-frozen`.
+Suites: `interpreter-tools`, `gcnv-frozen`, `gcnv-ploidy-paths`.
 
 Inputs: `intervals.interval_list`, `p-model`, `priors.tsv`, `sample3.counts.tsv`.
 
 Held out: none.
 
-Past the interpreter: both sides run in the Broad's image, the port through the pinned image's glibc, and hand gcnvkernel GATK's own cohort or case script, under gcnv_frozen_env.sh with one pytensor compile directory between them ($environment). Four samples of make_gcnv_fixture.py (three contigs, ten intervals each) and the case-mode model under gcnv/ are made once by the reference before the rows (run_array.build_gcnv). Every numeric argument has two in-range values, the iteration, epoch and sampling counts small ones so that a row takes seconds: the parser's bounds are measured on every other tool, and a third, out-of-range value would refuse all but a row or two before the script. --mapping-error-rate keeps 0.0 for the collection's own refusal. --convergence-snr-averaging-window takes 20, not 10: Java allows any window, but gcnvkernel's ELBO convergence tracker asserts one above 10.
+Past the interpreter: both sides run in the Broad's image, the port through the pinned image's glibc, under gcnv_frozen_env.sh with one pytensor compile directory ($environment); the reference hands gcnvkernel its cohort or case script, the port runs both natively (docs/gcnv-native.md). Four samples of make_gcnv_fixture.py (three contigs, ten intervals each) and the case-mode model under gcnv/ are made once by the reference before the rows (run_array.build_gcnv). Every numeric argument has two in-range values, the iteration, epoch and sampling counts small ones so that a row takes seconds: the parser's bounds are measured on every other tool, and a third, out-of-range value would refuse all but a row or two before the script. --mapping-error-rate keeps 0.0 for the collection's own refusal. --convergence-snr-averaging-window takes 20, not 10: Java allows any window, but gcnvkernel's ELBO convergence tracker asserts one above 10.
 
 ### DiscoverVariantsFromContigAlignmentsSAMSpark
 

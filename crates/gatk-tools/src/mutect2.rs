@@ -1536,7 +1536,7 @@ fn genotype_region(
                 None,
                 scored,
                 genotyping_region.span(),
-                &|read| tags.supported_for(read).map(str::to_string),
+                &|sample, index| tags.supported_for(sample, index).map(str::to_string),
             )
             .map_err(calling)?;
     }
@@ -1960,8 +1960,13 @@ fn call_mutations(
         // `annotateReadLikelihoodsWithSupportedAlleles(trimmedCall, trimmedLikelihoods,
         // Fragment::getReads)`, for the bamout.
         if let Some(tags) = bamout.as_deref_mut() {
-            tags.add_supported_alleles_fragments(&trimmed_call, &trimmed_fragments)
-                .map_err(|e| illegal(format!("{e:?}")))?;
+            tags.add_supported_alleles(
+                &trimmed_call,
+                &trimmed_fragments,
+                |fragment| &fragment.reads,
+                &log_read_likelihoods,
+            )
+            .map_err(|e| illegal(format!("{e:?}")))?;
         }
         for allele in &vc.alleles {
             if let Some((_, indices)) = mapper.iter().find(|(a, _)| a == allele) {

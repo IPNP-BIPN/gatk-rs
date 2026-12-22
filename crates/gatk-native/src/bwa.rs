@@ -3,10 +3,9 @@
 //! `BwaMemIndex.java`, `BwaMemAligner.java` and `jnibwa.c`: `mem_opt_t` as 168 bytes the Java setters
 //! write into, NUL-terminated sequences in, and `fmt_BAMish`'s flattened alignments out.
 //!
-//! The aligner is `bwa-mem4`, the reimplementation `gatk-tools` already holds to the JNI
-//! (`bwa_aligner.rs`: 6000 paired and 6205 single-end records, every field equal). It runs as its own
-//! `mem` command does, so `mem_opt_t` becomes that command's flags; an option the command cannot
-//! express is refused with an exception, never ignored. One case is not a command at all:
+//! The aligner is bwa-mem3 through `bwa-mem3-rs`, as `gatk_tools::bwa_aligner` drives it. `mem_opt_t`
+//! becomes that crate's setters; a field it has no setter for is refused with an exception when it
+//! differs from `mem_opt_init`, never ignored. One case is not a setter at all:
 //! `setIntraCtgOptions` changes `b` without refilling the scoring matrix, and that is
 //! `gatk_tools::bwa_aligner::ContigAligner`, which reproduces it for single-end contigs.
 
@@ -14,38 +13,25 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use clap::Parser;
-use gatk_tools::bwa_aligner::{fasta_from_image, ContigAligner, ContigAlignment};
+use bwa_mem3_rs::MemOpts;
+use gatk_tools::bwa_aligner::{ContigAligner, ContigAlignment, ImageIndex};
+use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::tag::{Tag, TagValue};
 use jni::objects::{JByteBuffer, JClass, JString};
+use jni::strings::JNIString;
 use jni::sys::{jboolean, jint, jlong, jobject, jstring, JNI_FALSE, JNI_TRUE};
-use jni::JNIEnv;
+use jni::{jni_str, Env, EnvUnowned};
 
 use crate::fermi_lite::{direct_bytes, free_buffer, new_direct_buffer};
 use crate::{guard, jni_error};
-
-#[derive(Parser)]
-struct IndexCommand {
-    #[command(flatten)]
-    args: bwa_mem4::cmd_index::IndexArgs,
-}
-
-#[derive(Parser)]
-struct MemCommand {
-    #[command(flatten)]
-    args: bwa_mem4::cmd_mem::MemArgs,
-}
 
 /// `sizeof(mem_opt_t)`, which `BwaMemAligner.getExpectedOptsSize` checks.
 pub const MEM_OPT_SIZE: usize = 168;
 
 const MEM_F_PE: i32 = 0x2;
-const MEM_F_NOPAIRING: i32 = 0x4;
-const MEM_F_ALL: i32 = 0x8;
 const MEM_F_NO_MULTI: i32 = 0x10;
-const MEM_F_NO_RESCUE: i32 = 0x20;
 const MEM_F_SOFTCLIP: i32 = 0x200;
 const MEM_F_SMARTPE: i32 = 0x400;
-const MEM_F_PRIMARY5: i32 = 0x800;
 
 /// `mem_opt_t`, field for field, at the offsets `BwaMemAligner`'s setters write.
 #[derive(Debug, Clone, PartialEq)]
@@ -246,13 +232,12 @@ impl MemOptT {
         })
     }
 
-    /// The `bwa mem` flags that make the command's `mem_opt_t` this one, or why none can.
+    /// bwa-mem3's options set to this `mem_opt_t`, or why they cannot be.
     ///
-    /// Only what differs from `mem_opt_init` is passed, except that a changed `a` passes every
-    /// score: the command rescales the scores it was not given (`update_a`), the JNI does not.
-    /// `n_threads` and `chunk_size` are not passed: the batch is always the whole call, as
-    /// `mem_process_seqs` makes it, and the answer does not depend on the thread count.
-    pub fn mem_flags(&self) -> Result<Vec<String>, String> {
+    /// Each field goes through its setter, as the JNI writes it, so a changed `a` rescales nothing
+    /// (`bwa mem -A` would). `n_threads` and `chunk_size` are not passed: the batch is always the
+    /// whole call, as `mem_process_seqs` makes it, and the answer does not depend on the thread count.
+    pub fn mem_opts(&self) -> Result<MemOpts, String> {
         let d = MemOptT::default();
         let refuse = |name: &str| {
             Err(format!(
@@ -262,140 +247,82 @@ impl MemOptT {
         if self.mat != fill_scmat(self.a, self.b) {
             return refuse("scoring matrix (not the one a and b fill)");
         }
-        if self.xa_drop_ratio != d.xa_drop_ratio {
-            return refuse("XA_drop_ratio");
-        }
-        if self.mask_level_redun != d.mask_level_redun {
-            return refuse("mask_level_redun");
-        }
-        if self.max_ins != d.max_ins {
-            return refuse("max_ins");
-        }
-        if self.mapq_coef_len != d.mapq_coef_len || self.mapq_coef_fac != d.mapq_coef_fac {
-            // `-Q` sets both, the second as `(int)log` of the first.
-            let fac = (self.mapq_coef_len as f64).ln() as i32;
-            if self.mapq_coef_len.fract() != 0.0 || fac != self.mapq_coef_fac {
-                return refuse("mapQ_coef_len/mapQ_coef_fac");
+        // The fields bwa-mem3-rs 0.6.3 has no setter for.
+        for (differs, name) in [
+            (self.zdrop != d.zdrop, "zdrop"),
+            (self.max_mem_intv != d.max_mem_intv, "max_mem_intv"),
+            (
+                self.min_chain_weight != d.min_chain_weight,
+                "min_chain_weight",
+            ),
+            (self.split_factor != d.split_factor, "split_factor"),
+            (self.split_width != d.split_width, "split_width"),
+            (self.max_chain_gap != d.max_chain_gap, "max_chain_gap"),
+            (self.mask_level != d.mask_level, "mask_level"),
+            (self.drop_ratio != d.drop_ratio, "drop_ratio"),
+            (
+                self.mask_level_redun != d.mask_level_redun,
+                "mask_level_redun",
+            ),
+            (self.mapq_coef_len != d.mapq_coef_len, "mapQ_coef_len"),
+            (self.mapq_coef_fac != d.mapq_coef_fac, "mapQ_coef_fac"),
+            (self.max_ins != d.max_ins, "max_ins"),
+            (self.max_matesw != d.max_matesw, "max_matesw"),
+            // `-N`; bwa-mem3's `set_max_extend_chains` is its own lever, not this one.
+            (
+                self.max_chain_extend != d.max_chain_extend,
+                "max_chain_extend",
+            ),
+        ] {
+            if differs {
+                return refuse(name);
             }
         }
-        let known = MEM_F_PE
-            | MEM_F_NOPAIRING
-            | MEM_F_ALL
-            | MEM_F_NO_MULTI
-            | MEM_F_NO_RESCUE
-            | MEM_F_SOFTCLIP
-            | MEM_F_SMARTPE
-            | MEM_F_PRIMARY5;
+        let known = MEM_F_PE | MEM_F_SMARTPE | MEM_F_NO_MULTI | MEM_F_SOFTCLIP;
         if self.flag & !known != 0 {
             return refuse(&format!("flag {:#x}", self.flag & !known));
         }
-        let mut out: Vec<String> = Vec::new();
-        let mut pass = |differs: bool, flag: &str, value: String| {
-            if differs {
-                out.push(flag.to_string());
-                out.push(value);
-            }
-        };
-        let all = self.a != d.a;
-        pass(all, "-A", self.a.to_string());
-        pass(all || self.b != d.b, "-B", self.b.to_string());
-        pass(
-            all || self.o_del != d.o_del || self.o_ins != d.o_ins,
-            "-O",
-            format!("{},{}", self.o_del, self.o_ins),
-        );
-        pass(
-            all || self.e_del != d.e_del || self.e_ins != d.e_ins,
-            "-E",
-            format!("{},{}", self.e_del, self.e_ins),
-        );
-        pass(
-            all || self.pen_clip5 != d.pen_clip5 || self.pen_clip3 != d.pen_clip3,
-            "-L",
-            format!("{},{}", self.pen_clip5, self.pen_clip3),
-        );
-        pass(
-            all || self.pen_unpaired != d.pen_unpaired,
-            "-U",
-            self.pen_unpaired.to_string(),
-        );
-        pass(all || self.t != d.t, "-T", self.t.to_string());
-        pass(all || self.zdrop != d.zdrop, "-d", self.zdrop.to_string());
-        pass(self.w != d.w, "-w", self.w.to_string());
-        pass(
-            self.max_mem_intv != d.max_mem_intv,
-            "-y",
-            self.max_mem_intv.to_string(),
-        );
-        pass(
-            self.min_seed_len != d.min_seed_len,
-            "-k",
-            self.min_seed_len.to_string(),
-        );
-        pass(
-            self.min_chain_weight != d.min_chain_weight,
-            "-W",
-            self.min_chain_weight.to_string(),
-        );
-        pass(
-            self.max_chain_extend != d.max_chain_extend,
-            "-N",
-            self.max_chain_extend.to_string(),
-        );
-        pass(
-            self.split_factor != d.split_factor,
-            "-r",
-            self.split_factor.to_string(),
-        );
-        pass(
-            self.split_width != d.split_width,
-            "-s",
-            self.split_width.to_string(),
-        );
-        pass(self.max_occ != d.max_occ, "-c", self.max_occ.to_string());
-        pass(
-            self.max_chain_gap != d.max_chain_gap,
-            "-G",
-            self.max_chain_gap.to_string(),
-        );
-        pass(
-            self.mask_level != d.mask_level,
-            "-X",
-            self.mask_level.to_string(),
-        );
-        pass(
-            self.drop_ratio != d.drop_ratio,
-            "-D",
-            self.drop_ratio.to_string(),
-        );
-        pass(
-            self.mapq_coef_len != d.mapq_coef_len,
-            "-Q",
-            (self.mapq_coef_len as i32).to_string(),
-        );
-        pass(
-            self.max_matesw != d.max_matesw,
-            "-m",
-            self.max_matesw.to_string(),
-        );
-        pass(
-            self.max_xa_hits != d.max_xa_hits || self.max_xa_hits_alt != d.max_xa_hits_alt,
-            "-h",
-            format!("{},{}", self.max_xa_hits, self.max_xa_hits_alt),
-        );
-        for (bit, flag) in [
-            (MEM_F_NOPAIRING, "-P"),
-            (MEM_F_ALL, "-a"),
-            (MEM_F_NO_MULTI, "-M"),
-            (MEM_F_NO_RESCUE, "-S"),
-            (MEM_F_SOFTCLIP, "-Y"),
-            (MEM_F_PRIMARY5, "-5"),
-        ] {
-            if self.flag & bit != 0 {
-                out.push(flag.to_string());
-            }
+        let mut o = MemOpts::new().map_err(|e| e.to_string())?;
+        // Only what differs from `mem_opt_init` is set, so every default stays bwa-mem3's own.
+        if self.a != d.a {
+            o.set_match_score(self.a);
         }
-        Ok(out)
+        if self.b != d.b {
+            o.set_mismatch_penalty(self.b);
+        }
+        if (self.o_del, self.o_ins) != (d.o_del, d.o_ins) {
+            o.set_gap_open(self.o_del, self.o_ins);
+        }
+        if (self.e_del, self.e_ins) != (d.e_del, d.e_ins) {
+            o.set_gap_extend(self.e_del, self.e_ins);
+        }
+        if (self.pen_clip5, self.pen_clip3) != (d.pen_clip5, d.pen_clip3) {
+            o.set_clip_penalty(self.pen_clip5, self.pen_clip3);
+        }
+        if self.pen_unpaired != d.pen_unpaired {
+            o.set_unpaired_penalty(self.pen_unpaired);
+        }
+        if self.t != d.t {
+            o.set_minimum_score(self.t);
+        }
+        if self.w != d.w {
+            o.set_band_width(self.w);
+        }
+        if self.min_seed_len != d.min_seed_len {
+            o.set_min_seed_len(self.min_seed_len);
+        }
+        if self.max_occ != d.max_occ {
+            o.set_max_occurrences(self.max_occ);
+        }
+        if (self.max_xa_hits, self.max_xa_hits_alt) != (d.max_xa_hits, d.max_xa_hits_alt) {
+            o.set_xa_max_hits(self.max_xa_hits, self.max_xa_hits_alt);
+        }
+        if self.xa_drop_ratio != d.xa_drop_ratio {
+            o.set_xa_drop_ratio(self.xa_drop_ratio);
+        }
+        o.set_mark_split_secondary(self.flag & MEM_F_NO_MULTI != 0)
+            .set_soft_clip_supplementary(self.flag & MEM_F_SOFTCLIP != 0);
+        Ok(o)
     }
 
     /// Whether this is `mem_opt_init` after `setIntraCtgOptions` and any `setZDropOption`, the one
@@ -412,37 +339,25 @@ impl MemOptT {
     }
 }
 
-/// An opened image: the FASTA it holds, indexed by `bwa-mem4` in a directory of its own.
-///
-/// shortcut: every JVM that opens an image re-indexes its reference from the FASTA, minutes for a
-/// small genome and about an hour for a human one; reading the image's BWT and suffix array in
-/// place (what `bwa_mem2idx` does) is the upgrade before any production-sized run.
+/// An opened image: the reference it holds, indexed for bwa-mem3 ([`ImageIndex`]).
 pub struct Index {
     image: PathBuf,
     names: Vec<String>,
-    fasta: PathBuf,
-    _directory: tempfile::TempDir,
+    index: ImageIndex,
     contig_aligners: Mutex<HashMap<i32, Arc<ContigAligner>>>,
 }
 
 impl Index {
     pub fn open(image: &Path) -> Result<Index, String> {
         let bytes = std::fs::read(image).map_err(|e| format!("{}: {e}", image.display()))?;
-        let fasta_bytes = fasta_from_image(&bytes)?;
-        drop(bytes);
-        let names = String::from_utf8_lossy(&fasta_bytes)
-            .lines()
-            .filter_map(|line| line.strip_prefix('>').map(str::to_string))
+        let index = ImageIndex::from_image(&bytes)?;
+        let names = (0..index.index.n_contigs())
+            .map(|i| index.index.contig_name(i).to_string())
             .collect();
-        let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let fasta = directory.path().join("reference.fa");
-        std::fs::write(&fasta, fasta_bytes).map_err(|e| e.to_string())?;
-        run_index(&fasta, None)?;
         Ok(Index {
             image: image.to_path_buf(),
             names,
-            fasta,
-            _directory: directory,
+            index,
             contig_aligners: Mutex::new(HashMap::new()),
         })
     }
@@ -464,31 +379,20 @@ impl Index {
             }
             return Ok(out);
         }
-        let flags = options.mem_flags()?;
+        let mut opts = options.mem_opts()?;
         let paired = options.flag & (MEM_F_PE | MEM_F_SMARTPE) != 0;
-        if paired && !sequences.len().is_multiple_of(2) {
-            return Err("paired alignment of an odd number of sequences".into());
-        }
-        let sam = self.run_mem(sequences, paired, &flags)?;
-        let mut lines: Vec<Vec<Vec<&str>>> = vec![Vec::new(); sequences.len()];
-        for line in sam.lines().filter(|line| !line.starts_with('@')) {
-            let fields: Vec<&str> = line.split('\t').collect();
-            let flag: i32 = field(&fields, 1)?;
-            let number: usize = field(&fields, 0)?;
-            let read = if paired && flag & 0x80 != 0 {
-                number + 1
-            } else {
-                number
-            };
-            lines
-                .get_mut(read)
-                .ok_or_else(|| format!("BWA answered for read {read} of {}", sequences.len()))?
-                .push(fields);
-        }
-        for read in &lines {
+        let sequences: Vec<&[u8]> = sequences.iter().map(Vec::as_slice).collect();
+        let reads = gatk_tools::bwa_aligner::align_sequences(
+            &self.index.index,
+            &mut opts,
+            &sequences,
+            paired,
+            1,
+        )?;
+        for read in &reads {
             put(&mut out, read.len() as i32);
-            for (which, fields) in read.iter().enumerate() {
-                self.sam_line(&mut out, fields, which)?;
+            for (which, record) in read.iter().enumerate() {
+                record_line(&mut out, record, which)?;
             }
         }
         Ok(out)
@@ -507,120 +411,59 @@ impl Index {
         cache.insert(zdrop, aligner.clone());
         Ok(aligner)
     }
-
-    fn run_mem(
-        &self,
-        sequences: &[Vec<u8>],
-        paired: bool,
-        flags: &[String],
-    ) -> Result<String, String> {
-        use std::io::Write;
-        let io = |e: std::io::Error| e.to_string();
-        let directory = tempfile::tempdir().map_err(io)?;
-        let fastq = directory.path().join("reads.fq");
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&fastq).map_err(io)?);
-        for (index, bases) in sequences.iter().enumerate() {
-            // BWA reads no quality; a pair shares its first read's number, as `-p` wants.
-            let name = if paired { index / 2 * 2 } else { index };
-            writeln!(out, "@{name}").map_err(io)?;
-            out.write_all(bases).map_err(io)?;
-            writeln!(out, "\n+").map_err(io)?;
-            out.write_all(&vec![b'I'; bases.len()]).map_err(io)?;
-            out.write_all(b"\n").map_err(io)?;
-        }
-        out.flush().map_err(io)?;
-        drop(out);
-        let sam = directory.path().join("out.sam");
-        let mut argv: Vec<String> = ["mem", "-v", "0", "-t", "1", "-K", "1000000000000", "-o"]
-            .map(String::from)
-            .to_vec();
-        argv.push(sam.to_string_lossy().into_owned());
-        if paired {
-            argv.push("-p".into());
-        }
-        argv.extend(flags.iter().cloned());
-        argv.push(self.fasta.to_string_lossy().into_owned());
-        argv.push(fastq.to_string_lossy().into_owned());
-        let mem = MemCommand::try_parse_from(&argv).map_err(|e| e.to_string())?;
-        bwa_mem4::cmd_mem::run(mem.args, &argv).map_err(|e| e.to_string())?;
-        std::fs::read_to_string(&sam).map_err(io)
-    }
-
-    fn contig(&self, name: &str) -> Result<i32, String> {
-        self.names
-            .iter()
-            .position(|n| n == name)
-            .map(|i| i as i32)
-            .ok_or_else(|| format!("BWA named a contig the image does not hold: {name}"))
-    }
-
-    /// One SAM line as `fmt_BAMish` writes the `mem_aln_t` behind it. `which` is the line's place
-    /// among its read's: past the first, `mem_aln2sam` turned soft clips into hard ones for the
-    /// text only, and the JNI hands over the soft ones.
-    fn sam_line(&self, out: &mut Vec<u8>, fields: &[&str], which: usize) -> Result<(), String> {
-        let flag: i32 = field(fields, 1)?;
-        let mapq: i32 = field(fields, 4)?;
-        put(out, (flag << 16) | (mapq & 0xff));
-        let tag = |name: &str| {
-            fields[11.min(fields.len())..]
-                .iter()
-                .find_map(|t| t.strip_prefix(name))
-        };
-        let int_tag = |name: &str, missing: i32| -> Result<i32, String> {
-            tag(name).map_or(Ok(missing), |v| {
-                v.parse().map_err(|_| format!("bad tag {name}{v}"))
-            })
-        };
-        let rid = if flag & 0x4 == 0 || fields.get(2).is_some_and(|r| *r != "*") {
-            self.contig(fields.get(2).copied().unwrap_or("*")).ok()
-        } else {
-            None
-        };
-        if flag & 0x4 == 0 {
-            let rid = rid.ok_or("a mapped line without a contig")?;
-            let pos: i32 = field(fields, 3)?;
-            put(out, rid);
-            put(out, pos - 1);
-            put(out, int_tag("NM:i:", 0)?);
-            put(out, int_tag("AS:i:", 0)?);
-            put(out, int_tag("XS:i:", -1)?);
-            let ops = cigar_ops(fields.get(5).copied().unwrap_or("*"), which > 0)?;
-            put(out, ops.len() as i32);
-            for op in ops {
-                put(out, op);
-            }
-            put_text(out, tag("MD:Z:").unwrap_or(""));
-            put_text(out, tag("XA:Z:").unwrap_or(""));
-        }
-        if flag & 0x9 == 1 {
-            let next = fields.get(6).copied().unwrap_or("*");
-            let mate = if next == "=" {
-                rid.ok_or("'=' with no contig")?
-            } else {
-                self.contig(next)?
-            };
-            let mate_pos: i32 = field(fields, 7)?;
-            put(out, mate);
-            put(out, mate_pos - 1);
-            let tlen: i32 = field(fields, 8)?;
-            put(
-                out,
-                if flag & 0x4 != 0 || rid != Some(mate) {
-                    0
-                } else {
-                    tlen
-                },
-            );
-        }
-        Ok(())
-    }
 }
 
-fn field<T: std::str::FromStr>(fields: &[&str], at: usize) -> Result<T, String> {
-    fields
-        .get(at)
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| format!("bad SAM field {at} in {}", fields.join("\t")))
+/// One record as `fmt_BAMish` writes the `mem_aln_t` behind it, its contigs numbered as the image
+/// numbers them. `which` is the record's place among its read's: past the first, `mem_aln2sam`
+/// turned soft clips into hard ones for the output only, and the JNI hands over the soft ones.
+fn record_line(out: &mut Vec<u8>, record: &BamRecord, which: usize) -> Result<(), String> {
+    let flag = i32::from(record.flags);
+    put(
+        out,
+        (flag << 16) | (i32::from(record.mapping_quality) & 0xff),
+    );
+    let tag = |name: &[u8; 2]| record.tags.get(Tag::new(name));
+    let int_tag = |name: &[u8; 2], missing: i32| match tag(name) {
+        Some(TagValue::Int(value)) => Ok(*value as i32),
+        None => Ok(missing),
+        Some(other) => Err(format!("bad tag {other:?}")),
+    };
+    let text_tag = |name: &[u8; 2]| match tag(name) {
+        Some(TagValue::Str(value)) => value.clone(),
+        _ => String::new(),
+    };
+    let rid = record.reference_index;
+    if flag & 0x4 == 0 {
+        if rid < 0 {
+            return Err("a mapped line without a contig".into());
+        }
+        put(out, rid);
+        put(out, record.alignment_start - 1);
+        put(out, int_tag(b"NM", 0)?);
+        put(out, int_tag(b"AS", 0)?);
+        put(out, int_tag(b"XS", -1)?);
+        let ops = cigar_ops(&record.cigar.to_text(), which > 0)?;
+        put(out, ops.len() as i32);
+        for op in ops {
+            put(out, op);
+        }
+        put_text(out, &text_tag(b"MD"));
+        put_text(out, &text_tag(b"XA"));
+    }
+    if flag & 0x9 == 1 {
+        let mate = record.mate_reference_index;
+        put(out, mate);
+        put(out, record.mate_alignment_start - 1);
+        put(
+            out,
+            if flag & 0x4 != 0 || rid != mate {
+                0
+            } else {
+                record.inferred_insert_size
+            },
+        );
+    }
+    Ok(())
 }
 
 fn put(out: &mut Vec<u8>, value: i32) {
@@ -691,14 +534,9 @@ fn contig_line(out: &mut Vec<u8>, line: &ContigAlignment) -> Result<(), String> 
     Ok(())
 }
 
-fn run_index(fasta: &Path, prefix: Option<&str>) -> Result<(), String> {
-    let mut argv = vec!["index".to_string()];
-    if let Some(prefix) = prefix {
-        argv.extend(["-p".to_string(), prefix.to_string()]);
-    }
-    argv.push(fasta.to_string_lossy().into_owned());
-    let index = IndexCommand::try_parse_from(&argv).map_err(|e| e.to_string())?;
-    bwa_mem4::cmd_index::run(index.args).map_err(|e| e.to_string())
+/// bwa-mem3 builds no index: `bwa-mem4-index` writes the `bwa-mem2 index` files bwa-mem3 loads.
+fn run_index(fasta: &Path, prefix: &str) -> Result<(), String> {
+    bwa_index::build_index_with_prefix(fasta, Path::new(prefix)).map_err(|e| e.to_string())
 }
 
 /// The sequences `alignSeqs` wrote: a count, then each NUL-terminated.
@@ -728,15 +566,15 @@ fn indexed_prefixes() -> &'static Mutex<HashMap<String, PathBuf>> {
     PREFIXES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn string(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
-    Ok(env.get_string(s).map_err(jni_error)?.into())
+fn string(env: &mut Env<'_>, s: &JString<'_>) -> Result<String, String> {
+    s.try_to_string(env).map_err(jni_error)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createReferenceIndex<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     reference: JString<'local>,
     prefix: JString<'local>,
@@ -748,14 +586,14 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
         let algorithm = string(env, &algorithm)?;
         if !["auto", "is", "rb2"].contains(&algorithm.as_str()) {
             env.throw_new(
-                "java/lang/IllegalArgumentException",
-                format!("wrong algorithm name '{algorithm}'"),
+                jni_str!("java/lang/IllegalArgumentException"),
+                JNIString::from(format!("wrong algorithm name '{algorithm}'")),
             )
             .map_err(jni_error)?;
             return Ok(JNI_FALSE);
         }
         // The algorithm changes how the suffix array is built, never what it is.
-        run_index(Path::new(&reference), Some(&prefix))?;
+        run_index(Path::new(&reference), &prefix)?;
         indexed_prefixes()
             .lock()
             .map_err(|_| "poisoned lock")?
@@ -768,7 +606,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createIndexImageFile<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     prefix: JString<'local>,
     image: JString<'local>,
@@ -797,7 +635,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_openIndex<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     image: JString<'local>,
 ) -> jlong {
@@ -811,7 +649,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_destroyIndex<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     address: jlong,
 ) -> jint {
@@ -828,7 +666,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createDefaultOptions<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jobject {
     guard(&mut env, std::ptr::null_mut(), |env| {
@@ -840,7 +678,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_getRefContigNames<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     address: jlong,
 ) -> jobject {
@@ -864,7 +702,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createAlignments<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     sequences_buffer: JByteBuffer<'local>,
     address: jlong,
@@ -887,7 +725,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_destroyByteBuffer<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     buffer: JByteBuffer<'local>,
 ) {
@@ -903,12 +741,12 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_getVersion<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
     guard(&mut env, std::ptr::null_mut(), |env| {
         Ok(env
-            .new_string("bwa-mem4 41b46129 (gatk-native)")
+            .new_string("bwa-mem3 0.6.3 (gatk-native)")
             .map_err(jni_error)?
             .into_raw())
     })
@@ -922,7 +760,10 @@ mod tests {
     fn the_default_options_survive_their_bytes_and_need_no_flag() {
         let d = MemOptT::default();
         assert_eq!(MemOptT::from_bytes(&d.to_bytes()).unwrap(), d);
-        assert!(d.mem_flags().unwrap().is_empty());
+        assert_eq!(
+            d.mem_opts().unwrap().scoring_matrix(),
+            MemOpts::new().unwrap().scoring_matrix()
+        );
     }
 
     #[test]
@@ -935,21 +776,90 @@ mod tests {
             ..MemOptT::default()
         };
         assert!(o.is_intra_contig());
-        assert!(o.mem_flags().is_err());
+        assert!(o.mem_opts().is_err());
     }
 
     #[test]
-    fn a_changed_match_score_passes_every_score() {
+    fn a_changed_match_score_rescales_nothing() {
         let o = MemOptT {
             a: 2,
             mat: fill_scmat(2, 4),
             ..MemOptT::default()
         };
-        let flags = o.mem_flags().unwrap().join(" ");
-        assert!(
-            flags.contains("-A 2") && flags.contains("-B 4") && flags.contains("-T 30"),
-            "{flags}"
+        let opts = o.mem_opts().unwrap();
+        assert_eq!(
+            (
+                opts.match_score(),
+                opts.mismatch_penalty(),
+                opts.minimum_score()
+            ),
+            (2, 4, 30)
         );
+        assert_eq!(opts.scoring_matrix(), fill_scmat(2, 4));
+    }
+
+    #[test]
+    fn an_option_without_a_setter_is_refused() {
+        let o = MemOptT {
+            drop_ratio: 0.2,
+            ..MemOptT::default()
+        };
+        assert!(o.mem_opts().err().is_some_and(|e| e.contains("drop_ratio")));
+    }
+
+    /// `createAlignments` end to end: an image, a pair drawn from its reference, and the pair found
+    /// where it was drawn, as `fmt_BAMish` writes it.
+    #[test]
+    fn a_pair_from_the_reference_aligns_where_it_came_from() {
+        let mut state: u64 = 42;
+        let reference: Vec<u8> = (0..20_000)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                b"ACGT"[(state >> 33) as usize % 4]
+            })
+            .collect();
+        let mut fasta = b">chrT\n".to_vec();
+        fasta.extend_from_slice(&reference);
+        fasta.push(b'\n');
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("ref.img");
+        std::fs::write(
+            &image,
+            gatk_tools::bwa_index_image::build_image(&fasta).unwrap(),
+        )
+        .unwrap();
+        let index = Index::open(&image).unwrap();
+        assert_eq!(index.names(), ["chrT"]);
+        let first = reference[1000..1100].to_vec();
+        let second: Vec<u8> = reference[1300..1400]
+            .iter()
+            .rev()
+            .map(|&base| match base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            })
+            .collect();
+        let options = MemOptT {
+            flag: MEM_F_PE,
+            ..MemOptT::default()
+        };
+        let out = index.alignments(&options, &[first, second]).unwrap();
+        let ints: Vec<i32> = out
+            .chunks(4)
+            .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
+            .collect();
+        // One line for the first read: its flag and MAPQ, contig, start, NM and AS.
+        assert_eq!(ints[0], 1);
+        let flag = ints[1] >> 16;
+        // Not 0x2: one pair is too few for an insert-size model, in bwa 0.7 as here.
+        assert_eq!(
+            flag & (0x1 | 0x10 | 0x20 | 0x40),
+            0x1 | 0x20 | 0x40,
+            "flag {flag:#x}"
+        );
+        assert_eq!(&ints[2..6], &[0, 1000, 0, 100]);
     }
 
     #[test]

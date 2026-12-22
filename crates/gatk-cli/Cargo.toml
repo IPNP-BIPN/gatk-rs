@@ -28,6 +28,8 @@ gatk-tools = { path = "../gatk-tools" }
 # PathSeqBuildReferenceTaxonomy reads its catalogs through `GZIPInputStream` and its taxonomy
 # dump as a tar.gz, neither of which is BGZF.
 flate2 = "1"
+# Every archive a tool reads (data sources, F1R2 counts, orientation priors, a taxonomy dump).
+tar = { version = "0.4.47", default-features = false }
 htsjdk-bam.workspace = true
 # The file plumbing under a runner: a block-compressed input is decompressed before the port's own
 # function is handed its text.

@@ -218,7 +218,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `CreateSomaticPanelOfNormals` | variant-transform | oracle-backed | brent-optimizer, create-somatic-panel-of-normals | 2 | t=2, 21/21 rows (100%) | 0.003 / 0.072 |
 | `DenoiseReadCounts` | cnv-segmentation | oracle-backed | denoise-read-counts | 1 | t=2, 20/20 rows (100%) | 0.002 / 0.054 |
 | `DepthOfCoverage` | locus-walker | oracle-backed | depth-of-coverage | 1 | t=2, 20/20 rows (100%) | 0.003 / 0.067 |
-| `DetermineGermlineContigPloidy` | cnv-segmentation | oracle-backed | gcnv-frozen, interpreter-tools | 2 | t=2, 18/18 rows (100%) | not measured |
+| `DetermineGermlineContigPloidy` | cnv-segmentation | oracle-backed | gcnv-frozen, gcnv-ploidy-paths, interpreter-tools | 3 | t=2, 18/18 rows (100%) | not measured |
 | `DiscoverVariantsFromContigAlignmentsSAMSpark` | sv-caller | oracle-backed | spark-walkers | 1 | t=2, 19/19 rows (100%) | not measured |
 | `DownsampleByDuplicateSet` | unclassified | oracle-backed | downsample-by-duplicate-set, port-limitations | 2 | t=2, 28/28 rows (100%) | 0.003 / 0.041 |
 | `DumpTabixIndex` | reporting-walker | oracle-backed | dump-tabix-index | 1 | t=2, 7/7 rows (100%) | 0.002 / 0.064 |

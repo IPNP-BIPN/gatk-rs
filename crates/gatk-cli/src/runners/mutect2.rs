@@ -496,25 +496,19 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             .map(Some)
             .map_err(|e| Thrown::non_user(PORT_FAILURE, e))
     };
-    // With an index each shard is queried, and a read the filters or the clipper refuse refuses
-    // when the traversal reaches it. The clipper can move a read's start past the next one's, and
+    // Each shard is queried, and a read the filters or the clipper refuse refuses when the
+    // traversal reaches it. The clipper can move a read's start past the next one's, and
     // a window needs the reads in order: with it the order is checked, and a shard it breaks is
     // walked again whole (`mutect2::call_variants`).
     let refused = std::cell::RefCell::new(None);
-    let (reads, queried) = super::assembly_region_reads(&source, &prepare)?;
-    let walker_reads = if queried {
-        let mut walker_reads = super::queried_reads(
-            &source,
-            &header,
-            &prepare,
-            &refused,
-            Some(gatk_engine::assembly_region_walker::WINDOW),
-        );
-        walker_reads.strict_order = clip_itr;
-        walker_reads
-    } else {
-        gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
-    };
+    let mut walker_reads = super::queried_reads(
+        &source,
+        &header,
+        &prepare,
+        &refused,
+        Some(gatk_engine::assembly_region_walker::WINDOW),
+    );
+    walker_reads.strict_order = clip_itr;
 
     let region = AssemblyRegionArgs {
         min_assembly_region_size: number_or(parser, "min-assembly-region-size", 50),

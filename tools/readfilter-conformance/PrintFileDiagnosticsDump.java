@@ -5,7 +5,7 @@
  * BAI branch is the one with a format of its own: `TextualBAMIndexWriter`, which no other tool
  * reaches.
  *
- * Twelve behaviours this is built to catch.
+ * Thirteen behaviours this is built to catch.
  *
  *   - THE ANALYZER IS CHOSEN BY THE EXTENSION and nothing else, and anything unrecognised is a
  *     RuntimeException naming the raw argument rather than the resolved path;
@@ -28,7 +28,9 @@
  *     data series and per tag, in the order each was first met;
  *   - `--count-limit` COUNTS CONTAINERS, the end-of-file one included, and the totals are those of
  *     the containers printed;
- *   - AND A CRAM CUT SHORT LEAVES THE REPORT OF THE CONTAINERS BEFORE THE CUT, with no totals.
+ *   - A CRAM CUT SHORT LEAVES THE REPORT OF THE CONTAINERS BEFORE THE CUT, with no totals;
+ *   - AND A CONTAINER IS CHECKED AS IT IS READ, so a block given twice, a reference index below -2 or
+ *     a compressed header is refused though the report would show none of its content.
  *
  * Output:
  *
@@ -46,15 +48,29 @@ import htsjdk.samtools.SAMFileWriterFactory;
 import htsjdk.samtools.SAMRecord;
 import htsjdk.samtools.SAMSequenceDictionary;
 import htsjdk.samtools.SAMSequenceRecord;
+import htsjdk.samtools.cram.build.CramIO;
+import htsjdk.samtools.cram.common.CRAMVersion;
+import htsjdk.samtools.cram.compression.GZIPExternalCompressor;
+import htsjdk.samtools.cram.io.CramInt;
+import htsjdk.samtools.cram.io.ITF8;
+import htsjdk.samtools.cram.structure.AlignmentContext;
+import htsjdk.samtools.cram.structure.Container;
+import htsjdk.samtools.cram.structure.ContainerHeader;
+import htsjdk.samtools.cram.structure.block.Block;
+import htsjdk.samtools.cram.structure.block.BlockContentType;
 import htsjdk.samtools.util.BlockCompressedOutputStream;
 import htsjdk.samtools.util.zip.DeflaterFactory;
 import org.broadinstitute.hellbender.tools.PrintFileDiagnostics;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.zip.CRC32;
 
 public class PrintFileDiagnosticsDump {
 
@@ -114,6 +130,107 @@ public class PrintFileDiagnosticsDump {
         Files.writeString(text, "not a cram\n", StandardCharsets.UTF_8);
         run(dir, "cram-text", text);
         run(dir, "cram-absent", dir.resolve("absent.cram"));
+
+        // Containers no writer makes. The last is one an end-of-file container only looks like.
+        for (final String what : List.of("container-context", "slice-context", "core-twice",
+                "external-twice", "embedded-absent", "tag-type", "tag-cut", "encodings-gzipped",
+                "slice-gzipped", "core-id", "eof-start")) {
+            final Path made = dir.resolve(what + ".cram");
+            Files.write(made, malformed(bytes, what));
+            System.out.printf("fixture\t%s\t%s%n", what, RecordTransformDump.base64(made));
+            run(dir, what, made);
+        }
+    }
+
+    /** `cram` down to the first slice of its first container, with one thing changed. */
+    static byte[] malformed(final byte[] cram, final String what) throws Exception {
+        final ByteArrayInputStream in = new ByteArrayInputStream(cram);
+        final CRAMVersion version = CramIO.readCramHeader(in).getCRAMVersion();
+        Container.readSAMFileHeaderContainer(version, in, "");
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(cram, 0, cram.length - in.available());
+
+        ContainerHeader header = new ContainerHeader(version, in);
+        final byte[] encodings = Block.read(version, in).getRawContent();
+        byte[] slice = Block.read(version, in).getRawContent();
+        final List<Block> data = new ArrayList<>();
+        for (Block block = Block.read(version, in); block.getContentType() != BlockContentType.MAPPED_SLICE;
+                block = Block.read(version, in)) {
+            data.add(block);
+        }
+        final byte[] core = data.get(0).getCompressedContent();
+        // The slice header ends with the embedded reference's id, -1 in five bytes, and the MD5.
+        final int embedded = slice.length - 16 - 5;
+        AlignmentContext context = header.getAlignmentContext();
+        int records = header.getNumberOfRecords();
+        switch (what) {
+            case "container-context" -> context = AlignmentContext.UNMAPPED_UNPLACED_CONTEXT;
+            // The slice is on the first reference, one byte.
+            case "slice-context" -> slice = joined(ITF8.writeUnsignedITF8(-3), from(slice, 1));
+            case "core-twice" -> data.set(data.size() - 1, data.get(0));
+            case "external-twice" -> data.set(2, data.get(1));
+            case "embedded-absent" -> slice = joined(Arrays.copyOf(slice, embedded),
+                    joined(ITF8.writeUnsignedITF8(99), from(slice, slice.length - 16)));
+            case "tag-type" -> slice = joined(slice, new byte[] {'X', 'Y', 'Q', 0});
+            case "tag-cut" -> slice = joined(slice, new byte[] {'X', 'Y', 'i', 0});
+            case "eof-start" -> {
+                context = new AlignmentContext(context.getReferenceContext(), CramIO.EOF_ALIGNMENT_START, 0);
+                records = 0;
+            }
+            default -> { }
+        }
+
+        final ByteArrayOutputStream blocks = new ByteArrayOutputStream();
+        block(blocks, what.equals("encodings-gzipped"), BlockContentType.COMPRESSION_HEADER, 0, encodings);
+        final int landmark = blocks.size();
+        block(blocks, what.equals("slice-gzipped"), BlockContentType.MAPPED_SLICE, 0, slice);
+        block(blocks, false, BlockContentType.CORE, what.equals("core-id") ? 7 : 0, core);
+        for (final Block block : data.subList(1, data.size())) {
+            block.write(version, blocks);
+        }
+        header = new ContainerHeader(context, 2 + data.size(), records, 0, 0);
+        header.setLandmarks(List.of(landmark));
+        header.setContainerBlocksByteSize(blocks.size());
+        final byte[] head;
+        try (final ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+            header.write(version, bytes);
+            head = bytes.toByteArray();
+        }
+        if (what.equals("container-context")) {
+            // After the size, -1 in five bytes: its last one becomes -3's.
+            head[4 + 4] = (byte) 0xfd;
+        }
+        out.write(head);
+        blocks.writeTo(out);
+        CramIO.writeCramEOF(version, out);
+        return out.toByteArray();
+    }
+
+    /** A block as `Block.write` lays it out, which cannot be asked for a compressed header or a core block's id. */
+    static void block(final ByteArrayOutputStream out, final boolean gzipped, final BlockContentType type,
+                      final int id, final byte[] content) throws Exception {
+        final byte[] stored = gzipped ? new GZIPExternalCompressor().compress(content, null) : content;
+        final ByteArrayOutputStream block = new ByteArrayOutputStream();
+        block.write(gzipped ? 1 : 0);
+        block.write(type.getContentTypeId());
+        ITF8.writeUnsignedITF8(id, block);
+        ITF8.writeUnsignedITF8(stored.length, block);
+        ITF8.writeUnsignedITF8(content.length, block);
+        block.write(stored);
+        final CRC32 checksum = new CRC32();
+        checksum.update(block.toByteArray());
+        CramInt.writeInt32((int) checksum.getValue(), block);
+        block.writeTo(out);
+    }
+
+    static byte[] from(final byte[] bytes, final int start) {
+        return Arrays.copyOfRange(bytes, start, bytes.length);
+    }
+
+    static byte[] joined(final byte[] first, final byte[] second) {
+        final byte[] both = Arrays.copyOf(first, first.length + second.length);
+        System.arraycopy(second, 0, both, first.length, second.length);
+        return both;
     }
 
     static void buildCram(final Path dir, final Path file) throws Exception {

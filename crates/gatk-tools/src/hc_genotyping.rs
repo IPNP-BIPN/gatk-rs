@@ -524,8 +524,13 @@ pub fn assign_genotype_likelihoods_full(
                 if call.alleles.len() != for_tags.number_of_alleles() {
                     for_tags.update_non_ref_allele_likelihoods(&call.alleles);
                 }
-                tags.add_supported_alleles(&call, &for_tags)
-                    .map_err(|e| refused(format!("{e:?}")))?;
+                tags.add_supported_alleles(
+                    &call,
+                    &for_tags,
+                    std::slice::from_ref,
+                    read_likelihoods,
+                )
+                .map_err(|e| refused(format!("{e:?}")))?;
             }
             // `makeAnnotatedCall`: the annotations read the matrix the call was genotyped with,
             // over a reference context whose window is the padded reference.
@@ -659,22 +664,26 @@ pub fn assign_genotype_likelihoods_full(
 }
 
 /// What a bamout needs of genotyping: the haplotypes called, in the order the reference's
-/// `HashSet` was filled, and the `XA` tag each read collects, by read.
+/// `HashSet` was filled, and the text each read's `XA` tag gains.
 #[derive(Debug, Clone, Default)]
 pub struct BamoutTags {
     /// Indices into the genotyped haplotypes.
     pub called: Vec<usize>,
-    /// `XA` by read name and flags.
-    pub supported: Vec<((String, u16), String)>,
+    /// The text by sample and evidence index of the matrix genotyping was given, empty for a read
+    /// that supports nothing. Not by name and flags: two supplementary lines may share both.
+    supported: Vec<Vec<String>>,
 }
 
 impl BamoutTags {
-    /// `annotateReadLikelihoodsWithSupportedAlleles(vc, likelihoods)`: each read informative for
-    /// one of the call's alleles gains `contig:start=index`, after a comma when it has one.
-    pub fn add_supported_alleles(
+    /// `annotateReadLikelihoodsWithSupportedAlleles(vc, likelihoods, reads)`: each read of a piece
+    /// of evidence informative for one of the call's alleles gains `contig:start=index`, after a
+    /// comma when it has one. `genotyped` is the matrix `likelihoods` was marginalized from.
+    pub fn add_supported_alleles<E: Clone + PartialEq>(
         &mut self,
         call: &VariantContext,
-        likelihoods: &AlleleLikelihoods<BamRecord>,
+        likelihoods: &AlleleLikelihoods<E>,
+        reads: impl Fn(&E) -> &[BamRecord],
+        genotyped: &AlleleLikelihoods<BamRecord, Haplotype>,
     ) -> Result<(), gatk_engine::allele_likelihoods::LikelihoodsError> {
         let new_to_old: Vec<(Allele, Vec<Allele>)> =
             gatk_annotation::depth_per_allele::marginalisation_order(&call.alleles)
@@ -684,6 +693,14 @@ impl BamoutTags {
         let marginal = likelihoods.marginalize(&new_to_old)?;
         for sample in 0..marginal.number_of_samples() {
             let evidence = marginal.sample_evidence(sample).unwrap_or(&[]);
+            let all = genotyped.sample_evidence(sample).unwrap_or(&[]);
+            self.supported
+                .resize_with(self.supported.len().max(sample + 1), Vec::new);
+            let texts = &mut self.supported[sample];
+            texts.resize(all.len(), String::new());
+            // The reference tags the read object; the matrices here hold copies, so a read is found
+            // by its whole record, each of two equal records taken once.
+            let mut taken = vec![false; all.len()];
             for best in marginal.best_alleles_breaking_ties_for_sample(sample, None) {
                 if !best.is_informative() {
                     continue;
@@ -694,64 +711,23 @@ impl BamoutTags {
                     .iter()
                     .position(|a| *a == allele)
                     .map_or(-1, |i| i as i64);
-                let read = &evidence[best.evidence_index];
-                let text = format!("{}:{}={index}", call.contig, call.start);
-                self.append((read.read_name.clone(), read.flags), &text);
-            }
-        }
-        Ok(())
-    }
-
-    /// The same over fragments, `annotateReadLikelihoodsWithSupportedAlleles(vc, likelihoods,
-    /// Fragment::getReads)`: every read of an informative fragment gains the tag.
-    pub fn add_supported_alleles_fragments(
-        &mut self,
-        call: &VariantContext,
-        likelihoods: &AlleleLikelihoods<gatk_engine::fragment::Fragment>,
-    ) -> Result<(), gatk_engine::allele_likelihoods::LikelihoodsError> {
-        let new_to_old: Vec<(Allele, Vec<Allele>)> =
-            gatk_annotation::depth_per_allele::marginalisation_order(&call.alleles)
-                .into_iter()
-                .map(|a| (a.clone(), vec![a]))
-                .collect();
-        let marginal = likelihoods.marginalize(&new_to_old)?;
-        for sample in 0..marginal.number_of_samples() {
-            let evidence = marginal.sample_evidence(sample).unwrap_or(&[]);
-            for best in marginal.best_alleles_breaking_ties_for_sample(sample, None) {
-                if !best.is_informative() {
-                    continue;
-                }
-                let Some(allele) = best.allele else { continue };
-                let index = call
-                    .alleles
-                    .iter()
-                    .position(|a| *a == allele)
-                    .map_or(-1, |i| i as i64);
-                let text = format!("{}:{}={index}", call.contig, call.start);
-                for read in &evidence[best.evidence_index].reads {
-                    self.append((read.read_name.clone(), read.flags), &text);
+                for read in reads(&evidence[best.evidence_index]) {
+                    let Some(i) = (0..all.len()).find(|&i| !taken[i] && all[i] == *read) else {
+                        continue;
+                    };
+                    taken[i] = true;
+                    let separator = if texts[i].is_empty() { "" } else { ", " };
+                    texts[i] += &format!("{separator}{}:{}={index}", call.contig, call.start);
                 }
             }
         }
         Ok(())
     }
 
-    fn append(&mut self, key: (String, u16), text: &str) {
-        match self.supported.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, value)) => {
-                value.push_str(", ");
-                value.push_str(text);
-            }
-            None => self.supported.push((key, text.to_string())),
-        }
-    }
-
-    /// The `XA` a read collected.
-    pub fn supported_for(&self, read: &BamRecord) -> Option<&str> {
-        self.supported
-            .iter()
-            .find(|((name, flags), _)| *name == read.read_name && *flags == read.flags)
-            .map(|(_, value)| value.as_str())
+    /// The text a read's `XA` gains, by sample and evidence index.
+    pub fn supported_for(&self, sample: usize, evidence: usize) -> Option<&str> {
+        let text = self.supported.get(sample)?.get(evidence)?;
+        (!text.is_empty()).then_some(text)
     }
 }
 

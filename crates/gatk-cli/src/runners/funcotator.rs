@@ -187,101 +187,88 @@ fn java_first_line(text: &str) -> String {
 }
 
 /// `IOUtils.extractTarGz(tarGz, destination, overwrite)`: every entry resolved against the
-/// destination, an existing path refused unless overwriting, a directory created, a file written.
-/// GNU long names are followed. The archive is streamed (16 GB), as GATK streams it, so a refusal
-/// leaves the entries before it on disk.
+/// destination, an existing path refused unless overwriting, a directory, a link or a file created.
+/// The archive is streamed (16 GB), as GATK streams it, so a refusal leaves the entries before it on
+/// disk.
+///
+/// Two entries GATK gets wrong are not reproduced. One that leads out of the destination (`../x`, or
+/// a link to it) is written there by GATK and refused here. A hard link names a member of the
+/// archive; GATK looks for it in the working directory. A FIFO, which GATK makes, is refused too.
 fn extract_tar_gz(
     archive: &str,
     destination: &std::path::Path,
     overwrite: bool,
 ) -> Result<(), Thrown> {
-    use std::io::Read;
+    use std::path::{Component, Path, PathBuf};
 
     let archive_uri = java_file_uri(archive);
     let refusal =
         |_: std::io::Error| Thrown::user(format!("Could not extract data from: {archive_uri}"));
-    let file = std::fs::File::open(archive).map_err(refusal)?;
-    let mut tar = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file));
-    let field = |raw: &[u8]| -> String {
-        let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
-        String::from_utf8_lossy(&raw[..end]).into_owned()
+    let refused = || refusal(std::io::ErrorKind::InvalidData.into());
+    let stays_inside = |path: &Path| {
+        path.components()
+            .all(|part| matches!(part, Component::CurDir | Component::Normal(_)))
     };
-    let mut long_name: Option<String> = None;
-    loop {
-        let mut block = Vec::with_capacity(512);
-        tar.by_ref()
-            .take(512)
-            .read_to_end(&mut block)
-            .map_err(refusal)?;
-        if block.len() < 512 || block.iter().all(|byte| *byte == 0) {
-            return Ok(());
+    let file = std::fs::File::open(archive).map_err(refusal)?;
+    let gunzipped = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file));
+    for entry in tar::Archive::new(gunzipped).entries().map_err(refusal)? {
+        let mut entry = entry.map_err(refusal)?;
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() {
+            continue;
         }
-        // An entry of 8 GB or more has its size in binary, marked by the high bit.
-        let size = if block[124] & 0x80 != 0 {
-            block[128..136]
-                .iter()
-                .fold(0, |size, byte| size << 8 | u64::from(*byte))
-        } else {
-            u64::from_str_radix(field(&block[124..136]).trim(), 8).unwrap_or(0)
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if kind.is_fifo() || !stays_inside(Path::new(&name)) {
+            return Err(refused());
+        }
+        // `resolve(name).normalize()`: the components without the `.`s.
+        let path: PathBuf = destination.join(&name).components().collect();
+        if path.exists() && !overwrite {
+            return Err(Thrown::user(format!(
+                "Output destination already exists: {}",
+                java_file_uri(&path.display().to_string())
+            )));
+        }
+        // A pre-POSIX archive marks a directory by its trailing slash alone.
+        if kind.is_dir() || name.ends_with('/') {
+            std::fs::create_dir_all(&path).map_err(refusal)?;
+            continue;
+        }
+        let parent = path.parent().unwrap_or(destination);
+        std::fs::create_dir_all(parent).map_err(refusal)?;
+        if !kind.is_symlink() && !kind.is_hard_link() {
+            let mut file = std::fs::File::create(&path).map_err(refusal)?;
+            std::io::copy(&mut entry, &mut file).map_err(refusal)?;
+            continue;
+        }
+        let link = entry.link_name().map_err(refusal)?.ok_or_else(refused)?;
+        if path.symlink_metadata().is_ok() {
+            std::fs::remove_file(&path).map_err(refusal)?;
+        }
+        if kind.is_hard_link() {
+            if !stays_inside(&link) {
+                return Err(refused());
+            }
+            std::fs::hard_link(destination.join(&link), &path).map_err(refusal)?;
+            continue;
+        }
+        // Up only at the start, and from the link's real directory: no link made here leads out.
+        let depth = |path: &Path| {
+            path.join(".")
+                .canonicalize()
+                .map(|p| p.components().count())
         };
-        let mut data = tar.by_ref().take(size);
-        let mut written = 0;
-        match block[156] {
-            b'L' => {
-                let mut name = Vec::new();
-                written = data.read_to_end(&mut name).map_err(refusal)? as u64;
-                long_name = Some(field(&name));
-            }
-            b'0' | b'5' | 0 => {
-                let name = long_name.take().unwrap_or_else(|| {
-                    match (field(&block[345..500]), field(&block[..100])) {
-                        (prefix, name) if prefix.is_empty() => name,
-                        (prefix, name) => format!("{prefix}/{name}"),
-                    }
-                });
-                let path = normalized_join(destination, &name);
-                if path.exists() && !overwrite {
-                    return Err(Thrown::user(format!(
-                        "Output destination already exists: {}",
-                        java_file_uri(&path.display().to_string())
-                    )));
-                }
-                // A pre-POSIX archive marks a directory by its trailing slash alone.
-                if block[156] == b'5' || name.ends_with('/') {
-                    std::fs::create_dir_all(&path).map_err(refusal)?;
-                } else {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent).map_err(refusal)?;
-                    }
-                    let mut file = std::fs::File::create(&path).map_err(refusal)?;
-                    written = std::io::copy(&mut data, &mut file).map_err(refusal)?;
-                }
-            }
-            _ => {}
+        let depth = depth(parent)
+            .map_err(refusal)?
+            .saturating_sub(depth(destination).map_err(refusal)?);
+        let up = |part: &Component| *part == Component::ParentDir;
+        let climb = link.components().take_while(up).count();
+        if climb > depth || !stays_inside(&link.components().skip(climb).collect::<PathBuf>()) {
+            return Err(refused());
         }
-        written += std::io::copy(&mut data, &mut std::io::sink()).map_err(refusal)?;
-        if written < size {
-            return Err(refusal(std::io::ErrorKind::UnexpectedEof.into()));
-        }
-        let padding = size.next_multiple_of(512) - size;
-        std::io::copy(&mut tar.by_ref().take(padding), &mut std::io::sink()).map_err(refusal)?;
+        std::os::unix::fs::symlink(&link, &path).map_err(refusal)?;
     }
-}
-
-/// `destination.resolve(name).normalize()`: `.` dropped and `..` taken back, lexically.
-fn normalized_join(destination: &std::path::Path, name: &str) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for component in destination.join(name).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    Ok(())
 }
 
 // ================================================================================================
@@ -1799,52 +1786,84 @@ mod copy_hashed_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A directory, a file longer than a block and one of exactly a block, the first sized in octal
-    /// and the second in binary; an archive cut inside a file refuses.
+    /// A name too long for its header, as GNU tar and as pax spell it, a link and a hard link; then
+    /// an archive cut inside a file, and entries that lead out of the destination.
     #[test]
     fn the_archive_is_unpacked_from_its_stream() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("gatk-rs-extract-{}", std::process::id()));
+        use tar::EntryType;
+        let root = std::env::temp_dir().join(format!("gatk-rs-extract-{}", std::process::id()));
+        let dir = root.join("in");
         std::fs::create_dir_all(&dir).unwrap();
-        let entry = |name: &str, kind: u8, size: &[u8], data: &[u8]| {
-            let mut block = vec![0u8; 512];
-            block[..name.len()].copy_from_slice(name.as_bytes());
-            block[124..124 + size.len()].copy_from_slice(size);
-            block[156] = kind;
-            block.extend(data);
-            block.resize(block.len().next_multiple_of(512), 0);
-            block
-        };
-        let long: Vec<u8> = (0..700u32).map(|i| (i % 251) as u8).collect();
-        let block = [7u8; 512];
-        let tar = [
-            entry("ds/", b'5', b"00000000000", b""),
-            entry("ds/long", b'0', b"00000001274", &long),
-            entry(
-                "ds/block",
-                b'0',
-                &[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0],
-                &block,
-            ),
-            vec![0u8; 1024],
-        ]
-        .concat();
-        let gzip = |name: &str, bytes: &[u8]| {
-            let path = dir.join(name);
+        let unpack = |bytes: &[u8], overwrite: bool| {
+            let path = root.join("archive.tar.gz").display().to_string();
             let file = std::fs::File::create(&path).unwrap();
             let mut out = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
             out.write_all(bytes).unwrap();
             out.finish().unwrap();
-            path.display().to_string()
+            extract_tar_gz(&path, &dir, overwrite)
         };
-        let whole = gzip("whole.tar.gz", &tar);
-        assert!(extract_tar_gz(&whole, &dir, false).is_ok());
-        assert!(std::fs::read(dir.join("ds/long")).unwrap() == long);
-        assert!(std::fs::read(dir.join("ds/block")).unwrap() == block);
-        assert!(extract_tar_gz(&whole, &dir, false).is_err());
-        assert!(extract_tar_gz(&whole, &dir, true).is_ok());
-        let cut = gzip("cut.tar.gz", &tar[..1200]);
-        assert!(extract_tar_gz(&cut, &dir, true).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+        let header = |kind: EntryType, size: usize| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(size as u64);
+            header
+        };
+        let data: Vec<u8> = (0..700u32).map(|i| (i % 251) as u8).collect();
+        let long = format!("ds/hg19/{}", "n".repeat(150));
+        let mut tar = tar::Builder::new(Vec::new());
+        let file = |name: &str, tar: &mut tar::Builder<Vec<u8>>| {
+            tar.append_data(&mut header(EntryType::Regular, 700), name, &data[..])
+                .unwrap()
+        };
+        file(&long, &mut tar);
+        tar.append_pax_extensions([("path", "ds/hg19/pax".as_bytes())])
+            .unwrap();
+        file("cut-short", &mut tar);
+        for (kind, name, target) in [
+            (EntryType::Symlink, "ds/hg38", "hg19"),
+            (EntryType::Link, "ds/hard", "ds/hg19/pax"),
+        ] {
+            tar.append_link(&mut header(kind, 0), name, target).unwrap();
+        }
+        let whole = tar.into_inner().unwrap();
+        assert!(unpack(&whole, false).is_ok());
+        for name in [long.as_str(), "ds/hg19/pax", "ds/hg38/pax", "ds/hard"] {
+            assert!(std::fs::read(dir.join(name)).unwrap() == data, "{name}");
+        }
+        assert!(!dir.join("cut-short").exists());
+        assert!(unpack(&whole, false).is_err());
+        assert!(unpack(&whole, true).is_ok());
+        assert!(unpack(&whole[..whole.len() - 3000], true).is_err());
+
+        // `tar::Builder` writes none of these names itself.
+        let entry = |kind: EntryType, name: &str, target: &str| {
+            let mut header = header(kind, 0);
+            let raw = header.as_gnu_mut().unwrap();
+            raw.name[..name.len()].copy_from_slice(name.as_bytes());
+            raw.linkname[..target.len()].copy_from_slice(target.as_bytes());
+            header.set_cksum();
+            header.as_bytes().to_vec()
+        };
+        let (file, link) = (EntryType::Regular, EntryType::Symlink);
+        let outside = root.join("out");
+        for entries in [
+            vec![entry(file, "../out", "")],
+            vec![entry(file, &outside.display().to_string(), "")],
+            vec![entry(EntryType::Link, "a", "../archive.tar.gz")],
+            vec![entry(link, "b", ".."), entry(file, "b/out", "")],
+            vec![entry(link, "c", "ds/../.."), entry(file, "c/out", "")],
+            // `d/up` is the destination itself, so `d/up/e` starts there and not two levels down.
+            vec![
+                entry(link, "d/up", ".."),
+                entry(link, "d/up/e", "../"),
+                entry(file, "e/out", ""),
+            ],
+            vec![entry(EntryType::Fifo, "f", "")],
+        ] {
+            assert!(unpack(&entries.concat(), true).is_err());
+            assert!(!outside.exists());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

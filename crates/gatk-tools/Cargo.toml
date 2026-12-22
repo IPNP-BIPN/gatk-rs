@@ -13,12 +13,12 @@ regex = "1"
 gatk-annotation = { path = "../gatk-annotation" }
 gatk-engine = { path = "../gatk-engine" }
 gatk-readfilter = { path = "../gatk-readfilter" }
-bwa-mem4.workspace = true
+bwa-mem3-rs.workspace = true
+bwa-mem3-sys.workspace = true
 bwa-mem4-core.workspace = true
 bwa-mem4-index.workspace = true
 bwa-mem4-mem.workspace = true
 gatk-fermilite = { path = "../gatk-fermilite" }
-clap.workspace = true
 tempfile = "3"
 htsjdk-bam.workspace = true
 htsjdk-cram.workspace = true
@@ -31,8 +31,9 @@ htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true
 # The coverage filter takes a median, which is commons-math's `Median` and therefore jmath's.
 jmath.workspace = true
-# GenomicsDBImport's tiles are C zlib's deflate, which the flate2 in this workspace is not.
-libz-sys = "1"
+# GenomicsDBImport's tiles, written through zlib's API in Rust. Its deflate streams are not C zlib's,
+# so the conformance compares what the tiles inflate to (decision 0056: content, not bytes).
+libz-rs-sys = "0.6"
 # A GenomicsDB query inflates its tiles through libdeflate, faster than zlib.
 libdeflate-sys = "1"
 # A query from the middle of a contig streams the fragment's gzipped book-keeping to its tile.
