@@ -2185,8 +2185,10 @@ fn length_before(bytes: &[u8], wanted: &QueryInterval) -> Option<usize> {
     let covered: i64 = bytes
         .get(..length)?
         .get(cigar..cigar + 4 * operators)?
-        .chunks_exact(4)
-        .map(|element| u32::from_le_bytes([element[0], element[1], element[2], element[3]]))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|element| u32::from_le_bytes(*element))
         // M, D, N, = and X.
         .map(|element| i64::from(element >> 4) * i64::from(0b1_1000_1101 >> (element & 15) & 1))
         .sum();

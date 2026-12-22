@@ -95,4 +95,21 @@ assert run_array.tribble_index_masked(tribble(b"/work/fixtures/a.vcf")) is None
 assert run_array.tribble_index_masked(tribble(b"/work/out/a.vcf")).endswith(bytes(8) + b"rest")
 assert run_array.tribble_index_masked(tribble(b"file:///work/out/a.vcf")).endswith(bytes(8) + b"rest")
 assert run_array.tribble_index_masked(tribble(b"file:///work/fixtures/a.vcf")) is None
+
+# GATK's empty AS_MQ element and the port's `.` are one answer, in the VCF and in its .md5; any other
+# difference, and any other key's empty element, still is one.
+def as_mq_answer(info, md5=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        vcf = Path(tmp) / "o.vcf"
+        vcf.write_text(f"##fileformat=VCFv4.2\n#CHROM\tPOS\nchr1\t10\t.\tA\tC,<NON_REF>\t.\t.\t{info}\tGT\t0/1\n")
+        (Path(tmp) / "o.vcf.md5").write_text(md5 or hashlib.md5(vcf.read_bytes()).hexdigest())
+        return fired(lambda: run_array.read_output(Path(tmp)))
+
+
+gatk, port = as_mq_answer("DP=3;AS_MQ=57.52,;X=1"), as_mq_answer("DP=3;AS_MQ=57.52,.;X=1")
+assert gatk[0] == port[0] and "as-mq-missing-element" in gatk[1], (gatk, port)
+assert as_mq_answer("AS_MQ=57.52,")[0] != as_mq_answer("AS_MQ=57.53,.")[0]
+assert as_mq_answer("AS_FS=57.52,")[0] != as_mq_answer("AS_FS=57.52,.")[0]
+assert as_mq_answer("XAS_MQ=1,")[0] != as_mq_answer("XAS_MQ=1,.")[0]
+assert as_mq_answer("AS_MQ=57.52,", "0" * 32)[0] != port[0]
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")

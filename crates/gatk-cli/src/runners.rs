@@ -21493,7 +21493,7 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
             record.genotypes = Vec::new().into();
         }
         if stream {
-            return writer.write_filled(&encoder, &record);
+            return writer.write_strict(&encoder, &record);
         }
         written.push(record);
         Ok(())
@@ -21611,7 +21611,7 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
     drop(random);
 
     for record in &written {
-        writer.write_filled(&encoder, record)?;
+        writer.write_strict(&encoder, record)?;
     }
     writer.finish(parser)?;
     Ok(None)
@@ -23894,6 +23894,7 @@ fn write_variant_output_indexed_by(
     let index = flag(parser, "create-output-variant-index");
     let md5 = flag(parser, "create-output-variant-md5");
     let per_shard = number_or(parser, "max-variants-per-shard", 0);
+    let text = &*gatk_engine::vcf_text::fill_text(text);
     if per_shard <= 0 {
         return write_variant_file(parser, output, text, index, md5, dictionary);
     }
@@ -23928,7 +23929,7 @@ fn write_unsharded_variant_output(parser: &Parser, output: &str, text: &str) -> 
     write_variant_file(
         parser,
         output,
-        text,
+        &gatk_engine::vcf_text::fill_text(text),
         flag(parser, "create-output-variant-index"),
         flag(parser, "create-output-variant-md5"),
         None,
@@ -24174,6 +24175,9 @@ pub(crate) struct VariantStreamWriter {
     /// A text file's `.idx`, fed as the file is written, and the header's contig lines it lists
     /// when no dictionary is given.
     tribble: Option<(OnTheFlyIndex, Vec<(String, i32)>)>,
+    /// An empty INFO list element is written `.` (`docs/known-limits.md` section 5), but by a
+    /// Picard tool, which keeps its input's.
+    lists: Option<gatk_engine::vcf_text::ListFiller>,
     line: String,
     _partial: PartialFile,
 }
@@ -24307,6 +24311,7 @@ impl VariantStreamWriter {
             index_dictionary: None,
             refuse_unstreamed_tabix: false,
             tribble,
+            lists: Some(gatk_engine::vcf_text::ListFiller::new(header)),
             line: String::new(),
             _partial: partial,
         };
@@ -24334,6 +24339,7 @@ impl VariantStreamWriter {
     pub(crate) fn picard(mut self, index_dictionary: Option<Vec<(String, i32)>>) -> Self {
         self.index_dictionary = index_dictionary;
         self.refuse_unstreamed_tabix = true;
+        self.lists = None;
         self
     }
 
@@ -24358,14 +24364,17 @@ impl VariantStreamWriter {
     }
 
     /// [`Self::write`] as [`encode_vcf_until_refused`] writes a record.
-    fn write_filled(
+    fn write_strict(
         &mut self,
         encoder: &htsjdk_vcf::encoder::VcfEncoder,
         record: &htsjdk_vcf::variant::VariantContext,
     ) -> Result<(), Thrown> {
         let mut line = std::mem::take(&mut self.line);
         line.clear();
-        encode_filled(encoder, record, &mut line)?;
+        encoder
+            .encode_into(record, &mut line)
+            .map_err(encode_refusal)?;
+        line.push('\n');
         self.write_line(&line)?;
         self.line = line;
         Ok(())
@@ -24373,6 +24382,8 @@ impl VariantStreamWriter {
 
     /// One record's line, already encoded and ending in its newline.
     pub(crate) fn write_line(&mut self, line: &str) -> Result<(), Thrown> {
+        let filled = self.lists.as_ref().map(|lists| lists.line(line));
+        let line = filled.as_deref().unwrap_or(line);
         if let (Some(tabix), VariantSink::Bgzf(writer)) = (&mut self.tabix, &mut self.sink) {
             if !tabix.failed {
                 let pointer = writer
@@ -26729,7 +26740,7 @@ impl<'a> OverlapIndex<'a> {
 /// A feature input queried at each record of a traversal: held whole, or read beside it.
 enum FeatureLookup<'a> {
     Whole(OverlapIndex<'a>),
-    Streamed(crate::vcf_stream::Window<'a>),
+    Streamed(Box<crate::vcf_stream::Window<'a>>),
 }
 
 impl<'a> FeatureLookup<'a> {
@@ -26746,7 +26757,7 @@ impl<'a> FeatureLookup<'a> {
                 let records = crate::vcf_stream::Records::new(body, &input.file, lines);
                 let records = calls.of(records, &input.file);
                 let contigs = contig_names(driving);
-                FeatureLookup::Streamed(crate::vcf_stream::Window::new(records, contigs))
+                FeatureLookup::Streamed(Box::new(crate::vcf_stream::Window::new(records, contigs)))
             }
             None => FeatureLookup::Whole(OverlapIndex::new(&input.file.records)),
         }
@@ -30305,12 +30316,24 @@ pub(crate) fn encode_vcf_until_refused(
 ) -> (String, Option<Thrown>) {
     let encoder = lenient_encoder(lenient, header);
     let mut out = header.write();
+    let lists = gatk_engine::vcf_text::ListFiller::new(&out);
     for record in records {
         let written = out.len();
-        if let Err(refusal) = encode_filled(&encoder, record, &mut out) {
+        if let Err(refusal) = encoder
+            .encode_into(record, &mut out)
+            .map_err(encode_refusal)
+        {
             out.truncate(written);
             return (out, Some(refusal));
         }
+        // Deliberate divergence from GATK 4.7.0.0 (decision 0056, Benjamin, 2026-12-09): an empty
+        // list element (`AS_MQ=57.52,`) is written `.`, as VCF 4.5 §1 and §1.6.1.8 require
+        // (zaeleus/noodles#514). Same value: both mean missing.
+        if let std::borrow::Cow::Owned(filled) = lists.line(&out[written..]) {
+            out.truncate(written);
+            out.push_str(&filled);
+        }
+        out.push('\n');
     }
     (out, None)
 }
@@ -30325,27 +30348,6 @@ fn lenient_encoder(
     } else {
         MissingFields::Refuse
     })
-}
-
-/// `record`'s line and its newline, after whatever `out` holds.
-fn encode_filled(
-    encoder: &htsjdk_vcf::encoder::VcfEncoder,
-    record: &htsjdk_vcf::variant::VariantContext,
-    out: &mut String,
-) -> Result<(), Thrown> {
-    let written = out.len();
-    encoder.encode_into(record, out).map_err(encode_refusal)?;
-    // Deliberate divergence from GATK 4.7.0.0 (decision 0056, Benjamin, 2026-12-09): an empty
-    // list element (`AS_MQ=57.52,`) is written `.`, as VCF 4.5 §1 and §1.6.1.8 require
-    // (zaeleus/noodles#514). Same value: both mean missing.
-    if let std::borrow::Cow::Owned(filled) =
-        gatk_engine::vcf_text::fill_empty_list_elements(&out[written..])
-    {
-        out.truncate(written);
-        out.push_str(&filled);
-    }
-    out.push('\n');
-    Ok(())
 }
 
 /// What the strict VCF writer throws for a record it cannot encode.
@@ -32735,6 +32737,37 @@ mod on_the_fly_index_tests {
         let mut whole = OnTheFlyIndex::new();
         whole.add_text(&lines.concat());
         assert_eq!(whole.at, written);
+    }
+}
+
+#[cfg(test)]
+mod empty_list_element_tests {
+    use super::*;
+
+    /// An empty element of a list is written `.` (decision 0056); the commas of a `Number=1` value,
+    /// the qualities FlowFeatureMapper copies from `t0`, are data. Written text reads back and
+    /// writes the same.
+    #[test]
+    fn only_a_lists_empty_element_is_written_as_missing() {
+        const HEADER: &str = "##fileformat=VCFv4.2\n\
+            ##INFO=<ID=AS_MQ,Number=A,Type=Float,Description=\"MQ\">\n\
+            ##INFO=<ID=t0,Number=1,Type=String,Description=\"copy-attr: t0\">\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let write = |info: &str| {
+            let text = format!("{HEADER}chr1\t10\t.\tA\tC,G\t.\t.\t{info}\n");
+            let file = htsjdk_vcf::reader::read_vcf(&text).expect("a VCF");
+            write_vcf_strict_or_lenient(false, &file.header, &file.records)
+                .unwrap_or_else(|_| panic!("{info}: refused"))
+        };
+        for (info, written) in [
+            ("AS_MQ=57.52,", "AS_MQ=57.52,."),
+            ("AS_MQ=57.52,.", "AS_MQ=57.52,."),
+            ("t0=,7@9,,/3<", "t0=,7@9,,/3<"),
+        ] {
+            let text = write(info);
+            assert!(text.ends_with(&format!("\t{written}\n")), "{info}: {text}");
+            assert_eq!(write(written), text, "{info}");
+        }
     }
 }
 

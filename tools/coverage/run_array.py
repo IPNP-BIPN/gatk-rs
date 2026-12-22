@@ -101,6 +101,8 @@ NORMALISATIONS = {
     "r-missing-skipped": ("mask", "a refusal for a missing Rscript after the outputs, read as the skipped plot (#1732)"),
     "pairhmm-log10-ulp": ("mask", "HaplotypeBasedVariantRecaller's likelihood matrix rounded to 12 decimals: "
                                   "x86-64 Java's Math.log10 and the port's (arm64 Java's fdlibm) differ by an ulp"),
+    "as-mq-missing-element": ("mask", "an empty element of INFO `AS_MQ` read as the `.` the port writes for it, "
+                                      "and the .md5 of that VCF taken over the text so read"),
 }
 FIRED = set()
 
@@ -484,10 +486,15 @@ def read_output(out_dir, row_args=()):
         if name == likelihood_matrix(row_args) and note("pairhmm-log10-ulp"):
             parts.append(f"{name}: {log10_ulp_rounded(raw.decode('utf-8'))}")
             continue
+        if name.endswith(".md5") and as_mq_md5(path, raw) is not None and note("as-mq-missing-element"):
+            parts.append(f"{name}: {as_mq_md5(path, raw)}")
+            continue
         judged = bgzf_content(path, raw)
         if judged is not None:
             parts.append(f"{name}: {judged}")
             continue
+        if as_mq_filled(raw) != raw and note("as-mq-missing-element"):
+            raw = as_mq_filled(raw)
         try:
             text = without_start_time(raw.decode("utf-8"))
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
@@ -495,6 +502,36 @@ def read_output(out_dir, row_args=()):
             digest = hashlib.sha256(raw).hexdigest()
             parts.append(f"{name}: BINARY sha256={digest} bytes={len(raw)}")
     return "\n".join(parts)
+
+
+AS_MQ = re.compile(rb"(?m)^((?:[^#\t\n][^\t\n]*\t)(?:[^\t\n]*\t){6}(?:[^\t\n]*;)?AS_MQ=)([0-9.,NaInfity-]*)(?=[;\t\n])")
+
+
+def as_mq_filled(raw):
+    """A VCF's bytes with `AS_MQ=57.52,` read as `AS_MQ=57.52,.`, anything else as it is.
+
+    GATK leaves the element of an allele without data empty; the port writes the `.` that VCF 4.5
+    section 1 asks for (decision 0056, 2026-12-09; `limits.json`'s `as-mq-missing-element`).
+    """
+    if not raw.startswith(b"##fileformat=VCF"):
+        return raw
+    return AS_MQ.sub(lambda m: m[1] + b",".join(e or b"." for e in m[2].split(b",")) if b"," in m[2] else m[0], raw)
+
+
+def as_mq_md5(path, raw):
+    """The `.md5` of a VCF whose `AS_MQ` was filled, as the digest of the filled text, or None.
+
+    None too when nothing was filled, or when it is not the digest of the file beside it: then it is
+    compared as written.
+    """
+    hashed = path.with_name(path.name[: -len(".md5")])
+    if not hashed.is_file():
+        return None
+    body = hashed.read_bytes()
+    filled = as_mq_filled(body)
+    if filled == body or raw[:32] != hashlib.md5(body).hexdigest().encode():
+        return None
+    return hashlib.md5(filled).hexdigest() + raw[32:].decode("utf-8", "replace")
 
 
 BGZF_MAGIC = b"\x1f\x8b\x08\x04"
