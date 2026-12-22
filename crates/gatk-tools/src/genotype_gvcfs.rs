@@ -4,7 +4,11 @@
 //! `org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFs`,
 //! `org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFsEngine` and
 //! `org.broadinstitute.hellbender.tools.walkers.annotator.VariantAnnotatorEngine`
-//! (GATK 4.6.2.0), for plain VCF or GVCF input. GenomicsDB and the somatic path are not ported.
+//! (GATK 4.6.2.0, and 4.7.0.0's somatic path), for plain VCF or GVCF input. GenomicsDB is not
+//! ported.
+//!
+//! With `--input-is-somatic` the merged record skips the genotyping engine and the annotations:
+//! each sample calls the alternates whose SQ or TLOD passes (`callSomaticGenotypes`).
 //!
 //! Each locus is merged by [`crate::reference_confidence_merger`] with `<NON_REF>` removed, the
 //! merged record is re-genotyped by [`crate::genotyping_engine`], and the annotations are
@@ -73,6 +77,8 @@ pub struct AnnotationEngine {
     pub dbsnp: Option<Dbsnp>,
     /// The founders `ExcessHet` and `InbreedingCoeff` count: `--founder-id`'s, then the pedigree's.
     pub founder_ids: Vec<String>,
+    /// `--allow-old-rms-mapping-quality-annotation-data`: finalize the deprecated `RAW_MQ`.
+    pub allow_old_rms: bool,
 }
 
 /// The `--dbsnp` records by where they start, each site's in file order: every record indexed,
@@ -326,7 +332,8 @@ impl AnnotationEngine {
             .filter_map(|key| attribute(&vc, key).map(|value| ((*key).to_string(), value.clone())))
             .collect();
         for entry in self.info_annotations().filter(|entry| entry.is_reducible()) {
-            for (key, value) in finalize_raw_data(entry, &vc, original, random)? {
+            for (key, value) in finalize_raw_data(entry, &vc, original, random, self.allow_old_rms)?
+            {
                 put(&mut attributes, &key, value);
             }
             if !self.keep_combined {
@@ -468,6 +475,7 @@ pub(crate) fn finalize_raw_data(
     vc: &VariantContext,
     original: &VariantContext,
     random: &mut JavaRandom,
+    allow_old_rms: bool,
 ) -> Result<Vec<(String, Value)>, EngineError> {
     use gatk_annotation::allele_specific_rank_sum::{self as rank_sum, AsRankSum};
     use gatk_annotation::allele_specific_site_statistics as site;
@@ -536,12 +544,8 @@ pub(crate) fn finalize_raw_data(
                             message: format!("{error:?}"),
                         })?;
                 Ok(vec![("MQ".to_string(), Value::Str(finalized))])
-            } else if attribute(vc, "RAW_MQ").is_some() {
-                Err(limitation(
-                    "the deprecated RAW_MQ key is refused or reformatted by GATK, which this port \
-                     does not carry yet."
-                        .to_string(),
-                ))
+            } else if let Some(deprecated) = attribute_string(vc, "RAW_MQ") {
+                finalize_deprecated_raw_mq(vc, &deprecated, allow_old_rms)
             } else {
                 Ok(Vec::new())
             }
@@ -557,6 +561,82 @@ pub(crate) fn finalize_raw_data(
                 Ok(Vec::new())
             }
         }
+    }
+}
+
+/// `RMSMappingQuality.finalizeRawData` on a record with only the deprecated `RAW_MQ`, a sum of
+/// squares as a double. Refused unless `--allow-old-rms-mapping-quality-annotation-data`; allowed,
+/// the sum is rounded by `Math.round` and paired with `MQ_DP` when the record has it (an older
+/// ReblockGVCF's output) and otherwise with `getNumOfReads(vc, null)`, then finalized as the
+/// modern tuple is.
+fn finalize_deprecated_raw_mq(
+    vc: &VariantContext,
+    deprecated: &str,
+    allow_old_rms: bool,
+) -> Result<Vec<(String, Value)>, EngineError> {
+    const BAD_INPUT: &str = "org.broadinstitute.hellbender.exceptions.UserException$BadInput";
+    if !allow_old_rms {
+        return Err(EngineError::Runtime {
+            class: BAD_INPUT.to_string(),
+            message: "Bad input: Presence of '-RAW_MQ' annotation is detected. This GATK version \
+                expects key RAW_MQandDP with a tuple of sum of squared MQ values and total reads \
+                over variant genotypes as the value. This could indicate that the provided input \
+                was produced with an older version of GATK. Use the argument \
+                '--allow-old-rms-mapping-quality-annotation-data' to override and attempt the \
+                deprecated MQ calculation. There may be differences in how newer GATK versions \
+                calculate DP and MQ that may result in worse MQ results. Use at your own risk."
+                .to_string(),
+        });
+    }
+    // `Double.parseDouble`, whose failure escapes as itself.
+    let square_sum: f64 = deprecated
+        .trim()
+        .parse()
+        .map_err(|_| EngineError::Runtime {
+            class: "java.lang.NumberFormatException".to_string(),
+            message: format!("For input string: \"{deprecated}\""),
+        })?;
+    let rounded = gatk_engine::dragstr::java_math_round(square_sum);
+    let depth = match attribute_string(vc, "MQ_DP") {
+        Some(depth) => depth,
+        None => num_of_reads_without_likelihoods(vc).to_string(),
+    };
+    let finalized = gatk_annotation::mapping_quality::RmsMappingQuality::finalize_raw_data(
+        &format!("{rounded},{depth}"),
+    )
+    .map_err(|error| EngineError::Runtime {
+        class: BAD_INPUT.to_string(),
+        message: format!("{error:?}"),
+    })?;
+    Ok(vec![("MQ".to_string(), Value::Str(finalized))])
+}
+
+/// `RMSMappingQuality.getNumOfReads(vc, null)` on a record without `RAW_MQandDP`: `DP` less each
+/// hom-ref genotype's `MIN_DP`, or its `DP`; no `DP` is no reads, and no reads is -1, for a NaN.
+fn num_of_reads_without_likelihoods(vc: &VariantContext) -> i64 {
+    let mut reads = 0;
+    if attribute(vc, "DP").is_some() {
+        reads = attribute_int(vc, "DP", -1);
+        for genotype in vc.genotypes.iter().filter(|g| g.is_hom_ref()) {
+            match genotype
+                .extended
+                .iter()
+                .find(|(key, _)| key == MIN_DP_FORMAT_KEY)
+            {
+                Some((_, value)) => {
+                    reads -= crate::reference_confidence_merger::value_to_string(value)
+                        .trim()
+                        .parse::<i64>()
+                        .unwrap_or(0)
+                }
+                None => reads -= genotype.dp.map(i64::from).unwrap_or(0),
+            }
+        }
+    }
+    if reads <= 0 {
+        -1
+    } else {
+        reads
     }
 }
 
@@ -667,6 +747,19 @@ pub struct Engine<'a> {
     /// The output header's FORMAT lines, which type the allele-specific genotype fields.
     pub output_header: VcfHeader,
     pub notes: MergeNotes,
+    /// `--input-is-somatic`, with its thresholds.
+    pub somatic: Option<Somatic>,
+}
+
+/// `--input-is-somatic`'s thresholds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Somatic {
+    /// `--tumor-lod-to-emit`.
+    pub tlod_threshold: f64,
+    /// `--somatic-quality-threshold`.
+    pub sq_threshold: f64,
+    /// `--allele-fraction-error`.
+    pub af_tolerance: f64,
 }
 
 /// `getVariantSubsetToProcess`: with non-variants included, a record starting at the locus wins.
@@ -863,7 +956,193 @@ impl Engine<'_> {
                 message: error.message(),
             })?
             .expect("a reference base was given");
-        self.regenotype(merged, force_output, random)
+        match self.somatic {
+            Some(somatic) => self.regenotype_somatic(merged, force_output, somatic),
+            None => self.regenotype(merged, force_output, random),
+        }
+    }
+
+    /// `regenotypeSomaticVC`: no genotyping engine and no annotation, only the called alleles.
+    fn regenotype_somatic(
+        &self,
+        original: VariantContext,
+        include_non_variants: bool,
+        somatic: Somatic,
+    ) -> Result<Option<VariantContext>, EngineError> {
+        if original.is_variant() && attribute_int(&original, "DP", 0) > 0 {
+            self.call_somatic_genotypes(original, somatic)
+        } else if include_non_variants {
+            Ok(Some(original))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `callSomaticGenotypes`: each sample calls the alternates whose SQ (else TLOD) passes, and
+    /// the reference too unless the alternates' AF is within the tolerance of one; the alternates
+    /// no sample passes are dropped.
+    fn call_somatic_genotypes(
+        &self,
+        vc: VariantContext,
+        somatic: Somatic,
+    ) -> Result<Option<VariantContext>, EngineError> {
+        let runtime = |class: &str, message: String| EngineError::Runtime {
+            class: class.to_string(),
+            message,
+        };
+        let npe = || runtime("java.lang.NullPointerException", String::new());
+        let doubles = |genotype: &Genotype, key: &str| {
+            let value = genotype
+                .extended
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v);
+            gatk_engine::variant_getters::attribute_value_to_double_array(value, key, 0.0)
+                .map_err(|error| runtime("java.lang.NumberFormatException", format!("{error:?}")))
+        };
+        let alternates = vc.alleles.len() - 1;
+        let mut sums = vec![0.0f64; vc.alleles.len()];
+        let mut genotypes = Vec::with_capacity(vc.genotypes.len());
+        for genotype in vc.genotypes.iter() {
+            let has_sq = genotype.extended.iter().any(|(k, _)| k == "SQ");
+            let likelihoods = doubles(genotype, if has_sq { "SQ" } else { "TLOD" })?;
+            let fractions = doubles(genotype, "AF")?;
+            let threshold = if has_sq {
+                somatic.sq_threshold
+            } else {
+                somatic.tlod_threshold
+            };
+            let mut called = Vec::new();
+            let mut fraction_total = 0.0;
+            for i in 0..alternates {
+                let fraction = fractions.as_ref().ok_or_else(npe)?;
+                let likelihood = likelihoods.as_ref().ok_or_else(npe)?;
+                let index = |values: &[f64]| {
+                    values.get(i).copied().ok_or_else(|| {
+                        runtime(
+                            "java.lang.ArrayIndexOutOfBoundsException",
+                            format!("Index {i} out of bounds for length {}", values.len()),
+                        )
+                    })
+                };
+                fraction_total += index(fraction)?;
+                let likelihood = index(likelihood)?;
+                if likelihood > threshold {
+                    called.push(vc.alleles[i + 1].clone());
+                    sums[i + 1] += likelihood;
+                }
+            }
+            // Mutect2's ploidy: a non-homoplasmic variant calls the reference as well.
+            if fraction_total < 1.0 - somatic.af_tolerance
+                && genotype.ad.as_ref().is_none_or(|ad| ad[0] > 0)
+            {
+                called.insert(0, vc.alleles[0].clone());
+            }
+            let mut out = genotype.clone();
+            out.alleles = called;
+            genotypes.push(out);
+        }
+        let mut regenotyped = vc;
+        regenotyped.genotypes = GenotypesContext::new(genotypes);
+
+        let min_threshold = somatic.tlod_threshold.min(somatic.sq_threshold);
+        let mut keep: Vec<usize> = std::iter::once(0)
+            .chain((1..sums.len()).filter(|&i| sums[i] > min_threshold))
+            .collect();
+        let max_alternates = self.genotyping.configuration.max_alternate_alleles;
+        if alternates > max_alternates {
+            // `filterToMaxNumberOfAltAllelesBasedOnScores(max, allelesToKeep, sums)` indexes the
+            // sums, which follow the record's alleles, by position in the kept list, as GATK 4.7.0.0
+            // does; reported as broadinstitute/gatk#9645.
+            let mut ranked: Vec<usize> = (1..keep.len()).collect();
+            ranked.sort_by(|&a, &b| {
+                let score = |n: usize| sums.get(n).copied().unwrap_or(0.0);
+                score(b).total_cmp(&score(a))
+            });
+            ranked.truncate(max_alternates);
+            keep = (0..keep.len())
+                .filter(|position| *position == 0 || ranked.contains(position))
+                .map(|position| keep[position])
+                .collect();
+        }
+        if keep.len() == 1 {
+            return Ok(None);
+        }
+        if keep.len() == regenotyped.alleles.len() {
+            return Ok(Some(regenotyped));
+        }
+
+        let kept: Vec<Allele> = keep
+            .iter()
+            .map(|&i| regenotyped.alleles[i].clone())
+            .collect();
+        let genotypes = self.subset_somatic_alleles(&regenotyped.genotypes, &kept, &keep)?;
+        let mut subset = regenotyped;
+        subset.alleles = kept;
+        subset.genotypes = GenotypesContext::new(genotypes);
+        let (trimmed, _) = crate::mutect2::trim_alleles(&subset)
+            .map_err(|message| runtime("java.lang.IllegalStateException", message))?;
+        Ok(is_properly_polymorphic(&trimmed).then_some(trimmed))
+    }
+
+    /// `AlleleSubsettingUtils.subsetSomaticAlleles`: dropped alleles no-called in place, so the
+    /// ploidy stays, and AD and every FORMAT field cut to the kept alleles.
+    fn subset_somatic_alleles(
+        &self,
+        genotypes: &GenotypesContext,
+        kept: &[Allele],
+        relevant: &[usize],
+    ) -> Result<Vec<Genotype>, EngineError> {
+        let npe = || EngineError::Runtime {
+            class: "java.lang.NullPointerException".to_string(),
+            message: String::new(),
+        };
+        genotypes
+            .iter()
+            .map(|genotype| {
+                let mut out = genotype.clone();
+                out.alleles = genotype
+                    .alleles
+                    .iter()
+                    .map(|allele| {
+                        if kept.contains(allele) {
+                            allele.clone()
+                        } else {
+                            Allele::no_call()
+                        }
+                    })
+                    .collect();
+                let ad = genotype.ad.as_ref().ok_or_else(npe)?;
+                out.ad = Some(
+                    relevant
+                        .iter()
+                        .map(|&i| ad.get(i).copied().unwrap_or(0))
+                        .collect(),
+                );
+                for (key, value) in out.extended.iter_mut() {
+                    let number = self
+                        .output_header
+                        .lines
+                        .iter()
+                        .find_map(|line| match line {
+                            HeaderLine::Compound {
+                                key: kind,
+                                id,
+                                number,
+                                ..
+                            } if kind == "FORMAT" && id == key => Some(*number),
+                            _ => None,
+                        })
+                        .ok_or_else(npe)?;
+                    let values = match &*value {
+                        Value::List(values) => values.clone(),
+                        other => vec![other.clone()],
+                    };
+                    *value = annotation_value_vector(&number, &values, relevant);
+                }
+                Ok(out)
+            })
+            .collect()
     }
 
     /// `subsetAlleleSpecificFormatFields`.
@@ -1192,5 +1471,50 @@ mod dbsnp_tests {
         unsorted.swap(2, 3);
         let unsorted = Dbsnp::cursor(Box::new(unsorted.into_iter().map(Ok)));
         assert!(unsorted.starting_at("chr1", 31).is_err());
+    }
+}
+
+#[cfg(test)]
+mod deprecated_raw_mq_tests {
+    use super::*;
+
+    fn record(info: &str) -> VariantContext {
+        let vcf = format!(
+            "##fileformat=VCFv4.2\n##contig=<ID=20,length=1000>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"\">\n\
+             ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n\
+             20\t10\t.\tA\tC\t.\t.\t{info}\tGT:MIN_DP\t0/0:5\t0/1:.\n"
+        );
+        htsjdk_vcf::reader::read_vcf(&vcf)
+            .expect("the VCF")
+            .records
+            .remove(0)
+    }
+
+    fn mq(info: &str, allow: bool) -> Result<String, String> {
+        let vc = record(info);
+        let raw = attribute_string(&vc, "RAW_MQ").expect("RAW_MQ");
+        match finalize_deprecated_raw_mq(&vc, &raw, allow) {
+            Ok(found) => Ok(format!("{:?}", found[0].1)),
+            Err(EngineError::Runtime { message, .. }) => Err(message),
+            Err(other) => Err(format!("{other:?}")),
+        }
+    }
+
+    #[test]
+    fn refused_without_the_argument() {
+        let refusal = mq("RAW_MQ=2400.00;DP=20", false).unwrap_err();
+        assert!(refusal.starts_with("Bad input: Presence of '-RAW_MQ' annotation is detected."));
+    }
+
+    /// `Math.round(3600.5)` is 3601 over `MQ_DP`; without it, `DP` less the hom-ref's `MIN_DP`.
+    #[test]
+    fn paired_with_mq_dp_or_with_the_reads_dp_leaves() {
+        assert_eq!(
+            mq("RAW_MQ=3600.50;MQ_DP=10;DP=20", true).unwrap(),
+            "Str(\"18.98\")"
+        );
+        assert_eq!(mq("RAW_MQ=2400.00;DP=20", true).unwrap(), "Str(\"12.65\")");
     }
 }

@@ -942,7 +942,17 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     }
     apply_sites_only(parser, &mut vcf_header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &vcf_header, &written)?;
-    write_variant_output(parser, &output, &text)?;
+    // `createVCFWriter` indexes with `getBestAvailableSequenceDictionary()`: the master, then the
+    // reference, then the reads, not the output header's contig lines. Measured on the replay of
+    // Mutect2IntegrationTest, whose `.idx` lists every contig of the b37 reference.
+    let dictionary = master_dictionary(parser)?
+        .or(reference_dictionary(parser)?)
+        .unwrap_or_else(|| header.clone())
+        .sequences
+        .iter()
+        .map(|s| (s.name.clone(), s.length))
+        .collect();
+    super::write_variant_output_indexed_by(parser, &output, &text, Some(dictionary))?;
     // `SomaticGenotypingEngine.close`, a failed run's too: each dataset as far as it got, and the
     // contig and read group tables beside it.
     if let Some(permutect) = &arguments.permutect {
