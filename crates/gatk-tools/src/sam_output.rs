@@ -1301,7 +1301,7 @@ mod tests {
                     let mut reads = reads.clone();
                     if let Some(after) = after {
                         reads.resize(at + 1 + after, read(50, 2, far));
-                        reads.push(vec![1, 2, 3]);
+                        reads.push(vec![1, 0, 0, 0]);
                     }
                     let path = std::path::Path::new("in.bam");
                     let source = ReadsDataSource::from_bam_bytes(path, &bam(&reads)).unwrap();
