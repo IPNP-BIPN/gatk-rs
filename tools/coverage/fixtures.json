@@ -462,7 +462,8 @@
         "/work/fixtures/reads.bam",
         "/work/fixtures/reads2.bam",
         "/work/fixtures/reads.sam",
-        "/work/fixtures/reads.cram"
+        "/work/fixtures/reads.cram",
+        "/work/fixtures/reads_oq.bam"
       ],
       "--output": [
         "/work/out/recalibrated.bam",
@@ -471,7 +472,8 @@
       "--read-index": [
         "/work/fixtures/reads.bai",
         "/work/fixtures/reads2.bai",
-        "/work/fixtures/reads.cram.bai"
+        "/work/fixtures/reads.cram.bai",
+        "/work/fixtures/reads_oq.bai"
       ],
       "--bqsr-recal-file": [
         "/work/fixtures/recal.table",
@@ -2452,15 +2454,64 @@
         "hand it (dbSNP, Mills). The port read every known-sites file as UTF-8 text and refused a",
         "bgzipped one as a missing file; chr20 at scale found it (#1453).",
         "--reference has both fastas: other.fasta carries a contig the reads do not.",
-        "--binary-tag-name is null or XT: no covariate reads it, and the arguments table carries it."
+        "--binary-tag-name is null or XT: no covariate reads it, and the arguments table carries it.",
+        "reads_oq.bam is the only input with OQ tags, and they are not the qualities: without it",
+        "--use-original-qualities varied over reads it could not change, and the port ignored it.",
+        "The table's own numbers take a second value each, so a row shows whether they are read."
+      ],
+      "--bqsr-baq-gap-open-penalty": [
+        "40.0",
+        "30.0"
+      ],
+      "--default-base-qualities": [
+        "-1",
+        "20"
+      ],
+      "--deletions-default-quality": [
+        "45",
+        "40"
+      ],
+      "--indels-context-size": [
+        "3",
+        "5"
+      ],
+      "--insertions-default-quality": [
+        "45",
+        "40"
+      ],
+      "--low-quality-tail": [
+        "2",
+        "20"
+      ],
+      "--maximum-cycle-value": [
+        "500",
+        "100"
+      ],
+      "--mismatches-context-size": [
+        "2",
+        "4"
+      ],
+      "--mismatches-default-quality": [
+        "-1",
+        "20"
+      ],
+      "--preserve-qscores-less-than": [
+        "6",
+        "2"
+      ],
+      "--quantizing-levels": [
+        "16",
+        "4"
       ],
       "--input": [
         "/work/fixtures/reads.bam",
-        "/work/fixtures/groups.bam"
+        "/work/fixtures/groups.bam",
+        "/work/fixtures/reads_oq.bam"
       ],
       "--read-index": [
         "/work/fixtures/reads.bai",
-        "/work/fixtures/groups.bai"
+        "/work/fixtures/groups.bai",
+        "/work/fixtures/reads_oq.bai"
       ],
       "--known-sites": [
         "/work/fixtures/population.vcf",
@@ -13946,11 +13997,13 @@
     "BaseRecalibratorSpark": {
       "--input": [
         "/work/fixtures/reads.bam",
-        "/work/fixtures/groups.bam"
+        "/work/fixtures/groups.bam",
+        "/work/fixtures/reads_oq.bam"
       ],
       "--read-index": [
         "/work/fixtures/reads.bai",
-        "/work/fixtures/groups.bai"
+        "/work/fixtures/groups.bai",
+        "/work/fixtures/reads_oq.bai"
       ],
       "--known-sites": [
         "/work/fixtures/population.vcf",
@@ -14016,7 +14069,8 @@
     "ApplyBQSRSpark": {
       "--input": [
         "/work/fixtures/reads.bam",
-        "/work/fixtures/reads2.bam"
+        "/work/fixtures/reads2.bam",
+        "/work/fixtures/reads_oq.bam"
       ],
       "--output": [
         "/work/out/applybqsr_spark.bam",
@@ -14024,7 +14078,8 @@
       ],
       "--read-index": [
         "/work/fixtures/reads.bai",
-        "/work/fixtures/reads2.bai"
+        "/work/fixtures/reads2.bai",
+        "/work/fixtures/reads_oq.bai"
       ],
       "--bqsr-recal-file": [
         "/work/fixtures/recal.table",
@@ -14080,11 +14135,13 @@
     "BQSRPipelineSpark": {
       "--input": [
         "/work/fixtures/reads.bam",
-        "/work/fixtures/groups.bam"
+        "/work/fixtures/groups.bam",
+        "/work/fixtures/reads_oq.bam"
       ],
       "--read-index": [
         "/work/fixtures/reads.bai",
-        "/work/fixtures/groups.bai"
+        "/work/fixtures/groups.bai",
+        "/work/fixtures/reads_oq.bai"
       ],
       "--known-sites": [
         "/work/fixtures/population.vcf",
