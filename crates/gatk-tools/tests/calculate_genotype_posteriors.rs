@@ -621,3 +621,33 @@ fn a_resource_with_one_count_for_two_alternates_is_refused() {
          record at chr20:367522"
     );
 }
+
+/// GATK 4.7.0.0 on a supporting record of the same start and another reference base: an
+/// `IllegalStateException`, the callset's reference named first.
+#[test]
+fn a_resource_whose_reference_disagrees_is_refused() {
+    let record = |reference: &str| Record {
+        id: ".".to_string(),
+        start: 100,
+        alleles: [(reference, true), ("G", false)]
+            .map(|(bases, is_ref)| Allele {
+                bases: bases.to_string(),
+                is_ref,
+            })
+            .into(),
+        attributes: BTreeMap::new(),
+        genotypes: Vec::new(),
+    };
+    let refusal = gatk_tools::calculate_genotype_posteriors::calculate_posterior_probs(
+        &record("A"),
+        &[record("C")],
+        0,
+        &Options::default(),
+    )
+    .expect_err("two references");
+    assert_eq!(
+        refusal.message("chr20"),
+        "The provided variant file(s) have inconsistent references for the same position(s) at \
+         chr20:100, C* vs. A*"
+    );
+}

@@ -277,22 +277,30 @@ pub fn parse_posteriors_into_prob_space(genotype: &Genotype) -> Option<Vec<f64>>
     })
 }
 
-/// `GATKVariantContextUtils.determineReferenceAllele`: the longest reference among the records
-/// that start where `record` does, so that a deletion in a resource pads a shorter input.
-///
-/// shortcut: Java throws an IllegalStateException when two references of the same length differ;
-/// this keeps the first one. Upgrade if a row ever feeds such a pair.
-fn common_reference(record: &Record, resources: &[Record]) -> Allele {
-    let mut common = record.reference();
-    for resource in resources
+/// `GATKVariantContextUtils.determineReferenceAllele`: the longest reference among the resources
+/// that start where `record` does and the record itself, so that a deletion in a resource pads a
+/// shorter input. Two of one length must be the same bases.
+fn common_reference(record: &Record, resources: &[Record]) -> Result<Allele, Refused> {
+    let mut common: Option<&Allele> = None;
+    for candidate in resources
         .iter()
         .filter(|resource| resource.start == record.start)
+        .chain(std::iter::once(record))
     {
-        if resource.reference().bases.len() > common.bases.len() {
-            common = resource.reference();
+        let mine = candidate.reference();
+        match common {
+            Some(found) if found.bases.len() > mine.bases.len() || found == mine => {}
+            Some(found) if found.bases.len() == mine.bases.len() => {
+                return Err(Refused::References {
+                    start: record.start,
+                    first: found.bases.clone(),
+                    second: mine.bases.clone(),
+                });
+            }
+            _ => common = Some(mine),
         }
     }
-    common.clone()
+    Ok(common.expect("the record's own").clone())
 }
 
 /// `ReferenceConfidenceVariantContextMerger.remapAlleles`: the common reference, then each
@@ -315,21 +323,38 @@ fn remap_alleles(record: &Record, common_ref: &Allele) -> Vec<Allele> {
         .collect()
 }
 
-/// `getAlleleCounts`' refusal: a record at `start` whose AC or MLEAC has not one value for each
-/// alternate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CountMismatch {
-    pub start: i32,
+/// Why the priors of a record cannot be computed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// `getAlleleCounts`: a record at `start` whose AC or MLEAC has not one value for each
+    /// alternate. A `UserException`.
+    Counts { start: i32 },
+    /// `determineReferenceAllele`: two references of one length that differ. An
+    /// `IllegalStateException`.
+    References {
+        start: i32,
+        first: String,
+        second: String,
+    },
 }
 
-impl CountMismatch {
-    /// The `UserException`'s message, for a record of `contig`.
+impl Refused {
+    /// The exception's message, for a record of `contig`.
     pub fn message(&self, contig: &str) -> String {
-        format!(
-            "Variant does not contain the same number of MLE allele counts as alternate alleles \
-             for record at {contig}:{}",
-            self.start
-        )
+        match self {
+            Refused::Counts { start } => format!(
+                "Variant does not contain the same number of MLE allele counts as alternate \
+                 alleles for record at {contig}:{start}"
+            ),
+            Refused::References {
+                start,
+                first,
+                second,
+            } => format!(
+                "The provided variant file(s) have inconsistent references for the same \
+                 position(s) at {contig}:{start}, {first}* vs. {second}*"
+            ),
+        }
     }
 }
 
@@ -342,7 +367,7 @@ pub fn add_allele_counts(
     record: &Record,
     remapped: &[Allele],
     use_ac: bool,
-) -> Result<(), CountMismatch> {
+) -> Result<(), Refused> {
     let allele_counts: Vec<i32> = if record.attributes.contains_key("MLEAC") && !use_ac {
         record.attribute_ints("MLEAC").expect("an MLEAC")
     } else if record.attributes.contains_key("AC") {
@@ -353,7 +378,7 @@ pub fn add_allele_counts(
             .collect()
     };
     if allele_counts.len() + 1 != record.alleles.len() {
-        return Err(CountMismatch {
+        return Err(Refused::Counts {
             start: record.start,
         });
     }
@@ -405,7 +430,7 @@ pub fn calculate_posterior_probs(
     resources: &[Record],
     num_ref_samples_from_missing_resources: i32,
     options: &Options,
-) -> Result<Posteriors, CountMismatch> {
+) -> Result<Posteriors, Refused> {
     let use_discovered_ac_for_missing = !options.ignore_input_samples_for_missing_resources
         && (record.genotypes.len() >= MIN_SAMPLES_TO_USE_INPUTS
             || num_ref_samples_from_missing_resources != 0);
@@ -417,7 +442,7 @@ pub fn calculate_posterior_probs(
         0
     };
 
-    let common_ref = common_reference(record, resources);
+    let common_ref = common_reference(record, resources)?;
     let remapped = remap_alleles(record, &common_ref);
     for resource in resources {
         if resource.start == record.start {
