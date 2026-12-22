@@ -28037,7 +28037,8 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                     crate::vcf_stream::Body::Stream(reader),
                     file,
                     lines,
-                ),
+                )
+                .sites(),
                 sequence_dictionary_of(&driving.header()),
             )
         });
@@ -28237,13 +28238,18 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
         write_variant_output(parser, &output, &out)
     };
     // One record's `apply`: what it writes, if anything, or what it throws.
+    let streamed = readers.is_some();
     let mut apply_one = |source: usize,
-                         record: &htsjdk_vcf::variant::VariantContext|
+                         reached: std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>|
      -> Result<Option<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        let record = &*reached;
         let input = driving.inputs[source].input.name();
         // `MultiVariantWalker.traverse` catches whatever `apply` throws and rethrows it as a
         // `GATKException` naming the locus and the whole record, so the cause is not what prints.
         let wrapped = || {
+            if streamed {
+                return restart();
+            }
             Thrown::non_user(
                 "org.broadinstitute.hellbender.exceptions.GATKException",
                 format!(
@@ -28279,37 +28285,31 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
         let filters = record.filters.clone().unwrap_or_default();
         let evaluate = use_as || of_mode;
         if !vqsr::recalibrates(evaluate, &filters, ignore_all_filters, &ignored) {
-            return Ok(Some(record.clone()));
+            return Ok(Some(reached.into_owned()));
         }
-        let mut out = record.clone();
-        let set = |out: &mut htsjdk_vcf::variant::VariantContext, key: &str, value: Value| match out
-            .attributes
-            .iter_mut()
-            .find(|(name, _)| name == key)
-        {
-            Some(slot) => slot.1 = value,
-            None => out.attributes.push((key.to_string(), value)),
-        };
-        let description = java_variant_context_string(record, input);
+        // What the record is given once its filter is decided, which reads it as it arrived.
+        let mut given: Vec<(&str, Value)> = Vec::new();
+        // The cause's text reaches no one: a refusal below is reported as `wrapped()`.
+        let description = "";
         let filter = if !use_as {
             let (annotation, lod) = match vqsr::site_specific_filtering(
                 record.start as i32,
                 record.stop as i32,
                 &recals,
-                &description,
+                description,
             ) {
                 Ok(found) => found,
                 Err(_) => {
                     return Err(wrapped());
                 }
             };
-            set(&mut out, vqsr::VQS_LOD_KEY, Value::Str(annotation.vqslod));
-            set(&mut out, vqsr::CULPRIT_KEY, Value::Str(annotation.culprit));
+            given.push((vqsr::VQS_LOD_KEY, Value::Str(annotation.vqslod)));
+            given.push((vqsr::CULPRIT_KEY, Value::Str(annotation.culprit)));
             if annotation.positive_label {
-                set(&mut out, vqsr::POSITIVE_LABEL_KEY, Value::Bool(true));
+                given.push((vqsr::POSITIVE_LABEL_KEY, Value::Bool(true)));
             }
             if annotation.negative_label {
-                set(&mut out, vqsr::NEGATIVE_LABEL_KEY, Value::Bool(true));
+                given.push((vqsr::NEGATIVE_LABEL_KEY, Value::Bool(true)));
             }
             cut.filter(lod)
         } else {
@@ -28331,7 +28331,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                 end: record.stop as i32,
                 reference: &reference,
                 alternates: &alternates,
-                record: &description,
+                record: description,
             };
             let (annotations, best) = match vqsr::allele_specific_filtering_with(
                 &site,
@@ -28346,10 +28346,10 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                 }
             };
             if annotations.positive_label {
-                set(&mut out, vqsr::POSITIVE_LABEL_KEY, Value::Bool(true));
+                given.push((vqsr::POSITIVE_LABEL_KEY, Value::Bool(true)));
             }
             if annotations.negative_label {
-                set(&mut out, vqsr::NEGATIVE_LABEL_KEY, Value::Bool(true));
+                given.push((vqsr::NEGATIVE_LABEL_KEY, Value::Bool(true)));
             }
             for (key, list) in [
                 (vqsr::AS_FILTER_STATUS_KEY, &annotations.filter_status),
@@ -28357,7 +28357,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                 (vqsr::AS_CULPRIT_KEY, &annotations.culprit),
             ] {
                 if !list.is_empty() {
-                    set(&mut out, key, Value::Str(list.join(vqsr::LIST_DELIMITER)));
+                    given.push((key, Value::Str(list.join(vqsr::LIST_DELIMITER))));
                 }
             }
             let previous_status = attribute_as_string(record, vqsr::AS_FILTER_STATUS_KEY);
@@ -28370,12 +28370,22 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                 &cut,
             )
         };
+        if !vqsr::writes_out(true, &filter, exclude_filtered) {
+            return Ok(None);
+        }
+        let mut out = reached.into_owned();
+        for (key, value) in given {
+            match out.attributes.iter_mut().find(|(name, _)| name == key) {
+                Some(slot) => slot.1 = value,
+                None => out.attributes.push((key.to_string(), value)),
+            }
+        }
         out.filters = match filter.as_str() {
             vqsr::PASSES_FILTERS => Some(Vec::new()),
             vqsr::UNFILTERED => None,
             other => Some(vec![other.to_string()]),
         };
-        Ok(vqsr::writes_out(true, &filter, exclude_filtered).then_some(out))
+        Ok(Some(out))
     };
 
     // Streamed only where the whole-file writer would write the same bytes from the header alone.
@@ -28402,7 +28412,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     >;
     let (records, mut sink): (Box<dyn Iterator<Item = Reached<'_>>>, _) = match readers.take() {
         Some(readers) => (
-            Box::new(driving.stream(readers).map(|item| {
+            Box::new(driving.stream_copied(readers).map(|item| {
                 item.map(|(source, record)| (source, std::borrow::Cow::Owned(record)))
                     .map_err(|_| restart())
             })),
@@ -28428,7 +28438,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
     let mut line = String::new();
     for item in records {
-        let applied = item.and_then(|(source, record)| apply_one(source, &record));
+        let applied = item.and_then(|(source, record)| apply_one(source, record));
         let Some(stream) = sink.as_mut() else {
             // Read whole: what was written so far is the file, then the refusal.
             match applied {

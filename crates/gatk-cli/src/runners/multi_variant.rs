@@ -336,18 +336,44 @@ impl DrivingVariants {
     ) -> impl Iterator<
         Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
     > + 'a {
+        self.merging(readers, false)
+    }
+
+    /// [`stream`](Self::stream) for a tool that writes the genotypes as the files have them, which
+    /// the reference then never parses.
+    pub fn stream_copied<'a>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+    ) -> impl Iterator<
+        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
+    > + 'a {
+        self.merging(readers, true)
+    }
+
+    fn merging<'a>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+        copied: bool,
+    ) -> impl Iterator<
+        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
+    > + 'a {
         let contigs = self.merged.contigs();
         let inputs: Vec<_> = readers
             .into_iter()
             .zip(&self.inputs)
             .map(|((lines, header_lines), driving)| {
                 let contigs = contigs.clone();
-                crate::vcf_stream::Records::new(
+                let records = crate::vcf_stream::Records::new(
                     crate::vcf_stream::Body::Stream(lines),
                     &driving.file,
                     header_lines,
-                )
-                .map(move |record| {
+                );
+                let records = if copied {
+                    records.deferring(&driving.file)
+                } else {
+                    records
+                };
+                records.map(move |record| {
                     record.map(|record| {
                         (
                             engine::key_of(&contigs, &record.contig, record.start),
