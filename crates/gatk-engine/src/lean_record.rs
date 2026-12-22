@@ -84,58 +84,94 @@ fn next_tag(block: &[u8]) -> Option<(&[u8], &[u8])> {
     block.split_at_checked(3 + width)
 }
 
-/// The same record with its tags as `SAMRecord` writes them once one has been set or dropped: in
-/// the order of its list, each integer in its smallest type. For a caller that changes a tag of
-/// every read, and would make that list of an aligner's own order each time.
-///
-/// `None` where the tags are in order already or take the list to answer, a name twice say.
-pub(crate) fn ordered<'a>(bytes: &[u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
-    const MOST: usize = 32;
-    let mut tags: [(Tag, &[u8]); MOST] = [(Tag::new(b"\0\0"), &[]); MOST];
-    let mut count = 0;
-    let mut rest = sections(bytes)?.tags;
-    let start = bytes.len() - rest.len();
-    let mut in_order = true;
-    while !rest.is_empty() {
-        let (tag, after) = next_tag(rest)?;
-        let name = Tag::new(&[tag[0], tag[1]]);
-        // Inserted where it goes: there are few, and most follow the last.
-        let mut at = count;
-        while at > 0 && tags[at - 1].0 > name {
-            at -= 1;
+/// The most tags a [`Listed`] holds.
+const MOST_TAGS: usize = 32;
+
+/// The tags of a record, in the order `SAMRecord` lists them.
+struct Listed<'a> {
+    tags: [(Tag, &'a [u8]); MOST_TAGS],
+    count: usize,
+    /// Whether they were in that order.
+    in_order: bool,
+}
+
+impl<'a> Listed<'a> {
+    /// `None` where it takes `Tags` to say what the list is, for a name twice say.
+    fn new(mut rest: &'a [u8]) -> Option<Self> {
+        let mut tags: [(Tag, &[u8]); MOST_TAGS] = [(Tag::new(b"\0\0"), &[]); MOST_TAGS];
+        let mut count = 0;
+        let mut in_order = true;
+        while !rest.is_empty() {
+            let (tag, after) = next_tag(rest)?;
+            let name = Tag::new(&[tag[0], tag[1]]);
+            // Inserted where it goes: there are few, and most follow the last.
+            let mut at = count;
+            while at > 0 && tags[at - 1].0 > name {
+                at -= 1;
+            }
+            if count == MOST_TAGS || at > 0 && tags[at - 1].0 == name {
+                return None;
+            }
+            in_order &= at == count;
+            tags.copy_within(at..count, at + 1);
+            tags[at] = (name, tag);
+            count += 1;
+            rest = after;
         }
-        if count == MOST || at > 0 && tags[at - 1].0 == name {
-            return None;
-        }
-        in_order &= at == count;
-        tags.copy_within(at..count, at + 1);
-        tags[at] = (name, tag);
-        count += 1;
-        rest = after;
+        Some(Listed {
+            tags,
+            count,
+            in_order,
+        })
     }
-    if in_order {
-        return None;
-    }
-    out.clear();
-    out.extend_from_slice(&bytes[..start]);
-    for (name, tag) in &tags[..count] {
-        let value = &tag[3..];
-        let value = match tag[2] {
-            b'c' => i64::from(value[0] as i8),
-            b'C' => i64::from(value[0]),
-            b's' => i64::from(short(value, 0) as i16),
-            b'S' => i64::from(short(value, 0)),
-            b'i' => i64::from(int(value, 0)),
-            b'I' => i64::from(int(value, 0) as u32),
-            _ => {
-                out.extend_from_slice(tag);
+
+    /// The tags but `dropped` behind the `fields` of a record, as the list writes them once one has
+    /// been set or dropped: each integer in its smallest type.
+    fn write(&self, fields: &[u8], dropped: Option<Tag>, out: &mut Vec<u8>) -> Option<()> {
+        out.clear();
+        out.extend_from_slice(fields);
+        for (name, tag) in &self.tags[..self.count] {
+            if dropped == Some(*name) {
                 continue;
             }
-        };
-        write_tag(out, *name, &TagValue::Int(value)).ok()?;
+            let value = &tag[3..];
+            let value = match tag[2] {
+                b'c' => i64::from(value[0] as i8),
+                b'C' => i64::from(value[0]),
+                b's' => i64::from(short(value, 0) as i16),
+                b'S' => i64::from(short(value, 0)),
+                b'i' => i64::from(int(value, 0)),
+                b'I' => i64::from(int(value, 0) as u32),
+                _ => {
+                    out.extend_from_slice(tag);
+                    continue;
+                }
+            };
+            write_tag(out, *name, &TagValue::Int(value)).ok()?;
+        }
+        set_length(out);
+        Some(())
     }
-    let length = out.len() as i32 - 4;
-    out[..4].copy_from_slice(&length.to_le_bytes());
+}
+
+/// The length word of a record's bytes, which leaves itself out.
+fn set_length(bytes: &mut [u8]) {
+    let length = bytes.len() as i32 - 4;
+    bytes[..4].copy_from_slice(&length.to_le_bytes());
+}
+
+/// The same record with its tags as `SAMRecord` writes them once one has been set or dropped. For
+/// a caller that changes a tag of every read, and would make that list of an aligner's own order
+/// each time.
+///
+/// `None` where the tags are in order already or take the list to answer.
+pub(crate) fn ordered<'a>(bytes: &[u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    let tags = sections(bytes)?.tags;
+    let listed = Listed::new(tags)?;
+    if listed.in_order {
+        return None;
+    }
+    listed.write(&bytes[..bytes.len() - tags.len()], None, out)?;
     Some(out)
 }
 
@@ -208,8 +244,7 @@ impl Lean {
         }
         // Told apart past the length, which is only set below.
         if self.wanted[4..] != *self.held.get(4..).unwrap_or_default() {
-            let length = self.wanted.len() as i32 - 4;
-            self.wanted[..4].copy_from_slice(&length.to_le_bytes());
+            set_length(&mut self.wanted);
             record.tags = BamRecord::decode(&self.wanted).ok()??.0.tags;
             std::mem::swap(&mut self.held, &mut self.wanted);
         }
@@ -260,6 +295,51 @@ impl AsRead {
             record: record.clone(),
             bytes: Some(bytes.into()),
         })
+    }
+
+    /// [`Self::new`] for a read that is written without `dropped`, whether it has one or not.
+    pub(crate) fn without(
+        dropped: Tag,
+        bytes: &[u8],
+        lean: &mut Lean,
+        out: &mut Vec<u8>,
+    ) -> Option<Self> {
+        let record = lean.decode(bytes)?;
+        let tags = sections(bytes)?.tags;
+        let fields = &bytes[..bytes.len() - tags.len()];
+        Listed::new(tags)?.write(fields, Some(dropped), out)?;
+        written_alike(bytes, record).then(|| AsRead {
+            record: record.clone(),
+            bytes: Some(out.as_slice().into()),
+        })
+    }
+
+    /// Gives a read of [`Self::without`] these flags, and the tag it was left without this value
+    /// if any. What the read is looked at as keeps the flags it came with.
+    pub fn mark(&mut self, flags: u16, tag: Tag, value: Option<&str>) {
+        let Some(bytes) = &mut self.bytes else {
+            let record = Rc::make_mut(&mut self.record);
+            record.flags = flags;
+            record.tags.remove(tag);
+            if let Some(value) = value {
+                record.tags.insert(tag, TagValue::Str(value.to_string()));
+            }
+            return;
+        };
+        bytes[18..20].copy_from_slice(&flags.to_le_bytes());
+        if let Some(value) = value {
+            let mut rest = sections(bytes).map_or(&[][..], |sections| sections.tags);
+            while let Some((first, after)) = next_tag(rest) {
+                if Tag::new(&[first[0], first[1]]) > tag {
+                    break;
+                }
+                rest = after;
+            }
+            let (before, after) = bytes.split_at(bytes.len() - rest.len());
+            let mut marked = [before, &tag.name(), b"Z", value.as_bytes(), b"\0", after].concat();
+            set_length(&mut marked);
+            *bytes = marked.into();
+        }
     }
 
     /// The bytes, or the record there are none for.
@@ -363,6 +443,39 @@ mod tests {
             assert_eq!(ordered.encode(), listed.encode(), "{tags:?}");
             assert_eq!(ordered, listed, "{tags:?}");
         }
+    }
+
+    #[test]
+    fn a_marked_read_is_written_as_the_record_marked() {
+        let mut lean = Lean::new(Fields {
+            bases: false,
+            tags: &[],
+        });
+        let dt = Tag::new(b"DT");
+        let mut out = Vec::new();
+        let mut kept = 0;
+        for tags in TAGS {
+            let bytes = read("r1", &[3 << 4], b"ACG", 30, tags);
+            let Some(mut read) = AsRead::without(dt, &bytes, &mut lean, &mut out) else {
+                continue;
+            };
+            kept += 1;
+            for value in [None, Some("SQ")] {
+                let mut record = BamRecord::decode(&bytes).unwrap().unwrap().0;
+                record.flags = 0x453;
+                record.tags.remove(dt);
+                if let Some(value) = value {
+                    record.tags.insert(dt, TagValue::Str(value.to_string()));
+                }
+                read.mark(0x453, dt, value);
+                let written = read.bytes.as_deref().unwrap();
+                assert_eq!(written, record.encode().unwrap(), "{tags:?}");
+                let mut whole = AsRead::from(BamRecord::decode(&bytes).unwrap().unwrap().0);
+                whole.mark(0x453, dt, value);
+                assert_eq!(*whole.into_parts().unwrap_err(), record);
+            }
+        }
+        assert_eq!(kept, 7);
     }
 
     #[test]

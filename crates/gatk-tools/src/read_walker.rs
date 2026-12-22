@@ -26,6 +26,7 @@ use gatk_engine::reads::{ReadsDataSource, ReadsError, Records};
 use gatk_engine::reference::ReferenceFileSource;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::tag::Tag;
 
 /// One `apply` call: the read, and the reference context built from its interval.
 pub struct Applied {
@@ -145,6 +146,22 @@ pub fn traverse_as_read<'a>(
         std::iter::from_fn(move || records.next_as_read(&mut lean))
     };
     traverse_as(source, intervals, false, as_read, filter)
+}
+
+/// [`traverse_iter`], the reads as [`Records::next_without`] gives them. `filter` looks at
+/// `fields`.
+pub fn traverse_without<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    fields: Fields,
+    dropped: Tag,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<AsRead, ReadsError>> + 'a, ReadsError> {
+    let without = move |mut records: Records<'a>| {
+        let (mut lean, mut scratch) = (Lean::new(fields), Vec::new());
+        std::iter::from_fn(move || records.next_without(dropped, &mut lean, &mut scratch))
+    };
+    traverse_as(source, intervals, false, without, filter)
 }
 
 /// [`traverse_iter`], the reads as [`Records::with_ordered_tags`] gives them.

@@ -47,6 +47,7 @@ use std::thread::JoinHandle;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::BamReader;
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::tag::Tag;
 use htsjdk_bgzf::read::BgzfReader;
 use htsjdk_bgzf::vfp;
 
@@ -1280,6 +1281,21 @@ impl<'a> Records<'a> {
             Some(read) => Ok(Some(read)),
             None => Ok(decoded(bytes)?.map(AsRead::from)),
         })
+    }
+
+    /// [`Self::next_as_read`] for a caller that then marks it with a `dropped` of its own.
+    pub fn next_without(
+        &mut self,
+        dropped: Tag,
+        lean: &mut Lean,
+        scratch: &mut Vec<u8>,
+    ) -> Option<Result<AsRead, ReadsError>> {
+        self.next_as(
+            &mut |bytes| match AsRead::without(dropped, bytes, lean, scratch) {
+                Some(read) => Ok(Some(read)),
+                None => Ok(decoded(bytes)?.map(AsRead::from)),
+            },
+        )
     }
 
     fn next_as<T: Borrow<BamRecord> + From<BamRecord>>(

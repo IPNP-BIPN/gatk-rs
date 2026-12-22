@@ -27,8 +27,8 @@ use htsjdk_metrics::file::{Histogram, MetricBean, MetricsFile, Value};
 /// `LibraryIdGenerator.UNKNOWN_LIBRARY`.
 pub const UNKNOWN_LIBRARY: &str = "Unknown Library";
 /// `MarkDuplicates.DUPLICATE_TYPE_TAG`, and its two values.
-const DUPLICATE_TYPE: [u8; 2] = *b"DT";
-const SEQUENCING: &str = "SQ";
+pub const DUPLICATE_TYPE: [u8; 2] = *b"DT";
+pub const SEQUENCING: &str = "SQ";
 const LIBRARY: &str = "LB";
 /// The markers `mark` reads back off a name: never a duplicate, and an optical duplicate.
 const NO_OPTICAL_MARKER: i32 = -1;
@@ -1521,41 +1521,64 @@ pub fn answers(
 }
 
 impl Answers {
-    /// Marks the traversal's read `ordinal` and returns the optical count it carries for the
-    /// metrics.
+    /// What the traversal's read `ordinal` is marked with.
     ///
     /// The verdict is the name's, so the reads of a name are marked alike whatever order they
     /// come in; only which of them carries the count depends on it, and the metrics only sum it.
-    pub fn mark(&mut self, ordinal: u64, record: &mut BamRecord) -> i32 {
-        let tag = Tag::new(&DUPLICATE_TYPE);
+    pub fn verdict(&mut self, ordinal: u64, record: &BamRecord) -> Mark {
         let value = &mut self.values[self.groups[ordinal as usize] as usize];
-        record.flags &= !DUPLICATE;
-        record.tags.remove(tag);
-        let mut count = NO_OPTICAL_MARKER;
+        let mut mark = Mark {
+            flags: record.flags & !DUPLICATE,
+            kind: None,
+            optical: NO_OPTICAL_MARKER,
+        };
         match *value {
             OPTICAL_DUPLICATE_MARKER => {
-                record.flags |= DUPLICATE;
-                record
-                    .tags
-                    .insert(tag, TagValue::Str(SEQUENCING.to_string()));
+                mark.flags |= DUPLICATE;
+                mark.kind = Some(SEQUENCING);
             }
             NOT_KEPT => {
                 let unmapped_pair = read::is_unmapped(record)
                     && (!read::is_paired(record) || read::mate_is_unmapped(record));
                 if !unmapped_pair && (self.mark_unmapped_mates || !read::is_unmapped(record)) {
-                    record.flags |= DUPLICATE;
-                    if self.tagging == Tagging::All {
-                        record.tags.insert(tag, TagValue::Str(LIBRARY.to_string()));
-                    }
+                    mark.flags |= DUPLICATE;
+                    mark.kind = (self.tagging == Tagging::All).then_some(LIBRARY);
                 }
             }
             _ => {
                 if self.mark_unmapped_mates || !read::is_unmapped(record) {
-                    count = std::mem::replace(value, NO_OPTICAL_MARKER);
+                    mark.optical = std::mem::replace(value, NO_OPTICAL_MARKER);
                 }
             }
         }
-        count
+        mark
+    }
+
+    /// Marks the traversal's read `ordinal` and returns the optical count it carries for the
+    /// metrics.
+    pub fn mark(&mut self, ordinal: u64, record: &mut BamRecord) -> i32 {
+        let mark = self.verdict(ordinal, record);
+        let tag = Tag::new(&DUPLICATE_TYPE);
+        record.flags = mark.flags;
+        record.tags.remove(tag);
+        if let Some(kind) = mark.kind {
+            record.tags.insert(tag, TagValue::Str(kind.to_string()));
+        }
+        mark.optical
+    }
+}
+
+/// What one read is marked with: its flags, the `DT` it carries if any, and the optical count for
+/// the metrics.
+pub struct Mark {
+    pub flags: u16,
+    pub kind: Option<&'static str>,
+    pub optical: i32,
+}
+
+impl Mark {
+    pub fn is_duplicate(&self) -> bool {
+        self.flags & DUPLICATE != 0
     }
 }
 
@@ -1739,8 +1762,8 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    /// One marked read, with the optical count [`Answers::mark`] returned for it.
-    pub fn add(&mut self, record: &BamRecord, optical: i32, header: &SamHeader) {
+    /// One read, whether it is marked a duplicate, and the optical count it carries.
+    pub fn add(&mut self, record: &BamRecord, duplicate: bool, optical: i32, header: &SamHeader) {
         let library = group_index(record, header)
             .map_or(UNKNOWN_LIBRARY, |group| library_name(header, group));
         if !self.rows.contains_key(library) {
@@ -1766,7 +1789,7 @@ impl Metrics {
         } else {
             row.read_pairs_examined += 1;
         }
-        if read::is_duplicate(record) && !other && !unmapped {
+        if duplicate && !other && !unmapped {
             if mate {
                 row.read_pair_duplicates += 1;
             } else {
@@ -1817,7 +1840,7 @@ impl Metrics {
 pub fn metrics_file(marked: &Marked, header: &SamHeader, headers: &[String]) -> String {
     let mut metrics = Metrics::default();
     for (record, optical) in marked.reads.iter().zip(&marked.optical_counts) {
-        metrics.add(record, *optical, header);
+        metrics.add(record, read::is_duplicate(record), *optical, header);
     }
     metrics.file(header, headers)
 }

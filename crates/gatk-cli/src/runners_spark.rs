@@ -5808,25 +5808,44 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
 
     // The second pass: each read marked, counted for the metrics, and kept unless removed.
     let metrics = std::cell::RefCell::new(md::Metrics::default());
+    let duplicate_type = htsjdk_bam::tag::Tag::new(&md::DUPLICATE_TYPE);
+    let to_mark = |at: usize| -> Result<Reads<'_, AsRead>, Thrown> {
+        if translating || !looks_at_no_more(&filters) {
+            return Ok(Box::new(
+                traversal(at)?.map(|record| record.map(AsRead::from)),
+            ));
+        }
+        let kept = &kept[at];
+        let records = gatk_tools::read_walker::traverse_without(
+            &sources[at],
+            &intervals,
+            MARKED_BY,
+            duplicate_type,
+            kept,
+        );
+        let records = records.map_err(traversal_failure)?;
+        Ok(Box::new(
+            records.map(|record| record.map_err(traversal_failure)),
+        ))
+    };
     let traversed = (0..sources.len())
-        .flat_map(|at| traversal(at).unwrap_or_else(|error| Box::new(std::iter::once(Err(error)))));
-    let marked = (0..).zip(traversed).filter_map(|(ordinal, record)| {
-        let mut record = match record {
-            Ok(record) => record,
+        .flat_map(|at| to_mark(at).unwrap_or_else(|error| Box::new(std::iter::once(Err(error)))));
+    let marked = (0..).zip(traversed).filter_map(|(ordinal, read)| {
+        let mut read = match read {
+            Ok(read) => read,
             Err(error) => return Some(Err(error)),
         };
-        let optical = answers.mark(ordinal, &mut record);
-        metrics.borrow_mut().add(&record, optical, &header);
-        let removed = if remove_all {
-            gatk_engine::read::is_duplicate(&record)
-        } else {
-            remove_sequencing
-                && matches!(
-                    record.tags.get(htsjdk_bam::tag::Tag::new(b"DT")),
-                    Some(htsjdk_bam::tag::TagValue::Str(kind)) if kind == "SQ"
-                )
+        let mark = answers.verdict(ordinal, read.borrow());
+        let duplicate = mark.is_duplicate();
+        metrics
+            .borrow_mut()
+            .add(read.borrow(), duplicate, mark.optical, &header);
+        let removed = match remove_all {
+            true => duplicate,
+            false => remove_sequencing && mark.kind == Some(md::SEQUENCING),
         };
-        (!removed).then_some(Ok(record))
+        read.mark(mark.flags, duplicate_type, mark.kind);
+        (!removed).then_some(Ok(read))
     });
     let mut sorted = header.clone();
     sorted.set_sort_order("coordinate");
@@ -5955,7 +5974,7 @@ enum MarkedOrder {
 /// takes them as they are asked for.
 fn sort_marked<'a>(
     parser: &Parser,
-    marked: impl Iterator<Item = Result<BamRecord, Thrown>> + 'a,
+    marked: impl Iterator<Item = Result<impl Into<Written<'static>>, Thrown>> + 'a,
     order: MarkedOrder,
     output: &str,
 ) -> Result<Taken<'a>, Thrown> {
@@ -5964,7 +5983,7 @@ fn sort_marked<'a>(
         MarkedOrder::InPlace(count) => {
             let output = output.to_string();
             let sorted = gatk_tools::external_sort::sort_in_place(
-                marked.map(|record| record.map(SortedRead::new)),
+                marked.map(|read| read.map(|read| SortedRead::from(read.into()))),
                 SORT_BUDGET,
                 tmp_dir(parser),
                 move |error| sort_failure(&output)(error),
