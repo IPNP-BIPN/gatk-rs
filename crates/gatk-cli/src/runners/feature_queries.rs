@@ -408,11 +408,8 @@ impl Codec {
             // the block by then.
             // shortcut: a `###` before the malformed line would let the query end first; read up to
             // each when a mask needs it.
-            Codec::Gff3 => match gatk_tools::gene_expression_evaluation::parse_gff3(text) {
-                Ok(features) => Box::new(
-                    (features.into_iter())
-                        .map(|one| Ok((one.base.contig, one.base.start, one.base.end, None))),
-                ),
+            Codec::Gff3 => match gff3_loci(text) {
+                Ok(loci) => Box::new(loci.into_iter().map(Ok)),
                 Err(message) => Box::new(std::iter::once(Err(Unread(
                     "htsjdk.tribble.TribbleException",
                     message,
@@ -458,6 +455,22 @@ fn has_table_header(lines: &mut LineReader) -> std::io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Where the features of a gff3 are, in the file's order.
+fn gff3_loci(text: &str) -> Result<Vec<Place>, String> {
+    use gatk_tools::gene_expression_evaluation::Gff3Line;
+    let mut loci = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        match Gff3Line::read(line, index + 1)? {
+            Gff3Line::Feature(one) => {
+                loci.push((one.contig.into_owned(), one.start, one.end, None))
+            }
+            Gff3Line::Fasta => break,
+            Gff3Line::Other | Gff3Line::Flush => {}
+        }
+    }
+    Ok(loci)
 }
 
 /// `TableCodec.decode`, whose first column is a `SimpleInterval`.

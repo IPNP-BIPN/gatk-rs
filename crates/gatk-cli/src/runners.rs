@@ -14068,49 +14068,43 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
             intervals.clone()
         };
 
-    let text = {
-        let bytes = std::fs::read(&gff_path).map_err(|_| {
-            Thrown::user(format!(
-                "Couldn't read file {gff_path}. Error was: {gff_path}"
-            ))
-        })?;
-        if bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-            gunzip(&bytes).map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
+    let unread = |_| {
+        Thrown::user(format!(
+            "Couldn't read file {gff_path}. Error was: {gff_path}"
+        ))
     };
-    let gff = gee::parse_gff3(&text).map_err(|message| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(message),
-    })?;
+    let mut file = std::io::BufReader::new(std::fs::File::open(&gff_path).map_err(unread)?);
+    let first = std::io::BufRead::fill_buf(&mut file).map_err(unread)?;
+    let lines: Box<dyn std::io::BufRead + Send> = if first.starts_with(&[0x1f, 0x8b]) {
+        let text = flate2::bufread::MultiGzDecoder::new(file);
+        Box::new(std::io::BufReader::new(text))
+    } else {
+        Box::new(file)
+    };
+    let mut lines = crate::vcf_stream::LineReader::new(lines, false);
+    let mut line = String::new();
+    let mut annotation = gee::Annotation::new(&grouping, &overlap, label);
+    while (lines.next_line(&mut line))
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?
+    {
+        let more = annotation.read(&line).map_err(|message| Thrown {
+            failure: Failure::User,
+            exception: "htsjdk.tribble.TribbleException",
+            message: Some(message),
+        })?;
+        if !more {
+            break;
+        }
+    }
+    let annotated = annotation.finish();
+    let by_place = gatk_engine::contig_spans::ContigSpans::new(&annotated);
     let mut features: Vec<gee::GroupingFeature> = Vec::new();
     // The features at each place, among which an equal one is looked for.
-    let mut placed: std::collections::HashMap<(String, i32, i32), Vec<usize>> = Default::default();
+    let mut placed: std::collections::HashMap<(&str, i32, i32), Vec<usize>> = Default::default();
     for interval in &all_intervals {
-        for (index, feature) in gff.iter().enumerate() {
+        for feature in by_place.overlapping(interval) {
             let base = &feature.base;
-            if base.contig != interval.contig
-                || base.start > interval.end
-                || base.end < interval.start
-                || !grouping.contains(&base.kind)
-            {
-                continue;
-            }
-            let overlaps: Vec<gee::Interval> = gee::descendants(&gff, index)
-                .into_iter()
-                .filter(|child| overlap.contains(&gff[*child].base.kind))
-                .map(|child| gee::Interval {
-                    contig: gff[child].base.contig.clone(),
-                    start: gff[child].base.start,
-                    end: gff[child].base.end,
-                })
-                .collect();
-            // `shrinkBaseData`: only the label attribute survives.
-            let mut shrunk = base.clone();
-            shrunk.attributes.retain(|key, _| key == label.key());
-            if label.value(&shrunk).is_none() {
+            if label.value(base).is_none() {
                 return Err(Thrown::user(format!(
                     "no geneid field {} found in feature at {}:{}-{}",
                     if label == gee::FeatureLabel::Id {
@@ -14118,29 +14112,28 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
                     } else {
                         "NAME"
                     },
-                    shrunk.contig,
-                    shrunk.start,
-                    shrunk.end
+                    base.contig,
+                    base.start,
+                    base.end
                 )));
             }
             let here = placed
-                .entry((shrunk.contig.clone(), shrunk.start, shrunk.end))
+                .entry((base.contig.as_str(), base.start, base.end))
                 .or_default();
-            match here.iter().find(|known| features[**known].base == shrunk) {
+            match here.iter().find(|known| features[**known].base == *base) {
+                // The same one again, under another interval.
+                Some(known) if features[*known].overlaps == feature.overlaps => {}
                 Some(known) => {
                     let known = &mut features[*known];
-                    for interval in overlaps {
-                        if !known.overlaps.contains(&interval) {
-                            known.overlaps.push(interval);
+                    for interval in &feature.overlaps {
+                        if !known.overlaps.contains(interval) {
+                            known.overlaps.push(interval.clone());
                         }
                     }
                 }
                 None => {
                     here.push(features.len());
-                    features.push(gee::GroupingFeature {
-                        base: shrunk,
-                        overlaps,
-                    });
+                    features.push(feature.clone());
                 }
             }
         }
@@ -14168,66 +14161,65 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
             }
         }
     };
-    let name_of = |index: i32| -> Option<String> {
-        header.sequences.get(index as usize).map(|s| s.name.clone())
+    let name_of = |index: i32| -> Option<&str> {
+        let sequence = header.sequences.get(index as usize);
+        sequence.map(|sequence| sequence.name.as_str())
     };
+    // `find`, which looks for one tag and does not list them all.
     let int_tag = |read: &BamRecord, tag: &[u8; 2]| -> Option<i32> {
-        match read.tags.get(htsjdk_bam::tag::Tag::new(tag)) {
+        match read.tags.find(htsjdk_bam::tag::Tag::new(tag)).as_deref() {
             Some(htsjdk_bam::tag::TagValue::Int(value)) => Some(*value as i32),
             _ => None,
         }
     };
-    let blocks_of =
-        |cigar: &htsjdk_bam::cigar::Cigar, start: i32, contig: &str| -> Vec<gee::Interval> {
-            htsjdk_bam::alignment_block::alignment_blocks(cigar, start)
-                .into_iter()
-                .map(|block| gee::Interval {
-                    contig: contig.to_string(),
-                    start: block.reference_start,
-                    end: block.reference_start + block.length - 1,
-                })
-                .collect()
-        };
+    let blocks_of = |cigar: &htsjdk_bam::cigar::Cigar, start: i32| -> Vec<gee::Span> {
+        let blocks = htsjdk_bam::alignment_block::alignment_blocks(cigar, start).into_iter();
+        let span = |start: i32, length: i32| (start, start + length - 1);
+        blocks
+            .map(|block| span(block.reference_start, block.length))
+            .collect()
+    };
     let refused = |error: gee::CountError| Thrown::non_user(error.java_class(), error.message());
     let mut counter = gee::Counter::new(&features, &settings).map_err(refused)?;
     for read in gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &keep)
         .map_err(reads_traversal_error)?
     {
-        let read = &read.map_err(reads_traversal_error)?;
-        let contig = name_of(read.reference_index).unwrap_or_default();
-        let mate_contig = name_of(read.mate_reference_index);
-        let mate_blocks = match read.tags.get(htsjdk_bam::tag::Tag::new(b"MC")) {
-            Some(htsjdk_bam::tag::TagValue::Str(text)) => {
-                htsjdk_bam::text_parse::parse_cigar(text).ok().map(|cigar| {
-                    blocks_of(
-                        &cigar,
-                        read.mate_alignment_start,
-                        mate_contig.as_deref().unwrap_or(""),
-                    )
-                })
-            }
-            _ => None,
+        let record = read.map_err(reads_traversal_error)?;
+        let mut read = gee::Read {
+            name: &record.read_name,
+            contig: name_of(record.reference_index).unwrap_or_default(),
+            start: record.alignment_start,
+            blocks: Vec::new(),
+            end: record.alignment_end(),
+            reverse: record.flags & 0x10 != 0,
+            paired: record.flags & 0x1 != 0,
+            proper_pair: record.flags & 0x2 != 0,
+            first_of_pair: record.flags & 0x1 != 0 && record.flags & 0x40 != 0,
+            mate_unmapped: record.flags & 0x8 != 0,
+            mate_contig: name_of(record.mate_reference_index),
+            mate_start: (record.mate_alignment_start > 0).then_some(record.mate_alignment_start),
+            mate_blocks: None,
+            mate_reverse: record.flags & 0x20 != 0,
+            mate_quality: int_tag(&record, b"MQ"),
+            mapping_quality: i32::from(record.mapping_quality),
+            hits: None,
+            fragment_length: record.inferred_insert_size,
         };
-        let read = gee::Read {
-            name: read.read_name.clone(),
-            contig: contig.clone(),
-            start: read.alignment_start,
-            blocks: blocks_of(&read.cigar, read.alignment_start, &contig),
-            end: read.alignment_end(),
-            reverse: read.flags & 0x10 != 0,
-            paired: read.flags & 0x1 != 0,
-            proper_pair: read.flags & 0x2 != 0,
-            first_of_pair: read.flags & 0x1 != 0 && read.flags & 0x40 != 0,
-            mate_unmapped: read.flags & 0x8 != 0,
-            mate_contig,
-            mate_start: (read.mate_alignment_start > 0).then_some(read.mate_alignment_start),
-            mate_blocks,
-            mate_reverse: read.flags & 0x20 != 0,
-            mate_quality: int_tag(read, b"MQ"),
-            mapping_quality: i32::from(read.mapping_quality),
-            hits: int_tag(read, b"NH"),
-            fragment_length: read.inferred_insert_size,
+        // Half the reads are the second of their pair, and what they cover need not be known.
+        let Some(with_mate) = counter.counted_with_mate(&read).map_err(refused)? else {
+            continue;
         };
+        read.hits = int_tag(&record, b"NH");
+        read.blocks = blocks_of(&record.cigar, record.alignment_start);
+        if with_mate {
+            let mate_cigar = record
+                .tags
+                .with_str(htsjdk_bam::tag::Tag::new(b"MC"), |text| {
+                    text.and_then(|text| htsjdk_bam::text_parse::parse_cigar(text).ok())
+                });
+            read.mate_blocks =
+                mate_cigar.map(|cigar| blocks_of(&cigar, record.mate_alignment_start));
+        }
         counter.add(&read).map_err(refused)?;
     }
     let coverages = counter.finish();

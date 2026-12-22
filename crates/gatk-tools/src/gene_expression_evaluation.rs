@@ -61,7 +61,10 @@
 
 use gatk_engine::base_recalibration_engine::round_to_n_decimal_places;
 use gatk_engine::tsv_table::{java_double_to_string, quote_if_needed};
+use gatk_engine::variant_source::Located;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 /// `htsjdk.tribble.annotation.Strand`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -94,32 +97,17 @@ impl Strand {
 /// A closed interval on one contig, as `htsjdk.samtools.util.Interval` is used here.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Interval {
-    pub contig: String,
+    pub contig: Rc<str>,
     pub start: i32,
     pub end: i32,
 }
 
-impl Interval {
-    pub fn length(&self) -> i32 {
-        self.end - self.start + 1
-    }
+/// A run of the reference, its first base and its last, on a contig that goes without saying.
+pub type Span = (i32, i32);
 
-    /// `getIntersectionLength`, which is zero for intervals that do not meet.
-    pub fn intersection_length(&self, other: &Interval) -> i32 {
-        if self.contig != other.contig {
-            return 0;
-        }
-        (self.end.min(other.end) - self.start.max(other.start) + 1).max(0)
-    }
-
-    fn overlaps(&self, other: &Interval) -> bool {
-        self.intersection_length(other) > 0
-    }
-
-    /// `withinDistanceOf(other, 1)`, which is what makes abutting intervals merge.
-    fn abuts(&self, other: &Interval) -> bool {
-        self.contig == other.contig && self.start <= other.end + 1 && other.start <= self.end + 1
-    }
+/// `getIntersectionLength`, which is zero for spans that do not meet.
+fn shared(one: Span, other: Span) -> i32 {
+    (one.1.min(other.1) - one.0.max(other.0) + 1).max(0)
 }
 
 /// `Gff3BaseData`, shrunk as `shrinkBaseData` shrinks it: every attribute but the label is dropped
@@ -165,23 +153,36 @@ pub struct GroupingFeature {
     pub overlaps: Vec<Interval>,
 }
 
+impl Located for GroupingFeature {
+    fn contig(&self) -> &str {
+        &self.base.contig
+    }
+    fn start(&self) -> i32 {
+        self.base.start
+    }
+    fn stop(&self) -> i32 {
+        self.base.end
+    }
+}
+
 /// One read, reduced to what the counting reads off it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Read {
-    pub name: String,
-    pub contig: String,
+pub struct Read<'a> {
+    pub name: &'a str,
+    pub contig: &'a str,
     pub start: i32,
-    /// Alignment blocks, already decoded from the cigar: the runs of reference the read covers.
-    pub blocks: Vec<Interval>,
+    /// Alignment blocks, already decoded from the cigar: the runs of `contig` the read covers.
+    pub blocks: Vec<Span>,
     pub end: i32,
     pub reverse: bool,
     pub paired: bool,
     pub proper_pair: bool,
     pub first_of_pair: bool,
     pub mate_unmapped: bool,
-    pub mate_contig: Option<String>,
+    pub mate_contig: Option<&'a str>,
     pub mate_start: Option<i32>,
-    pub mate_blocks: Option<Vec<Interval>>,
+    /// The mate's, on the mate's contig.
+    pub mate_blocks: Option<Vec<Span>>,
     pub mate_reverse: bool,
     /// The `MQ` tag, absent when it was never written.
     pub mate_quality: Option<i32>,
@@ -200,6 +201,8 @@ pub enum CountError {
     MissingMateQuality,
     /// A good pair with no `MC` tag, when the read is spliced.
     MissingMateCigar,
+    /// An `NH` tag below one.
+    NoHits(i32),
     /// A grouping feature carrying no value under the label key.
     NoLabel {
         key: String,
@@ -213,9 +216,9 @@ impl CountError {
     pub fn java_class(&self) -> &'static str {
         match self {
             CountError::UnpairedRead => "java.lang.IllegalStateException",
-            CountError::MissingMateQuality | CountError::MissingMateCigar => {
-                "org.broadinstitute.hellbender.exceptions.GATKException"
-            }
+            CountError::MissingMateQuality
+            | CountError::MissingMateCigar
+            | CountError::NoHits(_) => "org.broadinstitute.hellbender.exceptions.GATKException",
             CountError::NoLabel { .. } => "org.broadinstitute.hellbender.exceptions.UserException",
         }
     }
@@ -232,6 +235,7 @@ impl CountError {
             CountError::MissingMateCigar => {
                 "Mate cigar must be present if using spliced reads".to_string()
             }
+            CountError::NoHits(hits) => format!("nHits = {hits}, cannot be less than 1"),
             CountError::NoLabel {
                 key,
                 contig,
@@ -306,21 +310,17 @@ pub enum MultiMapMethod {
     Equal,
 }
 
-/// `getMergedIntervals`: sorted, then merged, with ABUTTING intervals merged too.
-pub fn merged_intervals(intervals: &[Interval]) -> Vec<Interval> {
-    let mut sorted = intervals.to_vec();
-    sorted.sort();
-    let mut merged: Vec<Interval> = Vec::new();
-    for interval in sorted {
-        match merged.last_mut() {
-            Some(current) if current.overlaps(&interval) || current.abuts(&interval) => {
-                current.start = current.start.min(interval.start);
-                current.end = current.end.max(interval.end);
-            }
-            _ => merged.push(interval),
+/// `getMergedIntervals`, in place: sorted, then merged, with ABUTTING spans merged too.
+fn merge(spans: &mut Vec<Span>) {
+    spans.sort_unstable();
+    spans.dedup_by(|next, merged| {
+        // Within a distance of one of each other, which overlapping spans are as well.
+        let one = merged.0 <= next.1 + 1 && next.0 <= merged.1 + 1;
+        if one {
+            merged.1 = merged.1.max(next.1);
         }
-    }
-    merged
+        one
+    });
 }
 
 /// `inGoodPair`, which asks about the mate before it asks whether there is one.
@@ -332,9 +332,8 @@ pub fn in_good_pair(
     if !read.paired {
         return Err(CountError::UnpairedRead);
     }
-    let mut answer = !read.mate_unmapped
-        && read.proper_pair
-        && read.mate_contig.as_deref() == Some(read.contig.as_str());
+    let mut answer =
+        !read.mate_unmapped && read.proper_pair && read.mate_contig == Some(read.contig);
     if answer {
         let reads_on_same_strand = read.reverse == read.mate_reverse;
         answer = read_strands.expect_reads_on_same_strand() == reads_on_same_strand;
@@ -348,147 +347,32 @@ pub fn in_good_pair(
     Ok(answer)
 }
 
-/// `getAlignmentIntervals`.
-pub fn alignment_intervals(
+/// `getAlignmentIntervals`, all of them on the read's contig: a good pair's mate is there too.
+fn alignment_spans(
     read: &Read,
     unspliced: bool,
-    minimum_mapping_quality: i32,
-    read_strands: ReadStrands,
-) -> Result<Vec<Interval>, CountError> {
+    good_pair: bool,
+    spans: &mut Vec<Span>,
+) -> Result<(), CountError> {
+    spans.clear();
     if !unspliced {
-        let mut intervals = read.blocks.clone();
-        if in_good_pair(read, minimum_mapping_quality, read_strands)? {
-            let mate_blocks = read
-                .mate_blocks
-                .as_ref()
-                .ok_or(CountError::MissingMateCigar)?;
-            intervals.extend(mate_blocks.iter().cloned());
+        spans.extend_from_slice(&read.blocks);
+        if good_pair {
+            let mate_blocks = read.mate_blocks.as_ref();
+            spans.extend_from_slice(mate_blocks.ok_or(CountError::MissingMateCigar)?);
         }
-        return Ok(merged_intervals(&intervals));
+        merge(spans);
+        return Ok(());
     }
-    let good = in_good_pair(read, minimum_mapping_quality, read_strands)?;
     // Unspliced replaces the blocks with one interval, so an intron counts as covered.
-    let start = if good {
-        read.start
-            .min(read.mate_start.expect("a good pair has a mate"))
+    spans.push(if good_pair {
+        let mate_start = read.mate_start.expect("a good pair has a mate");
+        let start = read.start.min(mate_start);
+        (start, start + read.fragment_length.abs() - 1)
     } else {
-        read.start
-    };
-    let end = if good {
-        start + read.fragment_length.abs() - 1
-    } else {
-        read.end
-    };
-    Ok(vec![Interval {
-        contig: read.contig.clone(),
-        start,
-        end,
-    }])
-}
-
-/// `MultiOverlapMethod.getWeights`, over the features in the order they were declared.
-///
-/// The weights come back in feature order rather than in the order the reference's `HashSet`
-/// happens to give them, which is safe because every consumer of this map is keyed by feature.
-/// `candidates` are the features that may overlap, in order.
-fn overlap_weights(
-    method: MultiOverlapMethod,
-    alignment_intervals: &[Interval],
-    features: &[GroupingFeature],
-    candidates: &[usize],
-) -> Vec<(usize, f64)> {
-    match method {
-        MultiOverlapMethod::Equal => {
-            let overlapping: Vec<usize> = candidates
-                .iter()
-                .copied()
-                .filter(|index| {
-                    alignment_intervals.iter().any(|interval| {
-                        features[*index]
-                            .overlaps
-                            .iter()
-                            .any(|overlap| overlap.overlaps(interval))
-                    })
-                })
-                .collect();
-            let count = overlapping.len();
-            overlapping
-                .into_iter()
-                .map(|index| (index, 1.0 / count as f64))
-                .collect()
-        }
-        MultiOverlapMethod::Proportional => {
-            let merged = merged_intervals(alignment_intervals);
-            let bases_on_reference: i32 = merged.iter().map(Interval::length).sum();
-            let mut total_covered_bases = 0;
-            let mut summed = 0.0;
-            let mut weights: Vec<(usize, f64)> = Vec::new();
-
-            for alignment in &merged {
-                let mut all_overlapping: Vec<Interval> = Vec::new();
-                let mut per_feature: Vec<(usize, Vec<Interval>)> = Vec::new();
-                for &index in candidates {
-                    let hits: Vec<Interval> = features[index]
-                        .overlaps
-                        .iter()
-                        .filter(|overlap| overlap.overlaps(alignment))
-                        .cloned()
-                        .collect();
-                    if hits.is_empty() {
-                        continue;
-                    }
-                    all_overlapping.extend(hits.iter().cloned());
-                    per_feature.push((index, hits));
-                }
-
-                let all_merged = merged_intervals(&all_overlapping);
-                total_covered_bases += all_merged
-                    .iter()
-                    .map(|interval| alignment.intersection_length(interval))
-                    .sum::<i32>();
-
-                for (index, hits) in per_feature {
-                    let hits_merged = merged_intervals(&hits);
-                    let covered: i32 = hits_merged
-                        .iter()
-                        .map(|interval| alignment.intersection_length(interval))
-                        .sum();
-                    let weight = f64::from(covered) / f64::from(bases_on_reference);
-                    match weights.iter_mut().find(|(existing, _)| *existing == index) {
-                        Some((_, value)) => *value += weight,
-                        None => weights.push((index, weight)),
-                    }
-                    summed += weight;
-                }
-            }
-
-            // The share of the read that covered nothing is added as though it were a feature.
-            summed += 1.0 - f64::from(total_covered_bases) / f64::from(bases_on_reference);
-            let normalization = 1.0 / summed;
-            for (_, weight) in weights.iter_mut() {
-                *weight *= normalization;
-            }
-            weights
-        }
-    }
-}
-
-/// `MultiMapMethod.getWeights`.
-pub fn multi_map_weights(
-    method: MultiMapMethod,
-    hits: i32,
-    previous: Vec<(usize, f64)>,
-) -> Vec<(usize, f64)> {
-    if hits == 1 {
-        return previous;
-    }
-    match method {
-        MultiMapMethod::Ignore => Vec::new(),
-        MultiMapMethod::Equal => previous
-            .into_iter()
-            .map(|(index, weight)| (index, weight / f64::from(hits)))
-            .collect(),
-    }
+        (read.start, read.end)
+    });
+    Ok(())
 }
 
 /// The two counts a feature accumulates.
@@ -530,9 +414,22 @@ pub struct Counter<'a> {
     features: &'a [GroupingFeature],
     settings: &'a Settings,
     coverages: Vec<Coverage>,
-    /// Every interval a feature counts, by contig and start: start, end, the furthest end up to
+    /// Every interval a feature counts, by contig and start: where it is, the furthest end up to
     /// here, and the feature.
-    index: HashMap<&'a str, Vec<(i32, i32, i32, usize)>>,
+    index: HashMap<&'a str, Vec<(Span, i32, usize)>>,
+    lists: Lists,
+}
+
+/// What counting a read fills, kept from read to read: a read meets one interval or two, and
+/// asking for the memory of such short lists was most of the tool's time.
+#[derive(Default)]
+struct Lists {
+    /// `getAlignmentIntervals`.
+    spans: Vec<Span>,
+    /// The intervals one of them meets, by the feature they count for.
+    hits: Vec<(usize, Span)>,
+    merged: Vec<Span>,
+    weights: Vec<(usize, f64)>,
 }
 
 impl<'a> Counter<'a> {
@@ -542,7 +439,7 @@ impl<'a> Counter<'a> {
         features: &'a [GroupingFeature],
         settings: &'a Settings,
     ) -> Result<Self, CountError> {
-        let mut index: HashMap<&str, Vec<(i32, i32, i32, usize)>> = HashMap::new();
+        let mut index: HashMap<&str, Vec<(Span, i32, usize)>> = HashMap::new();
         for (number, feature) in features.iter().enumerate() {
             if settings.feature_label.value(&feature.base).is_none() {
                 return Err(CountError::NoLabel {
@@ -554,8 +451,7 @@ impl<'a> Counter<'a> {
             }
             for interval in &feature.overlaps {
                 index.entry(&interval.contig).or_default().push((
-                    interval.start,
-                    interval.end,
+                    (interval.start, interval.end),
                     0,
                     number,
                 ));
@@ -564,7 +460,7 @@ impl<'a> Counter<'a> {
         for intervals in index.values_mut() {
             intervals.sort_unstable();
             let mut furthest = i32::MIN;
-            for (_, end, reach, _) in intervals {
+            for ((_, end), reach, _) in intervals {
                 furthest = furthest.max(*end);
                 *reach = furthest;
             }
@@ -574,52 +470,110 @@ impl<'a> Counter<'a> {
             settings,
             coverages: vec![Coverage::default(); features.len()],
             index,
+            lists: Lists::default(),
         })
     }
 
-    /// The features with an interval that meets one of these, in order.
-    fn candidates(&self, alignment_intervals: &[Interval]) -> Vec<usize> {
-        let mut found = Vec::new();
-        for interval in alignment_intervals {
-            let Some(held) = self.index.get(interval.contig.as_str()) else {
-                continue;
-            };
-            let first = held.partition_point(|(_, _, reach, _)| *reach < interval.start);
-            found.extend(
-                held[first..]
-                    .iter()
-                    .take_while(|(start, ..)| *start <= interval.end)
-                    .filter(|(_, end, ..)| *end >= interval.start)
-                    .map(|(.., feature)| *feature),
-            );
+    /// `MultiOverlapMethod.getWeights` of the feature intervals that the spans of `contig` meet.
+    ///
+    /// The weights come in feature order rather than in the order the reference's `HashSet`
+    /// happens to give them, which is safe because every consumer of this map is keyed by feature.
+    fn overlap_weights(&mut self, contig: &str) {
+        let Lists {
+            spans,
+            hits,
+            merged,
+            weights,
+        } = &mut self.lists;
+        let held = self.index.get(contig).map_or(&[][..], Vec::as_slice);
+        let meet = |span: Span, hits: &mut Vec<(usize, Span)>| {
+            let first = held.partition_point(|(_, reach, _)| *reach < span.0);
+            let near = (held[first..].iter()).take_while(|((start, _), ..)| *start <= span.1);
+            let met = near.filter(|(interval, ..)| shared(*interval, span) > 0);
+            hits.extend(met.map(|(interval, _, feature)| (*feature, *interval)));
+            hits.sort_unstable();
+        };
+        // The bases of `span` that intervals cover, each base once.
+        let mut covered = |span: Span, intervals: &[(usize, Span)]| -> i32 {
+            merged.clear();
+            merged.extend(intervals.iter().map(|(_, interval)| *interval));
+            merge(merged);
+            merged.iter().map(|interval| shared(span, *interval)).sum()
+        };
+        hits.clear();
+        weights.clear();
+        match self.settings.multi_overlap_method {
+            MultiOverlapMethod::Equal => {
+                spans.iter().for_each(|span| meet(*span, hits));
+                hits.dedup_by_key(|(feature, _)| *feature);
+                let weight = 1.0 / hits.len() as f64;
+                weights.extend(hits.iter().map(|(feature, _)| (*feature, weight)));
+            }
+            MultiOverlapMethod::Proportional => {
+                merge(spans);
+                let bases_on_reference: i32 =
+                    spans.iter().map(|(start, end)| end - start + 1).sum();
+                let mut total_covered_bases = 0;
+                let mut summed = 0.0;
+                for span in spans.iter() {
+                    hits.clear();
+                    meet(*span, hits);
+                    total_covered_bases += covered(*span, hits);
+                    for own in hits.chunk_by(|one, next| one.0 == next.0) {
+                        let feature = own[0].0;
+                        let weight = f64::from(covered(*span, own)) / f64::from(bases_on_reference);
+                        match weights.iter_mut().find(|(known, _)| *known == feature) {
+                            Some((_, value)) => *value += weight,
+                            None => weights.push((feature, weight)),
+                        }
+                        summed += weight;
+                    }
+                }
+
+                // The share of the read that covered nothing is added as though it were a feature.
+                summed += 1.0 - f64::from(total_covered_bases) / f64::from(bases_on_reference);
+                let normalization = 1.0 / summed;
+                for (_, weight) in weights.iter_mut() {
+                    *weight *= normalization;
+                }
+            }
         }
-        found.sort_unstable();
-        found.dedup();
-        found
+    }
+
+    /// Whether a read is counted together with its mate, as one of a good pair, or `None` where it
+    /// is not counted: the second of a good pair, which the first stands for.
+    pub fn counted_with_mate(&self, read: &Read) -> Result<Option<bool>, CountError> {
+        let minimum = self.settings.effective_minimum_mapping_quality();
+        if self.settings.filter_mapping_quality && read.mapping_quality < minimum {
+            return Ok(None);
+        }
+        let good_pair = in_good_pair(read, minimum, self.settings.read_strands)?;
+        Ok((read.first_of_pair || !good_pair).then_some(good_pair))
     }
 
     /// `apply`.
     pub fn add(&mut self, read: &Read) -> Result<(), CountError> {
+        let Some(good_pair) = self.counted_with_mate(read)? else {
+            return Ok(());
+        };
         let settings = self.settings;
-        let minimum = settings.effective_minimum_mapping_quality();
-        if settings.filter_mapping_quality && read.mapping_quality < minimum {
-            return Ok(());
-        }
-        if !(read.first_of_pair || !in_good_pair(read, minimum, settings.read_strands)?) {
-            return Ok(());
-        }
-        let intervals =
-            alignment_intervals(read, settings.unspliced, minimum, settings.read_strands)?;
-        let candidates = self.candidates(&intervals);
-        let method = settings.multi_overlap_method;
-        let initial = overlap_weights(method, &intervals, self.features, &candidates);
+        alignment_spans(read, settings.unspliced, good_pair, &mut self.lists.spans)?;
+        self.overlap_weights(read.contig);
+        // `MultiMapMethod.getWeights`.
         let hits = read.hits.unwrap_or(1);
-        for (index, weight) in multi_map_weights(settings.multi_map_method, hits, initial) {
-            let feature = &self.features[index].base;
-            if settings.read_strands.is_sense(read, feature) {
-                self.coverages[index].sense += weight;
+        if hits < 1 {
+            return Err(CountError::NoHits(hits));
+        }
+        if hits != 1 && settings.multi_map_method == MultiMapMethod::Ignore {
+            return Ok(());
+        }
+        for (index, weight) in &self.lists.weights {
+            let weight = weight / f64::from(hits);
+            let coverage = &mut self.coverages[*index];
+            if (settings.read_strands).is_sense(read, &self.features[*index].base) {
+                coverage.sense += weight;
             } else {
-                self.coverages[index].antisense += weight;
+                coverage.antisense += weight;
             }
         }
         Ok(())
@@ -689,18 +643,11 @@ fn row(feature: &GroupingFeature, label: FeatureLabel, count: f64, sense: bool) 
 // The gff3 the features come from.
 // ================================================================================================
 
-/// One line of a gff3 as `Gff3Codec` decodes it, with the links it makes to other lines.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GffFeature {
-    pub base: BaseData,
-    pub score: String,
-    pub phase: String,
-    /// Indices of the features whose `Parent` names this one's `ID`, in the order they were linked.
-    pub children: Vec<usize>,
-}
-
 /// `URLDecoder.decode(text, "UTF-8")`: `+` is a space and `%XX` a byte.
-fn url_decode(text: &str) -> String {
+fn url_decode(text: &str) -> Cow<'_, str> {
+    if !text.contains(['+', '%']) {
+        return Cow::Borrowed(text);
+    }
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -723,120 +670,269 @@ fn url_decode(text: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// `Gff3Codec` over a whole file, DEEP: every feature line, in file order, each linked to its
-/// parents by `ID` among the lines since the last `###` directive. Every feature is returned, a
-/// child as much as a top-level one, which is what the codec flushes.
-pub fn parse_gff3(text: &str) -> Result<Vec<GffFeature>, String> {
-    let mut features: Vec<GffFeature> = Vec::new();
-    let mut with_id: std::collections::HashMap<String, Vec<usize>> =
-        std::collections::HashMap::new();
-    let mut waiting_for_parent: std::collections::HashMap<String, Vec<usize>> =
-        std::collections::HashMap::new();
-    for (number, line) in text.lines().enumerate() {
+/// What `Gff3Codec` makes of one line of a gff3.
+pub enum Gff3Line<'a> {
+    /// A comment, or a directive that says nothing about the features.
+    Other,
+    /// `###`: no line after it is linked to one before it.
+    Flush,
+    /// The sequences, which come after the last feature.
+    Fasta,
+    Feature(Gff3Feature<'a>),
+}
+
+/// A feature line, its attributes left as the file has them: most are never asked for.
+pub struct Gff3Feature<'a> {
+    pub contig: Cow<'a, str>,
+    pub source: Cow<'a, str>,
+    pub kind: Cow<'a, str>,
+    pub start: i32,
+    pub end: i32,
+    pub strand: Strand,
+    attributes: &'a str,
+}
+
+impl<'a> Gff3Line<'a> {
+    /// The line that is the file's `number`th, counted from one.
+    pub fn read(line: &'a str, number: usize) -> Result<Self, String> {
         if line.starts_with('>') || line.starts_with("##FASTA") {
-            break;
+            return Ok(Gff3Line::Fasta);
         }
         if line.starts_with("###") {
-            with_id.clear();
-            waiting_for_parent.clear();
-            continue;
+            return Ok(Gff3Line::Flush);
         }
         if line.starts_with('#') || line.is_empty() {
-            continue;
+            return Ok(Gff3Line::Other);
         }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 9 {
+        let given = line.split('\t').count();
+        if given != 9 {
             return Err(format!(
-                "Found an invalid number of columns in the given Gff3 file at line + {} - Given: {} Expected: 9 : {line}",
-                number + 1,
-                fields.len()
+                "Found an invalid number of columns in the given Gff3 file at line + {number} - Given: {given} Expected: 9 : {line}"
             ));
         }
-        let (Ok(start), Ok(end)) = (fields[3].parse::<i32>(), fields[4].parse::<i32>()) else {
+        let mut columns = line.split('\t');
+        let fields: [&str; 9] = std::array::from_fn(|_| columns.next().expect("nine columns"));
+        let (Ok(start), Ok(end)) = (fields[3].parse(), fields[4].parse()) else {
             return Err(format!(
-                "Cannot read integer value for start/end position from line {}.  Line is: {line}",
-                number + 1
+                "Cannot read integer value for start/end position from line {number}.  Line is: {line}"
             ));
         };
-        let mut attributes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if fields[8] != "." {
-            for attribute in fields[8].split(';').filter(|a| !a.is_empty()) {
-                let parts: Vec<&str> = attribute.split('=').collect();
-                if parts.len() != 2 {
-                    return Err(format!("Attribute string {} is invalid", fields[8]));
-                }
-                let values = parts[1]
-                    .trim()
-                    .split(',')
-                    .map(|value| url_decode(value.trim()))
-                    .collect();
-                attributes.insert(url_decode(parts[0].trim()), values);
-            }
+        let attributes = if fields[8] == "." { "" } else { fields[8] };
+        let mut written = attributes.split(';').filter(|one| !one.is_empty());
+        if !written.all(|attribute| attribute.matches('=').count() == 1) {
+            return Err(format!("Attribute string {attributes} is invalid"));
         }
-        let this = features.len();
-        let id = attributes.get("ID").and_then(|ids| ids.first()).cloned();
-        let parents = attributes.get("Parent").cloned().unwrap_or_default();
-        features.push(GffFeature {
-            base: BaseData {
-                contig: url_decode(fields[0]),
-                source: url_decode(fields[1]),
-                kind: url_decode(fields[2]),
-                start,
-                end,
-                strand: Strand::decode(fields[6]),
-                attributes,
-            },
-            score: fields[5].to_string(),
-            phase: fields[7].to_string(),
-            children: Vec::new(),
-        });
-        for parent in &parents {
-            if let Some(owners) = with_id.get(parent) {
-                for owner in owners.clone() {
-                    if !features[owner].children.contains(&this) {
-                        features[owner].children.push(this);
-                    }
-                }
-            }
-            waiting_for_parent
-                .entry(parent.clone())
-                .or_default()
-                .push(this);
-        }
-        if let Some(id) = id {
-            with_id.entry(id.clone()).or_default().push(this);
-            if let Some(children) = waiting_for_parent.get(&id) {
-                for child in children.clone() {
-                    if child != this && !features[this].children.contains(&child) {
-                        features[this].children.push(child);
-                    }
-                }
-            }
-        }
+        Ok(Gff3Line::Feature(Gff3Feature {
+            contig: url_decode(fields[0]),
+            source: url_decode(fields[1]),
+            kind: url_decode(fields[2]),
+            start,
+            end,
+            strand: Strand::decode(fields[6]),
+            attributes,
+        }))
     }
-    Ok(features)
 }
 
-/// `getDescendents`: the children, then each child's own descendants, once each and never back
-/// through a feature already in the lineage.
-pub fn descendants(features: &[GffFeature], index: usize) -> Vec<usize> {
-    fn walk(features: &[GffFeature], index: usize, lineage: &mut Vec<usize>, out: &mut Vec<usize>) {
-        for child in &features[index].children {
-            if lineage.contains(child) {
-                continue;
-            }
-            if !out.contains(child) {
-                out.push(*child);
-            }
-            lineage.push(*child);
-            walk(features, *child, lineage, out);
-            lineage.pop();
+impl Gff3Feature<'_> {
+    /// The values under `key`, of which the last one written counts.
+    fn attribute(&self, key: &str) -> Option<Vec<String>> {
+        let written = self.attributes.split(';').rev();
+        let mut pairs = written.filter_map(|attribute| attribute.split_once('='));
+        let (_, values) = pairs.find(|(name, _)| url_decode(name.trim()) == key)?;
+        let values = values.trim().split(',');
+        Some(
+            values
+                .map(|value| url_decode(value.trim()).into_owned())
+                .collect(),
+        )
+    }
+}
+
+/// The grouping features of a gff3 and what their descendants cover, by `Gff3Codec`'s DEEP
+/// reading: a feature is linked to its parents by `ID` among the lines since the last `###`.
+///
+/// Only those lines are held, and of each of them the links and the little that is counted: the
+/// annotation of a whole genome is more than a gigabyte of text, nearly all of it attributes.
+pub struct Annotation<'a> {
+    grouping: &'a [String],
+    overlap: &'a [String],
+    label: FeatureLabel,
+    lines: usize,
+    held: Vec<Held>,
+    /// The held features that name each `ID` as their parent.
+    children: HashMap<String, Vec<usize>>,
+    found: Vec<GroupingFeature>,
+}
+
+struct Held {
+    id: Option<Box<str>>,
+    /// The feature itself, shrunk, if it is of a grouping type.
+    grouping: Option<Box<BaseData>>,
+    /// Whether it is of an overlap type.
+    overlap: bool,
+    contig: Rc<str>,
+    span: Span,
+    /// The last grouping feature it was found to descend from.
+    found_for: usize,
+}
+
+impl<'a> Annotation<'a> {
+    pub fn new(grouping: &'a [String], overlap: &'a [String], label: FeatureLabel) -> Self {
+        Annotation {
+            grouping,
+            overlap,
+            label,
+            lines: 0,
+            held: Vec::new(),
+            children: HashMap::new(),
+            found: Vec::new(),
         }
     }
-    let mut out = Vec::new();
-    walk(features, index, &mut vec![index], &mut out);
-    out
+
+    /// Takes the file's next line, and answers whether there is anything to read after it.
+    pub fn read(&mut self, line: &str) -> Result<bool, String> {
+        self.lines += 1;
+        let feature = match Gff3Line::read(line, self.lines)? {
+            Gff3Line::Other => return Ok(true),
+            Gff3Line::Fasta => return Ok(false),
+            Gff3Line::Flush => {
+                self.flush();
+                return Ok(true);
+            }
+            Gff3Line::Feature(feature) => feature,
+        };
+        let number = self.held.len();
+        for parent in feature.attribute("Parent").unwrap_or_default() {
+            let children = self.children.entry(parent).or_default();
+            // One that names a parent twice is its child once.
+            if children.last() != Some(&number) {
+                children.push(number);
+            }
+        }
+        // `shrinkBaseData`: only the label attribute survives.
+        let label = self.label.key();
+        let shrunk = || BaseData {
+            contig: feature.contig.to_string(),
+            source: feature.source.to_string(),
+            kind: feature.kind.to_string(),
+            start: feature.start,
+            end: feature.end,
+            strand: feature.strand,
+            attributes: (feature.attribute(label).into_iter())
+                .map(|values| (label.to_string(), values))
+                .collect(),
+        };
+        let is_of = |types: &[String]| types.iter().any(|kind| *kind == feature.kind);
+        let before = self.held.last().map(|last| &last.contig);
+        self.held.push(Held {
+            id: (feature.attribute("ID").into_iter().flatten().next()).map(String::into_boxed_str),
+            grouping: is_of(self.grouping).then(|| Box::new(shrunk())),
+            overlap: is_of(self.overlap),
+            contig: match before {
+                Some(contig) if **contig == *feature.contig => Rc::clone(contig),
+                _ => Rc::from(&*feature.contig),
+            },
+            span: (feature.start, feature.end),
+            found_for: usize::MAX,
+        });
+        Ok(true)
+    }
+
+    fn flush(&mut self) {
+        let mut held = std::mem::take(&mut self.held);
+        for index in 0..held.len() {
+            let Some(base) = held[index].grouping.take() else {
+                continue;
+            };
+            // `getDescendents`: the children and theirs, once each, never the feature itself.
+            let mut family = vec![index];
+            held[index].found_for = index;
+            let mut overlaps = Vec::new();
+            let mut at = 0;
+            while at < family.len() {
+                let id = held[family[at]].id.as_deref();
+                let children = id.and_then(|id| self.children.get(id));
+                for child in children.into_iter().flatten() {
+                    let feature = &mut held[*child];
+                    if feature.found_for == index {
+                        continue;
+                    }
+                    feature.found_for = index;
+                    family.push(*child);
+                    if feature.overlap {
+                        overlaps.push(Interval {
+                            contig: Rc::clone(&feature.contig),
+                            start: feature.span.0,
+                            end: feature.span.1,
+                        });
+                    }
+                }
+                at += 1;
+            }
+            self.found.push(GroupingFeature {
+                base: *base,
+                overlaps,
+            });
+        }
+        self.children.clear();
+    }
+
+    /// The grouping features, in the file's order.
+    pub fn finish(mut self) -> Vec<GroupingFeature> {
+        self.flush();
+        self.found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A feature is linked to those that name its `ID`, before it or after it and through every
+    /// generation, but not across a `###`, and nothing is read after the sequences.
+    #[test]
+    fn features_are_linked_within_their_block() {
+        let text = "##gff-version 3\n\
+            1\t.\texon\t5\t9\t.\t+\t.\tParent=t1\n\
+            1\t.\tgene\t1\t50\t.\t+\t.\tID=g%31;Name=A+B;note=x\n\
+            1\t.\tmRNA\t1\t50\t.\t+\t.\tID=t1;Parent=g1\n\
+            1\t.\texon\t20\t30\t.\t+\t.\tID=e;Parent=t1,g1,t1\n\
+            1\t.\tCDS\t21\t29\t.\t+\t0\tParent=t1\n\
+            1\t.\tgene\t60\t70\t.\t-\t.\tID=g2;Parent=g2\n\
+            ###\n\
+            2\t.\texon\t7\t8\t.\t-\t.\tParent=g1,g3\n\
+            2\t.\tgene\t2\t8\t.\t-\t.\tID=g3;Name=C\n\
+            ##FASTA\n\
+            1\t.\tgene\n";
+        let types = |kind: &str| vec![kind.to_string()];
+        let (genes, exons) = (types("gene"), types("exon"));
+        let mut annotation = Annotation::new(&genes, &exons, FeatureLabel::Name);
+        for (index, line) in text.lines().enumerate() {
+            let more = annotation.read(line).expect("a line of a gff3");
+            assert_eq!(more, line != "##FASTA", "line {}", index + 1);
+            if !more {
+                break;
+            }
+        }
+        let found = annotation.finish();
+        let found: Vec<_> = (found.iter())
+            .map(|gene| {
+                let mut spans: Vec<Span> = (gene.overlaps.iter())
+                    .map(|exon| (exon.start, exon.end))
+                    .collect();
+                spans.sort_unstable();
+                (FeatureLabel::Name.value(&gene.base), gene.base.start, spans)
+            })
+            .collect();
+        let expected = [
+            (Some("A B"), 1, vec![(5, 9), (20, 30)]),
+            (None, 60, vec![]),
+            (Some("C"), 2, vec![(7, 8)]),
+        ];
+        assert_eq!(found, expected);
+    }
 }
