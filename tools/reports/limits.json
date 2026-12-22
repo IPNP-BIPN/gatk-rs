@@ -213,14 +213,17 @@
         "run_array:error-log-time",
         "run_array:tribble-mtime"
       ],
-      "verdict": "byte-identical outside a metrics file's `# Started on` value, a MAF or segment file's `Date`, a log line's date and time of day and a Tribble index's record of when the file the row wrote was last modified",
+      "verdict": "byte-identical outside a metrics file's `# Started on` value, a MAF or segment file's `Date`, that of a `GATKCommandLine` header line, a log line's date and time of day and a Tribble index's record of when the file the row wrote was last modified",
       "proof": [
         "`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`,",
-        "`MafOutputRenderer.writeHeader` stamps `new Date()` after `| Date`, log4j heads a line with",
+        "`MafOutputRenderer.writeHeader` stamps `new Date()` after `| Date`, the `GATKCommandLine` line of a",
+        "VCF's or a MAF's header ends in `Date=` and `ZonedDateTime.now()`, log4j heads a line with",
         "`%d{HH:mm:ss.SSS}` and htsjdk's `Log` with `yyyy-MM-dd HH:mm:ss`, and a Tribble index records",
         "`Files.getLastModifiedTime` of the file it indexes, which the row has just written. Each witness",
         "row below is the reference run twice in the pinned image by `tools/reports/prove_limits.py`: what",
-        "it wrote differs, and what the array compares does not."
+        "it wrote differs, and what the array compares does not. The `source` and `GATKCommandLine` lines of",
+        "a MAF change places with that date, and no mask hides it: the array computes the order GATK's",
+        "`HashSet` gives them from their own texts and refuses the other (`maf-header-order`)."
       ],
       "witness": [
         {
@@ -237,7 +240,11 @@
         },
         {
           "tool": "FuncotateSegments",
-          "row": 4
+          "row": 13
+        },
+        {
+          "tool": "Funcotator",
+          "row": 0
         },
         {
           "tool": "GatherVcfs",

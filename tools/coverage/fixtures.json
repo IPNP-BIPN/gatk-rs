@@ -7973,9 +7973,10 @@
         "renderer aliases all three versions and rewrites chr1 as 1 under hg19. The two flank sizes, the",
         "splice window, the transcript list (a file of IDs, or one ID), the severity file and the annotation",
         "defaults and overrides each move at least one record's funcotation. Reads are held out (the tool",
-        "reads none), the on-the-fly index and the command-line header line are held false because both carry",
-        "the time of the run, and --variant-output-filtering is held at its default as it is for",
-        "FilterFuncotations. The MAF header's `Date` is masked by run_array.py.",
+        "reads none), the on-the-fly index is held false because it carries the time of the run, and",
+        "--variant-output-filtering is held at its default as it is for FilterFuncotations. The",
+        "command-line header line is written or not: run_array.py masks its date and the MAF header's, and",
+        "computes the order of a MAF's own two lines.",
         "--sequence-dictionary is unset or the reference's own .dict; a dictionary beside another reference",
         "is forbidden, the dictionary check's refusal being measured elsewhere.",
         "--input and --read-index are held out: this tool reads no reads, so a BAM would only add the",
@@ -8078,6 +8079,7 @@
         "false"
       ],
       "--add-output-vcf-command-line": [
+        "true",
         "false"
       ],
       "--max-variants-per-shard": [
@@ -8101,8 +8103,8 @@
         "gene list refuses at the default minimum and accepts at 50. The folders, versions and references are",
         "Funcotator's; only funco_ds and funco_ds27 have hg19. VCF output refuses a segment's undeclared INFO",
         "keys unless --lenient. -L is a refusal, because a segment file has no index, and ALL is refused",
-        "before any segment is read. Reads are held out, and the index and command-line line held false for",
-        "the reason Funcotator's are. The MAF header's `Date` is masked by run_array.py. --exclude-intervals",
+        "before any segment is read. Reads are held out, and the index held false for the reason",
+        "Funcotator's is; the command-line line and its date are as there. --exclude-intervals",
         "is held out: any interval argument makes the unindexed segment file be queried and refused with the",
         "message -L already measures, so its rows would repeat that refusal.",
         "--sequence-dictionary is unset or funco_ref.dict, forbidden beside the other reference.",
@@ -8193,6 +8195,7 @@
         "false"
       ],
       "--add-output-vcf-command-line": [
+        "true",
         "false"
       ],
       "--max-variants-per-shard": [
@@ -21340,6 +21343,18 @@
         "--disable-read-filter": "MappedReadFilter"
       },
       "why": "The same filter enabled and disabled is refused while the command line is parsed, before the tool runs; the refusal is the plugin-validation suite's."
+    },
+    {
+      "tools": [
+        "Funcotator",
+        "FuncotateSegments"
+      ],
+      "forbid": {
+        "--add-output-vcf-command-line": "true",
+        "--create-output-variant-md5": "true",
+        "--output-file-format": "VCF"
+      },
+      "why": "The digest of a VCF that holds the run's date is the run's own: the reference writes another each time."
     },
     {
       "tools": [
