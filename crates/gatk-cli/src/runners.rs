@@ -21210,18 +21210,18 @@ fn gatk_random() -> std::sync::MutexGuard<'static, gatk_engine::java_random::Jav
 /// to compute from reads it is never given.
 pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
     // The records are read, called and written as the walk goes, holding those over the locus when
-    // it is by locus. Any refusal of that attempt, which has written nothing, sends the run to the whole
-    // file, which refuses in its own order; the generator goes back to where it was.
+    // it is by locus. Any refusal of that attempt before its output is in place sends the run to the
+    // whole file, which refuses in its own order; the generator goes back to where it was.
     let streamable =
         !(genomicsdb_input(parser) && !arguments(parser, "exclude-intervals").is_empty());
     if streamable {
         let random = gatk_random().clone();
         if let Ok(outcome) = genotype_gvcfs_run(parser, true) {
-            return Ok(outcome);
+            return outcome;
         }
         *gatk_random() = random;
     }
-    genotype_gvcfs_run(parser, false)
+    genotype_gvcfs_run(parser, false)?
 }
 
 /// The records a streamed variant walker's traversal reaches in `input`: a file's by its index, a
@@ -21309,7 +21309,9 @@ fn dbsnp_cursor(path: &str) -> Option<gatk_tools::genotype_gvcfs::Dbsnp> {
     Some(Dbsnp::cursor(records(reader), Box::new(seek)))
 }
 
-fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
+/// The run's outcome, or the refusal that leaves a streamed run to the whole file. What fails once
+/// the output is in place is the outcome: a second run would write it twice.
+fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown> {
     use gatk_annotation::catalogue;
     use gatk_tools::genotype_gvcfs as ggvcfs;
     use gatk_tools::genotyping_engine as genotyping;
@@ -21713,8 +21715,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             }
         }
         drop(random);
-        writer.finish(parser)?;
-        return Ok(None);
+        return Ok(writer.finish(parser).map(|()| None));
     }
     let called = ggvcfs::walk(
         &mut engine,
@@ -21781,7 +21782,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     apply_sites_only(parser, &mut header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &text)?;
-    Ok(None)
+    Ok(Ok(None))
 }
 
 /// The reference as the walker reads it: a few bases at each site, forward.
