@@ -434,8 +434,9 @@ impl Traversal {
     }
 }
 
-/// A sorted VCF's sites about where a traversal is, read as the traversal moves forward: what a
-/// tool that queries a feature input at each of its own records needs of it.
+/// A sorted VCF's records about where a traversal is, read as the traversal moves forward: what a
+/// tool that queries a feature input at each of its own records needs of it. Their genotypes are
+/// what the records given to [`Window::new`] do with them.
 ///
 /// Lines the traversal has passed are not decoded, and lines it never reaches are not read: the
 /// reference queries by the index, so it does not see them either.
@@ -459,7 +460,7 @@ impl<'a> Window<'a> {
     /// `order` is the contigs in the traversal's order.
     pub fn new(records: Records<'a>, order: impl Iterator<Item = &'a str>) -> Self {
         Window {
-            records: records.sites(),
+            records,
             ranks: order.enumerate().map(|(rank, name)| (name, rank)).collect(),
             held: VecDeque::new(),
             pending: None,
@@ -589,25 +590,26 @@ mod tests {
     }
 
     /// At every query of a traversal that moves forward, the window holds what a scan of the file
-    /// finds; one that goes back, or a file that does, is refused.
+    /// finds, genotypes included; one that goes back, or a file that does, is refused.
     #[test]
     fn a_window_holds_what_a_scan_finds() {
         let header = "##fileformat=VCFv4.2\n\
                       ##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop\">\n\
-                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        let body = "1\t10\t.\tA\tC\t.\t.\t.\n\
-                    1\t12\t.\tACGTACGT\tA\t.\t.\t.\n\
-                    1\t13\t.\tA\t<DEL>\t.\t.\tEND=40\n\
-                    1\t19\t.\tA\tC\t.\t.\t.\n\
-                    other\t5\t.\tA\tC\t.\t.\t.\n\
-                    2\t7\t.\tAC\tA\t.\t.\t.\n\
-                    2\t7\t.\tA\tG\t.\t.\t.\n\
-                    3\t9\t.\tA\tG\t.\t.\t.\n";
+                      ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n";
+        let body = "1\t10\t.\tA\tC\t.\t.\t.\tGT\t0/1\n\
+                    1\t12\t.\tACGTACGT\tA\t.\t.\t.\tGT\t0/1\n\
+                    1\t13\t.\tA\t<DEL>\t.\t.\tEND=40\tGT\t0/1\n\
+                    1\t19\t.\tA\tC\t.\t.\t.\tGT\t0/1\n\
+                    other\t5\t.\tA\tC\t.\t.\t.\tGT\t0/1\n\
+                    2\t7\t.\tAC\tA\t.\t.\t.\tGT\t0/1\n\
+                    2\t7\t.\tA\tG\t.\t.\t.\tGT\t0/1\n\
+                    3\t9\t.\tA\tG\t.\t.\t.\tGT\t0/1\n";
         let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{body}")).unwrap();
         let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
         let window = |body: &'static str| {
             Window::new(
-                Records::new(Body::Text(body.lines()), &file, 3),
+                Records::new(Body::Text(body.lines()), &file, 4),
                 ["1", "2", "3"].into_iter(),
             )
         };
@@ -636,7 +638,7 @@ mod tests {
         }
         assert!(moving.reach("3", 9, 9).is_none());
         assert!(moving.reach("other", 5, 5).is_none());
-        let unsorted = "1\t10\t.\tA\tC\t.\t.\t.\n1\t9\t.\tA\tC\t.\t.\t.\n";
+        let unsorted = "1\t10\t.\tA\tC\t.\t.\t.\tGT\t0/1\n1\t9\t.\tA\tC\t.\t.\t.\tGT\t0/1\n";
         assert!(window(unsorted).reach("1", 20, 20).is_none());
     }
 
