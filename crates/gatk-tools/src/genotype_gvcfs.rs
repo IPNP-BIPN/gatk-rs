@@ -904,23 +904,40 @@ pub fn cleanup_genotype_annotations(
     Ok(recovered)
 }
 
-/// `ReferenceConfidenceVariantContextMerger.generateAnnotationValueVector`.
-fn annotation_value_vector(number: &Cardinality, values: &[Value], indices: &[usize]) -> Value {
-    match number {
-        Cardinality::A => Value::List(
-            indices
-                .iter()
-                .skip(1)
-                .filter_map(|index| index.checked_sub(1).and_then(|i| values.get(i).cloned()))
-                .collect(),
-        ),
-        Cardinality::R => Value::List(
-            indices
-                .iter()
-                .filter_map(|index| values.get(*index).cloned())
-                .collect(),
-        ),
-        _ => Value::List(values.to_vec()),
+/// `ReferenceConfidenceVariantContextMerger.generateAnnotationValueVector` over
+/// `VariantContextGetters.attributeToList`, which splits a FORMAT field read as text on its commas.
+/// An allele the field has no value for takes `remapList`'s null filler.
+fn annotation_value_vector(number: &Cardinality, value: &Value, indices: &[usize]) -> Value {
+    let values: Vec<Value> = match value {
+        Value::List(values) => values.clone(),
+        Value::Str(text) => text
+            .split(',')
+            .map(|piece| Value::Str(piece.to_string()))
+            .collect(),
+        other => vec![other.clone()],
+    };
+    let at = |index: usize| values.get(index).cloned().unwrap_or(Value::Missing);
+    Value::List(match number {
+        Cardinality::A => indices[1..].iter().map(|index| at(index - 1)).collect(),
+        Cardinality::R => indices.iter().map(|index| at(*index)).collect(),
+        _ => values,
+    })
+}
+
+#[cfg(test)]
+mod annotation_value_vector_tests {
+    use super::*;
+
+    #[test]
+    fn a_field_read_as_text_is_cut_to_the_alleles_kept() {
+        let cut = |number, text: &str| {
+            let vector = annotation_value_vector(&number, &Value::Str(text.to_string()), &[0, 2]);
+            crate::reference_confidence_merger::value_to_string(&vector)
+        };
+        assert_eq!(cut(Cardinality::R, "16,10,3,0"), "[16, 3]");
+        assert_eq!(cut(Cardinality::A, "0.1,0.2,0.3"), "[0.2]");
+        assert_eq!(cut(Cardinality::R, "16,10"), "[16, .]");
+        assert_eq!(cut(Cardinality::Unbounded, "1,2,3"), "[1, 2, 3]");
     }
 }
 
@@ -1140,11 +1157,7 @@ impl Engine<'_> {
                             _ => None,
                         })
                         .ok_or_else(npe)?;
-                    let values = match &*value {
-                        Value::List(values) => values.clone(),
-                        other => vec![other.clone()],
-                    };
-                    *value = annotation_value_vector(&number, &values, relevant);
+                    *value = annotation_value_vector(&number, value, relevant);
                 }
                 Ok(out)
             })
@@ -1173,13 +1186,7 @@ impl Engine<'_> {
                     });
                     match number {
                         Some(Cardinality::Fixed(1)) | None => {}
-                        Some(number) => {
-                            let values = match &*value {
-                                Value::List(values) => values.clone(),
-                                other => vec![other.clone()],
-                            };
-                            *value = annotation_value_vector(&number, &values, relevant);
-                        }
+                        Some(number) => *value = annotation_value_vector(&number, value, relevant),
                     }
                 }
                 out
