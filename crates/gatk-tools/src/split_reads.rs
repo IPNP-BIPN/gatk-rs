@@ -55,9 +55,11 @@
 //! tool: `WellformedReadFilter`'s `HAS_READ_GROUP` drops the read first. Measured with that filter
 //! disabled, the run ends in `java.lang.NullPointerException`.
 
+use std::collections::HashMap;
+
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::Tag;
 
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 
@@ -114,16 +116,11 @@ impl Splitter {
         read: &BamRecord,
         header: &SamHeader,
     ) -> Result<Option<String>, NoReadGroup> {
-        let id = match read.tags.get(Tag::new(b"RG")) {
-            Some(TagValue::Str(id)) => id.clone(),
-            _ => return Err(NoReadGroup),
-        };
-        let group = header
-            .read_groups
-            .iter()
-            .find(|group| group.id == id)
-            .ok_or(NoReadGroup)?;
-        Ok(self.value(group))
+        let group = read.tags.with_str(Tag::new(b"RG"), |id| {
+            let id = id?;
+            header.read_groups.iter().find(|group| group.id == id)
+        });
+        Ok(self.value(group.ok_or(NoReadGroup)?))
     }
 }
 
@@ -387,12 +384,27 @@ pub fn split_reads_to(
         Ok(())
     };
 
+    let write = |writer: &mut Writer, record: &BamRecord| {
+        writer
+            .write(record)
+            .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))
+    };
     let run = || -> Result<(), RewriteError<SplitError>> {
         for (key, header) in keys.iter().zip(&headers) {
             open(key, header, &mut files, &mut writers).map_err(RewriteError::Io)?;
         }
+        // The writer of each read group seen: a read's key is a function of its read group.
+        let mut writer_of: HashMap<String, usize> = HashMap::new();
+        let group = Tag::new(b"RG");
         for record in records {
             let record = record.map_err(RewriteError::Traversal)?;
+            if let Some(at) = record
+                .tags
+                .with_str(group, |id| writer_of.get(id?).copied())
+            {
+                write(&mut writers[at], &record)?;
+                continue;
+            }
             let key = key_for_read(&record, input_header, splitters)
                 .map_err(|error| RewriteError::Refusal(SplitError::NoReadGroup(error)))?;
             let at = match keys.iter().position(|existing| *existing == key) {
@@ -408,9 +420,10 @@ pub fn split_reads_to(
                     keys.len() - 1
                 }
             };
-            writers[at]
-                .write(&record)
-                .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))?;
+            write(&mut writers[at], &record)?;
+            record.tags.with_str(group, |id| {
+                writer_of.extend(id.map(|id| (id.to_string(), at)));
+            });
         }
         Ok(())
     };
@@ -472,8 +485,10 @@ mod tests {
     fn read(group: Option<&str>) -> BamRecord {
         let mut read = BamRecord::default();
         if let Some(group) = group {
-            read.tags
-                .insert(Tag::new(b"RG"), TagValue::Str(group.to_string()));
+            read.tags.insert(
+                Tag::new(b"RG"),
+                htsjdk_bam::tag::TagValue::Str(group.to_string()),
+            );
         }
         read
     }
