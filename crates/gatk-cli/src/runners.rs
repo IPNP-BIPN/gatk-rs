@@ -31265,9 +31265,35 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
 ///   filters when none did.
 pub fn filter_funcotations(parser: &Parser) -> Outcome {
     use gatk_tools::filter_funcotations as ff;
-    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
-    use htsjdk_vcf::variant::Value;
 
+    // Without `-L` the two passes are two readings of the file.
+    let streamed = variants_streamed(parser, "FilterFuncotations", |file| {
+        if !arguments(parser, "intervals").is_empty() {
+            return None;
+        }
+        let (header, filters) = FuncotationFilters::start(parser, &file.header).ok()?;
+        let (_, mut lines) = open_feature_stream(&argument(parser, "variant")?).ok()?;
+        let (_, header_lines) = lines.read_header().ok()?;
+        let body = crate::vcf_stream::Body::Stream(lines);
+        let mut hets = ff::CompoundHets::new(filters.reference);
+        for record in crate::vcf_stream::Records::new(body, file, header_lines) {
+            let record = record.ok()?;
+            hets.add(
+                &FuncotationFilters::variant_of(&record),
+                &filters.transcripts_of(&record).ok()?,
+            );
+        }
+        let compound = hets.variants();
+        Some((header, move |record| {
+            let variant = FuncotationFilters::variant_of(&record);
+            let transcripts = filters.transcripts_of(&record).ok()?;
+            let out = filters.apply(record, &variant, &transcripts, &compound);
+            out.ok().map(Some)
+        }))
+    });
+    if streamed.is_some() {
+        return Ok(None);
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -31277,59 +31303,9 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let reference = match scalar(parser, "ref-version").as_deref() {
-        Some("hg38") => ff::Reference::Hg38,
-        Some("hg19") => ff::Reference::Hg19,
-        _ => ff::Reference::B37,
-    };
-    let source = match scalar(parser, "allele-frequency-data-source").as_deref() {
-        Some("gnomad") => ff::AlleleFrequencySource::Gnomad,
-        _ => ff::AlleleFrequencySource::Exac,
-    };
-
     let file = htsjdk_vcf::reader::read_vcf(&text)
         .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
-    let description = file.header.lines.iter().find_map(|line| match line {
-        HeaderLine::Compound {
-            key,
-            id,
-            description,
-            ..
-        } if key == "INFO" && id == "FUNCOTATION" => Some(description.clone()),
-        _ => None,
-    });
-    let Some(description) = description else {
-        return Err(bad_input(
-            "Could not extract Funcotation keys from FUNCOTATION field in input VCF header."
-                .to_string(),
-        ));
-    };
-    let keys =
-        gatk_tools::funcotator::extract_funcotator_keys_from_header_description(&description);
-    let mut header = file.header.clone();
-    if !header.has_filter_line(ff::NOT_CLINSIG_FILTER) {
-        header.lines.push(HeaderLine::Filter {
-            id: ff::NOT_CLINSIG_FILTER.to_string(),
-            description: "Filter for clinically insignificant variants.".to_string(),
-        });
-    }
-    let clinsig = HeaderLine::Compound {
-        key: "INFO".to_string(),
-        id: ff::CLINSIG_INFO_KEY.to_string(),
-        number: Cardinality::Fixed(1),
-        line_type: LineType::String,
-        description:
-            "Rule(s) which caused this annotation to be flagged as clinically significant."
-                .to_string(),
-        extra: Vec::new(),
-    };
-    if !header
-        .lines
-        .iter()
-        .any(|line| same_compound_id(line, &clinsig))
-    {
-        header.lines.push(clinsig);
-    }
+    let (header, filters) = FuncotationFilters::start(parser, &file.header)?;
     let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
         let mut header = header.clone();
         let mut records = written.to_vec();
@@ -31338,60 +31314,175 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
         write_variant_output(parser, &output, &out)
     };
 
-    // `createAlleleToFuncotationMapFromFuncotationVcfAttribute`, one list per alternate, then the
-    // transcripts of all of them.
-    let transcripts_of =
-        |record: &htsjdk_vcf::variant::VariantContext| -> Result<Vec<ff::Funcotations>, Thrown> {
-            let values: Vec<String> = match record
-                .attributes
+    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
+    // The first pass: every record's transcripts, for the compound het rule.
+    let mut first_pass: Vec<(ff::Variant, Vec<ff::Funcotations>)> = Vec::new();
+    for record in &kept {
+        match filters.transcripts_of(record) {
+            Ok(transcripts) => {
+                first_pass.push((FuncotationFilters::variant_of(record), transcripts))
+            }
+            Err(error) => {
+                finish(&[])?;
+                return Err(error);
+            }
+        }
+    }
+    let compound = ff::compound_het_variants(&first_pass, filters.reference);
+
+    // The second pass.
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
+    for (record, (variant, transcripts)) in kept.iter().zip(&first_pass) {
+        match filters.apply((*record).clone(), variant, transcripts, &compound) {
+            Ok(out) => written.push(out),
+            Err(error) => {
+                finish(&written)?;
+                return Err(error);
+            }
+        }
+    }
+    finish(&written)?;
+    // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
+    Ok(None)
+}
+
+/// What `FilterFuncotations` reads from its arguments and its input's header, and its two passes'
+/// work on one record.
+struct FuncotationFilters {
+    keys: Vec<String>,
+    reference: gatk_tools::filter_funcotations::Reference,
+    source: gatk_tools::filter_funcotations::AlleleFrequencySource,
+}
+
+impl FuncotationFilters {
+    /// The output's header, and the filters.
+    fn start(
+        parser: &Parser,
+        header_in: &htsjdk_vcf::VcfHeader,
+    ) -> Result<(htsjdk_vcf::VcfHeader, Self), Thrown> {
+        use gatk_tools::filter_funcotations as ff;
+        use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
+
+        let reference = match scalar(parser, "ref-version").as_deref() {
+            Some("hg38") => ff::Reference::Hg38,
+            Some("hg19") => ff::Reference::Hg19,
+            _ => ff::Reference::B37,
+        };
+        let source = match scalar(parser, "allele-frequency-data-source").as_deref() {
+            Some("gnomad") => ff::AlleleFrequencySource::Gnomad,
+            _ => ff::AlleleFrequencySource::Exac,
+        };
+        let description = header_in.lines.iter().find_map(|line| match line {
+            HeaderLine::Compound {
+                key,
+                id,
+                description,
+                ..
+            } if key == "INFO" && id == "FUNCOTATION" => Some(description.clone()),
+            _ => None,
+        });
+        let Some(description) = description else {
+            return Err(bad_input(
+                "Could not extract Funcotation keys from FUNCOTATION field in input VCF header."
+                    .to_string(),
+            ));
+        };
+        let keys =
+            gatk_tools::funcotator::extract_funcotator_keys_from_header_description(&description);
+        let mut header = header_in.clone();
+        if !header.has_filter_line(ff::NOT_CLINSIG_FILTER) {
+            header.lines.push(HeaderLine::Filter {
+                id: ff::NOT_CLINSIG_FILTER.to_string(),
+                description: "Filter for clinically insignificant variants.".to_string(),
+            });
+        }
+        let clinsig = HeaderLine::Compound {
+            key: "INFO".to_string(),
+            id: ff::CLINSIG_INFO_KEY.to_string(),
+            number: Cardinality::Fixed(1),
+            line_type: LineType::String,
+            description:
+                "Rule(s) which caused this annotation to be flagged as clinically significant."
+                    .to_string(),
+            extra: Vec::new(),
+        };
+        if !header
+            .lines
+            .iter()
+            .any(|line| same_compound_id(line, &clinsig))
+        {
+            header.lines.push(clinsig);
+        }
+        let filters = FuncotationFilters {
+            keys,
+            reference,
+            source,
+        };
+        Ok((header, filters))
+    }
+
+    /// `createAlleleToFuncotationMapFromFuncotationVcfAttribute`, one list per alternate, then the
+    /// transcripts of all of them.
+    fn transcripts_of(
+        &self,
+        record: &htsjdk_vcf::variant::VariantContext,
+    ) -> Result<Vec<gatk_tools::filter_funcotations::Funcotations>, Thrown> {
+        use gatk_tools::filter_funcotations as ff;
+        use htsjdk_vcf::variant::Value;
+        let values: Vec<String> = match record
+            .attributes
+            .iter()
+            .find(|(name, _)| name == "FUNCOTATION")
+            .map(|(_, value)| value)
+        {
+            None => Vec::new(),
+            Some(Value::List(items)) => items
                 .iter()
-                .find(|(name, _)| name == "FUNCOTATION")
-                .map(|(_, value)| value)
-            {
-                None => Vec::new(),
-                Some(Value::List(items)) => items
-                    .iter()
-                    .map(|item| item.format().unwrap_or_default())
-                    .collect(),
-                Some(value) => vec![value.format().unwrap_or_default()],
-            };
-            if values.len() != record.alternate_alleles().len() {
-                return Err(Thrown::non_user(
+                .map(|item| item.format().unwrap_or_default())
+                .collect(),
+            Some(value) => vec![value.format().unwrap_or_default()],
+        };
+        if values.len() != record.alternate_alleles().len() {
+            return Err(Thrown::non_user(
                 "org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException",
                 "Could not parse FUNCOTATION field properly.",
             ));
-            }
-            let mut transcripts = Vec::new();
-            for value in values {
-                for transcript in value.split("]#[").filter(|part| !part.is_empty()) {
-                    let mut fields: Vec<&str> = transcript.split('|').collect();
-                    if let Some(first) = fields.first_mut() {
-                        *first = first.strip_prefix('[').unwrap_or(first);
-                    }
-                    if let Some(last) = fields.last_mut() {
-                        *last = last.strip_suffix(']').unwrap_or(last);
-                    }
-                    if fields.len() != keys.len() {
-                        return Err(Thrown::non_user(
+        }
+        let mut transcripts = Vec::new();
+        for value in values {
+            for transcript in value.split("]#[").filter(|part| !part.is_empty()) {
+                let mut fields: Vec<&str> = transcript.split('|').collect();
+                if let Some(first) = fields.first_mut() {
+                    *first = first.strip_prefix('[').unwrap_or(first);
+                }
+                if let Some(last) = fields.last_mut() {
+                    *last = last.strip_suffix(']').unwrap_or(last);
+                }
+                if fields.len() != self.keys.len() {
+                    return Err(Thrown::non_user(
                         "org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException",
                         format!(
                             "Cannot parse the funcotation attribute.  Num values: {}   Num keys: {}",
                             fields.len(),
-                            keys.len()
+                            self.keys.len()
                         ),
                     ));
-                    }
-                    let pairs: Vec<(&str, &str)> = keys
-                        .iter()
-                        .map(String::as_str)
-                        .zip(fields.iter().copied())
-                        .collect();
-                    transcripts.push(ff::Funcotations::new(&pairs));
                 }
+                let pairs: Vec<(&str, &str)> = self
+                    .keys
+                    .iter()
+                    .map(String::as_str)
+                    .zip(fields.iter().copied())
+                    .collect();
+                transcripts.push(ff::Funcotations::new(&pairs));
             }
-            Ok(transcripts)
-        };
-    let variant_of = |record: &htsjdk_vcf::variant::VariantContext| {
+        }
+        Ok(transcripts)
+    }
+
+    fn variant_of(
+        record: &htsjdk_vcf::variant::VariantContext,
+    ) -> gatk_tools::filter_funcotations::Variant {
         let het = |g: &htsjdk_vcf::variant::Genotype| {
             g.alleles.len() > 1
                 && g.alleles.iter().all(|a| !a.is_no_call())
@@ -31404,7 +31495,7 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
                     .all(|a| !a.is_no_call() && !a.is_reference())
                 && g.alleles.iter().all(|a| *a == g.alleles[0])
         };
-        ff::Variant {
+        gatk_tools::filter_funcotations::Variant {
             contig: record.contig.clone(),
             start: record.start as i32,
             end: record.stop as i32,
@@ -31417,56 +31508,37 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
             het_count: record.genotypes.iter().filter(|g| het(g)).count() as i32,
             hom_var_count: record.genotypes.iter().filter(|g| hom_var(g)).count() as i32,
         }
-    };
-
-    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    // The first pass: every record's transcripts, for the compound het rule.
-    let mut first_pass: Vec<(ff::Variant, Vec<ff::Funcotations>)> = Vec::new();
-    for record in &kept {
-        match transcripts_of(record) {
-            Ok(transcripts) => first_pass.push((variant_of(record), transcripts)),
-            Err(error) => {
-                finish(&[])?;
-                return Err(error);
-            }
-        }
     }
-    let compound = ff::compound_het_variants(&first_pass, reference);
 
-    // The second pass.
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for (record, (variant, transcripts)) in kept.iter().zip(&first_pass) {
+    /// The second pass over a record, whose `CLINSIG` and filter are the rules it matches.
+    fn apply(
+        &self,
+        mut record: htsjdk_vcf::variant::VariantContext,
+        variant: &gatk_tools::filter_funcotations::Variant,
+        transcripts: &[gatk_tools::filter_funcotations::Funcotations],
+        compound: &[gatk_tools::filter_funcotations::VariantKey],
+    ) -> Result<htsjdk_vcf::variant::VariantContext, Thrown> {
+        use gatk_tools::filter_funcotations as ff;
         let matching =
-            match ff::matching_filters(transcripts, variant, reference, source, &compound) {
-                Ok(matching) => matching,
-                Err(error) => {
-                    finish(&written)?;
-                    return Err(Thrown::non_user(
-                        "java.lang.NumberFormatException",
-                        error.message(),
-                    ));
-                }
-            };
+            ff::matching_filters(transcripts, variant, self.reference, self.source, compound)
+                .map_err(|error| {
+                    Thrown::non_user("java.lang.NumberFormatException", error.message())
+                })?;
         let (value, significant) = ff::clinsig(&matching);
-        let mut out = (*record).clone();
-        out.attributes
-            .retain(|(name, _)| name != ff::CLINSIG_INFO_KEY);
-        out.attributes
-            .push((ff::CLINSIG_INFO_KEY.to_string(), Value::Str(value)));
-        out.filters = if significant {
-            Some(Vec::new())
-        } else {
-            let mut filters = out.filters.clone().unwrap_or_default();
-            if !filters.iter().any(|f| f == ff::NOT_CLINSIG_FILTER) {
-                filters.push(ff::NOT_CLINSIG_FILTER.to_string());
-            }
-            Some(filters)
-        };
-        written.push(out);
+        (record.attributes).retain(|(name, _)| name != ff::CLINSIG_INFO_KEY);
+        record.attributes.push((
+            ff::CLINSIG_INFO_KEY.to_string(),
+            htsjdk_vcf::variant::Value::Str(value),
+        ));
+        let mut filters = record.filters.take().unwrap_or_default();
+        if significant {
+            filters.clear();
+        } else if !filters.iter().any(|f| f == ff::NOT_CLINSIG_FILTER) {
+            filters.push(ff::NOT_CLINSIG_FILTER.to_string());
+        }
+        record.filters = Some(filters);
+        Ok(record)
     }
-    finish(&written)?;
-    // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
-    Ok(None)
 }
 
 /// `AnalyzeCovariates`: up to three BQSR reports folded into the csv the plotting script reads.
