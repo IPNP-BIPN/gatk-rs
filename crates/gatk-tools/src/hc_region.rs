@@ -1340,11 +1340,15 @@ fn reference_model_for_no_variation(
     let padded = region.padded_span().clone();
     let ref_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
     let sample = &context.samples[0];
+    // With one sample, the correction of overlapping mates has refused any read not of it.
+    let one_sample =
+        context.samples.len() == 1 && !context.assembly.do_not_correct_overlapping_base_qualities;
     let evidence: Vec<&BamRecord> = region
         .reads()
         .iter()
         .filter(|read| {
-            gatk_engine::read_group::attribute(read, context.header, "SM") == Some(sample.as_str())
+            let own = || gatk_engine::read_group::attribute(read, context.header, "SM");
+            one_sample || own() == Some(sample.as_str())
         })
         .collect();
     calculate_ref_confidence_records(
@@ -1397,6 +1401,35 @@ fn fails_genotyping_filters(
         })
 }
 
+/// The `finalizeRegion` of `assembleReads`.
+///
+/// GATK has it make the hard-clipped copy of every read, which pileup detection alone reads. When
+/// nothing will read them they are left out, unless making one could fail, as GATK then does, where
+/// the read itself does not.
+fn finalize_for_assembly(
+    region: &mut AssemblyRegion,
+    arguments: &RegionAssemblyArguments,
+    header: &SamHeader,
+    samples: &[String],
+) -> Result<(), RegionAssemblyError> {
+    let mut arguments = finalize_arguments(arguments);
+    arguments.track_hardclipped_reads |= !region
+        .reads()
+        .iter()
+        .all(|read| clips_cleanly(read, header, samples));
+    finalize_region(region, &arguments, header, samples).map_err(RegionAssemblyError::Finalize)
+}
+
+/// Whether the read's hard-clipped copy can only fail as the read itself does: what the callers'
+/// own default filters ask of its CIGAR, and a sample that is called.
+fn clips_cleanly(read: &BamRecord, header: &SamHeader, samples: &[String]) -> bool {
+    let sample = gatk_engine::read_group::attribute(read, header, "SM");
+    gatk_readfilter::good_cigar(read)
+        && gatk_readfilter::cigar_contains_no_n_operator(read)
+        && gatk_readfilter::read_length_equals_cigar_length(read)
+        && samples.iter().any(|called| Some(called.as_str()) == sample)
+}
+
 /// The `finalizeRegion` switches HaplotypeCaller passes.
 fn finalize_arguments(arguments: &RegionAssemblyArguments) -> FinalizeArguments {
     FinalizeArguments {
@@ -1406,9 +1439,9 @@ fn finalize_arguments(arguments: &RegionAssemblyArguments) -> FinalizeArguments 
         correct_overlapping_base_qualities: !arguments.do_not_correct_overlapping_base_qualities,
         soft_clip_low_quality_ends: arguments.soft_clip_low_quality_ends,
         override_softclip_fragment_check: arguments.override_softclip_fragment_check,
-        track_hardclipped_reads: true,
+        track_hardclipped_reads: arguments.track_hardclipped_reads,
         headerless_reads: arguments.headerless_reads,
-        record_softclip_span: true,
+        record_softclip_span: arguments.record_softclip_span,
     }
 }
 
@@ -1434,6 +1467,11 @@ pub struct RegionAssemblyArguments {
     pub kmer_length_for_read_error_correction: i32,
     /// HaplotypeCallerSpark's and ReadsPipelineSpark's reads, which carry no header.
     pub headerless_reads: bool,
+    /// Whether pileup detection reads the hard-clipped copies of a region's reads.
+    pub track_hardclipped_reads: bool,
+    /// Whether something reads the soft span a reverted read had: a reference model that leaves
+    /// soft-clipped bases out, or a file the reads are written to.
+    pub record_softclip_span: bool,
 }
 
 impl Default for RegionAssemblyArguments {
@@ -1451,6 +1489,8 @@ impl Default for RegionAssemblyArguments {
             error_correct_reads: false,
             kmer_length_for_read_error_correction: 25,
             headerless_reads: false,
+            track_hardclipped_reads: true,
+            record_softclip_span: true,
         }
     }
 }
@@ -1584,8 +1624,7 @@ pub fn assemble_reads(
     assembler: &ReadThreadingAssembler,
     aligner: &dyn SmithWatermanAligner,
 ) -> Result<AssemblyResultSet, RegionAssemblyError> {
-    finalize_region(region, &finalize_arguments(arguments), header, samples)
-        .map_err(RegionAssemblyError::Finalize)?;
+    finalize_for_assembly(region, arguments, header, samples)?;
     // `new NearbyKmerErrorCorrector(kmerLength, ...)`, built for each region when the pileup
     // corrector is off.
     if arguments.error_correct_reads
@@ -1641,13 +1680,7 @@ fn assemble_bypassed(
     region: &mut AssemblyRegion,
     context: &CallRegionContext<'_>,
 ) -> Result<AssemblyResultSet, RegionAssemblyError> {
-    finalize_region(
-        region,
-        &finalize_arguments(context.assembly),
-        context.header,
-        context.samples,
-    )
-    .map_err(RegionAssemblyError::Finalize)?;
+    finalize_for_assembly(region, context.assembly, context.header, context.samples)?;
     let contig_length = context.contig_bases.len() as i32;
     let ref_loc = padded_reference_loc(region, REFERENCE_PADDING_FOR_ASSEMBLY, contig_length);
     let full_reference =
@@ -1688,4 +1721,97 @@ pub fn reference_haplotype(
         }]))
         .map_err(|e| RegionAssemblyError::IllegalState(format!("{e:?}")))?;
     Ok(haplotype)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gatk_engine::java_random::JavaRandom;
+    use htsjdk_bam::header::{ReadGroup, SequenceRecord};
+    use htsjdk_bam::tag::{Tag, TagValue, Tags};
+
+    /// A read of any make: clips, indels and skips wherever they may stand, a base, a quality or
+    /// its read group missing now and then.
+    fn draw(random: &mut JavaRandom) -> BamRecord {
+        let mut below = |bound: i32| random.next_int_bound(bound);
+        let mut cigar = String::new();
+        for (op, one_in) in [
+            "H", "S", "D", "M", "I", "M", "S", "N", "D", "M", "D", "S", "H",
+        ]
+        .into_iter()
+        .zip([6, 2, 40, 1, 4, 2, 60, 40, 6, 2, 40, 2, 6])
+        {
+            if below(one_in) == 0 {
+                cigar += &format!("{}{op}", 1 + below(40));
+            }
+        }
+        let cigar = htsjdk_bam::text_parse::parse_cigar(&cigar).unwrap();
+        let length = cigar.read_length() as usize - usize::from(below(60) == 0);
+        let missing = usize::from(below(60) == 0);
+        let start = 100 + below(200);
+        let paired = u16::from(below(4) > 0);
+        let mut tags = Tags::new();
+        let group = if below(60) == 0 { "unknown" } else { "rg" };
+        tags.insert(Tag::new(b"RG"), TagValue::Str(group.to_string()));
+        BamRecord {
+            read_name: format!("r{}", below(3)),
+            flags: paired * (1 + 2 + 32 * below(2) as u16) + 16 * below(2) as u16,
+            reference_index: 0,
+            alignment_start: start,
+            mapping_quality: 60,
+            read_bases: (0..length).map(|_| b"ACGT"[below(4) as usize]).collect(),
+            base_qualities: (missing..length).map(|_| 4 + below(36) as u8).collect(),
+            cigar,
+            mate_reference_index: i32::from(paired) - 1,
+            mate_alignment_start: i32::from(paired) * (start - 40 + below(80)),
+            inferred_insert_size: below(300) - 150,
+            tags,
+        }
+    }
+
+    /// Whatever the switches, a region whose reads all clip cleanly comes out of finalization the
+    /// same with their hard-clipped copies or without; of the others, the copies alone can fail.
+    #[test]
+    fn reads_that_clip_cleanly_need_no_copies() {
+        let mut header = SamHeader::default();
+        header.sequences.push(SequenceRecord::new("chr1", 1000));
+        let mut group = ReadGroup::new("rg");
+        group.attributes.set("SM", "s");
+        header.read_groups.push(group);
+        let samples = ["s".to_string()];
+        let mut random = JavaRandom::new(5);
+        let (mut clean, mut copies_failed) = (0, 0);
+        for round in 0..20_000 {
+            let mut reads: Vec<BamRecord> = (0..3).map(|_| draw(&mut random)).collect();
+            reads.sort_by_key(|read| read.alignment_start);
+            let span = SimpleInterval::new("chr1", 190, 250).unwrap();
+            let mut region = AssemblyRegion::with_padding(span, true, 40, &header).unwrap();
+            for read in reads {
+                // One that does not reach the region is no read of it.
+                let _ = region.add(read, &header);
+            }
+            let finalized = |track: bool| {
+                let mut region = region.clone();
+                let arguments = FinalizeArguments {
+                    dont_use_soft_clipped_bases: round % 3 == 0,
+                    soft_clip_low_quality_ends: round % 5 == 0,
+                    override_softclip_fragment_check: round % 7 < 3,
+                    track_hardclipped_reads: track,
+                    ..finalize_arguments(&RegionAssemblyArguments::default())
+                };
+                finalize_region(&mut region, &arguments, &header, &samples)
+                    .map(|()| region.reads().to_vec())
+            };
+            let (with, without) = (finalized(true), finalized(false));
+            let mut reads = region.reads().iter();
+            if reads.all(|read| clips_cleanly(read, &header, &samples)) {
+                assert_eq!(with, without, "round {round}");
+                clean += 1;
+            } else {
+                copies_failed += usize::from(with.is_err() && without.is_ok());
+            }
+        }
+        assert!(clean > 10_000, "{clean}");
+        assert!(copies_failed > 10, "{copies_failed}");
+    }
 }

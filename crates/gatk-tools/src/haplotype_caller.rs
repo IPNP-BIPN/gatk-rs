@@ -540,6 +540,15 @@ fn call_variants_into<T: Send>(
         new_batch: &new_batch,
         run: &run,
     };
+    // What finalization makes for each read and nothing of this run reads is left out.
+    let assembly = RegionAssemblyArguments {
+        track_hardclipped_reads: arguments.pileup_detection.use_pileup_detection,
+        record_softclip_span: !arguments.genotyping.ref_confidence.use_soft_clipped_bases
+            || bamout.is_some()
+            || off_ramp.is_some()
+            || arguments.assembly.capture_assembly_failure_bam.is_some(),
+        ..arguments.assembly.clone()
+    };
     for group in group_intervals_by_contig(intervals) {
         let contig = group[0].contig.clone();
         let bases = contig_bases(&contig)
@@ -677,7 +686,7 @@ fn call_variants_into<T: Send>(
             header,
             samples: &samples,
             contig_bases: bases,
-            assembly: &arguments.assembly,
+            assembly: &assembly,
             assembler: &assembler,
             aligner: &SmithWatermanJavaAligner,
             trimmer: &trimmer,

@@ -1323,6 +1323,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 25,
             ),
             headerless_reads: spark,
+            ..Default::default()
         },
         flow_engine: flow_engine_arguments(parser),
         stepwise_flow: flag(parser, "use-flow-aligner-for-stepwise-hc-filtering").then(|| {

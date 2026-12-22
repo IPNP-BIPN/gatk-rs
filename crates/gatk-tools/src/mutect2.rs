@@ -340,6 +340,14 @@ fn call_variants_with(
         new_batch: &new_batch,
         run: &run,
     };
+    // What finalization makes for each read and nothing of this run reads is left out. The somatic
+    // reference model always uses the soft-clipped bases.
+    let assembly = RegionAssemblyArguments {
+        track_hardclipped_reads: arguments.pileup_detection.use_pileup_detection,
+        record_softclip_span: bamout.is_some()
+            || arguments.assembly.capture_assembly_failure_bam.is_some(),
+        ..arguments.assembly.clone()
+    };
     for group in group_intervals_by_contig(intervals) {
         let contig = group[0].contig.clone();
         let bases = contig_bases(&contig).map_err(|message| failure("UserException", message))?;
@@ -473,6 +481,7 @@ fn call_variants_with(
             samples: &samples,
             contig_bases: bases,
             arguments,
+            assembly: &assembly,
             assembler: &assembler,
             trimmer: &trimmer,
             likelihood_engine: &likelihood_engine,
@@ -1430,6 +1439,7 @@ struct RegionContext<'a> {
     samples: &'a [String],
     contig_bases: &'a [u8],
     arguments: &'a Mutect2Arguments,
+    assembly: &'a RegionAssemblyArguments,
     assembler: &'a ReadThreadingAssembler,
     trimmer: &'a AssemblyRegionTrimmer,
     likelihood_engine: &'a crate::flow_likelihood_engine::ReadLikelihoodEngine,
@@ -1590,7 +1600,7 @@ fn prepare_region(
 
     let mut untrimmed = assemble_reads(
         &mut region,
-        &arguments.assembly,
+        context.assembly,
         context.header,
         context.samples,
         context.contig_bases,
