@@ -1,0 +1,16 @@
+[package]
+name = "deflaters"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+igzip_pin = { package = "gkl-deflate", git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "306f739" }
+igzip_x86 = { package = "gkl-deflate", path = "igzip-x86" }
+htsjdk-bgzf = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "306f739" }
+isal-sys = "0.5.3"
+libc = "0.2"
+libdeflate-sys = "=1.26.1"
+libz-rs-sys = "=0.6.8"

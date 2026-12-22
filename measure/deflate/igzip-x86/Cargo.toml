@@ -1,0 +1,10 @@
+[package]
+name = "gkl-deflate"
+version = "0.4.1"
+edition = "2021"
+license = "MIT"
+description = "gkl-deflate of htsjdk-rs at 1b1e83c, to time beside the pinned one"
+
+[features]
+isal = []
+table-crc32c = []
