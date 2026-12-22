@@ -29,9 +29,10 @@ contig alignment of the SV pipeline. Both are separate work that would call the 
 
 - **The batch.** Pair statistics are computed per batch, and the JNI's batch is a partition. `-K` is
   set beyond anything a partition can hold, so bwa-mem4's batch is the partition too.
-- **The `.img` index.** The port reads the reference's image directly. `fasta_from_image` rebuilds
-  the FASTA from the image's `.pac` and annotations. bwa-mem4 then indexes it in a temporary
-  directory, and its index files never leave the run.
+- **The `.img` index.** The port reads the reference's image directly. The image holds the same
+  FM-index as bwa-mem4's files, laid out otherwise, so `bwa_index_files` writes the files out of it,
+  into a temporary directory that does not outlive the run. Nothing is sorted. Building the index
+  again from the image's bases, as this did at first, took 4.3 GB for chr20 alone.
 - **Which API.** bwa-mem4's `mem` command is called as a library, through its own clap argument
   types, and gives SAM. The alignment's own fields are read from that SAM. Everything
   `applyAlignment` takes from the input (the name, the bases as stored, the qualities, the read

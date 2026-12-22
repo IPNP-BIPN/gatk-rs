@@ -18,95 +18,17 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue, Tags};
 
-/// `bwa-mem4 index`, whose arguments its own binary parses as a subcommand.
-#[derive(Parser)]
-struct IndexCommand {
-    #[command(flatten)]
-    args: bwa_mem4::cmd_index::IndexArgs,
-}
-
-/// `bwa-mem4 mem`, the same way.
+/// `bwa-mem4 mem`, whose arguments its own binary parses as a subcommand.
 #[derive(Parser)]
 struct MemCommand {
     #[command(flatten)]
     args: bwa_mem4::cmd_mem::MemArgs,
 }
 
-/// The contigs an image holds, in its order.
-pub fn image_contigs(image: &[u8]) -> Result<Vec<String>, String> {
-    let fasta = fasta_from_image(image)?;
-    Ok(String::from_utf8_lossy(&fasta)
-        .lines()
-        .filter_map(|line| line.strip_prefix('>').map(str::to_string))
-        .collect())
-}
-
-/// `FmIndex` and `BntSeq` read a prefix on disk, and the image is the only thing naming the contigs.
-pub fn fasta_from_image(image: &[u8]) -> Result<Vec<u8>, String> {
-    let bad = || "not a BWA-MEM index image".to_string();
-    let read64 = |at: usize| -> Result<u64, String> {
-        image
-            .get(at..at + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
-            .ok_or_else(bad)
-    };
-    let read32 = |at: usize| -> Result<u32, String> {
-        image
-            .get(at..at + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")))
-            .ok_or_else(bad)
-    };
-    let bwt_size = read64(56)? as usize;
-    let n_sa = read64(1104)? as usize;
-    let bns = crate::bwa_index_image::BWT_STRUCT_BYTES
-        .checked_add(bwt_size.checked_mul(4).ok_or_else(bad)?)
-        .and_then(|at| at.checked_add(n_sa.checked_mul(8)?))
-        .ok_or_else(bad)?;
-    let l_pac = read64(bns)? as usize;
-    let n_seqs = read32(bns + 8)? as usize;
-    let n_holes = read32(bns + 24)? as usize;
-    let holes = bns + crate::bwa_index_image::BNS_STRUCT_BYTES;
-    let anns = holes + n_holes * crate::bwa_index_image::AMB_STRUCT_BYTES;
-    let mut text = anns + n_seqs * crate::bwa_index_image::ANN_STRUCT_BYTES;
-    let mut names = Vec::with_capacity(n_seqs);
-    for _ in 0..n_seqs {
-        let end_of = |from: usize| {
-            image
-                .get(from..)
-                .and_then(|rest| rest.iter().position(|&byte| byte == 0))
-                .map(|length| from + length)
-                .ok_or_else(bad)
-        };
-        let name_end = end_of(text)?;
-        names.push(image[text..name_end].to_vec());
-        text = end_of(name_end + 1)? + 1;
-    }
-    let pac = image.get(text..text + l_pac / 4 + 1).ok_or_else(bad)?;
-    let mut bases: Vec<u8> = (0..l_pac)
-        .map(|i| b"ACGT"[usize::from(pac[i >> 2] >> ((!i & 3) << 1) & 3)])
-        .collect();
-    // A hole goes back to being a hole, so that the index's own `lrand48` fills it again.
-    for hole in 0..n_holes {
-        let at = holes + hole * crate::bwa_index_image::AMB_STRUCT_BYTES;
-        let offset = read64(at)? as usize;
-        let length = read32(at + 8)? as usize;
-        bases
-            .get_mut(offset..offset + length)
-            .ok_or_else(bad)?
-            .fill(b'N');
-    }
-    let mut fasta = Vec::with_capacity(l_pac + n_seqs * 32);
-    for (index, name) in names.iter().enumerate() {
-        let at = anns + index * crate::bwa_index_image::ANN_STRUCT_BYTES;
-        let offset = read64(at)? as usize;
-        let length = read32(at + 8)? as usize;
-        fasta.push(b'>');
-        fasta.extend_from_slice(name);
-        fasta.push(b'\n');
-        fasta.extend_from_slice(bases.get(offset..offset + length).ok_or_else(bad)?);
-        fasta.push(b'\n');
-    }
-    Ok(fasta)
+/// The index `bwa-mem4` loads, which it takes from files under a prefix, and an image's is.
+pub fn write_index(image: &[u8], prefix: &std::path::Path) -> Result<(), String> {
+    let image = crate::bwa_index_files::Image::new(image)?;
+    image.write(prefix).map_err(|error| error.to_string())
 }
 
 /// Where a header has each of its contigs, by name.
@@ -144,18 +66,15 @@ impl<'a> Bwa<'a> {
     }
 
     fn index(&mut self) -> Result<std::path::PathBuf, String> {
-        const FASTA: &str = "reference.fa";
+        const PREFIX: &str = "reference";
         if let Some(directory) = &self.index {
-            return Ok(directory.path().join(FASTA));
+            return Ok(directory.path().join(PREFIX));
         }
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let fasta = directory.path().join(FASTA);
-        std::fs::write(&fasta, fasta_from_image(self.image)?).map_err(|error| error.to_string())?;
-        let index = IndexCommand::try_parse_from(["index", &*fasta.to_string_lossy()])
-            .map_err(|error| error.to_string())?;
-        bwa_mem4::cmd_index::run(index.args).map_err(|error| error.to_string())?;
+        let prefix = directory.path().join(PREFIX);
+        write_index(self.image, &prefix)?;
         self.index = Some(directory);
-        Ok(fasta)
+        Ok(prefix)
     }
 }
 
@@ -537,13 +456,10 @@ pub struct ContigAligner {
 impl ContigAligner {
     pub fn from_image(image: &[u8], z_dropoff: i32) -> Result<ContigAligner, String> {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let fasta = directory.path().join("reference.fa");
-        std::fs::write(&fasta, fasta_from_image(image)?).map_err(|error| error.to_string())?;
-        let index = IndexCommand::try_parse_from(["index", &*fasta.to_string_lossy()])
-            .map_err(|error| error.to_string())?;
-        bwa_mem4::cmd_index::run(index.args).map_err(|error| error.to_string())?;
-        let fm = bwa_index::FmIndex::load(&fasta).map_err(|error| error.to_string())?;
-        let bns = bwa_index::BntSeq::load(&fasta).map_err(|error| error.to_string())?;
+        let prefix = directory.path().join("reference");
+        write_index(image, &prefix)?;
+        let fm = bwa_index::FmIndex::load(&prefix).map_err(|error| error.to_string())?;
+        let bns = bwa_index::BntSeq::load(&prefix).map_err(|error| error.to_string())?;
         let options = bwa_mem4_core::MemOpt {
             o_del: 16,
             o_ins: 16,
@@ -655,7 +571,7 @@ mod tests {
         let image = crate::bwa_index_image::build_image(&fasta).expect("an image");
         let named = |names: &[&str]| SamHeader {
             sequences: (names.iter())
-                .map(|name| htsjdk_bam::header::SequenceRecord::new(*name, 2_000))
+                .map(|name| htsjdk_bam::header::SequenceRecord::new(name, 2_000))
                 .collect(),
             ..SamHeader::default()
         };

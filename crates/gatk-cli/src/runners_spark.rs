@@ -2628,9 +2628,9 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     // Not `writeReads`: the reducers are each input's own added up, this overload of the sink writes
     // both indices whatever the arguments say, and with no header merger there is no `GO` to add.
     let Some(output) = argument(parser, "output") else {
+        let mut records = records;
         return records
-            .map(|record| record.map(|_| ()))
-            .collect::<Result<(), _>>()
+            .try_for_each(|record| record.map(|_| ()))
             .map(|()| None);
     };
     let mut reducers = 0;
@@ -2848,7 +2848,7 @@ fn pathseq_run_filter(
             }
             let threads = bwa_threads();
             // The lines name the image's contigs, which the header no longer holds.
-            let contigs = gatk_tools::bwa_aligner::image_contigs(&bytes)?;
+            let contigs = gatk_tools::bwa_index_files::Image::new(&bytes)?.contigs();
             let names = SamHeader {
                 sequences: contigs
                     .iter()
@@ -2980,10 +2980,8 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
         })
         .chain(pathseq_scores(parser, tool, &scorer));
     let Some(output) = argument(parser, "output") else {
-        return reads
-            .map(|read| read.map(|_| ()))
-            .collect::<Result<(), _>>()
-            .map(|()| None);
+        let mut reads = reads;
+        return reads.try_for_each(|read| read.map(|_| ())).map(|()| None);
     };
     let per_output = number_or(parser, "readsPerPartitionOutput", 1000000) as usize;
     let reducers = (total / per_output).max(1);

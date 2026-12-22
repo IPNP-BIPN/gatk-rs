@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use clap::Parser;
-use gatk_tools::bwa_aligner::{fasta_from_image, ContigAligner, ContigAlignment};
+use gatk_tools::bwa_aligner::{ContigAligner, ContigAlignment};
+use gatk_tools::bwa_index_files;
 use jni::objects::{JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jobject, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
@@ -412,15 +413,11 @@ impl MemOptT {
     }
 }
 
-/// An opened image: the FASTA it holds, indexed by `bwa-mem4` in a directory of its own.
-///
-/// shortcut: every JVM that opens an image re-indexes its reference from the FASTA, minutes for a
-/// small genome and about an hour for a human one; reading the image's BWT and suffix array in
-/// place (what `bwa_mem2idx` does) is the upgrade before any production-sized run.
+/// An opened image: its index, as the files `bwa-mem4` loads, in a directory of its own.
 pub struct Index {
     image: PathBuf,
     names: Vec<String>,
-    fasta: PathBuf,
+    prefix: PathBuf,
     _directory: tempfile::TempDir,
     contig_aligners: Mutex<HashMap<i32, Arc<ContigAligner>>>,
 }
@@ -428,20 +425,14 @@ pub struct Index {
 impl Index {
     pub fn open(image: &Path) -> Result<Index, String> {
         let bytes = std::fs::read(image).map_err(|e| format!("{}: {e}", image.display()))?;
-        let fasta_bytes = fasta_from_image(&bytes)?;
-        drop(bytes);
-        let names = String::from_utf8_lossy(&fasta_bytes)
-            .lines()
-            .filter_map(|line| line.strip_prefix('>').map(str::to_string))
-            .collect();
         let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let fasta = directory.path().join("reference.fa");
-        std::fs::write(&fasta, fasta_bytes).map_err(|e| e.to_string())?;
-        run_index(&fasta, None)?;
+        let prefix = directory.path().join("reference");
+        let parts = bwa_index_files::Image::new(&bytes)?;
+        parts.write(&prefix).map_err(|e| e.to_string())?;
         Ok(Index {
             image: image.to_path_buf(),
-            names,
-            fasta,
+            names: parts.contigs(),
+            prefix,
             _directory: directory,
             contig_aligners: Mutex::new(HashMap::new()),
         })
@@ -539,7 +530,7 @@ impl Index {
             argv.push("-p".into());
         }
         argv.extend(flags.iter().cloned());
-        argv.push(self.fasta.to_string_lossy().into_owned());
+        argv.push(self.prefix.to_string_lossy().into_owned());
         argv.push(fastq.to_string_lossy().into_owned());
         let mem = MemCommand::try_parse_from(&argv).map_err(|e| e.to_string())?;
         bwa_mem4::cmd_mem::run(mem.args, &argv).map_err(|e| e.to_string())?;
