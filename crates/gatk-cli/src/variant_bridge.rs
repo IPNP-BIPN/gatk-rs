@@ -196,6 +196,7 @@ pub fn to_engine_for(vc: &VariantContext, jexl: bool) -> Bridged {
         } else {
             Vec::new()
         },
+        genotypes_read: Default::default(),
     };
     Bridged {
         record: Record {

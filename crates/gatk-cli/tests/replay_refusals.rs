@@ -194,3 +194,32 @@ fn a_fragmented_deletion_is_one_call() {
     assert_eq!(spans, [("1000", "END=5300"), ("12000", "END=13000")]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A genotype is written as its file spells it until something reads it, and an expression that
+/// calls `vc.getGenotype` does: the record then comes out with its FORMAT keys in htsjdk's order.
+#[test]
+fn a_select_expression_on_a_genotype_rewrites_it() {
+    let dir = std::env::temp_dir().join(format!("replay-jexl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let vcf = VCF.replace("GT:GQ:RD\t0/1:9:2", "GT:RD:GQ\t0/1:2:9");
+    std::fs::write(at("in.vcf"), vcf).unwrap();
+    for (expression, format) in [
+        ("QUAL > 1.0", "GT:RD:GQ\t0/1:2:9"),
+        ("vc.getGenotype(\"s2\").isHet()", "GT:GQ:RD\t0/1:9:2"),
+    ] {
+        let (code, message) = refusal(&[
+            "SelectVariants",
+            "-V",
+            &at("in.vcf"),
+            "--select",
+            expression,
+            "-O",
+            &at("out.vcf"),
+        ]);
+        assert_eq!((code, message.as_str()), (0, ""), "{expression}");
+        let written = std::fs::read_to_string(at("out.vcf")).unwrap();
+        assert!(written.contains(format), "{expression}: {written}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

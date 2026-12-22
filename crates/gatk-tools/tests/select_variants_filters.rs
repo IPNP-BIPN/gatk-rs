@@ -169,6 +169,7 @@ fn input(text: &str, label: &str) -> (Vec<String>, Vec<(Record, FilterRecord)>) 
                     info,
                     genotype_fields,
                     genotype_objects: Vec::new(),
+                    genotypes_read: Default::default(),
                 },
             )
         })

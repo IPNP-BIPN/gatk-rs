@@ -239,6 +239,37 @@ impl SortedSet {
 mod tests {
     use super::*;
 
+    /// `vc.getGenotype("S")` over a filtered half call, `./C`.
+    #[test]
+    fn a_select_expression_calls_the_genotype_s_methods() {
+        use htsjdk_vcf::allele::Allele;
+        let alleles = vec![Allele::no_call(), Allele::create(b"C", false).unwrap()];
+        let mut genotype = htsjdk_vcf::variant::Genotype::new("S", alleles);
+        genotype.dp = Some(3);
+        genotype.filters = Some("lowGQ".to_string());
+        let record = FilterRecord {
+            id: String::new(),
+            filters: Vec::new(),
+            info: Default::default(),
+            genotype_fields: vec![genotype_jexl_context(&genotype)],
+            genotype_objects: vec![("S".to_string(), Default::default())],
+            genotypes_read: Default::default(),
+        };
+        let sample = JexlValue::Str("S".to_string());
+        let get = ("getGenotype".to_string(), vec![sample]);
+        let call = |name: &str| vc_method(&record, "vc", &[get.clone(), (name.into(), vec![])]);
+        for name in ["isCalled", "isMixed", "isAvailable", "isFiltered"] {
+            assert_eq!(call(name).unwrap(), JexlValue::Bool(true), "{name}");
+        }
+        for name in ["isHom", "isHomRef", "isHet", "isHomVar", "isNoCall"] {
+            assert_eq!(call(name).unwrap(), JexlValue::Bool(false), "{name}");
+        }
+        assert_eq!(call("getDP").unwrap(), JexlValue::Int(3));
+        assert_eq!(call("getGQ").unwrap(), JexlValue::Int(-1));
+        assert!(call("isHetNonRef").is_err());
+        assert!(record.genotypes_read.get());
+    }
+
     /// The rows of the corpus's `sv_trio.vcf` (dad, kid, mom), against `fam1`'s one child.
     #[test]
     fn mendelian_violations_judge_complete_trios_only() {
@@ -896,12 +927,15 @@ pub struct FilterRecord {
     /// Per sample, in the same order: its name and its extended attributes alone, which is what
     /// `vc.getGenotype(name).getExtendedAttribute(key)` reads.
     pub genotype_objects: Vec<(String, gatk_engine::jexl::Context)>,
+    /// Whether an expression has read a genotype, which decodes the record's: they are then written
+    /// rebuilt, where untouched ones are written as the file's own text.
+    pub genotypes_read: std::cell::Cell<bool>,
 }
 
 /// The methods a `--select` expression may call on `vc`, as `VariantJEXLContext` hands JEXL the
-/// VariantContext itself: `getGenotype(name)`, then `getGQ()`, `isHomRef()` or
-/// `getExtendedAttribute(key)` on it. A sample the record lacks is a null Genotype, and a method on
-/// null is the strict engine's `JexlException`.
+/// VariantContext itself: `getGenotype(name)`, then `getGQ()`, `getDP()`, `isFiltered()`, a
+/// predicate on the call's type or `getExtendedAttribute(key)` on it. A sample the record lacks is
+/// a null Genotype, and a method on null is the strict engine's `JexlException`.
 ///
 /// shortcut: only these methods are answered and any other is refused; extend this match when a
 /// replay reaches another.
@@ -929,6 +963,7 @@ fn vc_method(
         else {
             return Err(unsupported());
         };
+        record.genotypes_read.set(true);
         let Some(index) = record
             .genotype_objects
             .iter()
@@ -939,11 +974,20 @@ fn vc_method(
             )));
         };
         let fields = &record.genotype_fields[index];
+        let flag = |name: &str, on: &str| {
+            Ok(JexlValue::Bool(
+                fields.get(name) == Some(&JexlValue::Str(on.to_string())),
+            ))
+        };
         match (method.as_str(), method_arguments.as_slice()) {
             ("getGQ", []) => Ok(fields.get("GQ").cloned().unwrap_or(JexlValue::Int(-1))),
-            ("isHomRef", []) => Ok(JexlValue::Bool(
-                fields.get("isHomRef") == Some(&JexlValue::Str("1".to_string())),
-            )),
+            ("getDP", []) => Ok(fields.get("DP").cloned().unwrap_or(JexlValue::Int(-1))),
+            (
+                "isHom" | "isHomRef" | "isHet" | "isHomVar" | "isCalled" | "isNoCall" | "isMixed"
+                | "isAvailable",
+                [],
+            ) => flag(method, "1"),
+            ("isFiltered", []) => flag("isPassFT", "0"),
             ("getExtendedAttribute", [JexlValue::Str(key)]) => Ok(record.genotype_objects[index]
                 .1
                 .get(key)

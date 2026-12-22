@@ -23094,11 +23094,17 @@ pub fn select_variants(parser: &Parser) -> Outcome {
         // The file's own record is built HERE and carried through the queue: the queue reorders,
         // and nothing downstream could pair a reordered record with the one it was decoded from.
         let mut vc = crate::variant_bridge::from_engine(original, &record);
-        // And its genotypes come back from the FILE when nothing on this command line reads one.
+        // And its genotypes come back from the FILE when nothing on this command line reads one,
+        // and no expression evaluated on this record did.
         // htsjdk writes an untouched context from the text it was read with, so a whole-cohort run
         // keeps the input's `GT:GQ:DP` where a subsetting run recomputes and sorts to `GT:DP:GQ`.
         // The port decodes to decide, so it puts the text back rather than never taking it out.
-        if !touches_genotypes {
+        let evaluated = after.as_ref().map(|after| &after.filter_record);
+        let read = [Some(&bridged.filter_record), evaluated]
+            .into_iter()
+            .flatten()
+            .any(|record| record.genotypes_read.get());
+        if !read {
             if let Some(text) = unparsed {
                 vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
                     vc.genotypes.to_vec(),
