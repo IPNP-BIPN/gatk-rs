@@ -2732,6 +2732,10 @@ pub fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
     let Some((mut record, _)) = BamRecord::decode(bytes).map_err(record_refused)? else {
         return Ok(None);
     };
+    // `BAMRecord.decodeBaseQualities` looks no further than the first.
+    if record.base_qualities.first() == Some(&0xff) {
+        record.base_qualities.clear();
+    }
     if is_sentinel_cigar(&record.cigar, record.read_length() as u32) {
         take_long_cigar(&mut record)?;
     }

@@ -46,13 +46,13 @@ use gatk_engine::overhang_fixing_manager::{
     OverhangArguments, OverhangError, OverhangFixingManager, ReferenceQuery,
 };
 use gatk_engine::read;
-use gatk_engine::reads::{ReadsDataSource, ReadsError};
+use gatk_engine::reads::ReadsDataSource;
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 
-use crate::sam_output::{header_for_sam_writer, Options};
+use crate::sam_output::{header_for_sam_writer, write_groups_to, Options, RewriteError, Written};
 
 /// `GATKTool.getToolName()` for this tool.
 pub const TOOL_NAME: &str = "GATK SplitNCigarReads";
@@ -248,137 +248,132 @@ pub fn split_read_based_on_cigar(
     Ok((piece, splice))
 }
 
-/// `SplitNCigarReads`: the whole tool, both passes.
+/// `SplitNCigarReads`: the whole tool, both passes over the reads, written to `path` as the manager
+/// hands them over.
 ///
-/// `reference` answers the manager's one query per splice. The output is what the manager handed to
-/// the writer, in that order, which is **not** traversal order: the writer is created with
-/// `presorted = false` because the manager makes no such promise.
-pub fn split_n_cigar_reads(
-    source: &ReadsDataSource,
-    arguments: &SplitArguments,
-    options: &Options,
-    filter: &dyn Fn(&BamRecord) -> bool,
-    reference: ReferenceQuery<'_>,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), SplitToolError> {
-    split_n_cigar_reads_with(
-        source,
-        arguments,
-        options,
-        filter,
-        reference,
-        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
-        htsjdk_bgzf::Deflater::Jdk,
-    )
-}
-
-/// The same run with the writer's compression named, which is what a command line decides.
+/// `reference` answers the manager's one query per splice.
 #[allow(clippy::too_many_arguments)]
-pub fn split_n_cigar_reads_with(
+pub fn split_n_cigar_reads_to(
+    path: &std::path::Path,
     source: &ReadsDataSource,
     arguments: &SplitArguments,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
     reference: ReferenceQuery<'_>,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), SplitToolError> {
-    let header = source.header().clone();
-    let raw = crate::read_walker::traverse(source, &options.intervals, &|_| true)
-        .map_err(SplitToolError::Reads)?;
-
-    // `makePreReadFilterTransformer` runs before the filters, `makePostReadFilterTransformer`
-    // after, and this tool's only filter is ALLOW_ALL_READS unless the caller replaced it.
-    let mut records = Vec::with_capacity(raw.len());
-    for mut record in raw {
-        if arguments.refactor_ndn_cigar_reads {
-            record.cigar = refactor_ndn_to_n(&record.cigar);
-        }
-        if !filter(&record) {
-            continue;
-        }
-        if !arguments.skip_mq_transform {
-            transform_mapping_quality(&mut record, FROM_QUALITY, TO_QUALITY);
-        }
-        records.push(record);
-    }
-
+    md5: bool,
+) -> Result<Written, RewriteError<SplitError>> {
+    let header = source.header();
     let overhang = OverhangArguments {
         process_secondary_reads: arguments.process_secondary_alignments,
         ..arguments.overhang.clone()
     };
-    let mut manager = OverhangFixingManager::new(&header, overhang);
+    let mut manager = OverhangFixingManager::new(header, overhang);
+    let refused = |error| RewriteError::Refusal(SplitError::Overhang(error));
+    let every = |_: &BamRecord| true;
+    let traversal = || {
+        crate::read_walker::traverse_iter(source, &options.intervals, false, &every)
+            .map_err(RewriteError::Traversal)
+    };
 
     // The first pass records which reads the clipper moved; the second writes them out.
-    for pass in 0..2 {
-        if pass == 1 {
-            manager
-                .activate_writing()
-                .map_err(|error| SplitToolError::Split(SplitError::Overhang(error)))?;
-        }
-        for record in &records {
-            let mut record = record.clone();
-            // The MC tag is rewritten to what the mate's cigar will become, worked out by running
-            // the split over an artificial read carrying that cigar and nothing else.
-            if let Some(TagValue::Str(mate_cigar)) =
-                record.tags.get(Tag::new(MATE_CIGAR_TAG)).cloned()
-            {
-                let predicted = predicted_mate_cigar(&mate_cigar, &header, arguments)?;
-                record
-                    .tags
-                    .insert(Tag::new(MATE_CIGAR_TAG), TagValue::Str(predicted));
-            }
-            manager.set_predicted_mate_information(&mut record);
-
-            let (family, splices) =
-                split_n_cigar_read(&record, &header, arguments.process_secondary_alignments)
-                    .map_err(SplitToolError::Split)?;
-            // The reference records each splice as it builds the piece beside it, before the family
-            // is queued, so every splice this read declares is already held when its own family is
-            // checked against them.
-            for (start, end) in splices {
-                let contig = contig_of(&record, &header).unwrap_or_default().to_string();
-                manager
-                    .add_splice_position(&contig, start, end, reference)
-                    .map_err(|error| SplitToolError::Split(SplitError::Overhang(error)))?;
-            }
-            manager
-                .add_read_group(&family)
-                .map_err(|error| SplitToolError::Split(SplitError::Overhang(error)))?;
-        }
-        manager
-            .flush()
-            .map_err(|error| SplitToolError::Split(SplitError::Overhang(error)))?;
+    for read in traversal()? {
+        let read = read.map_err(RewriteError::Traversal)?;
+        split_one(read, header, arguments, filter, &mut manager, reference)
+            .map_err(RewriteError::Refusal)?;
     }
+    manager.flush().map_err(refused)?;
+    manager.activate_writing().map_err(refused)?;
 
-    let mut written = std::mem::take(&mut manager.written);
-    // `createSAMWriter(OUTPUT, false)`: the writer is told the reads are NOT sorted, so htsjdk's
-    // sorting collection puts them in the header's order before they reach the file. The manager
-    // hands over whole families at once, so without this the second piece of a family comes out
-    // beside the first instead of where its own coordinate puts it.
-    crate::sam_output::sort_as_written(source.header(), &mut written);
+    let mut reads = Some(traversal()?);
+    let family = || {
+        let Some(left) = &mut reads else {
+            return Ok(None);
+        };
+        match left.next() {
+            Some(read) => {
+                let read = read.map_err(RewriteError::Traversal)?;
+                split_one(read, header, arguments, filter, &mut manager, reference)
+                    .map_err(RewriteError::Refusal)?;
+            }
+            None => {
+                reads = None;
+                manager.flush().map_err(refused)?;
+            }
+        }
+        Ok(Some(std::mem::take(&mut manager.written)))
+    };
     // TWO @PG records, not one. `onTraversalStart` keeps `getHeaderForSAMWriter()` in a field and
     // then calls `createSAMWriter`, which asks for the header again; each call appends a program
     // record and makes its ID unique, so the output header carries `GATK SplitNCigarReads` and
     // `GATK SplitNCigarReads.1` with the same command line. No other tool ported so far does this,
     // and it is worth two lines here rather than a note somewhere else: it is 1266 bytes of the
     // output file.
-    let once = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    let once = header_for_sam_writer(header, TOOL_NAME, options);
     let out_header = header_for_sam_writer(&once, TOOL_NAME, options);
-    crate::sam_output::write_records_with(
+    // `createSAMWriter(OUTPUT, false)`: the writer is told the reads are NOT sorted, so htsjdk's
+    // sorting collection puts them in the header's order before they reach the file. The manager
+    // hands over whole families at once, so without this the second piece of a family comes out
+    // beside the first instead of where its own coordinate puts it.
+    let index = options.create_output_bam_index;
+    write_groups_to(
+        path,
         &out_header,
-        &written,
-        options.create_output_bam_index,
+        Some(tmp_dir),
+        family,
+        index,
         level,
         deflater,
+        md5,
     )
-    .map_err(SplitToolError::Reads)
 }
 
-/// What the tool as a whole can fail with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SplitToolError {
-    Reads(ReadsError),
-    Split(SplitError),
+/// `traverse`'s work on one read, in either pass.
+fn split_one(
+    mut record: BamRecord,
+    header: &SamHeader,
+    arguments: &SplitArguments,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    manager: &mut OverhangFixingManager,
+    reference: ReferenceQuery<'_>,
+) -> Result<(), SplitError> {
+    // `makePreReadFilterTransformer` runs before the filters, `makePostReadFilterTransformer`
+    // after, and this tool's only filter is ALLOW_ALL_READS unless the caller replaced it.
+    if arguments.refactor_ndn_cigar_reads {
+        record.cigar = refactor_ndn_to_n(&record.cigar);
+    }
+    if !filter(&record) {
+        return Ok(());
+    }
+    if !arguments.skip_mq_transform {
+        transform_mapping_quality(&mut record, FROM_QUALITY, TO_QUALITY);
+    }
+    // The MC tag is rewritten to what the mate's cigar will become, worked out by running the split
+    // over an artificial read carrying that cigar and nothing else.
+    if let Some(TagValue::Str(mate_cigar)) = record.tags.get(Tag::new(MATE_CIGAR_TAG)).cloned() {
+        let predicted = predicted_mate_cigar(&mate_cigar, header, arguments)?;
+        record
+            .tags
+            .insert(Tag::new(MATE_CIGAR_TAG), TagValue::Str(predicted));
+    }
+    manager.set_predicted_mate_information(&mut record);
+
+    let (family, splices) =
+        split_n_cigar_read(&record, header, arguments.process_secondary_alignments)?;
+    // The reference records each splice as it builds the piece beside it, before the family is
+    // queued, so every splice this read declares is already held when its own family is checked
+    // against them.
+    for (start, end) in splices {
+        let contig = contig_of(&record, header).unwrap_or_default().to_string();
+        manager
+            .add_splice_position(&contig, start, end, reference)
+            .map_err(SplitError::Overhang)?;
+    }
+    manager
+        .add_read_group(&family)
+        .map_err(SplitError::Overhang)
 }
 
 /// The cigar a mate's `MC` tag will hold after the mate is itself split.
@@ -389,14 +384,13 @@ fn predicted_mate_cigar(
     mate_cigar: &str,
     header: &SamHeader,
     arguments: &SplitArguments,
-) -> Result<String, SplitToolError> {
+) -> Result<String, SplitError> {
     let mut artificial = artificial_read(mate_cigar);
     if arguments.refactor_ndn_cigar_reads {
         artificial.cigar = refactor_ndn_to_n(&artificial.cigar);
     }
     let (pieces, _) =
-        split_n_cigar_read(&artificial, header, arguments.process_secondary_alignments)
-            .map_err(SplitToolError::Split)?;
+        split_n_cigar_read(&artificial, header, arguments.process_secondary_alignments)?;
     Ok(pieces[0].cigar.to_text())
 }
 

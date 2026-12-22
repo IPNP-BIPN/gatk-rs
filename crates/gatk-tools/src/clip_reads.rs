@@ -751,6 +751,7 @@ pub fn clip_reads_to(
     options: &Options,
     arguments: &ClipArguments,
     filter: &dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
@@ -803,7 +804,7 @@ pub fn clip_reads_to(
     let written = if presorted(arguments.clipping_representation) {
         crate::sam_output::write_bam_file(path, &header, clipped, index, level, deflater, md5)
     } else {
-        crate::sam_output::sorted_as_written(&header, clipped).and_then(|records| {
+        crate::sam_output::sorted_as_written(&header, clipped, tmp_dir).and_then(|records| {
             crate::sam_output::write_bam_file(path, &header, records, index, level, deflater, md5)
         })
     };

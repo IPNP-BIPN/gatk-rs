@@ -135,17 +135,17 @@ pub fn sort_as_written(header: &SamHeader, records: &mut [BamRecord]) {
     }
 }
 
-/// [`sort_as_written`] over reads that are not held: runs of them go to the temporary directory.
-pub fn sorted_as_written(
+/// [`sort_as_written`] over reads that are not held: runs of them go to `tmp_dir`.
+pub fn sorted_as_written<'a>(
     header: &SamHeader,
-    mut records: impl Iterator<Item = Result<BamRecord, ReadsError>>,
-) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>>>, ReadsError> {
+    mut records: impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a,
+    tmp_dir: &std::path::Path,
+) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>, ReadsError> {
     let io = |error: std::io::Error| ReadsError::Io(error.to_string());
     let Some(compare) = sort_order(header) else {
-        let records: Vec<BamRecord> = records.collect::<Result<_, _>>()?;
-        return Ok(Box::new(records.into_iter().map(Ok)));
+        return Ok(Box::new(records));
     };
-    let mut sorter = ExternalSorter::new(compare, SORT_BUDGET, std::env::temp_dir());
+    let mut sorter = ExternalSorter::new(compare, SORT_BUDGET, tmp_dir);
     records.try_for_each(|record| sorter.push(record?).map_err(io))?;
     let sorted = sorter.finish().map_err(io)?;
     Ok(Box::new(sorted.map(move |record| record.map_err(io))))
@@ -798,6 +798,46 @@ pub fn rewrite_some_to<E>(
         }
     });
     let written = write_bam_file(path, header, kept, create_index, level, deflater, md5);
+    rewritten(written, refusal)
+}
+
+/// [`write_bam_file`] for a tool that makes its reads some at a time: `next` gives the next ones,
+/// `None` once there are no more. They come in the header's order, or are sorted into it through
+/// the folder `unsorted` names.
+#[allow(clippy::too_many_arguments)]
+pub fn write_groups_to<E>(
+    path: &std::path::Path,
+    header: &SamHeader,
+    unsorted: Option<&std::path::Path>,
+    mut next: impl FnMut() -> Result<Option<Vec<BamRecord>>, RewriteError<E>>,
+    create_index: bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<Written, RewriteError<E>> {
+    let mut refusal = None;
+    let mut group = Vec::new().into_iter();
+    let reads = std::iter::from_fn(|| loop {
+        if let Some(read) = group.next() {
+            return Some(Ok(read));
+        }
+        match next() {
+            Ok(Some(reads)) => group = reads.into_iter(),
+            Ok(None) => return None,
+            Err(RewriteError::Traversal(error)) => return Some(Err(error)),
+            Err(RewriteError::Io(error)) => return Some(Err(ReadsError::Io(error.to_string()))),
+            Err(RewriteError::Refusal(error)) => {
+                refusal = Some(error);
+                return Some(Err(refused()));
+            }
+        }
+    });
+    let written = match unsorted {
+        None => write_bam_file(path, header, reads, create_index, level, deflater, md5),
+        Some(tmp_dir) => sorted_as_written(header, reads, tmp_dir).and_then(|reads| {
+            write_bam_file(path, header, reads, create_index, level, deflater, md5)
+        }),
+    };
     rewritten(written, refusal)
 }
 

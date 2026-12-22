@@ -58,9 +58,9 @@ use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
 
 use gatk_engine::read;
-use gatk_engine::reads::{ReadsDataSource, ReadsError};
+use gatk_engine::reads::ReadsDataSource;
 
-use crate::sam_output::{header_for_sam_writer, write_records_with, Options, SortCheck};
+use crate::sam_output::{header_for_sam_writer, write_groups_to, Options, RewriteError, Written};
 
 /// `GATKTool.getToolName()` for this tool.
 pub const TOOL_NAME: &str = "GATK PostProcessReadsForRSEM";
@@ -290,91 +290,54 @@ pub fn write_reads(pair: &ReadPair) -> Result<Vec<BamRecord>, RsemError> {
     Ok(out)
 }
 
-/// What a run produces: the output BAM, and no index.
-pub type RunResult = Result<Result<(Vec<u8>, Option<Vec<u8>>), RsemError>, ReadsError>;
-
-/// `PostProcessReadsForRSEM`: the query-name groups that survive, reordered for RSEM.
-pub fn post_process_reads_for_rsem(source: &ReadsDataSource, options: &Options) -> RunResult {
-    post_process_reads_for_rsem_with(
-        std::path::Path::new("out.bam"),
-        source,
-        options,
-        &default_read_filter,
-        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
-        htsjdk_bgzf::Deflater::Jdk,
-    )
-}
-
-/// The same run, with the filter chain the command line resolved and the block compression it
-/// chose.
+/// `PostProcessReadsForRSEM`: the query-name groups that survive, reordered for RSEM and written to
+/// `path` as they come. A queryname header has no index.
 ///
 /// The filter is a parameter and not this module's own, because `traverse()` calls
 /// `makeReadFilter()`: the single default filter is what a command line ADDS to, inverts or
-/// disables, and a run whose chain kept no read writes a header and nothing else. `output` is only
-/// named, by the writer's refusal of reads that are not in the header's order.
-pub fn post_process_reads_for_rsem_with(
-    output: &std::path::Path,
+/// disables, and a run whose chain kept no read writes a header and nothing else.
+pub fn post_process_reads_for_rsem_to(
+    path: &std::path::Path,
     source: &ReadsDataSource,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
-) -> RunResult {
+    md5: bool,
+) -> Result<Written, RewriteError<RsemError>> {
     if source.header().attributes.get("SO") != Some("queryname") {
-        return Ok(Err(RsemError::NotQueryNameSorted));
+        return Err(RewriteError::Refusal(RsemError::NotQueryNameSorted));
     }
-
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
-    // `createSAMWriter(outSam, true)`: presorted, so nothing is re-ordered on the way out, and a
-    // queryname header has no index.
-    let mut order = SortCheck::new(&header, output);
-    let mut records = Vec::new();
-    let mut current: Option<ReadPair> = None;
-    for read in source.records_all()? {
-        let read = &read?;
-        if !filter(read) {
-            continue;
-        }
-        match &mut current {
-            None => {
-                current = match ReadPair::new(read) {
-                    Ok(pair) => Some(pair),
-                    Err(error) => return Ok(Err(error)),
-                }
+    let mut reads = source.records_all().map_err(RewriteError::Traversal)?;
+    // The read that ended the group before, which starts the next.
+    let mut first: Option<BamRecord> = None;
+    let group = || {
+        let mut pair = match first.take() {
+            Some(read) => Some(ReadPair::new(&read).map_err(RewriteError::Refusal)?),
+            None => None,
+        };
+        for read in &mut reads {
+            let read = read.map_err(RewriteError::Traversal)?;
+            if !filter(&read) {
+                continue;
             }
-            Some(pair) if pair.query_name != read.read_name => {
-                match write_reads(pair) {
-                    Ok(written) => {
-                        written.iter().try_for_each(|read| order.check(read))?;
-                        records.extend(written);
-                    }
-                    Err(error) => return Ok(Err(error)),
+            match &mut pair {
+                None => pair = Some(ReadPair::new(&read).map_err(RewriteError::Refusal)?),
+                Some(pair) if pair.query_name == read.read_name => {
+                    pair.add(&read).map_err(RewriteError::Refusal)?;
                 }
-                current = match ReadPair::new(read) {
-                    Ok(pair) => Some(pair),
-                    Err(error) => return Ok(Err(error)),
-                };
-            }
-            Some(pair) => {
-                if let Err(error) = pair.add(read) {
-                    return Ok(Err(error));
+                Some(_) => {
+                    first = Some(read);
+                    break;
                 }
             }
         }
-    }
-    if let Some(pair) = &current {
-        match write_reads(pair) {
-            Ok(written) => {
-                written.iter().try_for_each(|read| order.check(read))?;
-                records.extend(written);
-            }
-            Err(error) => return Ok(Err(error)),
-        }
-    }
-
-    Ok(Ok(write_records_with(
-        &header, &records, false, level, deflater,
-    )?))
+        let written = pair.map(|pair| write_reads(&pair)).transpose();
+        written.map_err(RewriteError::Refusal)
+    };
+    // `createSAMWriter(outSam, true)`: presorted, so nothing is re-ordered on the way out.
+    write_groups_to(path, &header, None, group, false, level, deflater, md5)
 }
 
 #[cfg(test)]

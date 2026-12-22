@@ -225,7 +225,7 @@ pub(super) fn write_walked(
     // `createSAMWriter` checks these before the file exists, and the version for a BAM too.
     cram_arguments(parser, output)?;
     if output.ends_with(".cram") {
-        let scratch = reads_input::Scratch::new();
+        let scratch = reads_input::Scratch::new(&tmp_dir(parser));
         let written = write(&scratch.0, 1, htsjdk_bgzf::Deflater::Gkl, false).map_err(|error| {
             // The writer's refusal names its file, which is the output and not the scratch.
             let scratch = file_id(&scratch.0.to_string_lossy());

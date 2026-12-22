@@ -21,7 +21,7 @@ use gatk_engine::reads::ReadsDataSource;
 use gatk_tools::post_process_reads_for_rsem::{
     self as tool, RsemError, READ1_IS_NULL, READ1_READS_IS_NULL, READ2_READS_IS_NULL,
 };
-use gatk_tools::sam_output::Options;
+use gatk_tools::sam_output::{Options, RewriteError};
 
 fn golden() -> String {
     corpus::read_golden(
@@ -85,7 +85,24 @@ fn run(
         command_line,
         ..Options::default()
     };
-    tool::post_process_reads_for_rsem(&source, &options).expect("the source reads")
+    let path = dir.join(format!("{label}.out.bam"));
+    let written = tool::post_process_reads_for_rsem_to(
+        &path,
+        &source,
+        &options,
+        &tool::default_read_filter,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
+        htsjdk_bgzf::Deflater::Jdk,
+        false,
+    );
+    match written {
+        Ok(written) => Ok((std::fs::read(&path).expect("the output"), written.index)),
+        Err(RewriteError::Refusal(error)) => {
+            assert!(!path.exists(), "a refused run leaves no file");
+            Err(error)
+        }
+        Err(error) => panic!("{error:?}"),
+    }
 }
 
 #[test]

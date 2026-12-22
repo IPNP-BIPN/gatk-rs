@@ -32,6 +32,11 @@
 //! paired, so a three-read molecule is dropped whatever the minimums say.
 
 use gatk_engine::java_random::JavaRandom;
+use gatk_engine::reads::ReadsDataSource;
+use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::record::BamRecord;
+
+use crate::sam_output::{header_for_sam_writer, write_groups_to, Options, RewriteError, Written};
 
 /// `RANDOM_SEED`.
 pub const RANDOM_SEED: i64 = 142;
@@ -124,26 +129,19 @@ pub fn reject_set(set: &[Read], arguments: &Arguments) -> bool {
 ///
 /// Returns the reads written, in order.
 pub fn run(reads: &[Read], arguments: &Arguments) -> Result<Vec<Read>, DownsampleError> {
-    let tagged: Vec<Tagged> = reads
-        .iter()
-        .map(|read| Tagged {
+    let mut walker = Walker::new(arguments);
+    let mut written = Vec::new();
+    for read in reads {
+        let tagged = Tagged {
             mi: Some(format!("{}/{}", read.molecule, read.strand)),
             contig: String::new(),
-        })
-        .collect();
-    match walk(&tagged, arguments) {
-        // An empty walk writes nothing; the refusal is the tool's, not the grouping's.
-        (written, None | Some(DownsampleError::NoReads)) => {
-            Ok(written.iter().map(|&index| reads[index].clone()).collect())
-        }
-        (_, Some(error)) => Err(error),
+        };
+        walker.apply(tagged, read.clone(), &mut written)?;
     }
+    // An empty walk writes nothing; the refusal is the tool's, not the grouping's.
+    let _ = walker.finish(&mut written);
+    Ok(written)
 }
-
-/// A written BAM and its index, with the walk's refusal if it stopped. `closeTool` closes the
-/// writer whatever happened, so a walk that throws still leaves the sets applied before it.
-/// `None` is an `MI` the reference renders as an identity hash, which no port can reproduce.
-pub type Downsampled = Option<((Vec<u8>, Option<Vec<u8>>), Option<DownsampleError>)>;
 
 /// One read as the walker meets it: its `MI` as `getAttributeAsString` renders it, and its contig.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,132 +193,174 @@ fn strand(read: &Tagged) -> Result<String, DownsampleError> {
     field(&read.mi, 1).map(str::to_string)
 }
 
-/// `DuplicateSetWalker.apply` over every read, then `processLastReadSet`, parsing `MI` where and
-/// when the reference does: a read's number as it arrives, its strand when it starts a set or
-/// when `rejectSet` counts the strands of the set it joined, and never for a later read of the
-/// last set. Returns the indices of the reads written and the exception that stopped the walk.
-pub fn walk(reads: &[Tagged], arguments: &Arguments) -> (Vec<usize>, Option<DownsampleError>) {
-    let mut rng = JavaRandom::new(RANDOM_SEED);
-    let mut written = Vec::new();
-    let mut current: Vec<usize> = Vec::new();
-    let mut held = 0;
-    let mut offer = |set: &[usize], written: &mut Vec<usize>| {
-        if rng.next_double() < arguments.fraction_to_keep {
-            written.extend_from_slice(set);
-        }
-    };
-    // `new ReadsWithSameUMI(read)`, whose `MoleculeID` reads both halves.
-    let start = |index: usize| -> Result<i32, DownsampleError> {
-        let molecule = number(&reads[index])?;
-        strand(&reads[index])?;
-        Ok(molecule)
-    };
-    for (index, read) in reads.iter().enumerate() {
-        if current.is_empty() {
-            match start(index) {
-                Ok(molecule) => held = molecule,
-                Err(error) => return (written, Some(error)),
-            }
-            current.push(index);
-            continue;
-        }
-        let molecule = match number(read) {
-            Ok(molecule) => molecule,
-            Err(error) => return (written, Some(error)),
-        };
-        if held > molecule {
-            return (written, Some(DownsampleError::NotSortedByMoleculeId));
-        }
-        if held < molecule {
-            // `MoleculeID.countStrands`, which reads every strand of the closing set.
-            let mut set = Vec::with_capacity(current.len());
-            for &member in &current {
-                match strand(&reads[member]) {
-                    Ok(strand) => set.push(Read {
-                        name: member.to_string(),
-                        molecule: held,
-                        strand,
-                    }),
-                    Err(error) => return (written, Some(error)),
-                }
-            }
-            if !reject_set(&set, arguments) {
-                offer(&current, &mut written);
-            }
-            match start(index) {
-                Ok(molecule) => held = molecule,
-                Err(error) => return (written, Some(error)),
-            }
-            current = vec![index];
-            continue;
-        }
-        // `addRead`, whose second check is `interval.contigsMatch(read)`.
-        let contig = &reads[current[0]].contig;
-        if *contig != read.contig {
-            return (
-                written,
-                Some(DownsampleError::Jvm {
-                    class: "java.lang.IllegalStateException",
-                    message: format!(
-                        "Adding a read from another contig: set contig = {contig}, read contig = {}",
-                        read.contig
-                    ),
-                }),
-            );
-        }
-        current.push(index);
-    }
-    if current.is_empty() {
-        return (written, Some(DownsampleError::NoReads));
-    }
-    offer(&current, &mut written);
-    (written, None)
+/// `DuplicateSetWalker` over reads that each stand for a `T`, parsing `MI` where and when the
+/// reference does: a read's number as it arrives, its strand when it starts a set or when
+/// `rejectSet` counts the strands of the set it joined, and never for a later read of the last set.
+struct Walker<'a, T> {
+    arguments: &'a Arguments,
+    rng: JavaRandom,
+    /// The set being read, and its molecule.
+    current: Vec<(Tagged, T)>,
+    held: i32,
 }
 
-/// The tool end to end: the reads the traversal hands over, walked, and what was written.
-pub fn downsample_with(
-    source: &gatk_engine::reads::ReadsDataSource,
-    options: &crate::sam_output::Options,
-    filter: &dyn Fn(&htsjdk_bam::record::BamRecord) -> bool,
+impl<'a, T> Walker<'a, T> {
+    fn new(arguments: &'a Arguments) -> Self {
+        Walker {
+            arguments,
+            rng: JavaRandom::new(RANDOM_SEED),
+            current: Vec::new(),
+            held: 0,
+        }
+    }
+
+    /// `new ReadsWithSameUMI(read)`, whose `MoleculeID` reads both halves.
+    fn start(&mut self, read: Tagged, item: T) -> Result<(), DownsampleError> {
+        self.held = number(&read)?;
+        strand(&read)?;
+        self.current.push((read, item));
+        Ok(())
+    }
+
+    /// `apply`, adding to `written` the reads of the set `read` closes, if it is kept.
+    fn apply(
+        &mut self,
+        read: Tagged,
+        item: T,
+        written: &mut Vec<T>,
+    ) -> Result<(), DownsampleError> {
+        let Some((first, _)) = self.current.first() else {
+            return self.start(read, item);
+        };
+        let molecule = number(&read)?;
+        if self.held > molecule {
+            return Err(DownsampleError::NotSortedByMoleculeId);
+        }
+        if self.held < molecule {
+            // `MoleculeID.countStrands`, which reads every strand of the closing set.
+            let mut set = Vec::with_capacity(self.current.len());
+            for (at, (member, _)) in self.current.iter().enumerate() {
+                set.push(Read {
+                    name: at.to_string(),
+                    molecule: self.held,
+                    strand: strand(member)?,
+                });
+            }
+            if reject_set(&set, self.arguments) {
+                self.current.clear();
+            } else {
+                self.offer(written);
+            }
+            return self.start(read, item);
+        }
+        // `addRead`, whose second check is `interval.contigsMatch(read)`.
+        if first.contig != read.contig {
+            return Err(DownsampleError::Jvm {
+                class: "java.lang.IllegalStateException",
+                message: format!(
+                    "Adding a read from another contig: set contig = {}, read contig = {}",
+                    first.contig, read.contig
+                ),
+            });
+        }
+        self.current.push((read, item));
+        Ok(())
+    }
+
+    /// `processLastReadSet`, which no rejection rule is asked about.
+    fn finish(&mut self, written: &mut Vec<T>) -> Result<(), DownsampleError> {
+        if self.current.is_empty() {
+            return Err(DownsampleError::NoReads);
+        }
+        self.offer(written);
+        Ok(())
+    }
+
+    fn offer(&mut self, written: &mut Vec<T>) {
+        let kept = self.rng.next_double() < self.arguments.fraction_to_keep;
+        let set = self.current.drain(..).map(|(_, item)| item);
+        if kept {
+            written.extend(set);
+        }
+    }
+}
+
+/// What the walker reads from a read, `None` for an `MI` the reference renders as an identity hash.
+fn tagged(read: &BamRecord, header: &SamHeader) -> Option<Tagged> {
+    let mi = crate::transfer_read_tags::attribute_as_string(read, "MI");
+    if mi.is_none() && read.tags.contains(htsjdk_bam::tag::Tag::new(b"MI")) {
+        return None;
+    }
+    let contig = usize::try_from(read.reference_index)
+        .ok()
+        .and_then(|index| header.sequences.get(index))
+        .map(|sequence| sequence.name.clone())
+        .unwrap_or_default();
+    Some(Tagged { mi, contig })
+}
+
+/// An `MI` the reference renders as an identity hash, which no port can reproduce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityHash;
+
+/// The tool end to end: the reads the traversal hands over, walked, and the kept ones written to
+/// `path` as their sets close.
+///
+/// `closeTool` closes the writer whatever happened, so a walk that throws still leaves the sets
+/// applied before it: its refusal comes beside what was written.
+#[allow(clippy::too_many_arguments)]
+pub fn downsample_to(
+    path: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
     arguments: &Arguments,
-) -> Result<Downsampled, gatk_engine::reads::ReadsError> {
-    let records = crate::read_walker::traverse(source, &options.intervals, filter)?;
-    let sequences = &source.header().sequences;
-    let mut reads = Vec::with_capacity(records.len());
-    for record in &records {
-        let mi = crate::transfer_read_tags::attribute_as_string(record, "MI");
-        if mi.is_none() && record.tags.get(htsjdk_bam::tag::Tag::new(b"MI")).is_some() {
-            return Ok(None);
+) -> Result<(Written, Option<DownsampleError>), RewriteError<IdentityHash>> {
+    let mut reads = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
+        .map_err(RewriteError::Traversal)?;
+    let mut walker = Walker::new(arguments);
+    let mut walking = true;
+    let mut stopped = None;
+    let sets = || {
+        let mut written = Vec::new();
+        while walking && written.is_empty() {
+            let walked = match reads.next() {
+                None => {
+                    walking = false;
+                    walker.finish(&mut written)
+                }
+                Some(read) => {
+                    let read = read.map_err(RewriteError::Traversal)?;
+                    let tagged = tagged(&read, source.header())
+                        .ok_or(RewriteError::Refusal(IdentityHash))?;
+                    walker.apply(tagged, read, &mut written)
+                }
+            };
+            if let Err(error) = walked {
+                walking = false;
+                stopped = Some(error);
+            }
         }
-        let contig = usize::try_from(record.reference_index)
-            .ok()
-            .and_then(|index| sequences.get(index))
-            .map(|sequence| sequence.name.clone())
-            .unwrap_or_default();
-        reads.push(Tagged { mi, contig });
-    }
-    let (written, error) = walk(&reads, arguments);
-    let mut kept: Vec<htsjdk_bam::record::BamRecord> = written
-        .iter()
-        .map(|&index| records[index].clone())
-        .collect();
+        Ok((walking || !written.is_empty()).then_some(written))
+    };
+    let header = header_for_sam_writer(source.header(), "GATK DownsampleByDuplicateSet", options);
     // `createSAMWriter(outputBam, false)`: not presorted, so htsjdk's sorting collection puts the
     // reads in the header's order, stably. Coordinate ties break on the read name, which is how
     // the reference writes read10 before read9 at one position of one molecule.
-    crate::sam_output::sort_as_written(source.header(), &mut kept);
-    let header = crate::sam_output::header_for_sam_writer(
-        source.header(),
-        "GATK DownsampleByDuplicateSet",
-        options,
-    );
-    let files = crate::sam_output::write_records_with(
+    let index = options.create_output_bam_index;
+    let written = write_groups_to(
+        path,
         &header,
-        &kept,
-        options.create_output_bam_index,
+        Some(tmp_dir),
+        sets,
+        index,
         level,
         deflater,
+        md5,
     )?;
-    Ok(Some((files, error)))
+    Ok((written, stopped))
 }

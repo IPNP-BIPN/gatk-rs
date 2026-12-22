@@ -15867,6 +15867,7 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
             &arguments,
             &options,
             &filter,
+            &tmp_dir(parser),
             level,
             deflater,
             md5,
@@ -16137,6 +16138,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
             &options,
             &arguments_for_clip,
             &filter,
+            &tmp_dir(parser),
             level,
             deflater,
             md5,
@@ -16209,20 +16211,21 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
             .query(contig, start, end)
             .map_err(|error| format!("{error:?}"))
     };
-    let (level, deflater) = output_compression(parser);
-    let produced = gatk_tools::split_n_cigar_reads::split_n_cigar_reads_with(
-        &source,
-        &arguments_for_split,
-        &options,
-        &filter,
-        &mut query,
-        level,
-        deflater,
-    );
-    let (bytes, bai) = match produced {
-        Ok(produced) => produced,
-        Err(gatk_tools::split_n_cigar_reads::SplitToolError::Reads(error)) => {
-            return Err(match error {
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::split_n_cigar_reads::split_n_cigar_reads_to(
+            path,
+            &source,
+            &arguments_for_split,
+            &options,
+            &filter,
+            &tmp_dir(parser),
+            &mut query,
+            level,
+            deflater,
+            md5,
+        )
+        .map_err(|error| {
+            let traversal = |error| match error {
                 gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
                     Thrown::user(format!(
                         "Contig {contig} not present in the sequence dictionary {}\n",
@@ -16230,18 +16233,17 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
                     ))
                 }
                 other => reads_traversal_error(other),
+            };
+            // `splitReadBasedOnCigar` and the manager both raise GATK's own unchecked exception, so
+            // the class is printed and the run ends at three.
+            rewrite_failure(&output, error, traversal, |error| {
+                Thrown::non_user(
+                    "org.broadinstitute.hellbender.exceptions.GATKException",
+                    error.message(),
+                )
             })
-        }
-        // `splitReadBasedOnCigar` and the manager both raise GATK's own unchecked exception, so the
-        // class is printed and the run ends at three.
-        Err(gatk_tools::split_n_cigar_reads::SplitToolError::Split(error)) => {
-            return Err(Thrown::non_user(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                error.message(),
-            ))
-        }
-    };
-    write_bam(parser, &output, &bytes, bai)
+        })
+    })
 }
 
 /// `MethylationTypeCaller`, the first declared read walker that writes a VCF.
@@ -16250,6 +16252,8 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
 /// the run's own DATE, which is why the suite's comparable runs turn it off. The line is built here
 /// because the tool takes the default lines as a parameter for that reason.
 pub fn methylation_type_caller(parser: &Parser) -> Outcome {
+    use gatk_tools::methylation_type_caller as caller;
+
     let ReadWalkerStart {
         source,
         header,
@@ -16283,25 +16287,19 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         });
     }
 
-    let text = gatk_tools::methylation_type_caller::methylation_type_caller(
-        &source,
-        &mut reference,
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        default_lines,
-        flag(parser, "sites-only-vcf-output"),
-        // A command line adds to the tool's default filters and can invert or disable them, and a
-        // row that keeps no read writes a header and nothing else. Measured on row 13 of this
-        // tool's array, where `--inverted-read-filter PrimaryLineReadFilter` keeps only the
-        // non-primary reads and the corpus has none.
-        &read_filter(parser, &filters, &header)?,
-    )
-    .map_err(|error| Thrown::user(error.message()))?;
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
+    // A command line adds to the tool's default filters and can invert or disable them, and a row
+    // that keeps no read writes a header and nothing else. Measured on row 13 of this tool's array,
+    // where `--inverted-read-filter PrimaryLineReadFilter` keeps only the non-primary reads and the
+    // corpus has none.
+    let filter = read_filter(parser, &filters, &header)?;
+    let sites_only = flag(parser, "sites-only-vcf-output");
     // `getBestAvailableSequenceDictionary`, which the index's `DICT:` properties come from: a
     // `--sequence-dictionary` OUTRANKS the reference's own. Measured on row 6 of this tool's
     // array, where `--reference other.fasta` and `--sequence-dictionary matching.dict` disagree
@@ -16320,6 +16318,33 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
     } else {
         None
     };
+
+    // A locus at a time. Anything but a clean run is answered again from the whole traversal below,
+    // which refuses where it always did.
+    let vcf_header = caller::create_methylation_header(&header, default_lines.clone(), sites_only);
+    let mut writer =
+        VariantStreamWriter::create(parser, &output, &vcf_header.write(), dictionary.clone())?;
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&vcf_header);
+    let write = |record| writer.write(&encoder, &record);
+    if let Some(written) = caller::each_record(&source, &mut reference, bounds, &filter, write) {
+        written?;
+        writer.finish(parser)?;
+        return Ok(None);
+    }
+    drop(writer);
+    let text = caller::methylation_type_caller(
+        &source,
+        &mut reference,
+        bounds,
+        default_lines,
+        sites_only,
+        &filter,
+    )
+    .map_err(|error| match error {
+        caller::MethylationError::Reads(error) => reads_traversal_error(error),
+        caller::MethylationError::Loci(error) => locus_traversal_error(error),
+        error => Thrown::user(error.message()),
+    })?;
     write_variant_output_indexed_by(parser, &output, &text, dictionary)?;
     Ok(None)
 }
@@ -17789,34 +17814,29 @@ pub fn post_process_reads_for_rsem(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::post_process_reads_for_rsem::post_process_reads_for_rsem_with(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        level,
-        deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    match run {
-        Ok((bytes, bai)) => {
-            write_bam(parser, &output, &bytes, bai)?;
-            Ok(Some("SUCCESS".to_string()))
-        }
-        // Four of the five refusals are the tool's own `UserException`s; the fifth is the JVM's
-        // `NullPointerException`, raised from inside a guard that exists because the value may be
-        // null and dereferences it anyway.
-        Err(refusal) => Err(match refusal {
-            gatk_tools::post_process_reads_for_rsem::RsemError::NullDereference(_) => {
-                Thrown::non_user("java.lang.NullPointerException", refusal.message())
-            }
-            gatk_tools::post_process_reads_for_rsem::RsemError::PrimaryAlreadySet { .. } => {
-                Thrown::non_user("java.lang.IllegalStateException", refusal.message())
-            }
-            other => Thrown::user(other.message()),
-        }),
-    }
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::post_process_reads_for_rsem::post_process_reads_for_rsem_to(
+            path, &source, &options, &filter, level, deflater, md5,
+        )
+        .map_err(|error| {
+            // Four of the five refusals are the tool's own `UserException`s; the fifth is the JVM's
+            // `NullPointerException`, raised from inside a guard that exists because the value may
+            // be null and dereferences it anyway.
+            rewrite_failure(&output, error, reads_traversal_error, |refusal| {
+                use gatk_tools::post_process_reads_for_rsem::RsemError;
+                match refusal {
+                    RsemError::NullDereference(_) => {
+                        Thrown::non_user("java.lang.NullPointerException", refusal.message())
+                    }
+                    RsemError::PrimaryAlreadySet { .. } => {
+                        Thrown::non_user("java.lang.IllegalStateException", refusal.message())
+                    }
+                    other => Thrown::user(other.message()),
+                }
+            })
+        })
+    })?;
+    Ok(Some("SUCCESS".to_string()))
 }
 
 /// `VariantsToTable`, the first `VariantWalker` here whose output is a TABLE.
@@ -26103,28 +26123,41 @@ pub fn downsample_by_duplicate_set(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    match downsample::downsample_with(&source, &options, &filter, level, deflater, &arguments)
-        .map_err(reads_traversal_error)?
-    {
-        // `getAttributeAsString` renders a numeric array through `Object.toString`, whose
-        // identity hash is the JVM's and not the file's.
-        None => Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "DownsampleByDuplicateSet met an MI tag that is a numeric array, which the reference \
-             renders as an identity hash. This message is the port's own and not GATK's.",
-        )),
-        Some(((bytes, bai), error)) => {
-            // `closeTool` closes the writer whether or not the walk threw.
-            write_bam(parser, &output, &bytes, bai)?;
-            match error {
-                None => Ok(Some("SUCCESS".to_string())),
-                Some(error @ downsample::DownsampleError::NotSortedByMoleculeId) => {
-                    Err(Thrown::user(error.message()))
-                }
-                Some(error) => Err(Thrown::non_user(error.java_class(), error.message())),
-            }
+    let mut stopped = None;
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        let (written, error) = downsample::downsample_to(
+            path,
+            &source,
+            &options,
+            &filter,
+            &tmp_dir(parser),
+            level,
+            deflater,
+            md5,
+            &arguments,
+        )
+        .map_err(|error| {
+            // `getAttributeAsString` renders a numeric array through `Object.toString`, whose
+            // identity hash is the JVM's and not the file's.
+            rewrite_failure(&output, error, reads_traversal_error, |_| {
+                Thrown::non_user(
+                    PORT_LIMITATION,
+                    "DownsampleByDuplicateSet met an MI tag that is a numeric array, which the \
+                     reference renders as an identity hash. This message is the port's own and not \
+                     GATK's.",
+                )
+            })
+        })?;
+        stopped = error;
+        Ok(written)
+    })?;
+    // `closeTool` closes the writer whether or not the walk threw.
+    match stopped {
+        None => Ok(Some("SUCCESS".to_string())),
+        Some(error @ downsample::DownsampleError::NotSortedByMoleculeId) => {
+            Err(Thrown::user(error.message()))
         }
+        Some(error) => Err(Thrown::non_user(error.java_class(), error.message())),
     }
 }
 

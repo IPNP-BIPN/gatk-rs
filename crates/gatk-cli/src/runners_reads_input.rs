@@ -270,10 +270,10 @@ pub(crate) fn validate_reads_dictionaries(
 pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
 
 impl Scratch {
-    /// A name of its own, where nothing is yet.
-    pub(crate) fn new() -> Self {
+    /// A name of its own in `directory`, where nothing is yet.
+    pub(crate) fn new(directory: &Path) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Scratch(std::env::temp_dir().join(format!(
+        Scratch(directory.join(format!(
             ".gatk-rs-reads.{}.{}.bam",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -296,7 +296,7 @@ pub(crate) fn write_scratch(
 ) -> Result<(Scratch, Option<Vec<u8>>), Thrown> {
     use std::io::Write;
     let failure = |error: String| Thrown::non_user(PORT_FAILURE, error);
-    let scratch = Scratch::new();
+    let scratch = Scratch::new(&std::env::temp_dir());
     let file = std::io::BufWriter::with_capacity(
         1 << 20,
         std::fs::File::create(&scratch.0).map_err(|error| failure(error.to_string()))?,
