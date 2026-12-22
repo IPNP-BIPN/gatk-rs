@@ -2534,31 +2534,28 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
         ));
     }
     // `readInputWithHeader`, which skips a path that is not there.
-    let read_input = |name: &str| -> Result<Option<(Vec<BamRecord>, SamHeader)>, Thrown> {
+    let read_input = |name: &str| -> Result<Option<ReadsDataSource>, Thrown> {
         let Some(path) = argument(parser, name) else {
             return Ok(None);
         };
         if !std::path::Path::new(&path).exists() {
             return Ok(None);
         }
-        let source = spark_reads_header(parser, &path)?;
-        let header = source.header().clone();
-        let records = gatk_tools::read_walker::traverse(&source, &[], &|_| true)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        Ok(Some((score::primary_reads(records), header)))
+        spark_reads_header(parser, &path).map(Some)
     };
     let paired = read_input("paired-input")?;
     let unpaired = read_input("unpaired-input")?;
-    if let Some((_, header)) = &paired {
-        if header.attributes.get("SO") != Some("queryname") {
+    if let Some(paired) = &paired {
+        if paired.header().attributes.get("SO") != Some("queryname") {
             return Err(bad_input(
                 "Paired input BAM must be sorted by queryname".to_string(),
             ));
         }
     }
     // `joinBamHeaders`: what the unpaired input adds, unless the two are equal.
-    let header = match (&paired, &unpaired) {
-        (Some((_, first)), Some((_, second))) => {
+    let headers = (paired.as_ref(), unpaired.as_ref());
+    let header = match (headers.0.map(|s| s.header()), headers.1.map(|s| s.header())) {
+        (Some(first), Some(second)) => {
             let mut joined = first.clone();
             for sequence in &second.sequences {
                 if !joined
@@ -2576,7 +2573,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
             }
             joined
         }
-        (Some((_, only)), None) | (None, Some((_, only))) => only.clone(),
+        (Some(only), None) | (None, Some(only)) => only.clone(),
         (None, None) => return Err(bad_input("No headers were loaded".to_string())),
     };
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
@@ -2587,62 +2584,146 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     if let Some(path) = argument(parser, "score-warnings") {
         write(&path, &score::missing_accessions(&contigs, &database))?;
     }
-    // A SAMRecord finds its contig by name, so the second input's indices move to the join's.
-    let unpaired = unpaired.map(|(mut records, own)| {
-        let moved = |index: i32| {
-            usize::try_from(index)
-                .ok()
-                .and_then(|index| own.sequences.get(index))
-                .and_then(|sequence| contigs.iter().position(|name| *name == sequence.name))
-                .map_or(-1, |at| at as i32)
-        };
-        for record in &mut records {
-            record.reference_index = moved(record.reference_index);
-            record.mate_reference_index = moved(record.mate_reference_index);
+    // A SAMRecord finds its contig by name, so an input's indices move to the join's.
+    let read = |source: Option<ReadsDataSource>| {
+        let source = source?;
+        let moved: Vec<i32> = (source.header().sequences.iter())
+            .map(|own| contigs.iter().position(|name| *name == own.name))
+            .map(|at| at.map_or(-1, |at| at as i32))
+            .collect();
+        Some((source, moved))
+    };
+    let (paired, unpaired) = (read(paired), read(unpaired));
+    let scorer = pathseq_scorer(parser, &contigs, &database);
+    let records = pathseq_scored(&scorer, pathseq_primary_reads(&paired)?, 2)
+        .chain(pathseq_scored(
+            &scorer,
+            pathseq_primary_reads(&unpaired)?,
+            1,
+        ))
+        .chain(pathseq_scores(parser, tool, &scorer));
+    // Not `writeReads`: the reducers are each input's own added up, this overload of the sink writes
+    // both indices whatever the arguments say, and with no header merger there is no `GO` to add.
+    let Some(output) = argument(parser, "output") else {
+        return records
+            .map(|record| record.map(|_| ()))
+            .collect::<Result<(), _>>()
+            .map(|()| None);
+    };
+    let mut reducers = 0;
+    for input in ["paired-input", "unpaired-input"] {
+        if let Some(path) = argument(parser, input) {
+            if std::path::Path::new(&path).exists() {
+                reducers += pathseq_reducers(parser, &path);
+            }
         }
-        records
-    });
-    let scored = score::score_reads(
-        paired.map(|(records, _)| records),
-        unpaired,
-        &contigs,
-        &database,
+    }
+    write_pathseq_bam(parser, &header, records, &output, reducers)?;
+    Ok(None)
+}
+
+/// `primaryReads` of one input, if it was given, each at its contig's place in the joined header,
+/// which the input comes with.
+fn pathseq_primary_reads(
+    input: &Option<(ReadsDataSource, Vec<i32>)>,
+) -> Result<impl Iterator<Item = Result<BamRecord, Thrown>> + '_, Thrown> {
+    let records = match input {
+        Some((source, moved)) => {
+            let primary = &|read: &BamRecord| read.flags & (0x100 | 0x800) == 0;
+            Some(traversed(source, &[], primary)?.map(move |record| {
+                let mut record = record?;
+                for index in [
+                    &mut record.reference_index,
+                    &mut record.mate_reference_index,
+                ] {
+                    let to = usize::try_from(*index)
+                        .ok()
+                        .and_then(|from| moved.get(from));
+                    *index = to.copied().unwrap_or(-1);
+                }
+                Ok(record)
+            }))
+        }
+        None => None,
+    };
+    Ok(records.into_iter().flatten())
+}
+
+/// `PSScorer`, with its arguments.
+fn pathseq_scorer<'a>(
+    parser: &Parser,
+    contigs: &'a [String],
+    database: &'a gatk_tools::pathseq_score::TaxonomyDatabase,
+) -> std::cell::RefCell<gatk_tools::pathseq_score::Scorer<'a>> {
+    std::cell::RefCell::new(gatk_tools::pathseq_score::Scorer::new(
+        contigs,
+        database,
         double_or(parser, "min-score-identity", 0.90),
         double_or(parser, "identity-margin", 0.02),
         flag(parser, "divide-by-genome-length"),
-        flag(parser, "not-normalized-by-kingdom"),
-    )
-    .map_err(|error| match error {
-        score::ScoreError::BadInput(message) => {
-            pathseq_task_failure(format!("Bad input: {message}"))
-        }
-        score::ScoreError::Other { message, .. } => pathseq_task_failure(message),
-    })?;
-    write(
-        &argument(parser, "scores-output").expect("a required argument"),
-        &scored.scores,
-    )?;
-    if let Some(path) = argument(parser, "score-metrics") {
-        let headers = [
-            crate::command_line::expanded(tool, parser),
-            format!("Started on: {}", java_display_now()),
-        ];
-        write(&path, &score::metrics_file(&scored.metrics, &headers))?;
-    }
-    // Not `writeReads`: the reducers are each input's own added up, this overload of the sink writes
-    // both indices whatever the arguments say, and with no header merger there is no `GO` to add.
-    if let Some(output) = argument(parser, "output") {
-        let mut reducers = 0;
-        for input in ["paired-input", "unpaired-input"] {
-            if let Some(path) = argument(parser, input) {
-                if std::path::Path::new(&path).exists() {
-                    reducers += pathseq_reducers(parser, &path);
+    ))
+}
+
+/// The reads of one input with the tag `scoreReads` gives them, as they come, a template of `size`
+/// reads at a time.
+fn pathseq_scored<'a>(
+    scorer: &'a std::cell::RefCell<gatk_tools::pathseq_score::Scorer<'a>>,
+    mut reads: impl Iterator<Item = Result<BamRecord, Thrown>> + 'a,
+    size: usize,
+) -> impl Iterator<Item = Result<BamRecord, Thrown>> + 'a {
+    use gatk_tools::pathseq_score::ScoreError;
+    let mut template = std::collections::VecDeque::with_capacity(size);
+    std::iter::from_fn(move || {
+        if template.is_empty() {
+            for read in reads.by_ref().take(size) {
+                match read {
+                    Ok(read) => template.push_back(read),
+                    Err(thrown) => return Some(Err(thrown)),
                 }
             }
+            let mut scorer = scorer.borrow_mut();
+            if template.is_empty() {
+                scorer.end_partition();
+                return None;
+            }
+            if let Err(error) = scorer.add(template.make_contiguous(), size == 2) {
+                return Some(Err(pathseq_task_failure(match error {
+                    ScoreError::BadInput(message) => format!("Bad input: {message}"),
+                    ScoreError::Other { message, .. } => message,
+                })));
+            }
         }
-        write_pathseq_bam(parser, &header, &scored.reads, &output, reducers)?;
-    }
-    Ok(None)
+        template.pop_front().map(Ok)
+    })
+}
+
+/// The scores and their metrics, written once the last read is scored: chained to the reads, so that
+/// they come before the output's own file does, and gives nothing but a refusal.
+fn pathseq_scores<'a>(
+    parser: &'a Parser,
+    tool: &'a str,
+    scorer: &'a std::cell::RefCell<gatk_tools::pathseq_score::Scorer<'a>>,
+) -> impl Iterator<Item = Result<BamRecord, Thrown>> + 'a {
+    std::iter::once_with(move || {
+        let write = |path: &str, text: &str| {
+            std::fs::write(path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))
+        };
+        let mut scorer = scorer.borrow_mut();
+        write(
+            &argument(parser, "scores-output").expect("a required argument"),
+            &scorer.scores_file(flag(parser, "not-normalized-by-kingdom")),
+        )?;
+        if let Some(path) = argument(parser, "score-metrics") {
+            let headers = [
+                crate::command_line::expanded(tool, parser),
+                format!("Started on: {}", java_display_now()),
+            ];
+            let metrics = gatk_tools::pathseq_score::metrics_file(&scorer.metrics, &headers);
+            write(&path, &metrics)?;
+        }
+        Ok(())
+    })
+    .filter_map(|written: Result<(), Thrown>| written.err().map(Err))
 }
 
 /// `PSUtils.pathseqGetRecommendedNumReducers`.
@@ -2659,15 +2740,12 @@ fn pathseq_reducers(parser: &Parser, path: &str) -> usize {
 fn write_pathseq_bam(
     parser: &Parser,
     header: &SamHeader,
-    reads: &[BamRecord],
+    reads: impl Iterator<Item = Result<BamRecord, Thrown>>,
     output: &str,
     reducers: usize,
 ) -> Result<(), Thrown> {
     let sort_order = header.attributes.get("SO").map(str::to_string);
-    let sort_order = sort_order.as_deref();
-    let taken = take_reads(parser, sort_order, reads.iter().cloned().map(Ok), output)?;
-    let parts = partition_reads(taken, reducers, None, output)?;
-    write_spark_indexed(parser, header, sort_order, parts, output, (true, true))
+    write_both_indices(parser, header, reads, sort_order, output, reducers)
 }
 
 /// `new PSFilter`'s arguments, over a dictionary `checkAndClearHeaderSequences` emptied.
@@ -2783,6 +2861,7 @@ fn pathseq_run_filter(
 
 /// `PathSeqPipelineSpark.runTool`: the filter, the microbe alignment and the scores in one run.
 pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
+    use gatk_tools::bwa_aligner as bwa;
     use gatk_tools::pathseq_filter::spark_repartition;
     use gatk_tools::pathseq_score as score;
     let tool = "PathSeqPipelineSpark";
@@ -2805,16 +2884,9 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let filtered = pathseq_run_filter(parser, tool, records, &contigs, &filter_arguments)?;
     let total = filtered.paired.len() + filtered.unpaired.len();
 
-    // `repartition`, which moves pairs as a whole.
     let per_partition = number_or(parser, "pipeline-reads-per-partition", 5000) as usize;
-    let paired_partitions = 1 + filtered.paired.len() / per_partition;
-    let unpaired_partitions = 1 + filtered.unpaired.len() / per_partition;
-    let pairs: Vec<Vec<BamRecord>> = filtered.paired.chunks(2).map(<[_]>::to_vec).collect();
-    let paired_batches: Vec<Vec<BamRecord>> = spark_repartition(pairs, paired_partitions)
-        .into_iter()
-        .map(|pairs| pairs.into_iter().flatten().collect())
-        .collect();
-    let unpaired_batches = spark_repartition(filtered.unpaired, unpaired_partitions);
+    let partitions = |reads: &[BamRecord]| 1 + reads.len() / per_partition;
+    let used_partitions = partitions(&filtered.paired) + partitions(&filtered.unpaired);
 
     let mut microbe = header.clone();
     microbe.sequences = pathseq_microbe_dictionary(parser)?;
@@ -2831,62 +2903,70 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let image = argument(parser, "microbe-bwa-image").expect("a required argument");
     let bytes = bwa_image(&image)?;
     let options = pathseq_bwa_options(parser);
-    let threads = bwa_threads();
-    let align = |batches: Vec<Vec<BamRecord>>, paired: bool| -> Result<Vec<BamRecord>, Thrown> {
-        let mut aligned = Vec::new();
-        for batch in &batches {
-            aligned.extend(
-                gatk_tools::bwa_aligner::align_for_pathseq(
-                    batch, paired, &bytes, &microbe, &options, threads,
-                )
-                .map_err(pathseq_task_failure)?,
-            );
-        }
-        Ok(aligned)
+    let mut bwa = bwa::Bwa::new(&bytes, &options, bwa_threads(), &microbe);
+    let mut landed = Vec::new();
+    // Every partition's alignments wait in a file of their own, since the contigs all of them use
+    // are what the header, and so the order of the reads, is made of.
+    let mut align = |reads: &[BamRecord], size: usize| {
+        // `repartition`, which moves pairs as a whole.
+        let templates = (0..reads.len() / size).collect();
+        spark_repartition(templates, partitions(reads))
+            .into_iter()
+            .map(|templates: Vec<usize>| {
+                let mut batch = bwa::Batch::new(size == 2)?;
+                for template in &templates {
+                    for read in &reads[template * size..][..size] {
+                        batch.push(read)?;
+                    }
+                }
+                let mut answers = batch.align(&mut bwa)?;
+                landed.extend(answers.used_contigs()?);
+                Ok((templates, answers))
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(pathseq_task_failure)
     };
-    let aligned_paired = align(paired_batches, true)?;
-    let aligned_unpaired = align(unpaired_batches, false)?;
+    let paired = align(&filtered.paired, 2)?;
+    let unpaired = align(&filtered.unpaired, 1)?;
+    let moved = pathseq_used_sequences(&mut microbe, landed, used_partitions);
 
-    let scored = score::score_reads(
-        Some(aligned_paired),
-        Some(aligned_unpaired),
-        &names,
-        &database,
-        double_or(parser, "min-score-identity", 0.90),
-        double_or(parser, "identity-margin", 0.02),
-        flag(parser, "divide-by-genome-length"),
-        flag(parser, "not-normalized-by-kingdom"),
-    )
-    .map_err(|error| match error {
-        score::ScoreError::BadInput(message) => {
-            pathseq_task_failure(format!("Bad input: {message}"))
-        }
-        score::ScoreError::Other { message, .. } => pathseq_task_failure(message),
-    })?;
-    write(
-        &argument(parser, "scores-output").expect("a required argument"),
-        &scored.scores,
-    )?;
-    let mut reads = scored.reads;
-    pathseq_used_sequences(
-        &mut microbe,
-        &mut reads,
-        paired_partitions + unpaired_partitions,
-    );
-    if let Some(path) = argument(parser, "score-metrics") {
-        let headers = [
-            crate::command_line::expanded(tool, parser),
-            format!("Started on: {}", java_display_now()),
-        ];
-        write(&path, &score::metrics_file(&scored.metrics, &headers))?;
-    }
-    if let Some(output) = argument(parser, "output") {
-        let per_output = number_or(parser, "readsPerPartitionOutput", 1000000) as usize;
-        let reducers = (total / per_output).max(1);
-        // The header went through a broadcast, and Kryo gives it a group order.
-        let (microbe, _) = disq_header(&microbe);
-        write_pathseq_bam(parser, &microbe, &reads, &output, reducers)?;
-    }
+    let aligned =
+        |mut reads: Vec<BamRecord>, size: usize, batches: Vec<(Vec<usize>, bwa::Answers)>| {
+            batches
+                .into_iter()
+                .flat_map(move |(templates, mut answers)| {
+                    let batch: Vec<BamRecord> = (templates.into_iter())
+                        .flat_map(|template| template * size..(template + 1) * size)
+                        .map(|read| std::mem::take(&mut reads[read]))
+                        .collect();
+                    (batch.into_iter())
+                        .map(move |read| answers.primary(read).map_err(pathseq_task_failure))
+                })
+        };
+    let scorer = pathseq_scorer(parser, &names, &database);
+    let reads = pathseq_scored(&scorer, aligned(filtered.paired, 2, paired), 2)
+        .chain(pathseq_scored(
+            &scorer,
+            aligned(filtered.unpaired, 1, unpaired),
+            1,
+        ))
+        .map(|read| {
+            let mut read = read?;
+            moved(&mut read);
+            Ok(read)
+        })
+        .chain(pathseq_scores(parser, tool, &scorer));
+    let Some(output) = argument(parser, "output") else {
+        return reads
+            .map(|read| read.map(|_| ()))
+            .collect::<Result<(), _>>()
+            .map(|()| None);
+    };
+    let per_output = number_or(parser, "readsPerPartitionOutput", 1000000) as usize;
+    let reducers = (total / per_output).max(1);
+    // The header went through a broadcast, and Kryo gives it a group order.
+    let (microbe, _) = disq_header(&microbe);
+    write_pathseq_bam(parser, &microbe, reads, &output, reducers)?;
     Ok(None)
 }
 
@@ -3359,13 +3439,34 @@ fn bwa_engine(parser: &Parser, header: &SamHeader) -> Result<(SamHeader, String)
     Ok((aligned_header, image))
 }
 
-/// `ReadAligner`, past its construction.
-fn bwa_align(
-    reads: &[BamRecord],
+/// `ReadAligner`: every alignment of every read of the traversal, in the reads' order.
+///
+/// `reads` reads the input from its start. It is read twice, once for BWA and once for what a record
+/// keeps of its read, so that the reads need not be held meanwhile.
+fn bwa_align<'a, R>(
+    reads: impl Fn() -> Result<R, Thrown>,
     paired: bool,
-    image: &str,
-    header: &SamHeader,
-) -> Result<Vec<BamRecord>, Thrown> {
+    image: &'a str,
+    header: &'a SamHeader,
+) -> Result<impl Iterator<Item = Result<BamRecord, Thrown>> + 'a, Thrown>
+where
+    R: Iterator<Item = Result<BamRecord, Thrown>> + 'a,
+{
+    use gatk_tools::bwa_aligner as bwa;
+    let refused = |message: String| evidence_task_failure(&message);
+    let mut batch = bwa::Batch::new(paired).map_err(refused)?;
+    // A refusal of the traversal comes before any of the aligner's, which starts with the count.
+    let (mut first, mut names) = (None::<BamRecord>, None);
+    for read in reads()? {
+        let read = read?;
+        batch.push(&read).map_err(refused)?;
+        if paired {
+            match first.take() {
+                None => first = Some(read),
+                Some(mate) => names = names.or_else(|| bwa::pair_refusal(&mate, &read)),
+            }
+        }
+    }
     // `BwaMemIndexCache.getInstance` comes first in the constructor, in the executor.
     let bytes = std::fs::read(image)
         .ok()
@@ -3380,9 +3481,26 @@ fn bwa_align(
             "Input must be queryname sorted unless you use single-ended alignment mode.",
         ));
     }
-    let threads = bwa_threads();
-    gatk_tools::bwa_aligner::align(reads, paired, &bytes, header, threads)
-        .map_err(|message| evidence_task_failure(&message))
+    if first.is_some() {
+        return Err(refused(bwa::ODD_READS.to_string()));
+    }
+    if let Some(names) = names {
+        return Err(refused(names));
+    }
+    let mut answers = batch
+        .align(&mut bwa::Bwa::new(&bytes, &[], bwa_threads(), header))
+        .map_err(refused)?;
+    Ok(reads()?.flat_map(move |read| {
+        let every = read.and_then(|read| {
+            answers
+                .every(&read)
+                .map_err(|message| evidence_task_failure(&message))
+        });
+        match every {
+            Ok(lines) => lines.into_iter().map(Ok).collect(),
+            Err(thrown) => vec![Err(thrown)],
+        }
+    }))
 }
 
 /// `BwaSpark.runTool`: BWA over the reads, in one partition, sorted back to the header.
@@ -3402,24 +3520,17 @@ pub fn bwa_spark(parser: &Parser) -> Outcome {
     let (aligned_header, image) = bwa_engine(parser, &header)?;
     let filter = read_filter(parser, &filters, &aligned_header)?;
     let paired = !flag(parser, "single-end-alignment");
-    let reads = if paired {
-        gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-    } else {
-        gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-    }
-    .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let aligned = bwa_align(&reads, paired, &image, &aligned_header)?;
-    let kept: Vec<_> = if paired {
-        aligned.into_iter().filter(|read| filter(read)).collect()
-    } else {
-        aligned
-    };
+    let every = |_: &BamRecord| true;
+    let taken: &dyn Fn(&BamRecord) -> bool = if paired { &every } else { &filter };
+    let reads = || traversed(&source, &intervals, taken);
+    let kept = bwa_align(reads, paired, &image, &aligned_header)?
+        .filter(|read| !paired || read.as_ref().map_or(true, &filter));
     // The sink's argument after the parts directory is `shardedOutput`: a single file is not sorted,
     // which leaves each read's primary line ahead of the supplementary one the comparator would move.
     write_aligned_reads(
         parser,
         &aligned_header,
-        &kept,
+        kept,
         &output,
         flag(parser, "sharded-output"),
     )?;
@@ -3442,12 +3553,11 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     })?;
     let (aligned_header, image) = bwa_engine(parser, &header)?;
     let filter = read_filter(parser, &filters, &aligned_header)?;
-    let reads = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let aligned: Vec<_> = bwa_align(&reads, true, &image, &aligned_header)?
-        .into_iter()
-        .filter(|read| filter(read))
-        .collect();
+    let every = |_: &BamRecord| true;
+    let reads = || traversed(&source, &intervals, &every);
+    let aligned: Vec<_> = bwa_align(reads, true, &image, &aligned_header)?
+        .filter(|read| read.as_ref().map_or(true, &filter))
+        .collect::<Result<_, _>>()?;
     drop(filter);
     let settings = mark_arguments(parser, parser, false, None, 100)?;
     if aligned_header.read_groups.is_empty() {
@@ -3462,7 +3572,7 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     write_aligned_reads(
         parser,
         &aligned_header,
-        &marked.reads,
+        marked.reads.into_iter().map(Ok),
         &output,
         !flag(parser, "sharded-output"),
     )?;
@@ -3495,23 +3605,25 @@ fn bwa_image(image: &str) -> Result<Vec<u8>, Thrown> {
 }
 
 /// `PSBwaUtils.removeUnmappedHeaderSequences`: the contigs some read landed on, in the order
-/// `distinct` over `partitions` partitions collects them, and the reads' indices moved to the
-/// shorter dictionary.
-fn pathseq_used_sequences(header: &mut SamHeader, reads: &mut [BamRecord], partitions: usize) {
+/// `distinct` over `partitions` partitions collects them, and where each index of the longer
+/// dictionary goes in the shorter one. `landed` is the contigs in the order the reads bring them.
+fn pathseq_used_sequences(
+    header: &mut SamHeader,
+    landed: impl IntoIterator<Item = i32>,
+    partitions: usize,
+) -> impl Fn(&mut BamRecord) {
     let hash = |name: &String| gatk_engine::java_hash::string_hash_code(name);
     let mut buckets: Vec<Vec<(String, ())>> = vec![Vec::new(); partitions];
-    for read in reads.iter() {
-        if gatk_engine::read::is_unmapped(read) {
-            continue;
-        }
-        let Some(sequence) = usize::try_from(read.reference_index)
-            .ok()
-            .and_then(|index| header.sequences.get(index))
-        else {
+    let mut seen = vec![false; header.sequences.len()];
+    for index in landed {
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        let Some(sequence) = header.sequences.get(index) else {
             continue;
         };
-        let bucket = hash(&sequence.name).rem_euclid(partitions as i32) as usize;
-        buckets[bucket].push((sequence.name.clone(), ()));
+        if !std::mem::replace(&mut seen[index], true) {
+            let bucket = hash(&sequence.name).rem_euclid(partitions as i32) as usize;
+            buckets[bucket].push((sequence.name.clone(), ()));
+        }
     }
     let reduced: Vec<String> = buckets
         .into_iter()
@@ -3531,18 +3643,21 @@ fn pathseq_used_sequences(header: &mut SamHeader, reads: &mut [BamRecord], parti
                 .cloned()
         })
         .collect();
-    let moved = |index: i32, from: &[htsjdk_bam::header::SequenceRecord]| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|index| from.get(index))
-            .and_then(|sequence| used.iter().position(|kept| kept.name == sequence.name))
-            .map_or(-1, |at| at as i32)
-    };
-    for read in reads.iter_mut() {
-        read.reference_index = moved(read.reference_index, &header.sequences);
-        read.mate_reference_index = moved(read.mate_reference_index, &header.sequences);
-    }
+    let places: std::collections::HashMap<&str, i32> = (used.iter().zip(0..))
+        .map(|(sequence, at)| (sequence.name.as_str(), at))
+        .collect();
+    let moved: Vec<i32> = (header.sequences.iter())
+        .map(|sequence| places.get(sequence.name.as_str()).copied().unwrap_or(-1))
+        .collect();
     header.sequences = used;
+    move |read: &mut BamRecord| {
+        for index in [&mut read.reference_index, &mut read.mate_reference_index] {
+            let to = usize::try_from(*index)
+                .ok()
+                .and_then(|from| moved.get(from));
+            *index = to.copied().unwrap_or(-1);
+        }
+    }
 }
 
 /// `ParallelCopyGCSDirectoryIntoHDFSSpark.runTool`: what a machine with neither service can see.
@@ -3568,6 +3683,7 @@ pub fn parallel_copy_gcs_directory_into_hdfs_spark(parser: &Parser) -> Outcome {
 /// `PathSeqBwaSpark.runTool`: each input aligned on its own and written with only the contigs its
 /// reads landed on.
 pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
+    use gatk_tools::bwa_aligner as bwa;
     let tool = "PathSeqBwaSpark";
     spark_startup_without_reads(parser, tool)?;
     if !arguments(parser, "input").is_empty() {
@@ -3612,22 +3728,31 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
                 "Paired input BAM must be sorted by queryname".to_string(),
             ));
         }
-        let reads = gatk_tools::read_walker::traverse(&source, &[], &|_| true)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        // The reads are read again beside their alignments, so that neither are held.
+        let every = |_: &BamRecord| true;
+        let mut batch = bwa::Batch::new(paired).map_err(pathseq_task_failure)?;
+        for read in traversed(&source, &[], &every)? {
+            batch.push(&read?).map_err(pathseq_task_failure)?;
+        }
         let bytes = bwa_image(&image)?;
-        if paired && reads.len() % 2 != 0 {
+        if paired && batch.count() % 2 != 0 {
             return Err(pathseq_task_failure(
                 "Bad input: Expected paired reads but there are an odd number".to_string(),
             ));
         }
-        let mut aligned = gatk_tools::bwa_aligner::align_for_pathseq(
-            &reads, paired, &bytes, &header, &options, threads,
-        )
-        .map_err(pathseq_task_failure)?;
-        pathseq_used_sequences(&mut header, &mut aligned, 1);
+        let mut answers = batch
+            .align(&mut bwa::Bwa::new(&bytes, &options, threads, &header))
+            .map_err(pathseq_task_failure)?;
+        let landed = answers.used_contigs().map_err(pathseq_task_failure)?;
+        let moved = pathseq_used_sequences(&mut header, landed, 1);
+        let aligned = traversed(&source, &[], &every)?.map(|read| {
+            let mut read = answers.primary(read?).map_err(pathseq_task_failure)?;
+            moved(&mut read);
+            Ok(read)
+        });
         let output = argument(parser, output).ok_or_else(null_pathseq_output)?;
         let reducers = pathseq_reducers(parser, &path);
-        write_pathseq_bam(parser, &header, &aligned, &output, reducers)?;
+        write_pathseq_bam(parser, &header, aligned, &output, reducers)?;
     }
     if !loaded {
         return Err(bad_input(
@@ -5594,18 +5719,22 @@ pub(super) fn reads_pipeline_reads(
     let mut records = match &engine {
         Some((aligned, image)) if !flag(parser, "single-end-alignment") => {
             // After alignment, since filtering does not know about pairs.
-            let reads = gatk_tools::read_walker::traverse(source, intervals, &|_| true)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            bwa_align(&reads, true, image, aligned)?
-                .into_iter()
-                .filter(|read| filter(read))
-                .collect()
+            bwa_align(
+                || traversed(source, intervals, &|_| true),
+                true,
+                image,
+                aligned,
+            )?
+            .filter(|read| read.as_ref().map_or(true, &filter))
+            .collect::<Result<_, _>>()?
         }
-        Some((aligned, image)) => {
-            let reads = gatk_tools::read_walker::traverse(source, intervals, &filter)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            bwa_align(&reads, false, image, aligned)?
-        }
+        Some((aligned, image)) => bwa_align(
+            || traversed(source, intervals, &filter),
+            false,
+            image,
+            aligned,
+        )?
+        .collect::<Result<_, _>>()?,
         None => gatk_tools::read_walker::traverse(source, intervals, &filter)
             .map_err(|error| Thrown::user(format!("{error:?}")))?,
     };
@@ -5792,29 +5921,53 @@ fn write_spark_sorted(
 fn write_aligned_reads(
     parser: &Parser,
     header: &SamHeader,
-    records: &[BamRecord],
+    records: impl Iterator<Item = Result<BamRecord, Thrown>>,
     output: &str,
     sort_to_header: bool,
 ) -> Result<(), Thrown> {
     let (header, sort_order) = disq_header(header);
-    let sort_order = sort_order.as_deref();
-    let both = (true, true);
-    if sort_to_header {
-        let parts = sorted_partitions(parser, sort_order, records.iter().cloned().map(Ok), output)?;
-        write_spark_indexed(parser, &header, sort_order, parts, output, both)
-    } else {
-        write_spark_indexed(
-            parser,
-            &header,
-            sort_order,
-            parts_of([records]),
-            output,
-            both,
-        )
-    }
+    let sort_order = if sort_to_header { sort_order } else { None };
+    let reducers = recommended_reducers(parser);
+    write_both_indices(parser, &header, records, sort_order, output, reducers)
 }
 
-/// The header as Disq writes it, `GO` and then `SO` moved behind what else `@HD` holds, and its order.
+/// The reads in the order `sort` names, or as they come where it names none, and both indices.
+fn write_both_indices(
+    parser: &Parser,
+    header: &SamHeader,
+    records: impl Iterator<Item = Result<BamRecord, Thrown>>,
+    sort: Option<String>,
+    output: &str,
+    reducers: usize,
+) -> Result<(), Thrown> {
+    let sorts = matches!(sort.as_deref(), Some("coordinate" | "queryname"));
+    let parts: Box<dyn Iterator<Item = Part>> = if sorts || !streams_spark_output(parser, output) {
+        let taken = take_reads(parser, sort.as_deref(), records, output)?;
+        partition_reads(taken, reducers, None, output)?
+    } else {
+        let records = records.map(|read| read.map(|read| (0, Some(std::borrow::Cow::Owned(read)))));
+        Box::new(std::iter::once(Ok((0, None))).chain(records))
+    };
+    let sort_order = header.attributes.get("SO");
+    write_spark_indexed(parser, header, sort_order, parts, output, (true, true))
+}
+
+/// The reads of a traversal as they are read, for a caller that goes over them again.
+fn traversed<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &'a [gatk_engine::interval::SimpleInterval],
+    filter: &'a dyn Fn(&BamRecord) -> bool,
+) -> Result<impl Iterator<Item = Result<BamRecord, Thrown>> + 'a, Thrown> {
+    let refused = |error| Thrown::user(format!("{error:?}"));
+    Ok(
+        gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
+            .map_err(refused)?
+            .map(move |record| record.map_err(refused)),
+    )
+}
+
+/// The header as Disq writes it, and its order: of `@HD` the version, `GO` and then `SO`, and
+/// nothing else the input's line held (`SS`, say).
 fn disq_header(header: &SamHeader) -> (SamHeader, Option<String>) {
     let mut written = header.clone();
     written.attributes = SamHeader::default().attributes;

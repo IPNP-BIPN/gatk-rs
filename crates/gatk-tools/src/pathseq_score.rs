@@ -399,51 +399,48 @@ fn entry<'a>(
     })
 }
 
-/// `computeTaxScores` over one partition.
-fn compute_tax_scores(
-    hits: &[AlignmentHit],
+/// `computeTaxScores` over one template of a partition.
+fn add_tax_scores(
+    scores: &mut HashMap<i32, TaxonScore>,
+    hit: &AlignmentHit,
     tree: &PsTree,
     divide_by_genome_length: bool,
-) -> HashMap<i32, TaxonScore> {
-    let mut scores = HashMap::new();
-    for hit in hits {
-        let mut set: JavaHashMap<i32, ()> = JavaHashMap::copy_of(hit.tax_ids.iter());
-        set.retain(|id, _| tree.has_node(*id) && tree.length_of(*id) != 0);
-        let taxa: Vec<i32> = set.keys().copied().collect();
-        if taxa.is_empty() {
-            continue;
+) {
+    let mut set: JavaHashMap<i32, ()> = JavaHashMap::copy_of(hit.tax_ids.iter());
+    set.retain(|id, _| tree.has_node(*id) && tree.length_of(*id) != 0);
+    let taxa: Vec<i32> = set.keys().copied().collect();
+    if taxa.is_empty() {
+        return;
+    }
+    // `getLCA`: the lowest node of the first path that every other path has.
+    let paths: Vec<Vec<i32>> = taxa.iter().map(|id| path_of(tree, *id)).collect();
+    let lowest = paths[0]
+        .iter()
+        .copied()
+        .find(|node| paths.iter().all(|path| path.contains(node)))
+        .expect("the root is on every path");
+    for id in path_of(tree, lowest) {
+        entry(scores, tree, id).unambiguous_reads += hit.mates;
+    }
+    let mut on_paths = std::collections::BTreeSet::new();
+    for (id, path) in taxa.iter().zip(&paths) {
+        let mut score = f64::from(hit.mates) / taxa.len() as f64;
+        if divide_by_genome_length {
+            score *= SCORE_GENOME_LENGTH_UNITS / tree.length_of(*id) as f64;
         }
-        // `getLCA`: the lowest node of the first path that every other path has.
-        let paths: Vec<Vec<i32>> = taxa.iter().map(|id| path_of(tree, *id)).collect();
-        let lowest = paths[0]
-            .iter()
-            .copied()
-            .find(|node| paths.iter().all(|path| path.contains(node)))
-            .expect("the root is on every path");
-        for id in path_of(tree, lowest) {
-            entry(&mut scores, tree, id).unambiguous_reads += hit.mates;
-        }
-        let mut on_paths = std::collections::BTreeSet::new();
-        for (id, path) in taxa.iter().zip(&paths) {
-            let mut score = f64::from(hit.mates) / taxa.len() as f64;
-            if divide_by_genome_length {
-                score *= SCORE_GENOME_LENGTH_UNITS / tree.length_of(*id) as f64;
+        for node in path {
+            on_paths.insert(*node);
+            let info = entry(scores, tree, *node);
+            if node == id {
+                info.self_score += score;
+            } else {
+                info.descendent_score += score;
             }
-            for node in path {
-                on_paths.insert(*node);
-                let info = entry(&mut scores, tree, *node);
-                if node == id {
-                    info.self_score += score;
-                } else {
-                    info.descendent_score += score;
-                }
-            }
-        }
-        for id in on_paths {
-            entry(&mut scores, tree, id).total_reads += hit.mates;
         }
     }
-    scores
+    for id in on_paths {
+        entry(scores, tree, id).total_reads += hit.mates;
+    }
 }
 
 /// The key order of `new HashMap<>(collectAsMap())`: Scala's `mutable.HashMap` after its `sizeHint`,
@@ -582,87 +579,77 @@ pub fn missing_accessions(contigs: &[String], database: &TaxonomyDatabase) -> St
     set.keys().map(String::as_str).collect()
 }
 
-/// `primaryReads`.
-pub fn primary_reads(records: Vec<BamRecord>) -> Vec<BamRecord> {
-    records
-        .into_iter()
-        .filter(|record| record.flags & (0x100 | 0x800) == 0)
-        .collect()
-}
-
-/// What `scoreReads` and the logger hand back.
-pub struct Scored {
-    pub reads: Vec<BamRecord>,
-    /// How many of `reads`, from the start, came from the paired input.
-    pub paired: usize,
-    pub scores: String,
-    pub metrics: ScoreMetrics,
-}
-
-/// `scoreReads`: each input is its own partition, and `reduceByKey` adds the two maps.
-#[allow(clippy::too_many_arguments)]
-pub fn score_reads(
-    paired: Option<Vec<BamRecord>>,
-    unpaired: Option<Vec<BamRecord>>,
-    contigs: &[String],
-    database: &TaxonomyDatabase,
+/// `scoreReads`, a template at a time.
+pub struct Scorer<'a> {
+    contigs: &'a [String],
+    database: &'a TaxonomyDatabase,
     min_identity: f64,
     identity_margin: f64,
     divide_by_genome_length: bool,
-    not_normalized_by_kingdom: bool,
-) -> Result<Scored, ScoreError> {
-    let mut reads = Vec::new();
-    let mut partitions = Vec::new();
-    if let Some(mut records) = paired {
-        let mut hits = Vec::new();
-        let mut chunks = records.chunks_mut(2);
-        for template in &mut chunks {
-            if template.len() < 2 || template[0].read_name != template[1].read_name {
-                return Err(ScoreError::BadInput(format!(
-                    "Found an unpaired read but expected all reads to be paired: {}",
-                    template[0].read_name
-                )));
+    /// The partition being read, and the ones before it added up.
+    partition: HashMap<i32, TaxonScore>,
+    totals: HashMap<i32, TaxonScore>,
+    pub metrics: ScoreMetrics,
+}
+
+impl<'a> Scorer<'a> {
+    pub fn new(
+        contigs: &'a [String],
+        database: &'a TaxonomyDatabase,
+        min_identity: f64,
+        identity_margin: f64,
+        divide_by_genome_length: bool,
+    ) -> Scorer<'a> {
+        Scorer {
+            contigs,
+            database,
+            min_identity,
+            identity_margin,
+            divide_by_genome_length,
+            partition: HashMap::new(),
+            totals: HashMap::new(),
+            metrics: ScoreMetrics::default(),
+        }
+    }
+
+    /// `mapGroupedReadsToTax` and `computeTaxScores` over the reads of one template, which take its
+    /// tag: a pair of the paired input, or one read of the other.
+    pub fn add(&mut self, template: &mut [BamRecord], paired: bool) -> Result<(), ScoreError> {
+        if paired && (template.len() < 2 || template[0].read_name != template[1].read_name) {
+            return Err(ScoreError::BadInput(format!(
+                "Found an unpaired read but expected all reads to be paired: {}",
+                template[0].read_name
+            )));
+        }
+        let hit = map_template(
+            template,
+            self.contigs,
+            self.database,
+            self.min_identity,
+            self.identity_margin,
+        )?;
+        let tree = &self.database.tree;
+        add_tax_scores(
+            &mut self.partition,
+            &hit,
+            tree,
+            self.divide_by_genome_length,
+        );
+        for read in template {
+            match read.tags.get(Tag::new(b"YP")) {
+                Some(_) => self.metrics.mapped += 1,
+                None => self.metrics.unmapped += 1,
             }
-            hits.push(map_template(
-                template,
-                contigs,
-                database,
-                min_identity,
-                identity_margin,
-            )?);
         }
-        reads.extend(records);
-        partitions.push(compute_tax_scores(
-            &hits,
-            &database.tree,
-            divide_by_genome_length,
-        ));
+        Ok(())
     }
-    let paired_reads = reads.len();
-    if let Some(mut records) = unpaired {
-        let mut hits = Vec::new();
-        for template in records.chunks_mut(1) {
-            hits.push(map_template(
-                template,
-                contigs,
-                database,
-                min_identity,
-                identity_margin,
-            )?);
-        }
-        reads.extend(records);
-        partitions.push(compute_tax_scores(
-            &hits,
-            &database.tree,
-            divide_by_genome_length,
-        ));
-    }
-    let mut totals: HashMap<i32, TaxonScore> = HashMap::new();
-    for partition in partitions {
-        for (id, score) in partition {
-            match totals.get_mut(&id) {
+
+    /// Each input is its own partition, and `reduceByKey` adds their maps.
+    pub fn end_partition(&mut self) {
+        for (id, score) in self.partition.drain() {
+            match self.totals.get_mut(&id) {
                 None => {
-                    totals.insert(id, score);
+                    self.totals.insert(id, score);
                 }
                 Some(total) => {
                     total.self_score += score.self_score;
@@ -673,21 +660,12 @@ pub fn score_reads(
             }
         }
     }
-    let scores = scores_file(totals, &database.tree, not_normalized_by_kingdom);
-    let mapped = reads
-        .iter()
-        .filter(|read| read.tags.get(Tag::new(b"YP")).is_some())
-        .count() as i64;
-    let metrics = ScoreMetrics {
-        mapped,
-        unmapped: reads.len() as i64 - mapped,
-    };
-    Ok(Scored {
-        reads,
-        paired: paired_reads,
-        scores,
-        metrics,
-    })
+
+    /// The scores file, past the last partition.
+    pub fn scores_file(&mut self, not_normalized_by_kingdom: bool) -> String {
+        let totals = std::mem::take(&mut self.totals);
+        scores_file(totals, &self.database.tree, not_normalized_by_kingdom)
+    }
 }
 
 #[cfg(test)]
