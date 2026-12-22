@@ -8901,6 +8901,7 @@
         "FixMisencodedBaseQualityReads",
         "FlagStat",
         "HaplotypeCaller",
+        "LeftAlignIndels",
         "Pileup",
         "PostProcessReadsForRSEM",
         "PrintDistantMates",
@@ -8908,7 +8909,8 @@
         "PrintReadsSpark",
         "ReadAnonymizer",
         "SplitNCigarReads",
-        "SplitReads"
+        "SplitReads",
+        "UnmarkDuplicates"
       ],
       "compare": {
         "mode": "lines"

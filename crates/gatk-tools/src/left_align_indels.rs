@@ -45,12 +45,14 @@
 //! guard is `read.isUnmapped()`, which is the adapter's three criteria rather than the flag alone,
 //! and it runs before the reference is touched.
 
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 use gatk_engine::alignment_utils::{self, AlignmentError};
+use gatk_engine::base_recalibration_engine::EngineError;
 use gatk_engine::read;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
-use gatk_engine::reference::ReferenceFileSource;
+use gatk_engine::reference::{ReferenceError, ReferenceFileSource};
 
 use crate::sam_output::{header_for_sam_writer, Options};
 
@@ -60,14 +62,64 @@ pub const TOOL_NAME: &str = "GATK LeftAlignIndels";
 /// What a run produces: the output BAM and its index, or the refusal the util raised.
 pub type RunResult = Result<Result<(Vec<u8>, Option<Vec<u8>>), AlignmentError>, ReadsError>;
 
+/// What `apply` refuses a read for: the bases of the reference it asks for, or its cigar.
+#[derive(Debug)]
+pub enum Refusal {
+    Reference(ReadsError),
+    Alignment(AlignmentError),
+}
+
+/// Whether `apply` writes the read as it came: it cannot deal with screwy records, and a read with
+/// one cigar element is a trivial case.
+fn passes(read: &BamRecord) -> bool {
+    read::is_unmapped(read) || read.cigar.num_elements() <= 1
+}
+
+/// `ref.getBases()`, which `apply` asks for the reads it aligns alone: those of the read's own span,
+/// read ahead since the reads come in order.
+fn reference_bases(
+    read: &BamRecord,
+    header: &SamHeader,
+    reference: &mut ReferenceFileSource,
+) -> Result<Vec<u8>, ReadsError> {
+    if passes(read) {
+        return Ok(Vec::new());
+    }
+    let Some(span) = crate::read_walker::read_interval(read, header) else {
+        return Ok(Vec::new());
+    };
+    let (contig, start, stop) = (span.contig, span.start, span.end);
+    let bases = reference.query_windowed(&contig, start, stop);
+    bases.map_err(|error| match error {
+        // The window is queried PER READ, so a reference that does not carry the read's contig is
+        // refused here and not at startup, and it is a `UserException` naming the contig rather than
+        // a format error. The caller turns it into the message, because the dictionary that message
+        // prints is the caller's to pretty-print.
+        ReferenceError::UnknownContig(contig) => ReadsError::ContigNotInDictionary(contig),
+        // All that is left to be wrong with the span of a mapped read.
+        ReferenceError::BadInterval => {
+            let past = EngineError::PastContigEnd {
+                contig_length: reference.sequence_length(&contig).unwrap_or(0),
+                contig,
+                start,
+                stop,
+            };
+            ReadsError::Thrown {
+                class: past.java_class(),
+                message: past.message(),
+            }
+        }
+        ReferenceError::Io(_) => ReadsError::Malformed(format!("{error:?}")),
+    })
+}
+
 /// `apply` for one read: the left-aligned cigar, and the position it moved to.
 ///
 /// `reference_bases` is the window the walker handed this read, which is the read's own span.
 /// Returns `false` when the read was passed through untouched, which is the first branch of the
 /// reference's `apply` rather than a no-op outcome of the call.
 pub fn left_align(read: &mut BamRecord, reference_bases: &[u8]) -> Result<bool, AlignmentError> {
-    // We cannot deal with screwy records, and a read with one cigar element is a trivial case.
-    if read::is_unmapped(read) || read.cigar.num_elements() <= 1 {
+    if passes(read) {
         return Ok(false);
     }
 
@@ -115,33 +167,12 @@ pub fn left_align_indels_with(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> RunResult {
-    let applied = crate::read_walker::traverse_with_reference(
-        source,
-        Some(reference),
-        &options.intervals,
-        false,
-        filter,
-    )?;
-
-    let mut records = Vec::with_capacity(applied.len());
-    for mut entry in applied {
-        let bases = entry
-            .context
-            .bases(reference)
-            .map_err(|error| match error {
-                // The window is queried PER READ, so a reference that does not carry the read's contig
-                // is refused here and not at startup, and it is a `UserException` naming the contig
-                // rather than a format error. The caller turns it into the message, because the
-                // dictionary that message prints is the caller's to pretty-print.
-                gatk_engine::context::ContextError::Reference(
-                    gatk_engine::reference::ReferenceError::UnknownContig(contig),
-                ) => ReadsError::ContigNotInDictionary(contig),
-                other => ReadsError::Malformed(format!("{other:?}")),
-            })?;
-        if let Err(error) = left_align(&mut entry.read, &bases) {
+    let mut records = crate::read_walker::traverse(source, &options.intervals, filter)?;
+    for read in &mut records {
+        let bases = reference_bases(read, source.header(), reference)?;
+        if let Err(error) = left_align(read, &bases) {
             return Ok(Err(error));
         }
-        records.push(entry.read);
     }
 
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
@@ -155,7 +186,8 @@ pub fn left_align_indels_with(
 }
 
 /// [`left_align_indels_with`] written to `path` as the reads come, holding neither the traversal
-/// nor the BAM. The first refusal, the traversal's or an alignment's, leaves `path` as it was.
+/// nor the BAM. The first refusal, the traversal's or an alignment's, leaves `path` as it was. See
+/// [`crate::sam_output::copy_to`] for what a `lean` filter is.
 #[allow(clippy::too_many_arguments)]
 pub fn left_align_indels_to(
     path: &std::path::Path,
@@ -163,45 +195,30 @@ pub fn left_align_indels_to(
     reference: &mut ReferenceFileSource,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
+    lean: bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
-) -> Result<crate::sam_output::Written, crate::sam_output::RewriteError<AlignmentError>> {
-    use crate::sam_output::RewriteError;
-    let source_header = source.header();
-    let traversed = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
-        .map_err(RewriteError::Traversal)?;
-    let mut refusal = None;
-    let aligned = traversed.map(|record| {
-        let mut read = record?;
-        // `traverse_with_reference`'s windowless context: the read's own span.
-        let interval = crate::read_walker::read_interval(&read, source_header);
-        let mut context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
-            .unwrap_or_else(|_| gatk_engine::context::ReferenceContext::empty());
-        let bases = context.bases(reference).map_err(|error| match error {
-            gatk_engine::context::ContextError::Reference(
-                gatk_engine::reference::ReferenceError::UnknownContig(contig),
-            ) => ReadsError::ContigNotInDictionary(contig),
-            other => ReadsError::Malformed(format!("{other:?}")),
-        })?;
-        if let Err(error) = left_align(&mut read, &bases) {
-            refusal = Some(error);
-            // Only stops the writer; the refusal itself is the one kept above.
-            return Err(crate::sam_output::refused());
-        }
-        Ok(read)
-    });
-    let header = header_for_sam_writer(source_header, TOOL_NAME, options);
-    let written = crate::sam_output::write_bam_file(
+) -> Result<crate::sam_output::Written, crate::sam_output::RewriteError<Refusal>> {
+    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    crate::sam_output::copy_to(
         path,
         &header,
-        aligned,
+        source,
+        &options.intervals,
+        filter,
+        lean,
+        |read| passes(read).then_some(read.flags),
+        |read| {
+            let bases = reference_bases(read, &header, reference).map_err(Refusal::Reference)?;
+            left_align(read, &bases).map_err(Refusal::Alignment)?;
+            Ok(())
+        },
         options.create_output_bam_index,
         level,
         deflater,
         md5,
-    );
-    crate::sam_output::rewritten(written, refusal)
+    )
 }
 
 #[cfg(test)]
