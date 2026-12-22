@@ -176,12 +176,8 @@ pub fn call_region(
     engine: &mut GenotypingEngine,
     annotator: Option<CallAnnotator<'_>>,
 ) -> Result<Vec<VariantContext>, RegionAssemblyError> {
-    Ok(
-        genotype_region(prepare_region(region, context)?, context, engine, annotator)?
-            .into_iter()
-            .map(RefRecord::into_variant_context)
-            .collect(),
-    )
+    let prepared = prepare_region(region, context)?;
+    genotype_region(prepared, context, engine, annotator).map(RefRecord::build)
 }
 
 /// What `callRegion` has once the likelihoods are in hand: the calls already, when it stopped

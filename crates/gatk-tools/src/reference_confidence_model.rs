@@ -20,7 +20,7 @@
 
 use std::borrow::Cow;
 
-use gatk_engine::genotype_likelihood_calculator::gls_to_pls;
+use gatk_engine::genotype_likelihood_calculator::each_pl;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::locus_iterator::elements_of;
 use gatk_engine::pair_hmm::approximate_log10_sum_log10;
@@ -39,55 +39,86 @@ use crate::calculate_genotype_posteriors::gq_log10_from_likelihoods;
 use crate::genotyping_engine::EngineError;
 use crate::gvcf_blocks::calculate_gq_from_pls;
 
-/// One base's hom-ref record over `<NON_REF>`, before it is made a `VariantContext`: the GVCF
-/// block combiner folds most of them into a block and needs only these values, so the eight
-/// allocations of a record are made only for a base that is written as one.
+/// The hom-ref records over `<NON_REF>` of bases one after the other, before they are made
+/// `VariantContext`s: the GVCF block combiner folds most of them into a block and needs only these
+/// values, so the eight allocations of a record are made only for a base that is written as one.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RefSite {
-    pub contig: std::sync::Arc<str>,
-    pub position: i64,
-    pub sample: std::sync::Arc<str>,
-    pub ref_allele: Allele,
-    pub non_ref: Allele,
+pub struct RefSites {
+    pub contig: String,
+    /// The first base's position.
+    pub start: i64,
+    pub sample: String,
     pub ploidy: usize,
+    pub sites: Vec<RefSite>,
+    /// The `ploidy + 1` PLs of each site.
+    pub pls: Vec<i32>,
+}
+
+/// One base of [`RefSites`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RefSite {
+    /// One `Allele.create` takes.
+    pub ref_base: u8,
     pub ref_depth: i32,
     pub non_ref_depth: i32,
     pub gq: i32,
-    pub pl: Vec<i32>,
 }
 
 impl RefSite {
-    /// The record `makeReferenceConfidenceVariantContext` builds.
-    pub fn into_variant_context(self) -> VariantContext {
-        let mut vc = VariantContext::new(
-            &self.contig,
-            self.position,
-            vec![self.ref_allele.clone(), self.non_ref],
-        );
-        vc.stop = self.position;
-        let mut genotype = Genotype::new(&self.sample, vec![self.ref_allele; self.ploidy]);
-        genotype.ad = Some(vec![self.ref_depth, self.non_ref_depth]);
-        genotype.dp = Some(self.ref_depth + self.non_ref_depth);
-        genotype.gq = Some(self.gq);
-        genotype.pl = Some(self.pl);
-        vc.genotypes = GenotypesContext::new(vec![genotype]);
-        vc
+    pub fn ref_allele(&self) -> Allele {
+        Allele::create(&[self.ref_base], true).expect("a base")
+    }
+
+    /// `RefVsAnyResult.getDP()`.
+    pub fn depth(&self) -> i32 {
+        self.ref_depth + self.non_ref_depth
     }
 }
 
-/// What the reference model hands on for a base: a call, or a hom-ref site.
+impl RefSites {
+    /// The records `makeReferenceConfidenceVariantContext` builds.
+    pub fn records(&self) -> impl Iterator<Item = VariantContext> + '_ {
+        let non_ref = Allele::from_str("<NON_REF>", false).expect("a symbolic allele");
+        let sites = self
+            .sites
+            .iter()
+            .zip(self.pls.chunks_exact(self.ploidy + 1));
+        (self.start..)
+            .zip(sites)
+            .map(move |(position, (site, pl))| {
+                let ref_allele = site.ref_allele();
+                let alleles = vec![ref_allele.clone(), non_ref.clone()];
+                let mut vc = VariantContext::new(&self.contig, position, alleles);
+                vc.stop = position;
+                let mut genotype = Genotype::new(&self.sample, vec![ref_allele; self.ploidy]);
+                genotype.ad = Some(vec![site.ref_depth, site.non_ref_depth]);
+                genotype.dp = Some(site.depth());
+                genotype.gq = Some(site.gq);
+                genotype.pl = Some(pl.to_vec());
+                vc.genotypes = GenotypesContext::new(vec![genotype]);
+                vc
+            })
+    }
+}
+
+/// What the reference model hands on: the call at a base, or the hom-ref sites up to the next one.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefRecord {
     Call(VariantContext),
-    Site(RefSite),
+    Sites(RefSites),
 }
 
 impl RefRecord {
-    pub fn into_variant_context(self) -> VariantContext {
-        match self {
-            RefRecord::Call(vc) => vc,
-            RefRecord::Site(site) => site.into_variant_context(),
+    /// The records, those of the sites built.
+    pub fn build(records: Vec<RefRecord>) -> Vec<VariantContext> {
+        let mut built = Vec::with_capacity(records.len());
+        for record in records {
+            match record {
+                RefRecord::Call(vc) => built.push(vc),
+                RefRecord::Sites(sites) => built.extend(sites.records()),
+            }
         }
+        built
     }
 }
 
@@ -200,7 +231,7 @@ impl<'a> Bases<'a> {
 }
 
 /// `calculateRefConfidence(refHaplotype, ..., activeRegion, readLikelihoods, ploidyModel,
-/// variantCalls)` for the one sample, each hom-ref base left a [`RefSite`]: `ref_bases` are the
+/// variantCalls)` for the one sample, the hom-ref bases left [`RefSites`]: `ref_bases` are the
 /// reference haplotype's, which span the region's padded span starting at `padded_start`;
 /// `evidence` is the likelihoods' evidence.
 #[allow(clippy::too_many_arguments)]
@@ -220,36 +251,46 @@ pub fn calculate_ref_confidence_records(
     let sums = depths.iter().zip(likelihoods.chunks_exact_mut(ploidy + 1));
 
     let mut memo = Memo::new();
-    let (contig, sample): (std::sync::Arc<str>, std::sync::Arc<str>) =
-        (span.contig.as_str().into(), sample.into());
-    let mut results = Vec::with_capacity(bases.calls.len());
+    let mut results = Vec::new();
+    // The sites since the last call.
+    let mut open: Option<RefSites> = None;
     for ((at, call), (depths, likelihoods)) in bases.calls.iter().enumerate().zip(sums) {
         if let Some(call) = *call {
+            results.extend(open.take().map(RefRecord::Sites));
             results.push(RefRecord::Call(match population {
                 Some(priors) => priors.apply(call).map_err(runtime)?,
                 None => call.clone(),
             }));
             continue;
         }
-        let site = reference_confidence_context(
+        let run = open.get_or_insert_with(|| {
+            let most = population.map_or(bases.calls.len() - at, |_| 1);
+            RefSites {
+                contig: span.contig.clone(),
+                start: i64::from(span.start) + at as i64,
+                sample: sample.to_string(),
+                ploidy,
+                sites: Vec::with_capacity(most),
+                pls: Vec::with_capacity(most * (ploidy + 1)),
+            }
+        });
+        let ref_base = ref_bases[bases.ref_start + at];
+        let site = ref_site(
             ploidy,
-            ref_bases[bases.ref_start + at],
-            &sample,
+            ref_base,
             depths,
             likelihoods,
-            &contig,
-            span.start + at as i32,
             &mut memo,
+            &mut run.pls,
         )?;
-        results.push(match population {
-            Some(priors) => RefRecord::Call(
-                priors
-                    .apply(&site.into_variant_context())
-                    .map_err(runtime)?,
-            ),
-            None => RefRecord::Site(site),
-        });
+        run.sites.push(site);
+        if let Some(priors) = population {
+            let record = run.records().next().expect("the one site");
+            results.push(RefRecord::Call(priors.apply(&record).map_err(runtime)?));
+            open = None;
+        }
     }
+    results.extend(open.map(RefRecord::Sites));
     Ok(results)
 }
 
@@ -327,27 +368,18 @@ fn overlapping_variant_context<'v>(
 }
 
 /// `makeReferenceConfidenceVariantContext`, without priors, of a base whose reads add up to these
-/// depths and likelihoods.
-#[allow(clippy::too_many_arguments)]
-fn reference_confidence_context(
+/// depths and likelihoods. Its PLs go to the end of `pls`.
+fn ref_site(
     ploidy: usize,
     ref_base: u8,
-    sample: &std::sync::Arc<str>,
     depths: &Depths,
     likelihoods: &mut [f64],
-    contig: &std::sync::Arc<str>,
-    position: i32,
     memo: &mut Memo,
+    pls: &mut Vec<i32>,
 ) -> Result<RefSite, EngineError> {
-    let ref_allele = match &memo.ref_alleles[usize::from(ref_base)] {
-        Some(allele) => allele.clone(),
-        None => {
-            let allele = Allele::create(&[ref_base], true).map_err(|e| runtime(e.to_string()))?;
-            memo.ref_alleles[usize::from(ref_base)] = Some(allele.clone());
-            allele
-        }
-    };
-    let non_ref = memo.non_ref.clone();
+    if !std::mem::replace(&mut memo.is_base[usize::from(ref_base)], true) {
+        Allele::create(&[ref_base], true).map_err(|e| runtime(e.to_string()))?;
+    }
 
     // `doIndelRefConfCalc`: the SNP likelihoods capped by the hom-ref one, against the indel
     // likelihoods of the informative reads, and the less confident of the two.
@@ -367,18 +399,13 @@ fn reference_confidence_context(
     } else {
         capped
     };
-    let pls = gls_to_pls(worst);
+    let from = pls.len();
+    pls.extend(each_pl(worst));
     Ok(RefSite {
-        contig: contig.clone(),
-        position: i64::from(position),
-        sample: sample.clone(),
-        ref_allele,
-        non_ref,
-        ploidy,
+        ref_base,
         ref_depth: depths.reference,
         non_ref_depth: depths.non_ref,
-        gq: calculate_gq_from_pls(&pls)?,
-        pl: pls,
+        gq: calculate_gq_from_pls(&pls[from..])?,
     })
 }
 
@@ -422,21 +449,20 @@ fn somatic_reference_confidence_context(
     Ok(vc)
 }
 
-/// What every base of one `calculateRefConfidence` call shares: `getIndelPLs` per read count and
-/// the alleles, each made once.
+/// What every base of one `calculateRefConfidence` call shares: `getIndelPLs` per read count, made
+/// once.
 struct Memo {
     // Per informative read count, `getIndelPLs` and its GQ.
     indel: Vec<Option<(Vec<f64>, f64)>>,
-    non_ref: Allele,
-    ref_alleles: Vec<Option<Allele>>,
+    /// The bytes `Allele.create` took as a reference base.
+    is_base: [bool; 256],
 }
 
 impl Memo {
     fn new() -> Self {
         Memo {
             indel: vec![None; MAX_N_INDEL_INFORMATIVE_READS + 1],
-            non_ref: Allele::from_str("<NON_REF>", false).expect("a symbolic allele"),
-            ref_alleles: vec![None; 256],
+            is_base: [false; 256],
         }
     }
 }

@@ -45,7 +45,7 @@ use crate::haplotype_caller_engine::{
 use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments, VariantResources};
 use crate::hc_region::{
     assembler_from, genotype_ahead, genotype_region, prepare_region, Ahead, AssemblerArguments,
-    CallRegionContext, RegionAssemblyArguments, RegionAssemblyError,
+    CallRegionContext, Prepared, RegionAssemblyArguments, RegionAssemblyError,
 };
 use crate::in_order::{call_regions, threads, Stages};
 use crate::reference_confidence_model::RefRecord;
@@ -245,12 +245,13 @@ fn thrown_class(message: &str) -> Option<&str> {
 }
 
 /// The run: `reads` already filtered and in coordinate order, `intervals` the traversal
-/// intervals, and `contig_bases` a contig's whole sequence by name. Each region's calls go to
-/// `sink` as they are made, so that a writer can take them without the run's calls ever being
-/// held together (#1452). Hom-ref sites come as [`RefRecord::Site`], for the GVCF block combiner
-/// to fold without building their records.
+/// intervals, and `contig_bases` a contig's whole sequence by name. What `digest` makes of each
+/// region's calls, on any thread, goes to `sink` in the regions' order as they are made, so that a
+/// writer can take them without the run's calls ever being held together (#1452). Hom-ref sites
+/// come as [`RefRecord::Sites`], for the GVCF block combiner to fold without building their
+/// records.
 #[allow(clippy::too_many_arguments)]
-pub fn call_variants_to(
+pub fn call_variants_to<T: Send>(
     reads: &WalkerReads<'_>,
     header: &SamHeader,
     intervals: &[SimpleInterval],
@@ -260,7 +261,8 @@ pub fn call_variants_to(
     contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
-    sink: &mut dyn FnMut(Vec<RefRecord>),
+    digest: &(dyn Fn(Vec<RefRecord>) -> T + Sync),
+    sink: &mut dyn FnMut(T),
 ) -> Result<(), HaplotypeCallerError> {
     // `HaplotypeCallerGenotypingDebugger.initialize`, as the engine starts: its stream is never
     // closed, but writes through, so the file holds what was printed before any failure.
@@ -341,6 +343,7 @@ pub fn call_variants_to(
         assembly_variants,
         alm.as_ref(),
         assembly_state.as_ref(),
+        digest,
         sink,
     );
     if let (Some(path), Some(state)) = (&arguments.assembly_state_output, assembly_state) {
@@ -370,9 +373,10 @@ pub fn call_variants_to(
     outcome
 }
 
-/// [`call_variants_to`]'s traversal, handing each region's calls to `calls` as it goes.
+/// [`call_variants_to`]'s traversal, handing what is made of each region's calls to `sink` as it
+/// goes.
 #[allow(clippy::too_many_arguments)]
-fn call_variants_into(
+fn call_variants_into<T: Send>(
     reads: &WalkerReads<'_>,
     header: &SamHeader,
     intervals: &[SimpleInterval],
@@ -388,7 +392,8 @@ fn call_variants_into(
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     alm: Option<&std::sync::Mutex<crate::allele_likelihood_writer::AlleleLikelihoodWriter>>,
     assembly_state: Option<&std::sync::Mutex<String>>,
-    calls: &mut dyn FnMut(Vec<RefRecord>),
+    digest: &(dyn Fn(Vec<RefRecord>) -> T + Sync),
+    sink: &mut dyn FnMut(T),
 ) -> Result<(), HaplotypeCallerError> {
     let header_samples = samples_from_header(header);
     let partition: Vec<Option<String>> = header_samples.iter().cloned().map(Some).collect();
@@ -852,15 +857,25 @@ fn call_variants_into(
                     let prepared = filled.map_err(HaplotypeCallerError::from).and_then(|()| {
                         let prepared =
                             prepare_region(traversed.region, &context).map_err(region_failure)?;
-                        if !ahead {
-                            return Ok(Ahead::InTurn(prepared));
-                        }
-                        let engine = match local {
-                            Some(ploidy) => &custom_apart[&ploidy],
-                            None => &apart,
+                        let prepared = if ahead {
+                            let engine = match local {
+                                Some(ploidy) => &custom_apart[&ploidy],
+                                None => &apart,
+                            };
+                            genotype_ahead(prepared, &context, engine, annotator, &records)
+                                .map_err(region_failure)?
+                        } else {
+                            Ahead::InTurn(prepared)
                         };
-                        genotype_ahead(prepared, &context, engine, annotator, &records)
-                            .map_err(region_failure)
+                        Ok(match prepared {
+                            Ahead::Called(calls, next) => {
+                                Called::Digested(digest(calls), Some(next))
+                            }
+                            Ahead::InTurn(Prepared::Done(calls)) => {
+                                Called::Digested(digest(calls), None)
+                            }
+                            Ahead::InTurn(prepared) => Called::InTurn(prepared),
+                        })
                     });
                     (prepared, local, records, rows)
                 },
@@ -885,22 +900,26 @@ fn call_variants_into(
                             .expect("an engine per custom ploidy"),
                         None => &mut engine,
                     };
-                    calls(match prepared? {
-                        Ahead::Called(calls, next) => {
-                            local_engine.follow(*next);
-                            calls
+                    sink(match prepared? {
+                        Called::Digested(made, next) => {
+                            if let Some(next) = next {
+                                local_engine.follow(*next);
+                            }
+                            made
                         }
-                        Ahead::InTurn(prepared) => genotype_region(
-                            prepared,
-                            &for_ploidy(local),
-                            local_engine,
-                            Some(CallAnnotator {
-                                engine: annotator,
-                                resources: &records,
-                                random,
-                            }),
-                        )
-                        .map_err(region_failure)?,
+                        Called::InTurn(prepared) => digest(
+                            genotype_region(
+                                prepared,
+                                &for_ploidy(local),
+                                local_engine,
+                                Some(CallAnnotator {
+                                    engine: annotator,
+                                    resources: &records,
+                                    random,
+                                }),
+                            )
+                            .map_err(region_failure)?,
+                        ),
                     });
                     Ok(())
                 },
@@ -915,6 +934,13 @@ fn call_variants_into(
             .map_err(|message| HaplotypeCallerError::new("GATKException", message))?;
     }
     Ok(())
+}
+
+/// A region as a thread leaves it.
+enum Called<T> {
+    /// What was made of its calls, and the engine they left if they were genotyped there.
+    Digested(T, Option<Box<GenotypingEngine>>),
+    InTurn(Prepared),
 }
 
 /// A region's failure as the reference reports it.
