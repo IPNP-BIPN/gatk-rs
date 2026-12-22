@@ -1235,6 +1235,14 @@ impl ReblockingWriter {
             && vc.start >= first.start
     }
 
+    /// Whether nothing of what was added reaches `start` of `contig`: a variant written there leaves
+    /// the writer as it would leave one that was handed nothing before.
+    pub fn is_behind(&self, contig: &str, start: i64) -> bool {
+        self.current_contig.as_deref().is_none_or(|current| {
+            current == contig && start > self.vcf_output_end.max(self.buffer_end).max(self.furthest)
+        })
+    }
+
     /// `super.submit(vc)` followed by the writer's `output()`: block it, and collect whatever the
     /// combiner finished.
     fn submit_to_combiner(&mut self, vc: VariantContext) -> Result<(), EngineError> {
@@ -1532,6 +1540,61 @@ mod tests {
     fn the_gq_is_the_gap_between_the_two_smallest_pls() {
         assert_eq!(calculate_gq_from_pls(&[0, 25, 250]).unwrap(), 25);
         assert_eq!(calculate_gq_from_pls(&[40, 0, 10]).unwrap(), 10);
+    }
+
+    #[test]
+    fn a_block_past_the_buffer_goes_where_the_walk_puts_it() {
+        struct Bases;
+        impl ReferenceBase for Bases {
+            fn base(&mut self, _: &str, position: i64) -> u8 {
+                b"ACGT"[position as usize % 4]
+            }
+        }
+        let options = ReblockingOptions {
+            drop_low_quals: false,
+            allow_missing_hom_ref_data: false,
+            rgq_threshold: 0.0,
+        };
+        let bands = parse_partitions(&[20, 60]).unwrap();
+        let mut writer = ReblockingWriter::new(bands, false, options);
+        let mut walked = writer.clone();
+        let mut start = 1;
+        for number in 0..2_000i64 {
+            let base = Allele::create(b"A", true).unwrap();
+            let other = Allele::create(b"C", false).unwrap();
+            let non_ref = Allele::create(b"<NON_REF>", false).unwrap();
+            let (alleles, called, pl) = match number % 23 {
+                0 => (
+                    vec![base.clone(), other.clone(), non_ref],
+                    [base, other],
+                    vec![300, 0, 9],
+                ),
+                _ => (
+                    vec![base.clone(), non_ref],
+                    [base.clone(), base],
+                    vec![0, 30, 40],
+                ),
+            };
+            let mut genotype = Genotype::new("s", called.to_vec());
+            genotype.gq = Some((number * 7 % 90) as i32);
+            genotype.pl = Some(pl);
+            let mut record = VariantContext::new("chr1", start, alleles);
+            record.stop = start + number % 11;
+            record.attributes = vec![("END".to_string(), Value::Int(record.stop))];
+            record.genotypes = GenotypesContext::new(vec![genotype]);
+            start = record.stop + i64::from(number % 7 != 0);
+            walked.furthest = i64::MAX;
+            walked.add(record.clone(), &mut Bases).unwrap();
+            writer.add(record, &mut Bases).unwrap();
+            assert_eq!(writer.buffer.len(), walked.buffer.len());
+        }
+        writer.close().unwrap();
+        walked.close().unwrap();
+        assert!(writer.written.len() > 100);
+        assert_eq!(
+            format!("{:?}", writer.written),
+            format!("{:?}", walked.written)
+        );
     }
 
     #[test]

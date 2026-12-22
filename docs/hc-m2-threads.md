@@ -21,6 +21,11 @@ with those around it, and what keeps it in the reference's order. The loop is
 At most `threads + 1` windows, `2 * threads` regions and some 2,500 reads not yet downsampled are out
 at once, which is what bounds the memory.
 
+A thread with nothing to call takes parts of the PairHMM matrix of a region that has a long one
+(`gatk_engine::idle`), so that one dense region does not hold the run back on its own. A part is some
+of its reads, or of its haplotypes with the partially determined PairHMM: each pair's likelihood is
+computed from that pair alone, and the parts are put together in their order.
+
 ## What reaches past a region
 
 | What | How it stays in order |

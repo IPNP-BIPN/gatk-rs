@@ -894,6 +894,11 @@ impl GenotypingEngine {
         self.uncovered
     }
 
+    /// Whether no deletion it emitted reaches `start` of `contig`.
+    pub fn is_behind(&self, contig: &str, start: i64) -> bool {
+        !(self.upstream_deletions.iter()).any(|(c, _, end)| c == contig && *end >= start)
+    }
+
     /// Forgets what the last site left, the deletions it emitted at `start` of `contig` and whether
     /// it [`is_unsure`](Self::is_unsure): it will be answered again.
     pub fn forget(&mut self, contig: &str, start: i64) {

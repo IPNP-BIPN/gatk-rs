@@ -75,6 +75,64 @@ pub struct Arguments {
     pub add_filters_to_format_field: bool,
 }
 
+/// The records of one sample, in order, cut into pieces for walkers of their own
+/// ([`Reblocker::starting_with`]).
+pub struct Cuts<'a> {
+    walker: &'a Reblocker,
+    contig: String,
+    /// Whether the writer is on the contig: until a record of it is added, it keeps the end of the
+    /// one before.
+    entered: bool,
+    /// The last position the records of the contig reach.
+    reached: i64,
+    piece: Vec<VariantContext>,
+}
+
+impl<'a> Cuts<'a> {
+    /// The fewest records a piece is cut after, and the most.
+    const PIECE: (usize, usize) = (1024, 16 << 10);
+
+    pub fn new(walker: &'a Reblocker) -> Cuts<'a> {
+        Cuts {
+            walker,
+            contig: String::new(),
+            entered: false,
+            reached: 0,
+            piece: Vec::new(),
+        }
+    }
+
+    /// Takes the next record, and gives the piece before it when it begins another: a variant that
+    /// nothing before it reaches and that is likely written, or any record after a long piece.
+    pub fn take(&mut self, next: VariantContext) -> Option<Vec<VariantContext>> {
+        if self.contig != next.contig {
+            self.contig.clone_from(&next.contig);
+            (self.entered, self.reached) = (false, 0);
+        }
+        let is_block = is_hom_ref_block(&next);
+        let (least, most) = Self::PIECE;
+        let cut = self.piece.len() >= most
+            || (self.piece.len() >= least
+                && self.entered
+                && self.reached < next.start
+                && next.alleles.len() > 2
+                && next.log10_p_error <= -10.0);
+        if !self.entered && is_block {
+            self.entered = !self.walker.drops(&next.genotypes[0]);
+        }
+        // Regenotyping counts `<NON_REF>` as a deletion that reaches the base after the record.
+        self.reached = self.reached.max(next.stop + i64::from(!is_block));
+        let piece = cut.then(|| std::mem::replace(&mut self.piece, Vec::with_capacity(2 * least)));
+        self.piece.push(next);
+        piece
+    }
+
+    /// The last piece, if there is a record.
+    pub fn rest(&mut self) -> Option<Vec<VariantContext>> {
+        (!self.piece.is_empty()).then(|| std::mem::take(&mut self.piece))
+    }
+}
+
 fn user_exception(message: String) -> EngineError {
     EngineError::Runtime {
         class: "org.broadinstitute.hellbender.exceptions.UserException".to_string(),
@@ -251,6 +309,7 @@ fn allele_list(value: &Value, delimiter: char) -> Vec<String> {
 
 /// The walker: its arguments, the genotyper `--drop-low-quals` regenotypes with, the engine's
 /// annotations, and the writer every record goes through.
+#[derive(Clone)]
 pub struct Reblocker {
     pub arguments: Arguments,
     pub genotyping: GenotypingEngine,
@@ -295,6 +354,30 @@ impl Reblocker {
         reference: &mut dyn ReferenceBase,
     ) -> Result<(), EngineError> {
         self.writer.add(vc, reference)
+    }
+
+    /// A walker of the same arguments, handed `first` and nothing before, if it wrote that: from
+    /// there on it is the walker that was handed the records before too, when that one
+    /// [`is_behind`](Self::is_behind) `first`. The variant closes every block still held back.
+    pub fn starting_with(
+        &self,
+        first: VariantContext,
+        reference: &mut dyn ReferenceBase,
+    ) -> Result<Option<Reblocker>, EngineError> {
+        let mut walker = self.clone();
+        walker.apply(first, reference)?;
+        Ok((!walker.writer.written.is_empty()).then_some(walker))
+    }
+
+    /// Whether nothing it holds reaches `start` of `contig`.
+    pub fn is_behind(&self, contig: &str, start: i64) -> bool {
+        self.writer.is_behind(contig, start) && self.genotyping.is_behind(contig, start)
+    }
+
+    /// `--drop-low-quals`' rule for a reference block.
+    fn drops(&self, block: &Genotype) -> bool {
+        self.arguments.drop_low_quals
+            && (block.gq).is_none_or(|gq| f64::from(gq) < self.arguments.rgq_threshold || gq == 0)
     }
 
     /// `apply(variant, ...)`.
@@ -347,11 +430,7 @@ impl Reblocker {
                 }
             }
             let genotype = &original.genotypes[0];
-            if self.arguments.drop_low_quals
-                && genotype
-                    .gq
-                    .is_none_or(|gq| f64::from(gq) < self.arguments.rgq_threshold || gq == 0)
-            {
+            if self.drops(genotype) {
                 return Ok(());
             }
             if genotype.pl.is_none() {

@@ -18988,6 +18988,34 @@ impl<'h> RecordSink<'h> {
     }
 }
 
+/// What a [`RecordSink`]'s lines take, for the threads that make them.
+struct RecordLines<'a> {
+    encoder: &'a htsjdk_vcf::encoder::VcfEncoder<'a>,
+    sites_only: bool,
+    keep: &'a VariantOutputFilter<'a>,
+}
+
+impl RecordLines<'_> {
+    /// The records' lines after those of `lines`, or `None` when one is refused.
+    fn of(
+        &self,
+        records: impl IntoIterator<Item = htsjdk_vcf::variant::VariantContext>,
+        mut lines: String,
+    ) -> Option<String> {
+        for mut record in records {
+            if !(self.keep)(&record) {
+                continue;
+            }
+            if self.sites_only {
+                record.genotypes = Vec::new().into();
+            }
+            self.encoder.encode_into(&record, &mut lines).ok()?;
+            lines.push('\n');
+        }
+        Some(lines)
+    }
+}
+
 /// The tool, its inputs read as the merge needs them and its records written as they come when
 /// `stream` says so and nothing needs them whole (no `--max-variants-per-shard`).
 fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
@@ -19203,19 +19231,28 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
             intervals.as_deref(),
             RecordSink::open(parser, &output, &header),
             &keep,
-            |site: combine::Site| closing.merge(&site).ok(),
-            |record, sites| {
+            |sites: Vec<combine::Site>, encoding| {
+                (sites.iter()).try_fold(String::new(), |lines, site| {
+                    encoding.of([closing.merge(site).ok()?], lines)
+                })
+            },
+            |record, hand_over| {
                 let Some((input, record)) = record else {
                     walker.finish().ok()?;
                     if walker.cut_blocks {
                         warn_of_cut_blocks();
                     }
-                    sites.append(&mut walker.sites);
-                    return Some(());
+                    return hand_over(std::mem::take(&mut walker.sites));
                 };
                 let source = driving.inputs[input].input.name().to_string();
                 walker.accept(combine::Sourced { record, source }).ok()?;
-                sites.append(&mut walker.sites);
+                match walker.sites.len() >= 128 {
+                    true => hand_over(std::mem::take(&mut walker.sites)),
+                    false => Some(()),
+                }
+            },
+            |lines: Option<String>, _, write| {
+                write(lines.unwrap_or_default());
                 Some(())
             },
         )
@@ -19254,33 +19291,34 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
 }
 
 /// A multi-variant walker's traversal over its inputs as they are read, its output written as it
-/// goes. The threads decode the records and make, filter and encode the output's (`made`, of each
-/// `S`); `walk` between them, on the calling thread, is handed the records in order with the
-/// number of their input, and a `None` after the last, and leaves what it found in the list.
-/// `None`, the output abandoned, when anything stops it.
-fn walk_streamed<S: Send>(
+/// goes. The threads decode the records and make the output's lines (`make`, of what `walk` hands
+/// over). `walk` between them, on the calling thread, is handed the records in order with the
+/// number of their input, and a `None` after the last; `write` is handed what was made, in order,
+/// and a `None` after the last, and hands over the lines. `None`, the output abandoned, when
+/// anything stops it.
+fn walk_streamed<S: Send, M: Send>(
     driving: &multi_variant::DrivingVariants,
     readers: Vec<(crate::vcf_stream::LineReader, usize)>,
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
     mut sink: RecordSink,
     keep: &VariantOutputFilter,
-    made: impl Fn(S) -> Option<htsjdk_vcf::variant::VariantContext> + Sync,
+    make: impl Fn(S, &RecordLines) -> Option<M> + Sync,
     mut walk: impl FnMut(
         Option<(usize, htsjdk_vcf::variant::VariantContext)>,
-        &mut Vec<S>,
+        &mut dyn FnMut(S) -> Option<()>,
     ) -> Option<()>,
+    mut write: impl FnMut(Option<M>, &RecordLines, &mut dyn FnMut(String)) -> Option<()>,
 ) -> Option<Outcome> {
     use crate::vcf_stream::{decode_piece, made_ahead, piece_size, Failure, Pieces};
     use gatk_tools::in_order::{threads, with_pool, write_behind, Numbered};
     enum Job<S> {
         /// The piece of that number of an input.
         Decode(usize, usize),
-        Make(Vec<S>),
+        Make(S),
     }
-    enum Answer {
+    enum Answer<M> {
         Decoded(Result<Option<Vec<htsjdk_vcf::variant::VariantContext>>, Failure>),
-        /// The records' lines, unless one is refused.
-        Made(Option<String>),
+        Made(Option<M>),
     }
     let files: Vec<_> = driving.inputs.iter().map(|input| &input.file).collect();
     let size = piece_size(files.len());
@@ -19290,21 +19328,10 @@ fn walk_streamed<S: Send>(
             (Numbered::new(pieces), traversal)
         })
         .collect();
-    let (encoder, sites_only) = (&sink.encoder, sink.sites_only);
-    let encoded = |found: Vec<S>| -> Option<String> {
-        let mut lines = String::new();
-        for one in found {
-            let mut record = made(one)?;
-            if !keep(&record) {
-                continue;
-            }
-            if sites_only {
-                record.genotypes = Vec::new().into();
-            }
-            encoder.encode_into(&record, &mut lines).ok()?;
-            lines.push('\n');
-        }
-        Some(lines)
+    let encoding = RecordLines {
+        encoder: &sink.encoder,
+        sites_only: sink.sites_only,
+        keep,
     };
     let work = |job: Job<S>| match job {
         Job::Decode(input, number) => {
@@ -19314,20 +19341,20 @@ fn walk_streamed<S: Send>(
             };
             Answer::Decoded(pieces.take(number).map(decode).transpose())
         }
-        Job::Make(found) => Answer::Made(encoded(found)),
+        Job::Make(found) => Answer::Made(make(found, &encoding)),
     };
     let threads = threads();
     // Enough of each for every thread to have the next job; more inputs keep fewer pieces each.
     let most = 2 * threads;
     let ahead = most.div_ceil(files.len().max(1));
     let out = sink.out.as_mut().expect("an unfinished file");
-    let write = |lines: String| {
+    let write_lines = |lines: String| {
         for line in lines.split_inclusive('\n') {
             out.write_line(line);
         }
     };
     with_pool(threads, work, |pool| {
-        write_behind(write, |write| -> Option<()> {
+        write_behind(write_lines, |write_lines| -> Option<()> {
             let records = driving.merge((0..files.len()).map(|input| {
                 made_ahead(
                     ahead,
@@ -19340,22 +19367,22 @@ fn walk_streamed<S: Send>(
             }));
             let mut asked = std::collections::VecDeque::new();
             let mut finish = |ticket| match pool.take(ticket) {
-                Answer::Made(lines) => lines.map(&mut *write),
+                Answer::Made(made) => write(Some(made?), &encoding, write_lines),
                 Answer::Decoded(_) => unreachable!("the output's ticket"),
             };
-            let mut found = Vec::new();
-            for record in records {
-                walk(Some(record.ok()?), &mut found)?;
-                if found.len() >= 128 {
-                    asked.push_back(pool.put(Job::Make(std::mem::take(&mut found))));
-                    if asked.len() > most {
-                        asked.pop_front().map_or(Some(()), &mut finish)?;
-                    }
+            let mut hand_over = |found| {
+                asked.push_back(pool.put(Job::Make(found)));
+                match asked.len() > most {
+                    true => asked.pop_front().map_or(Some(()), &mut finish),
+                    false => Some(()),
                 }
+            };
+            for record in records {
+                walk(Some(record.ok()?), &mut hand_over)?;
             }
-            walk(None, &mut found)?;
-            asked.push_back(pool.put(Job::Make(found)));
-            asked.into_iter().try_for_each(finish)
+            walk(None, &mut hand_over)?;
+            asked.into_iter().try_for_each(finish)?;
+            write(None, &encoding, write_lines)
         })
     })?;
     Some(sink.finish())
@@ -19701,23 +19728,111 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
 
     if let Some(readers) = readers.take() {
         apply_sites_only(parser, &mut header, &mut []);
-        let mut source = ReferenceBases(&mut reference);
+        type Records = Vec<htsjdk_vcf::variant::VariantContext>;
+        /// A piece reblocked as if nothing came before it, or its records when that does not tell.
+        enum Piece {
+            Reblocked {
+                contig: String,
+                start: i64,
+                lines: String,
+                /// As it is after the piece, and the lines of what it holds if nothing changes it.
+                walker: Box<reblock::Reblocker>,
+                held: String,
+            },
+            InTurn(Records),
+        }
+        let written = |walker: &mut reblock::Reblocker, encoding: &RecordLines, lines: String| {
+            let records = walker.writer.written.drain(..);
+            encoding.of(records.inspect(|record| record.genotypes.decode()), lines)
+        };
+        let closed = |mut walker: reblock::Reblocker, encoding: &RecordLines| {
+            walker.writer.close().ok()?;
+            written(&mut walker, encoding, String::new())
+        };
+        let references = std::sync::Mutex::new(vec![reference]);
+        let a_reference = || {
+            let left = references.lock().expect("a push").pop();
+            left.or_else(|| {
+                let path = std::path::Path::new(&reference_path);
+                gatk_engine::reference::ReferenceFileSource::open(path).ok()
+            })
+        };
+        let make = |records: Records, encoding: &RecordLines| -> Option<Piece> {
+            let mut reference = a_reference()?;
+            let mut source = ReferenceBases(&mut reference);
+            let mut records = records.into_iter();
+            let first = records.next()?;
+            let piece = match reblocker.starting_with(first.clone(), &mut source).ok()? {
+                None => Piece::InTurn(std::iter::once(first).chain(records).collect()),
+                Some(mut walker) => {
+                    let mut lines = String::new();
+                    for record in records {
+                        walker.apply(record, &mut source).ok()?;
+                        lines = written(&mut walker, encoding, lines)?;
+                    }
+                    Piece::Reblocked {
+                        contig: first.contig,
+                        start: first.start,
+                        lines: written(&mut walker, encoding, lines)?,
+                        held: closed(walker.clone(), encoding)?,
+                        walker: Box::new(walker),
+                    }
+                }
+            };
+            references.lock().expect("a push").push(reference);
+            Some(piece)
+        };
+        let mut cuts = reblock::Cuts::new(&reblocker);
+        // The walker after the pieces so far, and the lines of what it holds if they are made.
+        let (mut standing, mut held) = (reblocker.clone(), None);
         return walk_streamed(
             &driving,
             readers,
             intervals.as_deref(),
             RecordSink::open(parser, &output, &header),
             &keep,
-            |record: htsjdk_vcf::variant::VariantContext| {
-                record.genotypes.decode();
-                Some(record)
+            make,
+            |record, hand_over| match record {
+                Some((_, record)) => cuts.take(record).map_or(Some(()), hand_over),
+                None => cuts.rest().map_or(Some(()), hand_over),
             },
-            |record, written| {
-                match record {
-                    Some((_, record)) => reblocker.apply(record, &mut source).ok()?,
-                    None => reblocker.writer.close().ok()?,
+            |piece, encoding, write| {
+                match piece {
+                    Some(Piece::InTurn(records)) => {
+                        let mut reference = a_reference()?;
+                        let mut lines = String::new();
+                        for record in records {
+                            standing
+                                .apply(record, &mut ReferenceBases(&mut reference))
+                                .ok()?;
+                            lines = written(&mut standing, encoding, lines)?;
+                        }
+                        references.lock().expect("a push").push(reference);
+                        write(lines);
+                        held = None;
+                    }
+                    Some(Piece::Reblocked {
+                        contig,
+                        start,
+                        lines,
+                        walker,
+                        held: next,
+                    }) => {
+                        if !standing.is_behind(&contig, start) {
+                            return None;
+                        }
+                        let before = std::mem::replace(&mut standing, *walker);
+                        write(match held.replace(next) {
+                            Some(held) => held,
+                            None => closed(before, encoding)?,
+                        });
+                        write(lines);
+                    }
+                    None => write(match held.take() {
+                        Some(held) => held,
+                        None => closed(standing.clone(), encoding)?,
+                    }),
                 }
-                written.append(&mut reblocker.writer.written);
                 Some(())
             },
         )
