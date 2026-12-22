@@ -895,11 +895,11 @@ impl BlockCombiner {
         {
             self.emit_current_block();
         }
-        let g = vc.genotypes[0].clone();
+        let g = &vc.genotypes[0];
         let hom_ref_like = g.is_hom_ref()
             || (g.is_no_call() && g.pl.as_ref().is_some_and(|pl| pl.first() == Some(&0)));
         if hom_ref_like && vc.alleles.len() == 2 && vc.alleles.iter().any(is_non_ref) {
-            if let Some(band) = self.add_hom_ref_site(&vc, &g)? {
+            if let Some(band) = self.add_hom_ref_site(&vc, g)? {
                 self.to_output.push(band);
             }
         } else {
@@ -994,6 +994,8 @@ pub struct ReblockingWriter {
     vcf_output_end: i64,
     /// `bufferEnd`: the furthest stop of a record added to the buffer since the last flush.
     buffer_end: i64,
+    /// No buffered block ends after it, which `bufferEnd` does not promise.
+    reach: i64,
     current_contig: Option<String>,
     /// What reached the underlying writer, in order.
     pub written: Vec<VariantContext>,
@@ -1010,6 +1012,7 @@ impl ReblockingWriter {
             buffer: Vec::new(),
             vcf_output_end: 0,
             buffer_end: 0,
+            reach: 0,
             current_contig: None,
             written: Vec::new(),
         }
@@ -1047,8 +1050,7 @@ impl ReblockingWriter {
     /// combiner finished.
     fn submit_to_combiner(&mut self, vc: VariantContext) -> Result<(), EngineError> {
         self.combiner.submit(vc)?;
-        let drained = self.combiner.drain();
-        self.written.extend(drained);
+        self.written.append(&mut self.combiner.to_output);
         Ok(())
     }
 
@@ -1080,7 +1082,7 @@ impl ReblockingWriter {
     /// ```
     pub fn add(
         &mut self,
-        vc: VariantContext,
+        mut vc: VariantContext,
         reference: &mut dyn ReferenceBase,
     ) -> Result<(), EngineError> {
         if vc.start > vc.stop {
@@ -1106,163 +1108,84 @@ impl ReblockingWriter {
             }
             Some(_) => {}
         }
-        // `newHomRefBlock`, a copy of the record that only a reference record goes on to use.
-        let mut new_block = vc.clone();
-        let g = vc.genotypes[0].clone();
-        let hom_ref = is_hom_ref_reblocking(&g);
-        if hom_ref && vc.start <= self.vcf_output_end {
-            if vc.stop <= self.vcf_output_end {
+        let (variant_start, variant_end) = (vc.start, vc.stop);
+        let hom_ref = is_hom_ref_reblocking(&vc.genotypes[0]);
+        // `newHomRefBlock`, the record itself: only its span is asked of a reference record below.
+        if hom_ref && variant_start <= self.vcf_output_end {
+            if variant_end <= self.vcf_output_end {
                 return Ok(());
             }
-            move_start(&mut new_block, self.vcf_output_end + 1, reference);
+            move_start(&mut vc, self.vcf_output_end + 1, reference);
         }
 
-        // `completedBlocks` and `tailBuffer`. The Java collects the builders themselves and
-        // removes them with `removeAll`; here the completed blocks are their positions in the
-        // buffer, and the loop is over an index because `trim_block` changes the buffer's
-        // records while it runs.
-        let mut completed: Vec<usize> = Vec::new();
+        // The Java walks the buffer in place and collects `completedBlocks` to remove and
+        // `tailBuffer` to add; here the blocks that stay are `kept`. A reference record past the
+        // end of every block, which most are, touches none of them.
         let mut tails: Vec<VariantContext> = Vec::new();
-        let variant_start = vc.start;
-        let variant_end = vc.stop;
-        let mut index = 0;
-        while index < self.buffer.len() {
-            let block_start = self.buffer[index].start;
-            // The first block wholly after the record ends the walk. The Java returns from inside
-            // its for-each here; a reference record is added WITHOUT raising `bufferEnd`, which
-            // only the path after the loop does.
-            if block_start > variant_end {
-                if !hom_ref {
-                    self.submit_to_combiner(vc.clone())?;
-                    self.vcf_output_end = self.vcf_output_end.max(variant_end);
-                } else {
-                    self.buffer.push(new_block);
+        // Whether a block wholly after the record ended the walk.
+        let mut ended = false;
+        if !hom_ref || variant_start <= self.reach {
+            let mut blocks = std::mem::take(&mut self.buffer).into_iter();
+            let mut kept = Vec::new();
+            for mut block in blocks.by_ref() {
+                let block_start = block.start;
+                if block_start > variant_end {
+                    kept.push(block);
+                    ended = true;
+                    break;
                 }
-                self.remove_completed(&completed);
-                self.buffer.extend(tails);
-                self.sort_buffer();
-                return Ok(());
+                // "then trim out overlap".
+                let mut block_end = block.stop;
+                let mut covered = false;
+                if block_end >= variant_start {
+                    let span = (variant_start, variant_end);
+                    (block_end, covered) = trim_block(&mut block, span, &mut tails, reference)?;
+                }
+                // "only flush ref blocks if we're outputting a variant"
+                if block_start < variant_start && !hom_ref {
+                    self.submit_to_combiner(block)?;
+                    self.vcf_output_end = block_end;
+                } else if !covered {
+                    kept.push(block);
+                }
             }
-            // "then trim out overlap".
-            let mut block_end = self.buffer[index].stop;
-            if block_end >= variant_start {
-                block_end = self.trim_block(&vc, index, &mut completed, &mut tails, reference)?;
-            }
-            // "only flush ref blocks if we're outputting a variant"
-            if block_start < variant_start && !hom_ref {
-                let block = self.buffer[index].clone();
-                self.submit_to_combiner(block)?;
-                self.vcf_output_end = block_end;
-                completed.push(index);
-            }
-            index += 1;
+            kept.extend(blocks);
+            self.buffer = kept;
         }
-        self.remove_completed(&completed);
         if hom_ref {
-            // `ReblockGVCF.isHomRefBlock(vc)`: one ALT and it is `<NON_REF>`.
-            let is_block = vc.alleles.len() == 2 && is_non_ref(&vc.alleles[1]);
-            if is_block && new_block.start < self.vcf_output_end {
-                return Err(EngineError::Runtime {
-                    class: "java.lang.IllegalStateException".to_string(),
-                    message: format!(
-                        "Reference positions added to buffer should not overlap positions already \
-                         output to VCF. {} overlaps position {}:{} already emitted.",
-                        vc.start,
-                        self.current_contig.clone().unwrap_or_default(),
-                        self.vcf_output_end
-                    ),
-                });
+            // The Java returns from inside its for-each when a block ended the walk: the record
+            // is added WITHOUT raising `bufferEnd`, which only the path after the loop does.
+            if !ended {
+                // `ReblockGVCF.isHomRefBlock(vc)`: one ALT and it is `<NON_REF>`.
+                let is_block = vc.alleles.len() == 2 && is_non_ref(&vc.alleles[1]);
+                if is_block && vc.start < self.vcf_output_end {
+                    return Err(EngineError::Runtime {
+                        class: "java.lang.IllegalStateException".to_string(),
+                        message: format!(
+                            "Reference positions added to buffer should not overlap positions \
+                             already output to VCF. {variant_start} overlaps position {}:{} \
+                             already emitted.",
+                            self.current_contig.clone().unwrap_or_default(),
+                            self.vcf_output_end
+                        ),
+                    });
+                }
+                self.buffer_end = self.buffer_end.max(vc.stop);
             }
-            self.buffer_end = self.buffer_end.max(new_block.stop);
-            self.buffer.push(new_block);
-        } else if self.buffer_end >= vc.stop || self.buffer.is_empty() {
-            // The Java's `else if` has no `else`: a variant meeting neither test is not handed
-            // over on this path.
-            self.submit_to_combiner(vc.clone())?;
-            self.vcf_output_end = self.vcf_output_end.max(vc.stop);
+            self.reach = self.reach.max(vc.stop);
+            self.buffer.push(vc);
+        } else if ended || self.buffer_end >= variant_end || self.buffer.is_empty() {
+            // The Java's `else if` has no `else`: a variant meeting none of the tests is not
+            // handed over on this path.
+            self.submit_to_combiner(vc)?;
+            self.vcf_output_end = self.vcf_output_end.max(variant_end);
         }
-        self.buffer.extend(tails);
+        for tail in tails {
+            self.reach = self.reach.max(tail.stop);
+            self.buffer.push(tail);
+        }
         self.sort_buffer();
         Ok(())
-    }
-
-    /// `homRefBlockBuffer.removeAll(completedBlocks)`, by position in the buffer.
-    ///
-    /// `retain` keeps the elements its closure answers `true` for, in order; the closure counts
-    /// the positions itself.
-    fn remove_completed(&mut self, completed: &[usize]) {
-        let mut index = 0;
-        self.buffer.retain(|_| {
-            let keep = !completed.contains(&index);
-            index += 1;
-            keep
-        });
-    }
-
-    /// `trimBlockToVariant`: remove the overlap between the buffered block at `index` and the
-    /// record `vc`, returning the block's new end.
-    ///
-    /// Three shapes:
-    ///
-    /// - the block starts before the record and ends after it: SPLIT. A copy moved to start the
-    ///   base after the record (with the reference base there) goes to `tails`, and the block
-    ///   itself is cut to end the base before the record;
-    /// - the block starts before the record: RIGHT TRIM, to end the base before it;
-    /// - otherwise: dropped when the record covers it, else LEFT TRIM, moved to start the base
-    ///   after the record.
-    ///
-    /// The right trim sets `END` and the stop together, as `builder.attribute(END_KEY, ..)` and
-    /// `builder.stop(..)` do, so the written `END` follows.
-    fn trim_block(
-        &mut self,
-        vc: &VariantContext,
-        index: usize,
-        completed: &mut Vec<usize>,
-        tails: &mut Vec<VariantContext>,
-        reference: &mut dyn ReferenceBase,
-    ) -> Result<i64, EngineError> {
-        let block_start = self.buffer[index].start;
-        let variant_end = vc.stop;
-        let mut block_end = self.buffer[index].stop;
-        let variant_start = vc.start;
-        if block_end > variant_end && block_start < variant_start {
-            let mut tail = self.buffer[index].clone();
-            move_start(&mut tail, variant_end + 1, reference);
-            tails.push(tail);
-            let builder = &mut self.buffer[index];
-            builder.stop = variant_start - 1;
-            put_attribute(builder, "END", Value::Int(variant_start - 1));
-            block_end = variant_start - 1;
-        }
-        if block_start < variant_start {
-            let builder = &mut self.buffer[index];
-            put_attribute(builder, "END", Value::Int(variant_start - 1));
-            builder.stop = variant_start - 1;
-        } else if vc.contig == self.buffer[index].contig
-            && vc.start <= block_start
-            && block_end <= vc.stop
-        {
-            // `variantContextToOutput.contains(new SimpleInterval(currentContig, blockStart,
-            // blockEnd))`: a buffered block is always on the current contig.
-            // "if block is entirely overlapped by VC to output, then remove it from the buffer"
-            completed.push(index);
-        } else {
-            if block_end < variant_end + 1 {
-                return Err(should_never_reach_here(format!(
-                    "ref block end overlaps variant end; current builder: {} to {}",
-                    self.buffer[index].start, self.buffer[index].stop
-                )));
-            }
-            move_start(&mut self.buffer[index], variant_end + 1, reference);
-        }
-        let builder = &self.buffer[index];
-        if builder.start > builder.stop {
-            return Err(should_never_reach_here(format!(
-                "builder start follows stop; current builder: {} to {}",
-                builder.start, builder.stop
-            )));
-        }
-        Ok(block_end)
     }
 
     /// `flushRefBlockBuffer`: every buffered block to the combiner, in order.
@@ -1302,6 +1225,7 @@ impl ReblockingWriter {
             self.vcf_output_end = stop;
         }
         self.buffer_end = 0;
+        self.reach = 0;
         Ok(())
     }
 
@@ -1314,6 +1238,55 @@ impl ReblockingWriter {
         self.written.extend(drained);
         Ok(())
     }
+}
+
+/// `trimBlockToVariant`: remove the overlap between a buffered block and the record over `span`,
+/// returning the block's new end and whether the record covers the whole block, which is then
+/// dropped.
+///
+/// Three shapes:
+///
+/// - the block starts before the record and ends after it: SPLIT. A copy moved to start the
+///   base after the record (with the reference base there) goes to `tails`, and the block
+///   itself is cut to end the base before the record;
+/// - the block starts before the record: RIGHT TRIM, to end the base before it;
+/// - otherwise: dropped when the record covers it, else LEFT TRIM, moved to start the base
+///   after the record. A buffered block is always on the record's contig.
+///
+/// The right trim sets `END` and the stop together, as `builder.attribute(END_KEY, ..)` and
+/// `builder.stop(..)` do, so the written `END` follows, but answers the end the block had: the
+/// Java updates `blockEnd` only when it splits.
+fn trim_block(
+    builder: &mut VariantContext,
+    (variant_start, variant_end): (i64, i64),
+    tails: &mut Vec<VariantContext>,
+    reference: &mut dyn ReferenceBase,
+) -> Result<(i64, bool), EngineError> {
+    let block_start = builder.start;
+    let mut block_end = builder.stop;
+    let mut covered = false;
+    if block_start < variant_start {
+        if block_end > variant_end {
+            let mut tail = builder.clone();
+            move_start(&mut tail, variant_end + 1, reference);
+            tails.push(tail);
+            block_end = variant_start - 1;
+        }
+        put_attribute(builder, "END", Value::Int(variant_start - 1));
+        builder.stop = variant_start - 1;
+    } else if block_end <= variant_end {
+        // "if block is entirely overlapped by VC to output, then remove it from the buffer"
+        covered = true;
+    } else {
+        move_start(builder, variant_end + 1, reference);
+    }
+    if builder.start > builder.stop {
+        return Err(should_never_reach_here(format!(
+            "builder start follows stop; current builder: {} to {}",
+            builder.start, builder.stop
+        )));
+    }
+    Ok((block_end, covered))
 }
 
 #[cfg(test)]
