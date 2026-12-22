@@ -10943,11 +10943,11 @@ where
 
     let mut order = validate::OrderCheck::new();
     let mut covered: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
-    // The overlap watch, which is `--fail-gvcf-on-overlap`'s whole input. `previous` is the
-    // MERGED interval rather than the record's own, because that is what the reference compares
-    // against, and `overlapping` is overwritten on every hit: the message calls it the first
+    // The overlap watch, which is `--fail-gvcf-on-overlap`'s whole input. What a record is compared
+    // against is the MERGED interval before it, the last one covered, rather than the previous
+    // record's own; and `overlapping` is overwritten on every hit: the message calls it the first
     // overlapping interval and the assignment makes it the last.
-    let mut previous: Option<(gatk_engine::interval::SimpleInterval, bool)> = None;
+    let mut previous_is_reference = false;
     let mut overlapping: Option<gatk_engine::interval::SimpleInterval> = None;
     for vc in records {
         let vc = vc?;
@@ -10979,43 +10979,30 @@ where
             // is an overlap worth reporting.
             let this_is_reference =
                 record.alternates.len() == 1 && record.alternates[0] == "<NON_REF>";
-            if let Some(interval) = gatk_engine::interval::SimpleInterval::new(
-                &vc.contig,
-                vc.start as i32,
-                vc.stop as i32,
-            ) {
-                let overlaps = |margin: i32| -> bool {
-                    match &previous {
-                        Some((before, _)) => {
-                            before.contig == interval.contig
-                                && before.start <= interval.end + margin
-                                && interval.start <= before.end + margin
-                        }
-                        None => false,
-                    }
-                };
-                if overlaps(0)
-                    && (previous.as_ref().is_some_and(|(_, was)| *was) || this_is_reference)
-                {
-                    overlapping = Some(interval.clone());
-                }
-                let merged = if overlaps(1) {
-                    let (before, _) = previous.as_ref().expect("a previous interval to overlap");
-                    gatk_engine::interval::SimpleInterval::new(
-                        &interval.contig,
-                        before.start,
-                        before.end.max(interval.end),
-                    )
-                    .unwrap_or_else(|| interval.clone())
-                } else {
-                    interval.clone()
+            let (start, end) = (vc.start as i32, vc.stop as i32);
+            if gatk_engine::interval::SimpleInterval::is_valid(start, end) {
+                let interval = || gatk_engine::interval::SimpleInterval {
+                    contig: vc.contig.clone(),
+                    start,
+                    end,
                 };
                 match covered.last_mut() {
-                    // It covers the interval it was merged with, which is the last.
-                    Some(last) if overlaps(1) => *last = merged.clone(),
-                    _ => covered.push(merged.clone()),
+                    Some(last)
+                        if last.contig == vc.contig
+                            && last.start <= end + 1
+                            && start <= last.end + 1 =>
+                    {
+                        if last.start <= end
+                            && start <= last.end
+                            && (previous_is_reference || this_is_reference)
+                        {
+                            overlapping = Some(interval());
+                        }
+                        last.end = last.end.max(end);
+                    }
+                    _ => covered.push(interval()),
                 }
-                previous = Some((merged, this_is_reference));
+                previous_is_reference = this_is_reference;
             }
         }
 
@@ -11041,7 +11028,7 @@ where
                         }
                         other => Thrown::user(format!("{other:?}")),
                     })?;
-                Some(String::from_utf8_lossy(&bases).into_owned())
+                Some(bases)
             }
             None => None,
         };
@@ -11053,6 +11040,7 @@ where
                 rs_ids.extend(site.id.split(';').map(str::to_string));
             }
         }
+        let observed = observed.as_deref().map(String::from_utf8_lossy);
         let check = |record| {
             let observed = observed.as_deref();
             validate::validate_record(record, input, &types, observed, &rs_ids, &arguments)
