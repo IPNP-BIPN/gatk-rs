@@ -13407,6 +13407,8 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
         message: Some(message),
     })?;
     let mut features: Vec<gee::GroupingFeature> = Vec::new();
+    // The features at each place, among which an equal one is looked for.
+    let mut placed: std::collections::HashMap<(String, i32, i32), Vec<usize>> = Default::default();
     for interval in &all_intervals {
         for (index, feature) in gff.iter().enumerate() {
             let base = &feature.base;
@@ -13442,18 +13444,25 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
                     shrunk.end
                 )));
             }
-            match features.iter_mut().find(|known| known.base == shrunk) {
+            let here = placed
+                .entry((shrunk.contig.clone(), shrunk.start, shrunk.end))
+                .or_default();
+            match here.iter().find(|known| features[**known].base == shrunk) {
                 Some(known) => {
+                    let known = &mut features[*known];
                     for interval in overlaps {
                         if !known.overlaps.contains(&interval) {
                             known.overlaps.push(interval);
                         }
                     }
                 }
-                None => features.push(gee::GroupingFeature {
-                    base: shrunk,
-                    overlaps,
-                }),
+                None => {
+                    here.push(features.len());
+                    features.push(gee::GroupingFeature {
+                        base: shrunk,
+                        overlaps,
+                    });
+                }
             }
         }
     }
@@ -13480,8 +13489,6 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
             }
         }
     };
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &keep)
-        .map_err(reads_traversal_error)?;
     let name_of = |index: i32| -> Option<String> {
         header.sequences.get(index as usize).map(|s| s.name.clone())
     };
@@ -13502,47 +13509,49 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
                 })
                 .collect()
         };
-    let reads: Vec<gee::Read> = records
-        .iter()
-        .map(|read| {
-            let contig = name_of(read.reference_index).unwrap_or_default();
-            let mate_contig = name_of(read.mate_reference_index);
-            let mate_blocks = match read.tags.get(htsjdk_bam::tag::Tag::new(b"MC")) {
-                Some(htsjdk_bam::tag::TagValue::Str(text)) => {
-                    htsjdk_bam::text_parse::parse_cigar(text).ok().map(|cigar| {
-                        blocks_of(
-                            &cigar,
-                            read.mate_alignment_start,
-                            mate_contig.as_deref().unwrap_or(""),
-                        )
-                    })
-                }
-                _ => None,
-            };
-            gee::Read {
-                name: read.read_name.clone(),
-                contig: contig.clone(),
-                start: read.alignment_start,
-                blocks: blocks_of(&read.cigar, read.alignment_start, &contig),
-                end: read.alignment_end(),
-                reverse: read.flags & 0x10 != 0,
-                paired: read.flags & 0x1 != 0,
-                proper_pair: read.flags & 0x2 != 0,
-                first_of_pair: read.flags & 0x1 != 0 && read.flags & 0x40 != 0,
-                mate_unmapped: read.flags & 0x8 != 0,
-                mate_contig,
-                mate_start: (read.mate_alignment_start > 0).then_some(read.mate_alignment_start),
-                mate_blocks,
-                mate_reverse: read.flags & 0x20 != 0,
-                mate_quality: int_tag(read, b"MQ"),
-                mapping_quality: i32::from(read.mapping_quality),
-                hits: int_tag(read, b"NH"),
-                fragment_length: read.inferred_insert_size,
+    let refused = |error: gee::CountError| Thrown::non_user(error.java_class(), error.message());
+    let mut counter = gee::Counter::new(&features, &settings).map_err(refused)?;
+    for read in gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &keep)
+        .map_err(reads_traversal_error)?
+    {
+        let read = &read.map_err(reads_traversal_error)?;
+        let contig = name_of(read.reference_index).unwrap_or_default();
+        let mate_contig = name_of(read.mate_reference_index);
+        let mate_blocks = match read.tags.get(htsjdk_bam::tag::Tag::new(b"MC")) {
+            Some(htsjdk_bam::tag::TagValue::Str(text)) => {
+                htsjdk_bam::text_parse::parse_cigar(text).ok().map(|cigar| {
+                    blocks_of(
+                        &cigar,
+                        read.mate_alignment_start,
+                        mate_contig.as_deref().unwrap_or(""),
+                    )
+                })
             }
-        })
-        .collect();
-    let coverages = gee::count(&features, &reads, &settings)
-        .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+            _ => None,
+        };
+        let read = gee::Read {
+            name: read.read_name.clone(),
+            contig: contig.clone(),
+            start: read.alignment_start,
+            blocks: blocks_of(&read.cigar, read.alignment_start, &contig),
+            end: read.alignment_end(),
+            reverse: read.flags & 0x10 != 0,
+            paired: read.flags & 0x1 != 0,
+            proper_pair: read.flags & 0x2 != 0,
+            first_of_pair: read.flags & 0x1 != 0 && read.flags & 0x40 != 0,
+            mate_unmapped: read.flags & 0x8 != 0,
+            mate_contig,
+            mate_start: (read.mate_alignment_start > 0).then_some(read.mate_alignment_start),
+            mate_blocks,
+            mate_reverse: read.flags & 0x20 != 0,
+            mate_quality: int_tag(read, b"MQ"),
+            mapping_quality: i32::from(read.mapping_quality),
+            hits: int_tag(read, b"NH"),
+            fragment_length: read.inferred_insert_size,
+        };
+        counter.add(&read).map_err(refused)?;
+    }
+    let coverages = counter.finish();
     let inputs = arguments(parser, "input");
     let text = gee::write_counts(
         &features,

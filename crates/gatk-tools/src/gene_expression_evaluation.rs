@@ -61,7 +61,7 @@
 
 use gatk_engine::base_recalibration_engine::round_to_n_decimal_places;
 use gatk_engine::tsv_table::{java_double_to_string, quote_if_needed};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// `htsjdk.tribble.annotation.Strand`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -390,25 +390,26 @@ pub fn alignment_intervals(
 ///
 /// The weights come back in feature order rather than in the order the reference's `HashSet`
 /// happens to give them, which is safe because every consumer of this map is keyed by feature.
-pub fn overlap_weights(
+/// `candidates` are the features that may overlap, in order.
+fn overlap_weights(
     method: MultiOverlapMethod,
     alignment_intervals: &[Interval],
     features: &[GroupingFeature],
+    candidates: &[usize],
 ) -> Vec<(usize, f64)> {
     match method {
         MultiOverlapMethod::Equal => {
-            let overlapping: Vec<usize> = features
+            let overlapping: Vec<usize> = candidates
                 .iter()
-                .enumerate()
-                .filter(|(_, feature)| {
+                .copied()
+                .filter(|index| {
                     alignment_intervals.iter().any(|interval| {
-                        feature
+                        features[*index]
                             .overlaps
                             .iter()
                             .any(|overlap| overlap.overlaps(interval))
                     })
                 })
-                .map(|(index, _)| index)
                 .collect();
             let count = overlapping.len();
             overlapping
@@ -426,8 +427,8 @@ pub fn overlap_weights(
             for alignment in &merged {
                 let mut all_overlapping: Vec<Interval> = Vec::new();
                 let mut per_feature: Vec<(usize, Vec<Interval>)> = Vec::new();
-                for (index, feature) in features.iter().enumerate() {
-                    let hits: Vec<Interval> = feature
+                for &index in candidates {
+                    let hits: Vec<Interval> = features[index]
                         .overlaps
                         .iter()
                         .filter(|overlap| overlap.overlaps(alignment))
@@ -524,48 +525,122 @@ impl Settings {
     }
 }
 
-/// `apply` over every read, then the counts in feature declaration order.
+/// The tool's traversal: `apply` a read at a time, then the counts in feature declaration order.
+pub struct Counter<'a> {
+    features: &'a [GroupingFeature],
+    settings: &'a Settings,
+    coverages: Vec<Coverage>,
+    /// Every interval a feature counts, by contig and start: start, end, the furthest end up to
+    /// here, and the feature.
+    index: HashMap<&'a str, Vec<(i32, i32, i32, usize)>>,
+}
+
+impl<'a> Counter<'a> {
+    /// The label is read once per feature when the feature is registered, and a missing one is a
+    /// refusal before any read is seen.
+    pub fn new(
+        features: &'a [GroupingFeature],
+        settings: &'a Settings,
+    ) -> Result<Self, CountError> {
+        let mut index: HashMap<&str, Vec<(i32, i32, i32, usize)>> = HashMap::new();
+        for (number, feature) in features.iter().enumerate() {
+            if settings.feature_label.value(&feature.base).is_none() {
+                return Err(CountError::NoLabel {
+                    key: format!("{:?}", settings.feature_label).to_uppercase(),
+                    contig: feature.base.contig.clone(),
+                    start: feature.base.start,
+                    end: feature.base.end,
+                });
+            }
+            for interval in &feature.overlaps {
+                index.entry(&interval.contig).or_default().push((
+                    interval.start,
+                    interval.end,
+                    0,
+                    number,
+                ));
+            }
+        }
+        for intervals in index.values_mut() {
+            intervals.sort_unstable();
+            let mut furthest = i32::MIN;
+            for (_, end, reach, _) in intervals {
+                furthest = furthest.max(*end);
+                *reach = furthest;
+            }
+        }
+        Ok(Counter {
+            features,
+            settings,
+            coverages: vec![Coverage::default(); features.len()],
+            index,
+        })
+    }
+
+    /// The features with an interval that meets one of these, in order.
+    fn candidates(&self, alignment_intervals: &[Interval]) -> Vec<usize> {
+        let mut found = Vec::new();
+        for interval in alignment_intervals {
+            let Some(held) = self.index.get(interval.contig.as_str()) else {
+                continue;
+            };
+            let first = held.partition_point(|(_, _, reach, _)| *reach < interval.start);
+            found.extend(
+                held[first..]
+                    .iter()
+                    .take_while(|(start, ..)| *start <= interval.end)
+                    .filter(|(_, end, ..)| *end >= interval.start)
+                    .map(|(.., feature)| *feature),
+            );
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// `apply`.
+    pub fn add(&mut self, read: &Read) -> Result<(), CountError> {
+        let settings = self.settings;
+        let minimum = settings.effective_minimum_mapping_quality();
+        if settings.filter_mapping_quality && read.mapping_quality < minimum {
+            return Ok(());
+        }
+        if !(read.first_of_pair || !in_good_pair(read, minimum, settings.read_strands)?) {
+            return Ok(());
+        }
+        let intervals =
+            alignment_intervals(read, settings.unspliced, minimum, settings.read_strands)?;
+        let candidates = self.candidates(&intervals);
+        let method = settings.multi_overlap_method;
+        let initial = overlap_weights(method, &intervals, self.features, &candidates);
+        let hits = read.hits.unwrap_or(1);
+        for (index, weight) in multi_map_weights(settings.multi_map_method, hits, initial) {
+            let feature = &self.features[index].base;
+            if settings.read_strands.is_sense(read, feature) {
+                self.coverages[index].sense += weight;
+            } else {
+                self.coverages[index].antisense += weight;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Vec<Coverage> {
+        self.coverages
+    }
+}
+
+/// [`Counter`] over reads already held.
 pub fn count(
     features: &[GroupingFeature],
     reads: &[Read],
     settings: &Settings,
 ) -> Result<Vec<Coverage>, CountError> {
-    // The label is read once per feature when the feature is registered, and a missing one is a
-    // refusal before any read is seen.
-    for feature in features {
-        if settings.feature_label.value(&feature.base).is_none() {
-            return Err(CountError::NoLabel {
-                key: format!("{:?}", settings.feature_label).to_uppercase(),
-                contig: feature.base.contig.clone(),
-                start: feature.base.start,
-                end: feature.base.end,
-            });
-        }
-    }
-
-    let minimum = settings.effective_minimum_mapping_quality();
-    let mut coverages = vec![Coverage::default(); features.len()];
+    let mut counter = Counter::new(features, settings)?;
     for read in reads {
-        if settings.filter_mapping_quality && read.mapping_quality < minimum {
-            continue;
-        }
-        if !(read.first_of_pair || !in_good_pair(read, minimum, settings.read_strands)?) {
-            continue;
-        }
-        let intervals =
-            alignment_intervals(read, settings.unspliced, minimum, settings.read_strands)?;
-        let initial = overlap_weights(settings.multi_overlap_method, &intervals, features);
-        let hits = read.hits.unwrap_or(1);
-        let final_weights = multi_map_weights(settings.multi_map_method, hits, initial);
-        for (index, weight) in final_weights {
-            if settings.read_strands.is_sense(read, &features[index].base) {
-                coverages[index].sense += weight;
-            } else {
-                coverages[index].antisense += weight;
-            }
-        }
+        counter.add(read)?;
     }
-    Ok(coverages)
+    Ok(counter.finish())
 }
 
 /// `FragmentCountWriter`, including the metadata comments `onTraversalSuccess` writes first.
