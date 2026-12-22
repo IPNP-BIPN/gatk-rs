@@ -606,22 +606,12 @@ impl Schema {
                 continue;
             }
             let two_dimensional = field.lengths.len() > 1;
-            if two_dimensional {
-                let declared = if is_info { info.get(&field.name) } else { None };
-                if !matches!(declared, Some((LineType::String, _))) {
-                    return Err(format!(
-                        "the multi-D field {} is not declared as an INFO String, which the native \
-                         conversion reads differently.",
-                        field.name
-                    ));
-                }
-                if is_format {
-                    return Err(format!(
-                        "the multi-D field {} is also a FORMAT field, which this port has not \
-                         measured.",
-                        field.name
-                    ));
-                }
+            if two_dimensional && is_format {
+                return Err(format!(
+                    "the multi-D field {} is also a FORMAT field, which this port has not \
+                     measured.",
+                    field.name
+                ));
             }
             let element_types: Vec<CellType> = field
                 .types
@@ -1614,7 +1604,12 @@ impl Schema {
                     .rev()
                     .find(|(key, _)| key == vcf_name)
                     .map(|(_, value)| value);
-                let encoded = encode_site(vcf_name, raw, *line_type, number, vc)?;
+                // The multi-D text is the record's own, whatever type its header line gives it.
+                let line_type = match multi_d {
+                    Some(_) => LineType::String,
+                    None => *line_type,
+                };
+                let encoded = encode_site(vcf_name, raw, line_type, number, vc)?;
                 match multi_d {
                     Some((types, element)) => match encoded {
                         Encoded::Text(text) => {
@@ -1622,7 +1617,7 @@ impl Schema {
                         }
                         _ => Ok(Vec::new()),
                     },
-                    None => cell_bytes(vcf_name, encoded, *line_type, number, attribute),
+                    None => cell_bytes(vcf_name, encoded, line_type, number, attribute),
                 }
             }
             Source::Format { vcf_name } => {

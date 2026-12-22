@@ -459,23 +459,6 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                     version: version.as_deref(),
                 })
                 .collect();
-            let contigs = |file: &htsjdk_vcf::reader::VcfFile| -> Vec<HeaderLine> {
-                file.header
-                    .lines
-                    .iter()
-                    .filter(|line| matches!(line, HeaderLine::Contig { .. }))
-                    .cloned()
-                    .collect()
-            };
-            if headers
-                .iter()
-                .any(|file| contigs(file) != contigs(&headers[0]))
-            {
-                return Err(limitation(
-                    "Inputs whose sequence dictionaries differ leave contigs out of vcfheader.vcf \
-                     in a way this port has not measured.",
-                ));
-            }
             merged = htsjdk_vcf::merge::smart_merge_headers(&sources, true)
                 .map_err(|error| Thrown::non_user(error.class(), error.message()))?
                 .0;
