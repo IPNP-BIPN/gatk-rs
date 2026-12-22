@@ -58,13 +58,15 @@ pub(crate) fn open_reads_at(
     })
 }
 
-/// [`open_reads`] for a tool that opens its reads with a bare `new ReadsPathDataSource(path)`,
-/// which is given no reference: a CRAM decodes until a slice needs one, and is refused there.
-pub(crate) fn open_reads_without_reference(
+/// [`open_reads`] for a tool that may give htsjdk no `reference`, a Picard one or one that opens its
+/// reads with a bare `new ReadsPathDataSource(path)`: a CRAM then decodes until a slice needs it, and
+/// is refused there.
+pub(crate) fn open_reads_against(
     path: &Path,
+    reference: Option<String>,
     stringency: ValidationStringency,
 ) -> Result<ReadsDataSource, Thrown> {
-    open(path, None, stringency, || Ok(None))
+    open(path, None, stringency, || Ok(reference))
 }
 
 fn open(
@@ -129,8 +131,8 @@ pub(crate) fn take_decode_refusal() -> Option<Thrown> {
 }
 
 /// The CRAM at `path` as a source, queried by `index` when there is one. Only its header and the
-/// index are read here, and each read is validated at `stringency` as it is decoded. `disq` reads the containers its index gives, which need none after them to
-/// end the file.
+/// index are read here, and each read is validated at `stringency` as it is decoded. `disq` reads
+/// the containers its index gives, which need none after them to end the file.
 pub(crate) fn cram_source(
     path: &Path,
     reference: Option<String>,
@@ -139,7 +141,7 @@ pub(crate) fn cram_source(
     disq: bool,
 ) -> Result<ReadsDataSource, Thrown> {
     let header = open_cram(path)?.header;
-    let validation = Validation::new(&header, stringency);
+    let validation = Validation::new(&header, stringency, true);
     let index = index.map(|index| cram_index(index, &header)).transpose()?;
     let indexed = index.is_some();
     let at = path.to_path_buf();
@@ -147,22 +149,20 @@ pub(crate) fn cram_source(
         path,
         header,
         indexed,
-        move |intervals, counted| {
+        validation,
+        move |intervals, counted, validation| {
             let query = index.as_ref().zip(intervals);
             let query = query.map(|(index, intervals)| Query::new(index, intervals));
             let needs_end = !(disq && index.is_some());
             let reference = reference.as_deref();
-            let validation = validation.clone();
             // What is wrong with a read is said with its name.
             let counted = counted && validation.is_none();
             let records = cram_records(&at, reference, query, needs_end, counted);
-            // `CRAMIterator` numbers them from none, which it does not print.
-            let records = records.zip(0..).map(move |(record, number)| {
+            let records = records.zip(1..).map(move |(record, number)| {
                 let record = record?;
                 if let Some(validation) = &validation {
-                    validation
-                        .process(&record, number, &validation.errors(&record, false))
-                        .map_err(|refusal| Thrown::non_user(SAM_FORMAT, refusal))?;
+                    let checked = validation.check(&record, number);
+                    checked.map_err(|refusal| Thrown::non_user(SAM_FORMAT, refusal))?;
                 }
                 Ok(record)
             });
@@ -198,7 +198,8 @@ pub(crate) fn sam_source(
         path,
         text.header,
         false,
-        move |_, counted| {
+        None,
+        move |_, counted, _| {
             let text = SamText::open(&at, stringency)?;
             let text = SamText {
                 counted,
@@ -211,14 +212,21 @@ pub(crate) fn sam_source(
 }
 
 /// The file at `path` as a source: decoded where it is traversed, and transcoded to a scratch BAM
-/// when it is asked for more than one traversal of its intervals.
-fn decoded_source<I>(
+/// when it is asked for more than one traversal of its intervals. `records` is asked for the reads
+/// that the intervals need, whether they are only counted, and for them to be validated, which
+/// those of a scratch BAM are as a traversal reaches them.
+fn decoded_source<I, F>(
     path: &Path,
     header: SamHeader,
     indexed: bool,
-    records: impl Fn(Option<&[QueryInterval]>, bool) -> Result<I, Thrown> + Send + Sync + 'static,
+    validation: Option<std::sync::Arc<Validation>>,
+    records: F,
 ) -> ReadsDataSource
 where
+    F: Fn(Option<&[QueryInterval]>, bool, Option<std::sync::Arc<Validation>>) -> Result<I, Thrown>
+        + Send
+        + Sync
+        + 'static,
     I: Iterator<Item = Result<htsjdk_bam::record::BamRecord, Thrown>> + 'static,
 {
     let refusal = Refusal::default();
@@ -230,9 +238,10 @@ where
     };
     let records = std::sync::Arc::new(records);
     let (decoded, decode_refused) = (records.clone(), refused.clone());
+    let each = validation.clone();
     let decode = move |intervals: Option<&[QueryInterval]>, counted| {
         let refused = decode_refused.clone();
-        let records = decoded(intervals, counted).map_err(&refused)?;
+        let records = decoded(intervals, counted, each.clone()).map_err(&refused)?;
         Ok(
             Box::new(records.map(move |record| record.map_err(&refused)))
                 as gatk_engine::reads::DecodedRecords,
@@ -241,7 +250,7 @@ where
     let own_header = header.clone();
     let transcode = move || {
         let mut refusal = None;
-        let records = records(None, false)
+        let records = records(None, false, None)
             .map_err(&refused)?
             .map_while(|record| record.map_err(|error| refusal = Some(error)).ok());
         let (scratch, bai) = write_scratch(&own_header, records, indexed).map_err(&refused)?;
@@ -255,6 +264,7 @@ where
         Ok(source)
     };
     ReadsDataSource::decoded(path, header, indexed, Box::new(decode), Box::new(transcode))
+        .validated_by(validation)
 }
 
 /// Whether `path` is SAM text, which `SamReaderFactory.open` takes any file for that is no BAM and
@@ -879,7 +889,7 @@ impl SamText {
         Ok(SamText {
             reader,
             file: (!compressed).then(|| path.display().to_string()),
-            validation: Validation::new(&header, stringency),
+            validation: Validation::new(&header, stringency, false),
             header,
             contigs,
             stringency,

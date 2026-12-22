@@ -10,7 +10,7 @@ use gatk_tools::set_nm_md_and_uq_tags::{check_sort_order, fix_record, Arguments}
 
 use super::gather_bam_files::{read_reads, write_reads};
 use super::{assert_readable, assert_writable, thrown};
-use crate::runners::{argument, flag};
+use crate::runners::{argument, flag, reads_traversal_error};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
     let input = argument(parser, "INPUT").unwrap_or_default();
@@ -18,8 +18,8 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let reference = argument(parser, "REFERENCE_SEQUENCE").unwrap_or_default();
     assert_readable(&input)?;
     assert_writable(&output)?;
-    let (header, mut records) = read_reads(parser, &input)?;
-    check_sort_order(header.attributes.get("SO"))
+    let source = read_reads(parser, &input)?;
+    check_sort_order(source.header().attributes.get("SO"))
         .map_err(|error| thrown(error.java_class(), error.message()))?;
 
     let contigs = htsjdk_bam::fasta::read_fasta_file(&reference).map_err(|error| {
@@ -32,9 +32,10 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         is_bisulfite_sequence: flag(parser, "IS_BISULFITE_SEQUENCE"),
         set_only_uq: flag(parser, "SET_ONLY_UQ"),
     };
-    for record in &mut records {
+    let records = source.records_all().map_err(reads_traversal_error)?;
+    write_reads(parser, &output, source.header(), records, |record| {
         if record.flags & 0x4 != 0 {
-            continue;
+            return Ok(());
         }
         // `ReferenceSequenceFileWalker.get(index)`, which walks the FASTA by position.
         let bases = usize::try_from(record.reference_index)
@@ -48,14 +49,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 )
             })?;
         fix_record(record, bases, &arguments);
-    }
-    write_reads(
-        parser,
-        &output,
-        &header,
-        &records,
-        flag(parser, "CREATE_INDEX"),
-        flag(parser, "CREATE_MD5_FILE"),
-    )?;
+        Ok(())
+    })?;
     Ok(0)
 }

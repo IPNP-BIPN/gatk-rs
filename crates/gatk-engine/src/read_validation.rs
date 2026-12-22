@@ -33,18 +33,24 @@ fn invalid(kind: &'static str, message: impl Into<String>) -> Invalid {
 /// How the reads of one file are validated, at a stringency other than SILENT.
 pub struct Validation {
     strict: bool,
+    of_cram: bool,
     /// The name and the length of each.
     sequences: Vec<(String, i32)>,
     read_groups: HashSet<String>,
 }
 
 impl Validation {
-    /// `None` at SILENT. `header` is the file's own.
-    pub fn new(header: &SamHeader, stringency: ValidationStringency) -> Option<Arc<Self>> {
+    /// `None` at SILENT. `header` is the file's own, and `of_cram` whether it is a CRAM.
+    pub fn new(
+        header: &SamHeader,
+        stringency: ValidationStringency,
+        of_cram: bool,
+    ) -> Option<Arc<Self>> {
         (stringency != ValidationStringency::Silent).then(|| {
             let sequences = header.sequences.iter();
             Arc::new(Validation {
                 strict: stringency == ValidationStringency::Strict,
+                of_cram,
                 sequences: sequences.map(|it| (it.name.clone(), it.length)).collect(),
                 read_groups: header.read_groups.iter().map(|it| it.id.clone()).collect(),
             })
@@ -82,9 +88,13 @@ impl Validation {
         Ok(())
     }
 
-    /// What `BAMFileIterator.advance` does of `read`, the `number`th it reads: the message of what
-    /// STRICT throws.
+    /// What `BAMFileIterator.advance` or `CRAMIterator.next` does of `read`, the `number`th it
+    /// reads: the message of what STRICT throws. The latter numbers them from 0, which is not
+    /// printed, and has made their CIGARs itself, which are then not validated alone.
     pub fn check(&self, read: &BamRecord, number: u64) -> Result<(), String> {
+        if self.of_cram {
+            return self.process(read, number - 1, &self.errors(read, false));
+        }
         self.process(read, number, &self.errors(read, true))?;
         if !read.read_bases.is_empty() {
             crate::reads::ask_for_cigar(read);

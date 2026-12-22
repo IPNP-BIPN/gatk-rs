@@ -163,7 +163,7 @@ pub fn build(file: impl Read, stringency: ValidationStringency) -> Result<Vec<u8
     if header.text.attributes.get("SO") != Some("coordinate") {
         return Err(IndexError::NotCoordinateSorted);
     }
-    let validation = Validation::new(&header.text, stringency);
+    let validation = Validation::new(&header.text, stringency, false);
     index_reads(&mut reader, header.binary_sequences, validation.as_deref())
 }
 

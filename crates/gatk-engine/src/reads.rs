@@ -1060,9 +1060,15 @@ impl ReadsDataSource {
 
     /// The source of a BAM, whose records are validated at `stringency` as they are read. To be asked
     /// while the header is still the file's own.
-    pub fn validating(mut self, stringency: ValidationStringency) -> Self {
-        self.validation = Validation::new(&self.header, stringency);
-        self
+    pub fn validating(self, stringency: ValidationStringency) -> Self {
+        let validation = Validation::new(&self.header, stringency, false);
+        self.validated_by(validation)
+    }
+
+    /// The source of a CRAM, of whose reads `validation` is asked once they are transcoded: its own
+    /// decode validates those it gives.
+    pub fn validated_by(self, validation: Option<Arc<Validation>>) -> Self {
+        ReadsDataSource { validation, ..self }
     }
 
     /// The reads are for a caller that asks for the CIGAR of none.

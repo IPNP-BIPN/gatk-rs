@@ -16742,7 +16742,7 @@ fn write_bam(
 }
 
 /// Why a read-at-a-time rewrite stopped, in the words of the tool it is for.
-fn rewrite_failure<E>(
+pub(crate) fn rewrite_failure<E>(
     output: &str,
     error: gatk_tools::sam_output::RewriteError<E>,
     traversal: impl FnOnce(gatk_engine::reads::ReadsError) -> Thrown,
@@ -17770,8 +17770,9 @@ pub fn transfer_read_tags(parser: &Parser) -> Outcome {
     })?;
     let read_tags = arguments(parser, "read-tags");
     // `new ReadsPathDataSource(unmappedSamFile.toPath())`: no reference reaches it.
-    let unmapped = reads_input::open_reads_without_reference(
+    let unmapped = reads_input::open_reads_against(
         std::path::Path::new(&unmapped_path),
+        None,
         ValidationStringency::Silent,
     )?;
 
@@ -18330,12 +18331,8 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
     }
     let open = |path: &str| {
         let path = std::path::Path::new(path);
-        // Picard's `REFERENCE_SEQUENCE`, which a CRAM that needs none does without.
-        if argument(parser, "reference").is_some() {
-            reads_input::open_reads(parser, path, None)
-        } else {
-            reads_input::open_reads_without_reference(path, reads_input::stringency(parser))
-        }
+        let reference = argument(parser, "reference");
+        reads_input::open_reads_against(path, reference, reads_input::stringency(parser))
     };
     let (left, right) = (open(&first)?, open(&second)?);
     let failure = std::cell::RefCell::new(None);
