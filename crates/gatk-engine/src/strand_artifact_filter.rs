@@ -227,19 +227,60 @@ pub fn calculate_artifact_probabilities(
                 reverse_alt_count: reverse_alt,
             });
         } else {
-            steps.push(strand_artifact_probability(
+            steps.push(remembered_strand_artifact_probability(
                 strand_artifact_prior,
-                total_forward,
-                total_reverse,
-                forward_alt,
-                reverse_alt,
-                size,
+                [total_forward, total_reverse, forward_alt, reverse_alt, size],
                 alpha_strand,
                 beta_strand,
             )?);
         }
     }
     Ok(steps)
+}
+
+/// The E steps already computed under the current parameters, keyed by the counts and indel size.
+type EStepCache = std::cell::RefCell<([u64; 3], std::collections::HashMap<[i32; 5], EStep>)>;
+
+thread_local! {
+    static E_STEPS: EStepCache = Default::default();
+}
+
+/// [`strand_artifact_probability`], computed once per counts under one set of parameters: a filter
+/// pass asks it for every record and the accumulation asks again for the same record, and it is a
+/// pure function of its arguments, so a remembered step is the same doubles.
+fn remembered_strand_artifact_probability(
+    strand_artifact_prior: f64,
+    counts: [i32; 5],
+    alpha_strand: f64,
+    beta_strand: f64,
+) -> Result<EStep, StrandArtifactError> {
+    let parameters = [
+        strand_artifact_prior.to_bits(),
+        alpha_strand.to_bits(),
+        beta_strand.to_bits(),
+    ];
+    E_STEPS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != parameters {
+            *cache = (parameters, std::collections::HashMap::new());
+        }
+        if let Some(step) = cache.1.get(&counts) {
+            return Ok(*step);
+        }
+        let [forward, reverse, forward_alt, reverse_alt, size] = counts;
+        let step = strand_artifact_probability(
+            strand_artifact_prior,
+            forward,
+            reverse,
+            forward_alt,
+            reverse_alt,
+            size,
+            alpha_strand,
+            beta_strand,
+        )?;
+        cache.1.insert(counts, step);
+        Ok(step)
+    })
 }
 
 /// `ARTIFACT_PSEUDOCOUNT`.
