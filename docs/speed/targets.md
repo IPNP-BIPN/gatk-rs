@@ -2027,8 +2027,11 @@ recalibration itself (86%). `PathSeqFilterSpark`: DUST (60%). `BwaSpark`: bwa-me
 partition as one batch.
 
 **Java PR.** Branch `perf/dust-search-bound` of the GATK clone holds the last item, on top of
-`perf/pathseq-filter-transformers`; not sent. The reads kept as bytes are a matter of the port's
-memory layout and have no Java counterpart.
+`perf/pathseq-filter-transformers`; not sent. The reads kept as bytes and the search for the end of
+a tag are a matter of the port's memory layout and have no Java counterpart. Two failures of GATK
+met on the way have a branch each, not sent either: `fix/mark-duplicates-spark-128-libraries`
+(`MarkDuplicatesSpark` ends with an exception for 129 to 255 libraries) and
+`fix/spark-codec-long-cigar` (and for a read of more than 65,535 cigar operators).
 
 ## Not targets yet
 

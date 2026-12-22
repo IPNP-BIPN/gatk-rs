@@ -946,8 +946,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             options,
             &|_| true,
         )
-        // The piling up is a task's, so Spark reports the task, not a user error.
-        .map_err(|error| pathseq_task_failure(format!("{error:?}")))?;
+        .map_err(locus_task_failure)?;
         // Every locus queries the metadata inside `saveAsTextFile`'s job, so a source without an
         // index fails the job, which leaves the output directory it had made, empty.
         if !applied.is_empty() && super::pileup_metadata_unqueryable(&metadata).is_some() {
@@ -1002,6 +1001,18 @@ fn shards_of(
     })
 }
 
+/// A read that cannot be piled up (a leading deletion, once WellformedReadFilter is disabled) fails
+/// the task that piles it up, so Spark reports the task, not a user error. The rest is the
+/// driver's.
+fn locus_task_failure(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
+    match error {
+        gatk_tools::locus_walker::LocusWalkerError::States(error) => {
+            pathseq_task_failure(format!("States({error:?})"))
+        }
+        error => super::locus_traversal_error(error),
+    }
+}
+
 /// `SparkSharder`'s overlaps partitioning, which `--shuffle` does not go through: no read leaves
 /// `computePartitionReadExtents` nothing, so the first shard's partition index is -1 in whichever
 /// task `parallelize` gave that shard. This happens while the RDD is built, before the tool runs.
@@ -1011,7 +1022,8 @@ pub(super) fn no_reads_refusal(
     intervals: &[gatk_engine::interval::SimpleInterval],
     shard_size: i32,
 ) -> Result<(), Thrown> {
-    if records.is_empty() && !flag(parser, "shuffle") {
+    // `-L unmapped` alone leaves no shard, and so no task.
+    if records.is_empty() && !intervals.is_empty() && !flag(parser, "shuffle") {
         let master = scalar(parser, "spark-master").unwrap_or_else(|| "local[*]".to_string());
         let slices = master
             .strip_prefix("local[")
@@ -3440,9 +3452,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
                     options,
                     &|_| true,
                 )
-                // A malformed read (a leading deletion, once WellformedReadFilter is disabled)
-                // fails the task that piles it up, so Spark reports the task, not a user error.
-                .map_err(|error| pathseq_task_failure(format!("{error:?}")))?,
+                .map_err(locus_task_failure)?,
             );
         }
     }

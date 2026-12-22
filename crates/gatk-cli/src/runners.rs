@@ -3890,7 +3890,7 @@ pub fn preprocess_intervals(parser: &Parser) -> Outcome {
 /// `--max-depth-per-sample` above zero used to be refused here as the port's own limitation. It is
 /// not any more: the reservoir and leveling downsamplers are wired into the read-state managers, so
 /// the argument thins a pileup the way the reference thins it (#1102).
-fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
+pub(crate) fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
     match error {
         // `Utils.nonEmpty` in `IntervalOverlappingIterator`, which is not a `UserException`: the
         // handler prints the class. Only `-L unmapped` alone gives a walker an empty list.
@@ -3902,6 +3902,11 @@ fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> T
             "java.lang.IllegalArgumentException",
             "BUG: GenomeLoc in Alignment context is null",
         ),
+        gatk_tools::locus_walker::LocusWalkerError::NegativeMaxDepth(depth) => {
+            Thrown::command_line(format!(
+                "Argument max-depth-per-sample has a bad value: {depth}. should be a positive number"
+            ))
+        }
         // A read of a group the header does not declare, which `WellformedReadFilter` lets through.
         gatk_tools::locus_walker::LocusWalkerError::States(
             error @ gatk_engine::read_states::ReadStateError::UndeclaredSample(_),
@@ -16977,6 +16982,12 @@ pub(crate) fn recalibration_table(
     );
     let error = match table {
         Ok(table) => return Ok(Ok(table)),
+        // The context sizes are looked at before the traversal, on the driver.
+        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(error))
+            if error.java_class().contains(".CommandLineException") =>
+        {
+            return Err(Thrown::command_line(error.message()))
+        }
         Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(error)) => {
             return Ok(Err(error))
         }

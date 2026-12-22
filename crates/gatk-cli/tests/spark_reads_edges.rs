@@ -270,6 +270,37 @@ fn a_pileup_refuses_reads_it_cannot_place_as_a_task() {
     }
 }
 
+#[test]
+fn a_value_no_task_looks_at_is_refused_on_the_command_line() {
+    let sam = matching(9, "10M", 10, "RG:Z:g1");
+    let pileup = ["PileupSpark", "-I", "{in}", "-R", "{ref}", "-O", "{out}"];
+    for (case, args, extra, refusal) in [
+        (
+            "context",
+            &RECALIBRATE[..],
+            ["--mismatches-context-size", "14"],
+            "Argument mismatches_context_size has a bad value: context size cannot be bigger than \
+             13, but was 14",
+        ),
+        (
+            "no-context",
+            &RECALIBRATE[..],
+            ["--indels-context-size", "0"],
+            "Context size must be positive. Mismatches: 2 Indels: 0",
+        ),
+        (
+            "depth",
+            &pileup[..],
+            ["--max-depth-per-sample", "-1"],
+            "Argument max-depth-per-sample has a bad value: -1. should be a positive number",
+        ),
+    ] {
+        let (status, stderr, _) = run(case, &sam, &[args, &extra].concat());
+        assert_eq!(status, 1, "{case}: {stderr}");
+        assert!(stderr.contains(refusal), "{case}: {stderr}");
+    }
+}
+
 /// The writer of a single BAM asks for the references in order, for its index, and no more.
 #[test]
 fn a_bam_whose_references_go_back_is_not_indexed() {
@@ -285,4 +316,36 @@ fn a_bam_whose_references_go_back_is_not_indexed() {
     let positions = format!("{HEADER}{}{}", read("chr1", 1200), read("chr1", 1000));
     let (status, stderr, _) = run("positions", &positions, &args);
     assert_eq!(status, 0, "{stderr}");
+
+    let bam = std::env::temp_dir().join(format!("gatk-cli-reads-back-{}.bam", std::process::id()));
+    let bam = bam.to_string_lossy().to_string();
+    for (sam, expected) in [(&back, 3), (&positions, 0)] {
+        let (header, records) = htsjdk_bam::sam_file::read_sam(sam).expect("the SAM text");
+        let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header).expect("a writer");
+        for record in &records {
+            writer.write(record).expect("a record");
+        }
+        std::fs::write(&bam, writer.finish().expect("the BAM")).expect("the BAM file");
+        for args in [
+            &["BuildBamIndex", "-I", &bam, "-O", "{out}"][..],
+            &[
+                "CreateHadoopBamSplittingIndex",
+                "-I",
+                &bam,
+                "-O",
+                "{out}",
+                "--create-bai",
+            ],
+        ] {
+            let (status, stderr, _) = run("index", sam, args);
+            assert_eq!(status, expected, "{}: {stderr}", args[0]);
+            assert_eq!(
+                stderr.contains(refusal),
+                expected == 3,
+                "{}: {stderr}",
+                args[0]
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&bam);
 }
