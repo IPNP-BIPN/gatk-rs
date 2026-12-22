@@ -46,6 +46,7 @@ fn the_reference_refuses_these_inputs() {
     }
     std::fs::write(at("other.dict"), "@HD\tVN:1.6\n@SQ\tSN:chr9\tLN:4\n").unwrap();
     let (out, other, bare) = (at("out"), at("other.fasta"), at("bare.fasta"));
+    let alternate = at("out.fasta");
     let folder = dir.display().to_string();
     let workspace = format!("gendb://{}", at("none"));
     let not_there = at("not/there");
@@ -88,6 +89,14 @@ fn the_reference_refuses_these_inputs() {
         (
             vec!["Concordance", "--truth", &vcf, "--eval", &empty, "--summary", &out],
             format!("Cannot read file://{empty} because no suitable codecs found"),
+        ),
+        // The first base walked asks the file for what covers it.
+        (
+            vec!["FastaAlternateReferenceMaker", "-R", &fasta, "-V", &vcf, "-O", &alternate],
+            format!(
+                "Input {vcf} must support random access to enable queries by interval. If it's a \
+                 file, please index it using the bundled tool IndexFeatureFile"
+            ),
         ),
         // Even with no stratification that reads the reference: the walker's window does.
         (

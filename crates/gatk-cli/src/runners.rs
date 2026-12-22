@@ -2026,6 +2026,14 @@ fn has_feature_index(path: &str) -> bool {
         || std::path::Path::new(&index_feature_file::default_output(path)).is_file()
 }
 
+/// `FeatureDataSource.query` of an input [`has_feature_index`] finds no index for.
+fn unqueryable(path: &str) -> Thrown {
+    Thrown::user(format!(
+        "Input {path} must support random access to enable queries by interval. If it's a file, \
+         please index it using the bundled tool IndexFeatureFile"
+    ))
+}
+
 /// `CountVariants.doWork`, with the input read, the intervals resolved and the count written.
 ///
 /// Four things the `count-variants` golden pins and this reproduces: the count reaches no stream
@@ -4724,10 +4732,7 @@ fn pileup_by_locus(
     Thrown,
 > {
     if !has_feature_index(path) {
-        return Err(Thrown::user(format!(
-            "Input {path} must support random access to enable queries by interval. If it's a \
-             file, please index it using the bundled tool IndexFeatureFile"
-        )));
+        return Err(unqueryable(path));
     }
     let mut truth = std::collections::HashMap::new();
     for line in text.lines() {
@@ -14671,9 +14676,9 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
 /// Both of those refusals happen after the writer exists, which is why they leave the same three
 /// empty files a refused traversal does.
 ///
-/// The two feature inputs are read through once rather than queried. htsjdk's `FeatureDataSource`
-/// queries them by interval and therefore wants an index; nothing in this tool's array reaches an
-/// unindexed one, so the refusal that would produce is not modelled here rather than guessed at.
+/// The two feature inputs are read through once rather than queried at each locus, so one without
+/// an index is refused in the order `handlePosition` queries them: the mask first only when it has
+/// the priority.
 pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
     streamed_first(|stream| fasta_alternate_reference_maker_run(parser, stream))
 }
@@ -14749,11 +14754,20 @@ fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome
     });
     let outputs = written_reference(&output, width, |out| {
         alternate::check_arguments(&arguments, &samples)
-            .map_err(alternate::AlternateError::Argument)
-            .and_then(|()| {
-                let priority = arguments.mask_priority;
-                alternate::run_over(&mut source, &intervals, width, &sites, priority, out)
-            })
+            .map_err(|error| alternate_maker_error(alternate::AlternateError::Argument(error)))?;
+        let priority = arguments.mask_priority;
+        let mut queried = [Some(&variant), mask_path.as_ref()];
+        if priority {
+            queried.reverse();
+        }
+        if let Some(path) = queried
+            .into_iter()
+            .flatten()
+            .find(|path| !has_feature_index(path))
+        {
+            return Err(unqueryable(path));
+        }
+        alternate::run_over(&mut source, &intervals, width, &sites, priority, out)
             .map_err(alternate_maker_error)
     })?;
     write_beside(&output, &outputs)?;
