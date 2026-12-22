@@ -2551,7 +2551,7 @@ fn load_cnv_calls(
 
 /// `ReferenceMultiSparkSource`: a `.2bit` reference by its name, or a FASTA.
 enum SparkReference {
-    Fasta(htsjdk_bam::fasta_index::IndexedFasta<htsjdk_bam::fasta_index::PositionalFile>),
+    Fasta(Box<dyn gatk_engine::reference::Fasta>),
     TwoBit(gatk_engine::two_bit::TwoBitReference),
 }
 
@@ -2563,9 +2563,9 @@ impl SparkReference {
                 .map(SparkReference::TwoBit)
                 .map_err(Thrown::user);
         }
-        htsjdk_bam::fasta_index::IndexedFasta::open(file)
+        gatk_engine::reference::open_fasta(file)
             .map(SparkReference::Fasta)
-            .map_err(|error| Thrown::user(error.message()))
+            .map_err(Thrown::user)
     }
 }
 

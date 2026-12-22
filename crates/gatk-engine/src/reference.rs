@@ -49,7 +49,7 @@ pub enum ReferenceError {
 /// An indexed FASTA whatever reader it reads through. `IndexedFasta::open` returns
 /// `IndexedFasta<File>` up to htsjdk-rs#272 and `IndexedFasta<PositionalFile>` from it, so the
 /// source names neither and compiles against either revision.
-trait Fasta: Send + Sync {
+pub trait Fasta: Send + Sync {
     fn index(&self) -> &FastaIndex;
     fn query(&mut self, contig: &str, start: i64, stop: i64) -> Result<Vec<u8>, FastaIndexError>;
 }
@@ -62,6 +62,35 @@ impl<R: Read + Seek + Send + Sync> Fasta for IndexedFasta<R> {
     fn query(&mut self, contig: &str, start: i64, stop: i64) -> Result<Vec<u8>, FastaIndexError> {
         IndexedFasta::query(self, contig, start, stop)
     }
+}
+
+/// Open a FASTA and its `.fai`, whose queries answer the bytes the file holds.
+///
+/// A block-compressed FASTA (`X.fasta.gz` with its `.gzi` beside it) is read through the `.gzi`, as
+/// htsjdk's `BlockCompressedIndexedFastaSequenceFile` reads it: the `.fai`'s offsets are positions
+/// in the uncompressed text. `IndexedFasta::open` refuses such a file.
+pub fn open_fasta(path: &Path) -> Result<Box<dyn Fasta>, String> {
+    let io = |error: std::io::Error| format!("{}: {error}", path.display());
+    let beside = |extension: &str| {
+        path.with_file_name(format!(
+            "{}.{extension}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ))
+    };
+    let gzi = beside("gzi");
+    if !gzi.is_file() {
+        return Ok(Box::new(
+            IndexedFasta::open(path).map_err(|error| error.message())?,
+        ));
+    }
+    let index = FastaIndex::parse(&std::fs::read_to_string(beside("fai")).map_err(io)?)
+        .map_err(|error| error.message())?;
+    let blocks = noodles_bgzf::gzi::fs::read(&gzi).map_err(io)?;
+    let file = std::fs::File::open(path).map_err(io)?;
+    Ok(Box::new(IndexedFasta::new(
+        noodles_bgzf::io::IndexedReader::new(file, blocks),
+        index,
+    )))
 }
 
 /// `ReferenceFileSource`: an indexed FASTA queried by interval.
@@ -77,33 +106,9 @@ pub struct ReferenceFileSource {
 const WINDOW: i32 = 1 << 20;
 
 impl ReferenceFileSource {
-    /// Open a FASTA and its `.fai`.
-    ///
-    /// A block-compressed FASTA (`X.fasta.gz` with its `.gzi` beside it) is read through the
-    /// `.gzi`, as htsjdk's `BlockCompressedIndexedFastaSequenceFile` reads it: the `.fai`'s
-    /// offsets are positions in the uncompressed text.
+    /// Open a FASTA and its `.fai`, plain or block-compressed ([`open_fasta`]).
     pub fn open(path: &Path) -> Result<ReferenceFileSource, ReferenceError> {
-        let io = |error: std::io::Error| ReferenceError::Io(format!("{}: {error}", path.display()));
-        let gzi = path.with_file_name(format!(
-            "{}.gzi",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        let reader: Box<dyn Fasta> = if gzi.is_file() {
-            let fai = path.with_file_name(format!(
-                "{}.fai",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            let index = FastaIndex::parse(&std::fs::read_to_string(&fai).map_err(io)?)
-                .map_err(|e| ReferenceError::Io(e.message()))?;
-            let blocks = noodles_bgzf::gzi::fs::read(&gzi).map_err(io)?;
-            let file = std::fs::File::open(path).map_err(io)?;
-            Box::new(IndexedFasta::new(
-                noodles_bgzf::io::IndexedReader::new(file, blocks),
-                index,
-            ))
-        } else {
-            Box::new(IndexedFasta::open(path).map_err(|e| ReferenceError::Io(e.message()))?)
-        };
+        let reader = open_fasta(path).map_err(ReferenceError::Io)?;
         let lengths = reader
             .index()
             .entries
@@ -249,6 +254,21 @@ mod tests {
                 b.query(contig, start, stop).unwrap()
             );
         }
+    }
+
+    /// [`open_fasta`] over one compressed block, which a `.gzi` indexes with no entry.
+    #[test]
+    fn a_small_block_compressed_fasta_answers_its_own_bytes() {
+        let dir = std::env::temp_dir().join(format!("gatk-open-fasta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("r.fasta.gz");
+        let packed = crate::bgzf::compress(b">c\nacgt\nRYn\n", 5).unwrap();
+        std::fs::write(&fasta, packed).unwrap();
+        std::fs::write(dir.join("r.fasta.gz.gzi"), 0u64.to_le_bytes()).unwrap();
+        std::fs::write(dir.join("r.fasta.gz.fai"), "c\t7\t3\t4\t5\n").unwrap();
+        let mut reader = open_fasta(&fasta).unwrap();
+        assert_eq!(reader.query("c", 3, 6).unwrap(), b"gtRY");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

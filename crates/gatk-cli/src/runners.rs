@@ -11692,12 +11692,17 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
             return Err(thrown);
         }
     };
-    let mut fasta = if priors_by_sample.is_empty() {
-        None
-    } else {
-        argument(parser, "reference").and_then(|path| {
-            htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&path)).ok()
-        })
+    let mut fasta = match argument(parser, "reference") {
+        Some(path) if !priors_by_sample.is_empty() => {
+            match gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path)) {
+                Ok(fasta) => Some(fasta),
+                Err(error) => {
+                    write_records(Vec::new())?;
+                    return Err(Thrown::user(format!("{error:?}")));
+                }
+            }
+        }
+        _ => None,
     };
 
     // `new File(statsTable == null ? drivingVariantFile + ".stats" : statsTable)`, looked for
@@ -11903,8 +11908,8 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
             let tumor_log_10_odds = doubles(variant, "TLOD");
             let contig_length = fasta
                 .as_ref()
-                .and_then(|fasta| fasta.index().get(&variant.contig))
-                .map_or(0, |entry| entry.size as i64);
+                .and_then(|fasta| fasta.sequence_length(&variant.contig))
+                .map_or(0, |length| length as i32);
             let mut posteriors = Vec::new();
             for genotype in variant.genotypes.iter() {
                 let Some(priors) = priors_by_sample.get(&Some(genotype.sample_name.clone())) else {
@@ -11923,7 +11928,6 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
                 // `getKmerAround(position, 1)`, null where the window cannot reach both sides;
                 // the reference reader uppercases and turns IUPAC codes into N.
                 let kmer_around = |center: i32| -> Option<String> {
-                    let center = i64::from(center);
                     if center - 1 < 1 || center + 1 > contig_length {
                         return None;
                     }
@@ -14175,9 +14179,12 @@ pub fn compare_references(parser: &Parser) -> Outcome {
         let mut compared = Vec::new();
         for (name, length) in compare::snp_candidates(&table, &references) {
             let bases = |path: &str| {
-                htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(path))
-                    .and_then(|mut fasta| fasta.query(&name, 1, length))
-                    .map_err(|error| Thrown::user(error.message()))
+                gatk_engine::reference::open_fasta(std::path::Path::new(path))
+                    .and_then(|mut fasta| {
+                        let bases = fasta.query(&name, 1, length);
+                        bases.map_err(|error| error.message())
+                    })
+                    .map_err(Thrown::user)
             };
             let ours = bases(&paths[0])?;
             let theirs = bases(&paths[1])?;
@@ -14215,7 +14222,6 @@ fn compare_references_read(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.clone());
 
-        // Whatever reader `IndexedFasta::open` returns, which changed with htsjdk-rs#272.
         let mut fasta = None;
         let mut sequences = Vec::new();
         for record in &header.sequences {
@@ -14228,8 +14234,8 @@ fn compare_references_read(
             let calculated = if recalculate {
                 if fasta.is_none() {
                     fasta = Some(
-                        htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(path))
-                            .map_err(|error| Thrown::user(error.message()))?,
+                        gatk_engine::reference::open_fasta(std::path::Path::new(path))
+                            .map_err(Thrown::user)?,
                     );
                 }
                 let reader = fasta.as_mut().expect("the FASTA opened just above");
