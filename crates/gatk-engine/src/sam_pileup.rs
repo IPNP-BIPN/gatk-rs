@@ -38,6 +38,18 @@
 //! `tokens[4]`). Both are reproduced, because a caller that catches the codec's error type would
 //! not catch the second.
 //!
+//! # What parts two columns
+//!
+//! ```java
+//! private static final Pattern SPLIT_PATTERN = Pattern.compile("\\t|( +)");
+//! final String[] tokens = SPLIT_PATTERN.split(line.trim(), -1);
+//! ```
+//!
+//! A tab parts two columns, and so does a run of spaces. The two are not alike: two tabs hold an
+//! empty column between them, two spaces hold none, and a space beside a tab is two separators
+//! with an empty column between. `trim()` goes first and takes tabs too, so a line whose last
+//! columns are empty has not empty columns but too few of them.
+//!
 //! Two of the messages carry typos, "THe SAM pileup line" and "this codes is only valid". They are
 //! kept: a port that fixes the spelling of a message changes what a caller matching on it sees.
 //!
@@ -112,11 +124,13 @@ impl SamPileupFeature {
 /// different classes, and the class is part of what the golden `sam_pileup.txt.gz` records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PileupCodecError {
-    /// `CodecLineParsingException` with the codec's own message.
+    /// `CodecLineParsingException` with the codec's own message, its two `catch` blocks included:
+    /// a number that does not parse, and a walk that runs off the end of a column.
     Parsing(String),
     /// The raw `ArrayIndexOutOfBoundsException` a five-column line produces, with Java's own text.
     IndexOutOfBounds { index: usize, length: usize },
-    /// `SAMUtils.fastqToPhred`'s `IllegalArgumentException`, which no `catch` of the codec takes.
+    /// `SAMUtils.fastqToPhred`'s `IllegalArgumentException`, which no `catch` of the codec takes:
+    /// it leaves the codec with htsjdk's own message, for a quality that is not printable ASCII.
     InvalidQuality(char),
 }
 
@@ -154,6 +168,8 @@ impl PileupCodecError {
 /// check the element count against the coverage. The order is what decides which of two faults in
 /// one line is reported.
 pub fn decode(line: &str) -> Result<SamPileupFeature, PileupCodecError> {
+    // `String.trim()` takes every character up to the space, control characters included, which
+    // is not the white space Rust's own `trim` takes. The message below quotes the line untrimmed.
     let tokens = split_columns(line.trim_matches(|c: char| c <= ' '));
     if tokens.len() < MINIMUM_FIELDS || tokens.len() > MAXIMUM_FIELDS {
         return Err(PileupCodecError::Parsing(format!(
@@ -207,7 +223,16 @@ Note that this codes is only valid for single-sample pileups",
     })
 }
 
-/// `SPLIT_PATTERN.split(line, -1)`: at each tab and at each run of spaces, the empty columns kept.
+/// `SPLIT_PATTERN.split(line, -1)`: the columns of a line, parted as the module note says.
+///
+/// **What**: the text before each separator, then what follows the last one. The `-1` is what
+/// tells Java to keep empty columns, those at the end included, so none is dropped here.
+///
+/// **How**: `find` answers where the next tab or space is; the column is what stands before it,
+/// and the search goes on after the separator. `strip_prefix` gives the text past one tab, or
+/// nothing when there is no tab, and then the separator was spaces, all of which go at once.
+///
+/// The columns are views of the line and not copies, which is what `Vec<&str>` says.
 fn split_columns(line: &str) -> Vec<&str> {
     let mut columns = Vec::new();
     let mut rest = line;
@@ -286,8 +311,13 @@ pub fn parse_bases_and_quals(
                 let length_text = std::str::from_utf8(&rest[..digits]).expect("ASCII digits");
                 let indel_length = parse_integer(length_text, "indel-length")?;
                 // The number's own characters plus that many bases, and the `+`/`-` comes from the
-                // increment at the end of the loop.
-                i += indel_length as usize + digits;
+                // increment at the end of the loop. The indel's bases are not looked at: a length
+                // past the end of the column is seen only after the loop.
+                //
+                // `i` is Java's 32-bit `int`, which wraps: a length near the largest one leaves it
+                // negative, and the next `charAt` throws what the codec catches.
+                let next = (i as i32).wrapping_add(indel_length.wrapping_add(digits as i32));
+                i = usize::try_from(next).map_err(|_| missing())?;
             }
             other => {
                 let base = parse_base(other, "reads String")?;
@@ -302,8 +332,10 @@ pub fn parse_bases_and_quals(
         i += 1;
     }
 
-    // A `^` as the last character, or an indel length that runs past the end, leaves `i` beyond
-    // the column when the loop stops.
+    // Both columns have to be used up to the last character. For the bases that fails when a
+    // marker promises more than there is: a `^` as the last character, or an indel length that
+    // runs past the end, leaves `i` beyond the column when the loop stops, and no `charAt` has
+    // looked there. For the qualities it fails when some are left over.
     if i != bases.len() || j != qualities.len() {
         return Err(PileupCodecError::Parsing(
             "Not all bases/qualities have been parsed because of a malformed line".to_string(),
@@ -322,8 +354,9 @@ pub fn parse_bases_and_quals(
 ///     noBlockCompressedPath = FilenameUtils.removeExtension(path).toLowerCase();
 /// ```
 ///
-/// `IOUtil.hasBlockCompressedExtension` also strips the query string of an `http://` or `https://`
-/// name before testing; this does not. No golden row has one.
+/// `IOUtil.hasBlockCompressedExtension` tests `FileExtensions.BLOCK_COMPRESSED`, which in htsjdk
+/// 5.0.0 is `".gz", ".gzip", ".bgz", ".bgzf"`. It also strips the query string of an `http://` or
+/// `https://` name before testing; this does not. No golden row has one.
 pub fn can_decode(path: &str) -> bool {
     // Lower-casing first and then cutting at the last `.` gives the same stem as the Java's
     // cut-then-lower-case: the cut point is the `.` of the compression extension either way.
@@ -342,8 +375,16 @@ pub fn can_decode(path: &str) -> bool {
 
 /// `SAMUtils.fastqToPhred`: the quality character minus 33.
 ///
-/// The Java refuses a character outside the printable range before subtracting, and its exception
-/// is not the `IndexOutOfBoundsException` the codec catches.
+/// ```java
+/// if (ch < 33 || ch > 126) {
+///     throw new IllegalArgumentException("Invalid fastq character: " + ch);
+/// }
+/// return (ch - 33);
+/// ```
+///
+/// The walk over the bases catches `IndexOutOfBoundsException` alone, so this refusal is not
+/// turned into a codec message, and it comes at the first bad quality an element asks for: the
+/// elements before it are read, and a quality no element reaches is never looked at.
 fn fastq_to_phred(character: u8) -> Result<u8, PileupCodecError> {
     match character {
         33..=126 => Ok(character - 33),
@@ -404,15 +445,21 @@ mod tests {
     fn a_line_is_split_at_spaces_and_read_to_the_end_of_both_columns() {
         let read = decode("chr1  10 A\t1   . I ").expect("spaces part the columns too");
         assert_eq!((read.bases_string(), read.position), ("A".to_string(), 10));
+        // Two separators, a run of spaces and a tab, with nothing between them.
         assert_eq!(split_columns("a \tb"), ["a", "", "b"]);
         let parsed = "Not all bases/qualities have been parsed because of a malformed line";
         let short = "Malformed SAM pileup: Different number of bases and qualities found.";
         for (bases, qualities, message) in [
+            // The mapping quality that `^` announces is not there, nor are three of five bases.
             (".^", "I", parsed),
             (".+5AC", "I", parsed),
+            // 2,147,483,647 and the ten characters that say it are more than an `int` holds.
+            (".+2147483647A", "I", short),
+            // One element, two qualities.
             (".", "II", parsed),
             // A control character at the end of the line is trimmed off it.
             ("..", "I\u{1f}", short),
+            // DEL is past the last printable character, and `trim` leaves it.
             (".", "\u{7f}", "Invalid fastq character: \u{7f}"),
         ] {
             let line = format!("chr1\t10\tA\t1\t{bases}\t{qualities}");
