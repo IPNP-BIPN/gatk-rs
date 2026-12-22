@@ -437,3 +437,36 @@ fn the_name_alone_says_which_index_an_output_takes() {
     }
     let _ = std::fs::remove_dir_all(path(""));
 }
+
+/// The run ends when the pipe's reader leaves, in Picard's words, and does not open the pipe again.
+#[test]
+fn a_reader_that_leaves_ends_the_run() {
+    let path = scratch("reader-gone");
+    let (vcf, pipe) = (path("in.vcf"), path("pipe.interval_list"));
+    // More intervals than a pipe holds.
+    let (head, _) = VCF.split_once("chr1\t100").expect("a record");
+    let records = (1..20_000).map(|at| format!("chr1\t{}\t.\tA\tC\t50\tPASS\t.\n", at * 4));
+    let head = head.replace("length=1000", "length=1000000");
+    std::fs::write(&vcf, head + &records.collect::<String>()).expect("the input");
+    mkfifo(&pipe);
+    let reader = Command::new("head")
+        .args(["-1", &pipe])
+        .stdout(Stdio::piped())
+        .spawn();
+    let reader = reader.expect("a reader");
+    let ran = gatk(&["VcfToIntervalList", "-I", &vcf, "-O", &pipe]).output();
+    let ran = ran.expect("a run");
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.status.code(), Some(3), "{stderr}");
+    let refusal = "picard.PicardException: Trouble writing IntervalList. Renamed <OUTPUT> to \
+                   <OUTPUT>.incomplete to avoid misuse.";
+    assert!(stderr.contains(refusal), "{stderr}");
+    assert!(std::fs::symlink_metadata(format!("{pipe}.incomplete")).is_ok());
+    let read = reader.wait_with_output().expect("its output").stdout;
+    assert!(
+        read.starts_with(b"@HD\t"),
+        "{}",
+        String::from_utf8_lossy(&read)
+    );
+    let _ = std::fs::remove_dir_all(path(""));
+}
