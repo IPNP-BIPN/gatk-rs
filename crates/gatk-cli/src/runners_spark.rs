@@ -6459,11 +6459,12 @@ fn spark_output(parser: &Parser, text: &str) -> Result<(), Thrown> {
 /// number on standard output is the tool's own line, with no `Tool returned:` above it.
 pub fn count_reads_spark(parser: &Parser) -> Outcome {
     let SparkStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = spark_startup(parser, "CountReadsSpark")?;
+    only_counts(&mut source, &filters);
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
@@ -6475,11 +6476,12 @@ pub fn count_reads_spark(parser: &Parser) -> Outcome {
 /// `CountBasesSpark.runTool`: the read lengths folded into a sum, printed the same way.
 pub fn count_bases_spark(parser: &Parser) -> Outcome {
     let SparkStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = spark_startup(parser, "CountBasesSpark")?;
+    only_counts(&mut source, &filters);
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_bases(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
@@ -6493,11 +6495,12 @@ pub fn count_bases_spark(parser: &Parser) -> Outcome {
 /// One partition merges nothing, so the aggregate is the walker's sum record by record.
 pub fn flag_stat_spark(parser: &Parser) -> Outcome {
     let SparkStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = spark_startup(parser, "FlagStatSpark")?;
+    only_counts(&mut source, &filters);
     let filter = read_filter(parser, &filters, &header)?;
     // A read at a time, as `FlagStat` reads them: a refusal partway is the same refusal.
     let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)

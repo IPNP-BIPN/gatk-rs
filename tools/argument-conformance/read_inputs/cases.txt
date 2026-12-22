@@ -143,3 +143,21 @@ pileup-no-samples|CheckPileup -I inputs/bam_no_text.bam -R inputs/r.fasta --pile
 pileup-unindexed|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_unindexed.pileup -O {out}/o.txt
 pileup-tool-no-samples|Pileup -I inputs/bam_no_text.bam -O {out}/o.txt
 compare-differ|CompareBaseQualities inputs/ten.cram inputs/ten_differ.sam -R inputs/r.fasta --throw-on-diff true -O {out}/o.txt
+raw-print|PrintReads -I inputs/odd_bytes.bam -O {out}/o.bam
+raw-print-unfiltered|PrintReads -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter -O {out}/o.bam
+raw-print-whole|PrintReads -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter --read-filter HasReadGroupReadFilter -O {out}/o.bam
+raw-print-intervals|PrintReads -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter -L chr1:105-135 -L chr1:1805 -L chr2 -L unmapped -O {out}/o.bam
+raw-print-text|PrintReads -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter -O {out}/o.sam
+raw-unmark|UnmarkDuplicates -I inputs/odd_bytes.bam --disable-read-filter WellformedReadFilter -O {out}/o.bam
+raw-align|LeftAlignIndels -I inputs/odd_bytes.bam -R inputs/r.fasta --disable-read-filter WellformedReadFilter -O {out}/o.bam
+align-past-end|LeftAlignIndels -I inputs/past.sam -R inputs/r.fasta -O {out}/o.sam
+align-indel-past-end|LeftAlignIndels -I inputs/past_indel.sam -R inputs/r.fasta -O {out}/o.sam
+align-elsewhere|LeftAlignIndels -I inputs/elsewhere.sam -R inputs/r.fasta --read-filter ReadLengthReadFilter --max-read-length 22 -O {out}/o.sam
+align-indel-elsewhere|LeftAlignIndels -I inputs/elsewhere.sam -R inputs/r.fasta -O {out}/o.sam
+cram-kinds|PrintReads -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.sam
+count-kinds|CountReads -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.txt
+count-kinds-bases|CountBases -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.txt
+count-kinds-flags|FlagStat -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.txt
+count-kinds-unfiltered|FlagStat -I inputs/kinds.cram -R inputs/r.fasta --disable-tool-default-read-filters true -O {out}/o.txt
+count-kinds-filters|FlagStat -I inputs/kinds.cram -R inputs/r.fasta --read-filter NotDuplicateReadFilter --read-filter MappingQualityReadFilter --minimum-mapping-quality 40 -O {out}/o.txt
+count-substitution-code|CountReads -I inputs/substitution_code.cram -R inputs/r.fasta -O {out}/o.txt
