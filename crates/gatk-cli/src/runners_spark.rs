@@ -296,6 +296,11 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
             ),
         ));
     }
+    // `createHeaderMerger().getMergedHeader()`, one input included: `@RG` and `@PG` come out in
+    // the order of their ids, and `GO` as `none`.
+    let header = gatk_tools::sam_file_header_merger::merge(&[header])
+        .map_err(|message| Thrown::non_user("htsjdk.samtools.SAMException", message))?
+        .header;
 
     // `initializeIntervals`, against `getBestAvailableSequenceDictionary`: the reference's, then
     // the reads'.
