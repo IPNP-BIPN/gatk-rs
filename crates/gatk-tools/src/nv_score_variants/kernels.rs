@@ -163,116 +163,51 @@ pub fn conv2d_on_host(
 ) -> (Vec<f32>, Shape) {
     let out = output_shape(input, conv);
     let mut dst = vec![0f32; out.len()];
-    let convolve = plane_kernel();
+    let block = block(conv);
+    let padded = !conv.inputs.is_multiple_of(block);
+    let plane = out.height * out.width;
     let each_channel = |batch_channel: usize, slab: &mut [f32]| {
         let batch = batch_channel / conv.outputs;
         let channel = batch_channel % conv.outputs;
         let image = &src[batch * input.channels * input.height * input.width..];
-        convolve(image, input, conv, channel, slab);
+        let weights = &conv.weight[channel * conv.inputs * conv.height * conv.width..];
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let mut sum = if conv.bias_last {
+                    0.0
+                } else {
+                    conv.bias[channel]
+                };
+                let mut first = 0;
+                while first < conv.inputs {
+                    let last = (first + block).min(conv.inputs);
+                    for ky in 0..conv.height {
+                        for kx in 0..conv.width {
+                            let at_k = ky * conv.width + kx;
+                            let at_i = (y + ky) * input.width + x + kx;
+                            let span = input.height * input.width;
+                            let span_w = conv.height * conv.width;
+                            for c in first..last {
+                                sum =
+                                    fused(image[c * span + at_i], weights[c * span_w + at_k], sum);
+                            }
+                        }
+                    }
+                    first = last;
+                }
+                if padded {
+                    sum += 0.0;
+                }
+                if conv.bias_last {
+                    sum += conv.bias[channel];
+                }
+                slab[y * out.width + x] = sum;
+            }
+        }
     };
-    let chunks: Vec<&mut [f32]> = dst.chunks_mut(out.height * out.width).collect();
+    let chunks: Vec<&mut [f32]> = dst.chunks_mut(plane).collect();
     run_over(chunks, threads, &each_channel);
     (dst, out)
-}
-
-/// One output channel of one image, `slab` being its plane.
-type PlaneKernel = fn(&[f32], Shape, &ConvWeights, usize, &mut [f32]);
-
-/// The kernel on the CPU's own fused multiply-add where it has one, which rounds as [`fused`] does.
-fn plane_kernel() -> PlaneKernel {
-    #[cfg(target_arch = "aarch64")]
-    return |image, input, conv, channel, slab| {
-        plane(image, input, conv, channel, slab, f32::mul_add);
-    };
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
-            #[target_feature(enable = "avx2,fma")]
-            fn on_avx2(
-                image: &[f32],
-                input: Shape,
-                conv: &ConvWeights,
-                channel: usize,
-                slab: &mut [f32],
-            ) {
-                plane(image, input, conv, channel, slab, |a, b, c| a.mul_add(b, c));
-            }
-            // SAFETY: the CPU has both features, as just asked.
-            return |image, input, conv, channel, slab| unsafe {
-                on_avx2(image, input, conv, channel, slab);
-            };
-        }
-        |image, input, conv, channel, slab| plane(image, input, conv, channel, slab, fused)
-    }
-}
-
-/// Neighbours along a row, summed side by side: each sum still takes its own terms in order.
-const LANES: usize = 32;
-
-#[inline(always)]
-fn plane(
-    image: &[f32],
-    input: Shape,
-    conv: &ConvWeights,
-    channel: usize,
-    slab: &mut [f32],
-    fused: impl Fn(f32, f32, f32) -> f32 + Copy,
-) {
-    for (y, row) in slab.chunks_mut(input.width + 1 - conv.width).enumerate() {
-        let mut at = y * input.width;
-        let mut wide = row.chunks_exact_mut(LANES);
-        for lanes in &mut wide {
-            lanes.copy_from_slice(&sums::<LANES>(image, input, conv, channel, at, fused));
-            at += LANES;
-        }
-        for one in wide.into_remainder() {
-            [*one] = sums::<1>(image, input, conv, channel, at, fused);
-            at += 1;
-        }
-    }
-}
-
-/// The sums of the `N` outputs whose windows start at `at` and after it in the image's planes.
-#[inline(always)]
-fn sums<const N: usize>(
-    image: &[f32],
-    input: Shape,
-    conv: &ConvWeights,
-    channel: usize,
-    at: usize,
-    fused: impl Fn(f32, f32, f32) -> f32 + Copy,
-) -> [f32; N] {
-    let (span, span_w) = (input.height * input.width, conv.height * conv.width);
-    let weights = &conv.weight[channel * conv.inputs * span_w..][..conv.inputs * span_w];
-    let bias = conv.bias[channel];
-    let block = block(conv);
-    let mut sums = [if conv.bias_last { 0.0 } else { bias }; N];
-    for first in (0..conv.inputs).step_by(block) {
-        let last = (first + block).min(conv.inputs);
-        for ky in 0..conv.height {
-            for kx in 0..conv.width {
-                for c in first..last {
-                    let weight = weights[c * span_w + ky * conv.width + kx];
-                    let values = &image[c * span + at + ky * input.width + kx..][..N];
-                    for (sum, value) in sums.iter_mut().zip(values) {
-                        *sum = fused(*value, weight, *sum);
-                    }
-                }
-            }
-        }
-    }
-    let padded = !conv.inputs.is_multiple_of(block);
-    for sum in &mut sums {
-        if padded {
-            *sum += 0.0;
-        }
-        if conv.bias_last {
-            *sum += bias;
-        }
-    }
-    sums
 }
 
 /// Hand each piece to a thread, in order within a thread and without any sharing between them.
@@ -544,59 +479,4 @@ pub fn scores(probabilities: &[f32], types: &[i64]) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The wide sums against the terms taken one output at a time with [`fused`], the software sum
-    /// the layer dumps were first matched with: every width that leaves a tail, both orders of the
-    /// bias, whole and partial blocks.
-    #[test]
-    fn the_wide_kernel_has_the_bits_of_the_software_sum() {
-        let mut state = 1u32;
-        let mut next = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            f32::from_bits((state & 0x807F_FFFF) | ((110 + (state >> 23) % 20) << 23))
-        };
-        for (inputs, height, width, bias_last) in [
-            (4, 1, 12 + LANES, false),
-            (16, 1, 100, false),
-            (11, 1, 70, false),
-            (15, 5, 40, true),
-        ] {
-            let (kernel_height, kernel_width, outputs) = (height.min(3), 5, 3);
-            let input = Shape {
-                batch: 2,
-                channels: inputs,
-                height,
-                width,
-            };
-            let src: Vec<f32> = (0..input.len()).map(|_| next()).collect();
-            let weight: Vec<f32> = (0..outputs * inputs * kernel_height * kernel_width)
-                .map(|_| next())
-                .collect();
-            let bias: Vec<f32> = (0..outputs).map(|_| next()).collect();
-            let conv = ConvWeights {
-                outputs,
-                inputs,
-                height: kernel_height,
-                width: kernel_width,
-                weight: &weight,
-                bias: &bias,
-                bias_last,
-            };
-            let (wide, out) = conv2d_on_host(&src, input, &conv, 2);
-            let plane_of = out.height * out.width;
-            for (at, slab) in wide.chunks(plane_of).enumerate() {
-                let image = &src[at / outputs * inputs * height * width..];
-                for (x, value) in slab.iter().enumerate() {
-                    let origin = x / out.width * width + x % out.width;
-                    let [expected] = sums::<1>(image, input, &conv, at % outputs, origin, fused);
-                    assert_eq!(value.to_bits(), expected.to_bits(), "{input:?} {at} {x}");
-                }
-            }
-        }
-    }
 }
