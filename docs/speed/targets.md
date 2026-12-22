@@ -1621,6 +1621,73 @@ Streaming them is the scale session's multi-variant work (`scale-fix/multi-varia
 Since main began keeping only a resource's records at a driving site (`read_feature_vcf_at`), the
 reduction applies to those records; the numbers above predate that and were not re-measured.
 
+## 12. The region callers and the joint callers
+
+**Ratio.** On GIAB HG002 chr20 30x, x86-64, 4 threads, before this entry: `HaplotypeCaller` 689 s
+wall, 1,591 s CPU and 0.42 GiB against GATK's 5,215 s, 5,295 s and 1.64 GiB; `Mutect2` killed at a
+14 GiB limit; `HaplotypeCallerSpark` 9.5 GiB. x86-64 has not been measured since: the table below is
+the port before and after on macOS arm64.
+
+**Where the time and memory go.** Outside the PairHMM (entry 4), the time was spread: a full
+Smith-Waterman matrix per read, exact rank-sum p-values by enumeration, `isActive`'s sums at each
+locus, assembly graphs in many small allocations, reads copied from step to step. `Mutect2` and
+`HaplotypeCallerSpark` held a contig's reads, regions and calls; `CombineGVCFs`, `GenotypeGVCFs` and
+`ReblockGVCF` their whole input under `-L`. Some options cost out of proportion: `--alleles`,
+`--dbsnp` and `--comparison` went through their file at each locus or call,
+`--include-non-variant-sites` through every record at each base, and `--dragen-378-concordance-mode`
+called `pow` for each cell of its PairHMM.
+
+**The optimisation.** One commit each. The aligner fills a band, and the full matrix when the band
+cannot prove its answer. The partially determined PairHMM takes four reads at a time over one row,
+from tables. Reads, regions, calls and pileups are held for a window of the walk; feature inputs,
+GVCFs and `Mutect2`'s resources are read by position; `--bam-output` is sorted on disk.
+
+**Why it cannot move a byte.** Each commit says why for its own change. The arithmetic keeps the
+reference's operations in their order, unfused. What is read by position takes the whole read when
+the file is not in order.
+
+**The suites that prove it.** The goldens of the callers and of the joint callers, and tests that
+keep the code replaced as their oracle: the partially determined PairHMM bit for bit, the lookup of
+the given alleles, the records over each base.
+
+**Result.** Release build, 1 thread unless said, base one run and after the median of three, the
+output identical once decompressed. The callers on HG002 chr20:1-3000000 (30x), the joint callers on
+three 1000 Genomes samples, chr20:1-10000000. On that window the records of `HaplotypeCaller`, with
+and without `--pileup-detection`, and of `Mutect2` are also those of a local run of GATK 4.7.0.0. A
+commit's own numbers were taken with fgkl's PairHMM in the build; the table's callers were not.
+
+| | CPU | Peak RSS |
+|---|---:|---:|
+| `HaplotypeCaller` | 18.4 → 7.3 s | 116 → 117 MiB |
+| `HaplotypeCaller -ERC GVCF`, allele-specific annotations | 29.9 → 12.2 s | 123 → 120 MiB |
+| `HaplotypeCaller --dbsnp` | 316 → 7.5 s | 8,690 → 120 MiB |
+| `HaplotypeCaller --pileup-detection` | 26.2 → 9.7 s | 420 → 141 MiB |
+| `HaplotypeCaller --dragen-378-concordance-mode` | 246 → 15.5 s | 470 → 142 MiB |
+| `Mutect2` | 24.0 → 9.5 s | 657 → 114 MiB |
+| `Mutect2`, resource, panel, F1R2 | 28.9 → 13.2 s | 2,215 → 126 MiB |
+| `Mutect2 --pileup-detection` | 31.2 → 11.3 s | 1,003 → 142 MiB |
+| `HaplotypeCallerSpark` | 49.2 → 13.4 s | 7,430 → 111 MiB |
+| `HaplotypeCallerSpark -ERC GVCF` | 59.9 → 18.1 s | 9,961 → 113 MiB |
+| `CombineGVCFs` | 57.0 → 19.2 s | 36,643 → 35 MiB |
+| `GenotypeGVCFs`, one GVCF | 14.1 → 2.9 s | 11,224 → 30 MiB |
+| `ReblockGVCF` | 14.5 → 3.6 s | 5,459 → 29 MiB |
+| `GnarlyGenotyper` | 4.0 → 3.9 s | 1,635 → 134 MiB |
+| `VariantEval` | 5.6 → 1.9 s | 3,278 → 27 MiB |
+| `BwaMemIndexImageCreator`, chr20 | 14.7 → 12.2 s | 6,057 → 332 MiB |
+
+Over the whole of chr20, 4 threads, one run each, the output also identical: `HaplotypeCaller` 971 →
+510 s of CPU, 452 → 396 MiB (126,137 records); its GVCF 1,285 → 631 s, 511 → 389 MiB (10,797,380);
+`Mutect2` 1,158 → 578 s, 12,478 → 393 MiB (138,285).
+
+What is left in `HaplotypeCaller`: on this region the Java-order PairHMM (35% of the time), the
+allocator (14%, spread; entry 7 says why the system's stays) and assembly (16%, spread); in a dense
+region, chr20:28.5-28.7 Mb, the PairHMM is 85%. fgkl's double-precision kernel (#1734) takes most of
+that away, but it breaks ties that `LoglessPairHMM` has: over chr20 it moves one GVCF record and 16
+of `Mutect2`'s, so it is not in this entry. In memory, what is left is the contig's bases and the
+allocator's fragmentation. `GenomicsDBImport` is unchanged: half of it is the C zlib deflate
+TileDB's bytes need. `GenotypeGVCFs --include-non-variant-sites` spends 45% in the allocator, a
+record at a time.
+
 ## Scale A. A reads input read whole for its dictionary (`CheckReferenceCompatibility`, the variant walkers given `-I`, `GenomicsDBImport`, the interpreter tools)
 
 **Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, NA12878 chr20 30x,

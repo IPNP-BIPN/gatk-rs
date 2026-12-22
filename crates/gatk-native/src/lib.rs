@@ -27,34 +27,43 @@ pub mod smith_waterman;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use jni::JNIEnv;
+use jni::strings::JNIString;
+use jni::{jni_str, Env, EnvUnowned, Outcome};
 
 /// Runs `body`, and turns an `Err` or a panic into a pending `java.lang.IllegalStateException`
 /// whose message says what went wrong; the JVM sees `fallback` as the return value, which it ignores
 /// because an exception is pending. A Java exception already pending (a JNI call that failed) is
 /// left as it is.
-pub(crate) fn guard<'local, T>(
-    env: &mut JNIEnv<'local>,
+pub(crate) fn guard<'local, T: Copy>(
+    env: &mut EnvUnowned<'local>,
     fallback: T,
-    body: impl FnOnce(&mut JNIEnv<'local>) -> Result<T, String>,
+    body: impl FnOnce(&mut Env<'local>) -> Result<T, String>,
 ) -> T {
-    let outcome = catch_unwind(AssertUnwindSafe(|| body(env)));
-    let message = match outcome {
-        Ok(Ok(value)) => return value,
-        Ok(Err(message)) => message,
-        Err(payload) => {
-            let what = payload
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            format!("gatk-native panicked: {what}")
+    let outcome = env.with_env(|env| -> jni::errors::Result<T> {
+        let message = match catch_unwind(AssertUnwindSafe(|| body(env))) {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(message)) => message,
+            Err(payload) => {
+                let what = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                format!("gatk-native panicked: {what}")
+            }
+        };
+        if !env.exception_check() {
+            env.throw_new(
+                jni_str!("java/lang/IllegalStateException"),
+                JNIString::from(message),
+            )?;
         }
-    };
-    if !env.exception_check().unwrap_or(false) {
-        let _ = env.throw_new("java/lang/IllegalStateException", message);
+        Ok(fallback)
+    });
+    match outcome.into_outcome() {
+        Outcome::Ok(value) => value,
+        _ => fallback,
     }
-    fallback
 }
 
 /// A `jni` error as the text of the exception [`guard`] throws.

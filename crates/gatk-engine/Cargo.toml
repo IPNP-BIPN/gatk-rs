@@ -19,6 +19,8 @@ htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true
 jmath.workspace = true
 memchr = "=2.8.3"
+# The assembly graphs' edge lists and k-mers, held in the vertex: nearly all have one or two edges.
+smallvec = "=1.16.4"
 # Pinned exactly, not by caret range: a byte-identity claim cannot float its dependencies.
 
 # Milestone GPU's device path: Metal on macOS, CUDA on Linux (the second architecture of GPU.1).

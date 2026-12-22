@@ -61,7 +61,6 @@ fn root_two_pi() -> f64 {
 /// `ActivityProfileState`, reduced to what the profile reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileState {
-    pub contig: String,
     pub start: i32,
     pub is_active_prob: f64,
 }
@@ -87,6 +86,9 @@ pub struct ActivityProfile {
     /// `None` for the plain profile; `Some(kernel)` for the band pass one.
     kernel: Option<Vec<f64>>,
     filter_size: i32,
+    /// `processState`'s two lists, kept between loci rather than made at each one.
+    super_states: Vec<(i32, f64)>,
+    smoothed: Vec<(i32, f64)>,
 }
 
 /// `MathUtils.normalDistribution(mean, sd, x)`.
@@ -152,6 +154,8 @@ impl ActivityProfile {
             states: Vec::new(),
             kernel: None,
             filter_size: 0,
+            super_states: Vec::new(),
+            smoothed: Vec::new(),
         }
     }
 
@@ -259,9 +263,12 @@ impl ActivityProfile {
             }
         }
 
-        for state in self.process_state(start, is_active_prob, hq_soft_clips) {
+        let mut states = std::mem::take(&mut self.smoothed);
+        self.process_state(start, is_active_prob, hq_soft_clips, &mut states);
+        for &state in &states {
             self.incorporate(state);
         }
+        self.smoothed = states;
     }
 
     /// `BandPassActivityProfile.processState` over `ActivityProfile.processState`.
@@ -272,26 +279,32 @@ impl ActivityProfile {
     /// that was added, not around its own position, so the spread only multiplies the state's
     /// weight; and a state of probability zero is the added state itself, unsmoothed.
     fn process_state(
-        &self,
+        &mut self,
         start: i32,
         is_active_prob: f64,
         hq_soft_clips: Option<f64>,
-    ) -> Vec<(i32, f64)> {
-        let super_states: Vec<(i32, f64)> = match hq_soft_clips {
+        states: &mut Vec<(i32, f64)>,
+    ) {
+        states.clear();
+        let mut super_states = std::mem::take(&mut self.super_states);
+        super_states.clear();
+        match hq_soft_clips {
             Some(clips) => {
                 let count = (clips as i32).min(self.max_prob_propagation_distance());
-                (-count..=count)
-                    .filter_map(|offset| self.loc_for_offset(start, offset))
-                    .map(|position| (position, is_active_prob))
-                    .collect()
+                super_states.extend(
+                    (-count..=count)
+                        .filter_map(|offset| self.loc_for_offset(start, offset))
+                        .map(|position| (position, is_active_prob)),
+                );
             }
-            None => vec![(start, is_active_prob)],
-        };
+            None => super_states.push((start, is_active_prob)),
+        }
         let Some(kernel) = &self.kernel else {
-            return super_states;
+            states.extend_from_slice(&super_states);
+            self.super_states = super_states;
+            return;
         };
-        let mut states = Vec::new();
-        for (_, prob) in super_states {
+        for &(_, prob) in &super_states {
             if prob > 0.0 {
                 for offset in -self.filter_size..=self.filter_size {
                     if let Some(position) = self.loc_for_offset(start, offset) {
@@ -305,7 +318,7 @@ impl ActivityProfile {
                 states.push((start, is_active_prob));
             }
         }
-        states
+        self.super_states = super_states;
     }
 
     /// `incorporateSingleState`: **adds** into an existing position, appends one past the end, and
@@ -325,7 +338,6 @@ impl ActivityProfile {
             self.states[position].is_active_prob += prob;
         } else {
             self.states.push(ProfileState {
-                contig: self.contig.clone(),
                 start,
                 is_active_prob: prob,
             });

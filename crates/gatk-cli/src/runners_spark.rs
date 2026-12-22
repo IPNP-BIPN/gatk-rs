@@ -1070,7 +1070,7 @@ pub(super) fn no_reads_refusal(
 
 /// Whether `SparkSharder` stops at `read`: it is longer than a shard, or it is unmapped and has no
 /// contig to compare with a shard's.
-fn is_unshardable(read: &BamRecord, shard_size: i32) -> bool {
+pub(super) fn is_unshardable(read: &BamRecord, shard_size: i32) -> bool {
     gatk_engine::read::is_unmapped(read)
         || read.alignment_end() - read.alignment_start + 1 > shard_size
 }
@@ -7043,11 +7043,6 @@ enum Taken<'a> {
     ),
     /// Coordinate-sorted as they are taken, and how many there are.
     InPlace(Reads<'a, SortedRead>, u64),
-}
-
-/// `--tmp-dir`, else the system's.
-fn tmp_dir(parser: &Parser) -> std::path::PathBuf {
-    argument(parser, "tmp-dir").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
 }
 
 /// Every read, into a stable sort with [`sort_comparator`]. Any other order is written as it was

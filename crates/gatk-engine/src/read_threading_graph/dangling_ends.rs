@@ -27,7 +27,7 @@
 
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 
-use super::{Edge, GraphError, ReadThreadingGraph, Vertex};
+use super::{Edge, GraphError, ReadThreadingGraph};
 use crate::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
 
 /// `MAX_CIGAR_COMPLEXITY`.
@@ -780,15 +780,7 @@ impl ReadThreadingGraph {
 
     /// `addVertex(new MultiDeBruijnVertex(bases))`: a vertex the k-mer map never hears of.
     fn add_vertex_outside_kmer_map(&mut self, sequence: Vec<u8>) -> usize {
-        let vertex = self.vertices.len();
-        self.vertices.push(Vertex {
-            sequence,
-            additional_info: String::new(),
-        });
-        self.vertex_alive.push(true);
-        self.outgoing.push(Vec::new());
-        self.incoming.push(Vec::new());
-        vertex
+        self.push_vertex(sequence.into())
     }
 
     /// `addEdge(source, target, createEdge(false, 1))`: JGraphT refuses a second edge between the

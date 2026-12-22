@@ -36,6 +36,8 @@
 //! value that is a `Double` in one input keeps its `Double` rendering: `0.0` becomes `0.00`, and any
 //! negative value takes `formatVCFDouble`'s exponent branch, `-0.524` becoming `-5.240e-01`.
 
+use std::borrow::Borrow;
+
 use gatk_annotation::catalogue::Entry;
 use gatk_engine::genotype_index::{
     canonical_genotypes, index_of_first_genotype_with_allele, subsetted_pl_indices,
@@ -290,13 +292,13 @@ pub fn remap_alleles(vc: &VariantContext, reference: &Allele) -> Result<Vec<Alle
 
 /// `GATKVariantContextUtils.determineReferenceAllele(VCs, loc)`: the longest reference among the
 /// records that start at the position, or `None` when none does.
-fn determine_reference_allele(
-    vcs: &[VariantContext],
+fn determine_reference_allele<V: Borrow<VariantContext>>(
+    vcs: &[V],
     contig: &str,
     start: i64,
 ) -> Result<Option<Allele>, MergeError> {
     let mut reference: Option<Allele> = None;
-    for vc in vcs {
+    for vc in vcs.iter().map(V::borrow) {
         // `contextMatchesLoc`: the same contig and the same start.
         if vc.contig != contig || vc.start != start {
             continue;
@@ -365,13 +367,13 @@ fn vc_depth(vc: &VariantContext) -> Result<i64, MergeError> {
 /// A reference block line in its plainest form, as HaplotypeCaller writes nearly every line of
 /// a GVCF and a GenomicsDB query nearly every record of a workspace:
 /// `CHROM POS . REF <NON_REF> . . END=n FORMAT`, FORMAT `GT:DP:GQ:MIN_DP:PL` (the GVCF's) or
-/// `GT:GQ:MIN_DP:PL:DP` (the query's), then for each of `samples` samples a GT of `0` or `0/0`
-/// and the other four values in FORMAT's order, PL one more number than the GT has alleles, and
+/// `GT:GQ:MIN_DP:PL:DP` (the query's), then for each of `samples` samples a GT of `0`, `0/0`, `.`
+/// or `./.` (CombineGVCFs') and the other four values in FORMAT's order, PL one more number than the GT has alleles, and
 /// nothing after. INFO may be `.` (a query's one-base block). Every number is one to nine digits
 /// and every REF base one of `ACGTN`.
 ///
 /// Such a line decodes without a refusal (no field the codec checks can fail: a position and END
-/// that parse, `.` ID, QUAL and FILTER, two distinct alleles, a GT of reference alleles, integer
+/// that parse, `.` ID, QUAL and FILTER, two distinct alleles, a GT of reference or no alleles, integer
 /// DP, GQ, PL that fit an `int`), and, under a merger whose
 /// [`plain_reference_blocks_are_inert`](Merger::plain_reference_blocks_are_inert) holds, the
 /// record is an inert reference block: END its only attribute and an integer, the depth the
@@ -399,12 +401,11 @@ pub fn is_plain_reference_block(line: &str, samples: usize) -> bool {
         && filter == b"."
         && (info == b"." || info.strip_prefix(b"END=").is_some_and(number));
     let sample = |column: &[u8]| {
-        let (ploidy, rest) = if let Some(rest) = column.strip_prefix(b"0:") {
-            (1, rest)
-        } else if let Some(rest) = column.strip_prefix(b"0/0:") {
-            (2, rest)
-        } else {
-            return false;
+        let gt = column.iter().position(|byte| *byte == b':');
+        let (ploidy, rest) = match gt.map(|end| (&column[..end], &column[end + 1..])) {
+            Some((b"0" | b".", rest)) => (1, rest),
+            Some((b"0/0" | b"./.", rest)) => (2, rest),
+            _ => return false,
         };
         // The four values after GT: the last runs to the column's end, so a fifth `:` fails it.
         let mut values = rest.splitn(4, |byte| *byte == b':');
@@ -645,9 +646,9 @@ impl Merger<'_> {
     ///
     /// `None` is the reference's `null`, which only a site with no record starting at it and no
     /// reference base can produce.
-    pub fn merge(
+    pub fn merge<V: Borrow<VariantContext>>(
         &self,
-        vcs: &[VariantContext],
+        vcs: &[V],
         contig: &str,
         start: i64,
         reference_base: Option<u8>,
@@ -670,7 +671,7 @@ impl Merger<'_> {
         let mut remapped: Vec<Remapped> = Vec::with_capacity(vcs.len());
         let mut aggregated_filters: Vec<String> = Vec::new();
         let mut saw_pass_sample = false;
-        for vc in vcs {
+        for vc in vcs.iter().map(V::borrow) {
             let is_spanning_event = start != vc.start;
             let new_alleles = if is_spanning_event {
                 replace_with_no_calls_and_dels(vc, self.somatic)
@@ -1607,8 +1608,8 @@ mod inert_reference_block_tests {
             let mut values = column.split(':');
             let five: [&str; 5] = std::array::from_fn(|_| values.next().unwrap_or(""));
             let ploidy = match five[0] {
-                "0" => 1,
-                "0/0" => 2,
+                "0" | "." => 1,
+                "0/0" | "./." => 2,
                 _ => return false,
             };
             let pl = five[pl_at].split(',');
@@ -1628,6 +1629,7 @@ mod inert_reference_block_tests {
         let lines = [
             "chr1\t10\t.\tA\t<NON_REF>\t.\t.\tEND=20\tGT:DP:GQ:MIN_DP:PL\t0/0:5:15:4:0,15,150\t0/0:7:21:6:0,21,210",
             "chr1\t10\t.\tA\t<NON_REF>\t.\t.\t.\tGT:GQ:MIN_DP:PL:DP\t0/0:15:4:0,15,150:5\t0:21:6:0,21:7",
+            "chr1\t10\t.\tA\t<NON_REF>\t.\t.\tEND=20\tGT:DP:GQ:MIN_DP:PL\t./.:5:15:4:0,15,150\t.:7:21:6:0,21",
         ];
         let replacements = [
             "",
@@ -1692,7 +1694,16 @@ mod inert_reference_block_tests {
         // The query's order, a haploid sample and a one-base block among the lines changed.
         let query = "chr1\t10\t.\tA\t<NON_REF>\t.\t.\t.\tGT:GQ:MIN_DP:PL:DP\t\
                      0/0:15:4:0,15,150:5\t0:21:6:0,21:7";
-        let mut variants = vec![plain.to_string(), query.to_string()];
+        let no_call = plain.replace("0/0:", "./.:");
+        let haploid_no_call = query.replace("\t0:", "\t.:");
+        assert!(is_plain_reference_block(&no_call, 2));
+        assert!(is_plain_reference_block(&haploid_no_call, 2));
+        let mut variants = vec![
+            plain.to_string(),
+            query.to_string(),
+            no_call,
+            haploid_no_call,
+        ];
         for (at, _) in query.char_indices() {
             for replacement in [
                 "",

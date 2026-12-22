@@ -156,6 +156,12 @@ impl<'a> PileupElement<'a> {
         self.offset_in_current_cigar == self.current_cigar_element.length as i32 - 1
     }
 
+    /// Strictly inside its cigar element, as nearly every base of a pileup is: nothing is before,
+    /// after or next to it but the same element.
+    pub fn is_inside_current_cigar(&self) -> bool {
+        !self.at_start_of_current_cigar() && !self.at_end_of_current_cigar()
+    }
+
     /// `getAdjacentOperator`: exactly the neighbouring cigar element, on-genome or not.
     fn adjacent_operator(&self, direction: Direction) -> Option<Op> {
         let increment: i32 = match direction {

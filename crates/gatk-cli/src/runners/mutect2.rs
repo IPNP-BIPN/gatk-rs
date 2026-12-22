@@ -336,6 +336,20 @@ pub fn mutect2_modes(parser: &mut Parser) -> Result<(), Thrown> {
 }
 
 pub fn mutect2(parser: &Parser) -> Outcome {
+    // The run that starts again draws the numbers the first drew.
+    let random = gatk_random().clone();
+    match mutect2_run(parser, true) {
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => {
+            *gatk_random() = random;
+            mutect2_run(parser, false)
+        }
+        outcome => outcome,
+    }
+}
+
+/// The tool. When `stream` says so its calls are written as they are made and its resources, where
+/// an index allows it, read near the loci asked about; else both are held.
+fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
     refuse_unported(parser)?;
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
         None | Some("PairHMM") | Some("FlowBased") | Some("FlowBasedHMM") => {}
@@ -478,23 +492,26 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             .ok()
             .and_then(|i| header.sequences.get(i))
             .and_then(|sequence| shared_bases(&sequence.name).ok());
-        m2::palindrome_artifact_clip(&read, &header, bases.as_ref().map(|bases| bases.as_slice()))
+        m2::palindrome_artifact_clip(read, &header, bases.as_ref().map(|bases| bases.as_slice()))
             .map(Some)
             .map_err(|e| Thrown::non_user(PORT_FAILURE, e))
     };
     // With an index each shard is queried, and a read the filters or the clipper refuse refuses
     // when the traversal reaches it. The clipper can move a read's start past the next one's, and
-    // a window needs the reads in order, so with it a shard is walked whole.
+    // a window needs the reads in order: with it the order is checked, and a shard it breaks is
+    // walked again whole (`mutect2::call_variants`).
     let refused = std::cell::RefCell::new(None);
     let (reads, queried) = super::assembly_region_reads(&source, &prepare)?;
     let walker_reads = if queried {
-        super::queried_reads(
+        let mut walker_reads = super::queried_reads(
             &source,
             &header,
             &prepare,
             &refused,
-            (!clip_itr).then_some(gatk_engine::assembly_region_walker::WINDOW),
-        )
+            Some(gatk_engine::assembly_region_walker::WINDOW),
+        );
+        walker_reads.strict_order = clip_itr;
+        walker_reads
     } else {
         gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
     };
@@ -560,6 +577,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
                 create_md5: flag(parser, "create-output-bam-md5"),
                 level,
                 deflater,
+                tmp_dir: super::tmp_dir(parser),
             }
         }),
         pileup_detection: super::pileup_detection_arguments(parser),
@@ -667,15 +685,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         flow_collapse_partial_mode: flag(parser, "flow-assembly-collapse-partial-mode"),
         filter_alleles: super::haplotype_caller::allele_filter_arguments(parser),
         default_af,
-        germline_resource: match argument(parser, "germline-resource") {
-            Some(path) => gatk_tools::mutect2::Resource::new(resource_records(&path)?),
-            None => Default::default(),
-        },
         max_population_af: double_or(parser, "max-population-af", 0.01),
-        panel_of_normals: match argument(parser, "panel-of-normals") {
-            Some(path) => gatk_tools::mutect2::Resource::new(resource_records(&path)?),
-            None => Default::default(),
-        },
         genotype_pon_sites: flag(parser, "genotype-pon-sites"),
         permutect: permutect_datasets(parser, &header, &normal_samples)?.map(std::sync::Mutex::new),
         f1r2: argument(parser, "f1r2-tar-gz").map(|_| gatk_tools::collect_f1r2_counts::Args {
@@ -713,6 +723,14 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         somatic_ref_confidence:
             gatk_tools::reference_confidence_model::SomaticRefConfidence::from_min_af(min_af),
     };
+    let feature_input = |name: &str| match argument(parser, name) {
+        Some(path) => resource(&path, &traversal, stream),
+        None => Ok(Default::default()),
+    };
+    let resources = m2::Resources {
+        germline: feature_input("germline-resource")?,
+        panel_of_normals: feature_input("panel-of-normals")?,
+    };
     let annotator = gatk_tools::variant_annotator_engine::Engine {
         resolved: resolved.clone(),
         overlap_names: Vec::new(),
@@ -749,65 +767,6 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             )),
         )
     });
-    let called = m2::call_variants(
-        &walker_reads,
-        &header,
-        &traversal,
-        &arguments,
-        &annotator,
-        &mut contig_bases,
-        &mut random,
-        assembly_variants.as_ref().map(|(_, queue)| queue),
-    );
-    // `--debug-assembly-variants-out`: an empty header, the queue, indexed on the fly.
-    if let Some((path, queue)) = &assembly_variants {
-        let empty = htsjdk_vcf::header::VcfHeader {
-            lines: Vec::new(),
-            samples: Vec::new(),
-        };
-        let text = super::write_vcf_strict_or_lenient(
-            false,
-            &empty,
-            &queue.lock().expect("a sink").records(),
-        )?;
-        super::write_variant_file(
-            parser,
-            path,
-            &text,
-            true,
-            false,
-            Some(
-                header
-                    .sequences
-                    .iter()
-                    .map(|s| (s.name.clone(), s.length))
-                    .collect(),
-            ),
-        )?;
-    }
-    drop(random);
-    // A failure mid-traversal still writes the calls before it, as the writer closes.
-    let mut f1r2_files = None;
-    let (called_calls, callable_sites, failure) = match called {
-        Ok(output) => {
-            f1r2_files = output.f1r2_files;
-            (output.calls, output.callable_sites, None)
-        }
-        Err(error) if error.class == "PortLimitation" => return Err(limitation(&error.message)),
-        Err(error) => (
-            error.calls_before,
-            0,
-            // A `UserException` is reported as a user error, by its message alone.
-            Some(if let Some(thrown) = refused.take() {
-                thrown
-            } else if error.class.contains("UserException") {
-                Thrown::user(error.message)
-            } else {
-                Thrown::non_user(java_class_name(&error.class), error.message)
-            }),
-        ),
-    };
-
     // `Mutect2Engine.writeHeader`.
     let compound = |key: &str, id: &str, number: Cardinality, line_type: LineType, text: &str| {
         HeaderLine::Compound {
@@ -903,9 +862,8 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     }
     lines.extend(contig_lines(&header.sequences));
     let mut vcf_header = VcfHeader { lines, samples };
-    let mut written = called_calls;
     // `SomaticGVCFWriter`: the reference records combined into blocks by TLOD band.
-    if emit_mode == "GVCF" {
+    let combiner = if emit_mode == "GVCF" {
         let bands: Vec<f64> = {
             let given: Vec<f64> = super::arguments(parser, "gvcf-lod-band")
                 .iter()
@@ -927,22 +885,83 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         let (partitions, precision) = gatk_tools::gvcf_blocks::parse_lod_partitions(&bands)
             .map_err(|message| Thrown::non_user("java.lang.IllegalArgumentException", message))?;
         gatk_tools::gvcf_blocks::add_ranges_to_header(&mut vcf_header, &partitions);
-        let mut combiner =
-            gatk_tools::gvcf_blocks::SomaticBlockCombiner::new(partitions, precision);
-        let mut combined = Vec::new();
-        for vc in written {
-            combiner
-                .submit(vc)
-                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
-            combined.extend(combiner.drain());
-        }
-        combiner.end_of_input();
-        combined.extend(combiner.drain());
-        written = combined;
+        Some(gatk_tools::gvcf_blocks::SomaticBlockCombiner::new(
+            partitions, precision,
+        ))
+    } else {
+        None
+    };
+    apply_sites_only(parser, &mut vcf_header, &mut []);
+    let mut calls = CallWriter {
+        combiner,
+        // `--max-variants-per-shard` splits the whole text.
+        sink: (stream && number_or(parser, "max-variants-per-shard", 0) <= 0)
+            .then(|| RecordSink::open(parser, &output, &vcf_header)),
+        held: Vec::new(),
+        stopped: None,
+    };
+    let called = m2::call_variants(
+        &walker_reads,
+        &header,
+        &traversal,
+        &arguments,
+        &resources,
+        &annotator,
+        &mut contig_bases,
+        &mut random,
+        assembly_variants.as_ref().map(|(_, queue)| queue),
+        &mut |region| calls.take(region),
+    );
+    // `--debug-assembly-variants-out`: an empty header, the queue, indexed on the fly.
+    if let Some((path, queue)) = &assembly_variants {
+        let empty = htsjdk_vcf::header::VcfHeader {
+            lines: Vec::new(),
+            samples: Vec::new(),
+        };
+        let text = super::write_vcf_strict_or_lenient(
+            false,
+            &empty,
+            &queue.lock().expect("a sink").records(),
+        )?;
+        super::write_variant_file(
+            parser,
+            path,
+            &text,
+            true,
+            false,
+            Some(
+                header
+                    .sequences
+                    .iter()
+                    .map(|s| (s.name.clone(), s.length))
+                    .collect(),
+            ),
+        )?;
     }
-    apply_sites_only(parser, &mut vcf_header, &mut written);
-    let text = write_vcf_honouring_lenient(parser, &vcf_header, &written)?;
-    write_variant_output(parser, &output, &text)?;
+    drop(random);
+    // A failure mid-traversal still writes the calls before it, as the writer closes.
+    let mut f1r2_files = None;
+    let (callable_sites, failure) = match called {
+        Ok(output) => {
+            f1r2_files = output.f1r2_files;
+            (output.callable_sites, None)
+        }
+        Err(error) if error.class == "PortLimitation" => return Err(limitation(&error.message)),
+        Err(error) if error.class == m2::RESOURCE_UNREAD => return Err(streamed_run_restart()),
+        Err(error) => (
+            0,
+            // A `UserException` is reported as a user error, by its message alone.
+            Some(if let Some(thrown) = refused.take() {
+                thrown
+            } else if error.class.contains("UserException") {
+                Thrown::user(error.message)
+            } else {
+                Thrown::non_user(java_class_name(&error.class), error.message)
+            }),
+        ),
+    };
+
+    calls.finish(parser, &output, &vcf_header)?;
     // `SomaticGenotypingEngine.close`, a failed run's too: each dataset as far as it got, and the
     // contig and read group tables beside it.
     if let Some(permutect) = &arguments.permutect {
@@ -991,6 +1010,64 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     }
     // `onTraversalSuccess` returns "SUCCESS", which `handleResult` prints.
     Ok(Some("SUCCESS".to_string()))
+}
+
+/// The calls on their way to the output, in GVCF mode through `SomaticGVCFWriter`'s blocks.
+struct CallWriter<'h> {
+    combiner: Option<gatk_tools::gvcf_blocks::SomaticBlockCombiner>,
+    /// `None` when the output needs the calls whole: they go to `held`.
+    sink: Option<RecordSink<'h>>,
+    held: Vec<htsjdk_vcf::variant::VariantContext>,
+    /// Why nothing more is taken, reported once the traversal is over.
+    stopped: Option<Thrown>,
+}
+
+impl CallWriter<'_> {
+    fn take(&mut self, calls: Vec<htsjdk_vcf::variant::VariantContext>) {
+        let Some(combiner) = &mut self.combiner else {
+            return self.write(calls);
+        };
+        for call in calls {
+            if self.stopped.is_none() {
+                self.stopped = (combiner.submit(call).err())
+                    .map(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+            }
+        }
+        let ready = combiner.drain();
+        self.write(ready);
+    }
+
+    fn write(&mut self, mut records: Vec<htsjdk_vcf::variant::VariantContext>) {
+        match &mut self.sink {
+            _ if self.stopped.is_some() => {}
+            None => self.held.append(&mut records),
+            // The encoder's refusal is worded by the run that holds the calls.
+            Some(sink) => {
+                if !sink.write(&mut records, &|_| true) {
+                    self.stopped = Some(streamed_run_restart());
+                }
+            }
+        }
+    }
+
+    /// The output, after a failed traversal too: the reference's writer closes with the calls made
+    /// before it.
+    fn finish(mut self, parser: &Parser, output: &str, header: &VcfHeader) -> Result<(), Thrown> {
+        if let Some(combiner) = &mut self.combiner {
+            combiner.end_of_input();
+            let last = combiner.drain();
+            self.write(last);
+        }
+        if let Some(stopped) = self.stopped {
+            return Err(stopped);
+        }
+        if let Some(sink) = self.sink {
+            return sink.finish().map(drop);
+        }
+        apply_sites_only(parser, &mut header.clone(), &mut self.held);
+        let text = write_vcf_honouring_lenient(parser, header, &self.held)?;
+        write_variant_output(parser, output, &text)
+    }
 }
 
 /// Whether a read overlaps a shard's padded intervals, which is all `ReadShard`'s query hands the
@@ -1058,6 +1135,173 @@ fn reaches(spans: &[(i32, i32)], start: i32, end: i32) -> bool {
     spans
         .get(at)
         .is_some_and(|&(span_start, _)| span_start <= end)
+}
+
+/// `--germline-resource` or `--panel-of-normals`, each record kept only for what Mutect2 asks of it
+/// ([`m2::slim`]). A chromosome of gnomAD is five million records, and `FeatureDataSource` decodes
+/// only the ones its index finds near a query: with `near` and a tabix index, so does this. Else the
+/// records that can overlap the traversal are held.
+fn resource(
+    path: &str,
+    traversal: &[gatk_engine::interval::SimpleInterval],
+    near: bool,
+) -> Result<m2::Resource, Thrown> {
+    if let Some(indexed) = near.then(|| IndexedResource::open(path)).flatten() {
+        return Ok(m2::Resource::near(Box::new(indexed)));
+    }
+    Ok(m2::Resource::held(match resource_near(path, traversal) {
+        Some(records) => records,
+        None => resource_records(path)?,
+    }))
+}
+
+/// A tabix-indexed VCF read from wherever Mutect2's loci are.
+struct IndexedResource {
+    path: String,
+    /// Each contig's linear index.
+    index: std::collections::HashMap<String, Vec<u64>>,
+    /// The header, which the records being read borrow: one per run.
+    file: &'static htsjdk_vcf::reader::VcfFile,
+    header_lines: usize,
+    contig: String,
+    records: Option<crate::vcf_stream::Records<'static>>,
+}
+
+impl IndexedResource {
+    /// `None` for a file that is not read this way.
+    fn open(path: &str) -> Option<Self> {
+        let index = super::genomicsdb_import_runner::linear_index(&format!("{path}.tbi"))?;
+        let (codec, mut reader) = super::open_feature_stream(path).ok()?;
+        if codec != gatk_tools::feature_codec::Codec::Vcf {
+            return None;
+        }
+        let (header, header_lines) = reader.read_header().ok()?;
+        Some(IndexedResource {
+            path: path.to_string(),
+            index: index.into_iter().collect(),
+            file: Box::leak(Box::new(htsjdk_vcf::reader::read_vcf(&header).ok()?)),
+            header_lines,
+            contig: String::new(),
+            records: None,
+        })
+    }
+}
+
+impl m2::IndexedRecords for IndexedResource {
+    fn seek(&mut self, contig: &str, start: i32) -> Result<(), String> {
+        use crate::vcf_stream::{Body, Records};
+        self.contig = contig.to_string();
+        // A contig the index does not name has no record.
+        self.records = match self.index.get(contig) {
+            None => None,
+            Some(offsets) if offsets.is_empty() => None,
+            Some(offsets) => {
+                let reader = super::genomicsdb_import_runner::open_at(&self.path, offsets, start)
+                    .ok_or_else(|| {
+                    format!("{} cannot be read at {contig}:{start}", self.path)
+                })?;
+                Some(Records::new(
+                    Body::Stream(reader),
+                    self.file,
+                    self.header_lines,
+                ))
+            }
+        };
+        Ok(())
+    }
+
+    fn next(&mut self, floor: i64) -> Result<Option<htsjdk_vcf::variant::VariantContext>, String> {
+        use crate::vcf_stream::Taken;
+        let Some(records) = &mut self.records else {
+            return Ok(None);
+        };
+        let contig = self.contig.as_bytes();
+        // A line of another contig ends this one's; one that ends before `floor` is passed over.
+        let mut take = |line: &str| match line_span(line.as_bytes()) {
+            Some((name, ..)) if name != contig => Some(true),
+            Some((_, _, end)) if i64::from(end) < floor => Some(false),
+            _ => None,
+        };
+        loop {
+            match records.next_with(&mut take) {
+                None | Some(Ok(Taken::Line(true))) => return Ok(None),
+                Some(Ok(Taken::Line(false))) => {}
+                Some(Ok(Taken::Record(record))) => return Ok(Some(record)),
+                Some(Err(failure)) => return Err(format!("{failure:?}")),
+            }
+        }
+    }
+}
+
+/// How far from an interval a resource record is still decoded. The queries are all inside the
+/// traversal (`isActive` at each locus, genotyping at each call), so this is slack, not a window.
+const RESOURCE_MARGIN: i32 = 1000;
+
+/// The resource's records that can overlap the traversal, streamed and slimmed one at a time.
+/// `None` for a file this does not read this way, or one with a line that would refuse:
+/// [`resource_records`] then reads it whole and refuses in its words.
+fn resource_near(
+    path: &str,
+    traversal: &[gatk_engine::interval::SimpleInterval],
+) -> Option<Vec<htsjdk_vcf::variant::VariantContext>> {
+    use crate::vcf_stream::{Body, Records};
+    let (codec, mut reader) = super::open_feature_stream(path).ok()?;
+    if codec != gatk_tools::feature_codec::Codec::Vcf {
+        return None;
+    }
+    let (header, header_lines) = reader.read_header().ok()?;
+    let file = htsjdk_vcf::reader::read_vcf(&header).ok()?;
+    let spans = traversal_spans(traversal);
+    Records::new(Body::Stream(reader), &file, header_lines)
+        .skipping(|line| !near_traversal(line.as_bytes(), &spans))
+        .map(|record| record.map(m2::slim).ok())
+        .collect()
+}
+
+/// Each contig's traversal, widened by [`RESOURCE_MARGIN`], as [`merged_spans`]: a line is then
+/// one binary search however many intervals `-L` gives.
+type Spans = std::collections::HashMap<Vec<u8>, Vec<(i32, i32)>>;
+
+fn traversal_spans(traversal: &[gatk_engine::interval::SimpleInterval]) -> Spans {
+    let mut spans = Spans::new();
+    for interval in traversal {
+        spans
+            .entry(interval.contig.as_bytes().to_vec())
+            .or_default()
+            .push((
+                interval.start.saturating_sub(RESOURCE_MARGIN),
+                interval.end.saturating_add(RESOURCE_MARGIN),
+            ));
+    }
+    for contig in spans.values_mut() {
+        *contig = merged_spans(std::mem::take(contig));
+    }
+    spans
+}
+
+/// Whether a VCF data line can overlap the traversal, from its text.
+fn near_traversal(line: &[u8], spans: &Spans) -> bool {
+    line_span(line).is_none_or(|(contig, start, end)| {
+        spans
+            .get(contig)
+            .is_some_and(|contig| reaches(contig, start, end))
+    })
+}
+
+/// A VCF data line's contig, start and end, from its text: the end is the start plus the reference
+/// length, unless an `END` or a symbolic allele says otherwise, which leaves it open.
+fn line_span(line: &[u8]) -> Option<(&[u8], i32, i32)> {
+    let mut fields = line.split(|byte| *byte == b'\t');
+    let contig = fields.next()?;
+    let start: i32 = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let (reference, alternate) = (fields.nth(1)?, fields.next()?);
+    let info = fields.nth(2).unwrap_or_default();
+    let end = if alternate.contains(&b'<') || info.windows(4).any(|window| window == b"END=") {
+        i32::MAX
+    } else {
+        start.saturating_add(reference.len() as i32 - 1)
+    };
+    Some((contig, start, end))
 }
 
 /// A feature input the engine queries, read whole: a path that is not there is refused as
@@ -1155,5 +1399,28 @@ mod tests {
         // An unmapped read's start and end are 0, before every span.
         assert!(!super::reaches(&spans, 0, 0));
         assert!(!super::reaches(&[], 1, 10));
+    }
+
+    #[test]
+    fn a_resource_line_is_kept_when_it_can_reach_the_traversal() {
+        // Two intervals 1500 apart merge, with the margin, into 9000..=26500.
+        let spans = super::traversal_spans(&[
+            gatk_engine::interval::SimpleInterval::new("chr20", 21_500, 25_500).unwrap(),
+            gatk_engine::interval::SimpleInterval::new("chr20", 10_000, 20_000).unwrap(),
+        ]);
+        assert_eq!(spans[b"chr20".as_slice()], [(9_000, 26_500)]);
+        let near = |line: &str| super::near_traversal(line.as_bytes(), &spans);
+        assert!(near("chr20\t21001\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(!near("chr20\t26501\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(near("chr20\t15000\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(near("chr20\t9000\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(near("chr20\t8990\t.\tACGTACGTACGT\tA\t.\t.\tAF=0.1"));
+        assert!(!near("chr20\t8990\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(!near("chr21\t15000\t.\tA\tC\t.\t.\tAF=0.1"));
+        // Its end is not its reference's: kept wherever it starts before the traversal.
+        assert!(near("chr20\t100\t.\tA\t<DEL>\t.\t.\t."));
+        assert!(near("chr20\t100\t.\tA\tC\t.\t.\tEND=50000"));
+        // A line this cannot read is left to the decoder, which refuses it.
+        assert!(near("chr20\tnot-a-position\t.\tA\tC\t.\t.\t."));
     }
 }

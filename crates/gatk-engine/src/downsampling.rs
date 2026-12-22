@@ -143,11 +143,13 @@ impl<'a, T> ReservoirDownsampler<'a, T> {
 /// generator once a start holds more than `target` reads, and a read with no assigned position
 /// passes through untouched. The positions are compared on the assigned contig and start, which
 /// is what `ReadCoordinateComparator.compareCoordinates` asks.
+///
+/// Answers the places in `reads` of the reads kept, in the order they come out.
 pub fn positional_downsample(
     reads: &[htsjdk_bam::record::BamRecord],
     target: usize,
     random: &mut JavaRandom,
-) -> Vec<htsjdk_bam::record::BamRecord> {
+) -> Vec<usize> {
     positional_downsample_with(reads, target, random, false)
 }
 
@@ -158,36 +160,46 @@ pub fn positional_downsample_with(
     target: usize,
     random: &mut JavaRandom,
     non_random: bool,
-) -> Vec<htsjdk_bam::record::BamRecord> {
-    let mut out = Vec::with_capacity(reads.len());
-    let mut reservoir: ReservoirDownsampler<'_, htsjdk_bam::record::BamRecord> =
-        ReservoirDownsampler::new(target);
-    let mut previous: Option<(i32, i32)> = None;
-    let drain = |reservoir: &mut ReservoirDownsampler<'_, htsjdk_bam::record::BamRecord>,
-                 out: &mut Vec<htsjdk_bam::record::BamRecord>| {
-        reservoir.signal_end_of_input();
-        out.extend(reservoir.consume_finalized_items().into_iter().cloned());
-        reservoir.reset_stats();
-    };
-    for read in reads {
-        let position = (read.reference_index, read.alignment_start);
-        if previous.is_some_and(|p| p != position) {
-            drain(&mut reservoir, &mut out);
+) -> Vec<usize> {
+    let places: Vec<usize> = (0..reads.len()).collect();
+    let mut kept = Vec::with_capacity(reads.len());
+    for pile in places.chunk_by(|&a, &b| {
+        (reads[a].reference_index, reads[a].alignment_start)
+            == (reads[b].reference_index, reads[b].alignment_start)
+    }) {
+        let first = &reads[pile[0]];
+        // A reservoir gives back as it came a pile it has the slots for, without a draw.
+        if first.reference_index < 0 || first.alignment_start <= 0 || pile.len() <= target {
+            kept.extend_from_slice(pile);
+            continue;
         }
-        if read.reference_index < 0 || read.alignment_start <= 0 {
-            out.push(read.clone());
+        let mut slots = if non_random {
+            SlotSource::NonRandom
         } else {
-            let mut slots = if non_random {
-                SlotSource::NonRandom
-            } else {
-                SlotSource::Random(random)
-            };
-            reservoir.submit(read, &read.read_name, &mut slots);
-        }
-        previous = Some(position);
+            SlotSource::Random(random)
+        };
+        kept.extend(reservoir(reads, pile.iter(), target, &mut slots));
     }
-    drain(&mut reservoir, &mut out);
-    out
+    kept
+}
+
+/// A `ReservoirDownsampler` of `target` slots over the reads at `places`: the places kept.
+fn reservoir<'p>(
+    reads: &[htsjdk_bam::record::BamRecord],
+    places: impl Iterator<Item = &'p usize>,
+    target: usize,
+    slots: &mut SlotSource<'_>,
+) -> Vec<usize> {
+    let mut reservoir = ReservoirDownsampler::new(target);
+    for place in places {
+        reservoir.submit(place, &reads[*place].read_name, slots);
+    }
+    reservoir.signal_end_of_input();
+    reservoir
+        .consume_finalized_items()
+        .into_iter()
+        .copied()
+        .collect()
 }
 
 /// `MutectDownsampler` over a coordinate-sorted stream, run to exhaustion.
@@ -199,13 +211,15 @@ pub fn positional_downsample_with(
 /// mapping quality **above** 50 only, drawing from the shared generator. A zero or negative
 /// maximum is no maximum. Each finished stride is sorted by start, as `consumeFinalizedItems`
 /// sorts what it hands back.
+///
+/// Answers the places in `reads` of the reads kept, in the order they come out.
 pub fn mutect_downsample(
     reads: &[htsjdk_bam::record::BamRecord],
     max_reads_per_alignment_start: i32,
     max_suspicious_reads_per_alignment_start: i32,
     stride: i32,
     random: &mut JavaRandom,
-) -> Vec<htsjdk_bam::record::BamRecord> {
+) -> Vec<usize> {
     const SUSPICIOUS_MAPPING_QUALITY: u8 = 50;
     let stride = stride.max(1);
     let max_coverage = if max_reads_per_alignment_start <= 0 {
@@ -218,42 +232,33 @@ pub fn mutect_downsample(
     } else {
         (stride * max_suspicious_reads_per_alignment_start) as usize
     };
-    let mut out: Vec<htsjdk_bam::record::BamRecord> = Vec::with_capacity(reads.len());
-    let mut pending: Vec<&htsjdk_bam::record::BamRecord> = Vec::new();
+    let mut out: Vec<usize> = Vec::with_capacity(reads.len());
+    let mut pending: Vec<usize> = Vec::new();
     let mut first: Option<(i32, i32)> = None;
     let mut reject = false;
     let mut suspicious = 0usize;
-    let finalize = |pending: &mut Vec<&htsjdk_bam::record::BamRecord>,
-                    reject: bool,
-                    out: &mut Vec<htsjdk_bam::record::BamRecord>,
-                    random: &mut JavaRandom| {
-        if !reject {
-            let mut batch: Vec<htsjdk_bam::record::BamRecord> = if pending.len() <= max_coverage {
-                pending.iter().map(|r| (*r).clone()).collect()
-            } else {
-                let mut reservoir: ReservoirDownsampler<'_, htsjdk_bam::record::BamRecord> =
-                    ReservoirDownsampler::new(max_coverage);
-                for read in pending
-                    .iter()
-                    .filter(|r| r.mapping_quality > SUSPICIOUS_MAPPING_QUALITY)
-                {
-                    reservoir.submit(read, &read.read_name, &mut SlotSource::Random(random));
+    let finalize =
+        |pending: &mut Vec<usize>, reject: bool, out: &mut Vec<usize>, random: &mut JavaRandom| {
+            if !reject {
+                if pending.len() > max_coverage {
+                    let passing = pending.iter().filter(|&&place| {
+                        reads[place].mapping_quality > SUSPICIOUS_MAPPING_QUALITY
+                    });
+                    *pending = reservoir(
+                        reads,
+                        passing,
+                        max_coverage,
+                        &mut SlotSource::Random(random),
+                    );
                 }
-                reservoir.signal_end_of_input();
-                reservoir
-                    .consume_finalized_items()
-                    .into_iter()
-                    .cloned()
-                    .collect()
-            };
-            batch.sort_by_key(|r| r.alignment_start);
-            out.extend(batch);
-        }
-        pending.clear();
-    };
-    for read in reads {
+                pending.sort_by_key(|&place| reads[place].alignment_start);
+                out.append(pending);
+            }
+            pending.clear();
+        };
+    for (place, read) in reads.iter().enumerate() {
         if read.reference_index < 0 || read.alignment_start <= 0 {
-            out.push(read.clone());
+            out.push(place);
             continue;
         }
         match first {
@@ -274,7 +279,7 @@ pub fn mutect_downsample(
             suspicious += 1;
         }
         reject |= suspicious >= max_suspicious;
-        pending.push(read);
+        pending.push(place);
     }
     finalize(&mut pending, reject, &mut out, random);
     out

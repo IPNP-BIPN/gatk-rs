@@ -131,7 +131,11 @@ impl Well19937c {
     /// out one static instance and this returns a fresh one, so the port creates it once and
     /// passes the same `&mut Well19937c` to every consumer.
     pub fn gatk() -> Self {
-        Well19937c::from_long(crate::java_random::GATK_RANDOM_SEED)
+        // Seeded once and copied: every locus iterator makes one, most of them never drawn from.
+        static SEEDED: std::sync::OnceLock<Well19937c> = std::sync::OnceLock::new();
+        SEEDED
+            .get_or_init(|| Well19937c::from_long(crate::java_random::GATK_RANDOM_SEED))
+            .clone()
     }
 
     /// `setSeed(int[] seed)`.
