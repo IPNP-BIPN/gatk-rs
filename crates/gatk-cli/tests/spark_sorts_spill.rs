@@ -1,4 +1,5 @@
-//! Every sort of the Spark tools gives the same files whether its reads fit in memory or not.
+//! Every sort of the Spark tools gives the same files whether its reads fit in memory or not, and a
+//! pipeline keeps no more of its reads on disk than it must.
 
 use gatk_tools::external_sort::MOST_BUDGET;
 use std::collections::BTreeMap;
@@ -153,4 +154,49 @@ fn a_sort_that_spills_writes_what_one_in_memory_does() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Inflated, the reads of a genome are eight times its BAM, which the disk may not have room for.
+#[test]
+fn the_reads_of_a_pipeline_are_deflated_between_its_steps() {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-pipeline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let bases = "ACGTTGCA".repeat(75);
+    let mut sam = String::from(
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n\
+         @RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n",
+    );
+    // 3 MB of records.
+    for at in 0..6000 {
+        let start = at / 60;
+        let (read, qualities) = (&bases[start..start + 300], "?".repeat(300));
+        let place = format!("0\tchr1\t{}\t60\t300M\t*\t0\t0", start + 1);
+        writeln!(sam, "r{at}\t{place}\t{read}\t{qualities}\tRG:Z:g1").unwrap();
+    }
+    for (name, text) in [
+        ("in.sam", sam.as_str()),
+        ("ref.fasta", &format!(">chr1\n{bases}\n")),
+        ("ref.fasta.fai", "chr1\t600\t6\t600\t601\n"),
+        ("ref.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:600\n"),
+        (
+            "sites.vcf",
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        ),
+    ] {
+        std::fs::write(dir.join(name), text).expect("an input");
+    }
+    // No file past a thousand blocks, of 512 bytes or of 1024 as the shell has it.
+    let line = "ulimit -f 1000 && exec \"$0\" ReadsPipelineSpark -I in.sam -R ref.fasta \
+                --known-sites sites.vcf -O out.vcf --tmp-dir .";
+    let output = std::process::Command::new("sh")
+        .args(["-c", line, env!("CARGO_BIN_EXE_gatk-rs")])
+        .current_dir(&dir)
+        .output()
+        .expect("the tool runs");
+    let written = std::fs::metadata(dir.join("out.vcf")).is_ok();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}: {stderr}", output.status);
+    assert!(written, "{stderr}");
 }

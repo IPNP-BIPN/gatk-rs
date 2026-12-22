@@ -16936,6 +16936,24 @@ pub(crate) fn recalibration_table(
     intervals: &[gatk_engine::interval::SimpleInterval],
     filters: &[gatk_tools::filter_resolution::ResolvedFilter],
 ) -> Result<Result<String, gatk_engine::base_recalibration_engine::EngineError>, Thrown> {
+    let reads = || gatk_tools::read_walker::traverse_iter(source, intervals, false, |_| true);
+    recalibration_table_of(parser, (source.header(), reads), header, filters)
+}
+
+/// [`recalibration_table`] of the reads under a header, which are asked for once the reference and
+/// the known sites are open.
+pub(crate) fn recalibration_table_of<R>(
+    parser: &Parser,
+    (reads_header, reads): (
+        &SamHeader,
+        impl FnOnce() -> Result<R, gatk_engine::reads::ReadsError>,
+    ),
+    header: &SamHeader,
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+) -> Result<Result<String, gatk_engine::base_recalibration_engine::EngineError>, Thrown>
+where
+    R: Iterator<Item = Result<BamRecord, gatk_engine::reads::ReadsError>>,
+{
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
@@ -17016,15 +17034,18 @@ pub(crate) fn recalibration_table(
     };
     let quantizing_levels = number_or(parser, "quantizing-levels", 16);
     let filter = read_filter(parser, filters, header)?;
-    let table = gatk_tools::base_recalibrator::base_recalibrator(
-        source,
-        &mut bases,
-        &known_sites,
-        &arguments_for_engine,
-        quantizing_levels,
-        &filter,
-        intervals,
-    );
+    let table = reads()
+        .map_err(gatk_tools::base_recalibrator::BaseRecalibratorError::Reads)
+        .and_then(|reads| {
+            gatk_tools::base_recalibrator::base_recalibrator(
+                reads_header,
+                reads.filter(|read| read.as_ref().map_or(true, &filter)),
+                &mut bases,
+                &known_sites,
+                &arguments_for_engine,
+                quantizing_levels,
+            )
+        });
     let error = match table {
         Ok(table) => return Ok(Ok(table)),
         // The context sizes are looked at before the traversal, on the driver.

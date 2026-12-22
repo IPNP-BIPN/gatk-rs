@@ -3645,7 +3645,7 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     let aligner = bwa_aligner(true, &image, &aligned_header)?;
     let traversal: Traversal = (&source, &intervals, &filter);
     let aligned = bwa_align(traversal, true, aligner, &aligned_header)?;
-    let aligned = scratch_reads(parser, &aligned_header, None, aligned.map(whole_part))?;
+    let aligned = scratch_reads(parser, &aligned_header, false, aligned)?;
     let glance = |_, fields| -> Result<Glances<'_, Thrown>, Thrown> {
         let reads = glanced(&[], (&aligned, &[], &|_| true), fields).map_err(traversal_failure)?;
         Ok(Box::new(reads.map(|read| read.map_err(traversal_failure))))
@@ -6199,7 +6199,7 @@ fn mark_verdicts<'a>(
 /// sort is stable, so the two only differ between reads it ties; those share a name and every
 /// flag, which the name order ties as well, except through the `HI` tag. Where a read carries one,
 /// the name order is restored first.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum MarkedOrder {
     Any,
     ByNameFirst,
@@ -6220,7 +6220,12 @@ fn sort_marked<'a>(
         MarkedOrder::InPlace(count) => {
             let output = output.to_string();
             let sorted = gatk_tools::external_sort::sort_in_place(
-                marked.map(|read| read.map(|read| SortedRead::from(read.into()))),
+                marked.map(|read| {
+                    read.map(|read| match read.into() {
+                        Written::Given(read) => SortedRead::Whole(read),
+                        Written::Sorted(read) => read,
+                    })
+                }),
                 SORT_BUDGET,
                 tmp_dir(parser),
                 move |error| sort_failure(&output)(error),
@@ -6295,8 +6300,8 @@ fn mark_arguments(
 /// The duplicates stay: only `MarkDuplicatesSpark.runTool` removes any, and `new
 /// OpticalDuplicateFinder()` is the default regex and distance whatever the tool was given.
 ///
-/// Between two steps the reads lie in `--tmp-dir`, and the caller is handed the last of those
-/// files, which holds every read: the caller's filters are for it to put them through.
+/// The caller is handed a file of `--tmp-dir` that holds every read: the caller's filters are for it
+/// to put them through.
 pub(super) fn reads_pipeline_reads(
     parser: &Parser,
     source: &ReadsDataSource,
@@ -6318,7 +6323,7 @@ pub(super) fn reads_pipeline_reads(
             let paired = !flag(parser, "single-end-alignment");
             let aligner = bwa_aligner(paired, image, aligned)?;
             let reads = bwa_align((source, intervals, &filter), paired, aligner, aligned)?;
-            Some(scratch_reads(parser, aligned, None, reads.map(whole_part))?)
+            Some(scratch_reads(parser, aligned, false, reads)?)
         }
         None => None,
     };
@@ -6352,7 +6357,7 @@ pub(super) fn reads_pipeline_reads(
         eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
     };
-    let (mut answers, order) = mark_verdicts(
+    let (answers, order) = mark_verdicts(
         parser,
         header,
         grouped,
@@ -6361,18 +6366,31 @@ pub(super) fn reads_pipeline_reads(
         settings,
         failure,
     )?;
-    let marked = (0..).zip(reads(0)?).map(|(ordinal, record)| {
-        let mut record = record?;
-        answers.mark(ordinal, &mut record);
-        Ok(record)
-    });
+    let answers = RefCell::new(answers);
     let mut reads_header = header.clone();
     reads_header.set_sort_order("coordinate");
     let scratch = tmp_dir(parser).display().to_string();
-    let sorted = sort_marked(parser, marked, order, &scratch)?;
-    let sorted = partition_reads(sorted, 1, None, &scratch)?;
-    let coordinate = Some("coordinate");
-    let marked = scratch_reads(parser, &reads_header, coordinate, sorted)?;
+    let sorted = || -> Result<Reads<'_>, Thrown> {
+        let marked = (0..).zip(reads(0)?).map(|(ordinal, record)| {
+            let mut record = record?;
+            answers.borrow_mut().mark(ordinal, &mut record);
+            Ok(record)
+        });
+        let sorted = sort_marked(parser, marked, order, &scratch)?;
+        Ok(Box::new(taken_records(sorted, &scratch)?))
+    };
+    // The table and the recalibration both ask for the marked reads. Reads that come in place are
+    // marked again, which is cheaper than writing them down; the others are sorted only once.
+    let sorted_once = match order {
+        MarkedOrder::InPlace(_) => None,
+        _ => Some(scratch_reads(parser, &reads_header, true, sorted()?)?),
+    };
+    let marked = || -> Result<Reads<'_>, Thrown> {
+        match &sorted_once {
+            Some(file) => Ok(Box::new(traversed((file, &[], &|_| true))?)),
+            None => sorted(),
+        }
+    };
 
     let mut for_table = Vec::new();
     for name in [
@@ -6388,23 +6406,26 @@ pub(super) fn reads_pipeline_reads(
             negated: false,
         });
     }
-    let table = super::recalibration_table(parser, &marked, header, &[], &for_table)?
-        .map_err(table_task_failure)?;
+    let mut refused = None;
+    let counted = marked()?.map_while(|read| read.map_err(|error| refused = Some(error)).ok());
+    let counted = (&reads_header, || Ok(counted.map(Ok)));
+    let table = super::recalibration_table_of(parser, counted, header, &for_table);
+    if let Some(thrown) = refused {
+        return Err(thrown);
+    }
+    let table = table?.map_err(table_task_failure)?;
     tables_combine(header)?;
     let finished = gatk_tools::apply_bqsr::with_transformer(
         header,
         &table,
         &super::apply_bqsr_arguments(parser),
         |apply| {
-            let recalibrated = traversed((&marked, &[], &|_| true))?.map(|record| {
-                let record = apply(&record?).map_err(apply_bqsr_thrown)?;
-                Ok((0, Some(record.into())))
-            });
-            scratch_reads(parser, &reads_header, coordinate, recalibrated)
+            let recalibrated = marked()?.map(|record| apply(&record?).map_err(apply_bqsr_thrown));
+            scratch_reads(parser, &reads_header, true, recalibrated)
         },
     )
     .map_err(apply_bqsr_thrown)??;
-    drop(marked);
+    drop(sorted_once);
     if let Some(output_bam) = argument(parser, "output-bam") {
         let every = traversed((&finished, &[], &|_| true))?;
         write_spark_sorted(parser, header, every, &output_bam, None)?;
@@ -6412,34 +6433,43 @@ pub(super) fn reads_pipeline_reads(
     Ok((finished, reads_header))
 }
 
-/// A read of an output, or of a file on the way to one, in one partition.
-fn whole_part(read: Result<BamRecord, Thrown>) -> Part {
-    read.map(|read| (0, Some(read.into())))
-}
-
 /// Reads as a source of their own, over a file of `--tmp-dir` that is gone once the source is, with
-/// its index where they come in coordinate order.
+/// its index if they come in coordinate order. It is deflated, at the level that costs least:
+/// inflated, the reads of a genome are eight times its BAM.
 fn scratch_reads(
     parser: &Parser,
     header: &SamHeader,
-    order: Option<&str>,
-    parts: impl Iterator<Item = Part>,
+    in_order: bool,
+    reads: impl Iterator<Item = Result<BamRecord, Thrown>>,
 ) -> Result<ReadsDataSource, Thrown> {
-    let lost = |error: String| Thrown::non_user(PORT_FAILURE, error);
-    let directory =
-        tempfile::tempdir_in(tmp_dir(parser)).map_err(|error| lost(error.to_string()))?;
-    let path = directory.path().join("reads.bam").display().to_string();
-    let (_, deflater) = output_compression(parser);
-    let indexed = order == Some("coordinate");
-    write_bam_parts(header, order, parts, &path, (indexed, None), (0, deflater))?;
-    // Unlinked with its directory on the way out, and open until then.
-    let index = format!("{path}.bai");
-    let (path, index) = (std::path::Path::new(&path), std::path::Path::new(&index));
-    match indexed {
-        true => ReadsDataSource::open(path, index),
-        false => ReadsDataSource::open_unindexed(path),
+    let lost = |error: std::io::Error| Thrown::non_user(PORT_FAILURE, error.to_string());
+    let unread = |error: ReadsError| Thrown::non_user(PORT_FAILURE, format!("{error:?}"));
+    let directory = tempfile::tempdir_in(tmp_dir(parser)).map_err(lost)?;
+    let [path, index] = ["reads.bam", "reads.bam.bai"].map(|name| directory.path().join(name));
+    let file = std::fs::File::create(&path).map_err(lost)?;
+    let mut refused = None;
+    let reads = reads.map_while(|read| read.map_err(|error| refused = Some(error)).ok());
+    let written = gatk_tools::sam_output::write_stream(
+        std::io::BufWriter::with_capacity(1 << 20, file),
+        header,
+        reads.map(Ok),
+        in_order,
+        1,
+        htsjdk_bgzf::Deflater::Gkl,
+    );
+    if let Some(thrown) = refused {
+        return Err(thrown);
     }
-    .map_err(|error| lost(format!("{error:?}")))
+    let (_, bai) = written.map_err(unread)?;
+    // Unlinked with its directory on the way out, and open until then.
+    match bai {
+        Some(bai) => {
+            std::fs::write(&index, bai).map_err(lost)?;
+            ReadsDataSource::open(&path, &index)
+        }
+        None => ReadsDataSource::open_unindexed(&path),
+    }
+    .map_err(unread)
 }
 
 /// Whether an unsorted write to `output` can take its reads as they come. A sharded output writes

@@ -524,7 +524,8 @@ impl SortedRead {
 }
 
 /// The sort by coordinate of reads whose [`file_order`] never goes down: the reads of one place are
-/// all it holds, within `budget`, and it writes no run for the others.
+/// all it holds, within `budget`, and it writes no run for the others. A whole read is encoded only
+/// if it has others to be sorted among.
 pub fn sort_in_place<E>(
     reads: impl Iterator<Item = Result<SortedRead, E>>,
     budget: usize,
@@ -554,7 +555,13 @@ pub fn sort_in_place<E>(
         let pushed = [Ok(first), second]
             .into_iter()
             .chain(std::iter::from_fn(next))
-            .try_for_each(|read| sorter.push(read?).map_err(&failed));
+            .try_for_each(|read| {
+                let read = match read? {
+                    SortedRead::Whole(read) => SortedRead::new(*read),
+                    encoded => encoded,
+                };
+                sorter.push(read).map_err(&failed)
+            });
         match pushed.and_then(|()| sorter.finish().map_err(&failed)) {
             Ok(place) => sorted
                 .insert(place)

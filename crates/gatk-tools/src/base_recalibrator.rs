@@ -79,34 +79,31 @@ impl BaseRecalibratorError {
 /// be read fails on the reads and not on the reference. A row that hands a BAM the wrong index and
 /// a reference the reads' contig is missing from answers the read failure, which is what the
 /// reference answers.
-#[allow(clippy::too_many_arguments)]
 pub fn base_recalibrator(
-    source: &ReadsDataSource,
+    header: &htsjdk_bam::header::SamHeader,
+    records: impl Iterator<Item = Result<BamRecord, ReadsError>>,
     contig_bases: &mut ContigBases<'_>,
     known_sites: &KnownSites,
     arguments: &EngineArguments,
     quantizing_levels: i32,
-    filter: &dyn Fn(&BamRecord) -> bool,
-    intervals: &[SimpleInterval],
 ) -> Result<String, BaseRecalibratorError> {
-    base_recalibrator_on(
-        source,
+    base_recalibrator_counted(
+        header,
+        records.map(|record| record.map_err(BaseRecalibratorError::Reads)),
         contig_bases,
         known_sites,
         arguments,
         quantizing_levels,
-        filter,
-        intervals,
         default_workers(),
         BATCH,
         WINDOW,
     )
 }
 
-/// [`base_recalibrator`] on `workers` counting threads in batches of `batch` reads, against
-/// reference windows of `window` bases, which is how the test holds the threaded and windowed path
-/// to the one-thread path on the golden's reads. Fewer than two workers, or BAQ on, counts on the
-/// traversal's thread.
+/// [`base_recalibrator`] of a source's reads on `workers` counting threads in batches of `batch`
+/// reads, against reference windows of `window` bases, which is how the test holds the threaded and
+/// windowed path to the one-thread path on the golden's reads. Fewer than two workers, or BAQ on,
+/// counts on the traversal's thread.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn base_recalibrator_on(
