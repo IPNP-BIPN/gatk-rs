@@ -61,12 +61,12 @@ jobs:
           cargo test -p gatk-native
           cargo build --release -p gatk-native
 
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 8.10.2
 
@@ -74,7 +74,7 @@ jobs:
         working-directory: crates/gatk-native/java
         run: gradle test -Dgatkrs.native.library="$GITHUB_WORKSPACE/target/native/release/${{ matrix.library }}"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: native-${{ matrix.platform }}
           path: target/native/release/${{ matrix.library }}
@@ -86,7 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           pattern: native-*
           path: natives
@@ -99,12 +99,12 @@ jobs:
           done
           find crates/gatk-native/java/build/natives -type f
 
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 8.10.2
 
@@ -114,7 +114,7 @@ jobs:
           gradle test
           gradle publishToMavenLocal -Dmaven.repo.local="$GITHUB_WORKSPACE/maven"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: gatk-rs-native-maven
           path: maven/io/github/ipnp-bipn/gatk-rs-native

@@ -45,6 +45,16 @@ pub const VCF4_MAGIC_HEADER: &str = "##fileformat=VCFv4";
 /// `VCFCodec.canDecode` reads the file's first bytes, plain or through BGZF, whatever it is called,
 /// so a VCF named `.recal` is one. `BEDCodec.canDecode` reads the name alone.
 pub fn codec_for(path: &str) -> Option<Codec> {
+    // `BCF2Codec.canDecode`: the file's own first bytes, never inflated, are `BCF` and major
+    // version two. Its records are the ones the port reads a BCF into and renders as VCF text.
+    let mut magic = [0u8; 4];
+    if std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut magic))
+        .is_ok()
+        && &magic == b"BCF\x02"
+    {
+        return Some(Codec::Vcf);
+    }
     match file_head(path) {
         Some(head) => codec_of(&head, path),
         // A file that cannot be read is the caller's own refusal to give, so it is judged by name.
@@ -70,7 +80,9 @@ fn codec_by_name(file_name: &str) -> Option<Codec> {
         .strip_suffix(".gz")
         .or_else(|| file_name.strip_suffix(".bgz"))
         .unwrap_or(file_name);
-    if stripped.ends_with(".vcf") {
+    // `BCF2Codec`'s records are the ones the port reads a BCF into and renders as VCF text, so
+    // its features are the VCF codec's; only an index of the file needs its own offsets.
+    if stripped.ends_with(".vcf") || file_name.ends_with(".bcf") {
         Some(Codec::Vcf)
     } else if stripped.ends_with(".bed") {
         Some(Codec::Bed)
@@ -159,4 +171,30 @@ fn end_attribute(info: &str) -> Option<i32> {
     info.split(';')
         .find_map(|field| field.strip_prefix("END="))
         .and_then(|value| value.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    /// `BCF2Codec.canDecode` reads the raw magic: an uncompressed BCF 2.x is claimed whatever its
+    /// name, and a BCF 1 is not.
+    #[test]
+    fn a_bcf_is_claimed_by_its_magic() {
+        let dir = std::env::temp_dir().join(format!("feature-codec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        assert_eq!(
+            super::codec_for(&file("p.bcf", b"BCF\x02\x01")),
+            Some(super::Codec::Vcf)
+        );
+        assert_eq!(
+            super::codec_for(&file("p.txt", b"BCF\x02\x02")),
+            Some(super::Codec::Vcf)
+        );
+        assert_eq!(super::codec_for(&file("old.txt", b"BCF\x01\x00")), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -45,4 +45,71 @@ _, rules = fired(lambda: run_array.identity_hashes_masked("x.dot", "a_id_123_seq
 assert rules == {"identity-hashes"}, rules
 _, rules = fired(lambda: run_array.identity_hashes_masked("out.vcf", "a_id_123_seq (45)"))
 assert rules == set(), rules
+
+# An index whose indexed file is not an output (IndexFeatureFile's) is its inflated bytes.
+import tempfile  # noqa: E402
+with tempfile.TemporaryDirectory() as tmp:
+    eof = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+    assert run_array.bgzf_content(Path(tmp) / "in.tbi", eof).startswith("INDEX CONTENT")
+# One ulp of x86-64 Java's log10 against the port's (the matrix of fuzz case HBVR/HOSTILE).
+assert run_array.log10_ulp_rounded("V:10 0 1 60 -2.2560418816392485 -16.521042908945788 G") == \
+    run_array.log10_ulp_rounded("V:10 0 1 60 -2.2560418816392485 -16.521042908945844 G") == \
+    "V:10 0 1 60 -2.256041881639 -16.521042908946 G"
+assert run_array.likelihood_matrix(["--matrix-file-csv=/work/out/m.csv"]) == "m.csv"
+# A BGZF header block with a raw tail, as ConvertHeaderlessHadoopBamShardToBam writes for a VCF shard:
+# judged by the inflated block and the tail as written, whatever deflate wrote the block.
+import gzip, tempfile, zlib  # noqa: E401,E402
+
+
+def bgzf_block(data, level):
+    deflater = zlib.compressobj(level, zlib.DEFLATED, -15)
+    body = deflater.compress(data) + deflater.flush()
+    size = 18 + len(body) + 8 - 1
+    return (run_array.BGZF_MAGIC + b"\0\0\0\0\0\xff\x06\0BC\x02\0" + size.to_bytes(2, "little")
+            + body + zlib.crc32(data).to_bytes(4, "little") + len(data).to_bytes(4, "little"))
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    judged = []
+    for level in (1, 9):
+        path = Path(tmp) / f"converted{level}.bam"
+        path.write_bytes(bgzf_block(b"BAM\1" + b"@HD\tVN:1.6\n" * 50, level) + b"##fileformat=VCFv4.2\n")
+        judged.append(run_array.bgzf_content(path, path.read_bytes()))
+    assert judged[0] == judged[1] and "after the last block" in judged[0], judged
+    # Its .md5, which digests the compressed bytes, is judged by whether it is that file's digest.
+    import hashlib  # noqa: E402
+    md5 = Path(tmp) / "converted1.bam.md5"
+    for text, verdict in ((hashlib.md5((Path(tmp) / "converted1.bam").read_bytes()).hexdigest(), "matches it"),
+                          ("0" * 32, "DOES NOT MATCH IT")):
+        md5.write_text(text)
+        answer, rules = fired(lambda: run_array.read_output(Path(tmp)))
+        line = next(l for l in answer.split("\n") if l.startswith("converted1.bam.md5"))
+        assert rules >= {"md5-of-compressed"} and line.endswith(verdict), (line, rules)
+
+# A Tribble index's mtime is masked only for a file the row wrote; a fixture's is compared as is.
+def tribble(path):
+    return b"TIDX" + bytes(8) + path + b"\0" + (5).to_bytes(8, "big") + (123).to_bytes(8, "big") + b"rest"
+
+
+assert run_array.tribble_index_masked(tribble(b"/work/fixtures/a.vcf")) is None
+assert run_array.tribble_index_masked(tribble(b"/work/out/a.vcf")).endswith(bytes(8) + b"rest")
+assert run_array.tribble_index_masked(tribble(b"file:///work/out/a.vcf")).endswith(bytes(8) + b"rest")
+assert run_array.tribble_index_masked(tribble(b"file:///work/fixtures/a.vcf")) is None
+
+# GATK's empty AS_MQ element and the port's `.` are one answer, in the VCF and in its .md5; any other
+# difference, and any other key's empty element, still is one.
+def as_mq_answer(info, md5=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        vcf = Path(tmp) / "o.vcf"
+        vcf.write_text(f"##fileformat=VCFv4.2\n#CHROM\tPOS\nchr1\t10\t.\tA\tC,<NON_REF>\t.\t.\t{info}\tGT\t0/1\n")
+        (Path(tmp) / "o.vcf.md5").write_text(md5 or hashlib.md5(vcf.read_bytes()).hexdigest())
+        return fired(lambda: run_array.read_output(Path(tmp)))
+
+
+gatk, port = as_mq_answer("DP=3;AS_MQ=57.52,;X=1"), as_mq_answer("DP=3;AS_MQ=57.52,.;X=1")
+assert gatk[0] == port[0] and "as-mq-missing-element" in gatk[1], (gatk, port)
+assert as_mq_answer("AS_MQ=57.52,")[0] != as_mq_answer("AS_MQ=57.53,.")[0]
+assert as_mq_answer("AS_FS=57.52,")[0] != as_mq_answer("AS_FS=57.52,.")[0]
+assert as_mq_answer("XAS_MQ=1,")[0] != as_mq_answer("XAS_MQ=1,.")[0]
+assert as_mq_answer("AS_MQ=57.52,", "0" * 32)[0] != port[0]
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")

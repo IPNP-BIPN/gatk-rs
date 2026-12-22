@@ -454,7 +454,7 @@ impl Traversal<'_> {
     ) -> Result<Member, Thrown> {
         let reference = &mut self.reference;
         let collapsed = collapser::collapse(
-            &group,
+            group,
             breakpoints,
             self.settings.alternates,
             collapser::FlagFieldLogic::Or,

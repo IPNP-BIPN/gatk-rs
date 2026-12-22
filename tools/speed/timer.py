@@ -59,7 +59,9 @@ def run(command, timeout, out=OUT, log=None):
     start = time.perf_counter()
     sink = open(log, "w") if log else subprocess.DEVNULL
     child = subprocess.Popen(
-        ["bash", "-c", f"exec {command}"],
+        # The tool, not this timer, is what the memory limit must kill: a killed timer loses the row
+        # (nine rows of run 48384417906 said only "timer failed: Killed"). Raising it needs no privilege.
+        ["bash", "-c", f"echo 1000 2>/dev/null > /proc/self/oom_score_adj; exec {command}"],
         stdin=subprocess.DEVNULL,
         stdout=sink,
         stderr=sink,

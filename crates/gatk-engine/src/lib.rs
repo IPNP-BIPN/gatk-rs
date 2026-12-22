@@ -136,4 +136,5 @@ pub mod tsv_table;
 pub mod variant_context_utils;
 pub mod variant_getters;
 pub mod variant_source;
+pub mod vcf_text;
 pub mod well19937c;

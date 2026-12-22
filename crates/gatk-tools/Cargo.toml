@@ -30,10 +30,16 @@ htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true
 # The coverage filter takes a median, which is commons-math's `Median` and therefore jmath's.
 jmath.workspace = true
-# GenomicsDB's tiles, written and read through zlib's API in Rust. Its deflate streams are not C
-# zlib's, so the conformance compares what the tiles inflate to (decision 0056: content, not bytes).
+# GenomicsDBImport's tiles, written through zlib's API in Rust. Its deflate streams are not C zlib's,
+# so the conformance compares what the tiles inflate to (decision 0056: content, not bytes).
 libz-rs-sys = "0.6"
+# A GenomicsDB query inflates its tiles through libdeflate, faster than zlib.
+libdeflate-sys = "1"
+# A query from the middle of a contig streams the fragment's gzipped book-keeping to its tile.
+flate2 = "1"
 md-5.workspace = true
+# The GenomicsDB query writes VCF text, mostly integers, as fast as it can.
+itoa = "1"
 # NVScoreVariants refuses weights whose hash is not the one pinned.
 sha2.workspace = true
 # FilterVcf's JAVASCRIPT_FILE, which Picard runs in Nashorn: a pure-Rust ECMAScript engine with

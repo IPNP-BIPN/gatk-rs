@@ -42,8 +42,7 @@ pub(super) fn java_file_uri(path: &str) -> String {
 /// * **`--extract-after-download` unpacks into the destination's PARENT**, refusing any entry whose
 ///   path exists unless overwriting.
 ///
-/// The bucket itself (gs://) is not reachable from this port: a run that gets past the existing
-/// destination with a bucket source is refused as the port's limitation.
+/// The bucket (gs://) is read through htsjdk-nio, as GATK reads it through NIO.
 pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
     use gatk_tools::funcotator_data_source_downloader as dl;
 
@@ -86,12 +85,6 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
         )
     };
     let in_bucket = |path: &str| path.starts_with("gs://");
-    let bucket_refusal = || {
-        Thrown::non_user(
-            PORT_LIMITATION,
-            "The Broad bucket (gs://) is not reachable from this port. This message is the port's own and not GATK's.",
-        )
-    };
 
     // `getOutputLocation`: the given file, or the source's own file name in the working directory.
     let output = argument(parser, "output");
@@ -110,11 +103,12 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
 
     // `readSha256SumFromPath`, before the copy.
     let expected = if validate {
-        if in_bucket(&checksum_source) {
-            return Err(bucket_refusal());
-        }
-        let checksum_uri = java_file_uri(&checksum_source);
-        let contents = std::fs::read(&checksum_source).map_err(|_| {
+        let checksum_uri = if in_bucket(&checksum_source) {
+            checksum_source.clone()
+        } else {
+            java_file_uri(&checksum_source)
+        };
+        let contents = htsjdk_nio::read(&checksum_source).map_err(|_| {
             Thrown::user(format!(
                 "Could not read in sha256sum from file: {checksum_uri}"
             ))
@@ -144,30 +138,11 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
             "Could not copy file: {source_uri} -> {destination_uri}"
         ))
     };
-    if in_bucket(&source) {
-        // `doCopy` opens the source and then the destination, and either failure is this one
-        // refusal. A destination this port cannot open is refused the same way whether or not the
-        // reference could reach the bucket. The probe neither truncates an existing file nor leaves
-        // a new one behind.
-        let existed = std::path::Path::new(&destination).exists();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&destination)
-            .map_err(|_| copy_refusal())?;
-        if !existed {
-            let _ = std::fs::remove_file(&destination);
-        }
-        return Err(bucket_refusal());
-    }
-    // The source is opened before the destination, so a missing source leaves nothing behind.
-    let bytes = std::fs::read(&source).map_err(|_| copy_refusal())?;
-    std::fs::write(&destination, &bytes).map_err(|_| copy_refusal())?;
+    // The source is opened before the destination, so a missing source leaves nothing behind, and a
+    // destination that cannot be written refuses before the archive (16 GB) is fetched.
+    let checksum = copy_hashed(&source, &destination).map_err(|_| copy_refusal())?;
 
     if let Some(expected) = expected {
-        use sha2::Digest;
-        let checksum = dl::print_hex_binary(&sha2::Sha256::digest(&bytes));
         dl::validate_integrity(&checksum, &expected)
             .map_err(|error| Thrown::user(error.message()))?;
     }
@@ -180,6 +155,26 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
         extract_tar_gz(&destination, &parent, overwrite)?;
     }
     Ok(Some("true".to_string()))
+}
+
+/// `source` copied to `destination` a buffer at a time, and its SHA-256 in upper-case hexadecimal.
+fn copy_hashed(source: &str, destination: &str) -> std::io::Result<String> {
+    use sha2::Digest;
+    use std::io::{Read, Write};
+
+    let mut input = htsjdk_nio::open(source)?;
+    let mut output = std::fs::File::create(destination)?;
+    let mut hash = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        output.write_all(&buffer[..read])?;
+    }
+    Ok(gatk_tools::funcotator_data_source_downloader::print_hex_binary(&hash.finalize()))
 }
 
 /// `Files.lines(path).findFirst()`: the first line, which is ABSENT for an empty file and empty
@@ -1795,4 +1790,31 @@ pub fn funcotator(parser: &Parser) -> Outcome {
         write_variant_output(parser, &output, &rendered)?;
     }
     Ok(Some("true".to_string()))
+}
+
+#[cfg(test)]
+mod copy_hashed_tests {
+    use super::copy_hashed;
+
+    /// A copy longer than one buffer is the source and carries its digest; a destination that cannot
+    /// be created refuses.
+    #[test]
+    fn the_copy_is_the_source_and_its_digest() {
+        use sha2::Digest;
+        let dir = std::env::temp_dir().join(format!("gatk-rs-copy-hashed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let source = dir.join("source").display().to_string();
+        let copy = dir.join("copy").display().to_string();
+        std::fs::write(&source, &bytes).unwrap();
+        let expected: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect();
+        assert_eq!(copy_hashed(&source, &copy).unwrap(), expected);
+        assert!(std::fs::read(&copy).unwrap() == bytes);
+        let nowhere = dir.join("missing/copy").display().to_string();
+        assert!(copy_hashed(&source, &nowhere).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

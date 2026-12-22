@@ -681,36 +681,36 @@ jobs:
             suites: "hc-annotated-calls hc-phasing hc-region-assembly hc-call-region hc-end-to-end"
           - group: oracle-backed
             index: "67/74"
-            slug: "hc-gvcf-end-to-end-hc-dragen-end-to-end-hc-disable-optimizations-callers-all-annotations-mutect2-gvcf"
-            suites: "hc-gvcf-end-to-end hc-dragen-end-to-end hc-disable-optimizations callers-all-annotations mutect2-gvcf"
+            slug: "hc-draw-order-hc-gvcf-end-to-end-hc-dragen-end-to-end-hc-disable-optimizations-callers-all-annotations"
+            suites: "hc-draw-order hc-gvcf-end-to-end hc-dragen-end-to-end hc-disable-optimizations callers-all-annotations"
           - group: oracle-backed
             index: "68/74"
-            slug: "mutect2-mitochondria-hc-pedigree-hc-linked-graph-hc-flow-hc-allele-filtering"
-            suites: "mutect2-mitochondria hc-pedigree hc-linked-graph hc-flow hc-allele-filtering"
+            slug: "mutect2-gvcf-mutect2-mitochondria-hc-pedigree-hc-linked-graph-hc-flow"
+            suites: "mutect2-gvcf mutect2-mitochondria hc-pedigree hc-linked-graph hc-flow"
           - group: oracle-backed
             index: "69/74"
-            slug: "mutect2-end-to-end-ramps-end-to-end-hc-pileup-hc-pdhmm-hc-alleles"
-            suites: "mutect2-end-to-end ramps-end-to-end hc-pileup hc-pdhmm hc-alleles"
+            slug: "hc-allele-filtering-mutect2-end-to-end-ramps-end-to-end-hc-pileup-hc-pdhmm"
+            suites: "hc-allele-filtering mutect2-end-to-end ramps-end-to-end hc-pileup hc-pdhmm"
           - group: oracle-backed
             index: "70/74"
-            slug: "hc-bamout-hc-debug-outputs-hc-error-correction-hc-resources-hc-ploidy"
-            suites: "hc-bamout hc-debug-outputs hc-error-correction hc-resources hc-ploidy"
+            slug: "hc-alleles-hc-bamout-hc-debug-outputs-hc-error-correction-hc-resources"
+            suites: "hc-alleles hc-bamout hc-debug-outputs hc-error-correction hc-resources"
           - group: oracle-backed
             index: "71/74"
-            slug: "hc-contamination-mutect2-resources-mutect2-f1r2-mutect2-permutect-hc-allele-graphs"
-            suites: "hc-contamination mutect2-resources mutect2-f1r2 mutect2-permutect hc-allele-graphs"
+            slug: "hc-ploidy-hc-contamination-read-filter-arguments-multi-input-reads-mutect2-resources"
+            suites: "hc-ploidy hc-contamination read-filter-arguments multi-input-reads mutect2-resources"
           - group: oracle-backed
             index: "72/74"
-            slug: "mutect2-dragstr-spark-walkers-htsget-reader-interpreter-tools-genomicsdb-import"
-            suites: "mutect2-dragstr spark-walkers htsget-reader interpreter-tools genomicsdb-import"
+            slug: "mutect2-f1r2-mutect2-permutect-hc-allele-graphs-mutect2-dragstr-spark-walkers"
+            suites: "mutect2-f1r2 mutect2-permutect hc-allele-graphs mutect2-dragstr spark-walkers"
           - group: oracle-backed
             index: "73/74"
-            slug: "genomicsdb-query-sv-evidence-sv-partitions-gcnv-frozen-nvscorevariants"
-            suites: "genomicsdb-query sv-evidence sv-partitions gcnv-frozen nvscorevariants"
+            slug: "htsget-reader-interpreter-tools-genomicsdb-import-genomicsdb-query-sv-evidence"
+            suites: "htsget-reader interpreter-tools genomicsdb-import genomicsdb-query sv-evidence"
           - group: oracle-backed
             index: "74/74"
-            slug: "vets-isolation-forest-port-limitations"
-            suites: "vets-isolation-forest port-limitations"
+            slug: "sv-partitions-gcnv-frozen-nvscorevariants-vets-isolation-forest-port-limitations"
+            suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest port-limitations"
     steps:
       - uses: actions/checkout@v7
 
@@ -1184,7 +1184,14 @@ jobs:
             docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
           fi
 
-      - name: Run each limit's suites twice
+      - name: The Broad's image, where a witness under `$past_the_interpreter` runs its reference
+        # A limit on a covering-array mask is proven on witness rows (prove_limits.py), and the
+        # scorer's runs python, which only that image carries. 8.5 GB unpacked.
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
+
+      - name: Run each limit's suites twice, and each array limit's witness rows
         run: |
           lscpu | grep -E 'Model name|Architecture'
           python3 tools/reports/prove_limits.py --out limit-proofs.json
@@ -1285,8 +1292,9 @@ jobs:
       - name: Build the port binary, in the shipped profile (as in `argument-coverage`)
         run: cargo build --profile dist -p gatk-cli
 
-      - name: Every Spark tool's rows, at RAYON_NUM_THREADS 1 and 4
+      - name: Every Spark tool's rows, and the region callers', at RAYON_NUM_THREADS 1 and 4
         # #72: a parallel path has to be proved byte-equal, not concordant. docs/spark-parallel.md.
+        # #1467: HaplotypeCaller and Mutect2 prepare assembly regions on that many threads.
         timeout-minutes: 60
         run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --threads 4
 
@@ -1304,16 +1312,17 @@ jobs:
           sudo rm -rf /usr/local/lib/android
           df -h /
 
-      - name: nasm, R and the packages the rewritten scripts load
+      - name: nasm, R and the two packages the rewritten scripts load
         # The distribution's packages, so that the job does not depend on CRAN and does not spend
-        # its time compiling them. The scripts' own bootstrap would otherwise install them; what it
-        # does when it cannot is checked by the test below. The refresh may fail for the reason the
-        # `test` job gives, and the install is the gate.
+        # its time compiling them. ggplot2 and cowplot are all the scripts load; installing nothing
+        # else here is what proves it. What the bootstrap does when one is missing is checked by the
+        # test below. The refresh may fail for the reason the `test` job gives, and the install is
+        # the gate.
         run: |
           sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
-          sudo apt-get install -o Acquire::Retries=5 -y -qq --no-install-recommends nasm r-base-core r-cran-optparse \
-            r-cran-data.table r-cran-ggplot2 r-cran-cowplot r-cran-dplyr
-          Rscript -e 'for (p in c("optparse", "data.table", "ggplot2", "cowplot", "dplyr")) cat(p, as.character(packageVersion(p)), "\n"); cat(R.version.string, capabilities("cairo"), "\n")'
+          sudo apt-get install -o Acquire::Retries=5 -y -qq --no-install-recommends nasm r-base-core \
+            r-cran-ggplot2 r-cran-cowplot
+          Rscript -e 'for (p in c("ggplot2", "cowplot")) cat(p, as.character(packageVersion(p)), "\n"); cat(R.version.string, capabilities("cairo"), "\n")'
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -1323,13 +1332,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: The reference with R there to run its scripts
-        # gatk-rs-oracle has no Rscript on purpose, so this suite names the Broad's published image
+        # gatk-rs-oracle has no Rscript and no python on purpose, so these suites name the Broad's image
         # of the release, pinned by digest in the manifest's `oracle_with_r`. A separate image means
         # a separate pull, about 2.4 GB, which is why it is not in the `oracle` matrix.
         timeout-minutes: 30
         run: |
           docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
-          python3 tools/conformance/run_suite.py --suites r-plots
+          python3 tools/conformance/run_suite.py --suites "default-read-filters r-plots"
 
       - name: The port against what the reference just did
         # No PNG byte is compared: see tools/conformance/manifest.json. The dump is read directly,
@@ -1339,7 +1348,7 @@ jobs:
         env:
           GATK_RS_REQUIRE_R: "1"
           GATK_RS_R_PLOTS_DUMP: ${{ github.workspace }}/tools/conformance/pending/r-plots.RPlotsDump.txt
-        run: cargo test --release -p gatk-cli --test r_plots_end_to_end --test interpreter_tools_end_to_end
+        run: cargo test --release -p gatk-cli --test r_plots_end_to_end --test interpreter_tools_end_to_end --test metric_charts_end_to_end
 
       - name: Publish what the container produced
         if: always()
@@ -1375,7 +1384,8 @@ jobs:
       - name: Build the shipped binary with no C compiler; only the listed crates may need C
         # The exceptions, each with what removes it:
         #   libz-sys        htsjdk-bgzf turns on flate2's C zlib; it leaves with the noodles migration
-        #   libdeflate-sys  htsjdk-bgzf's libdeflate deflater; it leaves with the noodles migration
+        #   libdeflate-sys  htsjdk-bgzf's deflater, which leaves with the noodles migration, and the
+        #                   GenomicsDB query's inflater, until a Rust one is as fast
         #   libsais-sys     bwa-mem4's C suffix array; a pure-Rust one replaces it if as fast
         #   bzip2-sys, zstd-sys  needletail's formats in bwa-mem4; bwa-mem4#158 drops them
         #   ring            TLS, waiting on Benjamin's decision
