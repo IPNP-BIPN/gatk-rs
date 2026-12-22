@@ -407,6 +407,11 @@ fn spark_traversal_source(
     } else {
         source
     };
+    // Only a BAM's splits are guessed at: Disq cuts SAM text at its lines and a CRAM at its
+    // containers.
+    if is_transcoded(input) {
+        return Ok(source);
+    }
     // Disq reads from the record its guesser accepts, which is not always the first.
     source
         .with_disq_split_start()
@@ -4794,8 +4799,8 @@ struct Compared {
     inferred_insert_size: i32,
     flags: u16,
     mapping_quality: u8,
-    /// A BAM read name is at most 254 bytes.
-    name_length: u8,
+    /// A BAM read name is at most 254 bytes, each of which may be two here.
+    name_length: u16,
     /// The name, then a duplicate's BAM record; no record for any other read.
     bytes: Box<[u8]>,
 }
@@ -4858,7 +4863,8 @@ impl gatk_tools::external_sort::Spill for Compared {
             out.extend_from_slice(&field.to_le_bytes());
         }
         out.extend_from_slice(&self.flags.to_le_bytes());
-        out.extend_from_slice(&[self.mapping_quality, self.name_length]);
+        out.extend_from_slice(&self.name_length.to_le_bytes());
+        out.push(self.mapping_quality);
         out.extend_from_slice(&self.bytes);
         Ok(())
     }
@@ -4867,7 +4873,7 @@ impl gatk_tools::external_sort::Spill for Compared {
         if input.fill_buf()?.is_empty() {
             return Ok(None);
         }
-        let mut fixed = [0u8; 40];
+        let mut fixed = [0u8; 41];
         input.read_exact(&mut fixed)?;
         let int = |at: usize| i32::from_le_bytes(std::array::from_fn(|byte| fixed[at + byte]));
         let mut bytes = vec![0; int(0) as usize].into_boxed_slice();
@@ -4881,8 +4887,8 @@ impl gatk_tools::external_sort::Spill for Compared {
             mate_alignment_start: int(28),
             inferred_insert_size: int(32),
             flags: u16::from_le_bytes([fixed[36], fixed[37]]),
-            mapping_quality: fixed[38],
-            name_length: fixed[39],
+            name_length: u16::from_le_bytes([fixed[38], fixed[39]]),
+            mapping_quality: fixed[40],
             bytes,
         }))
     }
@@ -5005,7 +5011,7 @@ fn compared_bam(
                 inferred_insert_size: record.inferred_insert_size,
                 flags: record.flags,
                 mapping_quality: record.mapping_quality,
-                name_length: record.read_name.len() as u8,
+                name_length: record.read_name.len() as u16,
                 bytes: bytes.as_slice().into(),
             })
             .map_err(unsorted_reads)?;
@@ -5953,7 +5959,10 @@ fn mark_verdicts<'a>(
     let (mut place, mut in_place, mut count) = (0, true, 0);
     let fields = Fields {
         bases: settings.as_ref().is_ok_and(md::MarkArguments::reads_bases),
-        ..MARKED_BY
+        tags: match &settings {
+            Ok(settings) if settings.reads_flow_tags() => MARKED_BY_FLOW,
+            _ => MARKED_BY.tags,
+        },
     };
     for at in 0..inputs {
         let partition = if grouped { at } else { 0 };
@@ -7561,6 +7570,9 @@ const MARKED_BY: Fields = Fields {
     bases: false,
     tags: &[*b"RG", *b"HI", *b"tm"],
 };
+
+/// The tags of [`MARKED_BY`] and those `FlowBasedRead.hasFlowTags` looks for.
+const MARKED_BY_FLOW: &[[u8; 2]] = &[*b"RG", *b"HI", *b"tm", *b"tp", *b"kr", *b"ti"];
 
 /// [`NO_BASES`] and the original qualities.
 const QUALITIES: Fields = Fields {

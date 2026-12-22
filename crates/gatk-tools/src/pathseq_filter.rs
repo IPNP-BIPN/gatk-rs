@@ -628,7 +628,7 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
             // No part of the window scores more than all of it, so one of more triplets than this
             // is under the threshold. The one more is for the rounding.
             let most = match tscore > 0.0 {
-                true => (score_window as f64 * 10.0 / tscore) as i32 + 1,
+                true => ((score_window as f64 * 10.0 / tscore) as i32).saturating_add(1),
                 false => i32::MAX,
             };
             let last = (triplets.len() as i32 - 1).saturating_sub(most).max(0);

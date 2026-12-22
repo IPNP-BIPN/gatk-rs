@@ -97,6 +97,11 @@ impl MarkArguments {
     pub fn reads_bases(&self) -> bool {
         self.scoring == Scoring::FlowSumOfBaseQualities || self.flow.enabled()
     }
+
+    /// Whether [`Summaries::push`] asks for a read's flow tags.
+    pub fn reads_flow_tags(&self) -> bool {
+        self.flow.quality_sum_strategy
+    }
 }
 
 /// The flow half of `MarkDuplicatesSparkArgumentCollection`.
@@ -745,7 +750,7 @@ impl Summary {
         self.has(SECONDARY | SUPPLEMENTARY)
     }
 
-    /// [`has_mapped_mate`] of the read.
+    /// [`has_mapped_mate`] of the read: `summarize` puts its two other criteria in the flag.
     fn has_mapped_mate(&self) -> bool {
         self.has(PAIRED) && !self.has(MATE_UNMAPPED)
     }
@@ -1028,8 +1033,16 @@ fn summarize(
     arguments: &MarkArguments,
     libraries: &[String],
 ) -> Summary {
+    // GATK also takes a read, or a mate, with no reference or no start for an unmapped one.
+    let mut flags = record.flags;
+    if read::is_unmapped(record) {
+        flags |= UNMAPPED;
+    }
+    if read::mate_is_unmapped(record) {
+        flags |= MATE_UNMAPPED;
+    }
     let mut summary = Summary {
-        flags: record.flags,
+        flags,
         hit_index: hit_index(record),
         reference_index: record.reference_index,
         end: INSIGNIFICANT_END,
