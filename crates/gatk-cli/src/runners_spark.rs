@@ -5859,9 +5859,9 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         .map_err(|message| Thrown::non_user("htsjdk.samtools.SAMException", message))?;
     let mut header = merged.header;
     let best = reference.clone().unwrap_or_else(|| header.clone());
-    let intervals = match interval_arguments(parser, &best)? {
-        Some(parameters) => parameters.intervals,
-        None => Vec::new(),
+    let (intervals, traverse_unmapped) = match interval_arguments(parser, &best)? {
+        Some(parameters) => (parameters.intervals, parameters.traverse_unmapped),
+        None => (Vec::new(), false),
     };
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reference) = &reference {
@@ -5909,7 +5909,11 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     let sources = inputs
         .iter()
         .zip(sources)
-        .map(|(input, source)| spark_traversal_source(parser, input, source))
+        .map(|(input, source)| {
+            let mut source = spark_traversal_source(parser, input, source)?;
+            source.set_traverse_unmapped(traverse_unmapped);
+            Ok(source)
+        })
         .collect::<Result<Vec<ReadsDataSource>, Thrown>>()?;
     let filter = read_filter(parser, &filters, &header)?;
     // `getReads`: a union, one partition an input, of the reads under the merged header. A read

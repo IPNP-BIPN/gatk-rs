@@ -577,6 +577,33 @@ fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
     assert_eq!(status, 0, "{stderr}");
 }
 
+/// `-L unmapped` is the reads without a place, alone or after those of the other intervals.
+#[test]
+fn duplicates_are_marked_among_the_reads_the_unmapped_interval_names() {
+    let unplaced = "b\t4\t*\t0\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
+    let sam = format!("{HEADER}a\t0\t{READ}\n{unplaced}");
+    let args = &[
+        "MarkDuplicatesSpark",
+        "-I",
+        "{in}",
+        "-O",
+        "{bam}",
+        "-M",
+        "{out}",
+    ][..];
+    let unmapped = &["-L", "unmapped"][..];
+    for (intervals, counted) in [
+        (&["-L", "chr1"][..], "\nl1\t1\t0\t0\t0\t"),
+        (unmapped, "\nl1\t0\t0\t0\t1\t"),
+        (&["-L", "chr1", "-L", "unmapped"], "\nl1\t1\t0\t0\t1\t"),
+    ] {
+        let args = [args, intervals].concat();
+        let (status, stderr, metrics) = run_bam("unmapped", &sam, |_| {}, &args);
+        assert_eq!(status, 0, "{stderr}");
+        assert!(metrics.contains(counted), "{intervals:?}: {metrics}");
+    }
+}
+
 /// `RevertSamSpark --sanitize` brings the first reads of each group to the driver, and a read whose
 /// original qualities are not as many as its bases does not come through.
 #[test]
