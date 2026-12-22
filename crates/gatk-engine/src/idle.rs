@@ -31,7 +31,8 @@ fn place() -> Option<Counted> {
     let taken = IDLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |idle| {
         (idle > 0).then(|| idle - 1)
     });
-    taken.is_ok().then_some(Counted(-1))
+    // Made only for a place that was taken: dropping it gives one back.
+    taken.is_ok().then(|| Counted(-1))
 }
 
 /// `work` on each of `parts`, in their order, here and in the place of the threads that are idle or
@@ -79,6 +80,7 @@ pub fn part(count: usize, cells: usize, size: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn the_answers_are_in_the_parts_order_whoever_computes_them() {
@@ -87,12 +89,15 @@ mod tests {
             for count in [0, 1, 2, 40] {
                 let answers = spread((0..count).map(|part| part * 7), |part| {
                     std::thread::sleep(std::time::Duration::from_micros(200));
-                    part + 1
+                    (part + 1, std::thread::current().id())
                 });
+                let (answers, threads): (Vec<_>, HashSet<_>) = answers.into_iter().unzip();
                 assert_eq!(
                     answers,
                     (0..count).map(|part| part * 7 + 1).collect::<Vec<_>>()
                 );
+                // This one, and no more than there are places.
+                assert!(threads.len() <= 1 + idle, "{threads:?} for {idle}");
             }
         }
         assert_eq!(
