@@ -494,6 +494,8 @@ fn the_original_qualities_are_the_ones_counted() {
         engine
             .process_read(read, &header, reference.as_bytes(), &[])
             .unwrap();
+        // The tables hold no count at all before this.
+        engine.finalize_data().unwrap();
         engine.tables
     };
     let plain = read("x", "10M", 1, "ACGTTCGTAC", 0);
