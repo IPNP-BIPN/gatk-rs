@@ -44,7 +44,12 @@ the two sides' files are compared one by one, under the same masks as `run_array
 that differs is reported with its first differing line (text) or decompressed byte offset
 (binary). The table and `--rank` call a CPU or RSS result only when each side has three finished runs
 and the two ranges do not overlap; otherwise the row says undecided, with each side's n and range
-(`bench.py --check` holds the rule). The published numbers come from the `Speed at scale` workflow; see
+(`bench.py --check` holds the rule).
+
+`--other-threads 1 2` runs the port alone at those thread counts as well, compares its files with the
+reference's each time, and fits `s` in T(n) = T(1) * (s + (1 - s) / n) to its wall times: the part of
+its time no thread shortens. It is off by default; the workflow takes it as an input when started by
+hand. The published numbers come from the `Speed at scale` workflow; see
 `docs/speed/scale.md`.
 
 A step may carry a `prepare`, a shell line run once in its container before the timer starts, for

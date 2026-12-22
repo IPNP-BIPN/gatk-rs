@@ -11,6 +11,10 @@ name: Speed at scale
 
 on:
   workflow_dispatch:
+    inputs:
+      other_threads:
+        description: "The port alone at these thread counts too, for its serial fraction: 1 2"
+        default: ""
   schedule:
     - cron: "17 1 * * *"
   pull_request:

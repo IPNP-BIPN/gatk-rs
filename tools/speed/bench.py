@@ -428,8 +428,12 @@ def check_catalogue():
     return len(tools), len(reasons)
 
 
-def time_step(step, options, budget=None):
-    """Both sides of one step in the pinned container, under the memory limit, kept on disk."""
+def time_step(step, options, budget=None, port_at=None):
+    """Both sides of one step in the pinned container, under the memory limit, kept on disk.
+
+    With `port_at`, the port alone at that many threads, the reference's files left as they are.
+    """
+    threads = port_at or options.threads
     results = Path(options.results).resolve()
     missing = [n for n in step["needs"] if not any((results / n / "oracle").glob("*"))]
     if missing:
@@ -450,8 +454,9 @@ def time_step(step, options, budget=None):
         "warm": [f"/work/in/{n}/{f.name}" for n in step["needs"] for f in (results / n / "oracle").iterdir()
                  if f.is_file()]
                 + [f"/work/data/{name}" for name in sorted(set(re.findall(r"\{data\}/(\S+)", step["args"])))],
-        "oracle": scale_command(step, "oracle", binary, options.threads),
-        "port": scale_command(step, "port", binary, options.threads),
+        "oracle": scale_command(step, "oracle", binary, threads),
+        "port": scale_command(step, "port", binary, threads),
+        "sides": ["port"] if port_at else ["oracle", "port"],
     }
     mounts = []
     for need in step["needs"]:
@@ -459,7 +464,7 @@ def time_step(step, options, budget=None):
     # `prepare`: a shell line run once in the container, before either side and outside both numbers.
     command = "python3 /harness/timer.py /work/result/spec.json; chmod -R a+rwX /work/result"
     if "prepare" in step:
-        prepare = placed(step["prepare"], options.threads)
+        prepare = placed(step["prepare"], threads)
         command = f"mkdir -p /work/prep && {{ {prepare}; }} >/work/result/prepare.log 2>&1 && {{ {command}; }}"
     image = [run_array.IMAGE, command]
     if broad:
@@ -477,6 +482,7 @@ def time_step(step, options, budget=None):
         # port would compile: each side runs in the image `run_array.py` gives it.
         run_array.build_port_with_r()
         containers = [(image, spec | {"sides": ["oracle"]}), ([run_array.PORT_WITH_R, command], spec | {"sides": ["port"]})]
+        containers = [c for c in containers if c[1]["sides"][0] in spec["sides"]]
     raw = None
     for image, spec in containers:
         (here / "spec.json").write_text(json.dumps(spec, indent=1))
@@ -484,8 +490,8 @@ def time_step(step, options, budget=None):
             [
                 "docker", "run", "--rm", "--platform", run_array.PLATFORM,
                 f"--memory={options.memory}", f"--memory-swap={options.memory}",
-                f"--cpus={options.threads}",
-                "-e", f"RAYON_NUM_THREADS={options.threads}",
+                f"--cpus={threads}",
+                "-e", f"RAYON_NUM_THREADS={threads}",
                 "-v", f"{Path(options.data).resolve()}:/work/data:ro",
                 *mounts,
                 "-v", f"{here}:/work/result",
@@ -501,9 +507,50 @@ def time_step(step, options, budget=None):
             return None, f"timer failed: {(result.stderr or result.stdout).strip()[-300:]} {' '.join(prepared)[-300:]}".strip()
         part = json.loads(result.stdout.strip().splitlines()[-1])
         raw = raw or part
-        for side in spec.get("sides", ()):
+        for side in spec["sides"]:
             raw["cold"][side] = part["cold"][side]
     return raw, None
+
+
+def at_other_threads(step, options, here, entry, budget):
+    """The port again at each of `--other-threads`: its runs, and whether its files are still GATK's."""
+    counts = {options.threads: {"runs": entry["runs"]["port"], "bytes_equal": entry["bytes_equal"]}}
+    for threads in sorted(set(options.other_threads) - {options.threads}):
+        raw, reason = time_step(step, options, budget, port_at=threads)
+        if raw is None:
+            counts[threads] = {"reason": reason}
+            continue
+        runs = raw["cold"]["port"]
+        counts[threads] = {"runs": runs, "bytes_equal": runs[0]["exit"] == 0
+                           and all(f["equal"] for f in compare_step(here).values())}
+    return {str(threads): counts[threads] for threads in sorted(counts)}
+
+
+def serial_fraction(walls):
+    """`s` of T(n) = T(1) * (s + (1 - s) / n), by least squares on every wall time of each n."""
+    points = [(1 / n, wall) for n, runs in walls.items() for wall in runs]
+    if len({x for x, _ in points}) < 2:
+        return None
+    slope, intercept = statistics.linear_regression(*zip(*points))
+    return intercept / (intercept + slope)
+
+
+def thread_table(document):
+    """The port at each thread count; CPU that rises with n is what the shorter wall time cost."""
+    swept = {name: entry["threads"] for name, entry in document["steps"].items() if "threads" in entry}
+    if not swept:
+        return
+    print("\nThe port at each thread count (s: the part of its time at one thread that no thread shortens)\n")
+    print("| step | threads: wall s; CPU s; peak RSS GiB | s | bytes equal |")
+    print("|---|---|---:|:-:|")
+    for name, counts in swept.items():
+        done = {int(n): [r for r in c.get("runs", []) if r["exit"] == 0] for n, c in counts.items()}
+        cells = "<br>".join(f"{n}: " + ("; ".join(spread_of([r[key] for r in runs], key)
+                                                 for key in ("wall", "cpu", "rss_kib")) if runs else "did not finish")
+                            for n, runs in done.items())
+        serial = serial_fraction({n: [r["wall"] for r in runs] for n, runs in done.items()})
+        equal = all(c.get("bytes_equal") for c in counts.values())
+        print(f"| {name} | {cells} | {'-' if serial is None else f'{serial:.2f}'} | {'yes' if equal else '**no**'} |")
 
 
 def one_file(path):
@@ -549,6 +596,9 @@ def check_verdicts():
          "⚪ undecided: CPU (GATK n=3, 10.0–12.0; port n=2, 1.0–1.0 s), "
          "RSS (GATK n=3, 4.00–4.40; port n=2, 0.10–0.10 GiB)"),
     ]
+    walls = {n: [10 * (0.2 + 0.8 / n) + noise for noise in (-0.1, 0, 0.1)] for n in (1, 2, 4)}
+    cases.append(("a fifth is serial", f"{serial_fraction(walls):.3f}", "0.200"))
+    cases.append(("one thread count", serial_fraction({4: [1, 2]}), None))
     wrong = [f"{name}: {got!r}, not {want!r}" for name, got, want in cases if got != want]
     if wrong:
         raise SystemExit("bench.py calls these wrongly:\n  " + "\n  ".join(wrong))
@@ -641,6 +691,7 @@ def scale(options):
         budget = None
         if options.job_budget:
             budget = max(0.0, (options.job_budget - (time.perf_counter() - started)) / (len(steps) - index))
+            budget /= 1 + len(options.other_threads)
         raw, reason = time_step(step, options, budget)
         if raw is None:
             document["steps"][name] = {"reason": reason}
@@ -659,6 +710,8 @@ def scale(options):
         if entry["oracle"]["exit"] == 0 and entry["port"]["exit"] == 0:
             entry["files"] = compare_step(here)
             entry["bytes_equal"] = all(f["equal"] for f in entry["files"].values())
+            if options.other_threads:
+                entry["threads"] = at_other_threads(step, options, here, entry, budget)
         if name not in needed and not options.keep_port_output:
             # No later step reads it (tools/giab keeps it: hap.py reads the reference's calls): 190 steps' outputs would not fit on a runner's disk.
             shutil.rmtree(here / "oracle", ignore_errors=True)
@@ -873,6 +926,7 @@ def scale_table(document):
     order = [s["name"] for s in json.loads(SCALE.read_text())["steps"]]
     for name in sorted(document["steps"], key=lambda n: order.index(n) if n in order else len(order)):
         print(scale_row(name, document["steps"][name]))
+    thread_table(document)
 
 
 def main(argv):
@@ -893,6 +947,8 @@ def main(argv):
     parser.add_argument("--data", help="with --scale: the directory scale_data.py derived")
     parser.add_argument("--results", default="scale-results", help="with --scale: each step's outputs")
     parser.add_argument("--threads", type=int, default=4, help="with --scale: threads, both sides")
+    parser.add_argument("--other-threads", type=int, nargs="*", default=[],
+                        help="with --scale: the port alone at these thread counts too, for its serial fraction")
     parser.add_argument("--memory", default="14g", help="with --scale: the container's memory limit")
     parser.add_argument("--keep-port-output", action="store_true", help="with --scale: keep both sides' files, every step's")
     parser.add_argument("--platform", help="with --scale: the container platform (default linux/amd64)")
