@@ -11107,6 +11107,10 @@ fn create_somatic_panel_of_normals_streamed(parser: &Parser) -> Option<()> {
                         header_lines,
                     ),
                     header_contigs(&file.header),
+                    || {
+                        let path = argument(parser, "germline-resource")?;
+                        open_vcf_stream(&path).map(|(_, lines, _)| lines)
+                    },
                 ))
             }
             _ => None,

@@ -249,10 +249,17 @@ pub struct FeatureWindow<'a> {
     read: (usize, i64),
     asked: (usize, i64),
     finished: bool,
+    /// The file from its start, for [`all_declared`](Self::all_declared) to be answered once.
+    again: Box<dyn Fn() -> Option<LineReader> + 'a>,
+    all_declared: Option<bool>,
 }
 
 impl<'a> FeatureWindow<'a> {
-    pub fn new(records: Records<'a>, contigs: Vec<String>) -> Self {
+    pub fn new(
+        records: Records<'a>,
+        contigs: Vec<String>,
+        again: impl Fn() -> Option<LineReader> + 'a,
+    ) -> Self {
         FeatureWindow {
             records,
             contigs,
@@ -260,7 +267,26 @@ impl<'a> FeatureWindow<'a> {
             read: (0, 0),
             asked: (0, 0),
             finished: false,
+            again: Box::new(again),
+            all_declared: None,
         }
+    }
+
+    /// Whether the header declares the contig of every record, which a header need not.
+    fn all_declared(&self) -> Option<bool> {
+        let mut lines = (self.again)()?;
+        let (mut line, mut last) = (String::new(), String::new());
+        while lines.next_line(&mut line).ok()? {
+            let contig = line.split('\t').next().unwrap_or_default();
+            if contig == last || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !self.contigs.iter().any(|name| name == contig) {
+                return Some(false);
+            }
+            last = contig.to_string();
+        }
+        Some(true)
     }
 
     /// The records overlapping `start..=stop` of `contig`, in file order. `None` when the file
@@ -275,15 +301,24 @@ impl<'a> FeatureWindow<'a> {
         if self.contigs.is_empty() {
             return None;
         }
-        // A contig the file does not declare has no records in it.
         let rank = self.contigs.iter().position(|name| name == contig);
+        if rank.is_none() {
+            // No telling where in the file the records of such a contig would be, if it has any.
+            if self.all_declared.is_none() {
+                self.all_declared = Some(self.all_declared()?);
+            }
+            if self.all_declared == Some(false) {
+                return None;
+            }
+        }
         if let Some(rank) = rank {
             if (rank, start) < self.asked {
                 return None;
             }
             self.asked = (rank, start);
+            // The next contig's first record is read ahead of the last queries of this one.
             self.window
-                .retain(|(at, record)| *at == rank && record.stop >= start);
+                .retain(|(at, record)| *at > rank || *at == rank && record.stop >= start);
             while !self.finished && self.read <= (rank, stop) {
                 let Some(record) = self.records.next() else {
                     self.finished = true;
@@ -372,7 +407,9 @@ mod tests {
         let body = "1\t10\t.\tA\t<DEL>\t.\t.\tEND=50\n1\t20\t.\tA\tC\t.\t.\t.\n\
                     2\t5\t.\tA\tC\t.\t.\t.\n3\t7\t.\tACG\tA\t.\t.\t.\n";
         let records = |body: &'static str| Records::new(Body::Text(body.lines()), &file, 6);
-        let mut window = FeatureWindow::new(records(body), contigs());
+        let again =
+            |body: &'static str| move || Some(LineReader::new(Box::new(body.as_bytes()), true));
+        let mut window = FeatureWindow::new(records(body), contigs(), again(body));
         let mut starts = |contig, start, stop| -> Option<Vec<i64>> {
             let found = window.overlapping(contig, start, stop)?;
             Some(found.map(|record| record.start).collect())
@@ -380,14 +417,20 @@ mod tests {
         assert_eq!(starts("1", 1, 5), Some(vec![]));
         assert_eq!(starts("1", 20, 22), Some(vec![10, 20]));
         assert_eq!(starts("1", 40, 40), Some(vec![10]));
+        assert_eq!(starts("1", 60, 60), Some(vec![]));
+        assert_eq!(starts("1", 70, 70), Some(vec![]));
+        assert_eq!(starts("2", 5, 5), Some(vec![5]));
         assert_eq!(starts("3", 9, 9), Some(vec![7]));
         assert_eq!(starts("4", 9, 9), Some(vec![]));
         assert_eq!(starts("2", 5, 5), None);
 
-        let mut unsorted = FeatureWindow::new(
-            records("1\t20\t.\tA\tC\t.\t.\t.\n1\t10\t.\tA\tC\t.\t.\t.\n"),
-            contigs(),
-        );
+        let body = "1\t20\t.\tA\tC\t.\t.\t.\n1\t10\t.\tA\tC\t.\t.\t.\n";
+        let mut unsorted = FeatureWindow::new(records(body), contigs(), again(body));
         assert!(unsorted.overlapping("1", 30, 30).is_none());
+
+        let body = "1\t20\t.\tA\tC\t.\t.\t.\n4\t10\t.\tA\tC\t.\t.\t.\n";
+        let mut undeclared = FeatureWindow::new(records(body), contigs(), again(body));
+        assert!(undeclared.overlapping("1", 5, 5).is_some());
+        assert!(undeclared.overlapping("4", 10, 10).is_none());
     }
 }
