@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -323,6 +324,8 @@ public class PortLimitationDump {
 
     /** A feature file indexed by GATK's IndexFeatureFile, its index recorded with the inputs. */
     static String indexed(final String path) throws Exception {
+        // The index records when its file was last written.
+        Files.setLastModifiedTime(Paths.get(path), FileTime.fromMillis(1_000_000_000_000L));
         final PrintStream original = System.out;
         try {
             System.setOut(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
