@@ -32,7 +32,8 @@ struct Event {
 /// representation: the suffix they share, unless either is one base long or their last bases
 /// differ. A pair with no base left on one side is `Allele.create` of nothing, which throws.
 fn event(start: i64, reference: &Allele, alternate: &Allele) -> Result<Event, String> {
-    let (ours, theirs) = (reference.display_string(), alternate.display_string());
+    // A symbolic allele has no bases.
+    let (ours, theirs) = (reference.base_string(), alternate.base_string());
     let (ours, theirs) = (ours.as_bytes(), theirs.as_bytes());
     if reference.len() == 1 || alternate.len() == 1 || ours.last() != theirs.last() {
         return Ok(Event {
@@ -78,6 +79,26 @@ fn events(vc: &VariantContext) -> Result<Vec<Event>, String> {
         .collect()
 }
 
+/// `GATKVariantContextUtils.matchAllelesAndStart(ours, theirs)`: for each alternate of `ours`, the
+/// alternate of `theirs` that is the same event, if one is. Unlike [`events`], a record with one
+/// alternate is trimmed too; the contigs are not compared.
+pub fn match_alleles_and_start(
+    ours: &VariantContext,
+    theirs: &VariantContext,
+) -> Result<Vec<Option<usize>>, String> {
+    let split = |vc: &VariantContext| -> Result<Vec<Event>, String> {
+        (vc.alternate_alleles().iter())
+            .map(|alternate| {
+                let (start, reference, alternate) = trim_pair(vc, alternate)?;
+                event(start, &reference, &alternate)
+            })
+            .collect()
+    };
+    let (ours, theirs) = (split(ours)?, split(theirs)?);
+    let same = |event: &Event| theirs.iter().position(|other| other == event);
+    Ok(ours.iter().map(same).collect())
+}
+
 /// `trimAlleles(new VariantContextBuilder(vc).alleles(ref, alternate).make(), true, true)`: the
 /// start and the two alleles of one pair cut out of a record. A symbolic allele or a spanning
 /// deletion comes back as it went in.
@@ -88,7 +109,11 @@ pub fn trim_pair(vc: &VariantContext, alternate: &Allele) -> Result<(i64, Allele
         stop: vc.stop as i32,
         alleles: vec![
             EngineAllele::new(vc.alleles[0].display_string().as_bytes(), true),
-            EngineAllele::new(alternate.display_string().as_bytes(), false),
+            // The engine knows a symbolic allele by its brackets, which a breakend has not.
+            match alternate.is_symbolic() {
+                true => EngineAllele::new(b"<>", false),
+                false => EngineAllele::new(alternate.display_string().as_bytes(), false),
+            },
         ],
         genotypes: Vec::new(),
         attributes: Vec::new(),
@@ -197,6 +222,35 @@ mod tests {
                 .as_deref(),
             Some("rs1;rs2")
         );
+    }
+
+    #[test]
+    fn each_alternate_is_matched_by_event() {
+        let vc = record(
+            100,
+            &[
+                ("GGCT", true),
+                ("GT", false),
+                ("GGCA", false),
+                ("<DEL>", false),
+            ],
+            ".",
+        );
+        // The same deletion with a longer context, and the SNV at its own position.
+        let deletion = record(
+            100,
+            &[("GGCTAA", true), ("TTT", false), ("GTAA", false)],
+            ".",
+        );
+        let snv = record(103, &[("T", true), ("A", false)], ".");
+        let symbolic = record(100, &[("GGCT", true), ("<DEL>", false)], ".");
+        for (theirs, expected) in [
+            (&deletion, [Some(1), None, None]),
+            (&snv, [None, Some(0), None]),
+            (&symbolic, [None, None, Some(0)]),
+        ] {
+            assert_eq!(match_alleles_and_start(&vc, theirs).unwrap(), expected);
+        }
     }
 
     #[test]

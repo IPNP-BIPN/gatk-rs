@@ -98,6 +98,7 @@ pub mod forward_overlaps;
 pub mod funcotate_segments;
 pub mod funcotator;
 pub mod funcotator_data_source_downloader;
+pub mod funcotator_data_sources;
 pub mod funcotator_engine;
 pub mod gather_bam_files;
 pub mod gather_bqsr_reports;

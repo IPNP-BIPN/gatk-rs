@@ -877,6 +877,26 @@ impl GencodeFuncotation {
         })
     }
 
+    /// `VcfOutputRenderer.adjustIndelAlleleInformation`: an insertion or a deletion without the
+    /// bases both alleles start with, and `-` for the allele that has no others.
+    fn without_context_base(&self) -> GencodeFuncotation {
+        let mut out = self.clone();
+        let text = |allele: &Option<String>| allele.clone().unwrap_or_default();
+        let (reference, alternate) = (text(&self.ref_allele), text(&self.tumor_seq_allele2));
+        let indel = matches!(self.variant_type, Some(VariantType::Ins | VariantType::Del));
+        if indel && reference.len() < alternate.len() {
+            out.tumor_seq_allele2 = Some(alternate[reference.len()..].to_string());
+            out.ref_allele = Some("-".to_string());
+            out.end = self.start + 1;
+        } else if indel && reference.len() > alternate.len() {
+            out.ref_allele = Some(reference[alternate.len()..].to_string());
+            out.tumor_seq_allele2 = Some("-".to_string());
+            out.start = self.start + 1;
+            out.end = self.start + reference.len() as i32 - 1;
+        }
+        out
+    }
+
     /// `setFieldSerializationOverrideValue`, which strips the prefix from the given name.
     pub fn set_override(&mut self, name: &str, value: &str) -> Result<(), EngineError> {
         let prefix = self.prefix();
@@ -1019,7 +1039,7 @@ fn compare_funcotations(
 }
 
 /// `String.compareTo`, by UTF-16 code unit.
-fn java_string_compare(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn java_string_compare(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
@@ -3262,6 +3282,12 @@ pub fn vcf_funcotation(
                 .filter(|f| !f.field_names().is_empty())
                 .filter(|f| f.data_source_name() != "INPUT_VCF")
                 .map(|f| {
+                    let f = &match f {
+                        Funcotation::Gencode(g) => {
+                            Funcotation::Gencode(Box::new(g.without_context_base()))
+                        }
+                        other => other.clone(),
+                    };
                     let fields: Vec<(String, String)> = f
                         .field_names()
                         .into_iter()
@@ -4050,16 +4076,20 @@ pub fn is_b37_dictionary(sequences: &[htsjdk_bam::header::SequenceRecord]) -> bo
 }
 
 /// `FuncotatorUtils.convertB37ContigToHg19Contig`: `3` is `chr3` and `MT` is `chrM`; any other
-/// name is kept.
-///
-/// shortcut: the map's unplaced `GL...` contigs (`chrUn_gl...`, `chr1_gl..._random`) are kept as
-/// written; port them when a data source keyed on them is used.
+/// name is kept, the unplaced `GL...` ones too.
 pub fn b37_to_hg19_contig(contig: &str) -> String {
     match contig {
         "MT" => "chrM".to_string(),
         _ if B37_SEQUENCES.iter().any(|(name, _)| *name == contig) => format!("chr{contig}"),
         _ => contig.to_string(),
     }
+}
+
+/// `FuncotatorUtils.convertHG19ContigToB37Contig`, the way back.
+pub fn hg19_to_b37_contig(contig: &str) -> String {
+    let b37 = B37_SEQUENCES.iter().map(|(name, _)| *name);
+    let mut back = b37.filter(|name| b37_to_hg19_contig(name) == contig);
+    back.next().unwrap_or(contig).to_string()
 }
 
 /// `mafTransform`.
@@ -4137,7 +4167,8 @@ pub struct MafRenderer {
     pub header_written: bool,
 }
 
-fn put(map: &mut Vec<(String, String)>, key: &str, value: String) {
+/// `Map.put` on a `LinkedHashMap`.
+pub(crate) fn put(map: &mut Vec<(String, String)>, key: &str, value: String) {
     match map.iter_mut().find(|(k, _)| k == key) {
         Some(slot) => slot.1 = value,
         None => map.push((key.to_string(), value)),
@@ -4879,7 +4910,7 @@ impl GeneList {
 
 #[cfg(test)]
 mod b37_tests {
-    use super::{b37_to_hg19_contig, is_b37_dictionary, B37_SEQUENCES};
+    use super::{b37_to_hg19_contig, hg19_to_b37_contig, is_b37_dictionary, B37_SEQUENCES};
     use htsjdk_bam::header::SequenceRecord;
 
     #[test]
@@ -4895,6 +4926,14 @@ mod b37_tests {
         assert_eq!(b37_to_hg19_contig("3"), "chr3");
         assert_eq!(b37_to_hg19_contig("MT"), "chrM");
         assert_eq!(b37_to_hg19_contig("GL000191.1"), "GL000191.1");
+        for (hg19, b37) in [
+            ("chr3", "3"),
+            ("chrM", "MT"),
+            ("3", "3"),
+            ("chrUn_1", "chrUn_1"),
+        ] {
+            assert_eq!(hg19_to_b37_contig(hg19), b37);
+        }
     }
 }
 
@@ -4970,6 +5009,25 @@ mod indel_tests {
             let start_codon = Some(Span::new(*codon, codon + 2));
             let change = codon_change(&comparison, &sequence, start_codon);
             assert_eq!(change.unwrap(), expected, "{reference}>{alternate}");
+        }
+    }
+
+    #[test]
+    fn the_vcf_names_an_indel_without_its_context_base() {
+        for (kind, reference, alternate, expected) in [
+            (VariantType::Ins, "A", "ATG", ("-", "TG", 100, 101)),
+            (VariantType::Del, "ATGC", "A", ("TGC", "-", 101, 103)),
+            (VariantType::Dnp, "AT", "GC", ("AT", "GC", 100, 101)),
+        ] {
+            let mut funcotation = GencodeFuncotation::empty();
+            funcotation.variant_type = Some(kind);
+            funcotation.ref_allele = Some(reference.to_string());
+            funcotation.tumor_seq_allele2 = Some(alternate.to_string());
+            (funcotation.start, funcotation.end) = (100, 99 + reference.len() as i32);
+            let out = funcotation.without_context_base();
+            let alleles = (out.ref_allele.unwrap(), out.tumor_seq_allele2.unwrap());
+            let found = (&*alleles.0, &*alleles.1, out.start, out.end);
+            assert_eq!(found, expected);
         }
     }
 
