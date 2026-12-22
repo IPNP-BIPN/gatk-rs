@@ -141,6 +141,31 @@ pub fn open_streamed(
     Some((assemble(opened, cross_validate).ok()?, readers))
 }
 
+/// The records of the VCF at `path` that a traversal of `intervals` reaches, `lines` being its
+/// reader past the header and `file` that header: read from where the index puts the first
+/// interval, to the last. `None` when there is no index to query or the file has the contigs in
+/// another order, which the whole read answers.
+pub(super) fn reached_records<'a>(
+    path: &str,
+    (mut lines, header_lines): (crate::vcf_stream::LineReader, usize),
+    file: &'a htsjdk_vcf::reader::VcfFile,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Option<crate::vcf_stream::Records<'a>> {
+    if let Some(spans) = gatk_engine::variant_source::intervals_for_traversal(intervals) {
+        if !super::follows(path, spans.iter().map(|span| span.contig.as_str())) {
+            return None;
+        }
+        let (first, index) = (&spans[0], format!("{path}.tbi"));
+        if let Some(seeked) =
+            super::genomicsdb_import_runner::seek_to(path, &index, &first.contig, first.start)
+        {
+            lines = seeked;
+        }
+    }
+    crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(lines), file, header_lines)
+        .within(intervals)
+}
+
 /// The opened inputs' dictionaries cross-checked unless `cross_validate` is off, and merged.
 fn assemble(opened: Vec<Driving>, cross_validate: bool) -> Result<DrivingVariants, Thrown> {
     let versions: Vec<Option<String>> = opened
@@ -327,16 +352,23 @@ impl DrivingVariants {
         Ok((order, merge.failure.map(thrown)))
     }
 
-    /// [`merged`](Self::merged) with no `-L`, over inputs opened by [`open_streamed`]: each record
-    /// read when the merge needs it. A reader's refusal is `MergeStop::Input`, which the whole
-    /// open would have made before the traversal: the caller starts again from [`open`].
+    /// [`merged`](Self::merged) over inputs opened by [`open_streamed`]: each record read when the
+    /// merge needs it. A reader's refusal is `MergeStop::Input`, which the whole open would have
+    /// made before the traversal: the caller starts again from [`open`], as it does on `None`,
+    /// where [`reached_records`] leaves `-L` to the whole read.
     pub fn stream<'a>(
         &'a self,
         readers: Vec<(crate::vcf_stream::LineReader, usize)>,
-    ) -> impl Iterator<
-        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
-    > + 'a {
-        self.merging(readers, false)
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    ) -> Option<
+        impl Iterator<
+                Item = Result<
+                    (usize, VariantContext),
+                    engine::MergeStop<crate::vcf_stream::Failure>,
+                >,
+            > + 'a,
+    > {
+        self.merging(readers, intervals, false)
     }
 
     /// [`stream`](Self::stream) for a tool that writes the genotypes as the files have them, which
@@ -344,46 +376,54 @@ impl DrivingVariants {
     pub fn stream_copied<'a>(
         &'a self,
         readers: Vec<(crate::vcf_stream::LineReader, usize)>,
-    ) -> impl Iterator<
-        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
-    > + 'a {
-        self.merging(readers, true)
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    ) -> Option<
+        impl Iterator<
+                Item = Result<
+                    (usize, VariantContext),
+                    engine::MergeStop<crate::vcf_stream::Failure>,
+                >,
+            > + 'a,
+    > {
+        self.merging(readers, intervals, true)
     }
 
     fn merging<'a>(
         &'a self,
         readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
         copied: bool,
-    ) -> impl Iterator<
-        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
-    > + 'a {
+    ) -> Option<
+        impl Iterator<
+                Item = Result<
+                    (usize, VariantContext),
+                    engine::MergeStop<crate::vcf_stream::Failure>,
+                >,
+            > + 'a,
+    > {
         let contigs = self.merged.contigs();
         let inputs: Vec<_> = readers
             .into_iter()
             .zip(&self.inputs)
-            .map(|((lines, header_lines), driving)| {
+            .map(|(lines, driving)| {
                 let contigs = contigs.clone();
-                let records = crate::vcf_stream::Records::new(
-                    crate::vcf_stream::Body::Stream(lines),
-                    &driving.file,
-                    header_lines,
-                );
+                let records = reached_records(&driving.path, lines, &driving.file, intervals)?;
                 let records = if copied {
                     records.deferring(&driving.file)
                 } else {
                     records
                 };
-                records.map(move |record| {
+                Some(records.map(move |record| {
                     record.map(|record| {
                         (
                             engine::key_of(&contigs, &record.contig, record.start),
                             record,
                         )
                     })
-                })
+                }))
             })
-            .collect();
-        engine::Merging::new(inputs)
+            .collect::<Option<_>>()?;
+        Some(engine::Merging::new(inputs))
     }
 
     /// `MultiVariantWalker.traverse`'s wrapper around a failure inside `apply`.
@@ -411,5 +451,65 @@ impl gatk_engine::variant_source::Located for Spanned<'_> {
     }
     fn stop(&self) -> i32 {
         self.0.stop as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gatk_engine::interval::SimpleInterval;
+    use std::io::Write;
+
+    /// A tabix-indexed file is streamed, and never short of an interval's records.
+    #[test]
+    fn an_indexed_file_is_streamed_over_intervals() {
+        let directory = std::env::temp_dir().join(format!("gatk-reached-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("two.vcf.gz").to_string_lossy().into_owned();
+        // The file's contigs are not in the order of their names, nor of its header.
+        let mut text =
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n".to_string();
+        for contig in ["b", "a"] {
+            for site in 1..=100 {
+                text += &format!("{contig}\t{}\t.\tA\tC\t.\t.\t.\n", site * 1000);
+            }
+        }
+        let mut writer = htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(&path).unwrap());
+        writer.write_all(text.as_bytes()).unwrap();
+        writer.finish().unwrap();
+        let indexed = crate::run(&["IndexFeatureFile".into(), "-I".into(), path.clone()]);
+        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+
+        let reached = |spans: &[(&str, i32, i32)]| -> Option<Vec<(String, i64)>> {
+            let intervals: Vec<SimpleInterval> = spans
+                .iter()
+                .map(|&(contig, start, end)| SimpleInterval {
+                    contig: contig.to_string(),
+                    start,
+                    end,
+                })
+                .collect();
+            let (_, mut reader) = crate::runners::open_feature_stream(&path).ok().unwrap();
+            let (header, lines) = reader.read_header().ok().unwrap();
+            let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
+            let mut records =
+                super::reached_records(&path, (reader, lines), &file, Some(&intervals))?;
+            records
+                .by_ref()
+                .map(|record| record.ok().map(|record| (record.contig, record.start)))
+                .collect()
+        };
+        let site = |contig: &str, start| (contig.to_string(), start);
+        assert_eq!(
+            reached(&[("a", 50_000, 51_000)]),
+            Some(vec![site("a", 50_000), site("a", 51_000)])
+        );
+        assert_eq!(
+            reached(&[("b", 500, 1000), ("a", 99_500, 100_000)]),
+            Some(vec![site("b", 1000), site("a", 100_000)])
+        );
+        // The other order is refused, for the whole read to answer: a seek to the first interval
+        // would pass over the second's records.
+        assert_eq!(reached(&[("a", 99_500, 100_000), ("b", 500, 1000)]), None);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

@@ -28,7 +28,8 @@ pub struct ExternalSorter<T, F> {
     dir: PathBuf,
     buffer: Vec<T>,
     used: usize,
-    runs: Vec<std::fs::File>,
+    /// Each run in input order, and how many merges made it.
+    runs: Vec<(u32, std::fs::File)>,
     len: u64,
 }
 
@@ -68,15 +69,20 @@ impl<T: Spill, F: Fn(&T, &T) -> Ordering + Copy> ExternalSorter<T, F> {
     fn spill(&mut self) -> std::io::Result<()> {
         self.buffer.sort_by(self.compare);
         let run = write_run(&self.dir, self.buffer.drain(..).map(Ok))?;
-        self.runs.push(run);
+        self.runs.push((0, run));
         self.used = 0;
-        if self.runs.len() >= MAX_RUNS {
-            // shortcut: every run so far merges into one, rewriting what earlier merges wrote;
-            // a merge by levels would bound that if inputs of thousands of runs become common.
-            let runs = std::mem::take(&mut self.runs);
+        // As many neighbours of one level as may be open make one run of the next, so an item is
+        // rewritten once a level and not at every merge.
+        while self.runs.len() >= MAX_RUNS {
+            let from = self.runs.len() - MAX_RUNS;
+            let level = self.runs[self.runs.len() - 1].0;
+            if self.runs[from].0 != level {
+                break;
+            }
+            let runs = self.runs.drain(from..).map(|(_, run)| run).collect();
             let merged = merge(runs, Vec::new(), self.compare)?;
             let run = write_run(&self.dir, merged)?;
-            self.runs.push(run);
+            self.runs.push((level + 1, run));
         }
         Ok(())
     }
@@ -85,7 +91,8 @@ impl<T: Spill, F: Fn(&T, &T) -> Ordering + Copy> ExternalSorter<T, F> {
     /// the runs and of what is left in memory, which is the last run.
     pub fn finish(mut self) -> std::io::Result<Sorted<T, F>> {
         self.buffer.sort_by(self.compare);
-        merge(self.runs, self.buffer, self.compare)
+        let runs = self.runs.into_iter().map(|(_, run)| run).collect();
+        merge(runs, self.buffer, self.compare)
     }
 }
 
@@ -106,8 +113,8 @@ fn write_run<T: Spill>(
     Ok(file)
 }
 
-/// Runs open at once before they are merged into one, which keeps a sort of any size within the
-/// descriptors a process is given.
+/// Runs of one level open at once before they are merged into one, which keeps a sort of any size
+/// within the descriptors a process is given.
 const MAX_RUNS: usize = 128;
 
 /// The runs, in input order, and a sorted last run still in memory, merged.
@@ -298,6 +305,8 @@ mod tests {
             (1000, 3),
             (4099, 17),
             (5000, 256),
+            // Past a merge of merged runs, when each item is a run.
+            (17_000, 5),
         ] {
             let items: Vec<Item> = (0..count)
                 .map(|position| {

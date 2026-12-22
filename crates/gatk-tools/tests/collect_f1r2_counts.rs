@@ -193,13 +193,19 @@ fn collect(text: &str, samples: &[&str], args: Args) -> Collector {
     let reads = reads(&reference, samples);
     let names: Vec<String> = samples.iter().map(|name| name.to_string()).collect();
     let mut collector = Collector::new(args, &names);
-    for locus in 1..=reference.len() {
+    let process = |collector: &mut Collector, locus: usize| {
         let elements = pileup(&reads, locus);
-        if elements.is_empty() {
-            continue;
+        if !elements.is_empty() {
+            collector.process(&elements, context(&reference, locus).as_deref());
         }
-        collector.process(&elements, context(&reference, locus).as_deref());
-    }
+    };
+    // The second half is walked, undone and walked again, as Mutect2 does with a contig.
+    let half = reference.len() / 2;
+    (1..half).for_each(|locus| process(&mut collector, locus));
+    let mark = collector.mark();
+    (half..=reference.len()).for_each(|locus| process(&mut collector, locus));
+    collector.undo_to(&mark);
+    (half..=reference.len()).for_each(|locus| process(&mut collector, locus));
     collector
 }
 

@@ -33,15 +33,15 @@ use gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineArguments;
 use gatk_engine::smith_waterman::SmithWatermanJavaAligner;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_vcf::variant::VariantContext;
 
 use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
 use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
-use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments};
+use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments, VariantResources};
 use crate::hc_region::{
     assembler_from, genotype_region, prepare_region, AssemblerArguments, CallRegionContext,
     RegionAssemblyArguments, RegionAssemblyError,
 };
+use crate::reference_confidence_model::RefRecord;
 use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 
 /// Everything the command line decides for one run.
@@ -56,7 +56,7 @@ pub struct HaplotypeCallerArguments {
     /// `--use-pdhmm` and its switches.
     pub pdhmm: Option<PdhmmArguments>,
     /// `--alleles`' records, and `--force-call-filtered-alleles`.
-    pub given_alleles: Option<(Vec<htsjdk_vcf::variant::VariantContext>, bool)>,
+    pub given_alleles: Option<crate::given_alleles::GivenAlleles>,
     /// `--bam-output` and how it is written.
     pub bamout: Option<BamoutArguments>,
     /// `--assembly-region-out`.
@@ -122,10 +122,6 @@ pub struct HaplotypeCallerArguments {
 pub struct HaplotypeCallerError {
     pub class: String,
     pub message: String,
-    /// The calls of the regions before the failing one. The reference has already handed them to
-    /// its writer, and closes it in a `finally`, so an error the writer raises over them is the
-    /// one the run reports.
-    pub calls_before: Vec<VariantContext>,
     /// Raised as the engine is built, before the VCF writer exists: nothing is written.
     pub at_startup: bool,
     /// Raised as the side outputs close, after the traversal: the run writes its header alone.
@@ -137,7 +133,6 @@ impl HaplotypeCallerError {
         HaplotypeCallerError {
             class: class.to_string(),
             message: message.into(),
-            calls_before: Vec::new(),
             at_startup: false,
             closing: false,
         }
@@ -191,26 +186,8 @@ pub struct BamoutArguments {
     pub create_md5: bool,
     pub level: u32,
     pub deflater: htsjdk_bgzf::Deflater,
-}
-
-/// `HaplotypeBAMWriter.close()`: the BAM, its index (the output's extension replaced by `.bai`)
-/// and its MD5.
-pub fn close_bamout(
-    writer: crate::haplotype_bam_writer::HaplotypeBamWriter,
-    arguments: &BamoutArguments,
-) -> Result<(), String> {
-    let (bam, bai) = writer.finish(arguments.create_index, arguments.level, arguments.deflater)?;
-    std::fs::write(&arguments.path, &bam).map_err(|e| e.to_string())?;
-    if let Some(bai) = bai {
-        std::fs::write(arguments.path.with_extension("bai"), bai).map_err(|e| e.to_string())?;
-    }
-    if arguments.create_md5 {
-        let mut digest = arguments.path.clone().into_os_string();
-        digest.push(".md5");
-        std::fs::write(digest, crate::gather_bam_files::md5_file(&bam))
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    /// `--tmp-dir`.
+    pub tmp_dir: std::path::PathBuf,
 }
 
 /// `--use-pdhmm`'s arguments.
@@ -234,44 +211,10 @@ fn thrown_class(message: &str) -> Option<&str> {
 }
 
 /// The run: `reads` already filtered and in coordinate order, `intervals` the traversal
-/// intervals, and `contig_bases` a contig's whole sequence by name.
-#[allow(clippy::too_many_arguments)]
-pub fn call_variants(
-    reads: &WalkerReads<'_>,
-    header: &SamHeader,
-    intervals: &[SimpleInterval],
-    arguments: &HaplotypeCallerArguments,
-    annotator: &AnnotatorEngine,
-    contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
-    random: &mut JavaRandom,
-    assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
-) -> Result<Vec<VariantContext>, HaplotypeCallerError> {
-    let mut calls = Vec::new();
-    let outcome = call_variants_to(
-        reads,
-        header,
-        intervals,
-        arguments,
-        annotator,
-        contig_bases,
-        random,
-        assembly_variants,
-        &mut |region_calls| calls.extend(region_calls),
-    );
-    match outcome {
-        Ok(()) => Ok(calls),
-        Err(mut error) => {
-            if !error.closing {
-                error.calls_before = calls;
-            }
-            Err(error)
-        }
-    }
-}
-
-/// [`call_variants`], handing each region's calls to `sink` as they are made, so that a writer
-/// can take them without the run's calls ever being held together (#1452). The error's
-/// `calls_before` is empty: the sink has had them.
+/// intervals, and `contig_bases` a contig's whole sequence by name. Each region's calls go to
+/// `sink` as they are made, so that a writer can take them without the run's calls ever being
+/// held together (#1452). Hom-ref sites come as [`RefRecord::Site`], for the GVCF block combiner
+/// to fold without building their records.
 #[allow(clippy::too_many_arguments)]
 pub fn call_variants_to(
     reads: &WalkerReads<'_>,
@@ -279,10 +222,11 @@ pub fn call_variants_to(
     intervals: &[SimpleInterval],
     arguments: &HaplotypeCallerArguments,
     annotator: &AnnotatorEngine,
-    contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    resources: &VariantResources,
+    contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
-    sink: &mut dyn FnMut(Vec<VariantContext>),
+    sink: &mut dyn FnMut(Vec<RefRecord>),
 ) -> Result<(), HaplotypeCallerError> {
     // `HaplotypeCallerGenotypingDebugger.initialize`, as the engine starts: its stream is never
     // closed, but writes through, so the file holds what was printed before any failure.
@@ -318,7 +262,7 @@ pub fn call_variants_to(
     });
     let bamout = arguments.bamout.as_ref().map(|b| {
         std::sync::Mutex::new(crate::haplotype_bam_writer::HaplotypeBamWriter::new(
-            b.kind, header,
+            b.kind, header, &b.tmp_dir,
         ))
     });
     // `createAlleleLikelihoodWriter`: the interval is parsed as the engine starts, and the file
@@ -353,6 +297,7 @@ pub fn call_variants_to(
         intervals,
         arguments,
         annotator,
+        resources,
         contig_bases,
         random,
         pd_engine.as_ref(),
@@ -378,7 +323,10 @@ pub fn call_variants_to(
     }
     // The writer closes with the engine, after a failure too.
     if let (Some(writer), Some(settings)) = (bamout, &arguments.bamout) {
-        close_bamout(writer.into_inner().expect("a sink"), settings)
+        writer
+            .into_inner()
+            .expect("a sink")
+            .close(settings)
             .map_err(HaplotypeCallerError::closing)?;
     }
     if let (Some(path), Some(text)) = (&results_file, &results) {
@@ -396,7 +344,8 @@ fn call_variants_into(
     intervals: &[SimpleInterval],
     arguments: &HaplotypeCallerArguments,
     annotator: &AnnotatorEngine,
-    contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    resources: &VariantResources,
+    contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
     pd_engine: Option<&gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine>,
     pd_results: Option<&std::sync::Mutex<String>>,
@@ -405,7 +354,7 @@ fn call_variants_into(
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     alm: Option<&std::sync::Mutex<crate::allele_likelihood_writer::AlleleLikelihoodWriter>>,
     assembly_state: Option<&std::sync::Mutex<String>>,
-    calls: &mut dyn FnMut(Vec<VariantContext>),
+    calls: &mut dyn FnMut(Vec<RefRecord>),
 ) -> Result<(), HaplotypeCallerError> {
     let header_samples = samples_from_header(header);
     let partition: Vec<Option<String>> = header_samples.iter().cloned().map(Some).collect();
@@ -541,7 +490,7 @@ fn call_variants_into(
                 arguments.non_random_downsampling,
             )
         } else {
-            reads.to_vec()
+            (0..reads.len()).collect()
         }
     };
     let downsampler = Downsampler {
@@ -558,9 +507,7 @@ fn call_variants_into(
         let loci: std::cell::RefCell<Vec<crate::pileup_based_alleles::LocusSummary>> =
             Default::default();
         // The reads `isActive` gives `MZ`: every read of a non-empty pileup it examines.
-        let seen: std::cell::RefCell<
-            std::collections::HashSet<crate::pileup_based_alleles::ReadKey>,
-        > = Default::default();
+        let seen: std::cell::RefCell<crate::pileup_based_alleles::SeenReads> = Default::default();
         let is_active: &mut dyn FnMut(
             &SimpleInterval,
             Option<&gatk_engine::locus_iterator::AlignmentContext<'_>>,
@@ -568,45 +515,24 @@ fn call_variants_into(
             -> gatk_engine::assembly_region_iterator::ActivityAnswer = &mut |locus, context| {
             let ref_base = bases[locus.start as usize - 1];
             // A locus a usable given record overlaps is active, before anything else.
-            if let Some((records, force_call_filtered)) = &arguments.given_alleles {
-                if crate::given_alleles::forced_at(
-                    records,
-                    &locus.contig,
-                    locus.start,
-                    *force_call_filtered,
-                ) {
+            if let Some(alleles) = &arguments.given_alleles {
+                if alleles.forced_at(&locus.contig, locus.start) {
                     if detection.use_pileup_detection {
-                        let summary = match context {
-                            Some(context) => crate::pileup_based_alleles::LocusSummary::new(
+                        loci.borrow_mut().extend(context.and_then(|context| {
+                            crate::pileup_based_alleles::LocusSummary::new(
                                 context,
                                 0.0,
                                 ref_base,
                                 &bases,
                                 i32::from(arguments.assembly.min_base_quality_score),
                                 detection,
-                            ),
-                            None => crate::pileup_based_alleles::LocusSummary::empty(
-                                &locus.contig,
-                                locus.start,
-                                0.0,
-                                ref_base,
-                            ),
-                        };
-                        loci.borrow_mut().push(summary);
+                            )
+                        }));
                     }
                     return (1.0, None);
                 }
             }
             let Some(context) = context else {
-                if detection.use_pileup_detection {
-                    loci.borrow_mut()
-                        .push(crate::pileup_based_alleles::LocusSummary::empty(
-                            &locus.contig,
-                            locus.start,
-                            0.0,
-                            ref_base,
-                        ));
-                }
                 return (0.0, None);
             };
             // `getLocalActiveGenotyper(ref)`: the activity engine of the locus's ploidy.
@@ -623,13 +549,10 @@ fn call_variants_into(
             };
             let state = local.is_active(context, ref_base, header);
             if detection.use_pileup_detection {
-                for element in &context.pileup.elements {
-                    seen.borrow_mut()
-                        .insert(crate::pileup_based_alleles::read_key(element.read));
-                }
+                seen.borrow_mut().see(context);
                 let score = state.as_ref().map_or(0.0, |s| s.original_active_prob);
                 loci.borrow_mut()
-                    .push(crate::pileup_based_alleles::LocusSummary::new(
+                    .extend(crate::pileup_based_alleles::LocusSummary::new(
                         context,
                         score,
                         ref_base,
@@ -707,10 +630,7 @@ fn call_variants_into(
             assembly_variants,
             alm,
             assembly_state,
-            given_alleles: arguments
-                .given_alleles
-                .as_ref()
-                .map(|(records, force)| (records.as_slice(), *force)),
+            given_alleles: arguments.given_alleles.as_ref(),
             pd: match (&arguments.pdhmm, pd_engine) {
                 (Some(pdhmm), Some(engine)) if !genotyping.ramped_engine => {
                     Some(crate::hc_region::PdContext {
@@ -745,7 +665,14 @@ fn call_variants_into(
             || detection.debug_stdout
             || arguments.assembler.graph_output.is_some()
             || arguments.haplotype_histogram_output.is_some()
-            || arguments.assembler.debug_graph_transformations;
+            || arguments.assembler.debug_graph_transformations
+            || arguments.likelihoods.results_file.is_some()
+            || arguments.assembly.capture_assembly_failure_bam.is_some()
+            || arguments
+                .genotyping
+                .filter_alleles
+                .as_ref()
+                .is_some_and(|filter| filter.write_filtering_graphs);
         let threads = if sequential {
             1
         } else {
@@ -773,12 +700,13 @@ fn call_variants_into(
                 if let Some(failure) = failure.borrow_mut().take() {
                     return Err(failure);
                 }
-                let loci = loci.borrow();
+                let walked = loci.borrow();
                 let context = CallRegionContext {
                     pileup: (detection.use_pileup_detection && !genotyping.ramped_engine)
-                        .then_some((detection, loci.as_slice())),
+                        .then_some((detection, walked.as_slice())),
                     ..context.clone()
                 };
+                let mut called_to = 0;
                 let items = std::iter::from_fn(|| walk.next_region()).map(|traversed| {
                     let mut traversed = traversed.map_err(|error| {
                         HaplotypeCallerError::new(error.class(), error.message())
@@ -803,6 +731,7 @@ fn call_variants_into(
                     // `getLocalGenotypingEngine(region)`: the engine, and the arguments, of the span's
                     // ploidy.
                     let span = traversed.region.span().clone();
+                    called_to = span.end;
                     let local = ploidy_at(
                         &arguments.ploidy_regions,
                         &span.contig,
@@ -842,6 +771,7 @@ fn call_variants_into(
                                     local_engine,
                                     Some(CallAnnotator {
                                         engine: annotator,
+                                        resources,
                                         random: &mut *random,
                                     }),
                                 )
@@ -854,6 +784,13 @@ fn call_variants_into(
                 if !more {
                     break;
                 }
+                drop(walked);
+                // The next region starts after those called, its reads up to a padding before.
+                let mut loci = loci.borrow_mut();
+                let done = loci.partition_point(|locus| locus.position <= called_to);
+                loci.drain(..done);
+                seen.borrow_mut()
+                    .forget_before(called_to - arguments.region.assembly_region_padding);
             }
         }
     }
@@ -889,21 +826,41 @@ fn region_failure(error: RegionAssemblyError) -> HaplotypeCallerError {
 /// Java concatenates.
 pub fn iupac_to_n(read: &mut BamRecord) -> Result<(), String> {
     for base in read.read_bases.iter_mut() {
-        match *base {
-            b'A' | b'a' | b'C' | b'c' | b'G' | b'g' | b'T' | b't' => {}
-            b'N' | b'n' | b'R' | b'r' | b'Y' | b'y' | b'M' | b'm' | b'K' | b'k' | b'W' | b'w'
-            | b'S' | b's' | b'B' | b'b' | b'D' | b'd' | b'H' | b'h' | b'V' | b'v' => *base = b'N',
-            other => {
+        match IUPAC_CLASS[usize::from(*base)] {
+            IUPAC_KEPT => {}
+            IUPAC_TO_N => *base = b'N',
+            _ => {
                 return Err(format!(
                     "Bad input: We encountered a non-standard non-IUPAC base in the provided \
                      input sequence: '{}'",
-                    other as i8
+                    *base as i8
                 ))
             }
         }
     }
     Ok(())
 }
+
+const IUPAC_KEPT: u8 = 0;
+const IUPAC_TO_N: u8 = 1;
+
+/// [`iupac_to_n`]'s verdict on each byte: kept, made `N`, or refused.
+const IUPAC_CLASS: [u8; 256] = {
+    let mut table = [2u8; 256];
+    let kept = b"ACGTacgt";
+    let mut i = 0;
+    while i < kept.len() {
+        table[kept[i] as usize] = IUPAC_KEPT;
+        i += 1;
+    }
+    let to_n = b"NnRrYyMmKkWwSsBbDdHhVv";
+    let mut i = 0;
+    while i < to_n.len() {
+        table[to_n[i] as usize] = IUPAC_TO_N;
+        i += 1;
+    }
+    table
+};
 
 /// The `--debug-genotyper-output` file, written with what was printed when the run ends.
 struct GenotyperDebugFile(std::path::PathBuf);
@@ -963,4 +920,32 @@ fn genotyping_engine_for(arguments: &HaplotypeCallerArguments, ploidy: usize) ->
     ));
     engine.set_use_posteriors_to_calculate_qual(arguments.use_posteriors_to_calculate_qual);
     engine
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_byte_is_kept_made_n_or_refused_as_the_reference_does() {
+        for byte in 0..=255u8 {
+            let expected = match byte {
+                b'A' | b'a' | b'C' | b'c' | b'G' | b'g' | b'T' | b't' => Ok(byte),
+                b'N' | b'n' | b'R' | b'r' | b'Y' | b'y' | b'M' | b'm' | b'K' | b'k' | b'W'
+                | b'w' | b'S' | b's' | b'B' | b'b' | b'D' | b'd' | b'H' | b'h' | b'V' | b'v' => {
+                    Ok(b'N')
+                }
+                _ => Err(byte as i8),
+            };
+            let mut read = BamRecord {
+                read_bases: vec![b'A', byte],
+                ..BamRecord::default()
+            };
+            let got = iupac_to_n(&mut read).map(|()| read.read_bases[1]);
+            match expected {
+                Ok(base) => assert_eq!(got, Ok(base), "byte {byte}"),
+                Err(signed) => assert!(got.unwrap_err().ends_with(&format!("'{signed}'"))),
+            }
+        }
+    }
 }

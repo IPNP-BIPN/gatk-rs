@@ -506,6 +506,11 @@ pub(crate) fn line_writer(
     if index && !block_compressed && !has_dictionary {
         return None;
     }
+    // shortcut: a caller answers a refused index by writing the whole text again, which a pipe
+    // would receive twice; hand it `finish`'s refusal to stream to a pipe too.
+    if crate::runners::vcf_stream::special(output) {
+        return None;
+    }
     let writer =
         crate::runners::VariantStreamWriter::create_as(parser, output, header, index, false);
     Some(writer.ok()?.picard(dictionary))

@@ -21,7 +21,10 @@
 //! Here a vertex or an edge is its index, `add_edge` answers `None` where JGraphT answers `false`,
 //! and the splitter keeps the split graph's edges as identities in its own map.
 
-use crate::read_threading_graph::ReadThreadingGraph;
+use crate::read_threading_graph::{EdgeList, ReadThreadingGraph};
+
+/// A vertex's bases: one, for most of the vertices a k-mer graph becomes.
+type Bases = smallvec::SmallVec<[u8; 16]>;
 
 /// A refusal the reference throws.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,14 +60,16 @@ pub struct SeqEdge {
 /// `SeqGraph`.
 #[derive(Debug, Clone, Default)]
 pub struct SeqGraph {
-    sequences: Vec<Vec<u8>>,
+    sequences: Vec<Bases>,
     /// `BaseVertex.additionalInfo`, which only the dot files show.
-    info: Vec<String>,
+    info: Vec<&'static str>,
     vertex_alive: Vec<bool>,
+    /// How many vertices are still in the graph, `vertexSet().size()`.
+    live_vertices: usize,
     edges: Vec<SeqEdge>,
     edge_alive: Vec<bool>,
-    outgoing: Vec<Vec<usize>>,
-    incoming: Vec<Vec<usize>>,
+    outgoing: Vec<EdgeList>,
+    incoming: Vec<EdgeList>,
 }
 
 impl SeqGraph {
@@ -74,11 +79,12 @@ impl SeqGraph {
 
     /// `addVertex(new SeqVertex(sequence))`: always a new vertex, identity being the vertex.
     pub fn add_vertex(&mut self, sequence: &[u8]) -> usize {
-        self.sequences.push(sequence.to_vec());
-        self.info.push(String::new());
+        self.sequences.push(Bases::from_slice(sequence));
+        self.info.push("");
         self.vertex_alive.push(true);
-        self.outgoing.push(Vec::new());
-        self.incoming.push(Vec::new());
+        self.live_vertices += 1;
+        self.outgoing.push(EdgeList::new());
+        self.incoming.push(EdgeList::new());
         self.sequences.len() - 1
     }
 
@@ -129,7 +135,7 @@ impl SeqGraph {
 
     /// `BaseVertex.getAdditionalInfo()`.
     pub fn info(&self, vertex: usize) -> &str {
-        &self.info[vertex]
+        self.info[vertex]
     }
 
     pub fn vertex_ids(&self) -> impl Iterator<Item = usize> + '_ {
@@ -153,7 +159,7 @@ impl SeqGraph {
     }
 
     pub fn vertex_count(&self) -> usize {
-        self.vertex_ids().count()
+        self.live_vertices
     }
 
     pub fn edge_count(&self) -> usize {
@@ -214,8 +220,8 @@ impl SeqGraph {
         }
         self.edge_alive[edge] = false;
         let SeqEdge { source, target, .. } = self.edges[edge];
-        self.outgoing[source].retain(|&e| e != edge);
-        self.incoming[target].retain(|&e| e != edge);
+        self.outgoing[source].retain(|e| *e != edge);
+        self.incoming[target].retain(|e| *e != edge);
     }
 
     /// `removeVertex`: its edges, then the vertex.
@@ -223,7 +229,7 @@ impl SeqGraph {
         if !self.contains_vertex(vertex) {
             return;
         }
-        let touching: Vec<usize> = self.outgoing[vertex]
+        let touching: EdgeList = self.outgoing[vertex]
             .iter()
             .chain(self.incoming[vertex].iter())
             .copied()
@@ -232,6 +238,7 @@ impl SeqGraph {
             self.remove_edge(edge);
         }
         self.vertex_alive[vertex] = false;
+        self.live_vertices -= 1;
     }
 
     /// `isReferenceNode(v)`: a reference edge either way, or the only vertex.
@@ -296,7 +303,7 @@ impl SeqGraph {
             } else {
                 seq.add_vertex(&sequence[sequence.len() - 1..])
             };
-            seq.info[map[v]] = graph.vertex(v).additional_info.clone();
+            seq.info[map[v]] = graph.vertex(v).additional_info;
         }
         for e in graph.edge_ids() {
             let edge = graph.edge(e);
@@ -320,7 +327,7 @@ impl SeqGraph {
             return;
         }
         let source = self.reference_source_vertex().expect("checked");
-        let mut pending: Vec<usize> = self.incoming[source].clone();
+        let mut pending: Vec<usize> = self.incoming[source].to_vec();
         while let Some(e) = pending.pop() {
             if self.edge_alive[e] && !self.edges[e].is_ref {
                 pending.extend(self.incoming[self.edges[e].source].iter().copied());
@@ -328,7 +335,7 @@ impl SeqGraph {
             }
         }
         if let Some(sink) = self.reference_sink_vertex() {
-            let mut pending: Vec<usize> = self.outgoing[sink].clone();
+            let mut pending: Vec<usize> = self.outgoing[sink].to_vec();
             while let Some(e) = pending.pop() {
                 if self.edge_alive[e] && !self.edges[e].is_ref {
                     pending.extend(self.outgoing[self.edges[e].target].iter().copied());
@@ -413,7 +420,8 @@ impl SeqGraph {
     /// `isLinearChainStart`.
     fn is_linear_chain_start(&self, v: usize) -> bool {
         self.out_degree(v) == 1
-            && (self.in_degree(v) != 1 || self.out_degree(self.incoming_vertices(v)[0]) > 1)
+            && (self.in_degree(v) != 1
+                || self.out_degree(self.edges[self.incoming[v][0]].source) > 1)
     }
 
     /// `traceLinearChain`.
@@ -464,10 +472,10 @@ impl SeqGraph {
         if first == last {
             return false;
         }
-        let sequence: Vec<u8> = chain
-            .iter()
-            .flat_map(|&v| self.sequences[v].clone())
-            .collect();
+        let mut sequence: Vec<u8> = Vec::with_capacity(chain.len());
+        for &v in chain {
+            sequence.extend_from_slice(&self.sequences[v]);
+        }
         let added = self.add_vertex(&sequence);
         for e in self.outgoing[last].clone() {
             let edge = self.edges[e];

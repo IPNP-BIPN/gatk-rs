@@ -689,8 +689,8 @@ fn restart() -> Thrown {
 /// has been written by then.
 const RESTART: &str = "gatk_rs::VariantRecalibratorRestart";
 
-/// The tool, the driving variants read as the traversal needs them when `stream` says so and the
-/// traversal has no `-L`, or read whole.
+/// The tool, the driving variants read as the traversal needs them when `stream` says so, or read
+/// whole.
 fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     let _ = resolve_read_filters(parser, "VariantRecalibrator")?;
     let settings = settings(parser);
@@ -728,12 +728,6 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         first.codec,
         dictionary.clone(),
     )?;
-    // Only a traversal with no `-L` is streamed, and the restart is cheapest before the resources.
-    if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-        && readers.is_some()
-    {
-        return Err(restart());
-    }
     let contigs: Vec<(String, i32)> = dictionary
         .sequences
         .iter()
@@ -915,10 +909,15 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     // A streamed traversal that stops for any reason starts again: the whole run reads every input
     // before the first record is looked at, so a reader's refusal would come first there.
     let records: Box<dyn Iterator<Item = Traversed<'_>>> = match readers.take() {
-        Some(readers) => Box::new(driving.stream_copied(readers).map(|item| {
-            item.map(|(input, record)| (input, Cow::Owned(record)))
-                .map_err(|_| restart())
-        })),
+        Some(readers) => Box::new(
+            driving
+                .stream_copied(readers, intervals.as_deref())
+                .ok_or_else(restart)?
+                .map(|item| {
+                    item.map(|(input, record)| (input, Cow::Owned(record)))
+                        .map_err(|_| restart())
+                }),
+        ),
         None => {
             let (order, failure) = driving.merged(intervals.as_deref())?;
             Box::new(
