@@ -297,6 +297,11 @@ pub fn write_stream<W: std::io::Write + Send>(
             }
             while let Some(batch) = batches.next() {
                 for record in batch {
+                    let (contig, first) = (record.reference_index, record.alignment_start);
+                    if create_index && past_index(header, contig, first, || record.alignment_end())
+                    {
+                        return Err(not_indexed(header, record));
+                    }
                     writer.write(record).map_err(not_written)?;
                 }
             }
@@ -337,6 +342,28 @@ pub fn write_stream<W: std::io::Write + Send>(
 /// What [`BamWriter`] refused.
 fn not_written(error: WriteError) -> ReadsError {
     ReadsError::Malformed(format!("{error:?}"))
+}
+
+/// Whether `BAMIndexer` has no bin for a read: it has one for each window of the contig, and the
+/// read starts past them all. Java overruns its array there and refuses the read, where
+/// `BamIndexer` would panic.
+fn past_index(header: &SamHeader, contig: i32, first: i32, last: impl FnOnce() -> i32) -> bool {
+    let contig = usize::try_from(contig).ok();
+    let contig = contig.and_then(|index| header.sequences.get(index));
+    let length = contig.map_or(0, |contig| contig.length);
+    let bins = bin::LEVEL_STARTS[5] + (length >> 14);
+    length > 0
+        && first >> 14 > length >> 14
+        && bin::compute_indexing_bin(first, last()).is_ok_and(|bin| bin > bins)
+}
+
+/// `BAMFileWriter.writeAlignment`'s refusal of a read that has no place in the index.
+fn not_indexed(header: &SamHeader, read: &BamRecord) -> ReadsError {
+    let names = header.sequences.iter().map(|contig| contig.name.clone());
+    let read = htsjdk_bam::text::sam_string(read, &names.collect::<Vec<_>>());
+    not_written(WriteError::Index(format!(
+        "Exception when processing alignment for BAM index {read}"
+    )))
 }
 
 /// What one thread makes and another writes, a batch at a time. `make` hands a batch over for an
@@ -649,13 +676,11 @@ fn write_encoded<W: std::io::Write + Send>(
             let end = bgzf.logical_file_pointer().map_err(written)?;
             let (reference, first, last, unmapped) = place(read).expect("a read decoded before");
             let chunk = Chunk { start, end };
-            let indexed = indexer.process(reference, first, last, unmapped, chunk);
-            if indexed.is_err() {
-                // `BamWriter` refuses it too, and has the words.
+            if past_index(header, reference, first, || last)
+                || (indexer.process(reference, first, last, unmapped, chunk)).is_err()
+            {
                 let read = decoded(read)?.expect("a read decoded before");
-                let writer = BamWriter::new(Vec::new(), header).map_err(io)?;
-                let refused = writer.with_index().write(&read);
-                return Err(not_written(refused.expect_err("a read refused before")));
+                return Err(not_indexed(header, &read));
             }
         }
     }
@@ -1260,6 +1285,10 @@ mod tests {
             ((1, far), "Encode"),
             (
                 (2, far),
+                "Exception when processing alignment for BAM index",
+            ),
+            (
+                (1, 200_000),
                 "Exception when processing alignment for BAM index",
             ),
         ] {

@@ -229,3 +229,6 @@ text-cigar|PrintReads -I inputs/text_cigar.sam -O {out}/o.sam
 text-unplaced|PrintReads -I inputs/text_unplaced.sam -O {out}/o.sam
 text-unplaced-bam|PrintReads -I inputs/text_unplaced.sam -O {out}/o.bam
 text-empty-name|PrintReads -I inputs/text_empty_name.sam -O {out}/o.sam
+past-window|PrintReads -I inputs/past_window.sam --disable-read-filter WellformedReadFilter -O {out}/o.bam
+past-window-unindexed|PrintReads -I inputs/past_window.sam --disable-read-filter WellformedReadFilter --create-output-bam-index false -O {out}/o.bam
+past-window-copied|PrintReads -I read-inputs/past-window-unindexed/o.bam --disable-read-filter WellformedReadFilter -O {out}/o.bam
