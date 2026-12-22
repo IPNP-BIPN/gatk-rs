@@ -19203,7 +19203,7 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
             intervals.as_deref(),
             RecordSink::open(parser, &output, &header),
             &keep,
-            |site| closing.merge(&site).ok(),
+            |site: combine::Site| closing.merge(&site).ok(),
             |record, sites| {
                 let Some((input, record)) = record else {
                     walker.finish().ok()?;
@@ -23951,7 +23951,14 @@ pub(crate) struct VariantStreamWriter {
 
 enum VariantSink {
     Plain(std::io::BufWriter<std::fs::File>),
-    Bgzf(Box<gatk_engine::bgzf::Writer<std::io::BufWriter<std::fs::File>>>),
+    Bgzf(
+        Box<
+            gatk_engine::bgzf::ThreadedWriter<
+                std::io::BufWriter<std::fs::File>,
+                htsjdk_tribble::index_write::Feature,
+            >,
+        >,
+    ),
     /// `--max-variants-per-shard`, which splits the whole text after the fact.
     Text(String),
 }
@@ -23978,12 +23985,10 @@ struct TabixStream {
 }
 
 impl TabixStream {
-    fn add(&mut self, line: &str, pointer: i64) {
-        let Some(feature) =
-            index_feature_file::feature_of_line(line, gatk_tools::feature_codec::Codec::Vcf)
-        else {
+    fn add(&mut self, feature: htsjdk_tribble::index_write::Feature, pointer: i64) {
+        if self.failed {
             return;
-        };
+        }
         let sorted = match &self.last {
             Some((contig, start)) if *contig == feature.contig => feature.start >= *start,
             _ => self.visited.insert(feature.contig.clone()),
@@ -24045,7 +24050,8 @@ impl VariantStreamWriter {
                 let file = std::io::BufWriter::new(file);
                 if output.ends_with(".gz") || output.ends_with(".bgz") {
                     let (level, _) = output_compression(parser);
-                    let writer = gatk_engine::bgzf::writer(file, level);
+                    let threads = vcf_stream::compressing_threads();
+                    let writer = gatk_engine::bgzf::ThreadedWriter::new(file, level, threads);
                     if create_index
                         && index_feature_file::codec_for(output)
                             == Some(gatk_tools::feature_codec::Codec::Vcf)
@@ -24092,7 +24098,7 @@ impl VariantStreamWriter {
         }
         let written = match &mut self.sink {
             VariantSink::Plain(file) => std::io::Write::write_all(file, text.as_bytes()),
-            VariantSink::Bgzf(writer) => std::io::Write::write_all(writer, text.as_bytes()),
+            VariantSink::Bgzf(writer) => writer.write_all(text.as_bytes()),
             VariantSink::Text(whole) => {
                 whole.push_str(text);
                 Ok(())
@@ -24136,16 +24142,19 @@ impl VariantStreamWriter {
         let line = filled.as_deref().unwrap_or(line);
         if let (Some(tabix), VariantSink::Bgzf(writer)) = (&mut self.tabix, &mut self.sink) {
             if !tabix.failed {
-                let pointer = writer
-                    .file_pointer()
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
-                tabix.add(line, pointer as i64);
+                let codec = gatk_tools::feature_codec::Codec::Vcf;
+                if let Some(feature) = index_feature_file::feature_of_line(line, codec) {
+                    writer.mark(feature);
+                }
+                for (feature, pointer) in writer.placed() {
+                    tabix.add(feature, pointer as i64);
+                }
             }
         }
         self.write_text(line)
     }
 
-    pub(crate) fn finish(self, parser: &Parser) -> Result<(), Thrown> {
+    pub(crate) fn finish(mut self, parser: &Parser) -> Result<(), Thrown> {
         let output = self.output.as_str();
         let failed = |error: std::io::Error| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
@@ -24176,14 +24185,16 @@ impl VariantStreamWriter {
                 file.into_inner()
                     .map_err(|error| failed(error.into_error()))?;
             }
-            VariantSink::Bgzf(mut writer) => {
+            VariantSink::Bgzf(writer) => {
                 // The index ends where the EOF block starts, which is after the last data block.
-                std::io::Write::flush(&mut writer).map_err(failed)?;
-                end = writer.file_pointer().map_err(failed)? as i64;
-                (*writer)
-                    .finish()
-                    .map_err(failed)?
-                    .into_inner()
+                let (file, placed, last) = writer.finish().map_err(failed)?;
+                end = last as i64;
+                if let Some(tabix) = &mut self.tabix {
+                    for (feature, pointer) in placed {
+                        tabix.add(feature, pointer as i64);
+                    }
+                }
+                file.into_inner()
                     .map_err(|error| failed(error.into_error()))?;
             }
         }

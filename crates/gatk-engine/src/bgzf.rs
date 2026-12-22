@@ -5,10 +5,8 @@
 //! `BlockCompressedInputStream.checkTermination`, which `CheckTerminatorBlock`, `GatherBamFiles`
 //! and `AddCommentsToBam` answer from.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::rc::Rc;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
@@ -65,15 +63,16 @@ const BLOCK: usize = (1 << 16) - 41;
 /// Compresses one block at a time, as [`writer`] does.
 struct Compressor {
     writer: Writer<Taken>,
-    out: Rc<RefCell<Vec<u8>>>,
+    out: Arc<Mutex<Vec<u8>>>,
 }
 
 /// A sink whose bytes are taken away block by block.
-struct Taken(Rc<RefCell<Vec<u8>>>);
+struct Taken(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Taken {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(bytes);
+        let mut out = self.0.lock().expect("no writer panics");
+        out.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -84,9 +83,9 @@ impl Write for Taken {
 
 impl Compressor {
     fn new(level: u32) -> Self {
-        let out = Rc::default();
+        let out = Arc::default();
         Compressor {
-            writer: writer(Taken(Rc::clone(&out)), level),
+            writer: writer(Taken(Arc::clone(&out)), level),
             out,
         }
     }
@@ -94,15 +93,18 @@ impl Compressor {
     fn compress(&mut self, block: &[u8]) -> io::Result<Vec<u8>> {
         self.writer.write_all(block)?;
         self.writer.flush()?;
-        Ok(std::mem::take(&mut *self.out.borrow_mut()))
+        Ok(std::mem::take(
+            &mut *self.out.lock().expect("no writer panics"),
+        ))
     }
 }
 
 /// A block for a thread to compress, and where its answer goes.
 type Uncompressed = (Vec<u8>, SyncSender<io::Result<Vec<u8>>>);
 
-/// [`writer`]'s file, byte for byte, its blocks compressed on threads of its own. The place of what
-/// is written is known later: a mark made there comes back with it, in order.
+/// [`writer`]'s file, byte for byte, its blocks compressed on threads of its own when it has more
+/// than one. The place of what is written is known later: a mark made there comes back with it, in
+/// order.
 pub struct ThreadedWriter<W, M> {
     inner: W,
     /// Where the next block to come back starts.
@@ -110,6 +112,8 @@ pub struct ThreadedWriter<W, M> {
     block: Vec<u8>,
     /// The marks made in `block`, and where.
     marks: Vec<(M, u16)>,
+    /// What compresses here, and else what the threads take from.
+    here: Option<Compressor>,
     blocks: SyncSender<Uncompressed>,
     /// The blocks not written yet, in order.
     pending: VecDeque<(Receiver<io::Result<Vec<u8>>>, Vec<(M, u16)>)>,
@@ -119,7 +123,8 @@ pub struct ThreadedWriter<W, M> {
 
 impl<W: Write, M> ThreadedWriter<W, M> {
     pub fn new(inner: W, level: u32, threads: usize) -> Self {
-        let threads = threads.max(1);
+        let here = (threads <= 1).then(|| Compressor::new(level));
+        let threads = if threads <= 1 { 0 } else { threads };
         let most = 4 * threads;
         let (blocks, jobs) = sync_channel::<Uncompressed>(most);
         let jobs = Arc::new(Mutex::new(jobs));
@@ -140,6 +145,7 @@ impl<W: Write, M> ThreadedWriter<W, M> {
             position: 0,
             block: Vec::with_capacity(BLOCK),
             marks: Vec::new(),
+            here,
             blocks,
             pending: VecDeque::new(),
             most,
@@ -176,9 +182,13 @@ impl<W: Write, M> ThreadedWriter<W, M> {
         }
         let block = std::mem::replace(&mut self.block, Vec::with_capacity(BLOCK));
         let (answer, compressed) = sync_channel(1);
-        self.blocks
-            .send((block, answer))
-            .map_err(|_| io::Error::other("the compressing threads stopped"))?;
+        if let Some(compressor) = &mut self.here {
+            let _ = answer.send(compressor.compress(&block));
+        } else {
+            self.blocks
+                .send((block, answer))
+                .map_err(|_| io::Error::other("the compressing threads stopped"))?;
+        }
         self.pending
             .push_back((compressed, std::mem::take(&mut self.marks)));
         if self.pending.len() > self.most {

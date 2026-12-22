@@ -72,6 +72,11 @@ pub(crate) struct VcfStream {
     failed: Option<std::io::Error>,
 }
 
+/// The threads that compress an output's blocks: four keep up with what a tool's own make.
+pub(super) fn compressing_threads() -> usize {
+    gatk_tools::in_order::threads().min(4)
+}
+
 /// What the arguments say of an output, to open it later and on any thread.
 #[derive(Clone, Copy)]
 pub(crate) struct Opening {
@@ -166,8 +171,7 @@ impl VcfStream {
                     md5: create_md5.then(Md5::new),
                 };
                 stream.body = Some(if block_compressed {
-                    // Four keep up with what a tool's own threads make.
-                    let threads = gatk_tools::in_order::threads().min(4);
+                    let threads = compressing_threads();
                     Body::Block(Box::new(ThreadedWriter::new(counted, level, threads)))
                 } else {
                     Body::Plain(counted)
