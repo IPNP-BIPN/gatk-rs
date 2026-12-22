@@ -10652,8 +10652,14 @@ fn variant_context_type_name(kind: gatk_tools::remove_nearby_indels::VariantType
 /// The attributes are SORTED, because the only place they are read is a message that prints them
 /// through a `TreeMap`, and the filters are the applied ones: a record that passed carries an empty
 /// list here whether its column said `PASS` or `.`.
+///
+/// `genotypes` reads the calls, which is parsing them; without it they are left empty, as for a
+/// record whose calls no check looks at. `full` fills what only a message prints: the attributes
+/// and the type.
 fn validation_record(
     vc: &htsjdk_vcf::variant::VariantContext,
+    genotypes: bool,
+    full: bool,
 ) -> gatk_tools::validate_variants::Record {
     let integers = |key: &str| -> Vec<i32> {
         vc.attributes
@@ -10667,12 +10673,41 @@ fn validation_record(
             })
             .unwrap_or_default()
     };
-    let mut attributes: Vec<(String, String)> = vc
-        .attributes
-        .iter()
-        .map(|(key, value)| (key.clone(), value.format().unwrap_or_default()))
-        .collect();
-    attributes.sort_by(|left, right| left.0.cmp(&right.0));
+    let values = |key: &str| {
+        let mut attributes = vc.attributes.iter();
+        let found = attributes.find(|(name, _)| name == key);
+        found.map_or(0, |(_, value)| match value {
+            htsjdk_vcf::variant::Value::List(items) => items.len(),
+            _ => 1,
+        })
+    };
+    let mut attributes: Vec<(String, String)> = Vec::new();
+    let mut variant_type = String::new();
+    if full {
+        attributes.extend(vc.attributes.iter().map(|(key, value)| match value {
+            // `Object.toString`, where the writer prints the key alone.
+            htsjdk_vcf::variant::Value::Bool(flag) => (key.clone(), flag.to_string()),
+            value => (key.clone(), value.format().unwrap_or_default()),
+        }));
+        attributes.sort_by(|left, right| left.0.cmp(&right.0));
+        let kind = gatk_tools::remove_nearby_indels::variant_type(vc);
+        variant_type = variant_context_type_name(kind).to_string();
+    }
+    let calls = |genotype: &htsjdk_vcf::variant::Genotype| {
+        let index = |allele: &htsjdk_vcf::allele::Allele| {
+            if allele.is_no_call() {
+                None
+            } else {
+                vc.alleles.iter().position(|candidate| candidate == allele)
+            }
+        };
+        genotype.alleles.iter().map(index).collect()
+    };
+    let genotypes = if genotypes {
+        vc.genotypes.try_get()
+    } else {
+        Ok(&[][..])
+    };
 
     gatk_tools::validate_variants::Record {
         contig: vc.contig.clone(),
@@ -10694,30 +10729,18 @@ fn validation_record(
         filters: vc.filters.clone().unwrap_or_default(),
         allele_counts: integers("AC"),
         allele_number: integers("AN").first().copied(),
-        genotypes: vc
-            .genotypes
-            .iter()
-            .map(|genotype| {
-                genotype
-                    .alleles
-                    .iter()
-                    .map(|allele| {
-                        if allele.is_no_call() {
-                            None
-                        } else {
-                            vc.alleles.iter().position(|candidate| candidate == allele)
-                        }
-                    })
-                    .collect()
-            })
-            .collect(),
+        allele_count_values: values("AC"),
+        allele_frequency_values: values("AF"),
+        genotypes: match genotypes {
+            Ok(genotypes) => Ok(genotypes.iter().map(calls).collect()),
+            Err(refusal) => Err(refusal.message),
+        },
         qual: if vc.has_log10_p_error() {
             Some(vc.phred_scaled_qual())
         } else {
             None
         },
-        variant_type: variant_context_type_name(gatk_tools::remove_nearby_indels::variant_type(vc))
-            .to_string(),
+        variant_type,
         attributes,
     }
 }
@@ -10740,7 +10763,7 @@ fn validation_record(
 /// the interval argument when there is one and the whole dictionary when there is not.
 pub fn validate_variants(parser: &Parser) -> Outcome {
     if let Some(outcome) = validate_variants_streamed(parser) {
-        return Ok(outcome);
+        return outcome;
     }
     let VariantWalkerStart {
         input,
@@ -10754,7 +10777,8 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
         exception: "htsjdk.tribble.TribbleException",
         message: Some(failure.error.message()),
     })?;
-    validate_variant_records(parser, &input, &text, intervals.as_deref(), || {
+    let source = (&input[..], &text[..], &file.header);
+    validate_variant_records(parser, source, intervals.as_deref(), false, || {
         let located: Vec<LocatedRecord> = file
             .records
             .iter()
@@ -10788,26 +10812,34 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
 }
 
 /// [`validate_variants`] with the records read and checked one at a time, for a traversal in the
-/// file's own order. Nothing is written, so any refusal, the reader's
-/// included, is `None` and the whole run then refuses in its own words and order.
-fn validate_variants_streamed(parser: &Parser) -> Option<Option<String>> {
+/// file's own order. Its refusals are the reference's, which reads no further than the record it
+/// refuses. `None` where something could not be read: the whole run says what.
+fn validate_variants_streamed(parser: &Parser) -> Option<Outcome> {
     let (start, stream) = variant_walker_startup_streamed(parser, "ValidateVariants").ok()?;
     stream?;
     let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
     let intervals = start.intervals.as_deref();
-    validate_variant_records(parser, &start.input, &start.text, intervals, || {
-        driven(&start.input, &file, intervals, Calls::Read)
-    })
-    .ok()
+    let source = (&start.input[..], &start.text[..], &file.header);
+    let outcome = validate_variant_records(parser, source, intervals, true, || {
+        // A sample column is parsed only when a check reads it, as the reference's lazy genotypes
+        // are.
+        let records = driving_records(&start.input, &file, intervals)?.deferring(&file);
+        Ok(records.map(|record| record.map_err(|_| streamed_run_restart())))
+    });
+    match outcome {
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => None,
+        outcome => Some(outcome),
+    }
 }
 
 /// The checks of [`validate_variants`] over `records`, which are made where the traversal starts,
-/// after the arguments and the reference are checked.
+/// after the arguments and the reference are checked. The input is its path, its header's text and
+/// its header.
 fn validate_variant_records<I, B>(
     parser: &Parser,
-    input: &str,
-    header_text: &str,
+    (input, header_text, header): (&str, &str, &htsjdk_vcf::header::VcfHeader),
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    stream: bool,
     records: impl FnOnce() -> Result<I, Thrown>,
 ) -> Outcome
 where
@@ -10840,10 +10872,15 @@ where
         validate_gvcf,
         has_reference: reference_path.is_some(),
     };
-    let dbsnp = match argument(parser, "dbsnp") {
-        Some(path) => feature_variants(&path)?.0,
-        None => Vec::new(),
+    let mut dbsnp = match argument(parser, "dbsnp") {
+        Some(path) => Some(VcfInput::open(&path, stream, |path| {
+            Ok((String::new(), feature_vcf(path)?))
+        })?),
+        None => None,
     };
+    let mut dbsnp = dbsnp
+        .as_mut()
+        .map(|input| FeatureLookup::new(input, header, Calls::Skipped));
 
     // `throwOrWarn`: with `--warn-on-errors` the message is logged and the traversal carries on, so
     // every refusal below goes through this and a warning run ends at zero.
@@ -10894,10 +10931,22 @@ where
     for vc in records {
         let vc = vc?;
         let vc = vc.borrow();
-        let record = validation_record(vc);
+        // The calls where a check reads them: the alleles', or the chromosome counts' on a record
+        // that declares AC or AN.
+        let reads = |kind| types.contains(&kind) || types.contains(&validate::ValidationType::All);
+        let genotypes = reads(validate::ValidationType::Alleles)
+            || (reads(validate::ValidationType::ChrCounts)
+                && vc
+                    .attributes
+                    .iter()
+                    .any(|(key, _)| key == "AC" || key == "AN"));
+        // A failing check is made again on the full record, for its message.
+        let full = || validation_record(vc, genotypes, true);
+        let record = validation_record(vc, genotypes, false);
 
         if validate_gvcf {
             if let Err(error) = order.check(&record) {
+                let error = order.check(&full()).err().unwrap_or(error);
                 if let Some(thrown) = refuse(error) {
                     return Err(thrown);
                 }
@@ -10940,7 +10989,11 @@ where
                 } else {
                     interval.clone()
                 };
-                covered.push(merged.clone());
+                match covered.last_mut() {
+                    // It covers the interval it was merged with, which is the last.
+                    Some(last) if overlaps(1) => *last = merged.clone(),
+                    _ => covered.push(merged.clone()),
+                }
                 previous = Some((merged, this_is_reference));
             }
         }
@@ -10972,21 +11025,19 @@ where
             None => None,
         };
         // `getRSIDs`: every ID of every dbSNP record overlapping this one, `.` included.
-        let rs_ids: Vec<String> = dbsnp
-            .iter()
-            .filter(|site| {
-                site.contig == vc.contig && site.start <= vc.stop && vc.start <= site.stop
-            })
-            .flat_map(|site| site.id.split(';').map(str::to_string).collect::<Vec<_>>())
-            .collect();
-        if let Err(error) = validate::validate_record(
-            &record,
-            input,
-            &types,
-            observed.as_deref(),
-            &rs_ids,
-            &arguments,
-        ) {
+        let mut rs_ids: Vec<String> = Vec::new();
+        if let Some(dbsnp) = &mut dbsnp {
+            dbsnp.reach(vc)?;
+            for site in dbsnp.overlapping(vc) {
+                rs_ids.extend(site.id.split(';').map(str::to_string));
+            }
+        }
+        let check = |record| {
+            let observed = observed.as_deref();
+            validate::validate_record(record, input, &types, observed, &rs_ids, &arguments)
+        };
+        if let Err(error) = check(&record) {
+            let error = check(&full()).err().unwrap_or(error);
             if let Some(thrown) = refuse(error) {
                 return Err(thrown);
             }
@@ -14335,6 +14386,12 @@ pub(crate) fn variant_resources(
 fn feature_variants(
     path: &str,
 ) -> Result<(Vec<htsjdk_vcf::variant::VariantContext>, Vec<String>), Thrown> {
+    let file = feature_vcf(path)?;
+    Ok((file.records, file.header.samples))
+}
+
+/// [`feature_variants`]' file.
+fn feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
     if gatk_tools::feature_codec::codec_for(path).is_none() {
         return Err(Thrown::user(
             index_feature_file::Refusal::NoSuitableCodecs {
@@ -14369,12 +14426,11 @@ fn feature_variants(
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: "htsjdk.tribble.TribbleException",
         message: Some(failure.error.message()),
-    })?;
-    Ok((file.records, file.header.samples))
+    })
 }
 
 /// What `FastaAlternateReferenceMaker` refused with, told apart by whose refusal it is.
