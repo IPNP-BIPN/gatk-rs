@@ -6920,9 +6920,9 @@ fn left_align_and_trim_streamed(parser: &Parser) -> Option<()> {
     )
     .ok()?;
     let mut aligner = LeftAligner::new(&arguments, keep_original_counts, &file.header);
-    let records = driven(&start.input, &file, start.intervals.as_deref(), Calls::Read).ok()?;
+    let records = driving_records(&start.input, &file, start.intervals.as_deref()).ok()?;
     let stop = || Thrown::non_user(PORT_FAILURE, "the streamed run stopped");
-    for record in records {
+    for record in records.deferring(&file) {
         let record = record.ok()?;
         aligner
             .align(
@@ -7071,11 +7071,12 @@ impl<'a> LeftAligner<'a> {
         let keep_original_counts = self.keep_original_counts;
         let contigs = &mut self.contigs;
         let last = &mut self.last;
-        // A record the alignment leaves where it is comes back from the bridge as it went in when
-        // it has no genotypes (the decoder keeps one value per INFO key, so each finds its own),
-        // so it is written as read, without the round trip. Only its alleles and place are needed
-        // for the decision and for the next record's bound.
-        if !arguments.split_multiallelics && original.genotypes.is_empty() {
+        // `leftAlignAndTrim` hands back the record it does not move, so it is written as read, its
+        // genotypes unparsed. Only its alleles and place are needed for the decision and for the
+        // next record's bound. `splitVariantContextToBiallelics` returns a biallelic record as it
+        // is, so a split run takes it here too, once its genotypes have been looked at for an AF.
+        let readable = || original.genotypes.try_get().is_ok();
+        if !arguments.split_multiallelics || (original.alleles.len() == 2 && readable()) {
             let place = gatk_engine::variant_context_utils::Variant {
                 contig: original.contig.clone(),
                 start: original.start as i32,
@@ -7104,8 +7105,13 @@ impl<'a> LeftAligner<'a> {
                 return Ok(());
             }
         }
-        // No JEXL expression reads the record here.
-        let bridged = crate::variant_bridge::to_engine_for(original, false);
+        original.genotypes.try_get().map_err(|_| {
+            Thrown::non_user(
+                "htsjdk.tribble.TribbleException",
+                "a sample column the reader could not parse",
+            )
+        })?;
+        let bridged = crate::variant_bridge::to_engine(original);
 
         // Each piece with the record it is written from: the original, or for the SOMATIC
         // splitter the split record itself, which carries its own filters and FORMAT fields.
