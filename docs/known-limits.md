@@ -68,6 +68,9 @@ through its codecs' rules, with these gaps, of which the last is silent:
   VariantAnnotator `--dbsnp` or SelectVariants `--concordance`, is exit 2 in GATK ("Input files best
   available and features have incompatible contigs") and exit 0 in the port.
 
+**Spark tools.** What they answer otherwise than GATK is at the end of
+[spark-parallel.md](spark-parallel.md).
+
 **VCF fields htsjdk 5.0.0 reads and the port refuses.** `QUAL` goes through Java's
 `Double.parseDouble`, which takes `50f` and ` 50 `, and an `ALT` of `C,` loses its empty last allele.
 `VariantsToTable -F POS -F QUAL` over such a record is exit 0 in GATK 4.7.0.0 and exit 3 in the port,
