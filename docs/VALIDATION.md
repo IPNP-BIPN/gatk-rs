@@ -81,7 +81,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CollectIlluminaLaneMetrics | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectIndependentReplicateMetrics | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectInsertSizeMetrics | picard-rs | oracle-backed | not vendored | not vendored | 22/22 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| CollectInsertSizeMetricsSpark | gatk-rs | oracle-backed | 53 | 11 | 22/22 (100.0%) | 2 | 2393 probes (+1), 0/9 diverge | 0/6 | 5 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
+| CollectInsertSizeMetricsSpark | gatk-rs | oracle-backed | 56 | 12 | 22/22 (100.0%) | 2 | 2393 probes (+1), 0/9 diverge | 0/6 | 5 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | CollectJumpingLibraryMetrics | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectMultipleMetrics | picard-rs | oracle-backed | not vendored | not vendored | 16/16 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectMultipleMetricsSpark | gatk-rs | oracle-backed | 58 | 18 | 23/23 (100.0%) | 2 | 2373 probes (+22), 0/9 diverge | 0/3 (3 inapplicable) | 5 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |

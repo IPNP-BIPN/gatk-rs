@@ -81,6 +81,7 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     };
     let output = std::fs::read_to_string(path("out"))
         .or_else(|_| std::fs::read_to_string(path("out.qualityYieldMetrics.txt")))
+        .or_else(|_| std::fs::read_to_string(path("out.insertSizeMetrics.txt")))
         .or_else(|_| std::fs::read_to_string(path("out.sam")))
         .or_else(|_| std::fs::read_to_string(path("out.vcf")))
         .or_else(|_| std::fs::read_to_string(path("out/g1.sam")))
@@ -673,6 +674,29 @@ fn a_caller_goes_over_the_references_contigs() {
             }
         }
         assert_eq!(depths, expected, "{strict}: {output}");
+    }
+}
+
+/// A forward read's mate ends where the read's `MC` says, and where its insert size does without
+/// it: the pair at 4200 is FR and the one at 5200 RF, as two of `SparkWalkersDump`'s seven are.
+#[test]
+fn the_metrics_read_where_a_mate_ends_from_its_cigar() {
+    let mut sam = HEADER.to_string();
+    for (at, mate_cigar) in [(4200, "\tMC:Z:10M"), (5200, "")] {
+        let mate = at - 5;
+        let read = format!("ACGTACGTAC\tIIIIIIIIII\tRG:Z:g1{mate_cigar}");
+        sam += &format!("p{at}\t147\tchr1\t{mate}\t60\t10M\t=\t{at}\t15\t{read}\n");
+        sam += &format!("p{at}\t99\tchr1\t{at}\t60\t10M\t=\t{mate}\t-15\t{read}\n");
+    }
+    for tool in [
+        "CollectInsertSizeMetricsSpark -I {in} -O {out} -H unused.pdf",
+        "CollectMultipleMetricsSpark -I {in} -O {out} --collectors CollectInsertSizeMetrics",
+    ] {
+        let args: Vec<_> = tool.split(' ').collect();
+        let (status, stderr, output) = run("mate_end", &sam, &args);
+        assert_eq!(status, 0, "{tool}: {stderr}");
+        let each = output.contains("\t1\tFR\t") && output.contains("\t1\tRF\t");
+        assert!(each, "{tool}: {output}");
     }
 }
 

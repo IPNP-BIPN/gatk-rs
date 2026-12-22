@@ -5995,7 +5995,7 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
     let mut any = false;
     let mut yields = gatk_tools::spark_metrics::QualityYield::default();
     let mut no_quality = None;
-    let mut reads = glanced(&[], (&start.source, &start.intervals, &|_| true), QUALITIES)
+    let mut reads = glanced(&[], (&start.source, &start.intervals, &|_| true), METRICS)
         .map_err(reads_traversal_error)?
         .map_while(|record| {
             record
@@ -6082,7 +6082,7 @@ pub fn collect_insert_size_metrics_spark(parser: &Parser) -> Outcome {
     let mut reads = glanced(
         &start.filters,
         (&start.source, &start.intervals, &filter),
-        NO_BASES,
+        INSERT_SIZES,
     )
     .map_err(reads_traversal_error)?
     .map_while(|record| {
@@ -8093,6 +8093,18 @@ const MARKED_BY_FLOW: &[[u8; 2]] = &[*b"RG", *b"HI", *b"tm", *b"tp", *b"kr", *b"
 const QUALITIES: Fields = Fields {
     bases: false,
     tags: &[*b"RG", *b"OQ"],
+};
+
+/// [`NO_BASES`] and where a forward read's mate ends.
+const INSERT_SIZES: Fields = Fields {
+    bases: false,
+    tags: &[*b"RG", *b"MC"],
+};
+
+/// [`QUALITIES`] and [`INSERT_SIZES`].
+const METRICS: Fields = Fields {
+    bases: false,
+    tags: &[*b"RG", *b"OQ", *b"MC"],
 };
 
 /// The tool's reads for a caller that looks at `fields` of each and lets it go. The `filters`
