@@ -530,7 +530,7 @@ class Interpreter:
         for owner in self.sources.chain(self.this):
             if owner.name in FRAMEWORK:
                 return NOT_NATIVE
-            for method in owner.methods.get(name, []):
+            for method in sorted(owner.methods.get(name, []), key=lambda m: not fits(m, args)):
                 if len(kids(method.child_by_field_name("parameters"))) == len(args) and method not in self.run.stack:
                     return self.call(method, args, owner)
         return NOT_NATIVE
@@ -943,7 +943,8 @@ class Interpreter:
                 raise Unresolved("anonymous ArgumentsBuilder")
         args = self.arguments(node, env)
         if name == "File":
-            return normalized(jstr(args[0])) if len(args) == 1 else join_path(args[0], args[1])
+            # `new File(parent, "/child")` is under the parent, unlike `Path.resolve`.
+            return normalized(jstr(args[0])) if len(args) == 1 else join_path(args[0], jstr(args[1]).lstrip("/"))
         if name in ("GATKPath", "PicardHtsPath", "HtsPath", "URI"):
             return jstr(args[0])
         if name == "ArgumentsBuilder":
@@ -1393,7 +1394,7 @@ class Interpreter:
             if native is not NOT_NATIVE:
                 return native
             if target.info is not None:
-                for method in target.info.methods.get(name, []):
+                for method in sorted(target.info.methods.get(name, []), key=lambda m: not fits(m, args)):
                     params = method.child_by_field_name("parameters")
                     if len([p for p in kids(params) if p.type == "formal_parameter"]) == len(args) and method not in self.run.stack:
                         return Interpreter(self.run, target.info).call(method, args, target.info)
@@ -1992,6 +1993,9 @@ def self_check():
              {"id": "T#t.2", "args": ["-V", f"{OUT}/a.vcf", "-O", f"{OUT}/b.vcf"]}]
     assert earlier_steps({"id": "T#t.3", "args": ["-V", f"{OUT}/b.vcf"]}, {"T#t": chain}) == [chain[0], chain[2]]
     assert earlier_steps({"id": "T#t[1]", "args": []}, {"T#t": chain}) == []
+    # A method argument rendered as the list it is, `[a, b]`, was never one of the test's own.
+    listed = [i["id"] for i in json.loads(INVOCATIONS.read_text())["invocations"] if any(str(a).startswith("[/") for a in i["args"])]
+    assert not listed, listed
 
 
 def main(argv):

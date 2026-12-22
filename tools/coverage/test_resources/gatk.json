@@ -4148,7 +4148,7 @@
    "tool": "GatherVcfsCloud",
    "args": [
     "--input",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
     "--output",
     "/work/out/gathered1.vcf.gz",
     "--gather-type",
@@ -4167,7 +4167,7 @@
    "tool": "GatherVcfsCloud",
    "args": [
     "--input",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
     "--output",
     "/work/out/gathered1.vcf.gz",
     "--gather-type",
@@ -4186,8 +4186,9 @@
    "tool": "GatherVcfsCloud",
    "args": [
     "--input",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
     "--output",
     "/work/out/gathered1.vcf.gz",
     "--gather-type",
@@ -4206,8 +4207,9 @@
    "tool": "GatherVcfsCloud",
    "args": [
     "--input",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
     "--output",
     "/work/out/gathered1.vcf.gz",
     "--gather-type",
@@ -4226,8 +4228,9 @@
    "tool": "GatherVcfsCloud",
    "args": [
     "--input",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/shard_0.vcfs.gz]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/shard_0.vcfs.gz",
     "--output",
     "/work/out/gathered1.vcf.gz",
     "--gather-type",
@@ -4246,8 +4249,9 @@
    "tool": "GatherVcfsCloud",
    "args": [
     "--input",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/shard_0.vcfs.gz]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/shard_0.vcfs.gz",
     "--output",
     "/work/out/gathered1.vcf.gz",
     "--gather-type",
@@ -4266,8 +4270,9 @@
    "tool": "GatherVcfsCloud",
    "args": [
     "--input",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/shard_0.vcfs.gz,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/shard_0.vcfs.gz",
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
     "--output",
     "/work/out/gathered1.vcf.gz",
     "--gather-type",
@@ -4286,8 +4291,9 @@
    "tool": "GatherVcfsCloud",
    "args": [
     "--input",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/shard_0.vcfs.gz,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/shard_0.vcfs.gz",
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud/onlyHeader.vcf.gz",
     "--output",
     "/work/out/gathered1.vcf.gz",
     "--gather-type",
@@ -36507,7 +36513,7 @@
    "tool": "ExampleCollectMultiMetricsSpark",
    "args": [
     "--input",
-    "/examples/metrics/exampleMetrics.bam",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/examples/metrics/exampleMetrics.bam",
     "--output",
     "/work/out/test1.txt",
     "--LEVEL",
@@ -36532,7 +36538,7 @@
    "tool": "ExampleCollectMultiMetricsSpark",
    "args": [
     "--input",
-    "/examples/metrics/exampleMetrics.bam",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/examples/metrics/exampleMetrics.bam",
     "--output",
     "/work/out/test1.txt",
     "--verbosity",
@@ -36549,7 +36555,7 @@
    "tool": "ExampleCollectSingleMetricsSpark",
    "args": [
     "--input",
-    "/examples/metrics/exampleMetrics.bam",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/examples/metrics/exampleMetrics.bam",
     "--output",
     "/work/out/test1.txt",
     "--verbosity",
@@ -59704,10 +59710,13 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/sample6.vcf,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/sample7.vcf,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/sample8.vcf,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/sample9.vcf]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/sample6.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/sample7.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/sample8.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/sample9.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace1/workspace",
     "--intervals",
@@ -66598,8 +66607,9 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/walkers/GenotypeGVCFs/combine.single.sample.pipeline.1.vcf,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/fake_sample2.vcf]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/combine.single.sample.pipeline.1.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/fake_sample2.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace1/workspace",
     "--intervals",
@@ -66644,8 +66654,9 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/walkers/GnarlyGenotyper/testNoReads.rb.g.vcf,",
-    "/walkers/GnarlyGenotyper/fake_sample2.rb.g.vcf]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/testNoReads.rb.g.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/fake_sample2.rb.g.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace1/workspace",
     "--intervals",
@@ -66689,13 +66700,16 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/mixHaploidDiploidHighAlt/haploid.rb.g.vcf,",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/mixHaploidDiploidHighAlt/haploid.rb.g.vcf",
+    "--variant",
     "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/mixHaploidDiploidHighAlt/s",
-    "1.rb.g.vcf,",
+    "1.rb.g.vcf",
+    "--variant",
     "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/mixHaploidDiploidHighAlt/s",
-    "2.rb.g.vcf,",
+    "2.rb.g.vcf",
+    "--variant",
     "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/mixHaploidDiploidHighAlt/s",
-    "3.rb.g.vcf]",
+    "3.rb.g.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace1/workspace",
     "--intervals",
@@ -66810,8 +66824,9 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/walkers/GnarlyGenotyper/testNoReads.rb.g.vcf,",
-    "/walkers/GnarlyGenotyper/fake_sample2.rb.g.vcf]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/testNoReads.rb.g.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/fake_sample2.rb.g.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace1/workspace",
     "--intervals",
@@ -66855,8 +66870,9 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/NA20890.rb.g.vcf,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/NA20846.rb.g.vcf]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/NA20890.rb.g.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/GnarlyGenotyper/NA20846.rb.g.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace2/workspace",
     "--intervals",
@@ -76131,8 +76147,9 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample1.vcf,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample1-copy.vcf]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample1.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample1-copy.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace1/workspace",
     "--intervals",
@@ -76197,7 +76214,7 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample1.vcf]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample1.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace1/workspace",
     "--intervals",
@@ -76262,7 +76279,7 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample1.vcf]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample1.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace1/workspace",
     "--intervals",
@@ -76335,9 +76352,11 @@
    "tool": "GenomicsDBImport",
    "args": [
     "--variant",
-    "[/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample2.vcf,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample3.vcf,",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample4.vcf]",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample2.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample3.vcf",
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/createpon/sample4.vcf",
     "--genomicsdb-workspace-path",
     "/work/out/genomicsDBWorkspace1/workspace",
     "--intervals",
@@ -77896,7 +77915,28 @@
    "mkdir": []
   },
   {
-   "id": "Mutect2IntegrationTest#testPon",
+   "id": "Mutect2IntegrationTest#testPon.0",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/mutect/Mutect2IntegrationTest.java",
+   "tool": "GetSampleName",
+   "args": [
+    "-I",
+    "/work/fixtures/src/test/resources/large/mutect/dream_synthetic_bams/normal_1.bam",
+    "-O",
+    "/work/out/sample_name4.txt",
+    "-encode",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/pon1.vcf",
+    "/work/out/unfiltered2.vcf",
+    "/work/out/filtered3.vcf",
+    "/work/out/sample_name4.txt"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "Mutect2IntegrationTest#testPon.1",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/mutect/Mutect2IntegrationTest.java",
    "tool": "FilterMutectCalls",
    "args": [
@@ -77912,7 +77952,8 @@
    "touch": [
     "/work/out/pon1.vcf",
     "/work/out/unfiltered2.vcf",
-    "/work/out/filtered3.vcf"
+    "/work/out/filtered3.vcf",
+    "/work/out/sample_name4.txt"
    ],
    "mkdir": []
   },
@@ -77977,6 +78018,25 @@
    "touch": [
     "/work/out/unfiltered1.vcf",
     "/work/out/filtered2.vcf"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "Mutect2IntegrationTest#testDifferentAltsInTumorAndNormal",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/mutect/Mutect2IntegrationTest.java",
+   "tool": "GetSampleName",
+   "args": [
+    "-I",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/different-alts-normal.bam",
+    "-O",
+    "/work/out/sample_name2.txt",
+    "-encode",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/output1.vcf",
+    "/work/out/sample_name2.txt"
    ],
    "mkdir": []
   },
