@@ -4175,20 +4175,8 @@ pub(crate) fn open_pileup_metadata(
                 PileupMetadata::Vcf(parsed_vcf(&path, &text)?.records)
             }
             gatk_tools::feature_codec::Codec::Bed => PileupMetadata::Bed(
-                text.lines()
-                    .filter(|line| {
-                        !(line.starts_with('#')
-                            || line.starts_with("track")
-                            || line.starts_with("browser"))
-                    })
-                    .filter_map(|line| {
-                        let field: Vec<&str> = line.split('\t').collect();
-                        Some((
-                            field.first()?.to_string(),
-                            field.get(1)?.parse::<i32>().ok()? + 1,
-                            field.get(2)?.parse().ok()?,
-                        ))
-                    })
+                (bed_features(&path, &text)?.into_iter())
+                    .map(|feature| (feature.contig, feature.start, feature.end))
                     .collect(),
             ),
         };
@@ -7655,6 +7643,32 @@ fn place_after(last: Option<(&str, i64, i64)>) -> String {
     )
 }
 
+/// The feature a line of the BED at `path` holds, `last` being the one before it.
+// shortcut: a line GATK's queries stay short of is refused as well; ask the file for each stretch
+// of the traversal, as `feature_queries` does, when a run needs that.
+fn bed_feature(
+    path: &str,
+    line: &str,
+    last: Option<(&str, i64, i64)>,
+) -> Result<Option<htsjdk_tribble::bed::BedFeature>, Thrown> {
+    htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One).map_err(|error| {
+        let place = place_after(last);
+        unread_line(Some(path), line, error.class(), &error.message(), &place)
+    })
+}
+
+/// Every feature of the BED `text` read from `path`.
+fn bed_features(path: &str, text: &str) -> Result<Vec<htsjdk_tribble::bed::BedFeature>, Thrown> {
+    let mut features: Vec<htsjdk_tribble::bed::BedFeature> = Vec::new();
+    for line in text.lines() {
+        let last =
+            (features.last()).map(|last| (&last.contig[..], last.start.into(), last.end.into()));
+        let feature = bed_feature(path, line, last)?;
+        features.extend(feature);
+    }
+    Ok(features)
+}
+
 /// What the reader of the feature file `source` throws when its codec refuses `line` with `class`
 /// and `message`, `place` saying where it was; without a source, what a tool that reads the record's
 /// genotypes only later throws there.
@@ -10555,8 +10569,8 @@ fn sv_sites(vcf: &str) -> Result<Vec<gatk_tools::collect_sv_evidence::Site>, Thr
 
 /// `--depth-evidence-intervals`, as (contig, BED start, end).
 ///
-/// An `.interval_list` is one-based and closed, so its start is moved back by one: GATK writes it
-/// and counts it as the BED start (measured on chr20 bins: `60001` is written `60000`).
+/// Both codecs give one-based and closed features, and GATK writes and counts their starts as BED's
+/// (measured on chr20 bins: an `.interval_list`'s `60001` is written `60000`).
 // shortcut: BED and Picard interval lists only; a `.list`/`.intervals` file is read as BED.
 fn sv_depth_intervals(list: &str) -> Result<Vec<(String, i32, i32)>, Thrown> {
     let text = std::fs::read_to_string(list).map_err(|_| {
@@ -10567,20 +10581,22 @@ fn sv_depth_intervals(list: &str) -> Result<Vec<(String, i32, i32)>, Thrown> {
             .message(),
         )
     })?;
-    let one_based = list.to_lowercase().ends_with(".interval_list");
-    let parsed: Vec<(String, i32, i32)> = text
-        .lines()
-        .filter(|line| !line.starts_with('@') && !line.trim().is_empty())
-        .filter_map(|line| {
-            let columns: Vec<&str> = line.split('\t').collect();
-            let start: i32 = columns.get(1)?.parse().ok()?;
-            Some((
-                columns.first()?.to_string(),
-                if one_based { start - 1 } else { start },
-                columns.get(2)?.parse().ok()?,
-            ))
-        })
-        .collect();
+    let mut parsed: Vec<(String, i32, i32)> = Vec::new();
+    if htsjdk_tribble::interval_list::can_decode(list) {
+        let dictionary = htsjdk_bam::reader::parse_header_text(&text);
+        for line in text.lines() {
+            let interval = htsjdk_tribble::interval_list::decode(line, Some(&dictionary)).map_err(
+                |error| {
+                    let place = place_after(None);
+                    unread_line(Some(list), line, error.class(), &error.message(), &place)
+                },
+            )?;
+            parsed.extend(interval.map(|one| (one.contig, one.start - 1, one.end)));
+        }
+    } else {
+        let features = bed_features(list, &text)?.into_iter();
+        parsed.extend(features.map(|one| (one.contig, one.start - 1, one.end)));
+    }
     if parsed.is_empty() {
         return Err(Thrown::user(
             gatk_tools::collect_sv_evidence::empty_intervals_message(list),
@@ -17518,7 +17534,6 @@ fn read_known_sites(
 ) -> Result<(), Thrown> {
     use std::io::BufRead;
     let cannot_read = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
-    let refused = |error: &htsjdk_vcf::reader::ReadError| Thrown::user(format!("{error:?}"));
     // The Spark tools' `JoinReadsWithVariants` opens each one untagged; `BaseRecalibrator`'s are
     // `FeatureInput`s, already refused by the dispatcher with their tags.
     feature_index_refusal(&absolute_path(path), path)?;
@@ -17549,21 +17564,26 @@ fn read_known_sites(
     };
     let mut line = String::new();
 
-    if path.ends_with(".bed") || path.ends_with(".bed.gz") {
+    if htsjdk_tribble::bed::can_decode(path) {
+        let mut last: Option<htsjdk_tribble::bed::BedFeature> = None;
         while next_line(&mut line)? {
-            // `BEDCodec` with `StartOffset.ONE`: the file is half-open and zero-based and the
-            // locus it decodes to is neither.
-            if let Ok(Some(feature)) =
-                htsjdk_tribble::bed::decode(&line, htsjdk_tribble::bed::StartOffset::One)
-            {
+            let before =
+                (last.as_ref()).map(|one| (&one.contig[..], one.start.into(), one.end.into()));
+            if let Some(feature) = bed_feature(path, &line, before)? {
                 known_sites.push(&feature.contig, feature.start, feature.end);
+                last = Some(feature);
             }
         }
         return Ok(());
     }
 
-    let mut push =
-        |contig: &str, start: i64, stop: i64| known_sites.push(contig, start as i32, stop as i32);
+    let mut last = (String::new(), 0, 0);
+    let mut push = |contig: &str, start: i64, stop: i64| {
+        known_sites.push(contig, start as i32, stop as i32);
+        last.0.clear();
+        last.0.push_str(contig);
+        (last.1, last.2) = (start, stop);
+    };
     // The header is every line up to `#CHROM`, which is where the VCF reader starts the body: a
     // record's INFO is decoded against the declarations above it, and a reader given an empty
     // header answers nothing at all.
@@ -17577,7 +17597,7 @@ fn read_known_sites(
             break;
         }
     }
-    let file = htsjdk_vcf::reader::read_vcf(&head).map_err(|failure| refused(&failure.error))?;
+    let file = parsed_vcf(path, &head)?;
     if !file.header.samples.is_empty() {
         // shortcut: a known-sites file with genotype columns is read whole, so `read_vcf` refuses a
         // bad genotype as it would; stream it too if one that large ever turns up.
@@ -17585,9 +17605,8 @@ fn read_known_sites(
             head.push_str(&line);
             head.push('\n');
         }
-        let file =
-            htsjdk_vcf::reader::read_vcf(&head).map_err(|failure| refused(&failure.error))?;
-        file.records
+        parsed_vcf(path, &head)?
+            .records
             .iter()
             .for_each(|record| push(&record.contig, record.start, record.stop));
         return Ok(());
@@ -17624,13 +17643,21 @@ fn read_known_sites(
             }
             // A `#` line: no record, no refusal, and no increment of the counter.
             Ok(None) => {}
-            Err(error) => failed = Some(htsjdk_vcf::reader::ReadError::Record(error)),
+            Err(error) => failed = Some((line.clone(), error)),
         }
     }
-    match failed {
-        Some(error) => Err(refused(&error)),
-        None => Ok(()),
-    }
+    let Some((line, error)) = failed else {
+        return Ok(());
+    };
+    let last = (!last.0.is_empty()).then_some((&last.0[..], last.1, last.2));
+    let place = place_after(last);
+    Err(unread_line(
+        Some(path),
+        &line,
+        error.class(),
+        error.message(),
+        &place,
+    ))
 }
 
 pub(crate) fn recalibration_table_over(
@@ -18478,13 +18505,7 @@ fn read_annotation_track(
         std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut text)
     };
     read.map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-    Ok(text
-        .lines()
-        .filter_map(|line| {
-            htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One)
-                .ok()
-                .flatten()
-        })
+    Ok((bed_features(path, &text)?.into_iter())
         .map(|feature| gatk_tools::annotate_intervals::BedFeature {
             contig: feature.contig,
             start: feature.start - 1,
@@ -20606,35 +20627,26 @@ fn tagged_values(parser: &Parser, long_name: &str) -> Vec<(String, Option<String
         .unwrap_or_default()
 }
 
-/// A BED file's features, 1-based and closed, as the strat-interval and CNV queries read them.
-fn read_bed_features(path: &str) -> Result<Vec<gatk_tools::variant_eval_engine::Feature>, Thrown> {
-    let (_, text) = open_feature_input(path)?;
-    let mut features = Vec::new();
-    if path.ends_with(".vcf") || path.ends_with(".vcf.gz") {
-        let file = parsed_vcf(path, &text)?;
-        for record in file.records {
-            features.push(gatk_tools::variant_eval_engine::Feature {
+/// A feature file's features, 1-based and closed, as the strat-interval and CNV queries read them.
+fn read_features(path: &str) -> Result<Vec<gatk_tools::variant_eval_engine::Feature>, Thrown> {
+    use gatk_tools::{feature_codec::Codec, variant_eval_engine::Feature};
+    let (codec, text) = open_feature_input(path)?;
+    Ok(match codec {
+        Codec::Vcf => (parsed_vcf(path, &text)?.records.into_iter())
+            .map(|record| Feature {
                 contig: record.contig,
                 start: record.start,
                 end: record.stop,
-            });
-        }
-        return Ok(features);
-    }
-    for line in text.lines() {
-        if let Some(feature) =
-            htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One)
-                .ok()
-                .flatten()
-        {
-            features.push(gatk_tools::variant_eval_engine::Feature {
+            })
+            .collect(),
+        Codec::Bed => (bed_features(path, &text)?.into_iter())
+            .map(|feature| Feature {
                 contig: feature.contig,
-                start: i64::from(feature.start),
-                end: i64::from(feature.end),
-            });
-        }
-    }
-    Ok(features)
+                start: feature.start.into(),
+                end: feature.end.into(),
+            })
+            .collect(),
+    })
 }
 
 /// `VariantEval`, a multi-variant walker grouped on start over its evals, `--dbsnp` and comps.
@@ -20908,11 +20920,11 @@ fn variant_eval_report_run(
     selects.sort_by(|a, b| a.name.cmp(&b.name));
 
     let strat_intervals = match argument(parser, "strat-intervals") {
-        Some(path) => Some(read_bed_features(&path)?),
+        Some(path) => Some(read_features(&path)?),
         None => None,
     };
     let known_cnvs = match argument(parser, "known-cnvs") {
-        Some(path) => Some(read_bed_features(&path)?),
+        Some(path) => Some(read_features(&path)?),
         None => None,
     };
     let gold_standard = match argument(parser, "gold-standard") {

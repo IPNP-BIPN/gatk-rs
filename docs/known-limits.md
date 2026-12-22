@@ -45,6 +45,25 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 
 `grep -rn PORT_LIMITATION crates/` lists every site with its message.
 
+**Feature inputs.** What GATK takes as "any file with features" (`FeatureInput<Feature>`) is read
+through its codecs' rules, with these gaps, each refused and none skipped:
+
+- `VariantFiltration --mask` reads VCF, BCF, BED, interval_list, table and GFF3, through the index as
+  GATK does. The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
+  `PortLimitation`.
+- BaseRecalibrator `--known-sites`, Pileup `--metadata` and VariantEval `--strat-intervals` and
+  `--known-cnvs` read VCF, BCF and BED. GATK takes the formats above there too.
+- A BED line `BEDCodec` refuses ends the run wherever it is in these files. GATK reads by the index
+  and never meets one its queries stay short of.
+- An unreadable line is quoted as GATK quotes it, but for the object GATK prints before the place:
+  `Error parsing htsjdk.tribble.readers.LineIteratorImpl@1b2c6ec2 just after record at: …` has the
+  object's identity hash, which changes from run to run; the port leaves out `@` and what follows.
+
+**VCF fields htsjdk 5.0.0 reads and the port refuses.** `QUAL` goes through Java's
+`Double.parseDouble`, which takes `50f` and ` 50 `, and an `ALT` of `C,` loses its empty last allele.
+`VariantsToTable -F POS -F QUAL` over such a record is exit 0 in GATK 4.7.0.0 and exit 3 in the port,
+as in every tool that reads a VCF. The parser is htsjdk-rs's, at the revision pinned in `Cargo.toml`.
+
 picard-rs and htsjdk-rs have no such type: they refuse through `Failure::Escaped` ("not ported"),
 about 52 sites in picard-rs and 9 in htsjdk-rs.
 

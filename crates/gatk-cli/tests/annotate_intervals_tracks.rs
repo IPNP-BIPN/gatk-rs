@@ -42,3 +42,35 @@ fn both_tracks_annotate_as_gatk_does() {
         std::fs::read_to_string(data("both.gatk-4.7.0.0.tsv")).expect("the golden")
     );
 }
+
+/// A line `BEDCodec` refuses ends the run; it is not a feature less.
+#[test]
+fn a_track_with_a_malformed_line_is_refused() {
+    let dir = std::env::temp_dir().join("gatk-cli-annotate-intervals-malformed-track");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let track = dir.join("map.bed").to_string_lossy().to_string();
+    let text = std::fs::read_to_string(data("map.bed")).expect("the track");
+    std::fs::write(&track, text.replace("\t40\t", "\t4x\t")).expect("the spoilt track");
+    std::fs::copy(data("map.bed.idx"), format!("{track}.idx")).expect("its index");
+    let args = [
+        "AnnotateIntervals",
+        "-R",
+        &data("ref.fasta"),
+        "-L",
+        "chr1:1-12",
+        "--interval-merging-rule",
+        "OVERLAPPING_ONLY",
+        "--mappability-track",
+        &track,
+        "-O",
+        &dir.join("out.tsv").to_string_lossy(),
+    ]
+    .map(str::to_string);
+    let outcome = gatk_cli::run(&args);
+    assert_eq!(outcome.status, 3, "{}", outcome.stderr);
+    let refusal = "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing \
+                   htsjdk.tribble.readers.LineIteratorImpl just after record at: chr1:21-30, \
+                   for input source: ";
+    assert!(outcome.stderr.contains(refusal), "{}", outcome.stderr);
+}
