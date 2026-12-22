@@ -2777,15 +2777,22 @@ pub(crate) fn header_dictionary(text: &str) -> Vec<(String, i32)> {
 /// held whole.
 pub(crate) struct OnTheFlyIndex {
     creator: htsjdk_tribble::index_write::DynamicIndexCreator,
+    /// The last record, whose contig the next one mostly has too.
+    record: htsjdk_tribble::index_write::Feature,
     /// The position before the next line: every byte written so far, the header's included.
     at: i64,
 }
 
 impl OnTheFlyIndex {
     pub(crate) fn new() -> Self {
-        use htsjdk_tribble::index_write::{BalanceApproach, DynamicIndexCreator};
+        use htsjdk_tribble::index_write::{BalanceApproach, DynamicIndexCreator, Feature};
         OnTheFlyIndex {
             creator: DynamicIndexCreator::new(BalanceApproach::ForSeekTime),
+            record: Feature {
+                contig: String::new(),
+                start: 0,
+                end: 0,
+            },
             at: 0,
         }
     }
@@ -2799,27 +2806,22 @@ impl OnTheFlyIndex {
 
     /// One line of the file, its newline included.
     pub(crate) fn add_line(&mut self, line: &str) {
-        use htsjdk_tribble::index_write::Feature;
         let body = line.trim_end_matches('\n');
         if !body.starts_with('#') {
-            // Up to INFO and the rest in one piece: `len() >= 8` and the first eight are the same.
-            let columns: Vec<&str> = body.splitn(9, '\t').collect();
-            if columns.len() >= 8 {
-                if let Ok(start) = columns[1].parse::<i32>() {
-                    let end = columns[7]
-                        .split(';')
-                        .filter_map(|field| field.split_once('='))
-                        .find(|(key, _)| *key == "END")
-                        .and_then(|(_, value)| value.parse::<i32>().ok())
-                        .unwrap_or(start + columns[3].len() as i32 - 1);
-                    self.creator.add_feature(
-                        &Feature {
-                            contig: columns[0].to_string(),
-                            start,
-                            end,
-                        },
-                        self.at,
-                    );
+            let mut columns = body.split('\t');
+            let columns = [(); 8].map(|()| columns.next());
+            if let [Some(contig), Some(start), _, Some(reference), _, _, _, Some(info)] = columns {
+                if let Ok(start) = start.parse::<i32>() {
+                    if self.record.contig != contig {
+                        self.record.contig = contig.to_string();
+                    }
+                    self.record.start = start;
+                    let mut fields = info.split(';');
+                    self.record.end = fields
+                        .find_map(|field| field.strip_prefix("END="))
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(start + reference.len() as i32 - 1);
+                    self.creator.add_feature(&self.record, self.at);
                 }
             }
         }
