@@ -38,7 +38,12 @@ fn records(compressed: &[u8]) -> String {
     while at < bam.len() {
         let record = &bam[at + 4..at + 4 + int(at)];
         at += 4 + record.len();
-        records.push(record.iter().map(|byte| format!("{byte:02x}")).collect());
+        records.push(
+            record
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        );
     }
     records.join("\n")
 }

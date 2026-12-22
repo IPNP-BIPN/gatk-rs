@@ -1242,6 +1242,10 @@ fn transcode_reads(
     {
         return Ok(None);
     }
+    // The text branch of `SamReaderFactory.open` refuses a named index before it reads the header.
+    if let Some((at, inputs)) = at {
+        read_index_at(parser, inputs, at, false, false)?;
+    }
     reads_input::sam_source(path)?.map(transcoded).transpose()
 }
 

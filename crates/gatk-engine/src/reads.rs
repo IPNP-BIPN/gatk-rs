@@ -983,9 +983,9 @@ impl ReadsDataSource {
         }
     }
 
-    /// For a tool that only counts reads: of a file that is decoded, which is then read and checked
-    /// as whole as for any other, a record may hold no name, no tag but its read group, and an `N`
-    /// for each of its bases. Its flags, its places, its cigar, its qualities and its insert size are its own.
+    /// For a tool that only counts reads. A file that is decoded is read and checked as whole as for
+    /// any other tool, but its records may hold no name, no tag but the read group, and an `N` for
+    /// each base; the flags, places, cigar, qualities and insert size are their own.
     pub fn only_count(&mut self) {
         // Several inputs are merged by the names too.
         if let (Some(decoded), None) = (&mut self.decoded, &self.merge) {
@@ -2726,11 +2726,14 @@ impl TagSorter {
 
 /// `BAMRecordCodec.decode` on one record's bytes, its length word first.
 pub fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
-    match BamRecord::decode(bytes) {
-        Ok(Some((record, _))) => Ok(Some(record)),
-        Ok(None) => Ok(None),
-        Err(error) => Err(record_refused(error)),
+    let Some((mut record, _)) = BamRecord::decode(bytes).map_err(record_refused)? else {
+        return Ok(None);
+    };
+    // `BAMRecord.decodeBaseQualities` looks no further than the first.
+    if record.base_qualities.first() == Some(&0xff) {
+        record.base_qualities.clear();
     }
+    Ok(Some(record))
 }
 
 #[cfg(test)]
