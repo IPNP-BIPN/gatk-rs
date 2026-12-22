@@ -1118,7 +1118,7 @@ pub fn genotype_region(
 /// A region genotyped before the ones ahead of it are.
 pub enum Ahead {
     /// Its records, and the engine they left.
-    Called(Vec<RefRecord>, GenotypingEngine),
+    Called(Vec<RefRecord>, Box<GenotypingEngine>),
     /// Its calls hang on the regions before it, which [`genotype_region`] has to have seen.
     InTurn(Prepared),
 }
@@ -1149,7 +1149,8 @@ pub fn genotype_ahead(
     if engine.is_unsure() || random != untouched {
         return Ok(Ahead::InTurn(Prepared::Genotype(g)));
     }
-    Ok(Ahead::Called(finish_region(*g, context, calls?)?, engine))
+    let calls = finish_region(*g, context, calls?)?;
+    Ok(Ahead::Called(calls, Box::new(engine)))
 }
 
 /// `--flow-assembly-collapse-hmer-size` as given (`raw`) and as `assembleReads` resolves -1

@@ -861,7 +861,7 @@ fn call_variants_into(
                     };
                     calls(match prepared? {
                         Ahead::Called(calls, next) => {
-                            local_engine.follow(next);
+                            local_engine.follow(*next);
                             calls
                         }
                         Ahead::InTurn(prepared) => genotype_region(

@@ -503,9 +503,8 @@ fn call_variants_with(
                                 Activity::Unless(_) if error.is_some() => 0.0,
                                 Activity::Unless(found) => found
                                     .prob(&contig, position, arguments, resources)
-                                    .map(|prob| {
-                                        callable_sites += u64::from(prob > 0.0 && found.shallow);
-                                        prob
+                                    .inspect(|prob| {
+                                        callable_sites += u64::from(*prob > 0.0 && found.shallow);
                                     })
                                     .unwrap_or_else(|refusal| {
                                         error = Some(refusal);

@@ -243,8 +243,7 @@ where
         }
         Job::Region(region) => Answer::Region(prepare(region)),
     };
-    let alone: Option<&dyn Fn(Job<T>) -> Answer<A, S, R>> =
-        if threads <= 1 { Some(&work) } else { None };
+    let alone: Option<&dyn Fn(_) -> _> = if threads <= 1 { Some(&work) } else { None };
     let board = Board::new();
     std::thread::scope(|scope| {
         let _stop = StopOnDrop(&board);
