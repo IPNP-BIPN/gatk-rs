@@ -2147,6 +2147,12 @@ branch give the same output, message and exit code on every one.
 | `PrintDistantMates` | 1.5 → 1.5 | 130 → 89 | 18.3 → 18.1 |
 | `PrintDistantMates`, distance 300 | 28.4 → 30.5 | 18567 → 224 | 438 → 392 |
 
+On the nightly run's own command lines (the whole BAM, four threads), CPU seconds are 39.8 → 29.9
+for `LeftAlignIndels` and 28.4 → 26.3 for `UnmarkDuplicates`, the same files byte for byte.
+`UnmarkDuplicates` was at 1.31 times GATK's CPU there, so this does not bring it under one. With one
+thread it takes 23.5: a tenth goes to waking the pool that deflates. The rest of the gap is a read
+decoded and encoded again to clear one bit; copying its bytes is the next step.
+
 What is left is the BAM's inflate, decode, encode and deflate, and for `Pileup` the text of its
 lines. `CollectReadCounts`, `CountReads`, `CountBases`, `FlagStat`, `CompareBaseQualities` and
 `CalibrateDragstrModel` decode whole reads to look at a few fields: decoding those alone is the
