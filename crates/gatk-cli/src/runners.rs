@@ -29087,10 +29087,30 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
     };
     let engine_error =
         |error: conc::ConcordanceError| Thrown::non_user(error.class(), error.message());
+    // `computeSampleOverlap` runs only for a pair whose parameters ask for one.
+    // shortcut: a genotype with no `ECN` is refused on its record, not on the first pair that
+    // compares it, upgrade when a call set mixes the two.
+    let reads_samples = groups
+        .iter()
+        .map(|(_, group)| group)
+        .chain([&linkage])
+        .flat_map(|group| [group.depth, group.mixed, group.pesr])
+        .any(|parameters| parameters.sample_overlap > 0.0);
     // The concordance side of a record: the call the linkage reads and the genotypes as indices.
     let item = |variant: &htsjdk_vcf::variant::VariantContext,
                 call: gatk_tools::sv_call_record::SvCallRecord|
-     -> SvConcordanceItem {
+     -> Result<SvConcordanceItem, Thrown> {
+        let carriers = if reads_samples {
+            let alt = variant
+                .alleles
+                .iter()
+                .any(|allele| !allele.is_no_call() && !allele.is_reference());
+            gatk_tools::sv_cluster_engine::carrier_samples(call.sv_type, alt, &variant.genotypes)
+                .map_err(|error| Thrown::non_user(error.class, error.message))?
+        } else {
+            Vec::new()
+        };
+        let number = gatk_tools::sv_collapser::genotype_int;
         let genotypes = variant
             .genotypes
             .iter()
@@ -29117,6 +29137,8 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
                     .find(|(key, _)| key == "CN")
                     .and_then(|(_, value)| value.format())
                     .and_then(|text| text.parse().ok()),
+                copy_state: number(genotype, "CN", number(genotype, "RD_CN", -1)),
+                expected_copy_number: number(genotype, "ECN", -1),
             })
             .collect();
         let text = |key: &str| {
@@ -29138,6 +29160,7 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             _ => None,
         };
         let record = conc::Record {
+            alleles: variant.alleles.to_vec(),
             call: gatk_tools::sv_cluster::CallRecord {
                 id: call.id.clone(),
                 sv_type: call.sv_type,
@@ -29149,18 +29172,18 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
                 strand_b: call.strand_b,
                 length: call.length,
                 algorithms: call.algorithms.clone(),
-                carriers: Vec::new(),
+                carriers,
                 cpx_subtype: call.cpx_subtype.clone(),
                 cpx_intervals: call.cpx_intervals.clone(),
             },
             genotypes,
             allele_counts,
         };
-        SvConcordanceItem {
+        Ok(SvConcordanceItem {
             call,
             record,
             variant: variant.clone(),
-        }
+        })
     };
 
     // Every record added, numbered as the engine numbers them, and the eval records in the order
@@ -29198,7 +29221,7 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
                     })
                     .collect();
                 stripped.genotypes = genotypes.into();
-                let truth = item(&stripped, call);
+                let truth = item(&stripped, call)?;
                 engine
                     .add_truth(truth.record.clone())
                     .map_err(engine_error)?;
@@ -29211,7 +29234,7 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
                     .iter()
                     .map(|stratum| stratum.name.clone())
                     .collect();
-                let eval = item(variant, call);
+                let eval = item(variant, call)?;
                 engine
                     .add_eval(eval.record.clone(), &matched)
                     .map_err(engine_error)?;
