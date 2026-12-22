@@ -17669,8 +17669,7 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
 /// `MethylationTypeCaller`, the first declared read walker that writes a VCF.
 ///
 /// `--add-output-vcf-command-line` adds `##source` and `##GATKCommandLine`, and the second carries
-/// the run's own DATE, which is why the suite's comparable runs turn it off. The line is built here
-/// because the tool takes the default lines as a parameter for that reason.
+/// the run's own DATE, which is why the suite's comparable runs turn it off.
 pub fn methylation_type_caller(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
         source,
@@ -17688,23 +17687,6 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    let mut default_lines = Vec::new();
-    if flag(parser, "add-output-vcf-command-line") {
-        let command_line = crate::command_line::expanded("MethylationTypeCaller", parser);
-        default_lines.push(htsjdk_vcf::header::HeaderLine::Unstructured {
-            key: "source".to_string(),
-            value: "MethylationTypeCaller".to_string(),
-        });
-        default_lines.push(htsjdk_vcf::header::HeaderLine::Structured {
-            key: "GATKCommandLine".to_string(),
-            fields: vec![
-                ("ID".to_string(), "MethylationTypeCaller".to_string()),
-                ("CommandLine".to_string(), command_line),
-                ("Version".to_string(), crate::TOOLKIT_VERSION.to_string()),
-            ],
-        });
-    }
-
     let text = gatk_tools::methylation_type_caller::methylation_type_caller(
         &source,
         &mut reference,
@@ -17715,7 +17697,7 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         } else {
             Some(&intervals)
         },
-        default_lines,
+        default_tool_vcf_header_lines(parser, "MethylationTypeCaller"),
         flag(parser, "sites-only-vcf-output"),
         // A command line adds to the tool's default filters and can invert or disable them, and a
         // row that keeps no read writes a header and nothing else. Measured on row 13 of this
