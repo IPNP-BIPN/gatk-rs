@@ -1995,6 +1995,31 @@ of three, one run where marked *.
 | `BQSRPipelineSpark` * | 370.1 s | 338.4 s | 27.39 GiB | 0.40 GiB |
 | `ReadsPipelineSpark` (10 Mb) * | 211.4 s | 202.0 s | 7.10 GiB | 1.76 GiB |
 
+Second round: what still held its reads. chr20:1-16,000,000 (four threads, one run, same outputs),
+except the last two, on 1.7 M and 0.3 M reads of it.
+
+| Tool | Instructions before | after | RSS before | after |
+|---|---:|---:|---:|---:|
+| `RevertSamSpark --output-by-readgroup` to SAM | 80 G | 83 G | 2.77 GiB | 0.19 GiB |
+| `RevertSamSpark` to CRAM | 536 G | 537 G | 3.48 GiB | 0.26 GiB |
+| `PrintReadsSpark` to CRAM | 401 G | 395 G | 6.84 GiB | 0.17 GiB |
+| `PrintReadsSpark --sharded-output` | | | 2.53 GiB | 0.19 GiB |
+| `PathSeqFilterSpark` | 304 G | 294 G | 4.36 GiB | 0.85 GiB |
+| `PathSeqBwaSpark` | 450 G | 478 G | 4.39 GiB | 1.99 GiB |
+| `PathSeqScoreSpark` | 65 G | 59 G | 2.22 GiB | 0.28 GiB |
+| `PathSeqPipelineSpark` | 725 G | 761 G | 7.42 GiB | 1.66 GiB |
+| `BwaAndMarkDuplicatesPipelineSpark` | 740 G | 763 G | 5.44 GiB | 4.38 GiB |
+| `ReadsPipelineSpark --align` | 4,876 G | 4,858 G | 3.26 GiB | 3.27 GiB |
+
+The last one gains nothing at this size: the index and one batch of the aligner are the peak.
+
+The end of a string tag is found by the `memchr` crate rather than by `CStr`: `CountReadsSpark`
+13.4 to 12.3 G instructions and 1.4% fewer cycles (median of 12), and as many instructions less in
+every tool that walks the tags.
+
+Tried and not kept: noodles-bgzf's `libdeflate` feature, on the instructions of `PrintReadsSpark`
+(60 to 67 G, for a file 9% smaller), `SortSamSpark` (89 to 90 G) and `PrintReads` (71 G both).
+
 **What is left.** Counting and measuring: BGZF inflate (70% of `CountReadsSpark`, 52% of
 `MeanQualityByCycleSpark`) and the walk over each record's tags. Writing a BAM: deflate, about
 half of `RevertSamSpark` and of `MarkDuplicatesSpark`'s second pass. `ApplyBQSRSpark`: the

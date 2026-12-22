@@ -1321,6 +1321,7 @@ dependencies = [
  "htsjdk-tribble",
  "htsjdk-vcf",
  "jmath",
+ "memchr",
  "metal",
  "noodles-bgzf",
 ]

@@ -5,7 +5,7 @@
 //! else, a damaged record first of all, they give the record back to it.
 
 use std::borrow::Borrow;
-use std::ffi::CStr;
+
 use std::rc::Rc;
 
 use htsjdk_bam::bases::NIBBLE_TO_BASE;
@@ -72,7 +72,7 @@ fn next_tag(block: &[u8]) -> Option<(&[u8], &[u8])> {
         b'A' | b'c' | b'C' => 1,
         b's' | b'S' => 2,
         b'i' | b'I' | b'f' => 4,
-        b'Z' => CStr::from_bytes_until_nul(&block[3..]).ok()?.count_bytes() + 1,
+        b'Z' => memchr::memchr(0, &block[3..])? + 1,
         b'B' => {
             let element = match *block.get(3)? {
                 b'c' | b'C' => 1,

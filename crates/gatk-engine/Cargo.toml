@@ -18,6 +18,7 @@ noodles-bgzf.workspace = true
 htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true
 jmath.workspace = true
+memchr = "=2.8.3"
 # Pinned exactly, not by caret range: a byte-identity claim cannot float its dependencies.
 
 # Milestone GPU's device path: Metal on macOS, CUDA on Linux (the second architecture of GPU.1).
