@@ -18426,16 +18426,15 @@ pub fn post_process_reads_for_rsem(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::post_process_reads_for_rsem::post_process_reads_for_rsem_with(
-        &source, &options, &filter, level, deflater,
+    let run = gatk_tools::post_process_reads_for_rsem::post_process_reads_for_rsem_to(
+        &source,
+        &options,
+        &filter,
+        |header, reads| write_read_stream(parser, &output, header, reads, false),
     )
     .map_err(reads_traversal_error)?;
     match run {
-        Ok((bytes, bai)) => {
-            write_bam(parser, &output, &bytes, bai)?;
-            Ok(Some("SUCCESS".to_string()))
-        }
+        Ok(written) => written.map(|_| Some("SUCCESS".to_string())),
         // Four of the five refusals are the tool's own `UserException`s; the fifth is the JVM's
         // `NullPointerException`, raised from inside a guard that exists because the value may be
         // null and dereferences it anyway.
