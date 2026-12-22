@@ -1596,6 +1596,21 @@ def array_file(tool, t):
     return None
 
 
+def array_digest(tool, t):
+    """The rows a measurement of the tool's committed array is made on, hashed by their arguments."""
+    array = json.loads(array_file(tool, t).read_text())
+    rows = [row_arguments(row, array.get("excluded", [])) for row in array["array"]]
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:16]
+
+
+def on_an_older_array(tool, entry):
+    """Whether `entry`, the tool's in measured.json, was measured on other rows than the committed
+    array has. An entry written before it held the rows' digest is told by their number."""
+    if "array" in entry:
+        return entry["array"] != array_digest(tool, entry["t"])
+    return entry["rows"] != len(json.loads(array_file(tool, entry["t"]).read_text())["array"])
+
+
 def writable_copies(tool, row_args):
     """A private, writable copy of each input listed under the tool's `$writable`.
 

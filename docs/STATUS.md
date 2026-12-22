@@ -201,7 +201,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `CompareReferences` | reference-utility | oracle-backed | compare-references | 1 | t=2, 24/24 rows (100%) | 0.002 / 0.054 |
 | `ComposeSTRTableFile` | reference-utility | oracle-backed | compose-str-table-file | 1 | t=2, 23/23 rows (100%) | 0.003 / 0.073 |
 | `Concordance` | variant-walker | oracle-backed | concordance-annotated-vcfs, concordance-filter-analysis, concordance-summary | 3 | t=2, 16/16 rows (100%) | 0.002 / 0.055 |
-| `CondenseDepthEvidence` | unclassified | oracle-backed | condense-depth-evidence | 1 | t=2, 29/29 rows (100%) | 0.002 / 0.055 |
+| `CondenseDepthEvidence` | unclassified | oracle-backed | condense-depth-evidence | 1 | t=2, 29/29 rows (100%), **on an older array** | 0.002 / 0.055 |
 | `ConvertCountsToDepthFile` | sv-caller | oracle-backed | convert-counts-to-depth-file, port-limitations | 2 | t=2, 22/22 rows (100%) | not measured |
 | `ConvertHeaderlessHadoopBamShardToBam` | record-transform | oracle-backed | convert-headerless-shard | 1 | t=2, 12/12 rows (100%) | 0.003 / 0.087 |
 | `CountBases` | locus-walker | oracle-backed | count-reads-and-bases, counting-walkers | 2 | t=2, 21/21 rows (100%) | 0.002 / 0.047 |
@@ -223,7 +223,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `DownsampleByDuplicateSet` | unclassified | oracle-backed | downsample-by-duplicate-set, port-limitations | 2 | t=2, 28/28 rows (100%) | 0.003 / 0.041 |
 | `DumpTabixIndex` | reporting-walker | oracle-backed | dump-tabix-index | 1 | t=2, 7/7 rows (100%) | 0.002 / 0.064 |
 | `EvaluateInfoFieldConcordance` | variant-walker | oracle-backed | evaluate-info-field-concordance | 1 | t=2, 20/20 rows (100%) | 0.002 / 0.054 |
-| `ExampleMultiFeatureWalker` | unclassified | oracle-backed | multi-feature-walker | 1 | t=2, 28/28 rows (100%) | 0.002 / 0.057 |
+| `ExampleMultiFeatureWalker` | unclassified | oracle-backed | multi-feature-walker | 1 | t=2, 28/28 rows (100%), **on an older array** | 0.002 / 0.057 |
 | `ExtractOriginalAlignmentRecordsByNameSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 25/25 rows (100%) | not measured |
 | `ExtractSVEvidenceSpark` | sv-caller | oracle-backed | spark-walkers | 1 | t=2, 27/27 rows (100%) | not measured |
 | `ExtractVariantAnnotations` | variant-transform | oracle-backed | extract-variant-annotations | 1 | t=2, 27/27 rows (100%) | 0.036 / 0.581 |
@@ -241,8 +241,8 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `FlagStatSpark` | reporting-walker | oracle-backed | spark-walkers | 1 | t=2, 20/20 rows (100%) | not measured |
 | `FlowFeatureMapper` | flow-based | oracle-backed | flow-feature-mapper | 1 | t=2, 26/26 rows (100%) | 0.003 / 0.061 |
 | `FlowPairHMMAlignReadsToHaplotypes` | flow-based | oracle-backed | flow-pairhmm-align-reads-to-haplotypes | 1 | t=2, 38/38 rows (100%) | 0.258 / 2.834 |
-| `FuncotateSegments` | variant-walker | oracle-backed | funcotate-segments | 1 | t=2, 25/25 rows (100%) | 0.002 / 0.054 |
-| `Funcotator` | variant-walker | oracle-backed | funcotator | 1 | t=2, 32/32 rows (100%) | 0.003 / 0.059 |
+| `FuncotateSegments` | variant-walker | oracle-backed | funcotate-segments | 1 | t=2, 25/25 rows (100%), **on an older array** | 0.002 / 0.054 |
+| `Funcotator` | variant-walker | oracle-backed | funcotator | 1 | t=2, 32/32 rows (100%), **on an older array** | 0.003 / 0.059 |
 | `FuncotatorDataSourceDownloader` | variant-walker | oracle-backed | funcotator-data-source-downloader | 1 | t=2, 18/18 rows (100%) | not measured |
 | `GatherBQSRReports` | unclassified | oracle-backed | gather-bqsr-reports | 1 | t=2, 6/6 rows (100%) | 0.003 / 0.077 |
 | `GatherNormalArtifactData` | unclassified | oracle-backed | mutect-gathers | 1 | t=2, 6/6 rows (100%) | 0.002 / 0.066 |
@@ -250,7 +250,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `GatherTranches` | unclassified | oracle-backed | gather-tranches | 1 | t=2, 8/8 rows (100%) | 0.002 / 0.060 |
 | `GatherVcfsCloud` | variant-transform | oracle-backed | gather-vcfs, tool-argument-declarations, tool-argument-enums | 3 | t=2, 11/11 rows (100%) | 0.003 / 0.088 |
 | `GeneExpressionEvaluation` | locus-walker | oracle-backed | gene-expression-evaluation | 1 | t=2, 20/20 rows (100%) | 0.002 / 0.058 |
-| `GenomicsDBImport` | assembly-caller | oracle-backed | genomicsdb-import | 1 | t=2, 22/22 rows (100%) | not measured |
+| `GenomicsDBImport` | assembly-caller | oracle-backed | genomicsdb-import | 1 | t=2, 22/22 rows (100%), **on an older array** | not measured |
 | `GenotypeGVCFs` | assembly-caller | oracle-backed | genomicsdb-query, genotype-gvcfs | 2 | t=2, 54/54 rows (100%) | 0.004 / 0.074 |
 | `GermlineCNVCaller` | cnv-segmentation | oracle-backed | gcnv-frozen, interpreter-tools | 2 | t=2, 19/19 rows (100%) | not measured |
 | `GetNormalArtifactData` | locus-walker | oracle-backed | normal-artifact-data | 1 | t=2, 19/19 rows (100%) | 0.002 / 0.055 |
@@ -260,7 +260,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `GroundTruthReadsBuilder` | flow-based | oracle-backed | ground-truth-reads-builder | 1 | t=2, 35/35 rows (100%) | 0.003 / 0.071 |
 | `GroundTruthScorer` | flow-based | oracle-backed | ground-truth-scorer, series-stats | 2 | t=2, 35/35 rows (100%) | 0.004 / 0.089 |
 | `GroupedSVCluster` | sv-caller | oracle-backed | grouped-sv-cluster, multi-variant-walker | 2 | t=2, 24/24 rows (100%) | 0.002 / 0.054 |
-| `GtfToBed` | assembly-caller | oracle-backed | gtf-to-bed | 1 | t=2, 20/20 rows (100%) | 0.002 / 0.054 |
+| `GtfToBed` | assembly-caller | oracle-backed | gtf-to-bed | 1 | t=2, 20/20 rows (100%), **on an older array** | 0.002 / 0.054 |
 | `HaplotypeBasedVariantRecaller` | assembly-caller | oracle-backed | haplotype-based-variant-recaller | 1 | t=2, 46/46 rows (100%) | 0.054 / 0.968 |
 | `HaplotypeCaller` | assembly-caller | oracle-backed | callers-all-annotations, hc-allele-filtering, hc-allele-graphs, hc-alleles, hc-bamout, hc-contamination, hc-debug-outputs, hc-disable-optimizations, hc-dragen-end-to-end, hc-draw-order, hc-end-to-end, hc-error-correction, hc-flow, hc-gvcf-end-to-end, hc-linked-graph, hc-pdhmm, hc-pedigree, hc-pileup, hc-ploidy, hc-resources | 20 | t=2, 56/56 rows (100%) | 0.025 / 0.315 |
 | `HaplotypeCallerSpark` | assembly-caller | oracle-backed | spark-walkers | 1 | t=2, 57/57 rows (100%) | not measured |
@@ -273,7 +273,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `LocalAssembler` | locus-walker | oracle-backed | local-assembler | 1 | t=2, 20/20 rows (100%) | 0.004 / 0.105 |
 | `MTLowHeteroplasmyFilterTool` | unclassified | oracle-backed | mt-low-heteroplasmy | 1 | t=2, 26/26 rows (100%) | 0.002 / 0.055 |
 | `MarkDuplicatesSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 29/29 rows (100%) | not measured |
-| `MeanQualityByCycleSpark` | reporting-walker | oracle-backed | spark-walkers | 1 | t=2, 23/23 rows (100%) | not measured |
+| `MeanQualityByCycleSpark` | reporting-walker | oracle-backed | spark-walkers | 1 | t=2, 23/23 rows (100%), **on an older array** | not measured |
 | `MergeAnnotatedRegions` | unclassified | oracle-backed | merge-annotated-regions | 1 | t=2, 26/26 rows (100%) | 0.002 / 0.058 |
 | `MergeAnnotatedRegionsByAnnotation` | unclassified | oracle-backed | merge-annotated-regions-by-annotation | 1 | t=2, 27/27 rows (100%) | 0.002 / 0.057 |
 | `MergeMutect2CallsWithMC3` | unclassified | oracle-backed | merge-mutect2-mc3 | 1 | t=2, 26/26 rows (100%) | 0.003 / 0.062 |
@@ -284,7 +284,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `NVScoreVariants` | unclassified | oracle-backed | interpreter-tools, nvscorevariants | 2 | t=2, 10/10 rows (100%), **1 distinct output** | not measured |
 | `NuMTFilterTool` | unclassified | oracle-backed | numt-filter | 1 | t=2, 26/26 rows (100%) | 0.002 / 0.060 |
 | `ParallelCopyGCSDirectoryIntoHDFSSpark` | unclassified | oracle-backed | spark-walkers | 1 | t=2, 15/15 rows (100%), **1 distinct output** | not measured |
-| `PathSeqBuildKmers` | metagenomics | oracle-backed | pathseq-build-kmers | 1 | t=2, 8/8 rows (100%) | 0.002 / 0.068 |
+| `PathSeqBuildKmers` | metagenomics | oracle-backed | pathseq-build-kmers | 1 | t=2, 8/8 rows (100%), **on an older array** | 0.002 / 0.068 |
 | `PathSeqBuildReferenceTaxonomy` | metagenomics | oracle-backed | pathseq-build-reference-taxonomy, pathseq-taxonomy-kryo | 2 | t=2, 9/9 rows (100%) | 0.002 / 0.068 |
 | `PathSeqBwaSpark` | metagenomics | oracle-backed | spark-walkers | 1 | t=2, 17/17 rows (100%) | not measured |
 | `PathSeqFilterSpark` | metagenomics | oracle-backed | spark-walkers | 1 | t=2, 22/22 rows (100%) | not measured |
@@ -299,14 +299,14 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `PreprocessIntervals` | interval-utility | oracle-backed | preprocess-intervals | 1 | t=2, 20/20 rows (100%) | 0.004 / 0.095 |
 | `PrintBGZFBlockInformation` | unclassified | oracle-backed | print-bgzf-block-information | 1 | t=2, 6/6 rows (100%) | 0.002 / 0.064 |
 | `PrintDistantMates` | record-transform | oracle-backed | print-distant-mates | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.044 |
-| `PrintFileDiagnostics` | unclassified | oracle-backed | print-file-diagnostics | 1 | t=2, 6/6 rows (100%) | 0.002 / 0.064 |
+| `PrintFileDiagnostics` | unclassified | oracle-backed | print-file-diagnostics | 1 | t=2, 6/6 rows (100%), **on an older array** | 0.002 / 0.064 |
 | `PrintReadCounts` | sv-caller | oracle-backed | print-read-counts | 1 | t=2, 18/18 rows (100%) | 0.002 / 0.055 |
 | `PrintReads` | record-transform | oracle-backed | cram-output, expanded-command-line, printreads, tool-argument-declarations, tool-argument-enums | 5 | t=2, 21/21 rows (100%) | 0.003 / 0.044 |
 | `PrintReadsHeader` | record-transform | oracle-backed | print-reads-header | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.063 |
 | `PrintReadsSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 25/25 rows (100%) | not measured |
-| `PrintSVEvidence` | sv-caller | oracle-backed | print-sv-evidence | 1 | t=2, 17/17 rows (100%) | 0.002 / 0.051 |
+| `PrintSVEvidence` | sv-caller | oracle-backed | print-sv-evidence | 1 | t=2, 17/17 rows (100%), **on an older array** | 0.002 / 0.051 |
 | `PrintVariantsSpark` | variant-transform | oracle-backed | spark-walkers | 1 | t=2, 27/27 rows (100%) | not measured |
-| `QualityScoreDistributionSpark` | reporting-walker | oracle-backed | spark-walkers | 1 | t=2, 23/23 rows (100%) | not measured |
+| `QualityScoreDistributionSpark` | reporting-walker | oracle-backed | spark-walkers | 1 | t=2, 23/23 rows (100%), **on an older array** | not measured |
 | `RampedHaplotypeCaller` | assembly-caller | oracle-backed | callers-all-annotations, hc-allele-filtering, hc-allele-graphs, hc-alleles, hc-bamout, hc-contamination, hc-debug-outputs, hc-disable-optimizations, hc-error-correction, hc-flow, hc-linked-graph, hc-pdhmm, hc-pileup, hc-ploidy, hc-resources, ramped-haplotype-caller, ramps-end-to-end | 17 | t=2, 58/58 rows (100%) | 0.024 / 0.325 |
 | `ReadAnonymizer` | unclassified | oracle-backed | read-anonymizer | 1 | t=2, 22/22 rows (100%) | 0.003 / 0.043 |
 | `ReadsPipelineSpark` | assembly-caller | oracle-backed | spark-walkers | 1 | t=2, 57/57 rows (100%) | not measured |
@@ -316,8 +316,8 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `RevertBaseQualityScores` | record-transform | oracle-backed | record-transform | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.043 |
 | `RevertSamSpark` | record-transform | oracle-backed | port-limitations, spark-walkers | 2 | t=2, 29/29 rows (100%) | not measured |
 | `SVAnnotate` | sv-caller | oracle-backed | sv-annotate | 1 | t=2, 22/22 rows (100%) | 0.003 / 0.067 |
-| `SVCluster` | sv-caller | oracle-backed | multi-variant-walker, port-limitations, sv-cluster | 3 | t=2, 24/24 rows (100%) | 0.002 / 0.048 |
-| `SVConcordance` | sv-caller | oracle-backed | sv-concordance | 1 | t=2, 23/23 rows (100%) | 0.003 / 0.064 |
+| `SVCluster` | sv-caller | oracle-backed | multi-variant-walker, port-limitations, sv-cluster | 3 | t=2, 24/24 rows (100%), **on an older array** | 0.002 / 0.048 |
+| `SVConcordance` | sv-caller | oracle-backed | sv-concordance | 1 | t=2, 23/23 rows (100%), **on an older array** | 0.003 / 0.064 |
 | `SVStratify` | sv-caller | oracle-backed | multi-variant-walker, sv-stratify | 2 | t=2, 17/17 rows (100%) | 0.002 / 0.059 |
 | `ScoreVariantAnnotations` | variant-transform | oracle-backed | interpreter-tools, vets-isolation-forest | 2 | t=2, 30/30 rows (100%) | not measured |
 | `SelectVariants` | variant-transform | oracle-backed | genomicsdb-query, select-variants-concordance, select-variants-filters, select-variants-header, select-variants-output, select-variants-samples, select-variants-subset, tool-argument-declarations, tool-argument-enums | 9 | t=2, 53/53 rows (100%) | 0.002 / 0.055 |

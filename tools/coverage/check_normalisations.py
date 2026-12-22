@@ -8,6 +8,7 @@ on the ones they do not.
     python3 tools/coverage/check_normalisations.py
 """
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -153,4 +154,20 @@ reference = dated_tabix(b"9:00 PM", True)
 assert "virtual offsets resolved" in reference[0] and "start-time" in reference[1], reference
 assert reference[0] == dated_tabix(b"10:00 PM", True)[0] == dated_tabix(b"10:00 PM", False)[0]
 assert reference[0] != dated_tabix(b"9:00 PM", True, offset=1)[0]
+
+# A measurement names the rows it was made on: another argument in one of them, or an entry written
+# before there was a digest whose count is another, is a measurement of an older array.
+with tempfile.TemporaryDirectory() as tmp:
+    committed, run_array.ARRAYS = run_array.ARRAYS, Path(tmp)
+    rows = lambda *values: (Path(tmp) / "T.t2.json").write_text(json.dumps(  # noqa: E731
+        {"array": [{"arguments": [f"--x={value}"]} for value in values]}))
+    rows(1, 2)
+    entry = {"t": 2, "rows": 2, "array": run_array.array_digest("T", 2)}
+    before = {"t": 2, "rows": 2}
+    assert not run_array.on_an_older_array("T", entry) and not run_array.on_an_older_array("T", before)
+    rows(1, 3)
+    assert run_array.on_an_older_array("T", entry) and not run_array.on_an_older_array("T", before)
+    rows(1, 2, 3)
+    assert run_array.on_an_older_array("T", entry) and run_array.on_an_older_array("T", before)
+    run_array.ARRAYS = committed
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")
