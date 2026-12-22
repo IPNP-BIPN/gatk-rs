@@ -638,7 +638,8 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
         0
     }
 
-    /// The next region, with its reads if `needs_reads` says so of its activity.
+    /// The next region, with its reads to [fill](TraversedRegion::fill) it with if `needs_reads`
+    /// says so of its activity.
     pub fn next_region(
         &mut self,
         needs_reads: &dyn Fn(bool) -> bool,
@@ -650,7 +651,7 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
         shard.covered_after.pop_front();
         let region = if needs_reads(self.args.force_active || shard.regions.ready()[0].is_active())
         {
-            shard.regions.next()
+            shard.regions.next_shared()
         } else {
             shard.regions.next_unfilled()
         };

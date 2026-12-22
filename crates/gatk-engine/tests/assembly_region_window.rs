@@ -118,7 +118,8 @@ fn walk(
     loop {
         // Only an active region's reads are read.
         while let Some(region) = walk.next_region(&|active| active) {
-            let region = region?;
+            let mut region = region?;
+            region.fill(&header)?;
             let names: Vec<&str> = (region.region.reads().iter())
                 .map(|r| r.read_name.as_str())
                 .collect();

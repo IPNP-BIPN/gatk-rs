@@ -41,6 +41,42 @@ pub fn write_behind<T: Send, O>(
     })
 }
 
+/// What `read` streams for each question, asked in turn, read ahead of `work` on a thread of its own
+/// when there is more than one.
+pub fn read_ahead<'r, Q: Clone + Send, T: Send + 'static, O>(
+    read: impl Fn(&Q) -> Box<dyn Iterator<Item = T> + 'r> + Send,
+    work: impl FnOnce(&dyn Fn(&Q) -> Box<dyn Iterator<Item = T> + 'r>) -> O,
+) -> O {
+    use std::sync::mpsc::{channel, sync_channel, SyncSender};
+    /// How many are handed over at once, and how many times before the reader waits.
+    const TOGETHER: usize = 256;
+    const AHEAD: usize = 8;
+    if threads() <= 1 {
+        return work(&read);
+    }
+    std::thread::scope(|scope| {
+        let (ask, asked) = channel::<(Q, SyncSender<Vec<T>>)>();
+        scope.spawn(move || {
+            for (question, answer) in asked {
+                let mut stream = read(&question);
+                loop {
+                    let some: Vec<T> = stream.by_ref().take(TOGETHER).collect();
+                    // The stream is over, or nobody reads it any more.
+                    if some.is_empty() || answer.send(some).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        // A reader that panicked is gone, and its panic is this scope's.
+        work(&|question| {
+            let (answer, stream) = sync_channel(AHEAD);
+            let _ = ask.send((question.clone(), answer));
+            Box::new(stream.into_iter().flatten())
+        })
+    })
+}
+
 /// Jobs for the threads, answered in any order and taken back by number.
 struct Board<J, R> {
     state: Mutex<State<J, R>>,
@@ -382,7 +418,8 @@ mod tests {
                     walk.take_back(walked, &mut |_, answer: ActivityAnswer| answer)
                 },
                 next: |walk: &mut RegionWalk<'_, '_>| walk.next_region(&|active| active),
-                prepare: |region: gatk_engine::assembly_region_iterator::TraversedRegion| {
+                prepare: |mut region: gatk_engine::assembly_region_iterator::TraversedRegion| {
+                    region.fill(&header).expect("the reads fit");
                     let span = region.region.span().clone();
                     assert!(!(span.start..=span.end).contains(&panic_at), "a region's");
                     // Uneven work.
@@ -435,6 +472,18 @@ mod tests {
             assert_eq!(outcome, Err(WalkerError::Reads("refused".to_string())));
             assert_eq!(log, whole[..20]);
         }
+    }
+
+    /// Streams longer than what is held, left before their end or empty, and asked for again.
+    #[test]
+    fn what_is_read_ahead_is_what_is_read() {
+        let read = |from: &u32| -> Box<dyn Iterator<Item = u32>> { Box::new(*from..5_000) };
+        let asked = [(0, 5_000), (10, 3), (4_999, 9), (5_000, 1), (0, 4_000)];
+        let ahead = read_ahead(read, |stream| {
+            asked.map(|(from, most)| stream(&from).take(most).collect::<Vec<_>>())
+        });
+        let here = asked.map(|(from, most)| read(&from).take(most).collect::<Vec<_>>());
+        assert_eq!(ahead, here);
     }
 
     #[test]

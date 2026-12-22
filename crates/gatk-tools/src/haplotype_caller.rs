@@ -21,7 +21,9 @@
 //! command line.
 
 use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
-use gatk_engine::assembly_region_iterator::{group_intervals_by_contig, AssemblyRegionArgs};
+use gatk_engine::assembly_region_iterator::{
+    group_intervals_by_contig, AssemblyRegionArgs, TraversedRegion,
+};
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArguments};
 use gatk_engine::assembly_region_walker::{
     make_read_shards, needs_downsampler, Downsampler, RegionWalk, WalkerError, WalkerReads, Window,
@@ -756,21 +758,27 @@ fn call_variants_into(
                     Ok(walk.take_back(walked, &mut |_, answer| answer)?)
                 },
                 next: |walk: &mut RegionWalk<'_, '_>| {
-                    let mut region = match walk.next_region(&needs_reads)? {
-                        Ok(traversed) => traversed.region,
+                    let mut traversed = match walk.next_region(&needs_reads)? {
+                        Ok(traversed) => traversed,
                         Err(error) => return Some(Err(HaplotypeCallerError::from(error))),
                     };
+                    // A thread fills it, unless its reads are looked at here.
+                    if detection.use_pileup_detection
+                        || region_out.is_some()
+                        || arguments.sample_name.is_some()
+                    {
+                        if let Err(error) = traversed.fill(header) {
+                            return Some(Err(WalkerError::from(error).into()));
+                        }
+                    }
+                    let region = &mut traversed.region;
                     let span = region.span().clone();
                     let mut region_loci = None;
                     if detection.use_pileup_detection {
                         let (mut loci, mut seen) = (loci.borrow_mut(), seen.borrow_mut());
-                        crate::pileup_based_alleles::tag_mismatch_percentage(
-                            &mut region,
-                            &seen,
-                            bases,
-                        );
+                        crate::pileup_based_alleles::tag_mismatch_percentage(region, &seen, bases);
                         region_loci = (!genotyping.ramped_engine).then(|| {
-                            crate::pileup_based_alleles::region_loci(&loci, &region).to_vec()
+                            crate::pileup_based_alleles::region_loci(&loci, region).to_vec()
                         });
                         // The next region starts after this one, its reads up to a padding before.
                         let done = loci.partition_point(|locus| locus.position <= span.end);
@@ -780,7 +788,7 @@ fn call_variants_into(
                         }
                     }
                     // Written when the region's turn comes.
-                    let rows = region_out.map(|_| crate::hc_region::assembly_region_rows(&region));
+                    let rows = region_out.map(|_| crate::hc_region::assembly_region_rows(region));
                     // `removeReadsFromAllSamplesExcept`.
                     if let Some(name) = &arguments.sample_name {
                         region.retain_reads(|read| {
@@ -801,10 +809,10 @@ fn call_variants_into(
                         (interval, first) = (interval + 1, true);
                     }
                     let records = resources.of(&span);
-                    Some(Ok((region, region_loci, local, records, (rows, first))))
+                    Some(Ok((traversed, region_loci, local, records, (rows, first))))
                 },
-                prepare: |(region, region_loci, local, records, rows): (
-                    _,
+                prepare: |(mut traversed, region_loci, local, records, rows): (
+                    TraversedRegion,
                     Option<Vec<_>>,
                     _,
                     _,
@@ -814,7 +822,10 @@ fn call_variants_into(
                         pileup: region_loci.as_deref().map(|loci| (detection, loci)),
                         ..for_ploidy(local)
                     };
-                    let prepared = prepare_region(region, &context).and_then(|prepared| {
+                    let filled = traversed.fill(header).map_err(WalkerError::from);
+                    let prepared = filled.map_err(HaplotypeCallerError::from).and_then(|()| {
+                        let prepared =
+                            prepare_region(traversed.region, &context).map_err(region_failure)?;
                         if !ahead {
                             return Ok(Ahead::InTurn(prepared));
                         }
@@ -823,11 +834,12 @@ fn call_variants_into(
                             None => &apart,
                         };
                         genotype_ahead(prepared, &context, engine, annotator, &records)
+                            .map_err(region_failure)
                     });
                     (prepared, local, records, rows)
                 },
                 finish: |(prepared, local, records, (rows, first)): (
-                    Result<_, _>,
+                    Result<_, HaplotypeCallerError>,
                     _,
                     _,
                     (Option<String>, bool),
@@ -847,25 +859,23 @@ fn call_variants_into(
                             .expect("an engine per custom ploidy"),
                         None => &mut engine,
                     };
-                    let region_calls = prepared
-                        .and_then(|prepared| match prepared {
-                            Ahead::Called(calls, next) => {
-                                local_engine.follow(next);
-                                Ok(calls)
-                            }
-                            Ahead::InTurn(prepared) => genotype_region(
-                                prepared,
-                                &for_ploidy(local),
-                                local_engine,
-                                Some(CallAnnotator {
-                                    engine: annotator,
-                                    resources: &records,
-                                    random,
-                                }),
-                            ),
-                        })
-                        .map_err(region_failure)?;
-                    calls(region_calls);
+                    calls(match prepared? {
+                        Ahead::Called(calls, next) => {
+                            local_engine.follow(next);
+                            calls
+                        }
+                        Ahead::InTurn(prepared) => genotype_region(
+                            prepared,
+                            &for_ploidy(local),
+                            local_engine,
+                            Some(CallAnnotator {
+                                engine: annotator,
+                                resources: &records,
+                                random,
+                            }),
+                        )
+                        .map_err(region_failure)?,
+                    });
                     Ok(())
                 },
             },

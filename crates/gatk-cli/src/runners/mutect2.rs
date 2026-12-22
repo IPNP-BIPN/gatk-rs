@@ -442,31 +442,25 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
     // reference over a genome (3 GB), and two, not one, because the clipper runs on the reads a
     // window ahead of the regions, so at a contig boundary the two ask for adjacent contigs.
     // A contig asked for again after eviction is read again: the same bases, so the same bytes.
-    let reference = std::cell::RefCell::new(reference);
-    let bases_of: std::cell::RefCell<Vec<(String, std::rc::Rc<Vec<u8>>)>> = Default::default();
-    let shared_bases = |contig: &str| -> Result<std::rc::Rc<Vec<u8>>, String> {
-        {
-            let mut kept = bases_of.borrow_mut();
-            if let Some(at) = kept.iter().position(|(name, _)| name == contig) {
-                let hit = kept.remove(at);
-                let bases = hit.1.clone();
-                kept.insert(0, hit);
-                return Ok(bases);
-            }
+    let kept_bases: Vec<(String, std::sync::Arc<Vec<u8>>)> = Vec::new();
+    let reference = std::sync::Mutex::new((reference, kept_bases));
+    let shared_bases = |contig: &str| -> Result<std::sync::Arc<Vec<u8>>, String> {
+        let (reference, kept) = &mut *reference.lock().expect("no reader panics");
+        if let Some(at) = kept.iter().position(|(name, _)| name == contig) {
+            kept[..=at].rotate_right(1);
+            return Ok(kept[0].1.clone());
         }
-        let mut reference = reference.borrow_mut();
         let length = reference
             .sequences()
             .iter()
             .find(|(name, _)| name == contig)
             .map(|(_, length)| *length as i32)
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
-        let bases = std::rc::Rc::new(
+        let bases = std::sync::Arc::new(
             reference
                 .query(contig, 1, length)
                 .map_err(|error| format!("{error:?}"))?,
         );
-        let mut kept = bases_of.borrow_mut();
         kept.insert(0, (contig.to_string(), bases.clone()));
         kept.truncate(2);
         Ok(bases)
@@ -503,19 +497,6 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
     // walked again whole (`mutect2::call_variants`).
     let refused = std::cell::RefCell::new(None);
     let (reads, queried) = super::assembly_region_reads(&source, &prepare)?;
-    let walker_reads = if queried {
-        let mut walker_reads = super::queried_reads(
-            &source,
-            &header,
-            &prepare,
-            &refused,
-            Some(gatk_engine::assembly_region_walker::WINDOW),
-        );
-        walker_reads.strict_order = clip_itr;
-        walker_reads
-    } else {
-        gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
-    };
 
     let region = AssemblyRegionArgs {
         min_assembly_region_size: number_or(parser, "min-assembly-region-size", 50),
@@ -902,23 +883,31 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         held: Vec::new(),
         stopped: None,
     };
-    let called = gatk_tools::in_order::write_behind(
-        |region| calls.take(region),
-        |emit| {
-            m2::call_variants(
-                &walker_reads,
-                &header,
-                &traversal,
-                &arguments,
-                &resources,
-                &annotator,
-                &mut contig_bases,
-                &mut random,
-                assembly_variants.as_ref().map(|(_, queue)| queue),
-                emit,
-            )
-        },
-    );
+    use gatk_engine::assembly_region_walker::WalkerReads;
+    let mut call = |reads: &WalkerReads<'_>| {
+        gatk_tools::in_order::write_behind(
+            |region| calls.take(region),
+            |emit| {
+                m2::call_variants(
+                    reads,
+                    &header,
+                    &traversal,
+                    &arguments,
+                    &resources,
+                    &annotator,
+                    &mut contig_bases,
+                    &mut random,
+                    assembly_variants.as_ref().map(|(_, queue)| queue),
+                    emit,
+                )
+            },
+        )
+    };
+    let called = if queried {
+        super::walk_queried(&source, &header, &prepare, &refused, clip_itr, call)
+    } else {
+        call(&WalkerReads::held(&reads, &header))
+    };
     // `--debug-assembly-variants-out`: an empty header, the queue, indexed on the fly.
     if let Some((path, queue)) = &assembly_variants {
         let empty = htsjdk_vcf::header::VcfHeader {

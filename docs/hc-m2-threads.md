@@ -10,15 +10,16 @@ with those around it, and what keeps it in the reference's order. The loop is
 
 | Step | Where | What |
 | --- | --- | --- |
-| Read and downsample | calling thread, in order | the reads of a window of loci, and each draw of the downsampler |
+| Read | a thread of its own, in order | inflating, decoding, the transformers and filters |
+| Downsample | calling thread, in order | the reads of a window of loci, and each draw of the downsampler |
 | Walk a window | any thread | pileups, `isActive` at each locus |
 | Take a window back | calling thread, in order | activity profile, where the regions are cut, the reads of each |
-| Call a region | any thread | trimming, assembly, Smith-Waterman, PairHMM, genotyping, annotation, reference model |
+| Call a region | any thread | copying its reads, trimming, assembly, Smith-Waterman, PairHMM, genotyping, annotation, reference model |
 | Finish a region | calling thread, in order | the genotyping engine's list of deletions, a region called again, what is written |
 | Write | a thread of its own, in order | GVCF blocks, VCF text, compression |
 
-At most `threads + 1` windows and `2 * threads` regions are out at once, which is what bounds the
-memory.
+At most `threads + 1` windows, `2 * threads` regions and some 2,500 reads not yet downsampled are out
+at once, which is what bounds the memory.
 
 ## What reaches past a region
 

@@ -280,7 +280,7 @@ pub fn flag(parser: &Parser, long_name: &str) -> bool {
 }
 
 /// The conjunction a command line's read filters make, over records the walker hands it.
-pub type Filter<'a> = Box<dyn Fn(&BamRecord) -> bool + 'a>;
+pub type Filter<'a> = Box<dyn Fn(&BamRecord) -> bool + Sync + 'a>;
 
 /// The read filter a command line asks for, which is a conjunction and not a choice.
 ///
@@ -461,7 +461,7 @@ pub(crate) fn pedigree_arguments(
 }
 
 /// An `AssemblyRegionWalker`'s transformers and filters over one read: the read they keep, if any.
-type PrepareRead<'a> = dyn Fn(BamRecord) -> Result<Option<BamRecord>, Thrown> + 'a;
+type PrepareRead<'a> = dyn Fn(BamRecord) -> Result<Option<BamRecord>, Thrown> + Sync + 'a;
 
 /// Every read of the file through `prepare`, as a walker that read the file whole and then
 /// transformed it refuses: a read the file cannot decode first, wherever it is, then the first read
@@ -512,44 +512,59 @@ fn assembly_region_reads(
     Ok((prepare_reads(source, prepare)?, false))
 }
 
-/// [`assembly_region_reads`]' query: a shard's reads straight from the file, through `prepare`,
-/// walked `window` loci at a time. A read `prepare` refuses ends the shard's stream, and the
-/// refusal itself, with its class, is left in `refused` for the runner to report.
-fn queried_reads<'a>(
-    source: &'a ReadsDataSource,
-    header: &'a SamHeader,
-    prepare: &'a PrepareRead<'a>,
-    refused: &'a std::cell::RefCell<Option<Thrown>>,
-    window: Option<i32>,
-) -> gatk_engine::assembly_region_walker::WalkerReads<'a> {
-    use gatk_engine::assembly_region_walker::{overlaps_shard, ReadStream, WalkerReads};
-    WalkerReads {
-        query: Box::new(move |shard| -> ReadStream<'a> {
-            let records = match source.query_iter(&shard.padded_intervals) {
-                Ok(records) => records,
-                Err(error) => return Box::new(std::iter::once(Err(format!("{error:?}")))),
-            };
-            let shard = shard.clone();
-            Box::new(
-                records
-                    .map(move |read| {
-                        let read = read.map_err(|error| format!("{error:?}"))?;
-                        prepare(read).map_err(|thrown| {
-                            let message = thrown.message.clone().unwrap_or_default();
-                            refused.borrow_mut().get_or_insert(thrown);
-                            message
-                        })
+/// `walk` over [`assembly_region_reads`]' query: a shard's reads straight from the file, through
+/// `prepare`, read ahead of the walk and walked a window at a time, their order checked under
+/// `strict_order`. A read `prepare` refuses ends the shard's stream, and the refusal itself, with its
+/// class, is left in `refused` for the runner to report.
+fn walk_queried<O>(
+    source: &ReadsDataSource,
+    header: &SamHeader,
+    prepare: &PrepareRead<'_>,
+    refused: &std::cell::RefCell<Option<Thrown>>,
+    strict_order: bool,
+    walk: impl FnOnce(&gatk_engine::assembly_region_walker::WalkerReads<'_>) -> O,
+) -> O {
+    use gatk_engine::assembly_region_iterator::ReadShard;
+    use gatk_engine::assembly_region_walker::{overlaps_shard, WalkerReads, WINDOW};
+    /// A read, or what the walk says it stopped at and `prepare`'s own refusal.
+    type Read = Result<BamRecord, (String, Option<Thrown>)>;
+    let read = |shard: &ReadShard| -> Box<dyn Iterator<Item = Read> + '_> {
+        let records = match source.query_iter(&shard.padded_intervals) {
+            Ok(records) => records,
+            Err(error) => return Box::new(std::iter::once(Err((format!("{error:?}"), None)))),
+        };
+        let shard = shard.clone();
+        Box::new(
+            records
+                .map(move |read| {
+                    let read = read.map_err(|error| (format!("{error:?}"), None))?;
+                    prepare(read).map_err(|thrown| {
+                        (thrown.message.clone().unwrap_or_default(), Some(thrown))
                     })
-                    .filter_map(Result::transpose)
-                    .filter(move |read| {
-                        read.as_ref()
-                            .map_or(true, |read| overlaps_shard(read, &shard, header))
-                    }),
-            )
-        }),
-        window,
-        strict_order: false,
-    }
+                })
+                .filter_map(Result::transpose)
+                .filter(move |read| {
+                    read.as_ref()
+                        .map_or(true, |read| overlaps_shard(read, &shard, header))
+                }),
+        )
+    };
+    gatk_tools::in_order::read_ahead(read, |query| {
+        walk(&WalkerReads {
+            query: Box::new(move |shard| {
+                Box::new(query(shard).map(move |read| {
+                    read.map_err(|(message, thrown)| {
+                        if let Some(thrown) = thrown {
+                            refused.borrow_mut().get_or_insert(thrown);
+                        }
+                        message
+                    })
+                }))
+            }),
+            window: Some(WINDOW),
+            strict_order,
+        })
+    })
 }
 
 /// `SampleDB.createSampleDBFromPedigree(file)`: the PED read with STRICT validation and no data

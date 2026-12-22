@@ -39,7 +39,9 @@ use gatk_engine::assembly_based_caller_utils::{
     clean_overlapping_read_pairs_with_indels, finalize_region, FinalizeArguments,
 };
 use gatk_engine::assembly_region::AssemblyRegion;
-use gatk_engine::assembly_region_iterator::{group_intervals_by_contig, AssemblyRegionArgs};
+use gatk_engine::assembly_region_iterator::{
+    group_intervals_by_contig, AssemblyRegionArgs, TraversedRegion,
+};
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArguments};
 use gatk_engine::assembly_region_walker::{
     make_read_shards, Downsampler, RegionWalk, WalkerError, WalkerReads, Window, WINDOW,
@@ -221,7 +223,7 @@ fn samples_of(header: &SamHeader) -> Vec<String> {
 }
 
 /// Hands out a contig's bases; shared, so a request does not copy the contig.
-pub type ContigBases<'a> = dyn FnMut(&str) -> Result<std::rc::Rc<Vec<u8>>, String> + 'a;
+pub type ContigBases<'a> = dyn FnMut(&str) -> Result<std::sync::Arc<Vec<u8>>, String> + 'a;
 
 /// The run: `reads` already filtered and in coordinate order.
 #[allow(clippy::too_many_arguments)]
@@ -515,20 +517,25 @@ fn call_variants_with(
                         error.map_or(Ok(()), |error| Err(Stopped::Failed(error)))
                     },
                     next: |walk: &mut RegionWalk<'_, '_>| {
-                        let mut region = match walk.next_region(&needs_reads)? {
-                            Ok(traversed) => traversed.region,
+                        let mut traversed = match walk.next_region(&needs_reads)? {
+                            Ok(traversed) => traversed,
                             Err(error) => return Some(Err(Stopped::from(error))),
                         };
+                        // A thread fills it, unless its reads are looked at here.
+                        if detection.use_pileup_detection || region_out.is_some() {
+                            if let Err(error) = traversed.fill(header) {
+                                return Some(Err(WalkerError::from(error).into()));
+                            }
+                        }
+                        let region = &mut traversed.region;
                         let mut region_loci = Vec::new();
                         if detection.use_pileup_detection {
                             let (mut loci, mut seen) = (loci.borrow_mut(), seen.borrow_mut());
                             crate::pileup_based_alleles::tag_mismatch_percentage(
-                                &mut region,
-                                &seen,
-                                bases,
+                                region, &seen, bases,
                             );
                             region_loci =
-                                crate::pileup_based_alleles::region_loci(&loci, &region).to_vec();
+                                crate::pileup_based_alleles::region_loci(&loci, region).to_vec();
                             // The next region starts after this one, its reads up to a padding
                             // before.
                             let end = region.span().end;
@@ -540,16 +547,22 @@ fn call_variants_with(
                         }
                         // Written when the region's turn comes.
                         let rows =
-                            region_out.map(|_| crate::hc_region::assembly_region_rows(&region));
+                            region_out.map(|_| crate::hc_region::assembly_region_rows(region));
                         handed_out += 1;
                         let records = match resources.of(region.span()) {
                             Ok(records) => records,
                             Err(error) => return Some(Err(Stopped::Failed(error))),
                         };
-                        Some(Ok((region, region_loci, handed_out <= done, records, rows)))
+                        Some(Ok((
+                            traversed,
+                            region_loci,
+                            handed_out <= done,
+                            records,
+                            rows,
+                        )))
                     },
-                    prepare: |(region, region_loci, replayed, records, rows): (
-                        _,
+                    prepare: |(mut traversed, region_loci, replayed, records, rows): (
+                        TraversedRegion,
                         Vec<_>,
                         bool,
                         _,
@@ -559,7 +572,10 @@ fn call_variants_with(
                             pileup_loci: &region_loci,
                             ..if replayed { again } else { context }
                         };
-                        let mut prepared = prepare_region(region, &context);
+                        let filled = traversed.fill(header).map_err(WalkerError::from);
+                        let mut prepared = filled
+                            .map_err(|error| failure(error.class(), error.message()))
+                            .and_then(|()| prepare_region(traversed.region, &context));
                         if ahead {
                             let mut none = JavaRandom::new(0);
                             prepared = prepared

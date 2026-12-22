@@ -1500,8 +1500,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     };
 
     // The contig asked for last is kept: a Spark run asks for it again at every shard.
-    let mut last_contig: Option<(String, std::rc::Rc<Vec<u8>>)> = None;
-    let mut contig_bases = |contig: &str| -> Result<std::rc::Rc<Vec<u8>>, String> {
+    let mut last_contig: Option<(String, std::sync::Arc<Vec<u8>>)> = None;
+    let mut contig_bases = |contig: &str| -> Result<std::sync::Arc<Vec<u8>>, String> {
         if let Some((_, bases)) = last_contig.as_ref().filter(|(name, _)| name == contig) {
             return Ok(bases.clone());
         }
@@ -1511,7 +1511,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             .find(|(name, _)| name == contig)
             .map(|(_, length)| *length as i32)
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
-        let bases = std::rc::Rc::new(
+        let bases = std::sync::Arc::new(
             reference
                 .query(contig, 1, length)
                 .map_err(|error| format!("{error:?}"))?,
@@ -1704,15 +1704,25 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let called = if spark && !flag(parser, "strict") {
         // Sorted, as anything with an index is: each shard's reads are what is left of the last
         // shard's and what starts before this one's end.
-        let stream: gatk_engine::assembly_region_walker::ReadStream<'_> = if queried {
-            Box::new(
-                source
-                    .query_iter(&traversal)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?
-                    .map(|read| read.map_err(|error| format!("{error:?}"))),
-            )
-        } else {
-            Box::new(std::iter::empty())
+        type Read = Result<htsjdk_bam::record::BamRecord, Thrown>;
+        let prepare = &prepare;
+        let read = |_: &()| -> Box<dyn Iterator<Item = Read> + '_> {
+            if !queried {
+                return Box::new(std::iter::empty());
+            }
+            match source.query_iter(&traversal) {
+                Ok(reads) => {
+                    let reads = reads.map(move |read| match read {
+                        Ok(read) => prepare(read),
+                        Err(error) => Err(Thrown::user(format!("{error:?}"))),
+                    });
+                    Box::new(reads.filter_map(Result::transpose))
+                }
+                Err(error) => {
+                    let refused = Thrown::user(format!("{error:?}"));
+                    Box::new(std::iter::once(Err(refused)))
+                }
+            }
         };
         let shards: Vec<gatk_engine::interval::SimpleInterval> = (traversal.iter())
             .flat_map(|interval| {
@@ -1725,70 +1735,96 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                     })
             })
             .collect();
-        let held: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
-        let ahead = std::cell::RefCell::new((stream.peekable(), held));
-        let stopped = std::cell::RefCell::new(None);
-        // The shards come in order, each once.
-        let reads_of = |shard: &gatk_engine::interval::SimpleInterval| -> Result<Vec<_>, Thrown> {
-            let (contig_index, contig_length) = (header.sequences.iter())
-                .position(|sequence| sequence.name == shard.contig)
-                .map_or((-1, shard.end), |index| {
-                    (index as i32, header.sequences[index].length)
-                });
-            let padded_start = (shard.start - shard_padding).max(1);
-            let padded_end = (shard.end + shard_padding).min(contig_length);
-            let in_shard = |read: &htsjdk_bam::record::BamRecord| {
-                read.reference_index == contig_index
-                    && read.alignment_start <= padded_end
-                    && read.alignment_end() >= padded_start
+        gatk_tools::in_order::read_ahead(read, |stream| {
+            let held: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
+            let ahead = std::cell::RefCell::new((stream(&()).peekable(), held));
+            let stopped = std::cell::RefCell::new(None);
+            // The shards come in order, each once.
+            let reads_of =
+                |shard: &gatk_engine::interval::SimpleInterval| -> Result<Vec<_>, Thrown> {
+                    let (contig_index, contig_length) = (header.sequences.iter())
+                        .position(|sequence| sequence.name == shard.contig)
+                        .map_or((-1, shard.end), |index| {
+                            (index as i32, header.sequences[index].length)
+                        });
+                    let padded_start = (shard.start - shard_padding).max(1);
+                    let padded_end = (shard.end + shard_padding).min(contig_length);
+                    let in_shard = |read: &htsjdk_bam::record::BamRecord| {
+                        read.reference_index == contig_index
+                            && read.alignment_start <= padded_end
+                            && read.alignment_end() >= padded_start
+                    };
+                    if !queried {
+                        let reads = reads.iter().filter(|read| in_shard(read));
+                        return Ok(reads.cloned().collect());
+                    }
+                    let (stream, held) = &mut *ahead.borrow_mut();
+                    held.retain(in_shard);
+                    while let Some(read) = stream.next_if(|read| {
+                        !read.as_ref().is_ok_and(|read| {
+                            (read.reference_index, read.alignment_start)
+                                > (contig_index, padded_end)
+                        })
+                    }) {
+                        held.extend(Some(read?).filter(in_shard));
+                    }
+                    Ok(held.clone())
+                };
+            let shard_reads = gatk_engine::assembly_region_walker::WalkerReads {
+                query: Box::new(|shard| match reads_of(&shard.intervals[0]) {
+                    Ok(reads) => {
+                        let (shard, header) = (shard.clone(), &header);
+                        let overlaps = gatk_engine::assembly_region_walker::overlaps_shard;
+                        Box::new(
+                            (reads.into_iter())
+                                .filter(move |read| overlaps(read, &shard, header))
+                                .map(Ok),
+                        )
+                    }
+                    Err(thrown) => {
+                        stopped.borrow_mut().get_or_insert(thrown);
+                        Box::new(std::iter::once(Err(String::new())))
+                    }
+                }),
+                window: None,
+                strict_order: false,
             };
-            if !queried {
-                let reads = reads.iter().filter(|read| in_shard(read));
-                return Ok(reads.cloned().collect());
-            }
-            let (stream, held) = &mut *ahead.borrow_mut();
-            held.retain(in_shard);
-            while let Some(read) = stream.next_if(|read| {
-                !read.as_ref().is_ok_and(|read| {
-                    (read.reference_index, read.alignment_start) > (contig_index, padded_end)
-                })
-            }) {
-                let read = read.map_err(Thrown::user)?;
-                held.extend(prepare(read)?.filter(in_shard));
-            }
-            Ok(held.clone())
-        };
-        let shard_reads = gatk_engine::assembly_region_walker::WalkerReads {
-            query: Box::new(|shard| match reads_of(&shard.intervals[0]) {
-                Ok(reads) => {
-                    let (shard, header) = (shard.clone(), &header);
-                    let overlaps = gatk_engine::assembly_region_walker::overlaps_shard;
-                    Box::new(
-                        (reads.into_iter())
-                            .filter(move |read| overlaps(read, &shard, header))
-                            .map(Ok),
-                    )
-                }
-                Err(thrown) => {
-                    stopped.borrow_mut().get_or_insert(thrown);
-                    Box::new(std::iter::once(Err(String::new())))
-                }
-            }),
-            window: None,
-            strict_order: false,
-        };
-        // A file beside the calls is each shard's own, as are the loci and the reads pileup
-        // detection gathers.
-        let apart = arguments.leaves_files() || arguments.pileup_detection.use_pileup_detection;
-        let at_once = if apart { 1 } else { shards.len().max(1) };
-        let outcome = gatk_tools::in_order::write_behind(
-            |calls| streamed.take(calls),
-            |emit| {
-                shards.chunks(at_once).try_for_each(|shards| {
+            // A file beside the calls is each shard's own, as are the loci and the reads pileup
+            // detection gathers.
+            let apart = arguments.leaves_files() || arguments.pileup_detection.use_pileup_detection;
+            let at_once = if apart { 1 } else { shards.len().max(1) };
+            let outcome = gatk_tools::in_order::write_behind(
+                |calls| streamed.take(calls),
+                |emit| {
+                    shards.chunks(at_once).try_for_each(|shards| {
+                        hc::call_variants_to(
+                            &shard_reads,
+                            &header,
+                            shards,
+                            &arguments,
+                            &annotator,
+                            &resources,
+                            &mut contig_bases,
+                            &mut random,
+                            assembly_variants.as_ref().map(|(_, queue)| queue),
+                            emit,
+                        )
+                    })
+                },
+            );
+            drop(shard_reads);
+            stopped.into_inner().map_or(Ok(outcome), Err)
+        })?
+    } else {
+        use gatk_engine::assembly_region_walker::WalkerReads;
+        let mut call = |reads: &WalkerReads<'_>| {
+            gatk_tools::in_order::write_behind(
+                |calls| streamed.take(calls),
+                |emit| {
                     hc::call_variants_to(
-                        &shard_reads,
+                        reads,
                         &header,
-                        shards,
+                        &traversal,
                         &arguments,
                         &annotator,
                         &resources,
@@ -1797,43 +1833,14 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                         assembly_variants.as_ref().map(|(_, queue)| queue),
                         emit,
                     )
-                })
-            },
-        );
-        drop(shard_reads);
-        if let Some(thrown) = stopped.into_inner() {
-            return Err(thrown);
-        }
-        outcome
-    } else {
-        let walker_reads = if queried {
-            super::queried_reads(
-                &source,
-                &header,
-                &prepare,
-                &refused,
-                Some(gatk_engine::assembly_region_walker::WINDOW),
+                },
             )
-        } else {
-            gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
         };
-        gatk_tools::in_order::write_behind(
-            |calls| streamed.take(calls),
-            |emit| {
-                hc::call_variants_to(
-                    &walker_reads,
-                    &header,
-                    &traversal,
-                    &arguments,
-                    &annotator,
-                    &resources,
-                    &mut contig_bases,
-                    &mut random,
-                    assembly_variants.as_ref().map(|(_, queue)| queue),
-                    emit,
-                )
-            },
-        )
+        if queried {
+            super::walk_queried(&source, &header, &prepare, &refused, false, call)
+        } else {
+            call(&WalkerReads::held(&reads, &header))
+        }
     };
     drop(random);
     // A failure mid-traversal still writes what came before it, and the writer's own refusal of
