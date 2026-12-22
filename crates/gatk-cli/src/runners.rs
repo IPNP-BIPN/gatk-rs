@@ -7123,7 +7123,7 @@ impl<'a> LeftAligner<'a> {
         let pieces: Vec<(std::borrow::Cow<htsjdk_vcf::variant::VariantContext>, _)> = if somatic {
             let mut pieces = Vec::new();
             for split in split_somatic(original, self.header)? {
-                let engine = crate::variant_bridge::to_engine(&split).record.variant;
+                let engine = crate::variant_bridge::to_engine(&split).variant;
                 // `trimAlleles(builder.make(), false, true)` on each split record; the record
                 // that comes back whole was never rebuilt.
                 let trimmed = if split.alleles.len() == original.alleles.len() {
@@ -7143,14 +7143,14 @@ impl<'a> LeftAligner<'a> {
         } else if arguments.split_multiallelics {
             let mut pieces =
                 gatk_engine::variant_context_utils::split_variant_context_to_biallelics_keeping_counts(
-                    &bridged.record.variant,
+                    &bridged.variant,
                     false,
                     keep_original_counts,
                 )
                 .map_err(split_refusal)?;
             // A split's recomputed AF is a Double, which the writer formats: 0.25 is `0.250`. A
             // biallelic record comes back as it was, its AF the text the file carried.
-            let split = bridged.record.variant.alleles.len() > 2;
+            let split = bridged.variant.alleles.len() > 2;
             for (key, value) in pieces
                 .iter_mut()
                 .filter(|_| split)
@@ -7167,7 +7167,7 @@ impl<'a> LeftAligner<'a> {
         } else {
             vec![(
                 std::borrow::Cow::Borrowed(original),
-                bridged.record.variant.clone(),
+                bridged.variant.clone(),
             )]
         };
 
@@ -9439,8 +9439,8 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
         };
         // `calculateChromosomeCounts(builder, false)` on every record, whatever the priors do next.
         let mut bridged = crate::variant_bridge::to_engine(original);
-        gatk_tools::select_variants::calculate_chromosome_counts(&mut bridged.record.variant);
-        let mut vc = crate::variant_bridge::from_engine(original, &bridged.record);
+        gatk_tools::select_variants::calculate_chromosome_counts(&mut bridged.variant);
+        let mut vc = crate::variant_bridge::from_engine(original, &bridged);
         if skip_population_priors {
             write(vc)?;
             continue;
@@ -23154,14 +23154,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     };
     let file =
         htsjdk_vcf::reader::read_vcf(header_text).map_err(|failure| read_failure(failure.error))?;
-    let mut records =
-        crate::vcf_stream::Records::new(body, &file, header_lines).map(|record| match record {
-            Ok(record) => Ok(record),
-            Err(crate::vcf_stream::Failure::Record(error)) => {
-                Err(read_failure(htsjdk_vcf::reader::ReadError::Record(error)))
-            }
-            Err(crate::vcf_stream::Failure::Read(_)) => Err(not_block_compressed(&input)),
-        });
+    let records = crate::vcf_stream::Records::new(body, &file, header_lines);
 
     // `createSampleNameInclusionList(vcfHeaders)`, over the driving variants' own samples.
     let sample_arguments = gatk_tools::select_variants::SampleArguments {
@@ -23200,7 +23193,13 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         remove_fraction_genotypes: fraction(parser, "remove-fraction-genotypes", 0.0),
     };
     let filter_arguments = select_variants_filters(parser)?;
-    let tracks = select_variants_tracks(parser, &selection.samples)?;
+    let families = select_variants_families(parser, &selection.samples)?;
+    let track = |name: &str| {
+        let open = |path: String| VcfInput::open(&path, stream_intervals, read_track);
+        argument(parser, name).map(open).transpose()
+    };
+    let mut discordance = track("discordance")?;
+    let mut concordance = track("concordance")?;
     let mut random = gatk_engine::java_random::JavaRandom::gatk();
     let output_arguments = gatk_tools::select_variants::OutputArguments {
         set_filtered_genotypes_to_no_call: flag(parser, "set-filtered-gt-to-nocall"),
@@ -23271,16 +23270,50 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         || !output_arguments.genotype_annotations_to_drop.is_empty();
 
     let sample_names: std::sync::Arc<[String]> = file.header.samples.clone().into();
+    // Whether nothing at all reads one, a BCF being encoded from them: a record is then written as
+    // it was read, less what `--drop-info-annotation` names, and its genotypes are never parsed.
+    let to_bcf = crate::bcf::is_bcf(&output);
+    let copied = !touches_genotypes && families.is_none() && !to_bcf;
+    let calls = if copied { Calls::Copied } else { Calls::Read };
+    // Whether the genotype of a sample is looked at, once each has been parsed: a dropped one is
+    // only by the families, or to tell whether a BCF's record changed.
+    let reads_every_sample = selection.no_samples_specified || families.is_some() || to_bcf;
+    let reads_sample = |name: &str| reads_every_sample || selection.holds(name);
+    let compared = if selection.no_samples_specified {
+        Calls::Skipped
+    } else {
+        Calls::Read
+    };
+    let mut lookup = |input| FeatureLookup::new(input, &file.header, compared);
+    let mut tracks = SelectTracks {
+        fraction_to_keep: fraction(parser, "select-random-fraction", 1.0),
+        families,
+        invert_mendelian: flag(parser, "invert-mendelian-violation"),
+        mendelian_threshold: fraction(parser, "mendelian-violation-qual-threshold", 0.0),
+        discordance: discordance.as_mut().map(&mut lookup),
+        concordance: concordance.as_mut().map(&mut lookup),
+    };
     // Whether any expression reads a record: `passesJexlFilters` answers without one otherwise.
     let jexl = !(filter_arguments.select_expressions.is_empty()
         && filter_arguments.select_genotype_expressions.is_empty());
     let jexl_after_subset = jexl && !filter_arguments.apply_jexl_filters_first;
+    let expressions: Result<Vec<_>, _> = filter_arguments
+        .select_expressions
+        .iter()
+        .chain(&filter_arguments.select_genotype_expressions)
+        .map(|text| gatk_engine::jexl::create_expression(text))
+        .collect();
+    // One that does not compile is refused at the first record that evaluates it.
+    let reads = |name: &str| {
+        let read = |all: &Vec<gatk_engine::jexl::Expression>| all.iter().any(|one| one.reads(name));
+        expressions.as_ref().map_or(true, read)
+    };
+    let genotype_jexl = !filter_arguments.select_genotype_expressions.is_empty();
 
     // `--variant-output-filtering` wraps the writer here as it does on the other two tools that
     // write a VCF: the traversal reached the record and the writer decides whether it lands.
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    // A BCF is written from records, whose INFO is in the order of the maps the tool built them in.
-    let to_bcf = crate::bcf::is_bcf(&output);
+    // The second is what a BCF is written from: its INFO is in the order of the maps the tool built.
     type Written = (
         htsjdk_vcf::variant::VariantContext,
         Option<(
@@ -23299,7 +23332,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             return Ok(());
         }
         if sites_only {
-            vc.genotypes.clear();
+            vc.genotypes = Vec::new().into();
         }
         let Some(writer) = writer.as_mut() else {
             if let Some((mut rebuilt, read_by)) = rebuilt {
@@ -23316,132 +23349,161 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
 
     let mut pending: gatk_tools::select_variants::PendingWriter<Written> =
         gatk_tools::select_variants::PendingWriter::new();
-    let mut select = |original: &htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
-        // The genotype text the record was READ with, taken before anything decodes it: the first
-        // accessor drops it, and this port has to decode to decide what to keep.
-        let unparsed = original
-            .genotypes
-            .unparsed()
-            .filter(|_| !touches_genotypes)
-            .map(|text| text.to_string());
-        // `apply` drains BEFORE it looks at the record, which is what lets a record trimmed onto a
-        // later start be written first.
-        for (_, vc) in pending.drain_before(&original.contig, original.start as i32) {
-            emit(vc)?;
-        }
-
-        let bridged = crate::variant_bridge::to_engine_for(original, jexl);
-        if !gatk_tools::select_variants::passes_variant_filter(
-            &bridged.record,
-            &bridged.filter_record,
-            &filter_arguments,
-        ) {
-            return Ok(());
-        }
-        if !tracks.keeps(
-            &bridged.record,
-            &selection,
-            filter_arguments.exclude_filtered,
-            &mut random,
-        ) {
-            return Ok(());
-        }
-        if !gatk_tools::select_variants::keeps_after_tracks(
-            &bridged.record,
-            &bridged.filter_record,
-            &filter_arguments,
-            &selection,
-        )
-        .map_err(select_error)?
-        {
-            return Ok(());
-        }
-
-        // Only a BCF asks whether the subset changed the record, so only a BCF keeps the one read.
-        let read = to_bcf.then(|| bridged.record.clone());
-        let subset =
-            gatk_tools::select_variants::into_subset(bridged.record, &selection, &subset_arguments)
-                .map_err(|error| Thrown {
-                    failure: Failure::User,
-                    exception: "org.broadinstitute.hellbender.exceptions.GATKException",
-                    message: Some(error.message()),
-                })?;
-        // The second round of JEXL sees the record the subset produced, not the one that was read.
-        // With no expression to evaluate nothing reads it, so it is not built.
-        let after = jexl_after_subset.then(|| {
-            crate::variant_bridge::to_engine(&crate::variant_bridge::from_engine(original, &subset))
-        });
-        if !gatk_tools::select_variants::keeps_after_subset(
-            &subset,
-            after
-                .as_ref()
-                .map_or(&bridged.filter_record, |after| &after.filter_record),
-            &filter_arguments,
-        )
-        .map_err(select_error)?
-        {
-            return Ok(());
-        }
-
-        let subset_happened = read.is_some_and(|read| read != subset);
-        let mut record = subset;
-        let mut no_called = false;
-        if output_arguments.set_filtered_genotypes_to_no_call {
-            let before = to_bcf.then(|| record.clone());
-            gatk_tools::select_variants::set_filtered_genotypes_to_no_call(&mut record);
-            no_called = before.is_some_and(|before| before != record);
-        }
-        gatk_tools::select_variants::drop_annotations(&mut record, &output_arguments);
-        // The file's own record is built HERE and carried through the queue: the queue reorders,
-        // and nothing downstream could pair a reordered record with the one it was decoded from.
-        let mut vc = crate::variant_bridge::from_engine(original, &record);
-        // And its genotypes come back from the FILE when nothing on this command line reads one.
-        // htsjdk writes an untouched context from the text it was read with, so a whole-cohort run
-        // keeps the input's `GT:GQ:DP` where a subsetting run recomputes and sorts to `GT:DP:GQ`.
-        // The port decodes to decide, so it puts the text back rather than never taking it out.
-        if !touches_genotypes {
-            if let Some(text) = unparsed {
-                vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
-                    vc.genotypes.to_vec(),
-                    text,
-                    sample_names.clone(),
-                );
+    let mut select =
+        |reached: std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>| -> Result<(), Thrown> {
+            let original = &*reached;
+            // The genotype text the record was READ with, taken before anything decodes it: the first
+            // accessor drops it, and this port has to decode to decide what to keep.
+            let unparsed = original
+                .genotypes
+                .unparsed()
+                .filter(|_| !touches_genotypes)
+                .map(|text| text.to_string());
+            // `apply` drains BEFORE it looks at the record, which is what lets a record trimmed onto a
+            // later start be written first.
+            for (_, vc) in pending.drain_before(&original.contig, original.start as i32) {
+                emit(vc)?;
             }
-        }
-        // A record no builder touched is the one that was read; any builder copies its map.
-        let rebuilt = (to_bcf
-            && (subset_happened
-                || output_arguments.set_filtered_genotypes_to_no_call
-                || !output_arguments.info_annotations_to_drop.is_empty()
-                || !output_arguments.genotype_annotations_to_drop.is_empty()))
-        .then(|| {
-            let source = crate::bcf::source_of(&file.header, original);
-            let rebuilt = select_variants_rebuilt(
-                &header,
-                &source,
-                &vc,
-                subset_happened,
-                no_called,
-                &subset_arguments,
-                &output_arguments,
-            );
-            rebuilt.map(|rebuilt| (rebuilt, source.1))
-        })
-        .flatten();
-        pending.add(record, (vc, rebuilt));
-        Ok(())
-    };
 
+            let mut bridged = crate::variant_bridge::site_to_engine(original);
+            let mut filter_record =
+                crate::variant_bridge::filter_record(original, &bridged, &reads);
+            if genotype_jexl {
+                filter_record.genotype_fields = crate::variant_bridge::genotype_fields(original);
+            }
+            if !gatk_tools::select_variants::passes_variant_filter(
+                &bridged,
+                &filter_record,
+                &filter_arguments,
+            ) {
+                return Ok(());
+            }
+            if !copied {
+                crate::variant_bridge::add_genotypes(&mut bridged, original, &reads_sample);
+            }
+            if !tracks.keeps(
+                original,
+                &bridged,
+                &selection,
+                filter_arguments.exclude_filtered,
+                &mut random,
+            )? {
+                return Ok(());
+            }
+            if !gatk_tools::select_variants::keeps_after_tracks(
+                &bridged,
+                &filter_record,
+                &filter_arguments,
+                &selection,
+            )
+            .map_err(select_error)?
+            {
+                return Ok(());
+            }
+
+            // Only a BCF asks whether the subset changed the record, so only a BCF keeps the one read.
+            let read = to_bcf.then(|| bridged.clone());
+            let subset =
+                gatk_tools::select_variants::into_subset(bridged, &selection, &subset_arguments)
+                    .map_err(|error| Thrown {
+                        failure: Failure::User,
+                        exception: "org.broadinstitute.hellbender.exceptions.GATKException",
+                        message: Some(error.message()),
+                    })?;
+            // The second round of JEXL sees the record the subset produced, not the one that was read.
+            // With no expression to evaluate nothing reads it, so it is not built; one copied through is
+            // the record that was read.
+            if jexl_after_subset && !copied {
+                filter_record = crate::variant_bridge::filter_record(original, &subset, &reads);
+                if genotype_jexl {
+                    let subset = crate::variant_bridge::from_engine(original, &subset);
+                    filter_record.genotype_fields = crate::variant_bridge::genotype_fields(&subset);
+                }
+            }
+            if !gatk_tools::select_variants::keeps_after_subset(
+                &subset,
+                &filter_record,
+                &filter_arguments,
+            )
+            .map_err(select_error)?
+            {
+                return Ok(());
+            }
+
+            if copied {
+                let mut vc = reached.into_owned();
+                let dropped = &output_arguments.info_annotations_to_drop;
+                vc.attributes.retain(|(key, _)| !dropped.contains(key));
+                pending.add(subset, (vc, None));
+                return Ok(());
+            }
+
+            let subset_happened = read.is_some_and(|read| read != subset);
+            let mut record = subset;
+            let mut no_called = false;
+            if output_arguments.set_filtered_genotypes_to_no_call {
+                let before = to_bcf.then(|| record.clone());
+                gatk_tools::select_variants::set_filtered_genotypes_to_no_call(&mut record);
+                no_called = before.is_some_and(|before| before != record);
+            }
+            gatk_tools::select_variants::drop_annotations(&mut record, &output_arguments);
+            // The file's own record is built HERE and carried through the queue: the queue reorders,
+            // and nothing downstream could pair a reordered record with the one it was decoded from.
+            let mut vc = crate::variant_bridge::from_engine(original, &record);
+            // And its genotypes come back from the FILE when nothing on this command line reads one.
+            // htsjdk writes an untouched context from the text it was read with, so a whole-cohort run
+            // keeps the input's `GT:GQ:DP` where a subsetting run recomputes and sorts to `GT:DP:GQ`.
+            // The port decodes to decide, so it puts the text back rather than never taking it out.
+            if !touches_genotypes {
+                if let Some(text) = unparsed {
+                    vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
+                        vc.genotypes.to_vec(),
+                        text,
+                        sample_names.clone(),
+                    );
+                }
+            }
+            // A record no builder touched is the one that was read; any builder copies its map.
+            let rebuilt = (to_bcf
+                && (subset_happened
+                    || output_arguments.set_filtered_genotypes_to_no_call
+                    || !output_arguments.info_annotations_to_drop.is_empty()
+                    || !output_arguments.genotype_annotations_to_drop.is_empty()))
+            .then(|| {
+                let source = crate::bcf::source_of(&file.header, original);
+                let rebuilt = select_variants_rebuilt(
+                    &header,
+                    &source,
+                    &vc,
+                    subset_happened,
+                    no_called,
+                    &subset_arguments,
+                    &output_arguments,
+                );
+                rebuilt.map(|rebuilt| (rebuilt, source.1))
+            })
+            .flatten();
+            pending.add(record, (vc, rebuilt));
+            Ok(())
+        };
+
+    let mut records = calls.of(records, &file).map(|record| match record {
+        Ok(record) => Ok(record),
+        Err(crate::vcf_stream::Failure::Record(error)) => {
+            Err(read_failure(htsjdk_vcf::reader::ReadError::Record(error)))
+        }
+        Err(crate::vcf_stream::Failure::Read(_)) => Err(not_block_compressed(&input)),
+    });
     match gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()) {
         // The whole file in file order, which needs no record but the one being selected.
         None => {
             for record in records {
-                select(&record?)?;
+                select(std::borrow::Cow::Owned(record?))?;
             }
         }
         Some(_) if stream_intervals => {
-            for record in driven(&input, &file, intervals.as_deref(), Calls::Read)? {
-                select(&*record?)?;
+            for record in driven(&input, &file, intervals.as_deref(), calls)? {
+                select(record?)?;
             }
         }
         // A query per interval, which may reach a record more than once and out of file order.
@@ -23459,7 +23521,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
                 })
                 .collect();
             for located in gatk_engine::variant_source::traverse(&located, intervals.as_deref()) {
-                select(&all[located.index])?;
+                select(std::borrow::Cow::Borrowed(&all[located.index]))?;
             }
         }
     }
@@ -23747,114 +23809,95 @@ impl gatk_engine::variant_source::Located for LocatedRecord {
 
 /// The gates `applyFirstRoundOfFiltering` runs between `--exclude-filtered` and the allele
 /// restriction, in its order: the random fraction, the Mendelian violations, then the two tracks.
-struct SelectTracks {
+struct SelectTracks<'a> {
     fraction_to_keep: f64,
     /// The children judged, when `--mendelian-violation` is set.
     families: Option<Vec<gatk_tools::select_variants::Family>>,
     invert_mendelian: bool,
     mendelian_threshold: f64,
-    discordance: Option<Vec<gatk_tools::select_variants::Record>>,
-    concordance: Option<Vec<gatk_tools::select_variants::Record>>,
+    discordance: Option<FeatureLookup<'a>>,
+    concordance: Option<FeatureLookup<'a>>,
 }
 
-impl SelectTracks {
+impl SelectTracks<'_> {
     fn keeps(
-        &self,
+        &mut self,
+        original: &htsjdk_vcf::variant::VariantContext,
         record: &gatk_tools::select_variants::Record,
         selection: &gatk_tools::select_variants::SampleSelection,
         exclude_filtered: bool,
         random: &mut gatk_engine::java_random::JavaRandom,
-    ) -> bool {
+    ) -> Result<bool, Thrown> {
         use gatk_tools::select_variants as sv;
         if self.fraction_to_keep < 1.0 && random.next_double() >= self.fraction_to_keep {
-            return false;
+            return Ok(false);
         }
         // `invertLogic(countFamilyViolations(...) == 0, invert)` drops the record.
         if let Some(families) = &self.families {
             if sv::has_mendelian_violation(record, families, self.mendelian_threshold)
                 == self.invert_mendelian
             {
-                return false;
+                return Ok(false);
             }
         }
         // `featureContext.getValues(track)`: the track's records overlapping this one.
-        let overlapping = |track: &[sv::Record]| -> Vec<sv::Record> {
-            track
-                .iter()
-                .filter(|comp| {
-                    comp.variant.contig == record.variant.contig
-                        && comp.variant.start <= record.variant.stop
-                        && comp.variant.stop >= record.variant.start
-                })
-                .cloned()
-                .collect()
+        let overlapping = |track: &mut FeatureLookup| -> Result<Vec<sv::Record>, Thrown> {
+            track.reach(original)?;
+            let records = track.overlapping(original).into_iter();
+            Ok(records.map(crate::variant_bridge::to_engine).collect())
         };
         let comparison = sv::ComparisonArguments {
             exclude_filtered,
             ..Default::default()
         };
-        if let Some(track) = &self.discordance {
-            if !sv::is_discordant(record, &overlapping(track), selection, &comparison) {
-                return false;
+        if let Some(track) = &mut self.discordance {
+            if !sv::is_discordant(record, &overlapping(track)?, selection, &comparison) {
+                return Ok(false);
             }
         }
-        if let Some(track) = &self.concordance {
-            if !sv::is_concordant(record, &overlapping(track), selection, &comparison) {
-                return false;
+        if let Some(track) = &mut self.concordance {
+            if !sv::is_concordant(record, &overlapping(track)?, selection, &comparison) {
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 }
 
-/// What `onTraversalStart` reads for the gates: the PED only under `--mendelian-violation`, and
-/// with no PED an empty database, so every record is judged free of violations.
-fn select_variants_tracks(parser: &Parser, samples: &[String]) -> Result<SelectTracks, Thrown> {
-    let families = if flag(parser, "mendelian-violation") {
-        let db = match argument(parser, "pedigree") {
-            Some(path) => read_sample_db(&path)?,
-            None => gatk_engine::sample_db::SampleDb::default(),
-        };
-        Some(
-            db.children_in(samples)
-                .into_iter()
-                .map(|child| {
-                    (
-                        child.maternal_id.clone(),
-                        child.paternal_id.clone(),
-                        child.id.clone(),
-                    )
-                })
-                .collect(),
+/// The children `--mendelian-violation` judges, by the PED: with none an empty database, so every
+/// record is judged free of violations. The PED is not read otherwise.
+fn select_variants_families(
+    parser: &Parser,
+    samples: &[String],
+) -> Result<Option<Vec<gatk_tools::select_variants::Family>>, Thrown> {
+    if !flag(parser, "mendelian-violation") {
+        return Ok(None);
+    }
+    let db = match argument(parser, "pedigree") {
+        Some(path) => read_sample_db(&path)?,
+        None => gatk_engine::sample_db::SampleDb::default(),
+    };
+    let family = |child: &gatk_engine::sample_db::Sample| {
+        (
+            child.maternal_id.clone(),
+            child.paternal_id.clone(),
+            child.id.clone(),
         )
-    } else {
-        None
     };
-    let track = |name: &str| -> Result<Option<Vec<gatk_tools::select_variants::Record>>, Thrown> {
-        let Some(path) = argument(parser, name) else {
-            return Ok(None);
-        };
-        let (_, text) = open_feature_input(&path)?;
-        let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-            failure: Failure::User,
-            exception: "htsjdk.tribble.TribbleException",
-            message: Some(failure.error.message()),
-        })?;
-        Ok(Some(
-            file.records
-                .iter()
-                .map(|record| crate::variant_bridge::to_engine(record).record)
-                .collect(),
-        ))
-    };
-    Ok(SelectTracks {
-        fraction_to_keep: fraction(parser, "select-random-fraction", 1.0),
-        families,
-        invert_mendelian: flag(parser, "invert-mendelian-violation"),
-        mendelian_threshold: fraction(parser, "mendelian-violation-qual-threshold", 0.0),
-        discordance: track("discordance")?,
-        concordance: track("concordance")?,
-    })
+    Ok(Some(
+        db.children_in(samples).into_iter().map(family).collect(),
+    ))
+}
+
+/// A `--discordance` or `--concordance` track, whole.
+fn read_track(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
+    let (_, text) = open_feature_input(path)?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+        failure: Failure::User,
+        exception: "htsjdk.tribble.TribbleException",
+        message: Some(failure.error.message()),
+    })?;
+    Ok((text, file))
 }
 
 /// A `SelectError` as the reference throws it.
@@ -23920,6 +23963,7 @@ fn select_variants_filters(
         select_genotype_expressions: arguments(parser, "select-genotype-expressions"),
         invert_select: flag(parser, "invertSelect"),
         apply_jexl_filters_first: flag(parser, "apply-jexl-filters-first"),
+        compiled: Default::default(),
     })
 }
 

@@ -286,6 +286,14 @@ fn would_shift_further(
     Ok(left > leading_bases)
 }
 
+/// Whether [`trim_alleles`] hands a record with these alleles back as it is.
+pub fn never_trimmed(alleles: &[Allele]) -> bool {
+    alleles.len() <= 1
+        || alleles
+            .iter()
+            .any(|allele| allele.len() == 1 && !allele.is_span_del())
+}
+
 /// `trimAlleles(inputVC, trimForward, trimReverse)`: cut the bases every allele shares.
 ///
 /// ```java
@@ -303,12 +311,7 @@ pub fn trim_alleles(
     trim_forward: bool,
     trim_reverse: bool,
 ) -> Result<Variant, AlignmentError> {
-    if variant.alleles.len() <= 1
-        || variant
-            .alleles
-            .iter()
-            .any(|allele| allele.len() == 1 && !allele.is_span_del())
-    {
+    if never_trimmed(&variant.alleles) {
         return Ok(variant.clone());
     }
 
