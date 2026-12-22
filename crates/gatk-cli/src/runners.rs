@@ -32775,7 +32775,7 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
             .query(&trimmed.contig, trimmed.start, trimmed.end)
             .map_err(|error| SvError::new(PORT_FAILURE, format!("{error:?}")))
     };
-    let variants = svd::discover(
+    let Some(variants) = svd::discover(
         &reads,
         &dictionary,
         &canonical,
@@ -32783,7 +32783,13 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
         &arguments,
         &mut bases,
     )
-    .map_err(thrown)?;
+    .map_err(thrown)?
+    else {
+        crate::runners_spark::sv_discovery_with_complex(
+            parser, TOOL, &header, &records, &canonical, &output,
+        )?;
+        return Ok(None);
+    };
 
     let default_lines: Vec<String> = default_tool_vcf_header_lines(parser, TOOL)
         .iter()

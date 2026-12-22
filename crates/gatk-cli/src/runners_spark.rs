@@ -2239,6 +2239,69 @@ fn sv_assembly_interpretation(
     write("merged_simple.vcf", &filtered)
 }
 
+/// `StructuralVariantDiscoverer.onTraversalSuccess` where some contig is a complex event: what
+/// [`sv_assembly_interpretation`] does, in one list and one file.
+///
+/// The walker compares no truth and stops on the classes' own exceptions, in no Spark task.
+pub(crate) fn sv_discovery_with_complex(
+    parser: &Parser,
+    tool: &str,
+    header: &SamHeader,
+    records: &[BamRecord],
+    canonical: &[String],
+    output: &str,
+) -> Result<(), Thrown> {
+    use gatk_tools::sv_discovery::assembly;
+    let failed = |message: String| {
+        Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            message,
+        )
+    };
+    let cnv_calls = match argument(parser, "cnv-calls") {
+        Some(path) => Some(load_cnv_calls(&path, header, &sv_sample_id(header)?)?),
+        None => None,
+    };
+    let reference = argument(parser, "reference").ok_or_else(|| {
+        Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
+    })?;
+    let fasta = htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(&reference))
+        .map_err(|error| Thrown::user(error.message()))?;
+    let reference = &mut SparkReference { fasta };
+
+    let classified = assembly::preprocess(records, header, canonical).map_err(failed)?;
+    let mut variants = assembly::simple_calls(&classified, header, reference)
+        .and_then(|calls| calls.variants(header, cnv_calls.as_deref()))
+        .map_err(failed)?;
+    let complex = assembly::complex_calls(&classified, header, reference).map_err(failed)?;
+    variants.extend(assembly::zero_or_one_segment_variants(&complex, reference).map_err(failed)?);
+    let from_segments = assembly::multi_segment_variants(&complex, reference).map_err(failed)?;
+    let from_pairs = assembly::pair_iteration_adjacencies(&complex, records, header, canonical)
+        .and_then(|pairs| {
+            assembly::pair_iteration_variants(
+                &pairs,
+                &complex,
+                header,
+                reference,
+                cnv_calls.as_deref(),
+            )
+        })
+        .map_err(failed)?;
+    variants.extend(assembly::remove_duplicates(from_segments, from_pairs).map_err(failed)?);
+    let kept = assembly::filter_merged(
+        variants,
+        number_or(parser, "min-mq", 30),
+        number_or(parser, "min-align-length", 50),
+    );
+    write_sv_vcf(
+        parser,
+        tool,
+        header,
+        &assembly::sorted(&kept, header),
+        output,
+    )
+}
+
 /// `SVUtils.getCanonicalChromosomes`.
 fn sv_canonical_chromosomes(
     path: Option<String>,
