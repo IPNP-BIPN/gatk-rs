@@ -322,7 +322,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Stop> {
         )));
     }
 
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = crate::in_order::threads();
     let mut scored = String::new();
     let mut printed = Vec::with_capacity(variants.records.len());
     let tmp_file = arguments.tmp_file.clone();
