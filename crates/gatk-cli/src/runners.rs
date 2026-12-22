@@ -1260,6 +1260,11 @@ fn transcode_reads(
     {
         return Ok(None);
     }
+    // The text branch of `SamReaderFactory.open` refuses a named index before it reads the header.
+    if let Some((at, inputs)) = at {
+        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&start);
+        read_index_at(parser, inputs, at, false, compressed)?;
+    }
     reads_input::sam_source(path, reads_input::stringency(parser))?
         .map(transcoded)
         .transpose()
