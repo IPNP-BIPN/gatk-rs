@@ -1748,7 +1748,8 @@
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {prep}/kmers.txt -O {out}/contigs.sam --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 5400,
    "prepare": "/work/port-binary/gatk-rs FindBadGenomicKmersSpark -R {data}/chr20.fasta -O {prep}/kmers.txt",
-   "comment": "The k-mers to ignore are the port's, which GATK gives with the fix of broadinstitute/gatk#9592 and never without."
+   "comment": "The k-mers to ignore are the port's, which GATK gives with the fix of broadinstitute/gatk#9592 and never without. The heap of the other steps is not enough for GATK here: it ends in an OutOfMemoryError at 3.5 GB.",
+   "java_options": "-Xmx10g"
   },
   {
    "name": "DiscoverVariantsFromContigAlignmentsSAMSpark",
@@ -1787,7 +1788,8 @@
    "timeout": 7200,
    "reps": 1,
    "prepare": "/work/port-binary/gatk-rs FindBadGenomicKmersSpark -R {data}/chr20.fasta -O {prep}/kmers.txt",
-   "comment": "The k-mers to ignore are the port's, which GATK gives with the fix of broadinstitute/gatk#9592 and never without."
+   "comment": "The k-mers to ignore are the port's, which GATK gives with the fix of broadinstitute/gatk#9592 and never without. The heap of the other steps is not enough for GATK here: it ends in an OutOfMemoryError at 3.5 GB.",
+   "java_options": "-Xmx10g"
   },
   {
    "name": "PathSeqBuildKmers",
