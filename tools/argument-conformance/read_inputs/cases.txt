@@ -223,6 +223,7 @@ text-gzip-intervals|CountReads -I inputs/text_valid.sam.gz -L chr1:1-200
 text-gzip-header|PrintReadsHeader -I inputs/text_valid.sam.gz -O {out}/o.txt
 text-bgzip|PrintReads -I inputs/text_position.sam.gz -O {out}/o.sam
 text-names|PrintReads -I inputs/text_names.sam -O {out}/o.sam
+text-names-flagstat|FlagStat -I inputs/text_names.sam -O {out}/o.txt
 text-names-strict|CountReads -I inputs/text_names.sam -VS STRICT
 text-blank|PrintReads -I inputs/text_blank.sam -O {out}/o.sam
 text-position|PrintReads -I inputs/text_position.sam -O {out}/o.sam

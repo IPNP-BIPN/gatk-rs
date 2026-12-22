@@ -160,9 +160,10 @@ pub(crate) fn sam_source(
         path,
         text.header,
         false,
-        move |_, _| {
-            SamText::open(&at, stringency)?
-                .ok_or_else(|| Thrown::non_user(PORT_FAILURE, "the SAM text changed"))
+        move |_, counted| {
+            let text = SamText::open(&at, stringency)?
+                .ok_or_else(|| Thrown::non_user(PORT_FAILURE, "the SAM text changed"))?;
+            Ok(SamText { counted, ..text })
         },
     )))
 }
@@ -812,6 +813,8 @@ struct SamText {
     header: SamHeader,
     contigs: std::collections::HashMap<String, i32>,
     stringency: ValidationStringency,
+    /// Whether its reads are only counted, never written.
+    counted: bool,
     /// The next line, empty at the end, and its number from one.
     line: Vec<u8>,
     number: usize,
@@ -838,6 +841,7 @@ impl SamText {
             header,
             contigs,
             stringency,
+            counted: false,
             line,
             number: text.lines().count() + 1,
         }))
@@ -895,11 +899,11 @@ impl SamText {
             if strict && !self.contigs.is_empty() {
                 return format(&format!("{title} '{name}' not found in any SQ record"));
             }
-            // On no contig the header has, a mapped read is one the default filters drop.
-            if at == 2 && !record.read_unmapped() {
+            // Only a writer refuses the name, and the default filters drop a mapped read on such a
+            // contig.
+            if self.counted || (at == 2 && !record.read_unmapped()) {
                 break;
             }
-            // shortcut: refused as it is read, where GATK counts it and refuses to write it.
             return Err(refused((
                 ILLEGAL_ARGUMENT,
                 format!("Reference index for '{name}' not found in sequence dictionary."),
