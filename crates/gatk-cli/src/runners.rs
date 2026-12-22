@@ -21305,7 +21305,7 @@ impl gatk_tools::variant_eval_engine::ReferenceBases for ReferenceBases<'_> {
             return Vec::new();
         }
         self.0
-            .query(contig, start as i32, end as i32)
+            .query_windowed(contig, start as i32, end as i32)
             .unwrap_or_default()
     }
 }
