@@ -4168,7 +4168,7 @@ pub struct MafRenderer {
 }
 
 /// `Map.put` on a `LinkedHashMap`.
-pub(crate) fn put(map: &mut Vec<(String, String)>, key: &str, value: String) {
+pub fn put(map: &mut Vec<(String, String)>, key: &str, value: String) {
     match map.iter_mut().find(|(k, _)| k == key) {
         Some(slot) => slot.1 = value,
         None => map.push((key.to_string(), value)),
