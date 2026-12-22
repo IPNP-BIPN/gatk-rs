@@ -291,15 +291,15 @@
    "name": "flow.bam",
    "image": "host",
    "derive": "{samtools} view -h -F 2308 NA12878.chr20.bam chr20:10000000-15000000 | {special} flow | {samtools} view -b --no-PG -o flow.bam -",
-   "sha256": "8b32c60c53817954f6f6a4eaf0761f6ebb4d73d489f8d61cdbaea580b04af9da",
-   "bytes": 65552628
+   "sha256": "dd7cfe23ae8b9ec42b4adcf40fcd2a599ff3624a6b4f62f3097182c56be00b16",
+   "bytes": 65458703
   },
   {
    "name": "flow.bam.bai",
    "image": "samtools",
    "derive": "samtools index flow.bam",
-   "sha256": "482323b654ad0166ebf1069defb1823af4f3f005d724f102c4e1d28676617aad",
-   "bytes": 46952
+   "sha256": "02f99f9152be9fa84814602f618d2f43fdaef9bf3c6efd5f251964d54d851038",
+   "bytes": 46904
   },
   {
    "name": "molecules.bam",
@@ -708,7 +708,7 @@
     "HaplotypeCaller",
     "ReblockGVCF"
    ],
-   "args": "-R {data}/chr20.fasta --variant:expected {in}/HaplotypeCaller/g.vcf.gz --variant:actual {in}/ReblockGVCF/rb.g.vcf.gz --ignore-non-ref-data --warn-on-errors",
+   "args": "-R {data}/chr20.fasta --variant:expected {in}/HaplotypeCaller/g.vcf.gz --variant:actual {in}/ReblockGVCF/rb.g.vcf.gz --ignore-non-ref-data --warn-on-errors --output-warnings {out}/warnings.txt",
    "timeout": 1800
   },
   {
@@ -829,10 +829,10 @@
    "needs": [
     "ExtractVariantAnnotations"
    ],
-   "args": "--annotations-hdf5 {in}/ExtractVariantAnnotations/extract.annot.hdf5 --model-backend JAVA_BGMM --mode SNP -O {out}/train --hyperparameters-json {prep}/bgmm.json",
+   "args": "--annotations-hdf5 {in}/ExtractVariantAnnotations/extract.annot.hdf5 --mode SNP -O {out}/train",
    "timeout": 1800,
-   "prepare": "echo '{{}}' > {prep}/bgmm.json",
-   "comment": "The BGMM backend wants the file; an empty object is its defaults."
+   "image": "broad",
+   "comment": "GATK 4.7.0.0 implements the Python isolation forest alone, so it needs the image with its Python."
   },
   {
    "name": "ScoreVariantAnnotations",
@@ -841,8 +841,9 @@
     "GenotypeGVCFs",
     "TrainVariantAnnotationsModel"
    ],
-   "args": "-V {in}/GenotypeGVCFs/geno.vcf.gz -A QD -A MQ -A FS -A SOR -A MQRankSum -A ReadPosRankSum --resource:hapmap,training=true,calibration=true {data}/hapmap.chr20.vcf.gz --model-backend JAVA_BGMM --model-prefix {in}/TrainVariantAnnotationsModel/train --mode SNP -O {out}/score --add-output-vcf-command-line false",
-   "timeout": 1800
+   "args": "-V {in}/GenotypeGVCFs/geno.vcf.gz -A QD -A MQ -A FS -A SOR -A MQRankSum -A ReadPosRankSum --resource:hapmap,training=true,calibration=true {data}/hapmap.chr20.vcf.gz --model-prefix {in}/TrainVariantAnnotationsModel/train --mode SNP -O {out}/score --add-output-vcf-command-line false",
+   "timeout": 1800,
+   "image": "broad"
   },
   {
    "name": "AlleleFrequencyQC",
@@ -1695,8 +1696,10 @@
    "name": "FindBadGenomicKmersSpark",
    "group": "bwa",
    "needs": [],
-   "args": "-R {data}/chr20.fasta -O {out}/kmers.txt --spark-master local[{threads}] --conf spark.ui.enabled=false",
-   "timeout": 1800
+   "args": "-R {prep}/satellite.fasta -O {out}/kmers.txt --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "timeout": 1800,
+   "prepare": "python3 /harness/scale_special.py satellite {prep}",
+   "comment": "A made reference: past some 8000 distinct k-mers a slice, GATK 4.7.0.0's hash table never returns (broadinstitute/gatk#9592), and chr20 never ends."
   },
   {
    "name": "BwaSpark",
@@ -1732,11 +1735,12 @@
    "name": "FindBreakpointEvidenceSpark",
    "group": "sv",
    "needs": [
-    "BwaMemIndexImageCreator",
-    "FindBadGenomicKmersSpark"
+    "BwaMemIndexImageCreator"
    ],
-   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {in}/FindBadGenomicKmersSpark/kmers.txt -O {out}/contigs.sam --spark-master local[{threads}] --conf spark.ui.enabled=false",
-   "timeout": 5400
+   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {prep}/kmers.txt -O {out}/contigs.sam --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "timeout": 5400,
+   "prepare": "/work/port-binary/gatk-rs FindBadGenomicKmersSpark -R {data}/chr20.fasta -O {prep}/kmers.txt",
+   "comment": "The k-mers to ignore are the port's, which GATK gives with the fix of broadinstitute/gatk#9592 and never without."
   },
   {
    "name": "DiscoverVariantsFromContigAlignmentsSAMSpark",
@@ -1769,12 +1773,13 @@
    "name": "StructuralVariationDiscoveryPipelineSpark",
    "group": "sv",
    "needs": [
-    "BwaMemIndexImageCreator",
-    "FindBadGenomicKmersSpark"
+    "BwaMemIndexImageCreator"
    ],
-   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {in}/FindBadGenomicKmersSpark/kmers.txt --contig-sam-file {out}/contigs.sam -O {out}/variants --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {prep}/kmers.txt --contig-sam-file {out}/contigs.sam -O {out}/variants --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 7200,
-   "reps": 1
+   "reps": 1,
+   "prepare": "/work/port-binary/gatk-rs FindBadGenomicKmersSpark -R {data}/chr20.fasta -O {prep}/kmers.txt",
+   "comment": "The k-mers to ignore are the port's, which GATK gives with the fix of broadinstitute/gatk#9592 and never without."
   },
   {
    "name": "PathSeqBuildKmers",
@@ -1883,14 +1888,14 @@
    "name": "GroundTruthScorer",
    "group": "flow",
    "needs": [],
-   "args": "-R {data}/chr20.fasta -I {data}/flow.bam --output-csv {out}/gt.csv --report-file {out}/gt.report -L chr20:10000000-11000000",
+   "args": "-R {data}/chr20.fasta -I {data}/flow.bam --likelihood-calculation-engine FlowBased --output-csv {out}/gt.csv --report-file {out}/gt.report -L chr20:10000000-11000000",
    "timeout": 1800
   },
   {
    "name": "GroundTruthReadsBuilder",
    "group": "flow",
    "needs": [],
-   "args": "-R {data}/chr20.fasta -I {data}/flow.bam --maternal-ref {data}/chr20_maternal.fasta --paternal-ref {data}/chr20_paternal.fasta --ancestral-translators-base-path {prep}/ --output-csv {out}/gtrb.csv --subsampling-ratio 1.0 -L chr20:10000000-11000000",
+   "args": "-R {data}/chr20.fasta -I {data}/flow.bam --maternal-ref {data}/chr20_maternal.fasta --paternal-ref {data}/chr20_paternal.fasta --ancestral-translators-base-path {prep}/ --likelihood-calculation-engine FlowBased --output-csv {out}/gtrb.csv --subsampling-ratio 1.0 -L chr20:10000000-11000000",
    "timeout": 1800,
    "prepare": "for side in maternal paternal; do printf 'pos,offset\\n1,0\\n' > {prep}/$side.chr20.csv; done"
   },

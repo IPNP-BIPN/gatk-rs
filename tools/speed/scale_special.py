@@ -120,6 +120,8 @@ def flow():
     """Single-ended Ultima reads: a TGCA flow order, and per base the tp tag the flow model reads."""
     runs, made = re.compile(r"A+|C+|G+|T+|N+"), {}
     for f in records(groups=("ID:flow\tSM:NA12878\tPL:ULTIMA\tFO:TGCA\tmc:12\tLB:flow\tPU:flow",)):
+        if "N" in f[9]:  # an Ultima read calls every base, and AddFlowSNVQuality has no flow for an N
+            continue
         parts = []
         for at, run in enumerate(runs.findall(f[9])):
             key = (len(run), (at * 7 + len(run)) % 16)
@@ -480,6 +482,16 @@ def normals(directory, sites=150_000, samples=60):
     write(directory, "normals.vcf", normal_calls(Rng(9), sites, samples))
 
 
+def satellite(directory, copies=20_000):
+    """A 60 Mb reference of one 3 kb unit: every base is work, and few of its k-mers are distinct."""
+    rng = Rng(21)
+    unit = ["".join(rng.choice("ACGT") for _ in range(60)) for _ in range(50)]
+    write(directory, "satellite.fasta", [">satellite"] + unit * copies)
+    length = 3000 * copies
+    write(directory, "satellite.fasta.fai", [f"satellite\t{length}\t11\t60\t61"])
+    write(directory, "satellite.dict", ["@HD\tVN:1.6", f"@SQ\tSN:satellite\tLN:{length}"])
+
+
 def summed(directory):
     """The summed annotations a joint caller leaves."""
     rng = Rng(12)
@@ -632,7 +644,7 @@ def htsget(directory, bam):
 
 FILTERS = {f.__name__: f for f in (oq, phred64, methyl, tumor_normal, flow, molecules, umi)}
 READS = {f.__name__: f for f in (rna, amplicon_fasta, saturation, snps, assembly, microbes)}
-FILES = {f.__name__: f for f in (genes, funcotator, sv, segments, counts, normals, summed, mc3, artifacts, taxonomy,
+FILES = {f.__name__: f for f in (genes, funcotator, sv, segments, counts, normals, satellite, summed, mc3, artifacts, taxonomy,
                                   haplotypes, shard, htsget)}
 
 

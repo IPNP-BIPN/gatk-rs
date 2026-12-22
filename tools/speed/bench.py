@@ -44,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -501,6 +502,11 @@ def one_file(path):
         if judged is not None:
             return judged
     with tempfile.TemporaryDirectory() as tmp:
+        if path.suffix == ".zip":
+            # An archive of BAMs is its members, not the deflater's bytes.
+            with zipfile.ZipFile(path) as archive:
+                archive.extractall(tmp)
+                return [(name, one_file(Path(tmp) / name)) for name in archive.namelist()]
         (Path(tmp) / path.name).symlink_to(path.resolve())
         return run_array.read_output(Path(tmp))
 
