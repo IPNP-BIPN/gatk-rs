@@ -40,10 +40,9 @@ use htsjdk_vcf::header::HeaderLine;
 use htsjdk_vcf::reader::read_vcf;
 
 use super::super::vcf_format_converter::output_type;
-use super::block;
+use super::{block, given};
 use crate::runners::{
-    argument, dictionary_from_any, flag, header_dictionary, java_absolute_path, modified_millis,
-    output_compression, OnTheFlyIndex,
+    flag, header_dictionary, java_absolute_path, modified_millis, output_compression, OnTheFlyIndex,
 };
 
 /// How much text each parse takes: enough that the header parsed again with every piece is lost
@@ -77,16 +76,7 @@ fn run(
 ) -> Option<()> {
     output_type(outputs[0]).ok()?;
     output_type(outputs[1]).ok()?;
-    let given: Option<Vec<(String, i32)>> = match argument(parser, "SEQUENCE_DICTIONARY") {
-        None => None,
-        Some(path) => Some(
-            dictionary_from_any(&path)
-                .ok()?
-                .into_iter()
-                .map(|record| (record.name.clone(), record.length))
-                .collect(),
-        ),
-    };
+    let given = given(parser).ok()?;
     let strict = flag(parser, "STRICT");
 
     let mut lines = Lines::open(input)?;

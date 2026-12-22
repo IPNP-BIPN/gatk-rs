@@ -437,13 +437,9 @@ fn accrue<K: PartialEq>(sizes: &mut Vec<(K, i64)>, key: K, size: i64) {
     }
 }
 
-/// `analyzeCRAMHeader`, which returns the major version the blocks are read by.
-fn write_file_header(
-    name: &str,
-    cram: &mut Stream<impl Read>,
-    out: &mut impl Write,
-) -> Result<u8, DiagnosticsError> {
-    let definition = cram.peek(FILE_DEFINITION_LENGTH)?.to_vec();
+/// `CramIO.readCramHeader`: the version at the start of a CRAM, of which `definition` is all there
+/// is when it is shorter than a definition.
+pub fn read_cram_version(definition: &[u8]) -> Result<(u8, u8), DiagnosticsError> {
     if !definition.starts_with(MAGIC) {
         return Err(thrown(
             "RuntimeException",
@@ -461,6 +457,17 @@ fn write_file_header(
     if definition.len() < FILE_DEFINITION_LENGTH {
         return Err(thrown("RuntimeIOException", "java.io.EOFException"));
     }
+    Ok((major as u8, minor as u8))
+}
+
+/// `analyzeCRAMHeader`, which returns the major version the blocks are read by.
+fn write_file_header(
+    name: &str,
+    cram: &mut Stream<impl Read>,
+    out: &mut impl Write,
+) -> Result<u8, DiagnosticsError> {
+    let definition = cram.peek(FILE_DEFINITION_LENGTH)?.to_vec();
+    let (major, minor) = read_cram_version(&definition)?;
     cram.skip(FILE_DEFINITION_LENGTH);
     writeln!(out, "\nCRAM File: {name}")?;
     writeln!(out, "CRAM Version: {major}.{minor}")?;
@@ -470,7 +477,6 @@ fn write_file_header(
         java_base64_encode(&definition[6..])
     )?;
 
-    let major = major as u8;
     let container = cram.container_header(major)?;
     let end = cram.position + container.blocks_byte_size.max(0) as u64;
     // From version 3 the container is read whole. A 2.1 file's size can be short, so there the

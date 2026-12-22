@@ -198,6 +198,22 @@ dictionary-sort-cram|SortVcf -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inpu
 dictionary-sort-cram-read|VcfToIntervalList -I read-inputs/dictionary-sort-cram/o.vcf -O {out}/o.txt
 dictionary-merge-cram|MergeVcfs -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/ten.cram -O {out}/o.vcf
 dictionary-merge-cram-read|VcfToIntervalList -I read-inputs/dictionary-merge-cram/o.vcf -O {out}/o.txt
+dictionary-source-assembly|UpdateVCFSequenceDictionary -V inputs/no_contigs.vcf --source-dictionary inputs/assembly.dict -O {out}/o.vcf
+dictionary-source-assembly-read|VcfToIntervalList -I read-inputs/dictionary-source-assembly/o.vcf -O {out}/o.txt
+dictionary-source-empty|UpdateVCFSequenceDictionary -V inputs/no_contigs.vcf --source-dictionary inputs/no_contigs.vcf -O {out}/o.vcf
+dictionary-source-unknown|UpdateVCFSequenceDictionary -V inputs/no_contigs.vcf --source-dictionary inputs/assembly.dict.gz -O {out}/o.vcf
+dictionary-update-length|UpdateVcfSequenceDictionary -I inputs/known.vcf --SEQUENCE_DICTIONARY inputs/no_length.dict -O {out}/o.vcf
+dictionary-update-length-read|VcfToIntervalList -I read-inputs/dictionary-update-length/o.vcf -O {out}/o.txt
+dictionary-sort-length|SortVcf -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/no_length.dict -O {out}/o.vcf
+dictionary-sort-gzip|SortVcf -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/assembly.dict.gz -O {out}/o.vcf
+dictionary-sort-gzip-read|VcfToIntervalList -I read-inputs/dictionary-sort-gzip/o.vcf -O {out}/o.txt
+dictionary-sort-vcf|SortVcf -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/known.vcf -O {out}/o.vcf
+dictionary-merge-vcf|MergeVcfs -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/known.vcf -O {out}/o.vcf
+dictionary-merge-second|MergeVcfs -I inputs/known.vcf -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/known.vcf -O {out}/o.vcf
+dictionary-merge-second-read|VcfToIntervalList -I read-inputs/dictionary-merge-second/o.vcf -O {out}/o.txt
+dictionary-split-vcf|SplitVcfs -I inputs/no_contigs.vcf --SEQUENCE_DICTIONARY inputs/known.vcf --SNP_OUTPUT {out}/s.vcf --INDEL_OUTPUT {out}/i.vcf
+cram-version|CountReads -I inputs/version_four.cram -R inputs/r.fasta
+cram-version-split|SplitCRAM -I inputs/version_four.cram -O {out}/o.%04d.cram
 diagnose|PrintFileDiagnostics -I inputs/ten.cram -O {out}/o.txt
 diagnose-v21|PrintFileDiagnostics -I inputs/ten_v21.cram -O {out}/o.txt
 diagnose-v31|PrintFileDiagnostics -I inputs/ten_v31.cram -O {out}/o.txt
@@ -321,6 +337,10 @@ header-ill-index|BuildBamIndex -I inputs/ill_header.bam -O {out}/o.bai
 header-ill-index-lenient|BuildBamIndex -I inputs/ill_header.bam --VALIDATION_STRINGENCY LENIENT -O {out}/o.bai
 header-ill-comments|AddCommentsToBam -I inputs/ill_header.bam -C note -O {out}/o.bam
 header-ill-spark|PrintReadsSpark -I inputs/ill_header.bam -VS STRICT -O {out}/o.sam
+header-ill-cram|PrintReads -I inputs/ill_header.cram -R inputs/r.fasta -O {out}/o.sam
+header-ill-cram-strict|PrintReads -I inputs/ill_header.cram -R inputs/r.fasta -VS STRICT -O {out}/o.sam
+header-ill-cram-shards|SplitCRAM -I inputs/ill_header.cram -O {out}/o.%04d.cram
+header-ill-cram-shard|PrintReads -I read-inputs/header-ill-cram-shards/o.0000.cram -R inputs/r.fasta -O {out}/o.sam
 header-order|PrintReads -I inputs/order_header.sam -O {out}/o.sam
 header-order-strict|PrintReads -I inputs/order_header.sam -VS STRICT -O {out}/o.sam
 header-twice|CountReads -I inputs/twice_header.sam

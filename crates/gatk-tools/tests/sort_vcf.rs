@@ -79,7 +79,7 @@ fn every_sorted_file_matches_the_golden() {
         "sample-order-differs",
         "no-records",
     ] {
-        let ours = sort(&inputs(&text, label)).expect("a run the tool allows");
+        let ours = sort(&inputs(&text, label), false).expect("a run the tool allows");
         assert_eq!(ours, output(&text, label), "{label}");
         compared += 1;
     }
@@ -94,7 +94,7 @@ fn the_three_refusals_are_the_dictionary_twice_and_the_undeclared_contig() {
         "no-dictionary",
         "undeclared-contig",
     ] {
-        let error = sort(&inputs(&text, label)).expect_err("a refusal");
+        let error = sort(&inputs(&text, label), false).expect_err("a refusal");
         let theirs = refusal(&text, label);
         // The dictionary mismatch names both dictionaries in full; the port carries the sentence
         // that opens it and nothing more, so that row is compared by its beginning.

@@ -29,10 +29,11 @@ use gatk_barclay::{Parser, Value};
 use gatk_engine::bgzf::WriterExt as _;
 use gatk_engine::interval::MergingRule;
 use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
+use gatk_engine::read_validation::{decode_header, report};
 use gatk_engine::reads::ReadsDataSource;
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
-use gatk_tools::print_file_diagnostics::{read_block, DiagnosticsError};
+use gatk_tools::print_file_diagnostics::{read_block, read_cram_version, DiagnosticsError};
 use gatk_tools::sam_output::PartialFile;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -1022,8 +1023,7 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
 
 /// `SAMTextHeaderCodec.decode` of a dictionary or of another tool's text, which is SILENT.
 fn decoded_header(text: &str) -> Result<SamHeader, Thrown> {
-    let decoded = gatk_engine::read_validation::decode_header(text);
-    Ok(decoded.map_err(reads_traversal_error)?.0)
+    Ok(decode_header(text).map_err(reads_traversal_error)?.0)
 }
 
 /// `--sequence-dictionary`: the MASTER dictionary, which `ReferenceUtils.loadFastaDictionary` reads
@@ -1035,7 +1035,8 @@ fn master_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
         return Ok(None);
     };
     let file = std::fs::File::open(&path).map_err(|_| no_input_stream(&path))?;
-    let header = text_header(std::io::BufReader::new(file)).map_err(|error| {
+    let file = std::io::BufReader::new(file);
+    let header = text_header(file, ValidationStringency::Silent).map_err(|error| {
         Thrown::non_user(
             "htsjdk.samtools.util.RuntimeIOException",
             format!("java.io.IOException: {error}"),
@@ -2233,11 +2234,7 @@ fn reads_dictionary(
     // `--read-index` is refused while the reads are OPENED, so it refuses here too: a walker that
     // only wants the dictionary still opens them.
     let _ = read_index(parser, inputs, is_binary || is_cram, compressed)?;
-    if !is_binary {
-        return Ok(reads_input::non_bam_header(parser, file)?.sequences);
-    }
-    let source = ReadsDataSource::open_unindexed(file).map_err(reads_traversal_error)?;
-    Ok(source.header().sequences.clone())
+    Ok(reads_input::reads_header(parser, file)?.sequences)
 }
 
 /// Where `span`, a reference `traverse` returned into `spans`, sits in it: its address, in
@@ -4238,10 +4235,24 @@ fn write_outputs(
     write_file(&dictionary_path(output), outputs.dictionary.as_bytes())
 }
 
+/// `FileExtensions.FASTA`, in the order its `HashSet` prints them.
+const FASTA_EXTENSIONS: &[&str] = &[
+    ".fa.gz",
+    ".fna.gz",
+    ".txt",
+    ".fasta.gz",
+    ".fa",
+    ".fas",
+    ".fasta",
+    ".fna",
+    ".txt.gz",
+    ".fas.gz",
+];
+
 /// `ReferenceSequenceFileFactory.getDefaultDictionaryForReferenceSequence`: the FASTA's extension
 /// replaced by `.dict`, and a name with no extension of that kind simply gains one.
 fn dictionary_path(output: &str) -> String {
-    for extension in [".fasta", ".fa", ".fna", ".fasta.gz", ".fa.gz", ".fna.gz"] {
+    for extension in FASTA_EXTENSIONS {
         if let Some(stem) = output.strip_suffix(extension) {
             return format!("{stem}.dict");
         }
@@ -10944,12 +10955,6 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         ))
     };
     let mut cram = CramFile::open(&input).ok_or_else(missing)?;
-    if cram.bytes(0, 4).ok_or_else(missing)? != b"CRAM" {
-        return Err(Thrown::non_user(
-            "java.lang.RuntimeException",
-            "Input does not have a valid CRAM header.",
-        ));
-    }
     let (definition, sam_header, mut at) = cram
         .grown(0, 0, cram_preamble)
         .ok_or_else(missing)?
@@ -10957,15 +10962,7 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         .map_err(cram_damage)?;
     let major = definition.major;
 
-    // `CramIO.readSAMFileHeader`: a little-endian length, then that many bytes of text.
-    let text_length = sam_header
-        .get(..4)
-        .map(|bytes| i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(0) as usize)
-        .unwrap_or(0);
-    let text_end = (4 + text_length).min(sam_header.len());
-    let text = String::from_utf8_lossy(sam_header.get(4..text_end).unwrap_or(&[]));
-    let header = htsjdk_bam::reader::parse_header_text(&text);
-    let encoded = header.encode_replacing_version();
+    let encoded = cram_header(&sam_header)?.encode_replacing_version();
 
     // `samHeaderToByteArray`, then `createGZIPFileHeaderBlock` and the block's own `write`.
     let mut raw = (encoded.len() as i32).to_le_bytes().to_vec();
@@ -11113,6 +11110,17 @@ pub(crate) fn damaged_cram_block(
     None
 }
 
+/// The header in the first block of a CRAM: the length of the text, then the text, which is UTF-8
+/// and which `SAMTextHeaderCodec` decodes at SILENT.
+pub(crate) fn cram_header(block: &[u8]) -> Result<SamHeader, Thrown> {
+    let length = block
+        .first_chunk()
+        .map_or(0, |length| i32::from_le_bytes(*length));
+    let text = block.get(4..).unwrap_or_default();
+    let text = &text[..text.len().min(length.max(0) as usize)];
+    decoded_header(&String::from_utf8_lossy(text))
+}
+
 /// What a CRAM starts with: the definition, the SAM header's block and where the containers start.
 type CramPreamble = (htsjdk_cram::container::FileDefinition, Vec<u8>, usize);
 
@@ -11121,8 +11129,11 @@ type CramPreamble = (htsjdk_cram::container::FileDefinition, Vec<u8>, usize);
 pub(crate) fn cram_preamble(
     bytes: &[u8],
 ) -> Result<Result<CramPreamble, DiagnosticsError>, htsjdk_cram::file::FileError> {
-    use htsjdk_cram::container::{ContainerHeader, FileDefinition, FILE_DEFINITION_LENGTH};
-    let major = FileDefinition::read(bytes)?.major;
+    use htsjdk_cram::container::{ContainerHeader, FILE_DEFINITION_LENGTH};
+    let major = match read_cram_version(bytes) {
+        Ok((major, _)) => major,
+        Err(refused) => return Ok(Err(refused)),
+    };
     let container = &bytes[FILE_DEFINITION_LENGTH..];
     let header = ContainerHeader::read(container, major)?;
     let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
@@ -13334,25 +13345,8 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
         Thrown::non_user(PORT_FAILURE, format!("{input}: {error}"))
     };
     let mut cram = CramFile::open(&input).ok_or_else(unreadable)?;
-    if cram.bytes(0, 4).ok_or_else(unreadable)? != b"CRAM" {
-        return Err(Thrown::non_user(
-            "java.lang.RuntimeException",
-            "Input does not have a valid CRAM header.",
-        ));
-    }
     let walk = cram.walk().ok_or_else(unreadable)?.map_err(cram_damage)?;
-    let text_length = walk
-        .sam_header
-        .get(..4)
-        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).max(0) as usize)
-        .unwrap_or(0);
-    let header_text = String::from_utf8_lossy(
-        walk.sam_header
-            .get(4..(4 + text_length).min(walk.sam_header.len()))
-            .unwrap_or(&[]),
-    )
-    .into_owned();
-    let sam_header = htsjdk_bam::reader::parse_header_text(&header_text);
+    let sam_header = cram_header(&walk.sam_header)?;
     let names: Vec<String> = sam_header
         .sequences
         .iter()
@@ -21813,7 +21807,10 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
     // the `.dict` beside it.
     let source = match argument(parser, "source-dictionary") {
         None => None,
-        Some(path) => Some((path.clone(), dictionary_from_any(&path)?)),
+        Some(path) => Some((
+            path.clone(),
+            extracted_dictionary(&path, ValidationStringency::Strict)?.unwrap_or_default(),
+        )),
     };
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
@@ -21850,13 +21847,7 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
     for line in default_tool_vcf_header_lines(parser, "UpdateVCFSequenceDictionary") {
         header.lines.push(line);
     }
-    for (index, record) in dictionary.iter().enumerate() {
-        header.lines.push(htsjdk_vcf::header::HeaderLine::contig(
-            &record.name,
-            i64::from(record.length),
-            index as i32,
-        ));
-    }
+    header.lines.extend(contig_lines(&dictionary));
 
     let (written, refusal) =
         gatk_tools::update_vcf_sequence_dictionary::update_dictionary(&dictionary, &records);
@@ -21974,8 +21965,8 @@ fn update_vcf_sequence_dictionary_streamed(
     let refuse = update_vcf_sequence_dictionary_refusal;
     let source = match argument(parser, "source-dictionary") {
         None => None,
-        Some(path) => match dictionary_from_any(&path) {
-            Ok(sequences) => Some((path.clone(), sequences)),
+        Some(path) => match extracted_dictionary(&path, ValidationStringency::Strict) {
+            Ok(sequences) => Some((path.clone(), sequences.unwrap_or_default())),
             Err(thrown) => return Err(settle(&mut records, thrown)),
         },
     };
@@ -22012,13 +22003,7 @@ fn update_vcf_sequence_dictionary_streamed(
     for line in default_tool_vcf_header_lines(parser, "UpdateVCFSequenceDictionary") {
         header.lines.push(line);
     }
-    for (index, record) in dictionary.iter().enumerate() {
-        header.lines.push(htsjdk_vcf::header::HeaderLine::contig(
-            &record.name,
-            i64::from(record.length),
-            index as i32,
-        ));
-    }
+    header.lines.extend(contig_lines(&dictionary));
     let keep = match variant_output_filter(parser, None) {
         Ok(keep) => keep,
         Err(thrown) => return Err(settle(&mut records, thrown)),
@@ -22074,40 +22059,99 @@ fn update_vcf_sequence_dictionary_streamed(
     Ok(None)
 }
 
-/// `SAMSequenceDictionaryExtractor.extractDictionary`, over the file kinds the corpus can hold.
-///
-/// A `.dict` and a SAM header are the same lines; a BAM and a CRAM carry them in their header; a VCF
-/// declares them as `##contig`; and a FASTA has none of its own, so the dictionary is the `.dict`
-/// beside it, which is what `ReferenceSequenceFileFactory` names.
-pub(crate) fn dictionary_from_any(
+/// `SAMSequenceDictionaryExtractor.extractDictionary`, which goes by the end of the file's name.
+/// `None` for a VCF without contig lines. `stringency` is `SamReaderFactory`'s.
+pub(crate) fn extracted_dictionary(
     path: &str,
-) -> Result<Vec<htsjdk_bam::header::SequenceRecord>, Thrown> {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        return Ok(vcf_dictionary(&text).sequences);
-    }
-    if lower.ends_with(".fasta") || lower.ends_with(".fa") || lower.ends_with(".fna") {
-        let beside = dictionary_path(path);
-        let text = std::fs::read_to_string(&beside)
-            .map_err(|error| Thrown::user(format!("{beside}: {error}")))?;
-        return Ok(decoded_header(&text)?.sequences);
-    }
-    if lower.ends_with(".bam") {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(path))
-                .map_err(reads_traversal_error)?;
-        return Ok(source.header().sequences.clone());
-    }
-    if lower.ends_with(".cram") {
-        let cram = reads_input::open_cram(std::path::Path::new(path))?;
-        return Ok(cram.header.sequences);
-    }
-    let text =
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-    Ok(decoded_header(&text)?.sequences)
+    stringency: ValidationStringency,
+) -> Result<Option<Vec<htsjdk_bam::header::SequenceRecord>>, Thrown> {
+    // `TYPE`, each with its extensions in the order they are printed.
+    const TYPES: [(&str, &[&str]); 6] = [
+        ("FASTA", FASTA_EXTENSIONS),
+        ("DICTIONARY", &[".dict"]),
+        ("CRAM", &[".cram"]),
+        ("SAM", &[".bam", ".sam"]),
+        ("VCF", &[".bcf", ".vcf.gz", ".vcf.bgz", ".vcf"]),
+        ("INTERVAL_LIST", &[".interval_list.gz", ".interval_list"]),
+    ];
+    let uri = gatk_tools::gatk_path::file_uri(path);
+    let refused = |message: String| Thrown::non_user("htsjdk.samtools.SAMException", message);
+    let is = |extensions: &[&str]| extensions.iter().any(|extension| uri.ends_with(extension));
+    let Some((kind, _)) = TYPES.iter().find(|(_, extensions)| is(extensions)) else {
+        let types = TYPES.map(|(kind, extensions)| format!("{kind}: [{}]", extensions.join(", ")));
+        return Err(refused(format!(
+            "Cannot figure out type of file {uri} from extension. Current implementation \
+             understands the following types: [{}]",
+            types.join(", ")
+        )));
+    };
+    let unopened =
+        |_: std::io::Error| refused(format!("Could not open sequence dictionary file: {path}"));
+    let dictionary = |path: &str| {
+        let file = std::fs::File::open(path).map_err(unopened)?;
+        let file = std::io::BufReader::new(file);
+        text_header(file, ValidationStringency::Silent).map_err(unopened)?
+    };
+    let file = std::path::Path::new(path);
+    let header = match *kind {
+        "FASTA" => {
+            let beside = [dictionary_path(path), format!("{path}.dict")];
+            let beside = beside
+                .iter()
+                .find(|path| std::path::Path::new(path).exists());
+            let header = beside.map(|path| dictionary(path)).transpose()?;
+            header
+                .filter(|header| !header.sequences.is_empty())
+                .ok_or_else(|| {
+                    refused(format!(
+                        "Could not find dictionary next to reference file {uri}"
+                    ))
+                })?
+        }
+        "DICTIONARY" => dictionary(path)?,
+        "CRAM" => reads_input::open_cram(file)?,
+        "SAM" => reads_input::file_header(file, stringency)?,
+        "VCF" => {
+            let text = match crate::picard::vcf_lines(path) {
+                Some(mut lines) if !crate::bcf::is_bcf(path) => {
+                    lines.read_header().map_err(unopened)?.0
+                }
+                _ => crate::picard::vcf_text(path)?,
+            };
+            let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| {
+                crate::picard::thrown(failure.error.class(), failure.error.message())
+            })?;
+            let sequences = gatk_tools::vcf_to_interval_list::dictionary(&file.header);
+            return Ok(sequences.map(|sequences| {
+                let record = |sequence: gatk_tools::vcf_to_interval_list::Sequence| {
+                    let mut record = htsjdk_bam::header::SequenceRecord::new(
+                        &sequence.name,
+                        sequence.length as i32,
+                    );
+                    if let Some(assembly) = &sequence.assembly {
+                        record.attributes.set("AS", assembly);
+                    }
+                    record
+                };
+                sequences.into_iter().map(record).collect()
+            }));
+        }
+        // shortcut: the intervals are not read, so a list `IntervalListCodec` refuses passes.
+        _ => {
+            use std::io::BufRead;
+            let (mut list, _) = reads_input::text(file).map_err(unopened)?;
+            if !list.fill_buf().map_err(unopened)?.starts_with(b"@") {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalStateException",
+                    "Interval list file must contain header. ",
+                ));
+            }
+            text_header(list, ValidationStringency::Silent).map_err(unopened)??
+        }
+    };
+    Ok(Some(header.sequences))
 }
+
 /// `SelectVariants.doWork`: the records the arguments select, written as a VCF.
 ///
 /// The tool is a variant walker like `CountVariants`, so the whole startup is shared -- and shared
@@ -28242,7 +28286,7 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
     let donor = required("bam-with-header")?;
     let output = required("output")?;
 
-    let header = donor_header(&donor)?;
+    let header = reads_input::file_header(donor.as_ref(), ValidationStringency::Silent)?;
 
     let writing = || Thrown::user(format!("Error writing to {}", java_absolute_path(&output)));
     let mut out = std::fs::File::create(&output).map_err(|_| writing())?;
@@ -28259,56 +28303,11 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// `SamReaderFactory.makeDefault().validationStringency(SILENT).open(file).getFileHeader()`.
-///
-/// Measured on the reference rather than read from htsjdk: a gzip or BGZF stream whose content is
-/// not `BAM\1` is read as SAM text, like an uncompressed one, and SAM text's header is its leading
-/// `@` lines, so a VCF, an empty file and a bare word all give the empty header.
-fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
-    use std::io::{BufRead, BufReader, Read};
-
-    let unreadable = |reason: &str| {
-        Thrown::non_user(
-            "htsjdk.samtools.util.RuntimeIOException",
-            format!("java.io.FileNotFoundException: {donor} ({reason})"),
-        )
-    };
-    let path = std::path::Path::new(donor);
-    if path.is_dir() {
-        return Err(unreadable("Is a directory"));
-    }
-    let file = std::fs::File::open(path).map_err(|_| unreadable("No such file or directory"))?;
-    let failed =
-        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error}"));
-    // Only as far as the header ends, whatever the size of the file.
-    let mut input: Box<dyn BufRead> = Box::new(BufReader::new(file));
-    let start = input.fill_buf().map_err(failed)?;
-    if start.starts_with(b"CRAM") {
-        // The header container is all `getFileHeader` reads, so no reference is asked for.
-        return htsjdk_cram::reader::CramReader::from_read(input)
-            .map(|reader| reader.header)
-            .map_err(|error| Thrown::non_user(error.java_exception(), error.message()));
-    }
-    if start.starts_with(&[0x1f, 0x8b]) {
-        input = Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(input)));
-    }
-    let mut magic = Vec::new();
-    input
-        .by_ref()
-        .take(4)
-        .read_to_end(&mut magic)
-        .map_err(failed)?;
-    let input = std::io::Cursor::new(&magic).chain(input);
-    if magic == gatk_tools::read_walker_refusal::BAM_MAGIC {
-        return htsjdk_bam::reader::BamStreamReader::new(input)
-            .map(|reader| reader.header.text)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error:?}")));
-    }
-    text_header(input).map_err(failed)?
-}
-
 /// `SAMTextHeaderCodec.decode`, which reads a text's leading `@` lines.
-fn text_header(mut input: impl std::io::BufRead) -> std::io::Result<Result<SamHeader, Thrown>> {
+fn text_header(
+    mut input: impl std::io::BufRead,
+    stringency: ValidationStringency,
+) -> std::io::Result<Result<SamHeader, Thrown>> {
     let mut leading = Vec::new();
     while input.fill_buf()?.starts_with(b"@") {
         input.read_until(b'\n', &mut leading)?;
@@ -28316,7 +28315,9 @@ fn text_header(mut input: impl std::io::BufRead) -> std::io::Result<Result<SamHe
     let leading = String::from_utf8_lossy(&leading);
     // `SAMTextHeaderCodec.decode` fills a `new SAMFileHeader()`, whose constructor has already set
     // `VN:1.6`: a text with no `@HD` keeps that line, and one with an `@HD` overwrites it in place.
-    Ok(decoded_header(&leading).map(|parsed| {
+    let decoded = decode_header(&leading)
+        .and_then(|(header, errors)| report(&errors, None, stringency).map(|()| header));
+    Ok(decoded.map_err(reads_traversal_error).map(|parsed| {
         let mut header = SamHeader::default();
         for (key, value) in parsed.attributes.iter() {
             header.attributes.set(key, value);

@@ -102,7 +102,7 @@ fn magic(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// The file at `path`, inflated when it is compressed, and whether it is.
-fn text(path: &Path) -> std::io::Result<(Box<dyn BufRead + Send>, bool)> {
+pub(crate) fn text(path: &Path) -> std::io::Result<(Box<dyn BufRead + Send>, bool)> {
     let file = gatk_engine::reads::open_path(path)?;
     let mut file = std::io::BufReader::with_capacity(1 << 20, file);
     if !gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf()?) {
@@ -140,7 +140,7 @@ pub(crate) fn cram_source(
     stringency: ValidationStringency,
     disq: bool,
 ) -> Result<ReadsDataSource, Thrown> {
-    let header = open_cram(path)?.header;
+    let header = open_cram(path)?;
     let validation = Validation::new(&header, stringency, true);
     let index = index.map(|index| cram_index(index, &header)).transpose()?;
     let indexed = index.is_some();
@@ -405,9 +405,15 @@ pub(crate) fn write_scratch(
     Ok((scratch, bai))
 }
 
-/// The CRAM at `path` as htsjdk-cram reads it, its header read.
-pub(crate) fn open_cram(path: &Path) -> Result<htsjdk_cram::reader::CramReader<'static>, Thrown> {
-    htsjdk_cram::reader::CramReader::from_read(Containers::open(path, None)?).map_err(cram_refusal)
+/// The header of the CRAM at `path`.
+pub(crate) fn open_cram(path: &Path) -> Result<SamHeader, Thrown> {
+    let containers = Containers::open(path, None)?;
+    if containers.major > 0 {
+        return super::cram_header(&containers.sam_header);
+    }
+    // What it starts with is not whole, which htsjdk-cram says.
+    let reader = htsjdk_cram::reader::CramReader::from_read(containers);
+    Ok(reader.map_err(cram_refusal)?.header)
 }
 
 pub(crate) fn cram_refusal(error: htsjdk_cram::reader::CramError) -> Thrown {
@@ -554,6 +560,8 @@ struct Containers {
     query: Option<Query>,
     /// Zero for a file whose start does not parse.
     major: u8,
+    /// The content of the block that holds the SAM header.
+    sam_header: Vec<u8>,
     /// Where the next container starts, and the bytes before it still to hand over.
     at: u64,
     kept: std::ops::Range<u64>,
@@ -711,6 +719,7 @@ impl Containers {
             length,
             query,
             major: 0,
+            sam_header: Vec::new(),
             at: length,
             kept: 0..length,
             container: false,
@@ -722,8 +731,9 @@ impl Containers {
             damaged: None,
         };
         match containers.parse(0, |bytes| super::cram_preamble(bytes).ok())? {
-            Some(Ok((definition, _, at))) => {
+            Some(Ok((definition, sam_header, at))) => {
                 containers.major = definition.major;
+                containers.sam_header = sam_header;
                 containers.at = at as u64;
                 containers.kept = 0..containers.at.min(length);
                 containers.done = false;
@@ -1273,27 +1283,46 @@ fn leading_header_lines(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::i
     }
 }
 
-/// The header of reads that are not a BAM, without reading past it: a CRAM's (which, like
-/// `ReadsPathDataSource`, takes a `--reference` to open), or the leading `@` lines of text, so a
-/// VCF or a BED handed over as reads has an empty one.
-pub(crate) fn non_bam_header(parser: &Parser, path: &Path) -> Result<SamHeader, Thrown> {
-    let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
-    let (mut reader, _) = text(path).map_err(unreadable)?;
-    if reader.fill_buf().map_err(unreadable)?.starts_with(b"CRAM") {
-        if argument(parser, "reference").is_none() {
-            return Err(Thrown::user(
-                "A reference file is required when using CRAM files.  A reference is specified \
-                 with the -R command line argument.",
-            ));
-        }
-        return htsjdk_cram::reader::CramReader::from_read(reader)
-            .map(|reader| reader.header)
-            .map_err(|error| Thrown::non_user(error.java_exception(), error.message()));
+/// The header of the reads at `path`, without reading past it. A CRAM takes a `--reference` to open,
+/// like `ReadsPathDataSource`.
+pub(crate) fn reads_header(parser: &Parser, path: &Path) -> Result<SamHeader, Thrown> {
+    if argument(parser, "reference").is_none() && magic(path).is_ok_and(|magic| magic == b"CRAM") {
+        return Err(Thrown::user(
+            "A reference file is required when using CRAM files.  A reference is specified \
+             with the -R command line argument.",
+        ));
     }
-    let text = leading_header_lines(&mut reader, &mut Vec::new()).map_err(unreadable)?;
-    decode_header(&String::from_utf8_lossy(&text))
-        .and_then(|(header, errors)| report(&errors, None, stringency(parser)).map(|()| header))
-        .map_err(reads_traversal_error)
+    file_header(path, stringency(parser))
+}
+
+/// `SamReaderFactory.getFileHeader`: a BAM's, a CRAM's, or the leading `@` lines of any other file,
+/// so a VCF's or a BED's is empty.
+pub(crate) fn file_header(
+    path: &Path,
+    stringency: ValidationStringency,
+) -> Result<SamHeader, Thrown> {
+    let unopened = |reason| {
+        Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            format!(
+                "java.io.FileNotFoundException: {} ({reason})",
+                path.display()
+            ),
+        )
+    };
+    if path.is_dir() {
+        return Err(unopened("Is a directory"));
+    }
+    if !path.exists() {
+        return Err(unopened("No such file or directory"));
+    }
+    if !is_sam_text(path) {
+        let source = open_reads_against(path, None, stringency)?;
+        return Ok(source.header().clone());
+    }
+    let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
+    let (text, _) = text(path).map_err(unreadable)?;
+    super::text_header(text, stringency).map_err(unreadable)?
 }
 
 #[cfg(test)]
