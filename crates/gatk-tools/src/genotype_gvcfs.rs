@@ -91,7 +91,7 @@ pub enum Dbsnp {
 pub type DbsnpRecords = Box<dyn Iterator<Item = Result<VariantContext, String>>>;
 
 /// The same records from no later than the first one that starts at or after a position of a
-/// contig, by the file's index; `None` when it does not say.
+/// contig, by the file's index: none for a contig without records; `None` when it does not say.
 pub type DbsnpSeek = Box<dyn Fn(&str, i64) -> Option<DbsnpRecords>>;
 
 /// The records of a sorted `--dbsnp` read as the sites asked about advance, holding only the
@@ -114,6 +114,8 @@ pub struct DbsnpCursor {
     found: Vec<VariantContext>,
     /// The contigs the cursor has gone past, asked about or skipped.
     passed: std::collections::HashSet<String>,
+    /// Whether the index has moved the cursor, past contigs that `passed` does not name.
+    moved: bool,
 }
 
 impl DbsnpCursor {
@@ -156,6 +158,7 @@ impl DbsnpCursor {
             self.records = records;
             (self.ahead, self.last) = (None, None);
             self.passed.clear();
+            self.moved = true;
             self.contig = Some(contig.to_string());
             self.reached = false;
         } else if here {
@@ -164,7 +167,7 @@ impl DbsnpCursor {
             ));
         } else {
             // A contig already gone past may have had records the cursor skipped.
-            if self.passed.contains(contig) {
+            if self.moved || self.passed.contains(contig) {
                 return Err(format!(
                     "{contig} asked about after the --dbsnp cursor left it"
                 ));
@@ -238,6 +241,7 @@ impl Dbsnp {
             last: None,
             found: Vec::new(),
             passed: std::collections::HashSet::new(),
+            moved: false,
         })))
     }
 

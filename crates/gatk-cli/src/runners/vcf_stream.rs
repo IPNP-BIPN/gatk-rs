@@ -60,8 +60,7 @@ enum Index {
 
 pub(crate) struct VcfStream {
     output: String,
-    /// Where the bytes go until [`VcfStream::finish`]; the output itself when it is not a
-    /// regular file (`/dev/stdout`), which cannot be renamed onto.
+    /// Where the bytes go until [`VcfStream::finish`]: [`waiting_path`].
     partial: String,
     body: Option<Body>,
     index: Index,
@@ -92,12 +91,7 @@ impl VcfStream {
             super::flag(parser, "create-output-variant-index") && (!spark || block_compressed);
         let create_md5 = super::flag(parser, "create-output-variant-md5") && !spark;
         let (level, _) = super::output_compression(parser);
-        let special = std::fs::metadata(output).is_ok_and(|meta| !meta.is_file());
-        let partial = if special {
-            output.to_string()
-        } else {
-            format!("{output}.partial-{}", std::process::id())
-        };
+        let partial = waiting_path(output);
         let index = if !create_index {
             Index::None
         } else {
@@ -219,9 +213,7 @@ impl VcfStream {
     /// The run ends without the file: what was written goes.
     pub(crate) fn abandon(self) {
         drop(self.body);
-        if self.partial != self.output {
-            let _ = std::fs::remove_file(&self.partial);
-        }
+        let _ = std::fs::remove_file(&self.partial);
     }
 
     /// The file closed and put in place, then its md5, then its index: the order and the
@@ -275,9 +267,7 @@ impl VcfStream {
             return Err(could_not(error));
         }
         drop(file);
-        if self.partial != output {
-            std::fs::rename(&self.partial, &output).map_err(could_not)?;
-        }
+        put_in_place(&self.partial, &output).map_err(could_not)?;
         if let Some(md5) = md5 {
             let digest = u128::from_be_bytes(md5.finalize().into());
             super::write_file(
@@ -286,6 +276,9 @@ impl VcfStream {
             )?;
         }
         let companion = index_feature_file::default_output(&output);
+        if !matches!(self.index, Index::None) {
+            index_can_follow(&output)?;
+        }
         let index = match self.index {
             Index::None => return Ok(()),
             Index::Tribble(index) => index.finish(
@@ -318,6 +311,69 @@ impl VcfStream {
         self.abandon();
         Thrown::non_user(PORT_FAILURE, message)
     }
+}
+
+/// Whether `output` is not a file to rename onto: a pipe, a device, or this process's own standard
+/// output, which stays `/dev/stdout` when the shell sent it to a regular file.
+pub(crate) fn special(output: &str) -> bool {
+    ["/dev/stdout", "/dev/stderr"].contains(&output)
+        || output.starts_with("/dev/fd/")
+        || output.starts_with("/proc/")
+        || std::fs::metadata(output).is_ok_and(|meta| !meta.is_file())
+}
+
+/// Where an output being written waits for its end: beside it, or in the temporary directory for a
+/// [`special`] one, which a run that starts again would otherwise write twice.
+pub(super) fn waiting_path(output: &str) -> String {
+    static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let process = std::process::id();
+    if special(output) {
+        let n = WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("gatk-rs-{process}-{n}.partial");
+        return std::env::temp_dir().join(name).display().to_string();
+    }
+    format!("{output}.partial-{process}")
+}
+
+/// The finished file at `partial` becomes `output`.
+pub(super) fn put_in_place(partial: &str, output: &str) -> std::io::Result<()> {
+    if !special(output) {
+        return std::fs::rename(partial, output);
+    }
+    let copied = std::fs::File::open(partial).and_then(|mut from| {
+        if output == "/dev/stdout" {
+            // Not opened again: on Linux that would start over what is already in the file.
+            let mut to = std::io::stdout().lock();
+            return std::io::copy(&mut from, &mut to).and_then(|_| to.flush());
+        }
+        let mut to = std::fs::OpenOptions::new().write(true).open(output)?;
+        std::io::copy(&mut from, &mut to).map(drop)
+    });
+    let _ = std::fs::remove_file(partial);
+    copied
+}
+
+/// htsjdk writes the records to a pipe and then refuses the index it was asked for.
+pub(super) fn index_can_follow(output: &str) -> Result<(), Thrown> {
+    if !std::fs::metadata(output).is_ok_and(|meta| !meta.is_file()) {
+        return Ok(());
+    }
+    if [".vcf", ".vcf.gz", ".vcf.bgz"]
+        .iter()
+        .any(|end| output.ends_with(end))
+    {
+        return Err(Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            format!(
+                "Unable to close index for file://{}",
+                super::java_absolute_path(output)
+            ),
+        ));
+    }
+    Err(Thrown::non_user(
+        "java.lang.NullPointerException",
+        "Cannot invoke \"java.nio.file.Path.toAbsolutePath()\" because \"featurePath\" is null",
+    ))
 }
 
 /// An index refusal as the tool reports it.

@@ -48,7 +48,7 @@ pub use funcotator::{funcotate_segments, funcotator, funcotator_data_source_down
 pub type Outcome = Result<Option<String>, Thrown>;
 
 mod haplotype_caller;
-mod vcf_stream;
+pub(crate) mod vcf_stream;
 pub use haplotype_caller::{
     haplotype_caller, haplotype_caller_modes, haplotype_caller_spark, ramped_haplotype_caller,
     reads_pipeline_spark,
@@ -6681,8 +6681,8 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
 pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
     use gatk_tools::left_align_and_trim_variants as align;
 
-    if left_align_and_trim_streamed(parser).is_some() {
-        return Ok(Some("SUCCESS".to_string()));
+    if let Some(written) = left_align_and_trim_streamed(parser) {
+        return written.map(|()| Some("SUCCESS".to_string()));
     }
     let VariantWalkerStart {
         input,
@@ -6785,8 +6785,9 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
 
 /// [`left_align_and_trim_variants`] with the records read, aligned and written one at a time,
 /// for a run with no `-L`, whose traversal is the file's own order. `None` on any refusal, having
-/// written nothing, so the whole run then refuses in its own words and order.
-fn left_align_and_trim_streamed(parser: &Parser) -> Option<()> {
+/// written nothing, so the whole run then refuses in its own words and order; a refusal once the
+/// file is written (its index's) is the run's.
+fn left_align_and_trim_streamed(parser: &Parser) -> Option<Result<(), Thrown>> {
     use gatk_tools::left_align_and_trim_variants as align;
 
     let (start, stream) =
@@ -6851,7 +6852,7 @@ fn left_align_and_trim_streamed(parser: &Parser) -> Option<()> {
             )
             .ok()?;
     }
-    writer.finish(parser).ok()
+    Some(writer.finish(parser))
 }
 
 /// `createVCFHeaderLineList` and the samples: the header [`left_align_and_trim_variants`] writes.
@@ -21296,9 +21297,14 @@ fn dbsnp_cursor(path: &str) -> Option<gatk_tools::genotype_gvcfs::Dbsnp> {
         )
     };
     let path = path.to_string();
+    let index = genomicsdb_import_runner::linear_index(&format!("{path}.tbi"));
     let seek = move |contig: &str, start: i64| {
+        // A contig the index does not name has no record.
+        let Some((_, offsets)) = index.as_ref()?.iter().find(|(name, _)| name == contig) else {
+            return Some(Box::new(std::iter::empty()) as DbsnpRecords);
+        };
         let start = i32::try_from(start).ok()?;
-        genomicsdb_import_runner::seek_to(&path, &format!("{path}.tbi"), contig, start).map(records)
+        genomicsdb_import_runner::open_at(&path, offsets, start).map(records)
     };
     Some(Dbsnp::cursor(records(reader), Box::new(seek)))
 }
@@ -23651,6 +23657,7 @@ fn write_variant_companions(
     if !create_index {
         return Ok(());
     }
+    vcf_stream::index_can_follow(output)?;
     // `getBestAvailableSequenceDictionary`. A variant walker's is the driving variants' own, which
     // is the header's contig lines, unless every length is unknown (`isSequenceDictionaryFromIndex`):
     // then, as for any other tool, the master dictionary and then the reference's come first. A VCF
@@ -23823,7 +23830,7 @@ impl VariantStreamWriter {
         create_index: bool,
         create_md5: bool,
     ) -> Result<Self, Thrown> {
-        let partial = PartialFile(format!("{output}.partial"));
+        let partial = PartialFile(vcf_stream::waiting_path(output));
         let mut tabix = None;
         // A BCF is encoded from the whole text, as `write_variant_file` does it.
         let sink =
@@ -23984,14 +23991,18 @@ impl VariantStreamWriter {
                 "the records could not be indexed as they were written",
             ));
         }
-        std::fs::rename(&self._partial.0, output).map_err(failed)?;
-
         let streamed = self.tabix.filter(|tabix| !tabix.failed);
         let index_from_file = self.create_index && streamed.is_none() && self.tribble.is_none();
-        if self.create_md5 || index_from_file {
-            // shortcut: an MD5 or a refused tabix read the whole output back, as the whole-text
-            // writer held it; stream them too when a large run asks for one.
-            let bytes = std::fs::read(output).map_err(failed)?;
+        // Read before the output is in place: a pipe gives nothing back.
+        let size = std::fs::metadata(&self._partial.0).map_err(failed)?.len() as i64;
+        // shortcut: an MD5 or a refused tabix read the whole output back, as the whole-text
+        // writer held it; stream them too when a large run asks for one.
+        let whole = (self.create_md5 || index_from_file)
+            .then(|| std::fs::read(&self._partial.0))
+            .transpose()
+            .map_err(failed)?;
+        vcf_stream::put_in_place(&self._partial.0, output).map_err(failed)?;
+        if let Some(bytes) = whole {
             let text = if output.ends_with(".gz") || output.ends_with(".bgz") {
                 String::from_utf8_lossy(
                     &gatk_engine::bgzf::decompress_all(&bytes)
@@ -24013,7 +24024,7 @@ impl VariantStreamWriter {
         }
         if let Some((index, contigs)) = self.tribble {
             let dictionary = self.index_dictionary.as_deref().unwrap_or(&contigs);
-            let size = std::fs::metadata(output).map_err(failed)?.len() as i64;
+            vcf_stream::index_can_follow(output)?;
             let index = index.finish(dictionary, output, size, modified_millis(output));
             let companion = index_feature_file::default_output(output);
             std::fs::write(&companion, index).map_err(|error| {
@@ -24024,6 +24035,7 @@ impl VariantStreamWriter {
             })?;
         }
         if let Some(tabix) = streamed {
+            vcf_stream::index_can_follow(output)?;
             let (level, _) = output_compression(parser);
             let index = index_feature_file::write_tabix(tabix.creator, end, &tabix.source, level)
                 .map_err(|refusal| Thrown {
@@ -32150,6 +32162,48 @@ mod on_the_fly_index_tests {
         let mut whole = OnTheFlyIndex::new();
         whole.add_text(&lines.concat());
         assert_eq!(whole.at, written);
+    }
+}
+
+#[cfg(test)]
+mod dbsnp_cursor_tests {
+    /// The sites come in the reference's order, whatever the file's: a contig the file lacks, or
+    /// one asked about ahead of its first record, where htsjdk's index holds 0, loses no record.
+    #[test]
+    fn a_contig_missing_or_out_of_order_loses_no_record() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("gatk-cli-dbsnp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        for (order, on_chr2) in [
+            (["chr1", "chr10"].as_slice(), 0),
+            (&["chr10"], 0),
+            (&["chr1", "chr10", "chr2"], 1),
+        ] {
+            let path = dir.join(format!("{}.vcf.gz", order.concat()));
+            let mut text = "##fileformat=VCFv4.2\n".to_string();
+            for contig in order {
+                text.push_str(&format!("##contig=<ID={contig},length=100000>\n"));
+            }
+            text.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+            for contig in order {
+                text.push_str(&format!("{contig}\t40000\trs1\tA\tC\t.\t.\t.\n"));
+            }
+            let mut writer =
+                htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(&path).expect("a file"));
+            writer.write_all(text.as_bytes()).expect("written");
+            writer.finish().expect("finished");
+            let path = path.display().to_string();
+            let args = ["IndexFeatureFile", "-I", &path].map(str::to_string);
+            assert_eq!(crate::run(&args).status, 0);
+            let cursor = super::dbsnp_cursor(&path).expect("a cursor");
+            let found =
+                |contig, start| cursor.starting_at(contig, start).expect("no refusal").len();
+            assert_eq!(found("chr1", 40_000), usize::from(order[0] == "chr1"));
+            assert_eq!(found("chr2", 40_000), on_chr2, "{order:?}");
+            assert_eq!(found("chr10", 5_000), 0, "{order:?}");
+            assert_eq!(found("chr10", 40_000), 1, "{order:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

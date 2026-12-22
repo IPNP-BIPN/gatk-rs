@@ -1066,10 +1066,11 @@ pub(crate) fn open_at(
 ) -> Option<crate::vcf_stream::LineReader> {
     use std::io::{Read, Seek};
     let window = (usize::try_from(start.max(1) - 1).ok()? >> 14).min(offsets.len().checked_sub(1)?);
-    // An empty window may hold 0: the last earlier one that is not.
-    let offset = *offsets[..=window]
-        .iter()
-        .rev()
+    // htsjdk leaves 0 in an empty window: the last earlier one that is not, or, ahead of the
+    // contig's first record, that record's.
+    let (before, after) = offsets.split_at(window + 1);
+    let offset = *(before.iter().rev())
+        .chain(after)
         .find(|offset| **offset != 0)?;
     let mut file = std::fs::File::open(path).ok()?;
     file.seek(std::io::SeekFrom::Start(offset >> 16)).ok()?;
@@ -1244,6 +1245,7 @@ mod tests {
         let mut text = String::from(
             "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=400000>\n\
              ##contig=<ID=chr2,length=400000>\n\
+             ##contig=<ID=chr3,length=400000>\n\
              ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
         );
@@ -1259,6 +1261,8 @@ mod tests {
                 step += 1;
             }
         }
+        // Its first windows are empty, and htsjdk leaves 0 for them.
+        records.push(("chr3".to_string(), 100_000, 100_000));
         for (contig, start, end) in &records {
             text.push_str(&format!(
                 "{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\n"
@@ -1282,7 +1286,7 @@ mod tests {
             })
             .collect();
         let mut seeked_somewhere = false;
-        for contig in ["chr1", "chr2"] {
+        for contig in ["chr1", "chr2", "chr3"] {
             for start in [
                 1, 2, 16_384, 16_385, 40_000, 99_999, 250_000, 299_999, 350_000,
             ] {
@@ -1308,6 +1312,7 @@ mod tests {
             }
         }
         assert!(seeked_somewhere);
+        assert!(seek_to(&path, &format!("{path}.tbi"), "chr3", 1).is_some());
         assert!(seek_to(&path, &format!("{path}.tbi"), "chrX", 1).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
