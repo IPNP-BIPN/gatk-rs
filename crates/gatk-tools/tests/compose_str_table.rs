@@ -86,15 +86,25 @@ fn check(
     max_repeat: usize,
     intervals: &[(String, i64, i64)],
 ) {
+    let contigs = contigs(text);
+    let names: Vec<String> = contigs.iter().map(|(name, _)| name.clone()).collect();
+    let lengths: Vec<i64> = contigs
+        .iter()
+        .map(|(_, bases)| bases.len() as i64)
+        .collect();
     let result = scan(
-        &contigs(text),
+        &names,
+        &lengths,
         intervals,
         Settings {
             max_period,
             max_repeat,
         },
         &table,
-    );
+        |index| Ok::<_, ()>(contigs[index].1.clone()),
+        |_| (),
+    )
+    .expect("the bases are in memory");
     assert_eq!(result.emitted, sites(text, label), "{label}");
 }
 

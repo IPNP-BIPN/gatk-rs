@@ -38,6 +38,15 @@
 
 use gatk_barclay::{Parser, Value};
 
+/// Local copy, remote path: the paths `remote::run_staged` put on the command line, which the
+/// recorded line names as the user gave them, as GATK records a `gs://` path it read through NIO.
+static STAGED: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+/// Set once, by `remote::run_staged`, before the tool runs.
+pub fn set_staged_paths(paths: Vec<(String, String)>) {
+    let _ = STAGED.set(paths);
+}
+
 /// `NULL_ARGUMENT_STRING`, which is what a default has to differ from to be printed.
 pub const NULL_ARGUMENT_STRING: &str = "null";
 
@@ -91,11 +100,11 @@ fn has_tag(value: &Value) -> bool {
     }
 }
 
-/// Each value of a tagged argument as Barclay prints it: the tag joins the NAME, and a
-/// `FeatureInput` the user named prints `tag:absolutePath` (`FeatureInput.toString`).
-///
-/// shortcut: a tag's `key=value` attributes are not printed, as no measured line carries one;
-/// upgrade when one does.
+/// Each value of a tagged argument as Barclay prints it: `TaggedArgumentParser.getDisplayString`
+/// joins `:tag` and then `,key=value` for each attribute to the NAME, in the order typed (the
+/// attributes are a `LinkedHashMap`). A `FeatureInput` the user named prints `tag:absolutePath`
+/// (`FeatureInput.toString`), and any other `GATKPath` prints its raw string followed by that same
+/// display string with an empty name (`GATKPath.toString`).
 fn tagged_pairs(definition: &gatk_barclay::Definition) -> Vec<(String, String)> {
     let values = match &definition.value {
         Value::List(values) => values.clone(),
@@ -108,14 +117,24 @@ fn tagged_pairs(definition: &gatk_barclay::Definition) -> Vec<(String, String)> 
             ..
         }
     );
+    let gatk_path = matches!(
+        definition.class,
+        gatk_barclay::ValueClass::Constructed {
+            simple_name: "GATKPath",
+            ..
+        }
+    );
     values
         .iter()
         .map(|value| match value {
             Value::Tagged {
                 value,
                 tag: Some(tag),
-                ..
+                attributes,
             } => {
+                let display: String = std::iter::once(format!(":{tag}"))
+                    .chain(attributes.iter().map(|(key, val)| format!(",{key}={val}")))
+                    .collect();
                 let shown = if feature_input {
                     let absolute = if value.contains("://") {
                         value.clone()
@@ -125,10 +144,12 @@ fn tagged_pairs(definition: &gatk_barclay::Definition) -> Vec<(String, String)> 
                             .unwrap_or_else(|_| value.clone())
                     };
                     format!("{tag}:{absolute}")
+                } else if gatk_path {
+                    format!("{value}{display}")
                 } else {
                     value.clone()
                 };
-                (format!("{}:{tag}", definition.long_name()), shown)
+                (format!("{}{display}", definition.long_name()), shown)
             }
             other => (definition.long_name().to_string(), display_one(other)),
         })
@@ -198,6 +219,9 @@ pub fn expanded(class_name: &str, parser: &Parser) -> String {
         } else {
             push(&mut line, definition.long_name(), values);
         }
+    }
+    for (local, remote) in STAGED.get().into_iter().flatten() {
+        line = line.replace(local.as_str(), remote);
     }
     line
 }

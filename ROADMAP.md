@@ -24,9 +24,9 @@ when they are stale.
 |---|---|---|
 | **htsjdk-rs** (vendored at `a3c0cfa3`) | the I/O and math foundation | 103 conformance suites over 103 cases, 103 oracle-backed |
 | **picard-rs** (vendored at `3a2921df`) | 121 Picard-origin tools, 121 with a covering array | 124 suites over 140 cases, 119 oracle-backed and 5 golden-pending; t=2 arrays at 1.000: 121 of 121 |
-| **gatk-rs** | 208 tools declared (191 GATK-origin) | 368 conformance suites over 373 cases, 368 oracle-backed. t=2 arrays at 1.000: 208 of 208. t=3 arrays: 11 committed, none measured yet. Fuzzer: 190 tools, 0 divergences |
+| **gatk-rs** | 208 tools declared (191 GATK-origin) | 372 conformance suites over 377 cases, 372 oracle-backed. t=2 arrays at 1.000: 208 of 208. t=3 arrays: 11 committed, 11 measured, 11 at 1.000. Fuzzer: 208 tools, 0 divergences |
 
-Across the three repositories: **590 oracle-backed suites**. Inventory: **312 tools** (191 GATK-origin, 121 Picard-origin), ~13,363 arguments.
+Across the three repositories: **594 oracle-backed suites**. Inventory: **312 tools** (191 GATK-origin, 121 Picard-origin), ~13,363 arguments.
 <!-- counts:end -->
 The generated dashboard ([docs/STATUS.md](docs/STATUS.md)) puts **all 312 tools** in an
 oracle-backed state. What oracle-backed does not yet say is the whole argument surface.
@@ -399,7 +399,7 @@ copy, which is a worse position than reading the source rather than a better one
       learn Rust to check the port. `tools/audit/comment_density.py --check` is a ratchet, not a
       floor: it fails only when a file already on the list loses its explanations
 - [ ] the tranches, in the order a reader needs them: the engine's numeric primitives, then the
-      likelihood matrix, then the annotations, then the readers and writers. **13 of the 475 files
+      likelihood matrix, then the annotations, then the readers and writers. **61 of the 475 files
       under `crates/*/src/`** in this repository are on `tools/audit/commented.txt`; htsjdk-rs has
       159 and picard-rs 279, so 913 across the three (tests are out of scope: a fixture table
       explains itself)
@@ -1162,23 +1162,27 @@ Everything downstream inherits these, so they are front-loaded.
       SSE ones" as the thing that could put this entry beside `Math.pow`. Measured, they do not.
       AVX512 remains untested, because QEMU's TCG drops the feature bits and no available host has
       it.
-- [~] **jmath**. The target is **not** "the corpus reaches 100%": its columns are `java.lang.Math`,
+- [x] **jmath**. The target is **not** "the corpus reaches 100%": its columns are `java.lang.Math`,
       whose remaining divergent functions can only be made exact by transcribing GPL2 source, so
       that is unreachable by construction. htsjdk-rs decision 0023 replaced it with "every function
       a ported call site reaches is exact, and every one that cannot be is named at the call site".
 
-      **The rule was written down and the list was not.** It is now, in
-      `docs/numeric-functions-a-ported-call-site-reaches.md`, built by walking the call sites rather
-      than the library. Eight functions are reached through jmath and every one is exact or
-      bounded; **six call sites reach the host libm directly**, and those are the whole of the gap:
-      four `powf`, one `exp` in the activity profile that should be `strict_math::exp`, and
-      `log1mexp`'s `ln_1p`/`expm1` pair, which nothing in G1 reaches. `StrictMath.exp` and
-      `StrictMath.pow` are exact and `Math.exp`/`Math.pow` are each bounded at **1 ulp**
-      (decisions 0025 and 0027).
+      **Met, by that definition** (W11). `docs/numeric-functions-a-ported-call-site-reaches.md`
+      walks every host transcendental in `crates/*/src`, not the six the first list named.
+      `Math.log`, `Math.log10`, `Math.log1p`, `Math.expm1` and `Math.sqrt` are exact on every host:
+      the first two correctly rounded, the next two FDLIBM because `Math` delegates to `StrictMath`
+      for them (htsjdk-rs decision 0051). The `powi` sites left are exact, measured on the oracle.
+      What cannot be exact goes through two named functions: `java_math_exp` (`Math.exp`: exact
+      on aarch64, the host `exp` on x86-64) and `java_math_pow` (`Math.pow`: the host `pow`). On
+      x86-64 both stand in for HotSpot stubs that are GPL2, at 1 ulp from fdlibm and measured
+      closer with the host libm (decisions 0014, 0025, 0027). Four sites call `StrictMath` for a
+      `Math` function and say so at the site, each held by a suite. `tools/audit/arithmetic.py` holds
+      the line: 155 counted host calls before, 77 after, none of them unnamed (two `exp`s, in
+      `log10OneMinusPow10` and `BetaBinomialDistribution.probability`, stay the host's on every
+      target and say why at the site).
 
-      `BinomialDistribution` and SVD, the other two names this entry used to carry, are **not
-      reached by anything ported**: both are Mutect2-family and therefore Milestone G3. The honest
-      entry for them is "waits for G3" rather than "remaining" 
+      `BinomialDistribution` and SVD, the other two names this entry used to carry, are ports and
+      not libm calls: `jmath::binomial` and commons-math3's `SingularValueDecomposition`
 - [x] the BGZF surface that exists today is cross-checked on real x86-64. The `bgzf` and
       `bgzf-termination` suites run on `ubuntu-latest`, which is real hardware, so every BGZF
       golden is re-derived off emulation on every push; decision 0007's addendum measured it

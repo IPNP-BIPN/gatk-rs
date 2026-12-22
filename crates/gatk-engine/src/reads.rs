@@ -36,9 +36,7 @@
 //! are this programme's own ports, because what a record *is* is htsjdk's decision.
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{BufReader, Read};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
@@ -382,13 +380,13 @@ pub fn minimum_offset(linear_index: &[u64], start_pos: i32) -> u64 {
 /// open file, which an inflating thread reads from.
 #[derive(Clone)]
 struct CompressedFile {
-    file: Arc<File>,
+    file: Arc<htsjdk_nio::Input>,
     len: u64,
 }
 
 /// What `BufReader` sits on: the file from a position, read forward.
 struct At<'a> {
-    file: &'a File,
+    file: &'a htsjdk_nio::Input,
     pos: u64,
 }
 
@@ -415,9 +413,9 @@ impl CompressedFile {
     /// directory is refused.
     fn open(path: &Path) -> Result<CompressedFile, ReadsError> {
         let io = |error: std::io::Error| ReadsError::Io(error.to_string());
-        let file = File::open(path).map_err(io)?;
+        let file = open_path(path).map_err(io)?;
         file.read_at(&mut [0u8; 1], 0).map_err(io)?;
-        let len = file.metadata().map_err(io)?.len();
+        let len = file.len().map_err(io)?;
         Ok(CompressedFile {
             file: Arc::new(file),
             len,
@@ -461,6 +459,30 @@ impl CompressedFile {
 fn malformed(error: impl std::fmt::Debug) -> ReadsError {
     ReadsError::Malformed(format!("{error:?}"))
 }
+
+/// Where up to `count` blocks from `address` end, walking only frames `BgzfReader::next_block`
+/// would accept: `address` itself where it cannot vouch for the first.
+fn frames(compressed: &CompressedFile, address: u64, count: usize) -> Result<u64, ReadsError> {
+    let mut end = address;
+    for _ in 0..count {
+        let Some(head) = compressed.get(end, 18)? else {
+            break;
+        };
+        if head[..4] != [0x1f, 0x8b, 8, 4] || u16::from_le_bytes([head[10], head[11]]) != 6 {
+            break;
+        }
+        let length = u64::from(u16::from_le_bytes([head[16], head[17]])) + 1;
+        if length < 18 || end + length > compressed.len() {
+            break;
+        }
+        end += length;
+    }
+    Ok(end)
+}
+
+/// How many blocks a tail cursor inflates at once where it has no prefetch: at most 4 MiB either
+/// side of the inflate.
+const STREAM_BLOCKS: usize = 64;
 
 /// How many inflated blocks a reader is handed at once, and how many such handfuls wait ready:
 /// at most a few MiB ahead of the record being decoded.
@@ -569,7 +591,7 @@ fn decides(start: &[u8]) -> bool {
 /// The start of a file, as `std::fs::read` would have begun it: up to the end of its first line
 /// and at least four bytes, or the whole of a shorter file. `None` where the read is refused.
 pub fn file_start(path: &Path) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
+    let mut file = open_path(path).ok()?;
     let mut start = Vec::new();
     let mut buffer = [0u8; 1 << 16];
     while !decides(&start) {
@@ -581,6 +603,35 @@ pub fn file_start(path: &Path) -> Option<Vec<u8>> {
         }
     }
     Some(start)
+}
+
+/// A local path, or a `gs://`, `s3://` or `http(s)://` URL read by ranges, as GATK's
+/// `IOUtils.getPath` hands either to htsjdk.
+pub fn open_path(path: &Path) -> std::io::Result<htsjdk_nio::Input> {
+    htsjdk_nio::open(&path.to_string_lossy())
+}
+
+/// `std::fs::read`, for a local path or a remote URL.
+pub fn read_path(path: &Path) -> std::io::Result<Vec<u8>> {
+    htsjdk_nio::read(&path.to_string_lossy())
+}
+
+/// `Path::exists`, for a local path or a remote URL; a remote error reads as absent.
+pub fn path_exists(path: &Path) -> bool {
+    htsjdk_nio::exists(&path.to_string_lossy()).unwrap_or(false)
+}
+
+/// `SamFiles.findIndex` for a local path or a remote URL: `x.bai`, then `x.bam.bai`.
+pub fn find_index(path: &Path) -> Option<std::path::PathBuf> {
+    let text = path.to_string_lossy();
+    if !htsjdk_nio::is_remote(&text) {
+        return htsjdk_bam::sam_files::find_index(path);
+    }
+    let stem = text.strip_suffix(".bam").map(|stem| format!("{stem}.bai"));
+    stem.into_iter()
+        .chain([format!("{text}.bai")])
+        .map(std::path::PathBuf::from)
+        .find(|candidate| path_exists(candidate))
 }
 
 /// [`file_start`] of the inflated stream: a block it cannot inflate is refused.
@@ -617,6 +668,35 @@ pub struct ReadsDataSource {
     /// ends with the unplaced unmapped reads. Like the reference's, it is part of the traversal
     /// bounds the data source holds rather than an argument of each traversal.
     traverse_unmapped: bool,
+    /// The other inputs when `--input` named more than one: this source is the first, its header
+    /// the merged one, and its traversals `MergingSamRecordIterator`'s over every input.
+    merge: Option<Box<Merge>>,
+}
+
+/// What `SamFileHeaderMerger` maps an input's ids to, for the records `MergingSamRecordIterator`
+/// hands out: every id of the input, collided or not.
+#[derive(Debug, Clone, Default)]
+pub struct InputTranslation {
+    pub read_groups: std::collections::HashMap<String, String>,
+    pub programs: std::collections::HashMap<String, String>,
+}
+
+/// The merger's answer for the records: whether read groups or programs collided, which is when
+/// `MergingSamRecordIterator` rewrites a record's `RG` and `PG`, each input's translation, and the
+/// merged sort order's comparator.
+#[derive(Debug, Clone)]
+pub struct MergeTables {
+    pub read_group_collisions: bool,
+    pub program_collisions: bool,
+    /// One per input, in the order the inputs were given.
+    pub inputs: Vec<InputTranslation>,
+    /// `true` for `SO:queryname`, `false` for `SO:coordinate`: the only two orders merged here.
+    pub queryname: bool,
+}
+
+struct Merge {
+    others: Vec<ReadsDataSource>,
+    tables: MergeTables,
 }
 
 struct ReferenceIndex {
@@ -644,7 +724,7 @@ impl ReadsDataSource {
     }
 
     fn read_reference_indexes(bai: &Path) -> Result<Vec<ReferenceIndex>, ReadsError> {
-        let bai_bytes = std::fs::read(bai).map_err(|e| ReadsError::Io(e.to_string()))?;
+        let bai_bytes = read_path(bai).map_err(|e| ReadsError::Io(e.to_string()))?;
         Self::parse_reference_indexes(&bai_bytes)
     }
 
@@ -704,6 +784,7 @@ impl ReadsDataSource {
             index: Vec::new(),
             split_start: 0,
             traverse_unmapped: false,
+            merge: None,
         })
     }
 
@@ -717,6 +798,11 @@ impl ReadsDataSource {
     pub fn load_index_bytes(&mut self, bai: &[u8]) -> Result<(), ReadsError> {
         self.index = Self::parse_reference_indexes(bai)?;
         Ok(())
+    }
+
+    /// Whether an index was loaded, so that an interval query can be answered.
+    pub fn has_index(&self) -> bool {
+        !self.index.is_empty()
     }
 
     /// The header the tool sees, in place of the one the BAM bytes carry: a source transcoded
@@ -750,16 +836,12 @@ impl ReadsDataSource {
             index: Vec::new(),
             split_start: 0,
             traverse_unmapped: false,
+            merge: None,
         })
     }
 
     pub fn header(&self) -> &SamHeader {
         &self.header
-    }
-
-    /// Whether an index was loaded, without which every query answers nothing.
-    pub fn has_index(&self) -> bool {
-        !self.index.is_empty()
     }
 
     /// Fill in the file a `RuntimeEOFException` names, which the cursor cannot know.
@@ -832,6 +914,15 @@ impl ReadsDataSource {
         from: u64,
         to: u64,
     ) -> Result<Records<'_>, ReadsError> {
+        self.merged_or(|source| source.query_within_one(intervals, from, to))
+    }
+
+    fn query_within_one(
+        &self,
+        intervals: &[SimpleInterval],
+        from: u64,
+        to: u64,
+    ) -> Result<Records<'_>, ReadsError> {
         let converted: Result<Vec<_>, _> = intervals
             .iter()
             .map(|i| convert_simple_interval_to_query_interval(i, &self.header))
@@ -866,6 +957,10 @@ impl ReadsDataSource {
 
     /// [`Self::query_unmapped`], a record at a time.
     pub fn query_unmapped_iter(&self) -> Result<Records<'_>, ReadsError> {
+        self.merged_or(Self::query_unmapped_one)
+    }
+
+    fn query_unmapped_one(&self) -> Result<Records<'_>, ReadsError> {
         let start = match self.start_of_last_linear_bin() {
             Some(pointer) => pointer,
             // Disq (a source with a split start is one Disq cut) asks the index for the last
@@ -927,8 +1022,13 @@ impl ReadsDataSource {
 
     /// [`Self::iter_all`], a record at a time.
     pub fn records_all(&self) -> Result<Records<'_>, ReadsError> {
+        self.merged_or(Self::records_all_one)
+    }
+
+    fn records_all_one(&self) -> Result<Records<'_>, ReadsError> {
         if self.split_start != 0 {
-            let cursor = BlockCursor::seek(&self.compressed, self.split_start, u64::MAX)?;
+            let mut cursor = BlockCursor::seek(&self.compressed, self.split_start, u64::MAX)?;
+            cursor.batched = true;
             return Ok(self.records(Kind::Tail(cursor)));
         }
         Ok(self.records(Kind::Stream(Stream::new(
@@ -939,6 +1039,164 @@ impl ReadsDataSource {
 
     fn records<'a>(&'a self, kind: Kind<'a>) -> Records<'a> {
         Records { source: self, kind }
+    }
+
+    /// `ReadsPathDataSource` over several inputs: `first` and `others` in the order they were
+    /// given, `header` the one `SamFileHeaderMerger` made of theirs, and `tables` its translations.
+    /// The dictionaries must be the same, which the caller has checked: an interval is converted
+    /// against the merged header for every input.
+    pub fn merged(
+        first: ReadsDataSource,
+        others: Vec<ReadsDataSource>,
+        header: SamHeader,
+        tables: MergeTables,
+    ) -> ReadsDataSource {
+        ReadsDataSource {
+            header,
+            merge: Some(Box::new(Merge { others, tables })),
+            ..first
+        }
+    }
+
+    /// `query` on each input, the first being this source, merged; or on this source alone.
+    fn merged_or<'a>(
+        &'a self,
+        query: impl Fn(&'a ReadsDataSource) -> Result<Records<'a>, ReadsError>,
+    ) -> Result<Records<'a>, ReadsError> {
+        let Some(merge) = &self.merge else {
+            return query(self);
+        };
+        let mut inputs = vec![query(self)?];
+        for other in &merge.others {
+            inputs.push(query(other)?);
+        }
+        Ok(self.records(Kind::Merge(Box::new(Merging {
+            heads: vec![None; inputs.len()],
+            inputs,
+            queue: Vec::new(),
+            started: false,
+            tables: &merge.tables,
+        }))))
+    }
+}
+
+/// `MergingSamRecordIterator` over a `PriorityQueue` of the inputs, ordered by their next records.
+///
+/// The queue is `java.util.PriorityQueue`'s binary heap, sifted as it sifts, so two inputs whose
+/// next records compare equal come out in the order the reference's queue gives them.
+struct Merging<'a> {
+    inputs: Vec<Records<'a>>,
+    heads: Vec<Option<BamRecord>>,
+    queue: Vec<usize>,
+    started: bool,
+    tables: &'a MergeTables,
+}
+
+impl Merging<'_> {
+    fn compare(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        let (a, b) = (
+            self.heads[a].as_ref().expect("queued"),
+            self.heads[b].as_ref().expect("queued"),
+        );
+        if self.tables.queryname {
+            htsjdk_bam::query_name::compare(a, b)
+        } else {
+            htsjdk_bam::coordinate::compare(a, b)
+        }
+    }
+
+    /// `PriorityQueue.offer`: `siftUp`, which stops at a parent no greater.
+    fn offer(&mut self, input: usize) {
+        let mut k = self.queue.len();
+        self.queue.push(input);
+        while k > 0 {
+            let parent = (k - 1) >> 1;
+            if self.compare(input, self.queue[parent]).is_ge() {
+                break;
+            }
+            self.queue[k] = self.queue[parent];
+            k = parent;
+        }
+        self.queue[k] = input;
+    }
+
+    /// `PriorityQueue.poll`: the head, then the last moved to the root and `siftDown`.
+    fn poll(&mut self) -> Option<usize> {
+        let result = *self.queue.first()?;
+        let last = self.queue.pop().expect("not empty");
+        let n = self.queue.len();
+        if n > 0 {
+            let mut k = 0;
+            let half = n >> 1;
+            while k < half {
+                let mut child = 2 * k + 1;
+                let right = child + 1;
+                if right < n && self.compare(self.queue[child], self.queue[right]).is_gt() {
+                    child = right;
+                }
+                if self.compare(last, self.queue[child]).is_le() {
+                    break;
+                }
+                self.queue[k] = self.queue[child];
+                k = child;
+            }
+            self.queue[k] = last;
+        }
+        Some(result)
+    }
+
+    /// `addIfNotEmpty`: the input's next record read, and the input queued behind it.
+    fn add_if_not_empty(&mut self, input: usize) -> Result<(), ReadsError> {
+        if let Some(record) = self.inputs[input].next().transpose()? {
+            self.heads[input] = Some(record);
+            self.offer(input);
+        }
+        Ok(())
+    }
+
+    /// `MergingSamRecordIterator.next`: the least record, its input read on (whose refusal is
+    /// this call's, as the reference's `addIfNotEmpty` throws before `next` returns), and its `RG`
+    /// and `PG` translated when the merge had collisions of either.
+    fn next_record(&mut self) -> Result<Option<BamRecord>, ReadsError> {
+        if !self.started {
+            self.started = true;
+            for input in 0..self.inputs.len() {
+                self.add_if_not_empty(input)?;
+            }
+        }
+        let Some(input) = self.poll() else {
+            return Ok(None);
+        };
+        let mut record = self.heads[input].take().expect("queued");
+        self.add_if_not_empty(input)?;
+        let translation = &self.tables.inputs[input];
+        if self.tables.read_group_collisions {
+            translate(&mut record, b"RG", &translation.read_groups);
+        }
+        if self.tables.program_collisions {
+            translate(&mut record, b"PG", &translation.programs);
+        }
+        Ok(Some(record))
+    }
+}
+
+/// `record.setAttribute(tag, translation.get(old))`, on every record carrying the tag, the ones
+/// whose id did not change too: `setAttribute` decodes the record's tags, which it then writes in
+/// tag order. An id the input's header never declared maps to null, which drops the tag.
+fn translate(
+    record: &mut BamRecord,
+    name: &[u8; 2],
+    table: &std::collections::HashMap<String, String>,
+) {
+    let tag = htsjdk_bam::tag::Tag::new(name);
+    let Some(old) = record.tags.with_str(tag, |value| value.map(str::to_string)) else {
+        return;
+    };
+    match table.get(&old) {
+        Some(new) => record
+            .tags
+            .insert(tag, htsjdk_bam::tag::TagValue::Str(new.clone())),
+        None => record.tags.remove(tag),
     }
 }
 
@@ -967,6 +1225,8 @@ enum Kind<'a> {
         cursor: BlockCursor<'a>,
         reached: bool,
     },
+    /// Several inputs' records, merged.
+    Merge(Box<Merging<'a>>),
     Done,
 }
 
@@ -988,6 +1248,7 @@ impl Records<'_> {
         let source = self.source;
         match &mut self.kind {
             Kind::Done => Ok(None),
+            Kind::Merge(merging) => merging.next_record(),
             Kind::Stream(stream) => stream.next_record(),
             Kind::Tail(cursor) => cursor.next_record().map_err(|e| source.name_the_file(e)),
             Kind::Unmapped { cursor, reached } => loop {
@@ -1149,6 +1410,7 @@ impl ReadsDataSource {
             index,
             split_start: 0,
             traverse_unmapped: false,
+            merge: None,
         })
     }
 
@@ -1797,6 +2059,9 @@ struct BlockCursor<'a> {
     next_address: u64,
     block: Vec<u8>,
     offset: usize,
+    /// Reading on, the blocks after the first inflate a batch at a time, as [`Inflating`] does;
+    /// `block` is then the batch, so the pointer is only right for a cursor nobody asks it of.
+    batched: bool,
     /// A record that crosses blocks, gathered here; kept between records so that it is
     /// allocated once.
     scratch: Vec<u8>,
@@ -1824,6 +2089,7 @@ impl<'a> BlockCursor<'a> {
             next_address: address,
             block: Vec::new(),
             offset: 0,
+            batched: false,
             scratch: Vec::new(),
         };
         cursor.load_block(address)?;
@@ -1845,6 +2111,28 @@ impl<'a> BlockCursor<'a> {
                     return Ok(true);
                 }
                 None => self.ahead = None,
+            }
+        }
+        // Where the prefetch has no block for this address, a tail cursor inflates a batch at a time.
+        if self.batched && address == self.next_address && address != self.block_address {
+            let end = frames(self.data, address, STREAM_BLOCKS).unwrap_or(address);
+            let bytes = match end > address {
+                true => self
+                    .data
+                    .get(address, (end - address) as usize)
+                    .ok()
+                    .flatten(),
+                false => None,
+            };
+            if let Some(Ok(inflated)) = bytes.map(|bytes| htsjdk_bgzf::read::decompress_all(&bytes))
+            {
+                self.block_address = address;
+                self.next_address = end;
+                self.block = inflated;
+                self.offset = 0;
+                // The serial reader is behind the batch now.
+                self.reader = None;
+                return Ok(true);
             }
         }
         // The reader carries on from the block before; anywhere else is a new one.

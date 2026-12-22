@@ -146,7 +146,8 @@ struct Lines {
 
 enum Source {
     Plain(File),
-    Block(BgzfReader<File>),
+    // Boxed: noodles' reader is far larger than a File (clippy::large_enum_variant).
+    Block(Box<BgzfReader<File>>),
 }
 
 impl Lines {
@@ -158,7 +159,7 @@ impl Lines {
         let file = File::open(path).ok()?;
         Some(Lines {
             source: if compressed {
-                Source::Block(BgzfReader::new(file))
+                Source::Block(Box::new(BgzfReader::new(file)))
             } else {
                 Source::Plain(file)
             },

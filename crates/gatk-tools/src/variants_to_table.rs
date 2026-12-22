@@ -98,6 +98,28 @@ pub struct MissingField {
     pub field: String,
 }
 
+/// Why a record produces no rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// `--error-if-missing-data` on a field the record lacks.
+    Missing(MissingField),
+    /// `-ASGF` with `--split-multi-allelic` on a field htsjdk keeps INLINE (`GT`, `GQ`, `DP`, `PL`,
+    /// `FT`): `hasAnyAttribute` says yes, `getExtendedAttribute` returns null, and its
+    /// `toString()` is the JVM's `NullPointerException`.
+    NullExtendedAttribute,
+}
+
+impl From<MissingField> for Refusal {
+    fn from(missing: MissingField) -> Self {
+        Refusal::Missing(missing)
+    }
+}
+
+impl Refusal {
+    /// The `NullPointerException`'s message, as the JVM's helpful NPE spells it.
+    pub const NULL_EXTENDED_ATTRIBUTE: &'static str = "Cannot invoke \"Object.toString()\" because the return value of \"htsjdk.variant.variantcontext.Genotype.getExtendedAttribute(String)\" is null";
+}
+
 /// Whether a field's declared count is `R`, which is the only thing `-ASF` treats differently.
 pub type CountTypes = std::collections::HashMap<String, bool>;
 
@@ -109,7 +131,7 @@ pub fn extract_fields(
     samples: &[String],
     arguments: &Arguments,
     counts_are_per_allele: &CountTypes,
-) -> Result<Vec<Vec<String>>, MissingField> {
+) -> Result<Vec<Vec<String>>, Refusal> {
     let rows = if arguments.split_multi_allelic {
         record.alternates.len()
     } else {
@@ -187,6 +209,11 @@ pub fn extract_fields(
                 }
             }
             for field in &arguments.allele_specific_genotype_fields {
+                if arguments.split_multi_allelic
+                    && genotype.is_some_and(|fields| inline_attribute_present(fields, field))
+                {
+                    return Err(Refusal::NullExtendedAttribute);
+                }
                 match genotype.and_then(|fields| find(fields, field)) {
                     Some(value) => {
                         if arguments.split_multi_allelic && field == "AD" {
@@ -276,6 +303,17 @@ fn find<'a>(fields: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
         .iter()
         .find(|(name, _)| name == key)
         .map(|(_, value)| value)
+}
+
+/// `Genotype.hasAnyAttribute` for the keys htsjdk stores outside the extended attributes: `GT`
+/// is there unless the FORMAT lacks it, `GQ`, `DP` and `PL` unless missing, `FT` always.
+fn inline_attribute_present(fields: &[(String, Value)], key: &str) -> bool {
+    match key {
+        "FT" => true,
+        "GT" => find(fields, key).is_some(),
+        "GQ" | "DP" | "PL" => find(fields, key).is_some_and(|value| value.pretty() != "."),
+        _ => false,
+    }
 }
 
 /// The same lookup, minus the values the reference reads as absent.

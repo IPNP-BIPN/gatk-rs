@@ -59,27 +59,6 @@ fn compound(
     }
 }
 
-/// `VCFHeader.setSequenceDictionary`: one contig line per sequence.
-fn contig_lines(dictionary: &[SequenceRecord]) -> Vec<HeaderLine> {
-    dictionary
-        .iter()
-        .enumerate()
-        .map(|(index, sequence)| {
-            let mut fields = vec![
-                ("ID".to_string(), sequence.name.clone()),
-                ("length".to_string(), sequence.length.to_string()),
-            ];
-            if let Some(assembly) = sequence.attributes.get("AS") {
-                fields.push(("assembly".to_string(), assembly.to_string()));
-            }
-            HeaderLine::Contig {
-                index: index as i32,
-                fields,
-            }
-        })
-        .collect()
-}
-
 fn ref_allele() -> Allele {
     Allele::from_str("N", true).expect("a base")
 }
@@ -489,7 +468,19 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
             "Composing segments against --clustered-breakpoints",
         ));
     }
-    if argument(parser, "reference").is_some() {
+    if let Some(dictionary) = reference_dictionary(parser)? {
+        // `MissingContigInSequenceDictionary`, from the composer's REF-base query of the first
+        // segment on a contig the reference lacks (row 18 of this tool's t=2 array).
+        if let Some(missing) = segments
+            .iter()
+            .find(|s| !dictionary.sequences.iter().any(|q| q.name == s.contig))
+        {
+            return Err(Thrown::user(format!(
+                "Contig {} not present in the sequence dictionary {}\n",
+                missing.contig,
+                gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
+            )));
+        }
         return Err(port_limit(
             "Reading each segment's REF base from --reference",
         ));

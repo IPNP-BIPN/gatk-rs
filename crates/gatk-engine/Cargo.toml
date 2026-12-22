@@ -12,6 +12,7 @@ gatk-gpu-kernels = { path = "../gatk-gpu-kernels" }
 fgkl-smithwaterman.workspace = true
 htsjdk-bam.workspace = true
 htsjdk-bgzf.workspace = true
+htsjdk-nio.workspace = true
 noodles-bgzf.workspace = true
 # The allele and sample axes of a likelihood matrix are defined over htsjdk alleles.
 htsjdk-tribble.workspace = true

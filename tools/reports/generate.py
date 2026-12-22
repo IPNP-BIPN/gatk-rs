@@ -48,6 +48,8 @@ CRITICAL_PATH = {
     "Mutect2", "FilterMutectCalls", "SelectVariants", "VariantFiltration", "VariantRecalibrator",
     "ApplyVQSR",
 }
+# The reasons ROADMAP.md's "What 100% repro means" admits for holding an argument out of an array.
+ADMITTED = ("external service: ", "no byte target: ")
 PORTS = REPO / "tools" / "dashboard" / "ports"
 LIMITS = REPO / "tools" / "reports" / "limits.json"
 REPORT = REPO / "docs" / "VALIDATION.md"
@@ -145,6 +147,8 @@ def gather():
         for name, value in port.get("coverage", {}).items():
             if name in tools and tools[name]["port"] == path.stem:
                 tools[name]["coverage"] = value
+                # A sibling's rules are its own runner's; a rule it does not say is a decode is a mask.
+                tools[name]["rule_kinds"] = (path.stem, port.get("normalisations", {}))
         for name, value in port.get("fuzz", {}).items():
             if name in tools and tools[name]["port"] == path.stem:
                 tools[name]["fuzz"] = value
@@ -153,10 +157,15 @@ def gather():
             tools[name]["coverage"] = value
     for tool in tools.values():
         # The covering array's own masks (tools/coverage/run_array.py NORMALISATIONS), as fired on
-        # the measured run; None until a run has recorded them.
-        fired = (tool["coverage"] or {}).get("normalised")
+        # the measured runs, t=2 and t=3 alike; None until every one of them has recorded them.
+        recorded = [entry.get("normalised") for entry in (tool["coverage"] or {}, tool["t3"]) if entry is not None]
+        fired = None if None in recorded else sorted(set().union(*recorded))
         tool["normalised"] = fired
-        tool["quarantine"].update(f"run_array:{rule}" for rule in fired or () if NORMALISATIONS[rule][0] == "mask")
+        if "rule_kinds" in tool:
+            port, kinds = tool["rule_kinds"]
+            tool["quarantine"].update(f"{port}:run_array:{rule}" for rule in fired or () if kinds.get(rule) != "decode")
+        else:
+            tool["quarantine"].update(f"run_array:{rule}" for rule in fired or () if NORMALISATIONS[rule][0] == "mask")
     for level in sorted(stronger, key=lambda key: int(key[1:])):
         for name, value in stronger[level].items():
             if name in tools:
@@ -167,7 +176,7 @@ def gather():
             tool = tools[name]
             # A covering-array mask fires only on the rows that write its file, so one that did not
             # fire for a tool of the limit is not a stale entry; a suite rule no suite declares is.
-            stale = {r for r in limit.get("rules", []) if not r.startswith("run_array:")} - tool["quarantine"]
+            stale = {r for r in limit.get("rules", []) if "run_array:" not in r} - tool["quarantine"]
             if stale:
                 raise SystemExit(f"limits.json: {limit['id']} covers {sorted(stale)}, which no suite of {name} declares")
             tool["quarantine"] -= set(limit.get("rules", []))
@@ -236,7 +245,15 @@ def fixture_summary(entry):
             if isinstance(value, str) and value.startswith("/work/fixtures/"):
                 inputs.add(value.rsplit("/", 1)[1])
     held = sorted(k for k, values in entry.items() if not k.startswith("$") and not values)
-    return sorted(inputs), held
+    # An argument the ROADMAP admits out of the array, with its reason: no byte target in the
+    # reference, or an external service. It is listed, and does not count against the tool.
+    admitted = entry.get("$admitted", {})
+    for name, reason in admitted.items():
+        if name not in held:
+            raise SystemExit(f"fixtures.json: $admitted names {name}, which the array does not hold out")
+        if not reason.startswith(ADMITTED):
+            raise SystemExit(f"fixtures.json: $admitted {name}: a reason starts with one of {ADMITTED}")
+    return sorted(inputs), [k for k in held if k not in admitted]
 
 
 def render(inventory, tools, fixtures, limits):

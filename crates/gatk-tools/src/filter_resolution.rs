@@ -140,6 +140,15 @@ pub fn resolve(
     inverted: &[String],
     disable_defaults: bool,
 ) -> Result<Vec<ResolvedFilter>, FilterResolutionError> {
+    // The descriptor keys the tool's defaults by name (a `LinkedHashMap`), so a default the tool
+    // lists twice, as `CollectAllelicCounts` does `MappedReadFilter`, is one, at its first place.
+    let mut unique: Vec<&str> = Vec::with_capacity(defaults.len());
+    for name in defaults {
+        if !unique.contains(name) {
+            unique.push(name);
+        }
+    }
+    let defaults = &unique[..];
     let twice = duplicated(enabled);
     if !twice.is_empty() {
         return Err(FilterResolutionError::EnabledTwice { names: twice });

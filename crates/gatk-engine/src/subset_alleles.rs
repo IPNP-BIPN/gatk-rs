@@ -26,6 +26,7 @@
 //! attributes. That is a different test from the one `BEST_MATCH_TO_ORIGINAL` applies afterwards.
 
 use crate::genotype_index::{genotype_count, subsetted_pl_indices, GenotypeIndexError};
+use crate::math_utils::java_math_pow;
 
 /// `GenotypeAssignmentMethod`, as far as a split reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,8 +215,14 @@ fn make_genotype_call(
     match method {
         // `DO_NOT_ASSIGN_GENOTYPES` matches none of the reference's branches, so the calls stay as
         // the builder copied them. The likelihoods and the GQ above were rewritten regardless,
-        // which is what makes it different from doing nothing at all.
-        AssignmentMethod::DoNotAssignGenotypes => {}
+        // which is what makes it different from doing nothing at all. The reference's calls are
+        // Allele objects, which the new list still holds; here they are indices, so each moves to
+        // its allele's place in the new list.
+        AssignmentMethod::DoNotAssignGenotypes => {
+            for allele in &mut result.alleles {
+                *allele = allele.and_then(|old| kept.iter().position(|index| *index == old));
+            }
+        }
         AssignmentMethod::SetToNoCall => result.alleles = vec![None; ploidy],
         AssignmentMethod::SetToNoCallNoAnnotations => {
             result.alleles = vec![None; ploidy];
@@ -278,9 +285,9 @@ fn genotype_of_index(ploidy: usize, count: usize, index: usize) -> Vec<usize> {
             .unwrap_or(false)
     });
     let alleles = alleles.unwrap_or(1);
-    crate::genotype_index::genotypes_in_canonical_order(ploidy, alleles)
-        .into_iter()
-        .nth(index)
+    crate::genotype_index::canonical_genotypes(ploidy, alleles)
+        .get(index)
+        .cloned()
         .unwrap_or_default()
 }
 
@@ -317,9 +324,12 @@ fn gq_log10_from_likelihoods(chosen: usize, likelihoods: &[f64]) -> f64 {
     }
     let quality = likelihoods[chosen] - other;
     if quality < 0.0 {
-        let total: f64 = likelihoods.iter().map(|value| 10f64.powf(*value)).sum();
-        let normalised = 10f64.powf(likelihoods[chosen]) / total;
-        (1.0 - normalised).log10()
+        let total: f64 = likelihoods
+            .iter()
+            .map(|value| java_math_pow(10.0, *value))
+            .sum();
+        let normalised = java_math_pow(10.0, likelihoods[chosen]) / total;
+        jmath::math::log10(1.0 - normalised)
     } else {
         -quality
     }
