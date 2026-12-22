@@ -9,7 +9,7 @@ use std::rc::Rc;
 use htsjdk_bam::bases::NIBBLE_TO_BASE;
 use htsjdk_bam::bin;
 use htsjdk_bam::cigar::{CigarElement, Op};
-use htsjdk_bam::record::{is_sentinel_cigar, BamRecord, READ_UNMAPPED_FLAG};
+use htsjdk_bam::record::{BamRecord, READ_UNMAPPED_FLAG};
 use htsjdk_bam::tag::Tags;
 
 /// Where a record's name starts, past its length and its fixed fields.
@@ -164,9 +164,6 @@ impl Lean {
                 length: element >> 4,
                 op: Op::from_binary(element & 0xf)?,
             });
-        }
-        if is_sentinel_cigar(&record.cigar, qualities.len() as u32) {
-            return None;
         }
         // Told apart past the length, which is only set below.
         if self.wanted[4..] != *self.held.get(4..).unwrap_or_default() {
