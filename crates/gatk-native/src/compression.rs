@@ -6,7 +6,7 @@
 
 use jni::objects::{JByteArray, JClass};
 use jni::sys::jint;
-use jni::JNIEnv;
+use jni::{Env, EnvUnowned};
 
 use crate::{guard, jni_error};
 
@@ -33,31 +33,32 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
 }
 
 fn region(
-    env: &mut JNIEnv<'_>,
+    env: &mut Env<'_>,
     array: &JByteArray<'_>,
     offset: jint,
     length: jint,
 ) -> Result<Vec<u8>, String> {
-    let size = env.get_array_length(array).map_err(jni_error)?;
+    let size = array.len(env).map_err(jni_error)? as jint;
     if offset < 0 || length < 0 || offset.checked_add(length).is_none_or(|end| end > size) {
         return Err(format!(
             "region {offset}+{length} outside an array of {size}"
         ));
     }
     let mut buffer = vec![0i8; length as usize];
-    env.get_byte_array_region(array, offset, &mut buffer)
+    array
+        .get_region(env, offset, &mut buffer)
         .map_err(jni_error)?;
     Ok(buffer.into_iter().map(|b| b as u8).collect())
 }
 
 fn put(
-    env: &mut JNIEnv<'_>,
+    env: &mut Env<'_>,
     array: &JByteArray<'_>,
     offset: jint,
     capacity: jint,
     bytes: &[u8],
 ) -> Result<jint, String> {
-    let size = env.get_array_length(array).map_err(jni_error)?;
+    let size = array.len(env).map_err(jni_error)? as jint;
     if offset < 0 || capacity < 0 || offset.checked_add(capacity).is_none_or(|end| end > size) {
         return Err(format!(
             "region {offset}+{capacity} outside an array of {size}"
@@ -68,8 +69,7 @@ fn put(
         return Ok(-1);
     }
     let signed: Vec<i8> = bytes.iter().map(|&b| b as i8).collect();
-    env.set_byte_array_region(array, offset, &signed)
-        .map_err(jni_error)?;
+    array.set_region(env, offset, &signed).map_err(jni_error)?;
     Ok(bytes.len() as jint)
 }
 
@@ -78,7 +78,7 @@ fn put(
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustDeflater_deflateNative<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     input: JByteArray<'local>,
     in_offset: jint,
@@ -100,7 +100,7 @@ pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustDeflater_deflateNative
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustInflater_inflateNative<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     input: JByteArray<'local>,
     in_offset: jint,
