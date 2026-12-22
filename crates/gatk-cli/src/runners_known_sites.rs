@@ -365,10 +365,27 @@ fn site<'l>(
     let record =
         htsjdk_vcf::record_parse::decode_line(line, &file.header, counted, file.codec_version)
             .map_err(|error| (error.class(), error.message().to_string()))?;
-    Ok(record.map(|record| {
-        let site = record.variant;
-        (site.contig.into(), site.start as i32, site.stop as i32)
-    }))
+    // `Integer.valueOf`: `decode_line` takes places no int holds.
+    let place = |place: i64, wrong: &str| {
+        i32::try_from(place).map_err(|_| {
+            let line = counted + 1;
+            let malformed = "The provided VCF file is malformed at approximately line number";
+            (
+                "htsjdk.tribble.TribbleException",
+                format!("{malformed} {line}: {wrong}"),
+            )
+        })
+    };
+    let Some(site) = record.map(|record| record.variant) else {
+        return Ok(None);
+    };
+    let not_a_start = format!(
+        "{} is not a valid start position in the VCF format",
+        site.start
+    );
+    let start = place(site.start, &not_a_start)?;
+    let stop = place(site.stop, "the END value in the INFO field is not valid")?;
+    Ok(Some((site.contig.into(), start, stop)))
 }
 
 /// The span `decode_line` gives a site line that it can be shown to accept, without building the
@@ -415,7 +432,7 @@ fn plain_site_span(line: &str, genotypes: bool) -> Option<(&str, i64, i64)> {
     if columns.next().is_some() != genotypes {
         return None;
     }
-    let start: i64 = pos.parse().ok()?;
+    let start = i64::from(pos.parse::<i32>().ok()?);
     if qual != "." && qual.parse::<f64>().is_err() {
         return None;
     }
@@ -474,6 +491,7 @@ mod tests {
             ("chr20\t100\t.\tA\tC\t.\t0\t.", false),
             ("chr20\t100\t.\tA\tC\tabc\tPASS\t.", false),
             ("chr20\tx\t.\tA\tC\t.\tPASS\t.", false),
+            ("chr20\t4294967396\t.\tA\tC\t.\tPASS\t.", false),
             ("chr20\t100\t.\tA\tC\t.\tPASS", false),
             ("chr20\t100\t.\tA\tC\t.\tPASS\t.\textra", false),
             ("chr20\t100\t\tA\tC\t.\tPASS\t.", false),
