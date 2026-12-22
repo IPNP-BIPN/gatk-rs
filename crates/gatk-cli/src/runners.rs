@@ -1068,10 +1068,7 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
             )),
         });
     }
-    // A `.2bit` is not a FASTA and has neither companion checked.
-    if !path.ends_with(".2bit") {
-        missing_companion_refusal(&path)?;
-    }
+    missing_companion_refusal(&path)?;
     dictionary_at(&path, &dictionary_path(&path)?).map(Some)
 }
 
@@ -4525,13 +4522,11 @@ fn write_beside(
 }
 
 /// `ReferenceSequenceFileFactory.getDefaultDictionaryForReferenceSequence`: the FASTA's extension
-/// replaced by `.dict`, and a name with no extension of that kind refused. A `.2bit` reference's
-/// dictionary sits beside it the same way (`X.20.21.2bit`, `X.20.21.dict`).
+/// replaced by `.dict`, and a name with no extension of that kind refused, `.2bit` included.
 fn dictionary_path(output: &str) -> Result<String, Thrown> {
     let plain = output.strip_suffix(".gz").unwrap_or(output);
     ([".fasta", ".fas", ".fa", ".fna", ".txt"].iter())
         .find_map(|extension| plain.strip_suffix(extension))
-        .or_else(|| output.strip_suffix(".2bit"))
         .map(|stem| format!("{stem}.dict"))
         .ok_or_else(|| {
             Thrown::non_user(
@@ -34409,7 +34404,6 @@ mod dictionary_path_tests {
             ("/r/hg38.fasta.gz", "/r/hg38.dict"),
             ("/r/hg38.fasta", "/r/hg38.dict"),
             ("/r/chr1.fa.gz", "/r/chr1.dict"),
-            ("/r/hg38.20.21.2bit", "/r/hg38.20.21.dict"),
         ] {
             assert_eq!(super::dictionary_path(reference).unwrap(), dictionary);
         }

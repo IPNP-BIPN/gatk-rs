@@ -143,9 +143,9 @@ fn the_reference_refuses_these_inputs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What GATK takes: a Spark tool's FASTA with a dictionary and no index, a column line that ends
-/// with a tab, which names no sample, and alleles to force whose genotypes, which nothing asks for,
-/// are missing.
+/// What GATK takes: a Spark tool's FASTA with a dictionary and no index, a `.2bit` beside the
+/// dictionary of another genome, a column line that ends with a tab, which names no sample, and
+/// alleles to force whose genotypes, which nothing asks for, are missing.
 #[test]
 fn the_reference_takes_these_inputs() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/calibrate_dragstr_parallel");
@@ -167,6 +167,17 @@ fn the_reference_takes_these_inputs() {
     let (vcf, table) = (at("in.vcf"), at("table"));
     let (forced, called) = (at("forced.vcf"), at("called.vcf"));
     let whole = data.join("reference.fasta").display().to_string();
+    // One sequence, the reads' `chr1`: 18,000 `T`s.
+    let words = |all: &[u32]| {
+        all.iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let head = [words(&[0x1A41_2743, 0, 1, 0]), b"\x04chr1".to_vec()].concat();
+    let sequence = [words(&[25, 18_000, 0, 0, 0]), vec![0; 4500]].concat();
+    std::fs::write(at("own.2bit"), [head, sequence].concat()).unwrap();
+    std::fs::write(at("own.dict"), "@HD\tVN:1.6\n@SQ\tSN:chr9\tLN:4\n").unwrap();
+    let (own, region) = (at("own.2bit"), "chr1:1-99");
     let bam = bam.display().to_string();
     for arguments in [
         vec!["IndexFeatureFile", "-I", &forced],
@@ -184,6 +195,7 @@ fn the_reference_takes_these_inputs() {
             &called,
         ],
         vec!["CountReadsSpark", "-I", &bam, "-R", &fasta],
+        vec!["CountReadsSpark", "-I", &bam, "-R", &own, "-L", region],
         vec!["VariantsToTable", "-V", &vcf, "-GF", "RD", "-O", &table],
     ] {
         assert_eq!(refusal(&arguments), (0, String::new()), "{}", arguments[0]);

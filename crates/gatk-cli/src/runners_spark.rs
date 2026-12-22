@@ -20,6 +20,7 @@ use super::*;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::lean_record::{self, AsRead, Fields, Lean};
 use gatk_engine::reads::{ReadsError, Records};
+use gatk_engine::two_bit::{TwoBitError, TwoBitReference};
 use gatk_tools::external_sort::{file_order, Placed, SortedRead};
 use gatk_tools::filter_resolution::ResolvedFilter;
 use gatk_tools::{sv_breakpoints, sv_evidence};
@@ -27,8 +28,21 @@ use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// `ReferenceTwoBitSparkSource`, opened.
+fn two_bit(path: &str) -> Result<TwoBitReference, Thrown> {
+    TwoBitReference::open(std::path::Path::new(path)).map_err(|error| match error {
+        TwoBitError::User(message) => Thrown::user(message),
+        TwoBitError::Short => Thrown {
+            failure: Failure::Other,
+            exception: "java.nio.BufferUnderflowException",
+            message: None,
+        },
+    })
+}
+
 /// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` names a FASTA by the
-/// path as given rather than by its `file://` URI, and never asks for its index.
+/// path as given rather than by its `file://` URI, and never asks for its index. A `.2bit` file has
+/// its contigs in itself, whatever stands beside it.
 fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let Some(path) = argument(parser, "reference") else {
         return Ok(None);
@@ -38,6 +52,19 @@ fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thro
         exception,
         message: Some(message),
     };
+    if path.ends_with(".2bit") {
+        let mut header = SamHeader::default();
+        header.sequences = (two_bit(&path)?.sequences())
+            .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(name, length as i32))
+            .collect();
+        return Ok(Some(header));
+    }
+    let Ok(dictionary) = dictionary_path(&path) else {
+        return Err(Thrown::user(format!(
+            "Couldn't read the given reference, reference must be a .fasta or .2bit file.\n \
+             Reference provided was: {path}"
+        )));
+    };
     if !std::path::Path::new(&path).exists() {
         return Err(refused(
             "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
@@ -45,7 +72,7 @@ fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thro
         ));
     }
     // `AbstractFastaSequenceFile.findSequenceDictionary`, which takes either name.
-    let beside = [dictionary_path(&path)?, format!("{path}.dict")];
+    let beside = [dictionary, format!("{path}.dict")];
     let Some(dictionary) = (beside.iter()).find(|name| std::path::Path::new(name).exists()) else {
         return Err(refused(
             "org.broadinstitute.hellbender.exceptions.UserException$MissingReferenceDictFile",
@@ -375,6 +402,18 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
     let every_read = |filter: &ResolvedFilter| filter.name == "AllowAllReadsReadFilter";
     if counts && intervals.is_empty() && filters.iter().all(every_read) {
         source.leave_cigars();
+    }
+
+    // `addReferenceFilesForSpark`, which looks for the dictionary beside a FASTA: no `.2bit` here.
+    let ships = [
+        "BaseRecalibratorSpark",
+        "BQSRPipelineSpark",
+        "HaplotypeCallerSpark",
+        "PileupSpark",
+        "ReadsPipelineSpark",
+    ];
+    if let (true, Some(path)) = (ships.contains(&tool), argument(parser, "reference")) {
+        dictionary_path(&path)?;
     }
 
     Ok(SparkStart {
@@ -2949,16 +2988,14 @@ fn load_cnv_calls(
 /// `ReferenceMultiSparkSource`: a `.2bit` reference by its name, or a FASTA.
 enum SparkReference {
     Fasta(Box<dyn gatk_engine::reference::Fasta>),
-    TwoBit(gatk_engine::two_bit::TwoBitReference),
+    TwoBit(TwoBitReference),
 }
 
 impl SparkReference {
     fn open(path: &str) -> Result<SparkReference, Thrown> {
         let file = std::path::Path::new(path);
         if path.ends_with(".2bit") {
-            return gatk_engine::two_bit::TwoBitReference::open(file)
-                .map(SparkReference::TwoBit)
-                .map_err(Thrown::user);
+            return two_bit(path).map(SparkReference::TwoBit);
         }
         gatk_engine::reference::open_fasta(file)
             .map(SparkReference::Fasta)
