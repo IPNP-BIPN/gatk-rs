@@ -13,6 +13,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::Hasher;
 use std::io::BufRead;
 use std::path::PathBuf;
 
@@ -481,7 +482,7 @@ fn location(name: &str, regex: &ReadNameRegex) -> Location {
 struct Scored {
     /// Its `ReadsKey`; a fragment's is the first half.
     key: (i64, i64),
-    /// The span of reads it comes from, and that span's name as [`Answers`] numbers it.
+    /// The [`Summary::span`] it comes from, and its name as [`Answers`] numbers it.
     span: u32,
     group: u32,
     name: Box<str>,
@@ -671,7 +672,7 @@ fn library_name(header: &SamHeader, group: usize) -> &str {
 /// The header's read group a read names, by its place, with the read's other tags left alone.
 fn group_index(record: &BamRecord, header: &SamHeader) -> Option<usize> {
     record.tags.with_str(Tag::new(b"RG"), |id| {
-        id.and_then(|id| header.read_groups.iter().position(|rg| rg.id == id))
+        id.and_then(|id| gatk_engine::read_group::position(header, id))
     })
 }
 
@@ -714,10 +715,12 @@ pub fn library_index(header: &SamHeader) -> Vec<String> {
 struct Summary {
     partition: u32,
     name: Box<str>,
+    /// The name as a number, which is what the names are sorted by to be brought together.
+    name_hash: u64,
     /// The read's place in the traversal, which finds it again for its verdict and for a refusal
     /// that prints it.
     ordinal: u64,
-    /// The span of neighbours by name it was read in, where the reads come grouped.
+    /// The span of neighbours by name it was read in, where the reads come grouped; else zero.
     span: u32,
     flags: u16,
     hit_index: Option<i64>,
@@ -778,6 +781,7 @@ impl Spill for Summary {
 
     fn spill(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
         put_text(out, &self.name);
+        out.extend_from_slice(&self.name_hash.to_le_bytes());
         out.extend_from_slice(&self.ordinal.to_le_bytes());
         out.extend_from_slice(&self.hit_index.unwrap_or_default().to_le_bytes());
         for field in [
@@ -814,6 +818,7 @@ impl Spill for Summary {
             return Ok(None);
         }
         let name = take_text(input)?.into_boxed_str();
+        let name_hash = u64::from_le_bytes(take(input)?);
         let ordinal = u64::from_le_bytes(take(input)?);
         let hit_index = i64::from_le_bytes(take(input)?);
         let fixed: [u8; 37] = take(input)?;
@@ -831,6 +836,7 @@ impl Spill for Summary {
         Ok(Some(Summary {
             partition: int(0) as u32,
             name,
+            name_hash,
             ordinal,
             span: int(1) as u32,
             flags: short(0) as u16,
@@ -952,10 +958,14 @@ impl Summaries {
     /// `grouped` where each partition's reads come with a name's together, which leaves them in
     /// their order; otherwise there is one partition, in `querynameSortReadsIfNecessary`'s.
     pub fn new(grouped: bool, directory: PathBuf) -> Self {
+        // The names need only come together: what is decided by their order looks at them again.
         let order: Order<Summary> = if grouped {
-            |a, b| (a.partition, &a.name).cmp(&(b.partition, &b.name))
+            |a, b| (a.partition, a.name_hash, &a.name).cmp(&(b.partition, b.name_hash, &b.name))
         } else {
-            query_name_order
+            |a, b| {
+                let hashes = a.name_hash.cmp(&b.name_hash);
+                hashes.then_with(|| query_name_order(a, b))
+            }
         };
         Summaries {
             reads: ExternalSorter::new(order, SORT_BUDGET, &directory),
@@ -982,6 +992,9 @@ impl Summaries {
         let mut summary = summarize(record, header, arguments, libraries);
         summary.partition = partition;
         summary.name = record.read_name.as_str().into();
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write(record.read_name.as_bytes());
+        summary.name_hash = hasher.finish();
         summary.ordinal = self.count;
         self.count += 1;
         if !summary.has(UNMAPPED) {
@@ -1125,19 +1138,22 @@ fn query_name_order(a: &Summary, b: &Summary) -> Ordering {
 struct Verdicts {
     values: Vec<i32>,
     /// The first name given a second time, as a map filled in the reference's order finds it.
-    repeated: Option<(u32, Box<str>)>,
+    repeated: Option<(Option<u32>, Box<str>)>,
 }
 
 /// The value of a name that is not among those the grouping keeps: its reads are duplicates.
 const NOT_KEPT: i32 = i32::MIN;
 
 impl Verdicts {
-    /// The name of `group` is not a duplicate. `at` orders the names given twice.
-    fn keep(&mut self, at: u32, group: u32, name: &str, value: i32) {
+    /// The name of `group` is not a duplicate. The names given twice are ordered by the span `at`
+    /// and then by name, those without a span coming last and in the order they are given.
+    fn keep(&mut self, at: Option<u32>, group: u32, name: &str, value: i32) {
         let held = &mut self.values[group as usize];
         if *held == NOT_KEPT {
             *held = value;
-        } else if self.repeated.as_ref().is_none_or(|(first, _)| at < *first) {
+        } else if self.repeated.as_ref().is_none_or(|(first, held)| {
+            at.is_some_and(|at| (at, name) < (first.unwrap_or(u32::MAX), held))
+        }) {
             self.repeated = Some((at, name.into()));
         }
     }
@@ -1189,11 +1205,10 @@ fn names_of_non_duplicates(
         values: Vec::new(),
         repeated: None,
     };
-    let grouped = summaries.grouped;
-    let by_key: Order<Scored> = |a, b| (a.key, a.span).cmp(&(b.key, b.span));
+    let by_key: Order<Scored> = |a, b| (a.key, a.span, &a.name).cmp(&(b.key, b.span, &b.name));
     let mut fragments = ExternalSorter::new(by_key, SORT_BUDGET, &summaries.directory);
     let mut pairs = ExternalSorter::new(by_key, SORT_BUDGET, &summaries.directory);
-    let mut refusal: Option<(u32, Refusal)> = None;
+    let mut refusal: Option<((u32, Box<str>), Refusal)> = None;
     let mut reads = summaries.reads.finish()?.peekable();
     let mut run = Vec::new();
     while next_run(&mut reads, &mut run, |a, b| {
@@ -1206,7 +1221,7 @@ fn names_of_non_duplicates(
         }
         run.retain(|summary| !summary.has(UNMAPPED));
         for reads in run.chunk_by(|a, b| a.span == b.span) {
-            let span = if grouped { reads[0].span } else { group };
+            let span = reads[0].span;
             let refused = span_of(
                 reads,
                 (span, group),
@@ -1215,8 +1230,9 @@ fn names_of_non_duplicates(
                 &mut pairs,
             )?;
             if let Some(refused) = refused {
-                if refusal.as_ref().is_none_or(|(first, _)| span < *first) {
-                    refusal = Some((span, refused));
+                let at = (span, reads[0].name.clone());
+                if refusal.as_ref().is_none_or(|(first, _)| at < *first) {
+                    refusal = Some((at, refused));
                 }
             }
         }
@@ -1241,7 +1257,7 @@ fn names_of_non_duplicates(
 
     let same_key = |a: &Scored, b: &Scored| a.key == b.key;
     let mut keep = |scored: &Scored, value: i32| {
-        verdicts.keep(u32::MAX, scored.group, &scored.name, value);
+        verdicts.keep(None, scored.group, &scored.name, value);
     };
     let mut run = Vec::new();
     if !fragments.is_empty() {
@@ -1317,9 +1333,9 @@ fn span_of(
     let mut mates = primaries().filter(|summary| summary.has_mapped_mate());
     match (mates.next(), mates.next()) {
         (Some(read1), Some(read2)) => pairs.push(new_pair(read1, read2, (span, group)))?,
-        (Some(only), None) => verdicts.keep(span, group, &only.name, NO_OPTICAL_MARKER),
+        (Some(only), None) => verdicts.keep(Some(span), group, &only.name, NO_OPTICAL_MARKER),
         // Secondary and supplementary reads alone.
-        _ if count == 0 => verdicts.keep(span, group, &reads[0].name, NO_OPTICAL_MARKER),
+        _ if count == 0 => verdicts.keep(Some(span), group, &reads[0].name, NO_OPTICAL_MARKER),
         _ => {}
     }
     Ok(None)

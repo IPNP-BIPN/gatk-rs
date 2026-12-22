@@ -4908,7 +4908,8 @@ fn compared_bam(
         }
         let known = read_group_of(&record, |group| {
             group
-                .and_then(|id| header.read_groups.iter().find(|rg| rg.id == id))
+                .and_then(|id| gatk_engine::read_group::position(header, id))
+                .map(|known| &header.read_groups[known])
                 .ok_or_else(|| group.map(str::to_string))
         });
         let known = match known {

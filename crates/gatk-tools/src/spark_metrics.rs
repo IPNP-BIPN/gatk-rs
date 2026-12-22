@@ -705,7 +705,8 @@ pub fn insert_size(
         let insert_size = f64::from(record.inferred_insert_size.unsigned_abs() as i32);
         let orientation = insert_size_orientation(record, header)?;
         let group = record.tags.with_str(Tag::new(b"RG"), |id| {
-            id.and_then(|id| header.read_groups.iter().find(|group| group.id == id))
+            id.and_then(|id| gatk_engine::read_group::position(header, id))
+                .map(|group| &header.read_groups[group])
         });
         for (level, units) in &mut distributors {
             let at = if *level == "ALL_READS" {
