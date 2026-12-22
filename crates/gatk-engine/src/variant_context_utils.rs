@@ -472,7 +472,7 @@ pub fn split_variant_context_to_biallelics_keeping_counts(
         } else {
             AssignmentMethod::BestMatchToOriginal
         };
-        let genotypes = subset_alleles(
+        let mut genotypes = subset_alleles(
             &variant.genotypes,
             2,
             variant.alleles.len(),
@@ -480,6 +480,12 @@ pub fn split_variant_context_to_biallelics_keeping_counts(
             method,
         )
         .map_err(SplitError::GenotypeIndex)?;
+        // `getNewAlleleBasedReadCountAnnotation` drops the reads of `<NON_REF>`.
+        if variant.alleles[alternate].bases == b"<NON_REF>" {
+            for ad in genotypes.iter_mut().filter_map(|call| call.ad.as_mut()) {
+                ad[1] = 0;
+            }
+        }
         // And then they are recomputed from the genotypes, which is why a record with none loses
         // all three however well they survived the filter.
         let mut attributes = if no_annotations {
