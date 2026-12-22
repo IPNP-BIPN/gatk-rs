@@ -16,14 +16,21 @@ use crate::pair_hmm::{reads_likelihoods_given_haplotypes_log10, HmmRead, Kernel}
 use fgkl_pairhmm::{Backend, Config, PairHmm, Precision, ReadRef};
 use std::sync::LazyLock;
 
-/// More than fgkl's error on one answer, in log10. The two recurrences are the same, and only add
-/// and multiply numbers that are not negative (the model's `1 - x` are taken in `f64`), so an answer
-/// is off by one rounding per operation at most: under ten per base of the read and of the
-/// haplotype, 0.008 in single precision for [`LONGEST`] bases.
+/// More than fgkl's error on one answer, in log10, for [`LONGEST`] bases in single precision.
+///
+/// The two recurrences are the same, and only add and multiply numbers that are not negative (the
+/// model's `1 - x` are taken in `f64`), so two things part their answers. Rounding: once per
+/// operation on a path, under twelve per base of the read and of the haplotype, 0.0013. Underflow:
+/// eight products a cell, each losing less than 2^-126 of a sum fgkl accepts from 10^-28 up
+/// (it takes the others in `f64`), under 0.006.
 const MARGIN: f64 = 0.01;
 
 /// The bases of a read and a haplotype together up to which [`MARGIN`] holds.
-const LONGEST: usize = 30_000;
+const LONGEST: usize = 4_000;
+
+/// The gap opening quality from which it holds: under it, a match's transitions may add up to more
+/// than one, and what underflows would count for more.
+const LEAST_GAP_OPEN: u8 = 4;
 
 /// Where the best answer is below this, `f64` may underflow in either kernel.
 const UNDERFLOW: f64 = -500.0;
@@ -73,7 +80,8 @@ fn parse(value: &str) -> Result<PairHmm, String> {
 /// that is lower, and the filter drops a read whose best answer is under `least`, so those answers
 /// need only be known within [`MARGIN`]. Every other one is computed again in the Java order.
 ///
-/// `false`, with `out` untouched, where fgkl refuses the input (an empty read).
+/// `false`, with `out` untouched, where [`MARGIN`] does not hold or fgkl refuses the input (an empty
+/// read).
 pub fn reads_likelihoods_to_normalize(
     haplotypes: &[&[u8]],
     reads: &[HmmRead<'_>],
@@ -81,9 +89,11 @@ pub fn reads_likelihoods_to_normalize(
     least: impl Fn(&HmmRead<'_>) -> f64,
     out: &mut [Vec<f64>],
 ) -> bool {
-    let longest = |lengths: &mut dyn Iterator<Item = usize>| lengths.max().unwrap_or(0);
-    let bases = longest(&mut haplotypes.iter().map(|h| h.len()))
-        + longest(&mut reads.iter().map(|r| r.bases.len()));
+    let longest_haplotype = haplotypes.iter().map(|h| h.len()).max().unwrap_or(0);
+    let bounded = reads.iter().all(|read| {
+        let mut gap_opens = read.insertion_quals.iter().chain(read.deletion_quals);
+        read.bases.len() + longest_haplotype <= LONGEST && gap_opens.all(|&q| q >= LEAST_GAP_OPEN)
+    });
     let refs: Vec<ReadRef<'_>> = reads
         .iter()
         .map(|r| ReadRef {
@@ -95,7 +105,7 @@ pub fn reads_likelihoods_to_normalize(
         })
         .collect();
     let mut flat = vec![0.0; refs.len() * haplotypes.len()];
-    if bases > LONGEST
+    if !bounded
         || kernel()
             .compute_log10_likelihoods(&refs, haplotypes, &mut flat)
             .is_err()
@@ -216,10 +226,10 @@ mod tests {
                 .collect();
             let gaps: Vec<(Vec<u8>, Vec<u8>)> = (reads.iter())
                 .map(|(bases, _)| {
-                    // Every fourth round the low, varied penalties of a DRAGstr model.
+                    // Every fourth round low, varied penalties, as a DRAGstr model may have.
                     let (mut open, mut extend) = (vec![45; bases.len()], vec![10; bases.len()]);
                     if round % 4 == 0 {
-                        open.fill_with(|| 1 + draw(40) as u8);
+                        open.fill_with(|| LEAST_GAP_OPEN + draw(37) as u8);
                         extend.fill_with(|| 1 + draw(12) as u8);
                     }
                     (open, extend)

@@ -1,7 +1,8 @@
-# The default PairHMM (fgkl's kernel, double precision) must give the same VCF on every backend and
-# every CPU: HaplotypeCaller and Mutect2 on the validation-data-v1 window, chr20:10-14 Mb, with each
-# double backend forced in turn through GATK_RS_FGKL_PAIRHMM (scalar, AVX2 and AVX-512 on x86-64;
-# NEON and scalar on arm64), then every output compared byte for byte, the command line and paths
+# The default PairHMM (fgkl's kernel ahead of the Java-order one) must give the Java order's VCF on
+# every backend and every CPU: HaplotypeCaller and Mutect2 on the validation-data-v1 window,
+# chr20:10-14 Mb, with the Java order alone, then with each backend forced in turn through
+# GATK_RS_FGKL_PAIRHMM (scalar, AVX2 and AVX-512 on x86-64; NEON and scalar on arm64), then every
+# output compared byte for byte, the command line and paths
 # in the header aside (tools/validation/backend_identity.py). A gate: any difference fails it, with
 # the first differing records, and is listed for judgment under decision 0056, never masked.
 #
@@ -69,22 +70,25 @@ jobs:
       - name: Fetch the inputs
         run: tools/validation/fetch-data.sh "$DATA"
 
-      - name: Every double backend this CPU has, HaplotypeCaller and Mutect2
+      - name: The Java order, then every backend this CPU has, HaplotypeCaller and Mutect2
         run: |
           mkdir -p "$OUT"
           lscpu | grep -E '^(Architecture|Model name)' | tee "$OUT/host.txt"
-          for backend in ${{ matrix.backends }}; do
+          for backend in java ${{ matrix.backends }}; do
             # AVX-512 only where the runner has it; the comparison job reports what was not run.
             if [ "$backend" = avx512 ] && ! grep -qw avx512f /proc/cpuinfo; then
               echo "skipped avx512: not on this CPU" | tee -a "$OUT/host.txt"
               continue
             fi
+            kernel=FASTEST_AVAILABLE setting="$backend-float"
+            [ "$backend" = java ] && kernel=LOGLESS_CACHING setting=
             for tool in HaplotypeCaller Mutect2; do
-              GATK_RS_FGKL_PAIRHMM="$backend-double" target/dist/gatk-rs "$tool" \
+              GATK_RS_FGKL_PAIRHMM="$setting" target/dist/gatk-rs "$tool" \
+                --pair-hmm-implementation "$kernel" \
                 -R "$DATA/chr20.fasta" -I "$DATA/NA12878.bam" -L "$REGION" \
                 -O "$OUT/$tool.$backend.vcf.gz" --add-output-vcf-command-line false \
                 > "$OUT/$tool.$backend.log" 2>&1 || { tail -30 "$OUT/$tool.$backend.log"; exit 1; }
-              echo "ran $tool $backend-double"
+              echo "ran $tool $backend"
             done
           done
 

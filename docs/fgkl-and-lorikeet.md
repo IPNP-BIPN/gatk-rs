@@ -7,17 +7,11 @@ Issue #1391.
 - **fgkl Smith-Waterman: adopt.** Its aligner gives the golden's offset and CIGAR on all 704
   alignments, on both scalar and NEON. It agrees with the port on 32,000 synthetic alignments, and
   it is **14× faster**.
-- **fgkl PairHMM: adopt, in double precision, as the default kernel** (Benjamin's decision,
-  2026-12-09, PR #1734). Measured under decision 0056 (calls, not bytes; see
-  [below](#pairhmm-under-decision-0056)). In double precision, scalar or vector, it gives the same
-  HaplotypeCaller and Mutect2 records as the Java-order kernel in every golden, on the 4 Mb GIAB
-  window and on full chr20 of NA12878, and the same GIAB metrics. On full chr20 of HG002 it does not:
-  16 Mutect2 records and one GVCF record move ([below](#calls)). In the goldens only debug likelihood dumps differ,
-  in their last digits. With it HaplotypeCaller runs **1.30×** faster on the window on x86-64
-  (Mutect2 **1.43×**) and **2.45×** on full chr20 on an Apple M4 Max, where the PairHMM is a larger
-  share of the work. Single precision is a little faster but moves some QUAL, PL and AD values and
-  Mutect2's `ECNTH`, as GKL's kernel does, so it stays opt-in. The earlier verdict, kept below, was
-  "don't adopt", on bit-identity alone: it is never 0 ULP on x86-64 Linux.
+- **fgkl PairHMM: adopt, ahead of the Java-order kernel** (PR #1734). On its own it moves calls,
+  in either precision: in double, 16 Mutect2 records and one GVCF record of HG002 chr20, and two
+  Mutect2 calls from PASS to filtered ([below](#calls)). So it only tells which answers count, and the
+  Java-order kernel computes those: the calls are the Java order's, by construction
+  ([below](#the-default)). Its first verdict, kept below, was "don't adopt", on bit-identity alone.
 - **Lorikeet: leave.** It is AGPL-3.0, has had no commit since 2024-01, and makes no byte claim.
 
 The rule from the issue was that a kernel differing by one ULP is not adopted. Smith-Waterman
@@ -27,16 +21,48 @@ speed regression.
 
 ## PairHMM under decision 0056
 
-`--pair-hmm-implementation FASTEST_AVAILABLE` (the default) runs fgkl's kernel
-(`gatk_engine::pairhmm_fgkl`, fgkl at b31732c, the same rev as `fgkl-smithwaterman`) in double
-precision, on the widest backend the CPU has, chosen at run time: AVX-512, then AVX2, then NEON, then
-scalar. `LOGLESS_CACHING` names the Java-order kernel and `AVX_LOGLESS_CACHING` the GKL port (#1662),
-which gives GATK's own `FASTEST_AVAILABLE` records on an AVX host.
-`GATK_RS_FGKL_PAIRHMM=<widest|scalar|neon|avx2|avx512>-<float|double>` picks another fgkl
-configuration; `float` moves QUAL, PL and AD at some sites (below). The measurements were taken before
-the switch, with fgkl behind that variable, against the Java-order kernel (then the default) and the
-GKL port. Everything below is from the release build as shipped (`--profile dist`). Data, scripts and raw
-results: the throwaway branch `claude/fgkl-pairhmm-bench`, CI runs 48333943907 and 48341100350.
+### The default
+
+`--pair-hmm-implementation FASTEST_AVAILABLE`, the default, has fgkl's kernel
+(`gatk_engine::pairhmm_fgkl`, fgkl at b31732c, the same rev as `fgkl-smithwaterman`) answer every
+pair of a read and a haplotype, then the Java-order kernel answer again each pair that counts. Two
+steps of the engine say which do not:
+
+- `normalizeLikelihoods` raises every answer more than 4.5 below the read's best (in log10, the
+  mismapping cap) to that floor. Such an answer need only be known to be below it.
+- `filterPoorlyModeledEvidence` drops a read whose best answer is under a threshold. None of that
+  read's answers is used.
+
+Both comparisons allow for the kernel's error. The two kernels run the same recurrence, which only
+adds and multiplies numbers that are not negative. So an answer is off by one rounding per operation
+at most, 0.0013 in log10 for a read and a haplotype of 4,000 bases together in single precision, and
+by what underflows, under 0.006. The margin is 0.01 on each answer compared. Longer pairs, and gap
+opening qualities under 4, go to the Java order alone. So the normalised likelihoods are the Java
+order's bit for bit, and nothing after them can move.
+
+Checked with a build that computed every matrix both ways, and used fgkl from two haplotypes up:
+`HaplotypeCaller` and `Mutect2` over HG002 chr20, and `HaplotypeCaller` over 20 Mb of NA12878, 195,263
+matrices of 102.7 million pairs. None differs. fgkl's largest error was 3.8·10⁻⁶.
+
+The Java order runs alone below 16 haplotypes, where most answers count and fgkl gained nothing,
+and where an answer below the floor can be seen: `--pair-hmm-results-file`,
+`--debug-genotyper-output`, `--disable-symmetric-hmm-normalizing`, or no mismapping cap.
+
+It runs in single precision on the widest backend the CPU has, chosen at run time: AVX-512, then
+AVX2, then NEON, then scalar. `GATK_RS_FGKL_PAIRHMM=<widest|scalar|neon|avx2|avx512>-<float|double>`
+picks another, for the same calls. `LOGLESS_CACHING` names the Java-order kernel alone, and
+`AVX_LOGLESS_CACHING` the GKL port (#1662), which gives GATK's own `FASTEST_AVAILABLE` records on an
+AVX host.
+
+Over HG002 chr20, with 16 haplotypes or more, 48% of the pairs are computed again in the Java order.
+[Entry 13 of speed/targets.md](speed/targets.md) has what that saves.
+
+### fgkl alone
+
+The rest of this section measures fgkl's kernel **alone**, as PR #1734 first had it, against the
+Java-order kernel and the GKL port, from the release build as shipped (`--profile dist`). Data,
+scripts and raw results: the throwaway branch `claude/fgkl-pairhmm-bench`, CI runs 48333943907 and
+48341100350.
 
 ### Calls
 
@@ -144,13 +170,9 @@ deep regions dominate, so the gain for the whole tool grows with the data.
 
 ### Decision
 
-Adopted: `FASTEST_AVAILABLE` resolves to fgkl at the widest backend in **double** precision (Benjamin,
-2026-12-09). It gives the Java-order kernel's calls on everything measured, so no oracle divergence
-beyond last-digit debug dumps, and the same GIAB numbers, at 2.45× on full chr20. Single precision buys
-little more (373 s against 429 s on full chr20) and changes records, as GKL's kernel does, so it is
-opt-in only. The goldens that print raw likelihoods (`hc_debug_outputs`' `--alm-path`,
-`--pair-hmm-results-file` and `--debug-genotyper-output` cases, `ramps_end_to_end`'s
-`PRE_FILTER_OFF` zip) name `LOGLESS_CACHING`, to stay on the oracle's kernel.
+`FASTEST_AVAILABLE` first resolved to fgkl alone, in double precision (2026-12-09), on the evidence of
+NA12878 and the goldens. HG002 chr20 then moved 17 records, so it now runs ahead of the Java-order
+kernel, as [above](#the-default). That keeps a little under half of what fgkl alone saves.
 
 On an x86 host with AVX, Java GATK's `FASTEST_AVAILABLE` resolves to GKL's kernel, so neither the old
 nor the new default reproduces it byte for byte there; `AVX_LOGLESS_CACHING` does. GATK's own two
@@ -160,7 +182,8 @@ kernels disagree on PLs (broadinstitute/gatk#9612).
 
 `.github/workflows/pairhmm-cross-cpu.yml` checks that the default kernel writes the same VCF whatever
 the backend and CPU. It runs HaplotypeCaller and Mutect2 on the validation-data-v1 window
-(chr20:10-14 Mb) once per double backend, forced through `GATK_RS_FGKL_PAIRHMM`:
+(chr20:10-14 Mb) with the Java-order kernel alone, then once per backend, forced through
+`GATK_RS_FGKL_PAIRHMM`:
 
 - on x86-64, scalar, AVX2 and AVX-512, on two runners;
 - on arm64, scalar and NEON.
@@ -174,14 +197,12 @@ The workflow runs on a pull request that touches the kernel or `Cargo.lock`, and
 
 What the gate does not cover:
 
-- **Full genomes.** The window is 4 Mb. Full chr20 was compared on the Mac only, for NEON and scalar
-  double against the Java-order kernel.
+- **Full genomes.** The window is 4 Mb. Full chr20 was compared on the Mac only.
 - **libm elsewhere in the pipeline.** Other code paths take `exp`, `log` and `log10` from the
   platform. Where those differ between CPUs, they can move bits that this gate attributes to no
   kernel (known-limits.md, section 3).
 - **AVX-512 on every run.** Hosted x86 runners are a mix of CPUs. AVX-512 runs only where the
   runner has it; the two x86 jobs make that likelier, and a run where neither has it says so.
-- **Float.** Float is opt-in and is not gated.
 
 ## The table
 
