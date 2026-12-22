@@ -18599,7 +18599,11 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
                 gatk_tools::variants_to_table::Refusal::Missing(missing) => Thrown::user(format!(
                     "Missing field {} in vc Unknown at {}",
                     missing.field,
-                    variant_context_to_string(record, raw)
+                    if missing.in_genotype {
+                        variant_context_to_string(record, &decoded_genotypes(&text, record, raw))
+                    } else {
+                        variant_context_to_string(record, raw)
+                    }
                 )),
                 gatk_tools::variants_to_table::Refusal::NullExtendedAttribute => Thrown::non_user(
                     "java.lang.NullPointerException",
@@ -18988,6 +18992,35 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
     // The report is written where `printOutResults` writes it: the file `-O` names, or stdout.
     write_report(&argument(parser, "output"), &result.report)?;
     Ok(Some(result.exit_code.to_string()))
+}
+
+/// `GenotypesContext.toString()` of a record's genotype columns: every genotype, by sample name.
+fn decoded_genotypes(
+    header: &str,
+    record: &gatk_tools::variants_to_table::Record,
+    raw_genotypes: &str,
+) -> String {
+    let mut text: String = header
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with('#'))
+        .collect();
+    text.push_str(&format!(
+        "{}\t{}\t.\t{}\t{}\t.\t.\t.\t{raw_genotypes}\n",
+        record.contig,
+        record.start,
+        record.reference,
+        record.alternates.join(",")
+    ));
+    let Ok(file) = htsjdk_vcf::reader::read_vcf(&text) else {
+        return raw_genotypes.to_string();
+    };
+    let mut genotypes: Vec<_> = file.records.iter().flat_map(|r| &r.genotypes).collect();
+    genotypes.sort_by(|a, b| a.sample_name.cmp(&b.sample_name));
+    let genotypes: Vec<String> = genotypes
+        .into_iter()
+        .map(gatk_tools::variant_annotator_engine::java_genotype_string)
+        .collect();
+    format!("[{}]", genotypes.join(","))
 }
 
 /// `VariantContext.toString()`, which a refusal prints whole.
@@ -20318,6 +20351,16 @@ fn read_bed_features(path: &str) -> Result<Vec<gatk_tools::variant_eval_engine::
     Ok(features)
 }
 
+/// `BucketUtils.createFile`, which `finalizeReport` opens the report with.
+fn write_variant_eval_report(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
+    std::fs::write(path, bytes).map_err(|error| {
+        Thrown::user(format!(
+            "Could not create file at path:{path} due to {path} ({})",
+            spark_runners::java_io_reason(&error)
+        ))
+    })
+}
+
 /// `VariantEval`, a multi-variant walker grouped on start over its evals, `--dbsnp` and comps.
 pub fn variant_eval(parser: &Parser) -> Outcome {
     let (output, report) = variant_eval_report(parser, None)?;
@@ -20327,7 +20370,7 @@ pub fn variant_eval(parser: &Parser) -> Outcome {
     } else {
         report.into_bytes()
     };
-    write_file(&output, &bytes)?;
+    write_variant_eval_report(&output, &bytes)?;
     Ok(None)
 }
 
@@ -20627,6 +20670,7 @@ fn variant_eval_report_run(
     };
 
     let arguments_for_engine = ve::Arguments {
+        reference_window_padding: number_or(parser, "reference-window-padding", 1),
         eval_names: evals
             .iter()
             .map(|(_, tag)| tag.clone().unwrap_or_else(|| "eval".to_string()))
@@ -20822,7 +20866,7 @@ pub fn allele_frequency_qc(parser: &Parser) -> Outcome {
         }),
     )?;
     if let Some(debug) = argument(parser, "debugFile") {
-        write_file(&debug, report.as_bytes())?;
+        write_variant_eval_report(&debug, report.as_bytes())?;
     }
     // The report is the one this run just wrote, so a table it cannot be read back from is a bug
     // of the port's.

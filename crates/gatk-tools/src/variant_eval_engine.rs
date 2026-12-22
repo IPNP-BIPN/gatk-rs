@@ -538,6 +538,8 @@ fn overlapping<'a>(
 
 /// The arguments the engine reads.
 pub struct Arguments {
+    /// `--reference-window-padding`, by which the walker widens each group's reference window.
+    pub reference_window_padding: i32,
     pub eval_names: Vec<String>,
     /// `comps`: the provided comps' names, then `dbsnp` when given.
     pub comp_names: Vec<String>,
@@ -3162,13 +3164,16 @@ impl Engine {
             .map(|driving| driving.record.stop)
             .max()
             .unwrap_or(start);
-        // `CpG` and `TandemRepeat` ask `ReferenceContext.getBases(interval)` for every eval
-        // record, and `trimToContigLength` refuses a contig the reference does not have.
-        let reads_reference = self
-            .strats
-            .iter()
-            .any(|strat| matches!(strat.kind, StratKind::CpG | StratKind::TandemRepeat));
-        if any_eval && reads_reference && !reference.has_contig(&contig) {
+        // `makeSpanningReferenceContext` widens the group's window, and `trimToContigLength`
+        // refuses a contig the reference does not have. With no padding there is nothing to trim
+        // until `CpG` or `TandemRepeat` asks for an eval record's own bases.
+        let reads_reference = self.arguments.reference_window_padding > 0
+            || any_eval
+                && self
+                    .strats
+                    .iter()
+                    .any(|strat| matches!(strat.kind, StratKind::CpG | StratKind::TandemRepeat));
+        if reads_reference && !reference.has_contig(&contig) {
             return Err(EvalError::user(format!(
                 "Given reference file does not have data at the requested contig({contig})!"
             )));

@@ -96,6 +96,9 @@ pub struct Arguments {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingField {
     pub field: String,
+    /// Whether it is a genotype's field: looking for one decodes the record's lazy genotypes, which
+    /// the refusal's `VariantContext.toString()` then prints one by one.
+    pub in_genotype: bool,
 }
 
 /// Why a record produces no rows.
@@ -161,7 +164,7 @@ pub fn extract_fields(
             };
             add(&mut records, &Value::One(joined));
         } else {
-            missing(&mut records, field, arguments)?;
+            missing(&mut records, field, arguments, false)?;
         }
     }
 
@@ -187,7 +190,7 @@ pub fn extract_fields(
                     add(&mut records, &Value::One(stripped));
                 }
             }
-            None => missing(&mut records, field, arguments)?,
+            None => missing(&mut records, field, arguments, false)?,
         }
     }
 
@@ -205,7 +208,7 @@ pub fn extract_fields(
                         add(&mut records, &Value::One(call));
                     }
                     Some(value) => add(&mut records, value),
-                    None => missing(&mut records, field, arguments)?,
+                    None => missing(&mut records, field, arguments, true)?,
                 }
             }
             for field in &arguments.allele_specific_genotype_fields {
@@ -251,7 +254,7 @@ pub fn extract_fields(
                             add(&mut records, &Value::One(rendered));
                         }
                     }
-                    None => missing(&mut records, field, arguments)?,
+                    None => missing(&mut records, field, arguments, true)?,
                 }
             }
         }
@@ -284,10 +287,12 @@ fn missing(
     records: &mut [Vec<String>],
     field: &str,
     arguments: &Arguments,
+    in_genotype: bool,
 ) -> Result<(), MissingField> {
     if arguments.error_if_missing_data {
         return Err(MissingField {
             field: field.to_string(),
+            in_genotype,
         });
     }
     add(records, &Value::One(MISSING_DATA.to_string()));

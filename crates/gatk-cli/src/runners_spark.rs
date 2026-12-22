@@ -3233,10 +3233,11 @@ fn high_copy_lines(path: &str) -> Result<Vec<Vec<u8>>, Thrown> {
 }
 
 /// What `FileInputStream` puts in the parentheses of its `FileNotFoundException`.
-fn java_io_reason(error: &std::io::Error) -> &'static str {
+pub(super) fn java_io_reason(error: &std::io::Error) -> &'static str {
     match error.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory",
         std::io::ErrorKind::PermissionDenied => "Permission denied",
+        std::io::ErrorKind::ReadOnlyFilesystem => "Read-only file system",
         _ => "Is a directory",
     }
 }
