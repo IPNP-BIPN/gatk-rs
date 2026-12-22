@@ -147,21 +147,6 @@ fn replay(text: &str, root: &std::path::Path) {
 fn refusals() {
     let dump = "genomicsdb-query-dump";
     let to = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_string()).collect() };
-    // Two import batches write two fragments to each array.
-    let imported = gatk_cli::run(&to(&[
-        "GenomicsDBImport",
-        "-V",
-        &format!("{dump}/cg_a.g.vcf"),
-        "-V",
-        &format!("{dump}/cg_b.g.vcf"),
-        "-L",
-        "chr1",
-        "--batch-size",
-        "1",
-        "--genomicsdb-workspace-path",
-        &format!("{dump}/ws-batches"),
-    ]));
-    assert_eq!(imported.status, 0, "{}", imported.stderr);
     let reference = format!("{dump}/cgv_ref.fasta");
     let select = |variant: &str, extra: &[&str]| -> Vec<String> {
         let mut argv = to(&[
@@ -182,16 +167,65 @@ fn refusals() {
         &["--genomicsdb-use-bcf-codec"],
     ));
     assert_eq!(bcf.status, 0, "bcf-codec: {}", bcf.stderr);
-    for (label, argv) in [
-        ("cloud", select("gendb.gs://bucket/ws", &[])),
-        (
-            "two-fragments",
-            select(&format!("gendb://{dump}/ws-batches"), &[]),
-        ),
-    ] {
+    let ran = gatk_cli::run(&select("gendb.gs://bucket/ws", &[]));
+    assert_ne!(ran.status, 0);
+    assert!(ran.stderr.contains(PORT_OWN), "cloud: {}", ran.stderr);
+}
+
+/// The samples read the same however they were laid out: a fragment for each batch, one more by an
+/// update, both contigs in one array. The golden's `select` run is the reference's reading.
+fn layouts(text: &str) {
+    let prefix = "out\tselect\t";
+    let expected = (text.lines())
+        .find_map(|line| line.strip_prefix(prefix))
+        .map(unescape)
+        .expect("the golden's selection");
+    // The import's own command line is in the header.
+    let content = |vcf: &str| -> Vec<String> {
+        (vcf.lines())
+            .filter(|line| !line.starts_with("##GATKCommandLine"))
+            .map(str::to_string)
+            .collect()
+    };
+    let run = |command: String| {
+        let argv: Vec<String> = command.split(' ').map(str::to_string).collect();
         let ran = gatk_cli::run(&argv);
-        assert_ne!(ran.status, 0, "{label}");
-        assert!(ran.stderr.contains(PORT_OWN), "{label}: {}", ran.stderr);
+        assert_eq!(ran.status, 0, "{command}: {}", ran.stderr);
+    };
+    let dump = "genomicsdb-query-dump";
+    let input = |sample: &str| format!(" -V {dump}/{sample}.g.vcf");
+    let (a, b, c) = (input("cg_a"), input("cg_b"), input("cg_c"));
+    let merge = "--merge-contigs-into-num-partitions";
+    for (name, options, update) in [
+        ("batches", "--batch-size 1".to_string(), false),
+        ("update", String::new(), true),
+        ("merged", format!("{merge} 1"), false),
+        ("merged-update", format!("{merge} 1 --batch-size 1"), true),
+        ("merged-apart", format!("{merge} 2"), true),
+    ] {
+        let workspace = format!("{dump}/ws-{name}");
+        let options = format!("GenomicsDBImport -L chr1 -L chr2 {options}");
+        let options = options.trim_end();
+        let samples = if update {
+            format!("{a}{b}")
+        } else {
+            format!("{a}{b}{c}")
+        };
+        run(format!(
+            "{options}{samples} --genomicsdb-workspace-path {workspace}"
+        ));
+        if update {
+            run(format!(
+                "GenomicsDBImport{c} --genomicsdb-update-workspace-path {workspace}"
+            ));
+        }
+        let output = format!("{dump}/out/{name}.vcf");
+        run(format!(
+            "SelectVariants -R {dump}/cgv_ref.fasta -V gendb://{workspace} -O {output} \
+             --add-output-vcf-command-line false"
+        ));
+        let produced = std::fs::read_to_string(&output).expect("the selection");
+        assert_eq!(content(&produced), content(&expected), "{name}");
     }
 }
 
@@ -209,6 +243,7 @@ fn the_callers_read_the_workspace_as_the_reference_does() {
     let text = corpus::read_golden(&golden);
     replay(&text, &root);
     refusals();
+    layouts(&text);
     let (plain, all) = plain_records_are_inert(
         "genomicsdb-query-dump/ws",
         "genomicsdb-query-dump/cgv_ref.fasta",

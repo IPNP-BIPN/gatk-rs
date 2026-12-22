@@ -409,13 +409,28 @@ struct WorkspaceContig {
     offset: i64,
 }
 
-/// One array directory, named `contig$start$end` by `GenomicsDBImport`.
+/// What one array directory holds of one contig: the whole of the array when `GenomicsDBImport`
+/// named it `contig$start$end`, one contig of several under `--merge-contigs-into-num-partitions`.
 #[derive(Debug, Clone)]
 pub struct ArrayDir {
     pub contig: String,
     pub start: i64,
     pub end: i64,
     path: PathBuf,
+}
+
+impl ArrayDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// `GenomicsDBUtils.getArrayColumnBounds`: the array's `genomicsdb_column_bounds.json`.
+pub fn column_bounds(array: &Path) -> Option<(i64, i64)> {
+    let path = array.join("genomicsdb_meta_dir/genomicsdb_column_bounds.json");
+    let bounds: Json = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let column = |key: &str| bounds.get(key).and_then(json_i64);
+    Some((column("min_column")?, column("max_column")?))
 }
 
 /// What `createExportConfiguration` points the native library at.
@@ -518,21 +533,40 @@ impl Workspace {
             let start = parts.next().and_then(|text| text.parse::<i64>().ok());
             let contig = parts.next();
             match (contig, start, end) {
-                (Some(contig), Some(start), Some(end)) => arrays.push(ArrayDir {
-                    contig: contig.to_string(),
-                    start,
-                    end,
-                    path: array_path,
-                }),
+                (Some(contig), Some(start), Some(end)) => arrays.push((
+                    (contig.to_string(), start),
+                    ArrayDir {
+                        contig: contig.to_string(),
+                        start,
+                        end,
+                        path: array_path,
+                    },
+                )),
                 _ => {
-                    return Err(format!(
-                        "the workspace has an array named {name}, which is not contig$start$end \
-                         as this port's GenomicsDB reader expects."
-                    ))
+                    // `checkVidIfContigStartsWithinColumnBounds`.
+                    let (min, max) = column_bounds(&array_path).ok_or_else(|| {
+                        format!("the workspace's array {name} has no column bounds.")
+                    })?;
+                    for contig in contigs
+                        .iter()
+                        .filter(|contig| min <= contig.offset && contig.offset < max)
+                    {
+                        arrays.push((
+                            (String::new(), min),
+                            ArrayDir {
+                                contig: contig.name.clone(),
+                                start: 1,
+                                end: contig.length,
+                                path: array_path.clone(),
+                            },
+                        ));
+                    }
                 }
             }
         }
-        arrays.sort_by(|a, b| a.contig.cmp(&b.contig).then(a.start.cmp(&b.start)));
+        // `ChrArrayFolderComparator`, for which an array of merged contigs is on no contig.
+        arrays.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let arrays = arrays.into_iter().map(|(_, array)| array).collect();
         Ok(Workspace {
             fields,
             contigs,
@@ -1210,11 +1244,66 @@ enum Column {
     },
 }
 
-/// The cells of the array's one fragment, in TileDB's column-major order, read a tile at a time.
-///
-/// What [`Cells::next`] hands back is what the whole read held, cell for cell; a cell's fields
-/// are decoded only when asked for, which an END copy past the first pass never is.
+/// The cells of an array in TileDB's column-major order: its fragments', one of each import batch,
+/// merged. No two hold the same cell, since a batch has rows of its own.
 struct Cells<'a> {
+    fragments: Vec<Fragment<'a>>,
+    /// The next cell of each fragment, the least of them on top.
+    heads: std::collections::BinaryHeap<std::cmp::Reverse<(i64, i64, usize)>>,
+    /// The fragments whose next cell is not in `heads` yet.
+    unread: Vec<usize>,
+}
+
+impl<'a> Cells<'a> {
+    /// The cells from the tile holding column `begin` on, when the fragments' tiles hold
+    /// `capacity` cells each but their last.
+    fn open(
+        array: &Path,
+        schema: &[SchemaAttribute],
+        config: &'a QueryConfig,
+        begin: i64,
+        capacity: u64,
+    ) -> Result<Cells<'a>, Reason> {
+        let fragments = fs::read_dir(array)
+            .map_err(|_| "an array cannot be listed.".to_string())?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
+            .map(|path| Fragment::open(&path, schema, config, begin, capacity))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Cells {
+            unread: (0..fragments.len()).collect(),
+            heads: std::collections::BinaryHeap::new(),
+            fragments,
+        })
+    }
+
+    /// [`Fragment::next`] of the fragment whose next cell comes first.
+    fn next(
+        &mut self,
+        decode: &dyn Fn(i64, i64) -> bool,
+        spare: &mut Vec<Vec<Option<Data>>>,
+    ) -> Result<Option<Cell>, Reason> {
+        while let Some(index) = self.unread.pop() {
+            if let Some((column, row)) = self.fragments[index].head()? {
+                self.heads.push(std::cmp::Reverse((column, row, index)));
+            }
+        }
+        let Some(std::cmp::Reverse((column, row, index))) = self.heads.pop() else {
+            return Ok(None);
+        };
+        self.unread.push(index);
+        self.fragments[index]
+            .next(column, row, decode, spare)
+            .map(Some)
+    }
+}
+
+/// The cells of one fragment, in TileDB's column-major order, read a tile at a time.
+///
+/// What [`Fragment::next`] hands back is what the whole read held, cell for cell; a cell's fields
+/// are decoded only when asked for, which an END copy past the first pass never is.
+struct Fragment<'a> {
     config: &'a QueryConfig,
     names: Vec<String>,
     coordinates: Option<Ints>,
@@ -1224,40 +1313,14 @@ struct Cells<'a> {
     ranges: Vec<(u64, u64)>,
 }
 
-impl<'a> Cells<'a> {
-    /// The cells from the tile holding column `begin` on, when the fragment's tiles hold
-    /// `capacity` cells each but its last.
+impl<'a> Fragment<'a> {
     fn open(
-        array: &Path,
+        fragment: &Path,
         schema: &[SchemaAttribute],
         config: &'a QueryConfig,
         begin: i64,
         capacity: u64,
-    ) -> Result<Cells<'a>, Reason> {
-        let fragments: Vec<PathBuf> = fs::read_dir(array)
-            .map_err(|_| "an array cannot be listed.".to_string())?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
-            .collect();
-        let fragment = match fragments.as_slice() {
-            [] => {
-                return Ok(Cells {
-                    config,
-                    names: Vec::new(),
-                    coordinates: None,
-                    columns: Vec::new(),
-                    index: 0,
-                    ranges: Vec::new(),
-                })
-            }
-            [one] => one,
-            _ => return Err(
-                "an array holds more than one fragment, from more than one import batch, which \
-                 this port's GenomicsDB reader has not measured."
-                    .into(),
-            ),
-        };
+    ) -> Result<Fragment<'a>, Reason> {
         let coordinates = Ints::open(&fragment.join("__coords.tdb"), 2)?;
         let mut columns = Vec::with_capacity(schema.len());
         for attribute in schema {
@@ -1289,7 +1352,7 @@ impl<'a> Cells<'a> {
                 }
             });
         }
-        let mut cells = Cells {
+        let mut cells = Fragment {
             config,
             names: schema
                 .iter()
@@ -1367,13 +1430,8 @@ impl<'a> Cells<'a> {
         )
     }
 
-    /// The next cell, its fields decoded when `decode` says so of its column and END, into one of
-    /// `spare`'s field lists when there is one, whose buffers it reuses.
-    fn next(
-        &mut self,
-        decode: &dyn Fn(i64, i64) -> bool,
-        spare: &mut Vec<Vec<Option<Data>>>,
-    ) -> Result<Option<Cell>, Reason> {
+    /// The column and row of the next cell, which [`next`](Self::next) then reads.
+    fn head(&mut self) -> Result<Option<(i64, i64)>, Reason> {
         let Some(coordinates) = &mut self.coordinates else {
             return Ok(None);
         };
@@ -1383,6 +1441,18 @@ impl<'a> Cells<'a> {
         let column = coordinates
             .next()?
             .ok_or("an array's coordinates are cut short.")?;
+        Ok(Some((column, row)))
+    }
+
+    /// The cell at `column` and `row`, its fields decoded when `decode` says so of its column and
+    /// END, into one of `spare`'s field lists when there is one, whose buffers it reuses.
+    fn next(
+        &mut self,
+        column: i64,
+        row: i64,
+        decode: &dyn Fn(i64, i64) -> bool,
+        spare: &mut Vec<Vec<Option<Data>>>,
+    ) -> Result<Cell, Reason> {
         let index = self.index;
         self.index += 1;
         // Each attribute advanced once, so that the bytes of every column are this cell's.
@@ -1471,12 +1541,12 @@ impl<'a> Cells<'a> {
         if row < 0 {
             return Err("a cell has a negative row.".into());
         }
-        Ok(Some(Cell {
+        Ok(Cell {
             row: row as usize,
             column,
             end,
             fields,
-        }))
+        })
     }
 
     /// Past the last cell: every attribute must have ended there too.

@@ -269,12 +269,11 @@ impl Drop for Workspace {
     }
 }
 
-/// `GenomicsDBUtils.listGenomicsDBArrays` read as `generateIntervalListFromWorkspace` does: each
-/// array named `contig$start$end`, any other array skipped.
+/// `GenomicsDBUtils.listGenomicsDBArrays`.
 ///
 /// shortcut: sorted by name, where the native listing is the file system's order; the order
 /// only decides which array is written first, not what any array holds.
-fn workspace_intervals(workspace: &Path) -> Vec<gatk_engine::interval::SimpleInterval> {
+fn workspace_arrays(workspace: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(workspace)
         .into_iter()
         .flatten()
@@ -284,6 +283,12 @@ fn workspace_intervals(workspace: &Path) -> Vec<gatk_engine::interval::SimpleInt
         .collect();
     names.sort();
     names
+}
+
+/// `generateIntervalListFromWorkspace`: the interval of each array named `contig$start$end`, any
+/// other array skipped.
+fn workspace_intervals(arrays: &[String]) -> Vec<gatk_engine::interval::SimpleInterval> {
+    arrays
         .iter()
         .filter_map(|name| {
             let parts: Vec<&str> = name.split('$').collect();
@@ -297,6 +302,57 @@ fn workspace_intervals(workspace: &Path) -> Vec<gatk_engine::interval::SimpleInt
             })
         })
         .collect()
+}
+
+/// One array of the workspace and what of each input goes into it: one interval, or the contigs
+/// `--merge-contigs-into-num-partitions` lays one after another.
+struct Partition {
+    name: String,
+    begin: i64,
+    end: i64,
+    intervals: Vec<gatk_engine::interval::SimpleInterval>,
+}
+
+/// The arrays of the import: those between the `merged` columns, or else one for each interval.
+fn partitions(
+    vid: &gdb::VidMap,
+    intervals: &[gatk_engine::interval::SimpleInterval],
+    merged: Option<Vec<(i64, i64)>>,
+) -> Vec<Partition> {
+    let Some(merged) = merged else {
+        let one = |interval: &gatk_engine::interval::SimpleInterval| {
+            let first = offset(vid, &interval.contig) - 1;
+            Partition {
+                name: format!("{}${}${}", interval.contig, interval.start, interval.end),
+                begin: first + i64::from(interval.start),
+                end: first + i64::from(interval.end),
+                intervals: vec![interval.clone()],
+            }
+        };
+        return intervals.iter().map(one).collect();
+    };
+    let whole = |contig: &gdb::Contig| gatk_engine::interval::SimpleInterval {
+        contig: contig.name.clone(),
+        start: 1,
+        end: contig.length as i32,
+    };
+    let between = |(begin, end)| Partition {
+        // The native library names an array that is not on one contig by its first column.
+        name: i64::to_string(&begin),
+        begin,
+        end,
+        intervals: (vid.contigs.iter())
+            .filter(|contig| (begin..=end).contains(&contig.offset))
+            .map(whole)
+            .collect(),
+    };
+    merged.into_iter().map(between).collect()
+}
+
+fn offset(vid: &gdb::VidMap, name: &str) -> i64 {
+    (vid.contigs.iter().find(|contig| contig.name == name))
+        .expect("the interval was validated against this dictionary")
+        .offset
 }
 
 /// The samples and streams of a `callset.json` this port would have written, in row order; `None`
@@ -534,6 +590,8 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     if !given && !incremental {
         return Err(Thrown::user("No intervals specified"));
     }
+    // The columns of each array that holds merged contigs.
+    let mut merged_arrays: Option<Vec<(i64, i64)>> = None;
     let mut intervals = if let Some(path) = &update_path {
         if given {
             eprintln!(
@@ -541,7 +599,24 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                  specified intervals.The tool will use the intervals specified by the initial import"
             );
         }
-        workspace_intervals(path)
+        let arrays = workspace_arrays(path);
+        let mut intervals = workspace_intervals(&arrays);
+        if intervals.is_empty() && !arrays.is_empty() {
+            // `generateIntervalListFromVidMap` and `generatePartitionListFromWorkspace`.
+            let workspace = gatk_tools::genomicsdb_query::Workspace::open(path)
+                .map_err(|reason| limitation(&reason))?;
+            intervals = (workspace.arrays().iter())
+                .map(|held| gatk_engine::interval::SimpleInterval {
+                    contig: held.contig.clone(),
+                    start: held.start as i32,
+                    end: held.end as i32,
+                })
+                .collect();
+            merged_arrays = (arrays.iter())
+                .map(|name| gatk_tools::genomicsdb_query::column_bounds(&path.join(name)))
+                .collect();
+        }
+        intervals
     } else {
         interval_arguments(parser, &dictionary)?
             .map(|parameters| parameters.intervals)
@@ -601,7 +676,12 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         }
     }
 
-    if !incremental && number(parser, "merge-contigs-into-num-partitions") != 0 {
+    let merge_contigs = if incremental {
+        0
+    } else {
+        number(parser, "merge-contigs-into-num-partitions")
+    };
+    if merge_contigs != 0 {
         // `assertIntervalsCoverEntireContigs`.
         for interval in &intervals {
             let length = dictionary
@@ -621,10 +701,6 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 )));
             }
         }
-        return Err(limitation(
-            "--merge-contigs-into-num-partitions lays several contigs into one array, which this \
-             port has not measured.",
-        ));
     }
     let batch_size = number(parser, "batch-size");
     let mut batch_size = if batch_size == 0 {
@@ -706,12 +782,8 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
             }
         }
         // `getMaxValidRowIndex` over the first partition's array.
-        if let Some(interval) = intervals.first() {
-            let array = path.join(format!(
-                "{}${}${}",
-                interval.contig, interval.start, interval.end
-            ));
-            let (lower, max_valid) = row_bounds(&array);
+        if let Some(array) = workspace_arrays(path).first() {
+            let (lower, max_valid) = row_bounds(&path.join(array));
             first_row = max_valid + 1;
             lowest_bound = lower;
         }
@@ -723,7 +795,12 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     }
 
     // The vid map and the schema come first: a refusal here leaves nothing behind.
-    let vid = gdb::vid_map(&merged).map_err(|reason| limitation(&reason))?;
+    let mut vid = gdb::vid_map(&merged).map_err(|reason| limitation(&reason))?;
+    if merge_contigs != 0 || merged_arrays.is_some() {
+        vid.retain_contigs(|name| intervals.iter().any(|interval| interval.contig == name));
+        merged_arrays = merged_arrays.or_else(|| Some(vid.coalesce(merge_contigs.into())));
+    }
+    let partitions = partitions(&vid, &intervals, merged_arrays);
     let schema = gdb::Schema::new(&vid, &merged).map_err(|reason| limitation(&reason))?;
 
     let (workspace_path, mut workspace) = if let Some(path) = &update_path {
@@ -797,16 +874,8 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         for sample in &samples[lower..upper] {
             assert_index_exists(sample)?;
         }
-        for interval in &intervals {
-            let contig = vid
-                .contigs
-                .iter()
-                .find(|contig| contig.name == interval.contig)
-                .expect("the interval was validated against this dictionary");
-            let begin = contig.offset + i64::from(interval.start) - 1;
-            let end = contig.offset + i64::from(interval.end) - 1;
-            let array_name = format!("{}${}${}", interval.contig, interval.start, interval.end);
-            let array = workspace_path.join(&array_name);
+        for partition in &partitions {
+            let array = workspace_path.join(&partition.name);
             let meta = array.join("genomicsdb_meta_dir");
             if lower == 0 && update_path.is_none() {
                 std::fs::create_dir_all(&meta).map_err(|error| {
@@ -819,7 +888,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 )?;
                 write_file(
                     &meta.join("genomicsdb_column_bounds.json"),
-                    gdb::column_bounds_json(begin, end).as_bytes(),
+                    gdb::column_bounds_json(partition.begin, partition.end).as_bytes(),
                 )?;
             }
             let row_bound = (first_row + (upper as i64) - 1).min(last_row);
@@ -835,16 +904,21 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
             let failure = std::cell::RefCell::new(None);
             let mut rows = Vec::with_capacity(upper - lower);
             for (row, sample) in samples.iter().enumerate().take(upper).skip(lower) {
-                rows.push(sample_cells(
-                    &schema,
-                    &opened[row],
-                    sample,
-                    interval,
-                    first_row + row as i64,
-                    contig.offset,
-                    bypass,
-                    &failure,
-                )?);
+                // `MultiChromosomeIterator`: the contigs of the array, one query after another.
+                let (schema, opened, vid, failure) = (&schema, &opened[row], &vid, &failure);
+                rows.push(
+                    Box::new(partition.intervals.iter().flat_map(move |interval| {
+                        let row = first_row + row as i64;
+                        let offset = offset(vid, &interval.contig);
+                        sample_cells(
+                            schema, opened, sample, interval, row, offset, bypass, failure,
+                        )
+                        .unwrap_or_else(|thrown| {
+                            *failure.borrow_mut() = Some(thrown);
+                            Box::new(std::iter::once(Err("refused".to_string())))
+                        })
+                    })) as Box<dyn Iterator<Item = _>>,
+                );
             }
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -861,7 +935,9 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
             }
             // The fragment is written a tile at a time as the loader hands its cells over.
             let mut writer = gdb::FragmentWriter::new(&schema, fragment);
-            let loaded = gdb::load(rows, row_count, begin, &mut |cell| writer.push(cell));
+            let loaded = gdb::load(rows, row_count, partition.begin, &mut |cell| {
+                writer.push(cell)
+            });
             if let Some(thrown) = failure.borrow_mut().take() {
                 return Err(thrown);
             }

@@ -38,7 +38,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 | unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
 | JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
 | remote storage | HDFS, remote GenomicsDB workspaces (`gendb.gs://`) and Funcotator's remote data sources (its bundle's gnomAD, which is a `gs://` name in a config). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |
-| GenomicsDBImport | 18 options, among them `--merge-contigs-into-num-partitions` and `--consolidate` over an update |
+| GenomicsDBImport | `--consolidate` over an update; `--header` beside `--variant`; an input or a workspace on a remote file system; the update of a workspace whose `vidmap.json` or `callset.json` is not laid out as GATK 4.7.0.0 lays it out |
 | Python-backed tools | a missing Python package, `--python-script`, gcnvkernel's host-compiled C |
 
 `grep -rn PORT_LIMITATION crates/` lists every site with its message.
