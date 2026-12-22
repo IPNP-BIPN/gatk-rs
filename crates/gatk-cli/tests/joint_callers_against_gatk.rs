@@ -67,7 +67,7 @@ impl Dir {
         let written = std::fs::read_to_string(&output).unwrap_or_default();
         let records = written.lines().filter(|line| !line.starts_with('#'));
         (
-            i32::from(outcome.status),
+            outcome.status,
             outcome.stderr,
             records.map(str::to_string).collect(),
         )
