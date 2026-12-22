@@ -5242,7 +5242,7 @@ mod gtf_tests {
     fn a_line_goes_to_its_cache_whatever_came_before_it() {
         let text = gene("type", "");
         let [gene, transcript, exon] = [0, 1, 2].map(|at| text.lines().nth(at).unwrap());
-        let read = |lines: &[&str]| parse_gtf(&lines.join("\n"), None);
+        let read = |lines: &[&str]| parse_gtf(lines.iter(), None);
         let whole = read(&[gene, transcript, exon]).unwrap();
         for lines in [[gene, exon, transcript], [transcript, gene, exon]] {
             assert_eq!(read(&lines).unwrap(), whole);
