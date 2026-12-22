@@ -1029,8 +1029,8 @@ impl ReblockingWriter {
     ///     return null;
     /// }
     /// ```
-    pub fn vcf_output_end(&self) -> Option<(String, i64)> {
-        let contig = self.current_contig.clone()?;
+    pub fn vcf_output_end(&self) -> Option<(&str, i64)> {
+        let contig = self.current_contig.as_deref()?;
         (self.vcf_output_end != 0).then_some((contig, self.vcf_output_end))
     }
 
@@ -1054,10 +1054,13 @@ impl ReblockingWriter {
         Ok(())
     }
 
-    fn sort_buffer(&mut self) {
-        // `Comparator.comparingLong(getStart)` over a stable `List.sort`. `sort_by_key` is
-        // stable too, so records with one start keep their order.
-        self.buffer.sort_by_key(|builder| builder.start);
+    /// The buffer stays sorted: trimming a block moves its start no further than the next one's. So
+    /// adding a record and `Comparator.comparingLong(getStart)` over a stable `List.sort` put it
+    /// after every block that starts no later.
+    fn buffer_block(&mut self, vc: VariantContext) {
+        self.reach = self.reach.max(vc.stop);
+        let after = |block: &VariantContext| block.start <= vc.start;
+        self.buffer.insert(self.buffer.partition_point(after), vc);
     }
 
     /// `ReblockingGVCFWriter.add`, which is `ReblockingGVCFBlockCombiner.submit`.
@@ -1172,8 +1175,7 @@ impl ReblockingWriter {
                 }
                 self.buffer_end = self.buffer_end.max(vc.stop);
             }
-            self.reach = self.reach.max(vc.stop);
-            self.buffer.push(vc);
+            self.buffer_block(vc);
         } else if ended || self.buffer_end >= variant_end || self.buffer.is_empty() {
             // The Java's `else if` has no `else`: a variant meeting none of the tests is not
             // handed over on this path.
@@ -1181,10 +1183,8 @@ impl ReblockingWriter {
             self.vcf_output_end = self.vcf_output_end.max(variant_end);
         }
         for tail in tails {
-            self.reach = self.reach.max(tail.stop);
-            self.buffer.push(tail);
+            self.buffer_block(tail);
         }
-        self.sort_buffer();
         Ok(())
     }
 

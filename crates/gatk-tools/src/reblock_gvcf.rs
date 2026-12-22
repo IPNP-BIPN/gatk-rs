@@ -283,7 +283,7 @@ impl Reblocker {
         }
     }
 
-    fn vcf_output_end(&self) -> Option<(String, i64)> {
+    fn vcf_output_end(&self) -> Option<(&str, i64)> {
         self.writer.vcf_output_end()
     }
 
@@ -344,7 +344,7 @@ impl Reblocker {
                     return Ok(());
                 }
             }
-            let genotype = original.genotypes[0].clone();
+            let genotype = &original.genotypes[0];
             if self.arguments.drop_low_quals
                 && genotype
                     .gq
@@ -386,17 +386,17 @@ impl Reblocker {
             return self.add(original, reference);
         }
 
-        let mut result = original.clone();
+        let mut result = std::borrow::Cow::Borrowed(&original);
         if self.arguments.drop_low_quals
             && attribute_int(&original, "DP", 0)? > 0
             && !self.is_monomorphic_call_with_alts(&original)
         {
-            let Some(regenotyped) = self.genotyping.calculate_genotypes(&original)? else {
+            let Some(mut regenotyped) = self.genotyping.calculate_genotypes(&original)? else {
                 return Ok(());
             };
-            let attributes = self.subset_annotations_if_necessary(&original, &regenotyped)?;
-            result = regenotyped;
-            result.attributes = attributes;
+            regenotyped.attributes =
+                self.subset_annotations_if_necessary(&original, &regenotyped)?;
+            result = std::borrow::Cow::Owned(regenotyped);
         }
 
         if self.should_be_reblocked(&result)? {
