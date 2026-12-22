@@ -5542,6 +5542,32 @@ fn legacy_segments_path(output: &str) -> String {
     format!("{directory}{stem}.igv.seg")
 }
 
+/// `VariantContextUtils.initializeMatchExps(names, exps)`'s refusal of lists of two lengths.
+fn a_name_for_each_expression(names: &[String], expressions: &[String]) -> Result<(), Thrown> {
+    if names.len() == expressions.len() {
+        return Ok(());
+    }
+    Err(Thrown::non_user(
+        "java.lang.IllegalArgumentException",
+        format!(
+            "Inconsistent number of provided filter names and expressions: names=[{}] exps=[{}]",
+            names.join(", "),
+            expressions.join(", ")
+        ),
+    ))
+}
+
+/// Its refusal of an expression JEXL does not parse.
+fn invalid_expression(name: &str, text: &str) -> Thrown {
+    Thrown::non_user(
+        "java.lang.IllegalArgumentException",
+        format!(
+            "Argument {name}has a bad value. Invalid expression used ({text}). Please see the JEXL \
+             docs for correct syntax."
+        ),
+    )
+}
+
 /// `VariantFiltration.apply`: JEXL over the record, JEXL over each genotype, and a mask beside
 /// them.
 ///
@@ -5604,42 +5630,62 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         message: Some(failure.error.message()),
     })?;
 
-    // `filterExpressions` and `filterNames` are read in step: the nth expression carries the nth
-    // name, and a name list shorter than the expression list is the parser's refusal rather than
-    // this tool's.
+    // `onTraversalStart`'s refusals, in its order.
+    let bad_value = |name: &str, why: &str| {
+        Err(Thrown::command_line(format!(
+            "Argument {name} has a bad value: {why}"
+        )))
+    };
+    if number_or(parser, "cluster-size", 3) <= 1 {
+        return bad_value("cluster-size", "values lower than 2 are not allowed");
+    }
+    if number_or(parser, "mask-extension", 0) < 0 {
+        return bad_value("mask-extension", "negative values are not allowed");
+    }
+    let no_mask = argument(parser, "mask").is_none();
+    for (name, given) in [
+        ("filter-not-in-mask", flag(parser, "filter-not-in-mask")),
+        (
+            "mask-description",
+            argument(parser, "mask-description").is_some(),
+        ),
+    ] {
+        if no_mask && given {
+            return bad_value(
+                name,
+                "argument not allowed if mask argument is not provided",
+            );
+        }
+    }
     // `initializeMatchExps(names, exps)` puts the pairs in a `HashMap`, so a repeated name keeps its
     // LAST expression and is applied, and declared, once. Measured on GATK 4.7.0.0.
-    let paired = |expressions: Vec<String>, names: Vec<String>| -> Vec<(String, String)> {
+    type Compiled = (Vec<(String, String)>, Vec<filtration::MatchExp>);
+    let compiled = |names: &str, expressions: &str| -> Result<Compiled, Thrown> {
+        let (names, expressions) = (arguments(parser, names), arguments(parser, expressions));
+        a_name_for_each_expression(&names, &expressions)?;
         let mut pairs: Vec<(String, String)> = Vec::new();
-        for (index, text) in expressions.into_iter().enumerate() {
-            let name = names.get(index).cloned().unwrap_or_default();
+        for (name, text) in names.into_iter().zip(expressions) {
             match pairs.iter_mut().find(|(known, _)| *known == name) {
                 Some(slot) => slot.1 = text,
                 None => pairs.push((name, text)),
             }
         }
-        pairs
-    };
-    let site_pairs = paired(
-        arguments(parser, "filter-expression"),
-        arguments(parser, "filter-name"),
-    );
-    let genotype_pairs = paired(
-        arguments(parser, "genotype-filter-expression"),
-        arguments(parser, "genotype-filter-name"),
-    );
-    let compile = |pairs: &[(String, String)]| -> Result<Vec<filtration::MatchExp>, Thrown> {
-        pairs
+        let expressions = pairs
             .iter()
             .map(|(name, text)| {
-                filtration::MatchExp::new(name, text).map_err(|error| {
-                    Thrown::user(format!("Invalid JEXL expression detected: {error:?}"))
+                filtration::MatchExp::new(name, text).map_err(|error| match error {
+                    gatk_engine::jexl::JexlError::Unsupported(_) => {
+                        Thrown::user(format!("Invalid JEXL expression detected: {error:?}"))
+                    }
+                    _ => invalid_expression(name, text),
                 })
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((pairs, expressions))
     };
-    let site = compile(&site_pairs)?;
-    let genotype = compile(&genotype_pairs)?;
+    let (site_pairs, site) = compiled("filter-name", "filter-expression")?;
+    let (genotype_pairs, genotype) =
+        compiled("genotype-filter-name", "genotype-filter-expression")?;
 
     // `--mask` is a feature file read whole: what the tool asks of it is where its features are,
     // and a BED and a VCF answer that the same way.
@@ -20276,16 +20322,7 @@ fn variant_eval_report_run(
     // `VariantContextUtils.initializeMatchExps(names, exps)`: the pairs go through a `HashMap`, so a
     // repeated name keeps its first slot and its last expression, and the expressions are created
     // in the map's order. The engine then files them in a `TreeSet` sorted by name.
-    if select_expressions.len() != select_names.len() {
-        return Err(Thrown::non_user(
-            "java.lang.IllegalArgumentException",
-            format!(
-                "Inconsistent number of provided filter names and expressions: names=[{}] exps=[{}]",
-                select_names.join(", "),
-                select_expressions.join(", ")
-            ),
-        ));
-    }
+    a_name_for_each_expression(&select_names, &select_expressions)?;
     let mut paired: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for (name, text) in select_names.iter().zip(&select_expressions) {
         paired.insert(name, text);
@@ -20299,13 +20336,7 @@ fn variant_eval_report_run(
             if let gatk_engine::jexl::JexlError::Unsupported(what) = error {
                 return limitation(&format!("JEXL construct not ported: {what}"));
             }
-            Thrown::non_user(
-                "java.lang.IllegalArgumentException",
-                format!(
-                    "Argument {name}has a bad value. Invalid expression used ({text}). Please see \
-                     the JEXL docs for correct syntax."
-                ),
-            )
+            invalid_expression(&name, text)
         })?;
         selects.push(ve::SelectExpression { name, expression });
     }
@@ -22557,6 +22588,8 @@ pub fn select_variants(parser: &Parser) -> Outcome {
     let jexl = !(filter_arguments.select_expressions.is_empty()
         && filter_arguments.select_genotype_expressions.is_empty());
     let jexl_after_subset = jexl && !filter_arguments.apply_jexl_filters_first;
+    gatk_tools::select_variants::check_expressions(&filter_arguments)
+        .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
 
     // `--variant-output-filtering` wraps the writer here as it does on the other two tools that
     // write a VCF: the traversal reached the record and the writer decides whether it lands.

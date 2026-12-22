@@ -753,7 +753,11 @@ pub enum SelectError {
     /// The expression compiled and then failed on a record, which a per-allele annotation does.
     Invalid { index: usize, genotype: bool },
     /// The expression did not compile, refused by the argument parser before any record was read.
-    Unparseable { index: usize, text: String },
+    Unparseable {
+        index: usize,
+        text: String,
+        genotype: bool,
+    },
     /// The expression evaluated to something that is not a Boolean, which the reference CASTS
     /// rather than tests: `(Boolean) filter.evaluate(...)`. A `--select QUAL` is a Double there and
     /// the JVM's own `ClassCastException` reaches the handler, which prints its class and ends the
@@ -771,9 +775,14 @@ impl SelectError {
                 if *genotype { "select-genotype" } else { "select" }
             ),
             // The reference's own string, missing the space after the argument name.
-            SelectError::Unparseable { index, text } => format!(
-                "Argument select-{index}has a bad value. Invalid expression used ({text}). Please \
-                 see the JEXL docs for correct syntax."
+            SelectError::Unparseable {
+                index,
+                text,
+                genotype,
+            } => format!(
+                "Argument {}select-{index}has a bad value. Invalid expression used ({text}). \
+                 Please see the JEXL docs for correct syntax.",
+                if *genotype { "genotype-" } else { "" }
             ),
             // The JVM's message for a failed cast, which names the class, the target, and the
             // module and loader both live in.
@@ -1163,6 +1172,25 @@ pub fn keeps_after_subset(
     Ok(arguments.apply_jexl_filters_first || passes_jexl_filters(filter_record, arguments)?)
 }
 
+/// `initializeMatchExps` at `onTraversalStart`: every expression parses, or the run is refused
+/// before a record is read, whether or not one would have reached it.
+pub fn check_expressions(arguments: &FilterArguments) -> Result<(), SelectError> {
+    let site = arguments.select_expressions.iter().enumerate();
+    let genotype = arguments.select_genotype_expressions.iter().enumerate();
+    for (genotype, (index, text)) in site.map(|e| (false, e)).chain(genotype.map(|e| (true, e))) {
+        // What the port's JEXL lacks is said at the first record that needs it.
+        if matches!(create_expression(text), Err(error) if !matches!(error, JexlError::Unsupported(_)))
+        {
+            return Err(SelectError::Unparseable {
+                index,
+                text: text.clone(),
+                genotype,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// `passesJexlFilters`: the expressions are OR-ed, and `--invert-select` inverts EACH of them
 /// before the or, which is not the complement of the whole.
 fn passes_jexl_filters(
@@ -1176,6 +1204,7 @@ fn passes_jexl_filters(
         let expression = create_expression(text).map_err(|_| SelectError::Unparseable {
             index,
             text: text.clone(),
+            genotype: false,
         })?;
         let matched = match expression.evaluate(&record.info) {
             Ok(JexlValue::Bool(value)) => value,
@@ -1207,6 +1236,7 @@ fn passes_jexl_filters(
         let expression = create_expression(text).map_err(|_| SelectError::Unparseable {
             index,
             text: text.clone(),
+            genotype: true,
         })?;
         // Any genotype matching is enough, and the result joins the or above rather than an and.
         for fields in &record.genotype_fields {
