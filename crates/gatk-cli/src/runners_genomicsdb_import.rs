@@ -1051,10 +1051,8 @@ pub(crate) fn linear_index(index: &str) -> Option<Vec<(String, Vec<u64>)>> {
             take(chunks * 16)?;
         }
         let windows = usize::try_from(int(take(4)?)).ok()?;
-        let offsets = take(windows * 8)?
-            .chunks_exact(8)
-            .map(|offset| u64::from_le_bytes(offset.try_into().expect("eight bytes")))
-            .collect();
+        let (offsets, _) = take(windows * 8)?.as_chunks();
+        let offsets = offsets.iter().copied().map(u64::from_le_bytes).collect();
         contigs.push((name.to_string(), offsets));
     }
     Some(contigs)
