@@ -1074,21 +1074,43 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    // `getAllIntervalsForReference` over the reads' dictionary when no `-L` was given.
-    let has_user_intervals = !intervals.is_empty() || traverses_unmapped;
+    // `getAllIntervalsForReference` when no `-L` was given: over the reads' dictionary for a walker,
+    // over the best available one, which is the reference's, on Spark.
+    let contigs: Vec<gatk_engine::interval::SimpleInterval> = if spark {
+        let sequences = reference.sequences().iter();
+        sequences
+            .filter_map(|(name, length)| {
+                gatk_engine::interval::SimpleInterval::new(name, 1, *length as i32)
+            })
+            .collect()
+    } else {
+        let sequences = header.sequences.iter();
+        sequences
+            .filter_map(|sequence| {
+                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
+            })
+            .collect()
+    };
+    let contig_length = |name: &str| {
+        let contig = contigs.iter().find(|contig| contig.contig == name);
+        contig.map_or(i32::MAX, |contig| contig.end)
+    };
     // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
-    let traversal: Vec<gatk_engine::interval::SimpleInterval> =
-        if intervals.is_empty() && !traverses_unmapped {
-            header
-                .sequences
-                .iter()
-                .filter_map(|sequence| {
-                    gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-                })
-                .collect()
-        } else {
-            intervals
-        };
+    let traversal = if intervals.is_empty() && !traverses_unmapped {
+        contigs.clone()
+    } else {
+        intervals
+    };
+    let shard_size = number_or(parser, "read-shard-size", 5000).max(1);
+    let shard_padding = number_or(parser, "read-shard-padding", 100).max(0);
+    // `AssemblyRegionWalkerSpark.editIntervals`: the reads are loaded over the intervals, given or
+    // not, with a shard's padding.
+    let loaded: Vec<gatk_engine::interval::SimpleInterval> = traversal
+        .iter()
+        .filter_map(|interval| {
+            interval.expand_within_contig(shard_padding, contig_length(&interval.contig))
+        })
+        .collect();
 
     // `makePreReadFilterTransformer`, then the filters.
     let filter: super::Filter<'_> = if pipeline {
@@ -1098,10 +1120,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         read_filter(parser, &filters, &header)?
     };
     let transform_mapping_quality = flag(parser, "transform-dragen-mapping-quality");
-    // `getReads` on Spark: a `-L` is the traversal the source applies, before any padding.
-    let in_spark_traversal = |read: &htsjdk_bam::record::BamRecord| {
-        !has_user_intervals
-            || traversal.iter().any(|interval| {
+    // `getReads`; the pipeline has done its own.
+    let is_loaded = |read: &htsjdk_bam::record::BamRecord| {
+        pipeline
+            || loaded.iter().any(|interval| {
                 header
                     .sequences
                     .get(read.reference_index.max(0) as usize)
@@ -1116,7 +1138,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         if !spark {
             hc::iupac_to_n(&mut read).map_err(Thrown::user)?;
         }
-        if !filter(&read) || (spark && !in_spark_traversal(&read)) {
+        if !filter(&read) || (spark && !is_loaded(&read)) {
             return Ok(None);
         }
         // `makePostReadFilterTransformer`: DRAGEN's mapping quality swap, after the filters.
@@ -1130,21 +1152,21 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     // With an index each shard is queried, and a read the transformers refuse refuses when the
     // traversal reaches it, its class kept here.
     let refused = std::cell::RefCell::new(None);
-    let shard_size = number_or(parser, "read-shard-size", 5000).max(1);
-    let shard_padding = number_or(parser, "read-shard-padding", 100).max(0);
+    let load = || {
+        let reads = if pipeline {
+            source.records_all()
+        } else {
+            source.query_iter(&loaded)
+        };
+        reads.map_err(|error| Thrown::user(format!("{error:?}")))
+    };
     let (reads, queried) = if !spark {
         super::assembly_region_reads(&source, &prepare)?
     } else if source.has_index() {
         // With an index the shards are queried, and only the reads the refusals below ask about
         // are held: the first, and the first that no shard takes.
         let mut asked: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
-        let reads = if has_user_intervals {
-            source.query_iter(&traversal)
-        } else {
-            source.records_all()
-        }
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        super::for_each_prepared(reads, &prepare, |read| {
+        super::for_each_prepared(load()?, &prepare, |read| {
             let unshardable = || super::spark_runners::is_unshardable(&read, shard_size);
             if asked.is_empty() || (asked.len() == 1 && unshardable()) {
                 asked.push(read);
@@ -1703,12 +1725,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         // Sorted, as anything with an index is: each shard's reads are what is left of the last
         // shard's and what starts before this one's end.
         let stream: gatk_engine::assembly_region_walker::ReadStream<'_> = if queried {
-            Box::new(
-                source
-                    .query_iter(&traversal)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?
-                    .map(|read| read.map_err(|error| format!("{error:?}"))),
-            )
+            Box::new(load()?.map(|read| read.map_err(|error| format!("{error:?}"))))
         } else {
             Box::new(std::iter::empty())
         };
@@ -1716,13 +1733,11 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         let mut held: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
         let mut outcome = Ok(());
         'shards: for interval in &traversal {
-            let (contig_index, contig_length) = header
+            let contig_index = header
                 .sequences
                 .iter()
                 .position(|sequence| sequence.name == interval.contig)
-                .map_or((-1, interval.end), |index| {
-                    (index as i32, header.sequences[index].length)
-                });
+                .map_or(-1, |index| index as i32);
             for start in (interval.start..=interval.end).step_by(shard_size as usize) {
                 let shard = gatk_engine::interval::SimpleInterval {
                     contig: interval.contig.clone(),
@@ -1730,7 +1745,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                     end: (start + shard_size - 1).min(interval.end),
                 };
                 let padded_start = (shard.start - shard_padding).max(1);
-                let padded_end = (shard.end + shard_padding).min(contig_length);
+                let padded_end = (shard.end + shard_padding).min(contig_length(&shard.contig));
                 let in_shard = |read: &htsjdk_bam::record::BamRecord| {
                     read.reference_index == contig_index
                         && read.alignment_start <= padded_end
