@@ -9579,9 +9579,11 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
     // here answer by EXTENSION: `.counts.tsv` for the simple counts and `.rd.txt` for the depth
     // evidence. A file called `counts.tsv` has neither, so it is refused for having no codec
     // rather than read as the table it holds. Measured on four rows of this tool's array.
-    // Both codecs take the gzipped name too (`FORMAT_SUFFIX + ".gz"`).
+    // Both codecs take the gzipped name too (`FORMAT_SUFFIX + ".gz"`), and the depth evidence has a
+    // binary form.
     let plain = input.strip_suffix(".gz").unwrap_or(&input);
-    if !(plain.ends_with(".counts.tsv") || plain.ends_with(".rd.txt")) {
+    let binary = input.ends_with(".rd.bci");
+    if !(binary || plain.ends_with(".counts.tsv") || plain.ends_with(".rd.txt")) {
         return Err(Thrown::user(format!(
             "Cannot read file://{} because no suitable codecs found",
             java_absolute_path(&input)
@@ -9596,15 +9598,27 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
         )
     };
     let bytes = std::fs::read(&input).map_err(|_| unreadable())?;
+    let bci = binary
+        .then(|| gatk_tools::sv_bci::read_depth(&bytes).map_err(|error| bci_error(&input, error)))
+        .transpose()?;
     let text = if input.ends_with(".gz") {
         gunzip(&bytes).map_err(|_| unreadable())?
+    } else if binary {
+        String::new()
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
 
     // The two headers this tool accepts, told apart the way the codecs tell them apart: a SAM
     // header begins with `@`, a depth header with its column names.
-    let parsed = if text.starts_with('@') {
+    let mut own_dictionary = None;
+    let parsed = if let Some(bci) = bci {
+        own_dictionary = Some(bci.dictionary);
+        counts::Input::Depth(counts::DepthFile {
+            samples: bci.samples,
+            records: bci.records,
+        })
+    } else if text.starts_with('@') {
         let header = htsjdk_bam::reader::parse_header_text(
             &text
                 .lines()
@@ -9636,10 +9650,15 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
         })
     };
 
-    let dictionary = master_dictionary(parser)?.map(|header| header.sequences);
-    let features: Vec<SamHeader> = index_dictionary(&input).into_iter().collect();
+    let master = master_dictionary(parser)?.map(|header| header.sequences);
+    let features = evidence_dictionaries(std::slice::from_ref(&input), own_dictionary.iter());
     let traversal = feature_tool_startup(parser, &features, None)?;
     require_feature_index(&input, traversal.as_deref())?;
+    // The features' header's own dictionary first, which only the binary form has.
+    let dictionary = own_dictionary
+        .and(features.into_iter().next())
+        .map(|header| header.sequences)
+        .or(master);
     let intervals: Vec<counts::Interval> = traversal
         .unwrap_or_default()
         .into_iter()

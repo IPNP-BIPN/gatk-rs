@@ -7,9 +7,10 @@
 //! is an empty gzip block carrying, at byte 22, the virtual file pointer of the index: the records
 //! are what lies between the header and that pointer.
 //!
-//! Each record names its sample and contigs by their index in the header's lists. Pairs, split
-//! reads and B-allele fractions are read here; depth evidence (one count per sample) is not.
+//! Each record names its sample and contigs by their index in the header's lists, and a depth record
+//! holds one count per sample.
 
+use crate::print_read_counts::DepthEvidence;
 use crate::sv_evidence_text::{Evidence, Kind};
 
 /// `BlockCompressedIntervalStream.FILE_POINTER_OFFSET`.
@@ -17,13 +18,13 @@ const FILE_POINTER_OFFSET: usize = 22;
 
 /// What a `.bci` holds.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Bci {
+pub struct Bci<R = Evidence> {
     pub class_name: String,
     pub version: String,
     pub samples: Vec<String>,
     /// The header's dictionary, `(name, length)` in order.
     pub dictionary: Vec<(String, i32)>,
-    pub records: Vec<Evidence>,
+    pub records: Vec<R>,
 }
 
 /// A big-endian `DataInputStream` over a slice.
@@ -100,12 +101,68 @@ pub enum BciError {
     Malformed(String),
 }
 
+/// An index into the header's samples or contigs, as the name it stands for.
+type Name<'a> = &'a dyn Fn(i32) -> Result<String, String>;
+
 /// Reads a `.bci` of `kind`.
 pub fn read(bytes: &[u8], kind: Kind) -> Result<Bci, BciError> {
-    read_any(bytes, kind).map_err(BciError::Malformed)?
+    read_any(bytes, |input, sample, contig| {
+        Ok(match kind {
+            Kind::Baf => {
+                let sample = sample(input.int()?)?;
+                Evidence::Baf {
+                    contig: contig(input.int()?)?,
+                    position: input.int()?,
+                    value: input.double()?,
+                    sample,
+                }
+            }
+            Kind::Split => {
+                let sample = sample(input.int()?)?;
+                Evidence::Split {
+                    contig: contig(input.int()?)?,
+                    position: input.int()?,
+                    count: input.int()?,
+                    right: input.boolean()?,
+                    sample,
+                }
+            }
+            Kind::Pair => {
+                let sample = sample(input.int()?)?;
+                Evidence::Pair {
+                    contig: contig(input.int()?)?,
+                    start: input.int()?,
+                    start_strand: input.boolean()?,
+                    end_contig: contig(input.int()?)?,
+                    end: input.int()?,
+                    end_strand: input.boolean()?,
+                    sample,
+                }
+            }
+        })
+    })
+    .map_err(BciError::Malformed)?
 }
 
-fn read_any(bytes: &[u8], kind: Kind) -> Result<Result<Bci, BciError>, String> {
+/// Reads a `.rd.bci`, whose records name no sample: they hold one count for each.
+pub fn read_depth(bytes: &[u8]) -> Result<Bci<DepthEvidence>, BciError> {
+    read_any(bytes, |input, _, contig| {
+        Ok(DepthEvidence {
+            contig: contig(input.int()?)?,
+            start: input.int()?,
+            end: input.int()?,
+            counts: (0..input.int()?)
+                .map(|_| input.int())
+                .collect::<Result<_, _>>()?,
+        })
+    })
+    .map_err(BciError::Malformed)?
+}
+
+fn read_any<R>(
+    bytes: &[u8],
+    record: impl Fn(&mut Data, Name, Name) -> Result<R, String>,
+) -> Result<Result<Bci<R>, BciError>, String> {
     let tail = bytes
         .len()
         .checked_sub(40)
@@ -157,39 +214,7 @@ fn read_any(bytes: &[u8], kind: Kind) -> Result<Result<Bci, BciError>, String> {
     };
     let mut records = Vec::new();
     while input.at < input.bytes.len() {
-        records.push(match kind {
-            Kind::Baf => {
-                let sample = sample(input.int()?)?;
-                Evidence::Baf {
-                    contig: contig(input.int()?)?,
-                    position: input.int()?,
-                    value: input.double()?,
-                    sample,
-                }
-            }
-            Kind::Split => {
-                let sample = sample(input.int()?)?;
-                Evidence::Split {
-                    contig: contig(input.int()?)?,
-                    position: input.int()?,
-                    count: input.int()?,
-                    right: input.boolean()?,
-                    sample,
-                }
-            }
-            Kind::Pair => {
-                let sample = sample(input.int()?)?;
-                Evidence::Pair {
-                    contig: contig(input.int()?)?,
-                    start: input.int()?,
-                    start_strand: input.boolean()?,
-                    end_contig: contig(input.int()?)?,
-                    end: input.int()?,
-                    end_strand: input.boolean()?,
-                    sample,
-                }
-            }
-        });
+        records.push(record(&mut input, &sample, &contig)?);
     }
     Ok(Ok(Bci {
         class_name,
@@ -219,6 +244,19 @@ mod tests {
         bytes
     }
 
+    /// A header and its records as a whole file.
+    fn file(payload: &[u8]) -> Vec<u8> {
+        let data = block(payload);
+        // The index, which the records must stop before: an empty one.
+        let index = block(&0i32.to_be_bytes());
+        // The terminator: an empty block of 40 bytes, the index's virtual pointer at byte 22.
+        let mut terminator = vec![0u8; 40];
+        terminator[16] = 39;
+        let pointer = (data.len() as u64) << 16;
+        terminator[22..30].copy_from_slice(&pointer.to_le_bytes());
+        [data, index, terminator].concat()
+    }
+
     #[test]
     fn a_baf_bci_reads_its_header_and_records_up_to_the_index() {
         let mut payload = Vec::new();
@@ -236,17 +274,7 @@ mod tests {
             payload.extend(position.to_be_bytes());
             payload.extend(value.to_be_bytes());
         }
-        let data = block(&payload);
-        // The index, which the records must stop before: an empty one.
-        let index = block(&0i32.to_be_bytes());
-        // The terminator: an empty block of 40 bytes, the index's virtual pointer at byte 22.
-        let mut terminator = vec![0u8; 40];
-        terminator[16] = 39;
-        let pointer = (data.len() as u64) << 16;
-        terminator[22..30].copy_from_slice(&pointer.to_le_bytes());
-        let bytes = [data, index, terminator].concat();
-
-        let bci = read(&bytes, Kind::Baf).expect("a .bci");
+        let bci = read(&file(&payload), Kind::Baf).expect("a .bci");
         assert_eq!(bci.samples, vec!["s1".to_string(), "s2".to_string()]);
         assert_eq!(bci.dictionary, vec![("chr1".to_string(), 1000)]);
         assert_eq!(
@@ -265,6 +293,34 @@ mod tests {
                     sample: "s1".to_string()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_depth_bci_holds_a_count_for_each_sample() {
+        let mut payload = Vec::new();
+        utf(&mut payload, "DepthEvidence");
+        utf(&mut payload, "1.0");
+        payload.extend(2i32.to_be_bytes());
+        utf(&mut payload, "s1");
+        utf(&mut payload, "s2");
+        payload.extend(1i32.to_be_bytes());
+        payload.extend(1000i32.to_be_bytes());
+        utf(&mut payload, "chr1");
+        // Contig, one-based start, end, the number of counts, the counts.
+        for number in [0i32, 101, 200, 2, 7, 9] {
+            payload.extend(number.to_be_bytes());
+        }
+        let bci = read_depth(&file(&payload)).expect("a .bci");
+        assert_eq!(bci.samples, ["s1", "s2"]);
+        assert_eq!(
+            bci.records,
+            [DepthEvidence {
+                contig: "chr1".to_string(),
+                start: 101,
+                end: 200,
+                counts: vec![7, 9],
+            }]
         );
     }
 }
