@@ -72,6 +72,13 @@ fn the_reference_refuses_these_inputs() {
                 at("bare.dict")
             ),
         ),
+        // Several inputs, which the port does not merge here: the reference is asked for first.
+        (
+            vec!["PrintReads", "-I", &bam, "-I", "x.cram", "-O", &out],
+            "A reference file is required when using CRAM files.  A reference is specified with \
+             the -R command line argument."
+                .to_string(),
+        ),
         (
             vec!["CreateSomaticPanelOfNormals", "-R", &fasta, "-V", &workspace, "-O", &out],
             format!("GenomicsDB workspace drivingVariantFile:{workspace} does not exist"),

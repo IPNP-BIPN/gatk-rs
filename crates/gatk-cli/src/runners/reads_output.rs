@@ -27,7 +27,8 @@
 use super::*;
 
 /// `MISSING_REFERENCE_FOR_CRAM`: `MissingReference(message, true)` appends where `-R` goes.
-const MISSING_REFERENCE_FOR_CRAM: &str = "A reference file is required when using CRAM files.  \
+pub(super) const MISSING_REFERENCE_FOR_CRAM: &str =
+    "A reference file is required when using CRAM files.  \
      A reference is specified with the -R command line argument.";
 
 /// The CRAM minor version `ReadUtils.getCRAMVersion` returns for `--output-cram-version`, or its

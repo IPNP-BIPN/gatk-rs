@@ -1267,10 +1267,7 @@ fn transcode_reads(
     let (header, records, indexed) = if bytes.starts_with(b"CRAM") {
         let Some(reference) = argument(parser, "reference") else {
             // `GATKTool.initializeReads`, before the CRAM is opened.
-            return Err(Thrown::user(
-                "A reference file is required when using CRAM files.  A reference is specified \
-                 with the -R command line argument.",
-            ));
+            return Err(Thrown::user(reads_output::MISSING_REFERENCE_FOR_CRAM));
         };
         let cram_refusal = |error: htsjdk_cram::reader::CramError| {
             Thrown::non_user(error.java_exception(), error.message())
@@ -1604,6 +1601,13 @@ fn merged_reads(
     }
     // An `unsorted` merge orders records by `System.identityHashCode`, which no run repeats.
     if order != "coordinate" && order != "queryname" {
+        // What GATK refuses before it reads a record comes first.
+        validate_sequence_dictionaries(
+            parser,
+            master_dictionary(parser)?.as_ref(),
+            reference_dictionary(parser)?.as_ref(),
+            &merged.merged.header,
+        )?;
         return Err(limitation(
             "that are not all coordinate or all queryname sorted",
         ));
@@ -2723,6 +2727,26 @@ pub(crate) fn output_compression(parser: &Parser) -> (u32, htsjdk_bgzf::Deflater
     (level, deflater)
 }
 
+/// The one `--input` of a tool whose port reads a single file.
+fn only_input(parser: &Parser) -> Result<String, Thrown> {
+    let mut inputs = arguments(parser, "input");
+    if inputs.len() > 1 {
+        // GATK asks for the reference before it opens any of them.
+        if inputs.iter().any(|input| input.ends_with(".cram"))
+            && argument(parser, "reference").is_none()
+        {
+            return Err(Thrown::user(reads_output::MISSING_REFERENCE_FOR_CRAM));
+        }
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
+        ));
+    }
+    inputs.pop().ok_or_else(|| {
+        Thrown::command_line("Argument input was missing: Argument 'input' is required")
+    })
+}
+
 /// `PrintReads.doWork`: the reads that survive the traversal, written back out.
 ///
 /// It is `CountReads` with a writer at the end, and the writer is where the arguments this tool
@@ -2733,16 +2757,7 @@ pub(crate) fn output_compression(parser: &Parser) -> (u32, htsjdk_bgzf::Deflater
 pub fn print_reads(parser: &Parser) -> Outcome {
     let resolved_filters = resolve_read_filters(parser, "PrintReads")?;
 
-    let inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let input = inputs.into_iter().next().ok_or_else(|| {
-        Thrown::command_line("Argument input was missing: Argument 'input' is required")
-    })?;
+    let input = only_input(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -3496,16 +3511,7 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
 pub fn apply_bqsr(parser: &Parser) -> Outcome {
     let resolved_filters = resolve_read_filters(parser, "ApplyBQSR")?;
 
-    let inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let input = inputs.into_iter().next().ok_or_else(|| {
-        Thrown::command_line("Argument input was missing: Argument 'input' is required")
-    })?;
+    let input = only_input(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
