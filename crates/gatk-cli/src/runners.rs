@@ -15074,28 +15074,6 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
         ),
         None => None,
     };
-    let reads = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(reads_traversal_error)?;
-    let mut entries = Vec::with_capacity(reads.len());
-    for read in &reads {
-        let contig = usize::try_from(read.reference_index)
-            .ok()
-            .and_then(|at| header.sequences.get(at))
-            .map(|sequence| sequence.name.clone())
-            .unwrap_or_else(|| "*".to_string());
-        let end = read.alignment_start + read.cigar.reference_length() as i32 - 1;
-        let bases = match reference.as_mut() {
-            Some(reference) => reference
-                .query(&contig, read.alignment_start, end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            None => Vec::new(),
-        };
-        entries.push(mapper::ReadWithReference {
-            read,
-            contig,
-            reference: bases,
-        });
-    }
 
     // makeVCFHeader, which the writer sorts.
     let compound =
@@ -15235,10 +15213,10 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
     let mut vcf_header = htsjdk_vcf::header::VcfHeader::new();
     vcf_header.lines = unique;
 
-    let features = mapper::map_features(&entries, &header, &settings).map_err(flow_refusal)?;
-    let mut records = Vec::with_capacity(features.len());
-    for feature in &features {
-        let read = entries[feature.read].read;
+    apply_sites_only(parser, &mut vcf_header, &mut []);
+    let encoder = vcf_encoder(flag(parser, "lenient"), &vcf_header);
+    let write = |feature: &mapper::MappedFeature, out: &mut String| -> Result<(), Thrown> {
+        let read = &feature.entry.read;
         let reference_allele = htsjdk_vcf::allele::Allele::create(&[feature.ref_base], true)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
         let alternate_bases: &[u8] =
@@ -15250,7 +15228,7 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
         let alternate = htsjdk_vcf::allele::Allele::create(alternate_bases, false)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
         let mut record = htsjdk_vcf::variant::VariantContext::new(
-            &feature.contig,
+            &feature.entry.contig,
             feature.start as i64,
             vec![reference_allele, alternate],
         );
@@ -15328,10 +15306,45 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
             attributes.push(("X_ADJACENT_REF_DIFF".to_string(), Value::Bool(true)));
         }
         record.attributes = attributes;
-        records.push(record);
+        append_vcf_line(&encoder, &record, out)
+    };
+
+    let mut text = vcf_header.write();
+    let mut mapping = mapper::Mapper::new(&header, &settings);
+    let mut contigs: std::collections::HashMap<i32, std::rc::Rc<str>> = Default::default();
+    for read in gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
+        .map_err(reads_traversal_error)?
+    {
+        let read = read.map_err(reads_traversal_error)?;
+        let contig = contigs
+            .entry(read.reference_index)
+            .or_insert_with(|| {
+                usize::try_from(read.reference_index)
+                    .ok()
+                    .and_then(|at| header.sequences.get(at))
+                    .map_or("*", |sequence| sequence.name.as_str())
+                    .into()
+            })
+            .clone();
+        let end = read.alignment_start + read.cigar.reference_length() as i32 - 1;
+        let bases = match reference.as_mut() {
+            Some(reference) => reference
+                .query(&contig, read.alignment_start, end)
+                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+            None => Vec::new(),
+        };
+        let entry = mapper::ReadWithReference {
+            read,
+            contig,
+            reference: bases,
+        };
+        for feature in mapping.add(entry).map_err(flow_refusal)? {
+            write(&feature, &mut text)?;
+        }
     }
-    apply_sites_only(parser, &mut vcf_header, &mut records);
-    let text = write_vcf_honouring_lenient(parser, &vcf_header, &records)?;
+    for feature in mapping.finish().map_err(flow_refusal)? {
+        write(&feature, &mut text)?;
+    }
     write_unsharded_variant_output(parser, &output, &text)?;
     Ok(None)
 }
@@ -29838,35 +29851,50 @@ pub(crate) fn encode_vcf_until_refused(
     header: &htsjdk_vcf::header::VcfHeader,
     records: &[htsjdk_vcf::variant::VariantContext],
 ) -> (String, Option<Thrown>) {
+    let encoder = vcf_encoder(lenient, header);
+    let mut out = header.write();
+    for record in records {
+        if let Err(refusal) = append_vcf_line(&encoder, record, &mut out) {
+            return (out, Some(refusal));
+        }
+    }
+    (out, None)
+}
+
+fn vcf_encoder(
+    lenient: bool,
+    header: &htsjdk_vcf::header::VcfHeader,
+) -> htsjdk_vcf::encoder::VcfEncoder<'_> {
     use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
-    let missing = if lenient {
+    VcfEncoder::new(header).with_missing_fields(if lenient {
         MissingFields::Allow
     } else {
         MissingFields::Refuse
-    };
-    let encoder = VcfEncoder::new(header).with_missing_fields(missing);
-    let mut out = header.write();
-    for record in records {
-        let written = out.len();
-        let encoded = encoder
-            .encode_into(record, &mut out)
-            .map_err(encode_refusal);
-        if let Err(refusal) = encoded {
-            out.truncate(written);
-            return (out, Some(refusal));
-        }
-        // Deliberate divergence from GATK 4.7.0.0 (decision 0056, Benjamin, 2026-12-09): an empty
-        // list element (`AS_MQ=57.52,`) is written `.`, as VCF 4.5 §1 and §1.6.1.8 require
-        // (zaeleus/noodles#514). Same value: both mean missing.
-        if let std::borrow::Cow::Owned(filled) =
-            gatk_engine::vcf_text::fill_empty_list_elements(&out[written..])
-        {
-            out.truncate(written);
-            out.push_str(&filled);
-        }
-        out.push('\n');
+    })
+}
+
+/// One record's line at the end of `out`, which a record the encoder refuses leaves as it was.
+fn append_vcf_line(
+    encoder: &htsjdk_vcf::encoder::VcfEncoder,
+    record: &htsjdk_vcf::variant::VariantContext,
+    out: &mut String,
+) -> Result<(), Thrown> {
+    let written = out.len();
+    if let Err(refusal) = encoder.encode_into(record, out) {
+        out.truncate(written);
+        return Err(encode_refusal(refusal));
     }
-    (out, None)
+    // Deliberate divergence from GATK 4.7.0.0 (decision 0056, Benjamin, 2026-12-09): an empty
+    // list element (`AS_MQ=57.52,`) is written `.`, as VCF 4.5 §1 and §1.6.1.8 require
+    // (zaeleus/noodles#514). Same value: both mean missing.
+    if let std::borrow::Cow::Owned(filled) =
+        gatk_engine::vcf_text::fill_empty_list_elements(&out[written..])
+    {
+        out.truncate(written);
+        out.push_str(&filled);
+    }
+    out.push('\n');
+    Ok(())
 }
 
 /// What the strict VCF writer throws for a record it cannot encode.
