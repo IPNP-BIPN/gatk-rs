@@ -122,9 +122,7 @@ pub fn dbsnp_validation(funcotations: &[Funcotation]) -> Vec<Funcotation> {
             };
             let mut by = Vec::new();
             by.extend(holds(&"VLD").then_some("byFrequency"));
-            by.extend(
-                (THOUSAND_GENOMES.iter().any(|field| holds(field))).then_some("by1000genomes"),
-            );
+            by.extend((THOUSAND_GENOMES.iter().any(holds)).then_some("by1000genomes"));
             let status = ("custom_dbsnp_val_status".to_string(), by.join(";"));
             table(&[status], &f.alt_allele(), "MAF_DBSNP_OUTPUT")
         })

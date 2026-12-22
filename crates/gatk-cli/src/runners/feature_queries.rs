@@ -31,8 +31,10 @@ enum Codec {
 /// Why a codec refuses a line: the class and the message of what it throws, and the line.
 struct Unread(&'static str, String, String);
 
-/// Where a feature is, with the record a VCF's is, or why its line does not say.
-type Found = Result<(String, i32, i32, Option<VariantContext>), Unread>;
+/// Where a feature is, with the record a VCF's is.
+type Place = (String, i32, i32, Option<VariantContext>);
+/// Where a feature is, or why its line does not say.
+type Found = Result<Place, Unread>;
 
 enum Index {
     Text(TribbleIndex, File),
@@ -449,7 +451,7 @@ fn has_table_header(lines: &mut LineReader) -> std::io::Result<bool> {
 }
 
 /// `TableCodec.decode`, whose first column is a `SimpleInterval`.
-fn table_locus(line: &str) -> Result<Option<(String, i32, i32, Option<VariantContext>)>, Unread> {
+fn table_locus(line: &str) -> Result<Option<Place>, Unread> {
     if ["HEADER", "#", "track"]
         .iter()
         .any(|start| line.starts_with(start))
