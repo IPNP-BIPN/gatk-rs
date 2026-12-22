@@ -372,14 +372,11 @@
         "write, and the fragment and row-bounds names are numbered in the comparison because they hold a UUID,",
         "a thread id and the wall clock. The arguments held out with no value are the ones the port refuses",
         "with its own message or that Barclay refuses beside --variant, which would measure that refusal on",
-        "every row that carries them: an update and its interval list, the sample map, --header,",
-        "the contig merge and consolidation over batches. The refusals are in GenomicsDBImportDump.",
-        "By name: --genomicsdb-update-workspace-path, --output-interval-list-to-file, --sample-name-map,",
-        "--validate-sample-name-map, --header, --avoid-nio,",
-        "--merge-contigs-into-num-partitions and --consolidate are those the port refuses or Barclay refuses",
-        "beside --variant; --read-filter and --disable-read-filter name read filters for a tool that reads no",
-        "reads.",
-        "Returned to the array (#1454 criteria, 2026-12-16): --variant gains <unset> and --sample-name-map is unset, gdb.sample_map (A and B as their headers name them) or gdb_renamed.sample_map (B imported as C); Barclay's mutex forbids the map beside --variant, and neither is the missing-input refusal, also forbidden. --validate-sample-name-map is unset or true: GATK hands it to GenomicsDB, which only warns at a renamed sample. --header is unset or gdb_a.g.vcf, beside a sample map only for now. --consolidate is unset or true, in a single batch only for now. --read-filter GoodCigarReadFilter and --disable-read-filter WellformedReadFilter reach no read but are written into vcfheader.vcf's command line. Still out: an update workspace and its interval list, --avoid-nio, which needs --header, and the contig merge.",
+        "every row that carries them: an update and its interval list, and --avoid-nio, which needs --header",
+        "and --bypass-feature-reader together. The refusals are in GenomicsDBImportDump, and GATK's own tests",
+        "of the update are replayed (test_resources).",
+        "Returned to the array (#1454 criteria, 2026-12-16): --variant gains <unset> and --sample-name-map is unset, gdb.sample_map (A and B as their headers name them) or gdb_renamed.sample_map (B imported as C); Barclay's mutex forbids the map beside --variant, and neither is the missing-input refusal, also forbidden. --validate-sample-name-map is unset or true: GATK hands it to GenomicsDB, which only warns at a renamed sample. --header is unset or gdb_a.g.vcf, beside a sample map only: the port refuses it beside --variant. --consolidate is unset or true. --read-filter GoodCigarReadFilter and --disable-read-filter WellformedReadFilter reach no read but are written into vcfheader.vcf's command line. Still out: an update workspace and its interval list, and --avoid-nio.",
+        "--merge-contigs-into-num-partitions is unset or 1, over the whole of chr2: GATK refuses a part of a contig. GATK's tests of several contigs in several arrays are replayed (test_resources).",
         "--bypass-feature-reader is unset or true, over the block-compressed copies of the two samples only: it refuses any other input."
       ],
       "$lists": [
@@ -453,14 +450,23 @@
         "<unset>",
         "true"
       ],
-      "--header": [],
+      "--header": [
+        "<unset>",
+        "/work/fixtures/gdb_a.g.vcf"
+      ],
       "--bypass-feature-reader": [
         "<unset>",
         "true"
       ],
       "--avoid-nio": [],
-      "--merge-contigs-into-num-partitions": [],
-      "--consolidate": []
+      "--merge-contigs-into-num-partitions": [
+        "<unset>",
+        "1"
+      ],
+      "--consolidate": [
+        "<unset>",
+        "true"
+      ]
     },
     "ApplyBQSR": {
       "--input": [
@@ -26489,6 +26495,76 @@
         "--sample-name-map": "<unset>"
       },
       "why": "Neither input is assertVariantPathsOrSampleNameFileWasSpecified's refusal on every such row."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--merge-contigs-into-num-partitions": "1",
+        "--intervals": "chr1:1-500"
+      },
+      "why": "The merge takes whole contigs only: a part of one is assertIntervalsCoverEntireContigs' refusal, which the replay of testGenomicsDBMergeContigsThrowsOnNotInputIntervalLessThanContigLength measures."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--merge-contigs-into-num-partitions": "1",
+        "--exclude-intervals": "chr2:5-6"
+      },
+      "why": "The merge takes whole contigs only: a part of one is assertIntervalsCoverEntireContigs' refusal, which the replay of testGenomicsDBMergeContigsThrowsOnNotInputIntervalLessThanContigLength measures."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--header": "/work/fixtures/gdb_a.g.vcf",
+        "--variant": "/work/fixtures/gdb_a.g.vcf /work/fixtures/gdb_b.g.vcf"
+      },
+      "why": "The port refuses --header beside --variant with a message of its own (docs/known-limits.md), which the row would measure."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--header": "/work/fixtures/gdb_a.g.vcf",
+        "--variant": "/work/fixtures/gdb_a.g.vcf"
+      },
+      "why": "The port refuses --header beside --variant with a message of its own (docs/known-limits.md), which the row would measure."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--header": "/work/fixtures/gdb_a.g.vcf",
+        "--variant": "/work/fixtures/gdb_a.g.vcf.gz /work/fixtures/gdb_b.g.vcf.gz"
+      },
+      "why": "The port refuses --header beside --variant with a message of its own (docs/known-limits.md), which the row would measure."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--header": "/work/fixtures/gdb_a.g.vcf",
+        "--sample-name-map": "<unset>"
+      },
+      "why": "Implied by the ones above: beside --header the samples come from a map."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--header": "/work/fixtures/gdb_a.g.vcf",
+        "--bypass-feature-reader": "true"
+      },
+      "why": "Implied by the ones above: --header needs a sample map, and the maps here name plain files."
     },
     {
       "tools": [
