@@ -13749,6 +13749,13 @@ pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
+/// Where what does not fit in memory is sorted: `--tmp-dir`, or the system's.
+pub(crate) fn tmp_dir(parser: &Parser) -> std::path::PathBuf {
+    argument(parser, "tmp-dir")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 /// `--alleles`, with `--force-call-filtered-alleles`: the records to force-call.
 pub(crate) fn given_alleles(
     parser: &Parser,

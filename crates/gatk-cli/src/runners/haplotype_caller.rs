@@ -1272,6 +1272,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                     create_md5: flag(parser, "create-output-bam-md5"),
                     level,
                     deflater,
+                    tmp_dir: super::tmp_dir(parser),
                 }
             }),
         pdhmm: flag(parser, "use-pdhmm").then(|| gatk_tools::haplotype_caller::PdhmmArguments {

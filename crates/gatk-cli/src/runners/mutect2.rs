@@ -577,6 +577,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
                 create_md5: flag(parser, "create-output-bam-md5"),
                 level,
                 deflater,
+                tmp_dir: super::tmp_dir(parser),
             }
         }),
         pileup_detection: super::pileup_detection_arguments(parser),

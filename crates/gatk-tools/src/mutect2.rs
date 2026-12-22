@@ -221,7 +221,7 @@ pub fn call_variants(
     // `createBamWriter`, closed with the engine, after a failure too.
     let bamout = arguments.bamout.as_ref().map(|b| {
         std::sync::Mutex::new(crate::haplotype_bam_writer::HaplotypeBamWriter::new(
-            b.kind, header,
+            b.kind, header, &b.tmp_dir,
         ))
     });
     let region_out = arguments
@@ -247,7 +247,10 @@ pub fn call_variants(
             .map_err(|e| failure("UserException.CouldNotCreateOutputFile", e.to_string()))?;
     }
     if let (Some(writer), Some(settings)) = (bamout, &arguments.bamout) {
-        crate::haplotype_caller::close_bamout(writer.into_inner().expect("a sink"), settings)
+        writer
+            .into_inner()
+            .expect("a sink")
+            .close(settings)
             .map_err(|e| failure("UserException.CouldNotCreateOutputFile", e))?;
     }
     outcome
