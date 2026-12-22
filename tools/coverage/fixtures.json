@@ -9465,6 +9465,10 @@
         "<unset>",
         "/work/fixtures/mutect_ref.dict"
       ],
+      "--phred-scaled-global-read-mismapping-rate": [
+        "-1",
+        "45"
+      ],
       "--max-variants-per-shard": [
         "0"
       ],
