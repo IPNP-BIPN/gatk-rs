@@ -141,13 +141,14 @@ pub fn attribute_as_string(read: &BamRecord, name: &str) -> Option<String> {
     if bytes.len() != 2 {
         return None;
     }
-    match read.tags.get(Tag::new(&[bytes[0], bytes[1]]))? {
-        TagValue::Str(text) => Some(text.clone()),
-        TagValue::Char(c) => Some((*c as char).to_string()),
+    let value = read.tags.find(Tag::new(&[bytes[0], bytes[1]]))?;
+    match value.into_owned() {
+        TagValue::Str(text) => Some(text),
+        TagValue::Char(c) => Some((c as char).to_string()),
         // Every integral Java box type reaches `toString` as a decimal, and htsjdk narrows them all
         // to one variant.
         TagValue::Int(value) => Some(value.to_string()),
-        TagValue::Float(value) => Some(jmath::to_string::float_to_string(*value)),
+        TagValue::Float(value) => Some(jmath::to_string::float_to_string(value)),
         // `instanceof byte[]`: decoded as UTF-8, and `""` when empty.
         TagValue::ByteArray { values, .. } => Some(if values.is_empty() {
             String::new()
