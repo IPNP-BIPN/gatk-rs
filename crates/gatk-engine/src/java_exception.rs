@@ -20,14 +20,26 @@ pub fn throw(class: &'static str, message: String) -> ! {
 pub fn at(array: &[u8], index: i32) -> u8 {
     match array.get(index as usize) {
         Some(value) => *value,
-        None => out_of_bounds(index, array.len()),
+        None => out_of_bounds(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            index,
+            array.len(),
+        ),
+    }
+}
+
+/// `list.get(index)`, an `ArrayList`'s.
+pub fn get(list: &[u8], index: i32) -> u8 {
+    match list.get(index as usize) {
+        Some(value) => *value,
+        None => out_of_bounds("java.lang.IndexOutOfBoundsException", index, list.len()),
     }
 }
 
 #[cold]
-fn out_of_bounds(index: i32, length: usize) -> ! {
+fn out_of_bounds(class: &'static str, index: i32, length: usize) -> ! {
     throw(
-        "java.lang.ArrayIndexOutOfBoundsException",
+        class,
         format!("Index {index} out of bounds for length {length}"),
     )
 }
