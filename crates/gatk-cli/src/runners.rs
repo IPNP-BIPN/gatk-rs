@@ -34,6 +34,7 @@ use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::text_parse::ValidationStringency;
 
 mod funcotator;
 pub(crate) mod reads_output;
@@ -1201,10 +1202,13 @@ fn transcode_reads(
     {
         return Ok(None);
     } else {
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return Ok(None);
+        let text = String::from_utf8_lossy(bytes);
+        let stringency = match argument(parser, "read-validation-stringency").as_deref() {
+            Some("STRICT") => ValidationStringency::Strict,
+            Some("LENIENT") => ValidationStringency::Lenient,
+            _ => ValidationStringency::Silent,
         };
-        let Ok((header, records)) = htsjdk_bam::sam_file::read_sam(text) else {
+        let Ok((header, records)) = htsjdk_bam::sam_file::read_sam_with(&text, stringency) else {
             return Ok(None);
         };
         (header, records, false)
