@@ -462,7 +462,7 @@ fn spark_traversal_source(
 /// intervals through its index and refuses one that has none, from inside the job, which surfaces
 /// as the `IllegalArgumentException` itself rather than a GATK error.
 pub fn count_variants_spark(parser: &Parser) -> Outcome {
-    let (variant, intervals) = variant_spark_startup(parser, false)?;
+    let (variant, intervals, _) = variant_spark_startup(parser, false)?;
     // What a traversal keeps is one feature's answer after another's, so they count one at a time.
     let count_of = |feature: htsjdk_tribble::index_write::Feature| {
         let feature = Locus {
@@ -496,19 +496,17 @@ pub fn count_variants_spark(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
+/// The `-V` path, the traversal intervals and the dictionary of the reference or the reads.
+type SparkVariants = (String, Option<Vec<SimpleInterval>>, Option<SamHeader>);
+
 /// `GATKSparkTool`'s startup for a tool driven by `-V`, up to the variants: the context, the
 /// reference, the optional reads for their dictionary, the intervals against the best dictionary,
 /// and Disq's refusal of an interval query over a VCF with no index.
 ///
-/// Returns the `-V` path and the traversal intervals.
-///
 /// A `VariantWalkerSpark` asks its driving variants first: `getBestAvailableSequenceDictionary` is
 /// overridden there, so `PrintVariantsSpark`'s intervals resolve against the VCF's contigs whatever
 /// `--reference` says, unless the header has none or only lengths an index synthesized.
-fn variant_spark_startup(
-    parser: &Parser,
-    variant_walker: bool,
-) -> Result<(String, Option<Vec<gatk_engine::interval::SimpleInterval>>), Thrown> {
+fn variant_spark_startup(parser: &Parser, variant_walker: bool) -> Result<SparkVariants, Thrown> {
     spark_context(parser)?;
     let reference = spark_reference_dictionary(parser)?;
     let inputs = arguments(parser, "input");
@@ -567,7 +565,7 @@ fn variant_spark_startup(
             ));
         }
     }
-    Ok((variant, intervals))
+    Ok((variant, intervals, reference.or(reads)))
 }
 
 /// `PrintVariantsSpark.processVariants`: the variants `-L` selects, unsorted, through
@@ -579,17 +577,17 @@ fn variant_spark_startup(
 /// compressed alone, the records' own stream and one terminator, with a `.tbi` APPENDED when
 /// indexing is on.
 pub fn print_variants_spark(parser: &Parser) -> Outcome {
-    let (variant, intervals) = variant_spark_startup(parser, true)?;
+    let (variant, intervals, other) = variant_spark_startup(parser, true)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    let shard_size = shard_size(parser, "variantShardSize", 10000)?;
+    let shuffle = flag(parser, "shuffle");
     // With no `-L` every record is kept and the block question never arises; a plain-text output
     // is the header and the records, which can go out as they are read.
-    let plain = [".gz", ".bgz", ".bcf"]
-        .iter()
-        .all(|extension| !output.ends_with(extension));
-    if intervals.is_none() && plain {
-        if let Some(outcome) = print_variants_streamed(&variant, &output) {
+    if intervals.is_none() && !shuffle && output.ends_with(".vcf") {
+        let streamed = print_variants_streamed(&variant, &output, other.as_ref(), shard_size);
+        if let Some(outcome) = streamed {
             return outcome;
         }
     }
@@ -609,16 +607,19 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
             stop: record.stop as i32,
         })
         .collect();
-    let kept: Vec<htsjdk_vcf::variant::VariantContext> =
-        gatk_engine::variant_source::traverse(&loci, intervals.as_deref())
-            .into_iter()
-            .map(|locus| {
-                // `traverse` hands back the loci themselves; their place is the record's.
-                let index = (locus as *const Locus as usize - loci.as_ptr() as usize)
-                    / std::mem::size_of::<Locus>();
-                file.records[index].clone()
-            })
-            .collect();
+    // Disq reads the file's lines in their order, and keeps those that an interval overlaps.
+    let overlaps = |locus: &&Locus| {
+        intervals.as_ref().is_none_or(|intervals| {
+            (intervals.iter()).any(|at| at.overlaps(&locus.contig, locus.start, locus.stop))
+        })
+    };
+    let kept: Vec<&Locus> = loci.iter().filter(overlaps).collect();
+    let dictionary = variants_dictionary(&text, other.as_ref())
+        .ok_or_else(|| Thrown::command_line("Failed to load reference dictionary"))?;
+    let contigs = all_contigs(None, &dictionary);
+    let places = places_of(&contigs);
+    let place = |locus: &Locus| places.get(locus.contig.as_str()).copied();
+    let whole = intervals.as_ref().unwrap_or(&contigs);
 
     // Nothing kept is not one answer but three, and which depends on the index. Disq keeps a split
     // only where a query touches one of the index's blocks: a tabix bin of 16384 bases, a Tribble
@@ -642,58 +643,47 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
             })
         }
     };
-    if kept.is_empty() && !touches_block && !flag(parser, "shuffle") {
+    if kept.is_empty() && !touches_block && !shuffle {
         return Err(Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "requirement failed: Number of partitions (0) must be positive.",
         ));
     }
-    if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception:
-                "org.broadinstitute.hellbender.exceptions.UserException$UnimplementedFeature",
-            message: Some(
-                "It is currently not possible to write a BCF file on spark.  See \
-                 https://github.com/broadinstitute/gatk/issues/4303 for more details ."
-                    .to_string(),
-            ),
-        });
-    }
     // A record with genotypes never reaches the writer: Kryo rebuilds its `LazyGenotypesContext`
     // without the parser, and the first `add` decodes through it. Without `--shuffle` that happens
-    // where the driver collects the task's result; with it, inside the executor's join. Measured
-    // over the whole covering array, the stage follows `--shuffle` alone.
-    if !file.header.samples.is_empty() && !kept.is_empty() {
-        const KRYO: &str = "com.esotericsoftware.kryo.KryoException: \
-             java.lang.NullPointerException: Cannot invoke \
-             \"htsjdk.variant.variantcontext.LazyGenotypesContext$LazyParser.parse(Object)\" \
-             because \"this.parser\" is null\nSerialization trace:\n\
-             genotypes (htsjdk.variant.variantcontext.VariantContext)\n";
-        // shortcut: the executor's message names the lost task and its host, which no two runs
-        // share; the stage's log line is what the covering array compares, and it is exact.
-        let message = if flag(parser, "shuffle") {
-            eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
-            format!("Job aborted due to stage failure: Task 0 in stage 1.0 failed 1 times: {KRYO}")
-        } else {
-            eprintln!("ERROR TaskResultGetter - Exception while getting task result");
+    // where the driver collects the task's result, as the shards are cut; with it, inside the
+    // executor's join. Measured over the whole covering array, the stage follows `--shuffle` alone.
+    const KRYO: &str = "com.esotericsoftware.kryo.KryoException: \
+         java.lang.NullPointerException: Cannot invoke \
+         \"htsjdk.variant.variantcontext.LazyGenotypesContext$LazyParser.parse(Object)\" \
+         because \"this.parser\" is null\nSerialization trace:\n\
+         genotypes (htsjdk.variant.variantcontext.VariantContext)\n";
+    let genotypes = !file.header.samples.is_empty() && !kept.is_empty();
+    if genotypes && !shuffle {
+        eprintln!("ERROR TaskResultGetter - Exception while getting task result");
+        return Err(Thrown::non_user(
+            "org.apache.spark.SparkException",
             format!(
                 "Job aborted due to stage failure: Exception while getting task result: {KRYO}\
                  interval (org.broadinstitute.hellbender.engine.spark.SparkSharder$PartitionLocatable)"
-            )
-        };
-        return Err(Thrown::non_user("org.apache.spark.SparkException", message));
+            ),
+        ));
     }
-    if kept.is_empty() && touches_block && !flag(parser, "shuffle") {
+    let first = (kept.first()).map(|locus| (place(locus), locus.contig.as_str()));
+    first_refusal(parser, first, whole, shard_size)?;
+    refuse_vcf_name(&output)?;
+    if genotypes {
+        // shortcut: the executor's message names the lost task and its host, which no two runs
+        // share; the stage's log line is what the covering array compares, and it is exact.
         eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
         return Err(Thrown::non_user(
-            "java.lang.ArrayIndexOutOfBoundsException",
-            "Index -1 out of bounds for length 1",
+            "org.apache.spark.SparkException",
+            format!("Job aborted due to stage failure: Task 0 in stage 1.0 failed 1 times: {KRYO}"),
         ));
     }
     if kept.is_empty()
         && !touches_block
-        && (output.ends_with(".gz") || output.ends_with(".bgz"))
+        && !output.ends_with(".vcf")
         && flag(parser, "create-output-variant-index")
     {
         return Err(Thrown::non_user(
@@ -707,11 +697,26 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     let header_text = file.header.write();
     let mut records_text = String::new();
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header);
-    for record in &kept {
-        encoder
-            .encode_into(record, &mut records_text)
-            .map_err(|error| failed(format!("{error:?}")))?;
-        records_text.push('\n');
+    let at = |locus: &&Locus| (place(locus), locus.start, locus.stop);
+    // shortcut: GATK names the whole `VariantContext`.
+    let name = |locus: &&Locus| format!("{}:{}-{}", locus.contig, locus.start, locus.stop);
+    let sizes = (shard_size, 0);
+    let kept = kept.into_iter().map(Ok);
+    for shard in per_shard(&contigs, whole, sizes, shuffle, kept, at, name) {
+        let (shard, variants) = shard?;
+        // `getVariantsFunction`: a variant is written from the shard it starts in, if there is one.
+        for locus in variants {
+            if !(shard.start..=shard.end).contains(&locus.start) {
+                continue;
+            }
+            // These are the loci themselves; their place is the record's.
+            let index = (locus as *const Locus as usize - loci.as_ptr() as usize)
+                / std::mem::size_of::<Locus>();
+            encoder
+                .encode_into(&file.records[index], &mut records_text)
+                .map_err(|error| failed(format!("{error:?}")))?;
+            records_text.push('\n');
+        }
     }
 
     write_spark_vcf(parser, &output, &header_text, &records_text)
@@ -749,12 +754,28 @@ pub(super) fn refuse_vcf_name(output: &str) -> Result<(), Thrown> {
     Ok(())
 }
 
+/// `VariantWalkerSpark.getBestAvailableSequenceDictionary`: the VCF's own, else the reference's or
+/// the reads', which also comes before one with no lengths.
+fn variants_dictionary(text: &str, other: Option<&SamHeader>) -> Option<SamHeader> {
+    let own = Some(vcf_dictionary(text)).filter(|own| !own.sequences.is_empty());
+    match own {
+        Some(own) if own.sequences.iter().any(|sequence| sequence.length > 0) => Some(own),
+        own => other.cloned().or(own),
+    }
+}
+
 /// [`print_variants_spark`] with no `-L` and a plain-text output: each record encoded and written
 /// as it is read, into a scratch file put in place at the end. `None`, with nothing left behind,
 /// wherever the whole path answers otherwise than with the file: a reader's refusal,
-/// samples (which the reference never writes), no record at all, the encoder's refusal or a file
-/// that cannot be created. The whole path then gives that answer in its own words.
-fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
+/// samples (which the reference never writes), no record at all, one that no shard holds or that
+/// is not in the order of the shards, the encoder's refusal or a file that cannot be created. The
+/// whole path then gives that answer in its own words.
+fn print_variants_streamed(
+    variant: &str,
+    output: &str,
+    other: Option<&SamHeader>,
+    shard_size: i32,
+) -> Option<Outcome> {
     use std::io::Write;
     let (codec, mut reader) = open_feature_stream(variant).ok()?;
     if codec != gatk_tools::feature_codec::Codec::Vcf {
@@ -765,6 +786,11 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
     if !file.header.samples.is_empty() {
         return None;
     }
+    let dictionary = variants_dictionary(&text, other)?;
+    let contigs: std::collections::HashMap<_, _> = (dictionary.sequences.iter().enumerate())
+        .map(|(place, sequence)| (&sequence.name, (place, i64::from(sequence.length))))
+        .collect();
+    let mut last = (0, 0);
     let path = std::path::Path::new(output);
     let (scratch, file_out) = gatk_tools::output_file::Scratch::create(path).ok()?;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file_out);
@@ -782,7 +808,16 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
         );
         for record in records {
             line.clear();
-            encoder.encode_into(&record.ok()?, &mut line).ok()?;
+            let record = record.ok()?;
+            let (place, length) = *contigs.get(&record.contig)?;
+            if (place, record.start) < last
+                || !(1..=length).contains(&record.start)
+                || record.stop - record.start >= i64::from(shard_size)
+            {
+                return None;
+            }
+            last = (place, record.start);
+            encoder.encode_into(&record, &mut line).ok()?;
             line.push('\n');
             out.write_all(lists.line(&line).as_bytes()).ok()?;
             any = true;
