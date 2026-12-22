@@ -13,7 +13,9 @@ use gatk_annotation::catalogue;
 use gatk_engine::allele_frequency_calculator::Priors;
 use gatk_engine::assembly_region_iterator::AssemblyRegionArgs;
 use gatk_engine::assembly_region_trimmer::TrimmerArguments;
-use gatk_engine::pair_hmm_likelihood_engine::{LikelihoodEngineArguments, PcrErrorModel};
+use gatk_engine::pair_hmm_likelihood_engine::{
+    LikelihoodEngineArguments, PairHmmImplementation, PcrErrorModel,
+};
 use gatk_engine::read_threading_assembler::AssemblerSettings;
 use gatk_tools::genotyping_engine::{Configuration, SubsetMethod};
 use gatk_tools::haplotype_caller::{self as hc, HaplotypeCallerArguments};
@@ -865,28 +867,11 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let pipeline = tool == "ReadsPipelineSpark";
     let spark = pipeline || tool == "HaplotypeCallerSpark";
     refuse_unported(parser, tool)?;
-    // The kernels this port carries: the Java LOGLESS_CACHING PairHMM behind the PairHMM engine.
-    // FASTEST_AVAILABLE resolves to it wherever GKL's native kernel does not load, which is the
-    // reference container; a kernel named outright is refused.
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
         None | Some("PairHMM") | Some("FlowBased") | Some("FlowBasedHMM") => {}
         Some(other) => {
             return Err(limitation(&format!(
                 "the {other} likelihood engine is not ported for HaplotypeCaller."
-            )))
-        }
-    }
-    // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // FASTEST_AVAILABLE stays on the Java kernel.
-    match scalar(parser, "pair-hmm-implementation").as_deref() {
-        None
-        | Some("LOGLESS_CACHING")
-        | Some("FASTEST_AVAILABLE")
-        | Some("AVX_LOGLESS_CACHING")
-        | Some("AVX_LOGLESS_CACHING_OMP") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PairHMM is not ported; only LOGLESS_CACHING and AVX_LOGLESS_CACHING(_OMP) are."
             )))
         }
     }
@@ -1382,7 +1367,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 dragstr_params.clone()
             },
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
-            native_pair_hmm: native_pair_hmm(parser),
+            pair_hmm: pair_hmm_implementation(parser),
         },
         genotyping: HcGenotypingArguments {
             contamination: contamination.clone(),
@@ -2243,14 +2228,19 @@ pub(crate) fn dragstr_params(
     ))
 }
 
-/// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-pub(crate) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
-    matches!(
-        scalar(parser, "pair-hmm-implementation").as_deref(),
-        Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
-    )
-    .then(|| gatk_engine::pairhmm_gkl::Native {
-        variant: gatk_engine::pairhmm_gkl::variant(),
-        use_double: flag(parser, "native-pair-hmm-use-double-precision"),
-    })
+/// `--pair-hmm-implementation`'s kernel. `FASTEST_AVAILABLE` is the Java one, as in the reference
+/// container, where GKL does not load.
+pub(crate) fn pair_hmm_implementation(parser: &Parser) -> PairHmmImplementation {
+    match scalar(parser, "pair-hmm-implementation").as_deref() {
+        Some("AVX_LOGLESS_CACHING" | "AVX_LOGLESS_CACHING_OMP") => {
+            PairHmmImplementation::Native(gatk_engine::pairhmm_gkl::Native {
+                variant: gatk_engine::pairhmm_gkl::variant(),
+                use_double: flag(parser, "native-pair-hmm-use-double-precision"),
+            })
+        }
+        Some(slow @ ("ORIGINAL" | "EXACT")) => PairHmmImplementation::Log10 {
+            exact: slow == "EXACT",
+        },
+        _ => PairHmmImplementation::Logless,
+    }
 }

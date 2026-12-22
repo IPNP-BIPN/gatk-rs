@@ -9432,11 +9432,11 @@
         "soft-clipped, some with a low-quality error. hbvr_alleles.vcf names the sites plus one no haplotype",
         "covers and a mixed one; its unindexed copy is refused at the first query. Without --reference the",
         "tool refuses before it opens anything. The FlowBased engine refuses these reads as not flow based",
-        "(FlowBasedHMM refuses them with the same message and is left out). --pair-hmm-implementation is held",
-        "at LOGLESS_CACHING: FASTEST_AVAILABLE and the AVX names resolve to GKL's native kernel when the CPU",
-        "has AVX, which a GitHub runner has and the emulated container this array is built in does not, and",
-        "that kernel computes in single precision first, so its answer is the machine's. EXACT and ORIGINAL",
-        "are the log-space Java kernel, which this port does not carry. --dragen-pd-pair-hmm-implementation",
+        "(FlowBasedHMM refuses them with the same message and is left out). --pair-hmm-implementation takes",
+        "the three Java kernels: FASTEST_AVAILABLE and the AVX names resolve to GKL's native kernel when the",
+        "CPU has AVX, which a GitHub runner has and the emulated container this array is built in does not,",
+        "and that kernel computes in single precision first, so its answer is the machine's.",
+        "--dragen-pd-pair-hmm-implementation",
         "is held at LOGLESS_CACHING, the one PDHMM kernel ported. --read-index is each BAM's own index or",
         "unset; a row pairing a BAM with another's index is forbidden, since it would measure htsjdk reading",
         "a foreign index rather than the tool. --sequence-dictionary is unset or the reference's own .dict; a",
@@ -9463,7 +9463,9 @@
         "/work/out/matrix.csv"
       ],
       "--pair-hmm-implementation": [
-        "LOGLESS_CACHING"
+        "LOGLESS_CACHING",
+        "ORIGINAL",
+        "EXACT"
       ],
       "--dragen-pd-pair-hmm-implementation": [
         "LOGLESS_CACHING"

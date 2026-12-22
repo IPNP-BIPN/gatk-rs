@@ -4,8 +4,8 @@
 //! GATK 4.6.2.0: every read against every haplotype, the way HaplotypeCaller and Mutect2 score
 //! their reads.
 //!
-//! Each read is prepared, scored with the Java `LoglessPairHMM` ([`crate::pair_hmm`]), and the
-//! matrix is then normalized and filtered:
+//! Each read is prepared, scored with the PairHMM asked for ([`crate::pair_hmm`]), and the matrix
+//! is then normalized and filtered:
 //!
 //! 1. the soft clips are hard-clipped away unless soft-clipped bases are kept;
 //! 2. the PCR indel error model caps each base's insertion and deletion quality by the length of
@@ -34,7 +34,10 @@ use crate::allele_list::{AlleleList, SampleList};
 use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
 use crate::haplotype::Haplotype;
-use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotypes_log10, HmmRead};
+use crate::pair_hmm::{
+    fast_round, read_likelihood_given_haplotype_in_log10_space,
+    reads_likelihoods_given_haplotypes_log10, HmmRead,
+};
 use crate::read_utils::{base_deletion_qualities, base_insertion_qualities};
 use crate::tsv_table::java_double_to_string;
 
@@ -106,6 +109,18 @@ pub struct ProcessedRead {
     pub deletion_qualities: Vec<u8>,
 }
 
+/// `PairHMM.Implementation`: the kernel `--pair-hmm-implementation` names.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum PairHmmImplementation {
+    /// `LoglessPairHMM`: `LOGLESS_CACHING`, and `FASTEST_AVAILABLE` where GKL does not load.
+    #[default]
+    Logless,
+    /// `VectorLoglessPairHMM`: `AVX_LOGLESS_CACHING(_OMP)`, GKL's kernel ([`crate::pairhmm_gkl`]).
+    Native(crate::pairhmm_gkl::Native),
+    /// `Log10PairHMM`: `EXACT`, or `ORIGINAL` when not `exact`.
+    Log10 { exact: bool },
+}
+
 /// `PairHMMLikelihoodCalculationEngine`'s arguments, defaulted as HaplotypeCaller defaults them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LikelihoodEngineArguments {
@@ -123,9 +138,7 @@ pub struct LikelihoodEngineArguments {
     pub dragstr_params: Option<DragstrParams>,
     /// `--pair-hmm-results-file`: every read-haplotype pair scored, appended as it is.
     pub results_file: Option<std::path::PathBuf>,
-    /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel ([`crate::pairhmm_gkl`]) instead of the
-    /// Java one.
-    pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
+    pub pair_hmm: PairHmmImplementation,
 }
 
 impl Default for LikelihoodEngineArguments {
@@ -143,13 +156,12 @@ impl Default for LikelihoodEngineArguments {
             modify_soft_clipped_bases: false,
             dragstr_params: None,
             results_file: None,
-            native_pair_hmm: None,
+            pair_hmm: PairHmmImplementation::Logless,
         }
     }
 }
 
-/// `PairHMMLikelihoodCalculationEngine` with the Java `LOGLESS_CACHING` PairHMM and no DRAGstr
-/// parameters.
+/// `PairHMMLikelihoodCalculationEngine`.
 #[derive(Debug, Clone)]
 pub struct PairHmmLikelihoodEngine {
     arguments: LikelihoodEngineArguments,
@@ -343,30 +355,35 @@ impl PairHmmLikelihoodEngine {
                     gap_continuation,
                 })
                 .collect();
-            // GKL's kernel takes every haplotype at once, the Java kernel one at a time; either
-            // gives the same bits as one pair at a time.
-            if let Some(native) = self.arguments.native_pair_hmm {
+            if !hmm_reads.is_empty() {
                 let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
                 let mut flat = vec![0.0; views.len() * hmm_reads.len()];
-                crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
-                    native.variant,
-                    native.use_double,
-                    &views,
-                    &hmm_reads,
-                    &mut flat,
-                );
-                for (values, answers) in sample_values
-                    .iter_mut()
-                    .zip(flat.chunks(hmm_reads.len().max(1)))
-                {
-                    values[..hmm_reads.len()].copy_from_slice(answers);
+                match self.arguments.pair_hmm {
+                    // Every haplotype at once, each resuming from the columns of the earlier one it
+                    // shares the longest prefix with: the same bits as one pair at a time.
+                    PairHmmImplementation::Logless => {
+                        reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat);
+                    }
+                    PairHmmImplementation::Native(native) => {
+                        crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                            native.variant,
+                            native.use_double,
+                            &views,
+                            &hmm_reads,
+                            &mut flat,
+                        );
+                    }
+                    PairHmmImplementation::Log10 { exact } => {
+                        for (k, value) in flat.iter_mut().enumerate() {
+                            let (haplotype, read) = (k / hmm_reads.len(), k % hmm_reads.len());
+                            *value = read_likelihood_given_haplotype_in_log10_space(
+                                exact,
+                                views[haplotype],
+                                &hmm_reads[read],
+                            );
+                        }
+                    }
                 }
-            } else if !hmm_reads.is_empty() {
-                // Every haplotype against the reads, each resuming from the columns of the earlier
-                // haplotype it shares the longest prefix with: the same bits as one pair at a time.
-                let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
-                let mut flat = vec![0.0; views.len() * hmm_reads.len()];
-                reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat);
                 for (values, answers) in sample_values.iter_mut().zip(flat.chunks(hmm_reads.len()))
                 {
                     values[..hmm_reads.len()].copy_from_slice(answers);

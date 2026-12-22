@@ -2,16 +2,17 @@
 //!
 //! The model is a three-state HMM over the read and the haplotype: match, insertion and deletion.
 //! What makes it "logless" is that the recursion runs in LINEAR probability space and is kept from
-//! underflowing by an initial condition of `2^1020`, subtracted back off at the end. A log-space
-//! version exists in the reference and gives slightly different bits, which is why the golden
-//! records both and this ports the one the callers use.
+//! underflowing by an initial condition of `2^1020`, subtracted back off at the end. The log-space
+//! version, `Log10PairHMM`, gives slightly different bits, which is why the golden records both:
+//! it is [`read_likelihood_given_haplotype_in_log10_space`], and the callers use the other.
 //!
-//! Ported from `org.broadinstitute.hellbender.utils.pairhmm.LoglessPairHMM`,
-//! `org.broadinstitute.hellbender.utils.pairhmm.PairHMMModel` and the two helpers they reach:
-//! `QualityUtils.qualToProb`, `QualityUtils.qualToErrorProb` and
-//! `MathUtils.approximateLog10SumLog10`.
+//! Ported from `org.broadinstitute.hellbender.utils.pairhmm.LoglessPairHMM`, `Log10PairHMM` and
+//! `PairHMMModel` in that package, and the helpers they reach in `QualityUtils` and `MathUtils`.
 
-use crate::math_utils::{java_math_pow, qual_to_error_prob, qual_to_prob};
+use crate::math_utils::{
+    java_math_pow, log10_sum_log10, max_element_index, qual_to_error_prob, qual_to_prob,
+};
+use crate::qual_quantizer::qual_to_prob_log10;
 
 /// `LoglessPairHMM.INITIAL_CONDITION`, which is `2^1020`: large enough that the recursion cannot
 /// underflow a double, and a power of two so that dividing it out costs no precision.
@@ -117,11 +118,14 @@ pub fn match_to_match_prob(insertion_qual: i32, deletion_qual: i32) -> f64 {
     if max_qual as usize > MAX_QUAL {
         return 1.0 - java_math_pow(10.0, log10_sum);
     }
-    // `Math.log1p(-Math.min(1, Math.pow(10, log10Sum))) * INV_LN10`, then `Math.pow(10, that)`.
-    // `INV_LN10` is `1.0 / Math.log(10)`, which is one ulp below `LOG10_E`.
+    java_math_pow(10.0, log10_of_no_event(log10_sum))
+}
+
+/// `Math.log1p(-Math.min(1, Math.pow(10, log10Sum))) * INV_LN10`: the log10 probability that no
+/// gap opens. `INV_LN10` is `1.0 / Math.log(10)`, which is one ulp below `LOG10_E`.
+fn log10_of_no_event(log10_sum: f64) -> f64 {
     let inv_ln10 = 1.0 / std::f64::consts::LN_10;
-    let log10 = jmath::math::log1p(-java_math_pow(10.0, log10_sum).min(1.0)) * inv_ln10;
-    java_math_pow(10.0, log10)
+    jmath::math::log1p(-java_math_pow(10.0, log10_sum).min(1.0)) * inv_ln10
 }
 
 /// `PairHMMModel.qualToTransProbs` for one base.
@@ -263,6 +267,80 @@ pub fn read_likelihood_given_haplotype_log10(
         total += previous_m[j] + previous_x[j];
     }
     crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
+}
+
+/// `Log10PairHMM`: the same model kept in log space, where every sum of probabilities is a log-sum,
+/// `EXACT`'s through `MathUtils.log10SumLog10` or `ORIGINAL`'s through `approximateLog10SumLog10`.
+///
+/// The reference recaches the read at every haplotype, so a pair's answer depends on it alone.
+pub fn read_likelihood_given_haplotype_in_log10_space(
+    exact: bool,
+    haplotype: &[u8],
+    read: &HmmRead<'_>,
+) -> f64 {
+    let sum = if exact {
+        log10_sum_log10
+    } else {
+        approximate_log10_sum_log10_of
+    };
+    // `QualityUtils.qualToErrorProbLog10`.
+    let error = |quality: u8| f64::from(quality) * -0.1;
+    let width = haplotype.len() + 1;
+    // Row i - 1 of the match, insertion and deletion matrices, row zero being the free deletions
+    // at the haplotype's start, then row i.
+    let [mut above_m, mut above_x, mut m, mut x, mut y] =
+        std::array::from_fn(|_| vec![f64::NEG_INFINITY; width]);
+    let mut above_y = vec![(1.0 / haplotype.len() as f64).log10(); width];
+    for (i, &base) in read.bases.iter().enumerate() {
+        let (insertion, deletion, gap) = (
+            read.insertion_quals[i],
+            read.deletion_quals[i],
+            read.gap_continuation[i],
+        );
+        let (low, high) = (insertion.min(deletion), insertion.max(deletion));
+        let match_to_match = log10_of_no_event(approximate_log10_sum_log10(
+            -0.1 * f64::from(low),
+            -0.1 * f64::from(high),
+        ));
+        let indel_to_match = qual_to_prob_log10(gap);
+        let matched = qual_to_prob_log10(read.quals[i]);
+        let mismatched = error(read.quals[i]) - TRISTATE_CORRECTION.log10();
+        y[0] = f64::NEG_INFINITY;
+        for j in 1..width {
+            let other = haplotype[j - 1];
+            let prior = if base == other || base == b'N' || other == b'N' {
+                matched
+            } else {
+                mismatched
+            };
+            m[j] = prior
+                + sum(&[
+                    above_m[j - 1] + match_to_match,
+                    above_x[j - 1] + indel_to_match,
+                    above_y[j - 1] + indel_to_match,
+                ]);
+            x[j] = sum(&[above_m[j] + error(insertion), above_x[j] + error(gap)]);
+            y[j] = sum(&[m[j - 1] + error(deletion), y[j - 1] + error(gap)]);
+        }
+        std::mem::swap(&mut above_m, &mut m);
+        std::mem::swap(&mut above_x, &mut x);
+        std::mem::swap(&mut above_y, &mut y);
+    }
+    // Paths ending in a deletion are left out: only the last row's matches and insertions count.
+    let first = sum(&[above_m[1], above_x[1]]);
+    (2..width).fold(first, |total, j| sum(&[total, above_m[j], above_x[j]]))
+}
+
+/// `MathUtils.approximateLog10SumLog10(double[])`: from the largest term, the others in order.
+fn approximate_log10_sum_log10_of(values: &[f64]) -> f64 {
+    let largest = max_element_index(values, 0, values.len());
+    let mut sum = values[largest];
+    for (i, &value) in values.iter().enumerate() {
+        if i != largest && value != f64::NEG_INFINITY && sum - value < JACOBIAN_MAX_TOLERANCE {
+            sum += jacobian_log(sum - value);
+        }
+    }
+    sum
 }
 
 /// One read's bases and its four quality arrays, all of the same length, as
