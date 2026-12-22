@@ -1721,6 +1721,24 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         if !strict && !shuffle {
             refuse_unknown_contigs()?;
         }
+        if strict && shuffle {
+            // The regions are given their reads as shards are without `--shuffle`, which stops at
+            // what a shuffle passes over: a read with no contig, and one longer than a shard.
+            // shortcut: the shards stand for the regions, whose number only counts for a read past
+            // the last of them.
+            let sizes = (shard_size, arguments.region.assembly_region_padding);
+            let regions = super::spark_runners::reads_per_shard(
+                &contigs,
+                &traversal,
+                sizes,
+                false,
+                &header,
+                load()?,
+            );
+            for region in regions {
+                region?;
+            }
+        }
     }
     if flag(parser, "sites-only-vcf-output") {
         final_header.samples.clear();
