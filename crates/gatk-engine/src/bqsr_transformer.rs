@@ -48,6 +48,7 @@ use crate::covariates::{
 };
 use crate::math_utils::{fast_round, qual_to_prob};
 use crate::qual_quantizer::{bound_qual, QuantizationInfo, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE};
+use crate::read::set_base_qualities;
 use crate::read_group;
 use crate::recal_datum::{EventType, MAX_RECALIBRATED_Q_SCORE};
 use crate::recalibration_tables::{RecalibrationTables, SharedDatum};
@@ -455,7 +456,7 @@ impl<'a> BqsrReadTransformer<'a> {
                     None => self.quantized_quals[*quality as usize],
                 };
             }
-            read.base_qualities = recalibrated;
+            set_base_qualities(&mut read, recalibrated);
             return Ok(read);
         }
 
@@ -540,7 +541,7 @@ impl<'a> BqsrReadTransformer<'a> {
             recalibrated.iter_mut().zip(context_keys).zip(cycle_keys)
         {
             let quality = *slot;
-            if i32::from(quality) < self.preserve_q_less_than {
+            if i32::from(quality as i8) < self.preserve_q_less_than {
                 continue;
             }
             let row = usize::from(quality) * *cycle_width + (cycle_key + 1) as usize;
@@ -599,7 +600,7 @@ impl<'a> BqsrReadTransformer<'a> {
                 **answer = slot.wrapping_add(1);
             }
         }
-        read.base_qualities = recalibrated;
+        set_base_qualities(&mut read, recalibrated);
         Ok(read)
     }
 }

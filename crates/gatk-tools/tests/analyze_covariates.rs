@@ -206,6 +206,54 @@ fn a_context_row_is_the_sum_over_the_reported_qualities() {
     );
 }
 
+/// The arguments that only the table carries are compared all the same, in the reference's order.
+/// From the source, not run.
+#[test]
+fn reports_that_differ_in_what_no_covariate_reads_are_refused() {
+    let plain = unescape(&labelled(&golden(), "report", "plain"));
+    let mut other = plain.clone();
+    for (from, to) in [
+        (
+            "mismatches_default_quality  -1",
+            "mismatches_default_quality  -5",
+        ),
+        (
+            "deletions_default_quality   45",
+            "deletions_default_quality   30",
+        ),
+        (
+            "insertions_default_quality  45",
+            "insertions_default_quality  20",
+        ),
+        (
+            "quantizing_levels           16",
+            "quantizing_levels           17",
+        ),
+        (
+            "binary_tag_name             null",
+            "binary_tag_name             XB  ",
+        ),
+    ] {
+        assert!(other.contains(from), "{from}");
+        other = other.replace(from, to);
+    }
+    let [plain, other] = [plain, other].map(|text| match RecalibrationReport::parse(&text) {
+        Ok(report) => report,
+        Err(error) => panic!("{}", error.message()),
+    });
+    let reports = [("Before", &plain), ("After", &other)];
+    let reports = reports.map(|(role, report)| RoleReport { role, report });
+    let error = analyze_covariates(&reports, true).expect_err("other arguments");
+    let differences = "parameters. \
+        Mismatches_default_quality: differences between 'Before' {-1} and 'After' {-5}.// \
+        Deletions_default_quality: differences between 'Before' {45} and 'After' {30}.// \
+        Insertions_default_quality: differences between 'Before' {45} and 'After' {20}.// \
+        Quantizing_levels: differences between 'Before' {16} and 'After' {17}.// \
+        Binary_tag_name: differences between 'Before' {} and 'After' {XB}.";
+    let message = error.message();
+    assert!(message.ends_with(differences), "{message}");
+}
+
 #[test]
 fn every_refusal_is_the_reference() {
     let text = golden();

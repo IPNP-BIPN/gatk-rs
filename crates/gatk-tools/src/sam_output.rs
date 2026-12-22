@@ -41,7 +41,7 @@ use htsjdk_bgzf::BgzfWriter;
 
 use gatk_engine::interval::SimpleInterval;
 
-use crate::external_sort::ExternalSorter;
+use crate::external_sort::{ExternalSorter, SortedRead};
 use crate::read_walker::{parts, traverse_iter};
 
 /// The arguments a read-writing tool has in common. Only those that change the output bytes.
@@ -142,13 +142,17 @@ pub fn sorted_as_written<'a>(
     tmp_dir: &std::path::Path,
 ) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>, ReadsError> {
     let io = |error: std::io::Error| ReadsError::Io(error.to_string());
-    let Some(compare) = sort_order(header) else {
-        return Ok(Box::new(records));
+    let compare: fn(&SortedRead, &SortedRead) -> Ordering = match header.attributes.get("SO") {
+        Some("coordinate") => SortedRead::by_coordinate,
+        Some("queryname") => SortedRead::by_query_name,
+        _ => return Ok(Box::new(records)),
     };
     let mut sorter = ExternalSorter::new(compare, SORT_BUDGET, tmp_dir);
-    records.try_for_each(|record| sorter.push(record?).map_err(io))?;
+    records.try_for_each(|record| sorter.push(SortedRead::new(record?)).map_err(io))?;
     let sorted = sorter.finish().map_err(io)?;
-    Ok(Box::new(sorted.map(move |record| record.map_err(io))))
+    Ok(Box::new(sorted.map(move |read| {
+        read.map(SortedRead::into_record).map_err(io)
+    })))
 }
 
 /// What a sort of reads holds in memory.
@@ -438,12 +442,7 @@ pub fn write_text<W: std::io::Write>(
     let mut line = String::new();
     for record in records {
         let record = record?;
-        if let Some(quality) = record.base_qualities.iter().find(|quality| **quality > 93) {
-            return Err(ReadsError::Thrown {
-                class: "java.lang.IllegalArgumentException",
-                message: format!("Cannot encode phred score: {quality}"),
-            });
-        }
+        gatk_engine::read::ask_for_quality_string(&record);
         line.clear();
         htsjdk_bam::text::write_alignment_into(
             &record,
@@ -738,6 +737,9 @@ pub fn write_file<T, E>(
     path: &std::path::Path,
     write: impl FnOnce(&mut (dyn std::io::Write + Send)) -> Result<T, E>,
 ) -> Result<Result<T, std::io::Error>, E> {
+    // A link is written through, as `Files.newOutputStream` does, where a rename would replace it.
+    let target = std::fs::canonicalize(path);
+    let path = target.as_deref().unwrap_or(path);
     // A device, a pipe or a directory is written, or refused, where it is: there is nothing to
     // rename over it.
     let in_place = std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file());
@@ -750,33 +752,26 @@ pub fn write_file<T, E>(
         Ok(file) => file,
         Err(error) => return Ok(Err(error)),
     };
+    let partial = (!in_place).then(|| PartialFile(scratch));
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    let value = match write(&mut out) {
-        Ok(value) => value,
-        Err(error) => {
-            if !in_place {
-                let _ = std::fs::remove_file(&scratch);
-            }
-            return Err(error);
-        }
-    };
+    let value = write(&mut out)?;
     let finished = out
         .into_inner()
         .map_err(|error| error.into_error())
-        .and_then(|_| {
-            if in_place {
-                Ok(())
-            } else {
-                std::fs::rename(&scratch, path)
-            }
+        .and_then(|_| match &partial {
+            Some(partial) => std::fs::rename(&partial.0, path),
+            None => Ok(()),
         });
-    if let Err(error) = finished {
-        if !in_place {
-            let _ = std::fs::remove_file(&scratch);
-        }
-        return Ok(Err(error));
+    Ok(finished.map(|()| value))
+}
+
+/// A file removed when it is dropped, which after the rename onto the output is a no-op.
+pub struct PartialFile(pub std::path::PathBuf);
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    Ok(Ok(value))
 }
 
 /// A read walker whose `apply` rewrites a read and hands it to the writer: each read of `records`

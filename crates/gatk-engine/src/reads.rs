@@ -39,11 +39,12 @@ use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use htsjdk_bam::cigar::{Cigar, Op};
+use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::{cg_tag, is_sentinel_cigar, BamRecord, DecodeError, MAX_CIGAR_OPERATORS};
 use htsjdk_bam::tag::TagValue;
@@ -51,6 +52,8 @@ use htsjdk_bgzf::read::{BgzfError, BgzfReader};
 use htsjdk_bgzf::vfp;
 
 use crate::interval::SimpleInterval;
+use crate::java_exception::{throw, JavaException};
+use crate::lean_record::{self, AsRead, Lean};
 
 /// `BAMFileConstants.FIXED_BLOCK_SIZE`: the part of a record before its name.
 const FIXED_BLOCK_SIZE: usize = 32;
@@ -897,6 +900,9 @@ pub struct ReadsDataSource {
     traverse_unmapped: bool,
     /// [`Self::sort_tags`] was called.
     sorts_tags: bool,
+    /// Whether the CIGAR of each read is asked for, which is when htsjdk refuses one of a BAM that
+    /// its `CG` tag belies.
+    asks_for_cigars: bool,
     /// The other inputs when `--input` named more than one: this source is the first, its header
     /// the merged one, and its traversals `MergingSamRecordIterator`'s over every input.
     merge: Option<Box<Merge>>,
@@ -981,6 +987,7 @@ impl ReadsDataSource {
             split_start: 0,
             traverse_unmapped: false,
             sorts_tags: false,
+            asks_for_cigars: true,
             merge: None,
         }
     }
@@ -1008,6 +1015,7 @@ impl ReadsDataSource {
             split_start: 0,
             traverse_unmapped: false,
             sorts_tags: false,
+            asks_for_cigars: false,
             merge: None,
         }
     }
@@ -1041,6 +1049,14 @@ impl ReadsDataSource {
         self.sorts_tags = true;
         for other in self.merge.iter_mut().flat_map(|merge| &mut merge.others) {
             other.sort_tags();
+        }
+    }
+
+    /// The reads are for a caller that asks for the CIGAR of none.
+    pub fn leave_cigars(&mut self) {
+        self.asks_for_cigars = false;
+        if let Some(merge) = &mut self.merge {
+            merge.others.iter_mut().for_each(Self::leave_cigars);
         }
     }
 
@@ -1184,7 +1200,11 @@ impl ReadsDataSource {
             records_start,
             index: Vec::new(),
         };
-        Ok(Self::from_bam(bam, header, path))
+        Ok(ReadsDataSource {
+            // Only a `BAMRecord` looks for its CIGAR in the tag.
+            asks_for_cigars: false,
+            ..Self::from_bam(bam, header, path)
+        })
     }
 
     pub fn header(&self) -> &SamHeader {
@@ -1691,11 +1711,64 @@ impl Iterator for Records<'_> {
                 }
             }
         };
+        if let (Ok(Some(record)), true) = (&next, source.asks_for_cigars) {
+            ask_for_cigar(record);
+        }
         next.transpose()
     }
 }
 
-impl Records<'_> {
+impl<'a> Records<'a> {
+    /// The records, with their tags in htsjdk's order for a caller that has them all `changed`: see
+    /// [`lean_record::ordered`].
+    pub fn with_ordered_tags(
+        mut self,
+        changed: bool,
+    ) -> impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a {
+        let mut scratch = Vec::new();
+        let mut decode = move |bytes: &[u8]| {
+            let ordered = match changed {
+                true => lean_record::ordered(bytes, &mut scratch),
+                false => None,
+            };
+            decoded(ordered.unwrap_or(bytes))
+        };
+        std::iter::from_fn(move || self.next_as(&mut decode))
+    }
+
+    /// The records with no more in them than `fields`, all one that is decoded into again: for a
+    /// caller that looks at a read and lets it go.
+    pub fn lean(
+        mut self,
+        fields: lean_record::Fields,
+    ) -> impl Iterator<Item = Result<Rc<BamRecord>, ReadsError>> + 'a {
+        let mut lean = Lean::new(fields);
+        let mut decode = move |bytes: &[u8]| match lean.decode(bytes) {
+            Some(record) => Ok(Some(record.clone())),
+            None => Ok(decoded(bytes)?.map(Rc::new)),
+        };
+        std::iter::from_fn(move || self.next_as(&mut decode))
+    }
+
+    /// The next record as [`AsRead`], by a `lean` that holds what the caller looks at and with what
+    /// `rewrite` makes of its bytes.
+    pub fn next_as_read(
+        &mut self,
+        lean: &mut Lean,
+        rewrite: impl Fn(&[u8], &BamRecord) -> Option<Box<[u8]>>,
+    ) -> Option<Result<AsRead, ReadsError>> {
+        self.next_as(&mut |bytes| match AsRead::new(bytes, lean, &rewrite) {
+            Some(read) => Ok(Some(read)),
+            None => Ok(decoded(bytes)?.map(AsRead::from)),
+        })
+    }
+
+    /// The next record with none read ahead of it, as [`Iterator::next`] reads them: what
+    /// [`Self::position`] said before is where it starts.
+    pub fn next_alone(&mut self) -> Option<Result<BamRecord, ReadsError>> {
+        self.next_as(&mut decoded)
+    }
+
     /// How many records are read before the first is handed out: `BAMFileIterator.mNextRecord`, and
     /// under a query the two iterators around it that hold a record too. A merge holds one of each
     /// input, and a CRAM or SAM text none.
@@ -1717,14 +1790,31 @@ impl Records<'_> {
         decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
     ) -> Option<Result<T, ReadsError>> {
         let next = self.kind.advance(self.source, decode);
+        if let (Ok(Some(record)), true) = (&next, self.source.asks_for_cigars) {
+            ask_for_cigar(record.borrow());
+        }
         if !matches!(next, Ok(Some(_))) {
+            // An error ends the traversal, as the `Vec` forms' `?` did.
             self.kind = Kind::Done;
         }
         next.transpose()
     }
+
+    /// Where in the file the next record starts, for a traversal from Disq's split start; to be
+    /// asked from the first record on, as it is only known of blocks inflated one at a time.
+    pub fn position(&mut self) -> Option<u64> {
+        match &mut self.kind {
+            Kind::Tail(cursor) => {
+                cursor.batched = false;
+                Some(cursor.virtual_pos())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl<'a> Kind<'a> {
+    /// The next record, from `decode` where it is read from its blocks.
     fn advance<T: Borrow<BamRecord> + From<BamRecord>>(
         &mut self,
         source: &'a ReadsDataSource,
@@ -1795,6 +1885,9 @@ impl<'a> Kind<'a> {
                 let Some(filter) = filter else {
                     return Ok(Some(record));
                 };
+                if source.asks_for_cigars {
+                    ask_for_cigar(record.borrow());
+                }
                 match filter.compare_to_filter(record.borrow()) {
                     FilterState::MatchesFilter => return Ok(Some(record)),
                     FilterState::ContinueIteration => {}
@@ -1870,6 +1963,7 @@ impl Stream {
                 return record;
             }
         }
+        // No record, or one whose length is refused, which `decode` might not look at.
         Ok(decoded(&self.buffer[self.at..])?.map(T::from))
     }
 }
@@ -1915,7 +2009,7 @@ impl ReadsDataSource {
                 .map(|(start, end)| sbi_chunk(&offsets, start, end))
                 .collect());
         }
-        let blocks = block_table(compressed)?;
+        let blocks = readers_block_table(compressed, u64::MAX)?;
         let total = blocks
             .last()
             .map_or(0, |block| block.linear as usize + block.size as usize);
@@ -1960,55 +2054,70 @@ impl ReadsDataSource {
     /// within ten of it is never read: the reads are lost, not refused. No accepted position in
     /// the first ten million is a partition with no reads.
     ///
-    /// Every block is inflated before the guess starts, as when the blocks were collected whole,
-    /// so a damaged block is refused here wherever it lies; only their lengths are kept.
+    /// Only the blocks the guess looks at are inflated: a damaged one after them is refused when
+    /// the traversal comes to it.
     ///
     /// shortcut: one partition, which is what a file under the split size gets; a larger file is
     /// split and each split guesses its own start, which [`Self::disq_partitions`] does.
     pub fn with_disq_split_start(mut self) -> Result<ReadsDataSource, ReadsError> {
-        let mut blocks = Vec::new();
-        let mut address = 0u64;
-        let mut linear = 0u64;
-        let compressed = &self.bam()?.compressed;
-        let mut reader = compressed.blocks_from(0);
-        while address < compressed.len() {
-            let Some(block) = reader.next_block().map_err(malformed)? else {
-                break;
-            };
-            blocks.push(BlockEntry {
-                address,
-                linear,
-                size: block.data.len() as u32,
-            });
-            linear += block.data.len() as u64;
-            address += block.block_compressed_size as u64;
-        }
-        let mut stream = InflatedStream::new(compressed, &blocks, linear as usize);
-        let lengths: Vec<i32> = self.header.sequences.iter().map(|s| s.length).collect();
-        let mut index = 0usize;
-        'blocks: for block in &blocks {
-            for up in 0..block.size as usize {
-                index += 1;
-                if index > 10_000_000 {
-                    break 'blocks;
+        self.split_start = match self.guessed_start(GUESSED_FIRST)? {
+            Some(start) => start,
+            // Nothing accepted: past every block, so nothing is read.
+            None => match self.guessed_start(u64::MAX)? {
+                Some(start) => start,
+                None => {
+                    vfp::make_file_pointer(self.bam()?.compressed.len(), 0).map_err(malformed)?
                 }
-                if guess_chain(&mut stream, &lengths, block.linear as usize + up)? {
-                    self.split_start =
-                        vfp::make_file_pointer(block.address, up as u32).map_err(malformed)?;
-                    return Ok(self);
+            },
+        };
+        Ok(self)
+    }
+
+    /// The first position the guesser accepts, over the blocks that hold the first `limit`
+    /// inflated bytes. `None` too where the end of those blocks had a say, short of the file's.
+    fn guessed_start(&self, limit: u64) -> Result<Option<u64>, ReadsError> {
+        let compressed = &self.bam()?.compressed;
+        let blocks = readers_block_table(compressed, limit)?;
+        let total = blocks
+            .last()
+            .map_or(0, |block| block.linear + u64::from(block.size));
+        let mut stream = InflatedStream::new(compressed, &blocks, total as usize);
+        let lengths: Vec<i32> = self.header.sequences.iter().map(|s| s.length).collect();
+        let positions = blocks
+            .iter()
+            .flat_map(|block| (0..block.size).map(move |up| (block, up)));
+        for (block, up) in positions.take(MAX_READ_SIZE) {
+            match guess_chain(&mut stream, &lengths, block.linear as usize + up as usize)? {
+                Chain::Refused => {}
+                Chain::Ended(_) if total >= limit => return Ok(None),
+                Chain::Ended(false) => {}
+                Chain::Ended(true) | Chain::Accepted => {
+                    return vfp::make_file_pointer(block.address, up)
+                        .map(Some)
+                        .map_err(malformed);
                 }
             }
         }
-        // Nothing accepted: past every block, so nothing is read.
-        self.split_start = vfp::make_file_pointer(compressed.len(), 0).map_err(malformed)?;
-        Ok(self)
+        Ok(None)
     }
 }
+
+/// How much of the inflated file the first guess looks at: a header, and some.
+const GUESSED_FIRST: u64 = 16 << 20;
 
 /// What the guesser reads: the decompressed stream, addressed from its first byte.
 trait GuessedStream {
     fn total(&self) -> usize;
     fn bytes(&mut self, at: usize, length: usize) -> Result<&[u8], ReadsError>;
+}
+
+/// `BamRecordGuesser.checkRecordStart`'s answers.
+enum Chain {
+    /// Ten records chain.
+    Accepted,
+    /// The stream ends first, which accepts the position after at least one record.
+    Ended(bool),
+    Refused,
 }
 
 /// `BamRecordGuesser.checkRecordStart`: ten records chaining from `at`, or the end of the
@@ -2017,15 +2126,15 @@ fn guess_chain(
     flat: &mut impl GuessedStream,
     lengths: &[i32],
     mut at: usize,
-) -> Result<bool, ReadsError> {
+) -> Result<Chain, ReadsError> {
     for successful in 0..10 {
         match guess_record(flat, lengths, at)? {
             Guess::Start(next) => at = next,
-            Guess::NoStart => return Ok(false),
-            Guess::Eof => return Ok(successful > 0),
+            Guess::NoStart => return Ok(Chain::Refused),
+            Guess::Eof => return Ok(Chain::Ended(successful > 0)),
         }
     }
-    Ok(true)
+    Ok(Chain::Accepted)
 }
 
 enum Guess {
@@ -2220,8 +2329,33 @@ impl<'a> ByteWindow<'a> {
     }
 }
 
-/// The file's blocks, read from their headers and trailers with nothing inflated.
-fn block_table(data: &CompressedFile) -> Result<Vec<BlockEntry>, ReadsError> {
+/// [`block_table`], or, for a file with something else than a block in it, what the reader makes of
+/// it: its refusal, or the blocks it inflates.
+fn readers_block_table(data: &CompressedFile, limit: u64) -> Result<Vec<BlockEntry>, ReadsError> {
+    if let Ok(blocks) = block_table(data, limit) {
+        return Ok(blocks);
+    }
+    let mut blocks = Vec::new();
+    let (mut address, mut linear) = (0u64, 0u64);
+    let mut reader = data.blocks_from(0);
+    while address < data.len() {
+        let Some(block) = reader.next_block().map_err(malformed)? else {
+            break;
+        };
+        blocks.push(BlockEntry {
+            address,
+            linear,
+            size: block.data.len() as u32,
+        });
+        linear += block.data.len() as u64;
+        address += block.block_compressed_size as u64;
+    }
+    Ok(blocks)
+}
+
+/// The file's blocks up to the one that ends the first `limit` inflated bytes, read from their
+/// headers and trailers with nothing inflated.
+fn block_table(data: &CompressedFile, limit: u64) -> Result<Vec<BlockEntry>, ReadsError> {
     let mut window = ByteWindow::new(data);
     let mut blocks = Vec::new();
     let mut address = 0usize;
@@ -2229,7 +2363,7 @@ fn block_table(data: &CompressedFile) -> Result<Vec<BlockEntry>, ReadsError> {
     let malformed = |address: usize| {
         ReadsError::Malformed(format!("no BGZF block where one was due at {address}"))
     };
-    while (address as u64) < data.len() {
+    while (address as u64) < data.len() && linear < limit {
         let head = window
             .get(address as u64, 12)?
             .ok_or(malformed(address))?
@@ -2256,7 +2390,7 @@ fn block_table(data: &CompressedFile) -> Result<Vec<BlockEntry>, ReadsError> {
         }
         let compressed = size.ok_or(malformed(address))? + 1;
         let trailer = window
-            .get((address + compressed - 4) as u64, 4)?
+            .get((address + compressed).saturating_sub(4) as u64, 4)?
             .ok_or(malformed(address))?;
         let inflated = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
         blocks.push(BlockEntry {
@@ -2483,7 +2617,10 @@ fn first_read_in_split(
             if index > MAX_READ_SIZE {
                 return Ok(None);
             }
-            if guess_chain(stream, lengths, linear + up)? {
+            if matches!(
+                guess_chain(stream, lengths, linear + up)?,
+                Chain::Accepted | Chain::Ended(true)
+            ) {
                 let pointer = |address: i64, offset: u32| {
                     vfp::make_file_pointer(address as u64, offset)
                         .map_err(|e| ReadsError::Malformed(format!("{e:?}")))
@@ -2705,9 +2842,9 @@ impl<'a> BlockCursor<'a> {
             let block_size = i32::from_le_bytes(*length);
             if block_size >= FIXED_BLOCK_SIZE as i32 && at_hand.len() >= 4 + block_size as usize {
                 let end = 4 + block_size as usize;
-                let decoded = decode(&at_hand[..end]);
+                let record = decode(&at_hand[..end]);
                 self.offset += end;
-                return decoded;
+                return record;
             }
         }
         let mut bytes = std::mem::take(&mut self.scratch);
@@ -2818,63 +2955,86 @@ impl TagSorter {
     }
 }
 
-/// `BAMRecordCodec.decode` on one record's bytes, its length word first, with the cigar that
-/// `BAMRecord.getCigar` answers: one of too many operations for its place is in the `CG` tag.
-pub fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
-    let Some((mut record, _)) = BamRecord::decode(bytes).map_err(record_refused)? else {
+/// `BamRecord::decode`, and the two fields a record can hold elsewhere or not at all: a CIGAR of
+/// more operators than a record counts is in its `CG` tag, behind one of the same lengths, and a
+/// first quality of 0xFF says that there are none, whatever follows it. A tag that holds no such
+/// CIGAR stays one, for [`ask_for_cigar`] to refuse.
+pub fn decode_record(bytes: &[u8]) -> Result<Option<(BamRecord, usize)>, DecodeError> {
+    let Some((mut record, used)) = BamRecord::decode(bytes)? else {
         return Ok(None);
     };
-    // `BAMRecord.decodeBaseQualities` looks no further than the first.
     if record.base_qualities.first() == Some(&0xff) {
         record.base_qualities.clear();
     }
-    if is_sentinel_cigar(&record.cigar, record.read_length() as u32) {
-        take_long_cigar(&mut record)?;
+    if let Ok(Some(long)) = cigar_in_tag(&record) {
+        record.cigar = long;
+        record.tags.remove(cg_tag());
     }
-    Ok(Some(record))
+    Ok(Some((record, used)))
 }
 
-/// `BAMRecord.extractCigarFromCGAttribute`.
-fn take_long_cigar(record: &mut BamRecord) -> Result<(), ReadsError> {
-    let displaced = record.tags.find(cg_tag());
-    let Some(TagValue::IntArray { values, .. }) = displaced.as_deref() else {
-        return Ok(());
+/// `BAMRecord.extractCigarFromCGAttribute`: the CIGAR in the `CG` tag of a record whose own stands
+/// for one, if it does, or what it throws at a tag that is no such CIGAR.
+fn cigar_in_tag(record: &BamRecord) -> Result<Option<Cigar>, JavaException> {
+    let sentinel = &record.cigar;
+    if !is_sentinel_cigar(sentinel, record.read_bases.len() as u32) {
+        return Ok(None);
+    }
+    let Some(TagValue::IntArray { values, .. }) = record.tags.get(cg_tag()) else {
+        return Ok(None);
     };
-    let binary: Vec<u32> = values.iter().map(|&element| element as u32).collect();
-    let cigar = Cigar::decode(&binary).ok_or_else(|| {
-        let mut operators = binary.iter().map(|element| element & 0xf);
-        let unknown = operators.find(|&operator| Op::from_binary(operator).is_none());
-        record_refused(DecodeError::UnknownCigarOperator(
-            unknown.unwrap_or_default(),
-        ))
-    })?;
-    let stands_for = &record.cigar;
-    let lengths = |kind, stands_for, found| {
+    let operators = values.iter().map(|&value| {
+        let (length, op) = (value as u32 >> 4, value as u32 & 0xf);
+        let element = Op::from_binary(op).map(|op| CigarElement { length, op });
+        element.ok_or_else(|| JavaException {
+            class: "java.lang.IllegalArgumentException",
+            message: format!("Unrecognized CigarOperator: {op}"),
+        })
+    });
+    let long = Cigar::new(operators.collect::<Result<_, _>>()?);
+    let count = long.num_elements();
+    let lengths = [
+        (
+            "reference",
+            sentinel.reference_length(),
+            long.reference_length(),
+        ),
+        ("read", sentinel.read_length(), long.read_length()),
+    ];
+    let refusal = if count <= MAX_CIGAR_OPERATORS {
         format!(
-            "Sentinel cigar and CG cigar should have the same {kind} length. \
-             Found {stands_for} and {found}."
+            "Only Cigar with > {MAX_CIGAR_OPERATORS} operators should be placed in CG tag. Found \
+             {count} operators. "
         )
-    };
-    let (reference, read) = (cigar.reference_length(), cigar.read_length());
-    let refusal = if cigar.num_elements() <= MAX_CIGAR_OPERATORS {
+    } else if let Some((name, short, long)) = lengths.iter().find(|(_, short, long)| short != long)
+    {
         format!(
-            "Only Cigar with > {MAX_CIGAR_OPERATORS} operators should be placed in CG tag. \
-             Found {} operators. ",
-            cigar.num_elements()
+            "Sentinel cigar and CG cigar should have the same {name} length. Found {short} and \
+             {long}."
         )
-    } else if reference != stands_for.reference_length() {
-        lengths("reference", stands_for.reference_length(), reference)
-    } else if read != stands_for.read_length() {
-        lengths("read", stands_for.read_length(), read)
     } else {
-        record.cigar = cigar;
-        record.tags.remove(cg_tag());
-        return Ok(());
+        return Ok(Some(long));
     };
-    Err(ReadsError::Thrown {
+    Err(JavaException {
         class: "java.lang.IllegalStateException",
-        message: format!("{refusal}\n Here's the Cigar:\n{}", cigar.to_text()),
+        message: format!("{refusal}\n Here's the Cigar:\n{}", long.to_text()),
     })
+}
+
+/// `BAMRecord.getCigar` for the first time, which throws where the `CG` tag belies the CIGAR.
+pub fn ask_for_cigar(record: &BamRecord) {
+    if let Err(JavaException { class, message }) = cigar_in_tag(record) {
+        throw(class, message);
+    }
+}
+
+/// `BAMRecordCodec.decode` on one record's bytes, its length word first.
+pub fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
+    match decode_record(bytes) {
+        Ok(Some((record, _))) => Ok(Some(record)),
+        Ok(None) => Ok(None),
+        Err(error) => Err(record_refused(error)),
+    }
 }
 
 #[cfg(test)]
@@ -2950,6 +3110,78 @@ mod tests {
             let bytes = record(&[broken]);
             let mut sorter = Some(TagSorter::default());
             assert_eq!(sorted_tags(&mut sorter, &bytes), &bytes[..]);
+        }
+    }
+
+    /// GATK 4.7.0.0's CountBasesSpark leaves the second read out: a read with no qualities is not
+    /// well formed.
+    #[test]
+    fn a_long_cigar_comes_out_of_its_tag_and_no_quality_follows_a_first_that_is_none() {
+        let operators = |count: u32| {
+            let element = |at: u32| CigarElement {
+                length: 1,
+                op: [Op::M, Op::I][at as usize % 2],
+            };
+            Cigar::new((0..count).map(element).collect())
+        };
+        let read = |cigar: Cigar| BamRecord {
+            read_name: "long".to_string(),
+            reference_index: 0,
+            alignment_start: 1000,
+            read_bases: vec![b'A'; cigar.read_length() as usize],
+            base_qualities: vec![30; cigar.read_length() as usize],
+            cigar,
+            ..BamRecord::default()
+        };
+        let mut lean = Lean::new(lean_record::Fields {
+            bases: true,
+            tags: &[],
+        });
+        let long = read(operators(MAX_CIGAR_OPERATORS as u32 + 1));
+        let bytes = long.encode().unwrap();
+        assert_eq!(decode_record(&bytes).unwrap().unwrap().0, long);
+        assert!(lean.decode(&bytes).is_none());
+
+        let mut short = read(operators(4));
+        short.base_qualities = vec![0xff, 30, 30, 30];
+        let bytes = short.encode().unwrap();
+        short.base_qualities.clear();
+        assert_eq!(decode_record(&bytes).unwrap().unwrap().0, short);
+        assert_eq!(**lean.decode(&bytes).unwrap(), short);
+
+        // What htsjdk throws at a tag that is no CIGAR of the lengths the record's own gives it.
+        let mut lying = read(Cigar::decode(&[(10 << 4) | 4, (10 << 4) | 3]).unwrap());
+        let tag = |first: i32, count: usize| {
+            let mut values = vec![0; count];
+            values[0] = first;
+            values
+        };
+        let most = MAX_CIGAR_OPERATORS;
+        for (values, refusal) in [
+            (
+                tag(5 << 4, 2),
+                "Only Cigar with > 65535 operators should be placed in CG tag. Found 2 operators. \
+                 \n Here's the Cigar:\n5M0M",
+            ),
+            (
+                tag(0, most + 1),
+                "Sentinel cigar and CG cigar should have the same reference length. Found 10 and \
+                 0.\n Here's the Cigar:\n0M0M",
+            ),
+            (
+                tag((10 << 4) | 2, most + 1),
+                "Sentinel cigar and CG cigar should have the same read length. Found 10 and 0.\n \
+                 Here's the Cigar:\n10D0M",
+            ),
+            (vec![15], "Unrecognized CigarOperator: 15"),
+        ] {
+            let unsigned = true;
+            let tag = TagValue::IntArray { values, unsigned };
+            lying.tags.insert(cg_tag(), tag);
+            let back = decode_record(&lying.encode().unwrap()).unwrap().unwrap().0;
+            assert_eq!(back, lying);
+            let message = cigar_in_tag(&back).err().unwrap().message;
+            assert!(message.starts_with(refusal), "{message:.200}");
         }
     }
 

@@ -127,11 +127,9 @@ pub fn line_unfiltered(
     output_insert_length: bool,
     show_verbose: bool,
 ) -> String {
-    let mut text = format!(
-        "{} {}",
-        pileup.pileup_string(reference_base),
-        features_string(features)
-    );
+    let mut text = pileup.pileup_string(reference_base);
+    text.push(' ');
+    text.push_str(&features_string(features));
     if output_insert_length {
         text.push(' ');
         text.push_str(&insert_length_output(pileup));

@@ -213,8 +213,8 @@ fn compare_report_arguments(first: &RoleReport<'_>, other: &RoleReport<'_>) -> V
     );
     compare(
         "low_quality_tail",
-        left.low_qual_tail.to_string(),
-        right.low_qual_tail.to_string(),
+        (left.low_qual_tail as i8).to_string(),
+        (right.low_qual_tail as i8).to_string(),
     );
     compare(
         "default_platform",

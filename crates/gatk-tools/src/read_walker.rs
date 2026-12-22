@@ -15,8 +15,12 @@
 //!    source is bounded before the traversal starts, and unplaced unmapped reads are excluded
 //!    unless the user asked for them by name.
 
+use std::borrow::Borrow;
+use std::rc::Rc;
+
 use gatk_engine::context::ReferenceContext;
 use gatk_engine::interval::SimpleInterval;
+use gatk_engine::lean_record::{AsRead, Fields, Lean};
 use gatk_engine::read;
 use gatk_engine::reads::{ReadsDataSource, ReadsError, Records};
 use gatk_engine::reference::ReferenceFileSource;
@@ -103,13 +107,72 @@ pub fn traverse_iter<'a, F>(
     source: &'a ReadsDataSource,
     intervals: &[SimpleInterval],
     traverse_unmapped: bool,
-    mut filter: F,
+    filter: F,
 ) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a, ReadsError>
 where
     F: FnMut(&BamRecord) -> bool + 'a,
 {
+    traverse_as(
+        source,
+        intervals,
+        traverse_unmapped,
+        |records| records,
+        filter,
+    )
+}
+
+/// [`traverse_iter`], the reads as [`Records::lean`] gives them. `filter` looks at `fields` too.
+pub fn traverse_lean<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    fields: Fields,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<Rc<BamRecord>, ReadsError>> + 'a, ReadsError> {
+    let lean = move |records: Records<'a>| records.lean(fields);
+    traverse_as(source, intervals, false, lean, filter)
+}
+
+/// [`traverse_iter`], the reads as [`Records::next_as_read`] gives them. `filter` looks at
+/// `fields`.
+pub fn traverse_as_read<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    fields: Fields,
+    rewrite: impl Fn(&[u8], &BamRecord) -> Option<Box<[u8]>> + Clone + 'a,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<AsRead, ReadsError>> + 'a, ReadsError> {
+    let as_read = move |mut records: Records<'a>| {
+        let (mut lean, rewrite) = (Lean::new(fields), rewrite.clone());
+        std::iter::from_fn(move || records.next_as_read(&mut lean, &rewrite))
+    };
+    traverse_as(source, intervals, false, as_read, filter)
+}
+
+/// [`traverse_iter`], the reads as [`Records::with_ordered_tags`] gives them.
+pub fn traverse_with_ordered_tags<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    changed: bool,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a, ReadsError> {
+    let ordered = move |records: Records<'a>| records.with_ordered_tags(changed);
+    traverse_as(source, intervals, false, ordered, filter)
+}
+
+/// [`traverse_iter`], the reads as `read` takes them from the file's records.
+pub fn traverse_as<'a, T, R>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    traverse_unmapped: bool,
+    read: impl Fn(Records<'a>) -> R + 'a,
+    mut filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<T, ReadsError>> + 'a, ReadsError>
+where
+    T: Borrow<BamRecord> + 'a,
+    R: Iterator<Item = Result<T, ReadsError>> + 'a,
+{
     let mut parts = parts(source, intervals, traverse_unmapped)?;
-    let mut current: Option<Records> = None;
+    let mut current: Option<R> = None;
     let mut refused = false;
     let records = std::iter::from_fn(move || loop {
         if refused {
@@ -121,7 +184,7 @@ where
             return Some(record);
         }
         match parts.next()? {
-            Ok(records) => current = Some(records),
+            Ok(records) => current = Some(read(records)),
             Err(error) => return Some(Err(error)),
         }
     });
@@ -129,7 +192,7 @@ where
     // none, which is every tool measured here. The order is kept because a tool that declares one
     // changes what the filter sees, not only what apply sees.
     Ok(records.filter(move |read| match read {
-        Ok(read) => filter(read),
+        Ok(read) => filter(read.borrow()),
         Err(_) => true,
     }))
 }

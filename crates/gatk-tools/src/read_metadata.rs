@@ -40,7 +40,7 @@ use gatk_engine::reads::ReadsError;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::Tag;
 
 /// `maxTrackedFragmentLength`, which `CalcMetadataSpark` fixes.
 pub const MAX_TRACKED_FRAGMENT_LENGTH: usize = 10000;
@@ -463,14 +463,13 @@ impl<'a> MetadataBuilder<'a> {
     }
 
     /// `PartitionStatistics`, then its way through `collect` and into the accumulator.
-    pub fn add_partition(&mut self, records: &[BamRecord]) -> Result<(), MetadataFailure> {
+    pub fn add_partition(
+        &mut self,
+        records: impl IntoIterator<Item = impl std::borrow::Borrow<BamRecord>>,
+    ) -> Result<(), MetadataFailure> {
         let arguments = &self.arguments;
         // Its map is a plain `new HashMap<>()`.
         let mut raw: JavaHashMap<LibraryName, RawStatistics> = JavaHashMap::new();
-        let mapped: Vec<&BamRecord> = records
-            .iter()
-            .filter(|record| is_mapped_primary(record))
-            .collect();
         let mut partition = PartitionBounds {
             first_contig: UNMAPPED,
             first_start: -1,
@@ -478,62 +477,59 @@ impl<'a> MetadataBuilder<'a> {
             last_end: -1,
             span: 0,
         };
-        if let (Some(first), Some(last)) = (mapped.first(), mapped.last()) {
-            let mut span = -first.alignment_start;
-            let mut contig = first.reference_index;
-            let mut previous_end = 0;
-            for (position, record) in mapped.iter().enumerate() {
-                if position > 0 && record.reference_index != contig {
-                    span += previous_end;
-                    contig = record.reference_index;
-                    span -= record.alignment_start;
-                }
-                let group = match record.tags.get(Tag::new(b"RG")) {
-                    Some(TagValue::Str(id)) => Some(id.to_string()),
-                    _ => None,
-                };
-                let library = LibraryName(
-                    group
-                        .and_then(|id| self.read_group_to_library.get(&id).cloned())
-                        .flatten(),
-                );
-                let testable = is_template_length_testable(record, arguments)?;
-                if !raw.contains_key(&library) {
-                    raw.insert(
-                        library.clone(),
-                        RawStatistics {
-                            fragment_sizes: vec![0; arguments.max_tracked_fragment_length + 2],
-                            observations: 0,
-                            reads: 0,
-                            bases: 0,
-                            total_base_quality: 0,
-                        },
-                    );
-                }
-                let stats = raw.get_mut(&library).expect("just inserted");
-                stats.reads += 1;
-                stats.bases += aligned_bases(record);
-                stats.total_base_quality += record
-                    .base_qualities
-                    .iter()
-                    .map(|quality| i64::from(*quality as i8))
-                    .sum::<i64>();
-                if testable {
-                    let size = record.inferred_insert_size.unsigned_abs() as usize;
-                    let last_bin = stats.fragment_sizes.len() - 1;
-                    stats.fragment_sizes[size.min(last_bin)] += 1;
-                    stats.observations += 1;
-                }
-                previous_end = record.alignment_end() + 1;
+        let mut span = 0;
+        // The last read's group and its library: most reads are of the group before them.
+        let (mut group, mut library) = (None::<String>, LibraryName(None));
+        for record in records {
+            let record = record.borrow();
+            if !is_mapped_primary(record) {
+                continue;
             }
-            let last_end = last.alignment_end() + 1;
-            partition = PartitionBounds {
-                first_contig: first.reference_index,
-                first_start: first.alignment_start,
-                last_contig: last.reference_index,
-                last_end,
-                span: span + last_end,
-            };
+            if partition.first_contig == UNMAPPED {
+                partition.first_contig = record.reference_index;
+                partition.first_start = record.alignment_start;
+                span = -record.alignment_start;
+            } else if record.reference_index != partition.last_contig {
+                span += partition.last_end;
+                span -= record.alignment_start;
+            }
+            record.tags.with_str(Tag::new(b"RG"), |id| {
+                if group.as_deref() != id {
+                    group = id.map(str::to_string);
+                    let known = group.as_ref().map(|id| self.read_group_to_library.get(id));
+                    library = LibraryName(known.flatten().cloned().flatten());
+                }
+            });
+            let testable = is_template_length_testable(record, arguments)?;
+            if !raw.contains_key(&library) {
+                raw.insert(
+                    library.clone(),
+                    RawStatistics {
+                        fragment_sizes: vec![0; arguments.max_tracked_fragment_length + 2],
+                        observations: 0,
+                        reads: 0,
+                        bases: 0,
+                        total_base_quality: 0,
+                    },
+                );
+            }
+            let stats = raw.get_mut(&library).expect("just inserted");
+            stats.reads += 1;
+            stats.bases += aligned_bases(record);
+            stats.total_base_quality += record
+                .base_qualities
+                .iter()
+                .map(|quality| i64::from(*quality as i8))
+                .sum::<i64>();
+            if testable {
+                let size = record.inferred_insert_size.unsigned_abs() as usize;
+                let last_bin = stats.fragment_sizes.len() - 1;
+                stats.fragment_sizes[size.min(last_bin)] += 1;
+                stats.observations += 1;
+            }
+            partition.last_contig = record.reference_index;
+            partition.last_end = record.alignment_end() + 1;
+            partition.span = span + partition.last_end;
         }
         raw.check()?;
         self.partitions.push(partition);

@@ -156,7 +156,7 @@ fn wrapped(error: &htsjdk_tribble::index_write::CreateError) -> String {
 /// The file whose identity the index header records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
-    /// The absolute path, which becomes `file://<path>` in the header.
+    /// The path, whose [`file_uri`](crate::gatk_path::file_uri) is in the header: htsjdk refuses an index with any other.
     pub path: String,
     /// `lastModified()` in milliseconds. The golden masks it, so this defaults to zero and a
     /// caller that wants the reference's bytes supplies the real one.
@@ -521,7 +521,7 @@ pub fn build_from(
         }
     })?;
 
-    let indexed_path = format!("file://{}", source.path);
+    let indexed_path = crate::gatk_path::file_uri(&source.path);
     let (index_type, properties, contigs, interval_contigs) = match index_kind(file_name) {
         IndexKind::Tabix => {
             // A tabix index is not a Tribble index with a different header, and it is not built

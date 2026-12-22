@@ -51,7 +51,7 @@ pub(super) fn bam_index_path(output: &str) -> String {
 
 /// `Path.toUri().toString()`, the id `SAMFileWriterFactory` gives a CRAM it writes to a file.
 fn file_id(output: &str) -> String {
-    funcotator::java_file_uri(output)
+    gatk_tools::gatk_path::file_uri(output)
 }
 
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {

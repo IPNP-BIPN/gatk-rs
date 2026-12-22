@@ -375,6 +375,16 @@ def scale_steps(names):
     return [s for s in steps if not names or s["name"] in names]
 
 
+def plan(names):
+    """`group/step` for every step, or only for `names` and the steps they need."""
+    steps = {s["name"]: s for s in scale_steps(None)}
+    wanted = {s["name"] for s in scale_steps(names)}
+    for name in reversed(steps):  # what a step needs comes before it
+        if name in wanted:
+            wanted.update(steps[name]["needs"])
+    return " ".join(f"{s['group']}/{name}" for name, s in steps.items() if name in wanted)
+
+
 def scale_command(step, side, port, threads):
     """One side's command line, with the step's placeholders resolved inside the container.
 
@@ -420,8 +430,11 @@ def check_catalogue():
     return len(tools), len(reasons)
 
 
-def time_step(step, options, budget=None):
-    """Both sides of one step in the pinned container, under the memory limit, kept on disk."""
+def time_step(step, options, budget=None, port_at=None):
+    """Both sides of one step in the pinned container, under the memory limit, kept on disk.
+
+    With `port_at`, the port alone at that many threads, the reference's files left as they are.
+    """
     results = Path(options.results).resolve()
     missing = [n for n in step["needs"] if not any((results / n / "oracle").glob("*"))]
     if missing:
@@ -439,8 +452,9 @@ def time_step(step, options, budget=None):
         "warm": [f"/work/in/{n}/{f.name}" for n in step["needs"] for f in (results / n / "oracle").iterdir()
                  if f.is_file()]
                 + [f"/work/data/{name}" for name in sorted(set(re.findall(r"\{data\}/(\S+)", step["args"])))],
-        "oracle": scale_command(step, "oracle", binary, options.threads),
-        "port": scale_command(step, "port", binary, options.threads),
+        "oracle": scale_command(step, "oracle", binary, port_at or options.threads),
+        "port": scale_command(step, "port", binary, port_at or options.threads),
+        "sides": ["port"] if port_at else ["oracle", "port"],
     }
     (here / "spec.json").write_text(json.dumps(spec, indent=1))
     mounts = []
@@ -450,8 +464,8 @@ def time_step(step, options, budget=None):
         [
             "docker", "run", "--rm", "--platform", run_array.PLATFORM,
             f"--memory={options.memory}", f"--memory-swap={options.memory}",
-            f"--cpus={options.threads}",
-            "-e", f"RAYON_NUM_THREADS={options.threads}",
+            f"--cpus={port_at or options.threads}",
+            "-e", f"RAYON_NUM_THREADS={port_at or options.threads}",
             "-v", f"{Path(options.data).resolve()}:/work/data:ro",
             *mounts,
             "-v", f"{here}:/work/result",
@@ -467,6 +481,54 @@ def time_step(step, options, budget=None):
         return None, f"timer failed: {(result.stderr or result.stdout).strip()[-300:]}"
     raw = json.loads(result.stdout.strip().splitlines()[-1])
     return raw, None
+
+
+def at_other_threads(step, options, here, entry, budget):
+    """The port again at each of `--other-threads`: its runs, and whether its files are still GATK's."""
+    counts = {options.threads: {"runs": entry["runs"]["port"], "bytes_equal": entry["bytes_equal"]}}
+    for threads in sorted(set(options.other_threads) - {options.threads}):
+        raw, reason = time_step(step, options, budget, port_at=threads)
+        if raw is None:
+            counts[threads] = {"reason": reason}
+            continue
+        runs = raw["cold"]["port"]
+        counts[threads] = {"runs": runs, "bytes_equal": runs[0]["exit"] == 0
+                           and all(f["equal"] for f in compare_step(here).values())}
+    return {str(threads): counts[threads] for threads in sorted(counts)}
+
+
+def serial_fraction(walls):
+    """`s` of T(n) = T(1) * (s + (1 - s) / n), by least squares on every wall time of each n."""
+    points = [(1 / n, wall) for n, runs in walls.items() for wall in runs]
+    if len({x for x, _ in points}) < 2:
+        return None
+    slope, intercept = statistics.linear_regression(*zip(*points))
+    return intercept / (intercept + slope)
+
+
+def spread_of(values, key):
+    if not values:
+        return "n=0"
+    unit, digits = (1048576, 2) if key == "rss_kib" else (1, 1)
+    return f"n={len(values)}, {min(values) / unit:.{digits}f}–{max(values) / unit:.{digits}f}"
+
+
+def thread_table(document):
+    """The port at each thread count; CPU that rises with n is what the shorter wall time cost."""
+    swept = {name: entry["threads"] for name, entry in document["steps"].items() if "threads" in entry}
+    if not swept:
+        return
+    print("\nThe port at each thread count (s: the part of its time at one thread that no thread shortens)\n")
+    print("| step | threads: wall s; CPU s; peak RSS GiB | s | bytes equal |")
+    print("|---|---|---:|:-:|")
+    for name, counts in swept.items():
+        done = {int(n): [r for r in c.get("runs", []) if r["exit"] == 0] for n, c in counts.items()}
+        cells = "<br>".join(f"{n}: " + ("; ".join(spread_of([r[key] for r in runs], key)
+                                                 for key in ("wall", "cpu", "rss_kib")) if runs else "did not finish")
+                            for n, runs in done.items())
+        serial = serial_fraction({n: [r["wall"] for r in runs] for n, runs in done.items()})
+        equal = all(c.get("bytes_equal") for c in counts.values())
+        print(f"| {name} | {cells} | {'-' if serial is None else f'{serial:.2f}'} | {'yes' if equal else '**no**'} |")
 
 
 def one_file(path):
@@ -569,6 +631,7 @@ def scale(options):
         budget = None
         if options.job_budget:
             budget = max(0.0, (options.job_budget - (time.perf_counter() - started)) / (len(steps) - index))
+            budget /= 1 + len(options.other_threads)
         raw, reason = time_step(step, options, budget)
         if raw is None:
             document["steps"][name] = {"reason": reason}
@@ -587,6 +650,8 @@ def scale(options):
         if entry["oracle"]["exit"] == 0 and entry["port"]["exit"] == 0:
             entry["files"] = compare_step(here)
             entry["bytes_equal"] = all(f["equal"] for f in entry["files"].values())
+            if options.other_threads:
+                entry["threads"] = at_other_threads(step, options, here, entry, budget)
         if name not in needed and not options.keep_port_output:
             # No later step reads it (tools/giab keeps it: hap.py reads the reference's calls): 190 steps' outputs would not fit on a runner's disk.
             shutil.rmtree(here / "oracle", ignore_errors=True)
@@ -762,6 +827,7 @@ def scale_table(document):
     order = [s["name"] for s in json.loads(SCALE.read_text())["steps"]]
     for name in sorted(document["steps"], key=lambda n: order.index(n) if n in order else len(order)):
         print(scale_row(name, document["steps"][name]))
+    thread_table(document)
 
 
 def main(argv):
@@ -782,6 +848,8 @@ def main(argv):
     parser.add_argument("--data", help="with --scale: the directory scale_data.py derived")
     parser.add_argument("--results", default="scale-results", help="with --scale: each step's outputs")
     parser.add_argument("--threads", type=int, default=4, help="with --scale: threads, both sides")
+    parser.add_argument("--other-threads", type=int, nargs="*", default=[],
+                        help="with --scale: the port alone at these thread counts too, for its serial fraction")
     parser.add_argument("--memory", default="14g", help="with --scale: the container's memory limit")
     parser.add_argument("--keep-port-output", action="store_true", help="with --scale: keep both sides' files, every step's")
     parser.add_argument("--platform", help="with --scale: the container platform (default linux/amd64)")
@@ -792,6 +860,7 @@ def main(argv):
     parser.add_argument("--image", help="with --scale: the oracle image (default gatk-rs-oracle:4.7.0.0)")
     parser.add_argument("--rank", nargs="+", help="merged scale measurements: the ranked table, worst RSS first")
     parser.add_argument("--check", action="store_true", help="every tool is a scale step or has a reason")
+    parser.add_argument("--plan", nargs="*", help="print these scale steps (default: all) and those they need")
     parser.add_argument("--scale-reps", type=int, help="with --scale: runs per side (default: the step's, else 3)")
     options = parser.parse_args(argv)
 
@@ -804,6 +873,9 @@ def main(argv):
     if options.check:
         measured, reasons = check_catalogue()
         print(f"scale.json: {measured} tools as steps, {reasons} with a written reason")
+        return 0
+    if options.plan is not None:
+        print(plan(options.plan))
         return 0
     if options.compare:
         return compare(*options.compare)

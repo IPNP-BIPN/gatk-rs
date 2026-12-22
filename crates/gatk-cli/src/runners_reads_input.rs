@@ -37,7 +37,17 @@ pub(crate) fn open_reads(
     path: &Path,
     index: Option<&Path>,
 ) -> Result<ReadsDataSource, Thrown> {
-    open(path, index, stringency(parser), || {
+    open_reads_at(parser, path, index, stringency(parser))
+}
+
+/// [`open_reads`] for a tool that opens them with a factory of its own.
+pub(crate) fn open_reads_at(
+    parser: &Parser,
+    path: &Path,
+    index: Option<&Path>,
+    stringency: ValidationStringency,
+) -> Result<ReadsDataSource, Thrown> {
+    open(path, index, stringency, || {
         argument(parser, "reference").map(Some).ok_or_else(|| {
             Thrown::user(
                 "A reference file is required when using CRAM files.  A reference is specified \
@@ -1096,9 +1106,8 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.sam", std::process::id()));
         std::fs::write(&path, text).unwrap();
-        let source = sam_source(&path, ValidationStringency::Silent)
-            .unwrap()
-            .expect("SAM text");
+        let strict = || sam_source(&path, ValidationStringency::Strict).unwrap();
+        let source = strict().expect("SAM text");
         let (expected_header, expected) =
             htsjdk_bam::sam_file::read_sam(&text.replace('\r', "")).unwrap();
         assert_eq!(source.header(), &expected_header);
@@ -1106,10 +1115,21 @@ mod tests {
         assert_eq!(source.iter_all().unwrap(), expected);
         assert_eq!(take_decode_refusal(), None);
 
+        // A mapping quality without a contig, and a comment in Latin-1.
+        let lax = format!(
+            "{}\nd\t0\t*\t0\t60\t*\t*\t0\t0\tACGT\tIIII\tCO:Z:",
+            text.replace('\r', "")
+        );
+        std::fs::write(&path, [lax.as_bytes(), b"\xe9"].concat()).unwrap();
+        assert!(strict().expect("SAM text").iter_all().is_err());
+        assert!(take_decode_refusal().is_some());
+        let silent = ValidationStringency::Silent;
+        let source = sam_source(&path, silent).unwrap().expect("SAM text");
+        let expected = htsjdk_bam::sam_file::read_sam_with(&format!("{lax}\u{fffd}"), silent);
+        assert_eq!(source.iter_all().unwrap(), expected.unwrap().1);
+
         std::fs::write(&path, format!("{text}\nd\t4\n")).unwrap();
-        let source = sam_source(&path, ValidationStringency::Silent)
-            .unwrap()
-            .expect("SAM text");
+        let source = strict().expect("SAM text");
         assert!(source.iter_all().is_err());
         let _ = std::fs::remove_file(&path);
         let refusal = take_decode_refusal().unwrap();
