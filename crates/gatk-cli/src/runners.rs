@@ -2895,7 +2895,7 @@ impl OnTheFlyIndex {
         TribbleIndex {
             index_type,
             version: VERSION,
-            indexed_path: format!("file://{path}"),
+            indexed_path: format!("file://{}", java_absolute_path(path)),
             // `close()` writes the index with `writeBasedOnFeaturePath`, which STATS the file it has
             // just finished: the size and the timestamp are the written file's. The md5 is not
             // computed and stays empty.
