@@ -4391,12 +4391,15 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         }
     }
 
-    // `getDefaultExtension`, by the first input's name.
+    // `getDefaultExtension`, by the first input's name in either case, as `IOPath.hasExtension`.
     let extension = match scalar(parser, "output-by-readgroup-file-format").as_deref() {
         Some("sam") => ".sam",
         Some("bam") => ".bam",
         Some("cram") => ".cram",
-        _ => match argument(parser, "input") {
+        _ => match arguments(parser, "input")
+            .first()
+            .map(|input| input.to_lowercase())
+        {
             Some(input) if input.ends_with(".sam") => ".sam",
             Some(input) if input.ends_with(".cram") => ".cram",
             _ => ".bam",

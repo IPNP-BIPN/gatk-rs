@@ -42,6 +42,7 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let outcome = gatk_cli::run(&args);
     let output = std::fs::read_to_string(path("out"))
         .or_else(|_| std::fs::read_to_string(path("out.qualityYieldMetrics.txt")))
+        .or_else(|_| std::fs::read_to_string(path("out/g1.sam")))
         .unwrap_or_default();
     let mut left = std::fs::read_dir(&dir).expect("the scratch directory");
     let partial = left.find(|entry| {
@@ -574,6 +575,28 @@ fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
     }
     let (status, stderr, _) = run("spelled", &sam, print);
     assert_eq!(status, 0, "{stderr}");
+}
+
+/// The files `--output-by-readgroup` names itself are of the input's format.
+#[test]
+fn reads_are_reverted_by_read_group_into_the_format_they_came_in() {
+    let read = |flags: u16, bases: &str| {
+        format!("u0\t{flags}\t*\t0\t0\t*\t*\t0\t0\t{bases}\t????????\tRG:Z:g1\n")
+    };
+    let pair = read(77, "TTTTTTTT") + &read(141, "CCCCCCCC");
+    let args = [
+        "RevertSamSpark",
+        "-I",
+        "{in}",
+        "-O",
+        "{out}",
+        "--output-by-readgroup",
+        "true",
+    ];
+    let (status, stderr, reverted) = run("by-group", &format!("{SHORT}{pair}"), &args);
+    assert_eq!(status, 0, "{stderr}");
+    let header = "@HD\tVN:1.6\tSO:queryname\n@RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n";
+    assert_eq!(reverted, format!("{header}{pair}"));
 }
 
 /// `CollectAllelicCounts` names its sample before the traversal looks at its depth, and the Spark
