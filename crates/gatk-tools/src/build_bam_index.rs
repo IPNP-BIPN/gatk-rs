@@ -173,10 +173,11 @@ fn index_reads(
     let (names, lengths): (Vec<String>, Vec<i32>) = sequences.into_iter().unzip();
     let mut indexer = Indexer::new(lengths);
     let mut bytes = Vec::new();
-    // Of a read, the index takes where it lies.
+    // Of a read, the index takes where it lies. Picard's own stringency is STRICT, which has every
+    // read validated, its tags with it: naming one has them all gone through, a damaged one refused.
     let mut lean = Lean::new(Fields {
         bases: false,
-        tags: &[],
+        tags: &[*b"RG"],
     });
     loop {
         // The chunk spans the record's own bytes, its length word included.
