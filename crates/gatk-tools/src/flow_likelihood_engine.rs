@@ -68,6 +68,8 @@ pub struct FlowLikelihoodEngine {
     pub expected_error_rate_per_base: f64,
     pub dynamic_disqualification: bool,
     pub read_disqualification_scale: f64,
+    /// `filterPoorly`.
+    pub filter_poorly_modeled: bool,
 }
 
 /// Why the engine stopped: the reference's exception, or a layout the port does not read.
@@ -139,6 +141,9 @@ impl FlowLikelihoodEngine {
         result
             .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
             .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        if !self.filter_poorly_modeled {
+            return Ok(result);
+        }
         let expected = self.expected_error_rate_per_base;
         let filling = self.arguments.flow.filling_value;
         let dynamic = self.dynamic_disqualification;
@@ -411,6 +416,16 @@ impl ReadLikelihoodEngine {
         }
     }
 
+    /// The engine called with `filterPoorly` off, which the PairHMM does not heed.
+    pub fn keeping_poorly_modeled_reads(mut self) -> Self {
+        match &mut self {
+            ReadLikelihoodEngine::PairHmm(_) => {}
+            ReadLikelihoodEngine::FlowBased(engine) => engine.filter_poorly_modeled = false,
+            ReadLikelihoodEngine::FlowBasedHmm(engine) => engine.filter_poorly_modeled = false,
+        }
+        self
+    }
+
     /// Whether it is the `FlowBased` engine, which Mutect2's reference model asks.
     pub fn is_flow_based(&self) -> bool {
         matches!(self, ReadLikelihoodEngine::FlowBased(_))
@@ -430,6 +445,7 @@ impl ReadLikelihoodEngine {
                 expected_error_rate_per_base: likelihoods.expected_error_rate_per_base,
                 dynamic_disqualification: likelihoods.dynamic_disqualification,
                 read_disqualification_scale: likelihoods.read_disqualification_scale,
+                filter_poorly_modeled: true,
             };
             engine.check().map_err(|e| match e {
                 FlowEngineError::Thrown(class, message) => (class.to_string(), message),
@@ -444,6 +460,7 @@ impl ReadLikelihoodEngine {
                 expected_error_rate_per_base: likelihoods.expected_error_rate_per_base,
                 dynamic_disqualification: likelihoods.dynamic_disqualification,
                 read_disqualification_scale: likelihoods.read_disqualification_scale,
+                filter_poorly_modeled: true,
             }));
         }
         gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine::new(likelihoods.clone())
@@ -473,6 +490,8 @@ pub struct FlowHmmEngine {
     pub expected_error_rate_per_base: f64,
     pub dynamic_disqualification: bool,
     pub read_disqualification_scale: f64,
+    /// `filterPoorly`.
+    pub filter_poorly_modeled: bool,
 }
 
 /// `FlowBasedPairHMM.FLOW_SIZE`.
@@ -516,6 +535,9 @@ impl FlowHmmEngine {
         result
             .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
             .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        if !self.filter_poorly_modeled {
+            return Ok(result);
+        }
         let expected = self.expected_error_rate_per_base;
         let dynamic = self.dynamic_disqualification;
         let scale = self.read_disqualification_scale;

@@ -152,7 +152,8 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
         &flow_engine_arguments(parser),
         &flow_hmm_arguments(parser, pcr_error_model, dragstr_params),
     )
-    .map_err(|(class, message)| engine_refusal(&format!("{class}: {message}")))?;
+    .map_err(|(class, message)| engine_refusal(&format!("{class}: {message}")))?
+    .keeping_poorly_modeled_reads();
     let collapse_hmer_size = number_or(parser, "flow-assembly-collapse-hmer-size", 0);
     let Some(reference_path) = argument(parser, "reference") else {
         return Err(Thrown::non_user(
