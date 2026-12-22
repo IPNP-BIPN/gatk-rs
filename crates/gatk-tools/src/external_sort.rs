@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::binary_heap::{BinaryHeap, PeekMut};
 use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use gatk_engine::lean_record::AsRead;
 use htsjdk_bam::record::BamRecord;
@@ -23,6 +24,9 @@ pub trait Spill: Sized {
     /// The next item, or `None` at the end of the run.
     fn unspill(input: &mut impl BufRead) -> std::io::Result<Option<Self>>;
 }
+
+/// The most any sort's budget comes to: for a test that makes them all spill.
+pub static MOST_BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// A number for each item of a run, that settles the order of two where theirs differ.
 pub type Keys<T> = fn(&[T]) -> Vec<u128>;
@@ -45,7 +49,7 @@ impl<T: Spill, F: Fn(&T, &T) -> Ordering + Copy> ExternalSorter<T, F> {
         ExternalSorter {
             compare,
             keys: None,
-            budget,
+            budget: budget.min(MOST_BUDGET.load(Relaxed)),
             dir: dir.into(),
             buffer: Vec::new(),
             used: 0,
@@ -238,6 +242,48 @@ pub enum SortedRead {
     Whole(Box<BamRecord>),
 }
 
+/// A read on its way to a place among the others, or a place with none.
+pub struct Placed {
+    pub place: (u32, u32),
+    pub read: Option<SortedRead>,
+}
+
+impl Placed {
+    /// A sort to their places, those of one place as they were pushed.
+    pub fn sorter(dir: impl Into<PathBuf>) -> ExternalSorter<Self, fn(&Self, &Self) -> Ordering> {
+        ExternalSorter::new(|a, b| a.place.cmp(&b.place), 128 << 20, dir)
+    }
+}
+
+impl Spill for Placed {
+    fn footprint(&self) -> usize {
+        self.read.as_ref().map_or(0, SortedRead::footprint)
+    }
+
+    fn spill(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        out.extend_from_slice(&self.place.0.to_le_bytes());
+        out.extend_from_slice(&self.place.1.to_le_bytes());
+        out.push(u8::from(self.read.is_some()));
+        self.read.as_ref().map_or(Ok(()), |read| read.spill(out))
+    }
+
+    fn unspill(input: &mut impl BufRead) -> std::io::Result<Option<Self>> {
+        if input.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        let mut fixed = [0; 9];
+        input.read_exact(&mut fixed)?;
+        let read = match fixed[8] {
+            0 => None,
+            _ => SortedRead::unspill(input)?,
+        };
+        Ok(Some(Placed {
+            place: (int(&fixed, 0) as u32, int(&fixed, 4) as u32),
+            read,
+        }))
+    }
+}
+
 /// The fields of a BAM record, from its length prefix on.
 const REFERENCE_INDEX: usize = 4;
 const POSITION: usize = 8;
@@ -251,6 +297,9 @@ const INSERT_SIZE: usize = 32;
 const NAME: usize = 36;
 
 const REVERSE: u16 = 0x10;
+
+/// Where a run has a record's length: that the read's qualities come first.
+const APART: u32 = u32::MAX;
 
 /// `SAMRecordCoordinateComparator.fileOrderCompare` as the order of a number: the reference index,
 /// then the start, and every read without a reference last, whatever its start.
@@ -323,6 +372,15 @@ impl SortedRead {
         match self {
             SortedRead::Encoded { bytes, .. } => short(bytes, FLAGS),
             SortedRead::Whole(record) => record.flags,
+        }
+    }
+
+    pub fn set_flags(&mut self, flags: u16) {
+        match self {
+            SortedRead::Encoded { bytes, .. } => {
+                bytes[FLAGS..FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
+            }
+            SortedRead::Whole(record) => record.flags = flags,
         }
     }
 
@@ -540,9 +598,18 @@ impl Spill for SortedRead {
                 out.extend_from_slice(bytes);
                 Ok(())
             }
-            SortedRead::Whole(record) => record.encode_into(out).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}"))
-            }),
+            // Its qualities are not as many as its bases, which SAM text has room for and a BAM
+            // record has not: they go ahead of it.
+            SortedRead::Whole(record) => {
+                let mut record = record.clone();
+                let qualities = std::mem::take(&mut record.base_qualities);
+                out.extend_from_slice(&APART.to_le_bytes());
+                out.extend_from_slice(&(qualities.len() as u32).to_le_bytes());
+                out.extend_from_slice(&qualities);
+                record.encode_into(out).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}"))
+                })
+            }
         }
     }
 
@@ -552,6 +619,16 @@ impl Spill for SortedRead {
             return Ok(None);
         }
         input.read_exact(&mut length)?;
+        if u32::from_le_bytes(length) == APART {
+            input.read_exact(&mut length)?;
+            let mut qualities = vec![0; u32::from_le_bytes(length) as usize];
+            input.read_exact(&mut qualities)?;
+            return Ok(Self::unspill(input)?.map(|read| {
+                let mut record = read.into_record();
+                record.base_qualities = qualities;
+                SortedRead::Whole(Box::new(record))
+            }));
+        }
         let mut bytes = vec![0; 4 + u32::from_le_bytes(length) as usize].into_boxed_slice();
         bytes[..4].copy_from_slice(&length);
         input.read_exact(&mut bytes[4..])?;
@@ -744,7 +821,10 @@ mod tests {
 
     #[test]
     fn a_read_comes_back_from_a_run_as_it_went() {
-        let reads = reads();
+        let mut reads = reads();
+        // One that no BAM record holds.
+        let short = reads[0].read_bases.len() / 2;
+        reads[0].base_qualities = vec![30; short];
         let mut bytes = Vec::new();
         for read in &reads {
             SortedRead::new(read.clone()).spill(&mut bytes).unwrap();

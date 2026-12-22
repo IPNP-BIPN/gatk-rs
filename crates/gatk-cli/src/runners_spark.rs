@@ -19,10 +19,11 @@
 use super::*;
 use gatk_engine::lean_record::{self, AsRead, Fields, Lean};
 use gatk_engine::reads::{ReadsError, Records};
-use gatk_tools::external_sort::{file_order, SortedRead};
+use gatk_tools::external_sort::{file_order, Placed, SortedRead};
 use gatk_tools::filter_resolution::ResolvedFilter;
 use gatk_tools::{sv_breakpoints, sv_evidence};
 use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` refuses a missing
@@ -2612,23 +2613,16 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
         ));
     }
     // `readInputWithHeader`, which skips a path that is not there.
-    let read_input = |name: &str| -> Result<Option<(Vec<BamRecord>, SamHeader)>, Thrown> {
-        let Some(path) = argument(parser, name) else {
-            return Ok(None);
-        };
-        if !std::path::Path::new(&path).exists() {
-            return Ok(None);
+    let read_input = |name: &str| -> Result<Option<ReadsDataSource>, Thrown> {
+        match argument(parser, name).filter(|path| std::path::Path::new(path).exists()) {
+            Some(path) => spark_reads_header(parser, &path).map(Some),
+            None => Ok(None),
         }
-        let source = spark_reads_header(parser, &path)?;
-        let header = source.header().clone();
-        let records = gatk_tools::read_walker::traverse(&source, &[], &|_| true)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        Ok(Some((score::primary_reads(records), header)))
     };
     let paired = read_input("paired-input")?;
     let unpaired = read_input("unpaired-input")?;
-    if let Some((_, header)) = &paired {
-        if header.attributes.get("SO") != Some("queryname") {
+    if let Some(paired) = &paired {
+        if paired.header().attributes.get("SO") != Some("queryname") {
             return Err(bad_input(
                 "Paired input BAM must be sorted by queryname".to_string(),
             ));
@@ -2636,8 +2630,8 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     }
     // `joinBamHeaders`: what the unpaired input adds, unless the two are equal.
     let header = match (&paired, &unpaired) {
-        (Some((_, first)), Some((_, second))) => {
-            let mut joined = first.clone();
+        (Some(first), Some(second)) => {
+            let (mut joined, second) = (first.header().clone(), second.header());
             for sequence in &second.sequences {
                 if !joined
                     .sequences
@@ -2654,7 +2648,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
             }
             joined
         }
-        (Some((_, only)), None) | (None, Some((_, only))) => only.clone(),
+        (Some(only), None) | (None, Some(only)) => only.header().clone(),
         (None, None) => return Err(bad_input("No headers were loaded".to_string())),
     };
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
@@ -2665,51 +2659,70 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     if let Some(path) = argument(parser, "score-warnings") {
         write(&path, &score::missing_accessions(&contigs, &database))?;
     }
+    // `primaryReads`.
+    fn primary(source: &Option<ReadsDataSource>) -> Result<Reads<'_>, Thrown> {
+        let is_primary = &|read: &BamRecord| read.flags & (0x100 | 0x800) == 0;
+        Ok(match source {
+            Some(source) => Box::new(traversed((source, &[], is_primary))?),
+            None => Box::new(std::iter::empty()),
+        })
+    }
     // A SAMRecord finds its contig by name, so the second input's indices move to the join's.
-    let unpaired = unpaired.map(|(mut records, own)| {
-        let moved = |index: i32| {
-            usize::try_from(index)
-                .ok()
-                .and_then(|index| own.sequences.get(index))
-                .and_then(|sequence| contigs.iter().position(|name| *name == sequence.name))
-                .map_or(-1, |at| at as i32)
-        };
-        for record in &mut records {
-            record.reference_index = moved(record.reference_index);
-            record.mate_reference_index = moved(record.mate_reference_index);
-        }
-        records
+    let own = unpaired
+        .as_ref()
+        .map_or(&[][..], |own| &own.header().sequences);
+    let joined: Vec<i32> = own
+        .iter()
+        .map(|own| contigs.iter().position(|name| *name == own.name))
+        .map(|at| at.map_or(-1, |at| at as i32))
+        .collect();
+    let moved = |index: i32| {
+        let index = usize::try_from(index).ok();
+        index
+            .and_then(|index| joined.get(index))
+            .map_or(-1, |at| *at)
+    };
+    let others = primary(&unpaired)?.map(|read| {
+        let mut read = read?;
+        read.reference_index = moved(read.reference_index);
+        read.mate_reference_index = moved(read.mate_reference_index);
+        Ok(read)
     });
-    let scored = score::score_reads(
-        paired.map(|(records, _)| records),
-        unpaired,
-        &contigs,
-        &database,
-        double_or(parser, "min-score-identity", 0.90),
-        double_or(parser, "identity-margin", 0.02),
-        flag(parser, "divide-by-genome-length"),
-        flag(parser, "not-normalized-by-kingdom"),
-    )
-    .map_err(|error| match error {
-        score::ScoreError::BadInput(message) => {
-            pathseq_task_failure(format!("Bad input: {message}"))
+    let scorer = RefCell::new(score::Scorer::new(pathseq_scoring(
+        parser, &contigs, &database,
+    )));
+    let scored = pathseq_scored(&scorer, primary(&paired)?, usize::MAX)
+        .chain(pathseq_scored(&scorer, others, 0));
+    let output = argument(parser, "output");
+    let scored = match &output {
+        Some(output) => Some(take_reads(
+            parser,
+            header.attributes.get("SO"),
+            scored,
+            output,
+        )?),
+        None => {
+            for read in scored {
+                read?;
+            }
+            None
         }
-        score::ScoreError::Other { message, .. } => pathseq_task_failure(message),
-    })?;
+    };
+    let (scores, metrics) = scorer.into_inner().finish();
     write(
         &argument(parser, "scores-output").expect("a required argument"),
-        &scored.scores,
+        &scores,
     )?;
     if let Some(path) = argument(parser, "score-metrics") {
         let headers = [
             crate::command_line::expanded(tool, parser),
             format!("Started on: {}", java_display_now()),
         ];
-        write(&path, &score::metrics_file(&scored.metrics, &headers))?;
+        write(&path, &score::metrics_file(&metrics, &headers))?;
     }
     // Not `writeReads`: the reducers are each input's own added up, this overload of the sink writes
     // both indices whatever the arguments say, and with no header merger there is no `GO` to add.
-    if let Some(output) = argument(parser, "output") {
+    if let (Some(output), Some(scored)) = (output, scored) {
         let mut reducers = 0;
         for input in ["paired-input", "unpaired-input"] {
             if let Some(path) = argument(parser, input) {
@@ -2718,7 +2731,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
                 }
             }
         }
-        write_pathseq_bam(parser, &header, &scored.reads, &output, reducers)?;
+        write_pathseq_sorted(parser, &header, scored, &output, reducers)?;
     }
     Ok(None)
 }
@@ -2737,13 +2750,24 @@ fn pathseq_reducers(parser: &Parser, path: &str) -> usize {
 fn write_pathseq_bam(
     parser: &Parser,
     header: &SamHeader,
-    reads: &[BamRecord],
+    reads: impl Iterator<Item = Result<BamRecord, Thrown>>,
     output: &str,
     reducers: usize,
 ) -> Result<(), Thrown> {
-    let sort_order = header.attributes.get("SO").map(str::to_string);
-    let sort_order = sort_order.as_deref();
-    let taken = take_reads(parser, sort_order, reads.iter().cloned().map(Ok), output)?;
+    let sort_order = header.attributes.get("SO");
+    let taken = take_reads(parser, sort_order, reads, output)?;
+    write_pathseq_sorted(parser, header, taken, output, reducers)
+}
+
+/// [`write_pathseq_bam`] past the sort.
+fn write_pathseq_sorted(
+    parser: &Parser,
+    header: &SamHeader,
+    taken: Taken,
+    output: &str,
+    reducers: usize,
+) -> Result<(), Thrown> {
+    let sort_order = header.attributes.get("SO");
     let parts = partition_reads(taken, reducers, None, output)?;
     write_spark_indexed(parser, header, sort_order, parts, output, (true, true))
 }
@@ -2783,13 +2807,15 @@ fn pathseq_filter_arguments(
 
 /// `PSFilter.doFilter` and `PSFilterFileLogger.close`, which the try-with-resources runs before
 /// anything is written.
-fn pathseq_run_filter(
+fn pathseq_run_filter<P: Fn(usize) -> (u32, u32)>(
     parser: &Parser,
     tool: &str,
     records: Traversal<'_>,
     contigs: &[String],
     arguments: &gatk_tools::pathseq_filter::FilterArguments,
+    place: impl FnOnce(gatk_tools::pathseq_filter::Counts) -> P,
 ) -> Result<gatk_tools::pathseq_filter::Filtered, Thrown> {
+    use gatk_tools::bwa_aligner::{host_filter, image_contigs, Fastq, Index};
     use gatk_tools::pathseq_filter as filter;
     let kmer_file = argument(parser, "kmer-file");
     let load_kmers = kmer_file.as_ref().map(|path| {
@@ -2816,7 +2842,7 @@ fn pathseq_run_filter(
     let min_identity = arguments.min_identity;
     let seed_length = number_or(parser, "filter-bwa-seed-length", 19);
     let host_filter = host_image.as_ref().map(|image| {
-        move |reads: Vec<BamRecord>| -> Result<Vec<BamRecord>, String> {
+        move |reads: Fastq| -> Result<Vec<bool>, String> {
             // `new PSBwaFilter`, which every partition makes whatever it holds.
             let bytes = std::fs::read(image)
                 .ok()
@@ -2825,11 +2851,10 @@ fn pathseq_run_filter(
                     format!("cannot read the image file '{image}': is empty or is not readable")
                 })?;
             if reads.is_empty() {
-                return Ok(reads);
+                return Ok(Vec::new());
             }
-            let threads = bwa_threads();
             // The lines name the image's contigs, which the header no longer holds.
-            let contigs = gatk_tools::bwa_aligner::image_contigs(&bytes)?;
+            let contigs = image_contigs(&bytes)?;
             let names = SamHeader {
                 sequences: contigs
                     .iter()
@@ -2837,26 +2862,38 @@ fn pathseq_run_filter(
                     .collect(),
                 ..SamHeader::default()
             };
-            gatk_tools::bwa_aligner::host_filter(
+            host_filter(
                 reads,
-                &bytes,
+                &Index::new(bytes),
                 &names,
                 seed_length,
                 |line| filter::host_alignment_keeps(line, min_identity),
-                threads,
+                bwa_threads(),
             )
         }
     });
-    let host_filter = host_filter
-        .as_ref()
-        .map(|run| run as &filter::HostFilter<'_>);
+    let host_filter: Option<filter::HostFilter<'_>> = match &host_filter {
+        Some(run) => Some((
+            Fastq::create(false).map_err(|error| pathseq_task_failure(error.to_string()))?,
+            run,
+        )),
+        None => None,
+    };
     // A refusal of the traversal, wherever it is, comes before the filter's own.
     let mut records = traversed(records)?;
     let mut refused = None;
     let reads = records
         .by_ref()
         .map_while(|record| record.map_err(|error| refused = Some(error)).ok());
-    let filtered = filter::do_filter(reads, contigs, arguments, load_kmers, host_filter);
+    let filtered = filter::do_filter(
+        reads,
+        contigs,
+        arguments,
+        load_kmers,
+        host_filter,
+        &tmp_dir(parser),
+        place,
+    );
     if let Some(error) = refused.or_else(|| match &filtered {
         Ok(_) => None,
         Err(_) => records.find_map(Result::err),
@@ -2877,8 +2914,9 @@ fn pathseq_run_filter(
 
 /// `PathSeqPipelineSpark.runTool`: the filter, the microbe alignment and the scores in one run.
 pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
+    use gatk_tools::bwa_aligner::{align_for_pathseq, Index};
     use gatk_tools::pathseq_filter::spark_repartition;
-    use gatk_tools::pathseq_score as score;
+    use gatk_tools::pathseq_score::{self as score, Scorer};
     let tool = "PathSeqPipelineSpark";
     let SparkStart {
         source,
@@ -2894,25 +2932,30 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let filter_arguments = pathseq_filter_arguments(parser)?;
     let filter_reads = read_filter(parser, &filters, &header)?;
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
+    // `repartition`, which moves pairs as a whole.
+    let per_partition = number_or(parser, "pipeline-reads-per-partition", 5000) as usize;
+    let partitions = |reads: usize| 1 + reads / per_partition;
     let filtered = pathseq_run_filter(
         parser,
         tool,
         (&source, &intervals, &filter_reads),
         &contigs,
         &filter_arguments,
+        |counts| {
+            let paired = partitions(counts.paired);
+            let pairs = spark_repartition(paired);
+            let others = spark_repartition(partitions(counts.unpaired));
+            move |read| {
+                let batch = match read.checked_sub(counts.paired) {
+                    None => pairs(read / 2),
+                    Some(read) => paired + others(read),
+                };
+                (batch as u32, read as u32)
+            }
+        },
     )?;
-    let total = filtered.paired.len() + filtered.unpaired.len();
-
-    // `repartition`, which moves pairs as a whole.
-    let per_partition = number_or(parser, "pipeline-reads-per-partition", 5000) as usize;
-    let paired_partitions = 1 + filtered.paired.len() / per_partition;
-    let unpaired_partitions = 1 + filtered.unpaired.len() / per_partition;
-    let pairs: Vec<Vec<BamRecord>> = filtered.paired.chunks(2).map(<[_]>::to_vec).collect();
-    let paired_batches: Vec<Vec<BamRecord>> = spark_repartition(pairs, paired_partitions)
-        .into_iter()
-        .map(|pairs| pairs.into_iter().flatten().collect())
-        .collect();
-    let unpaired_batches = spark_repartition(filtered.unpaired, unpaired_partitions);
+    let counts = filtered.counts;
+    let paired_partitions = partitions(counts.paired);
 
     let mut microbe = header.clone();
     microbe.sequences = pathseq_microbe_dictionary(parser)?;
@@ -2927,63 +2970,73 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     }
 
     let image = argument(parser, "microbe-bwa-image").expect("a required argument");
-    let bytes = bwa_image(&image)?;
+    let index = Rc::new(Index::new(bwa_image(&image)?));
     let options = pathseq_bwa_options(parser);
     let threads = bwa_threads();
-    let align = |batches: Vec<Vec<BamRecord>>, paired: bool| -> Result<Vec<BamRecord>, Thrown> {
-        let mut aligned = Vec::new();
-        for batch in &batches {
-            aligned.extend(
-                gatk_tools::bwa_aligner::align_for_pathseq(
-                    batch, paired, &bytes, &microbe, &options, threads,
-                )
-                .map_err(pathseq_task_failure)?,
-            );
-        }
-        Ok(aligned)
+    let mut used = UsedSequences::default();
+    let align = |batch: &[BamRecord], paired: bool| -> Result<Vec<BamRecord>, Thrown> {
+        let reads = || Ok(batch.iter().cloned().map(Ok));
+        let index = || Ok(index.clone());
+        align_for_pathseq(reads, paired, index, &microbe, &options, threads)
+            .and_then(Iterator::collect)
+            .map_err(pathseq_align_failure)
     };
-    let aligned_paired = align(paired_batches, true)?;
-    let aligned_unpaired = align(unpaired_batches, false)?;
-
-    let scored = score::score_reads(
-        Some(aligned_paired),
-        Some(aligned_unpaired),
-        &names,
-        &database,
-        double_or(parser, "min-score-identity", 0.90),
-        double_or(parser, "identity-margin", 0.02),
-        flag(parser, "divide-by-genome-length"),
-        flag(parser, "not-normalized-by-kingdom"),
-    )
-    .map_err(|error| match error {
-        score::ScoreError::BadInput(message) => {
-            pathseq_task_failure(format!("Bad input: {message}"))
+    let mut filtered = filtered.reads.peekable();
+    let mut batch = Vec::new().into_iter();
+    let aligned = std::iter::from_fn(|| loop {
+        if let Some(read) = batch.next() {
+            return Some(Ok(read));
         }
-        score::ScoreError::Other { message, .. } => pathseq_task_failure(message),
-    })?;
+        let number = filtered.peek()?.as_ref().map_or(0, |read| read.place.0);
+        let in_batch = |next: &std::io::Result<Placed>| {
+            next.as_ref().map_or(true, |next| next.place.0 == number)
+        };
+        let reads = std::iter::from_fn(|| filtered.next_if(in_batch));
+        let reads: Result<Vec<_>, _> = reads
+            .map(|read| pathseq_spooled(read).map(SortedRead::into_record))
+            .collect();
+        match reads.and_then(|reads| align(&reads, (number as usize) < paired_partitions)) {
+            Ok(aligned) => batch = aligned.into_iter(),
+            Err(thrown) => return Some(Err(thrown)),
+        }
+    });
+    let scorer = RefCell::new(Scorer::new(pathseq_scoring(parser, &names, &database)));
+    let scored = pathseq_scored(&scorer, aligned, counts.paired);
+    // The header names what they landed on, so they wait for it.
+    let scored = scored.inspect(|read| {
+        if let Ok(read) = read {
+            used.see(read);
+        }
+    });
+    let scored = take_reads(parser, None, scored, tool)?;
+    let (scores, metrics) = scorer.into_inner().finish();
     write(
         &argument(parser, "scores-output").expect("a required argument"),
-        &scored.scores,
+        &scores,
     )?;
-    let mut reads = scored.reads;
-    pathseq_used_sequences(
+    let moved = used.keep(
         &mut microbe,
-        &mut reads,
-        paired_partitions + unpaired_partitions,
+        paired_partitions + partitions(counts.unpaired),
     );
     if let Some(path) = argument(parser, "score-metrics") {
         let headers = [
             crate::command_line::expanded(tool, parser),
             format!("Started on: {}", java_display_now()),
         ];
-        write(&path, &score::metrics_file(&scored.metrics, &headers))?;
+        write(&path, &score::metrics_file(&metrics, &headers))?;
     }
     if let Some(output) = argument(parser, "output") {
         let per_output = number_or(parser, "readsPerPartitionOutput", 1000000) as usize;
+        let total = counts.paired + counts.unpaired;
         let reducers = (total / per_output).max(1);
         // The header went through a broadcast, and Kryo gives it a group order.
         let (microbe, _) = disq_header(&microbe);
-        write_pathseq_bam(parser, &microbe, &reads, &output, reducers)?;
+        let scored = taken_records(scored, tool)?.map(|read| {
+            let mut read = read?;
+            moved(&mut read);
+            Ok(read)
+        });
+        write_pathseq_bam(parser, &microbe, scored, &output, reducers)?;
     }
     Ok(None)
 }
@@ -3034,21 +3087,32 @@ pub fn pathseq_filter_spark(parser: &Parser) -> Outcome {
         (&source, &intervals, &filter_reads),
         &contigs,
         &arguments,
+        |_| |read| (0, read as u32),
     )?;
 
     let mut cleared = header.clone();
     cleared.sequences.clear();
-    if !filtered.paired.is_empty() {
+    let counts = filtered.counts;
+    let mut reads = filtered.reads.map(pathseq_spooled);
+    if counts.paired > 0 {
         cleared.set_sort_order("queryname");
         let output = argument(parser, "paired-output").ok_or_else(null_spark_tool_output)?;
-        write_spark_reads(parser, &cleared, &filtered.paired, &output, true, None)?;
+        let paired = reads.by_ref().take(counts.paired);
+        write_spark_sorted(parser, &cleared, paired, &output, None)?;
     }
-    if !filtered.unpaired.is_empty() {
+    if counts.unpaired > 0 {
         cleared.set_sort_order("unsorted");
         let output = argument(parser, "unpaired-output").ok_or_else(null_spark_tool_output)?;
-        write_spark_reads(parser, &cleared, &filtered.unpaired, &output, true, None)?;
+        write_spark_sorted(parser, &cleared, reads, &output, None)?;
     }
     Ok(None)
+}
+
+/// A read back from the ones that waited on disk.
+fn pathseq_spooled(placed: std::io::Result<Placed>) -> Result<SortedRead, Thrown> {
+    let lost = |error: String| Thrown::non_user(PORT_FAILURE, error);
+    let read = placed.map_err(|error| lost(error.to_string()))?.read;
+    read.ok_or_else(|| lost("a place with no read".to_string()))
 }
 
 /// A refusal inside a task, which Spark's exception carries by message.
@@ -3406,19 +3470,13 @@ pub fn print_reads_spark(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     let filter = read_filter(parser, &filters, &header)?;
-    if streams_spark_output(parser, &output) {
-        let traversal: Traversal = (&source, &intervals, &filter);
-        if looks_at_no_more(&filters) {
-            write_spark_untouched(parser, &header, traversal, &output)?;
-        } else {
-            write_spark_streamed(parser, &header, traversed(traversal)?, &output)?;
-        }
-        return Ok(None);
-    }
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let traversal: Traversal = (&source, &intervals, &filter);
     // `writeReads(ctx, output, reads, header, false)`: PrintReadsSpark asks for no sort.
-    write_spark_reads(parser, &header, &records, &output, false, None)?;
+    if looks_at_no_more(&filters) {
+        write_spark_untouched(parser, &header, traversal, &output)?;
+    } else {
+        write_spark_streamed(parser, &header, traversed(traversal)?, &output)?;
+    }
     Ok(None)
 }
 
@@ -3570,6 +3628,14 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
+/// Why `PSBwaAligner.apply` failed, inside its task.
+fn pathseq_align_failure(error: gatk_tools::bwa_aligner::AlignError<Thrown>) -> Thrown {
+    match error {
+        gatk_tools::bwa_aligner::AlignError::Read(thrown) => thrown,
+        gatk_tools::bwa_aligner::AlignError::Aligner(message) => pathseq_task_failure(message),
+    }
+}
+
 /// `PSBwaAligner`'s setters, as `bwa mem` spells them.
 fn pathseq_bwa_options(parser: &Parser) -> Vec<String> {
     let hits = number_or(parser, "max-alternate-hits", 5000);
@@ -3595,55 +3661,106 @@ fn bwa_image(image: &str) -> Result<Vec<u8>, Thrown> {
         })
 }
 
-/// `PSBwaUtils.removeUnmappedHeaderSequences`: the contigs some read landed on, in the order
-/// `distinct` over `partitions` partitions collects them, and the reads' indices moved to the
-/// shorter dictionary.
-fn pathseq_used_sequences(header: &mut SamHeader, reads: &mut [BamRecord], partitions: usize) {
-    let hash = |name: &String| gatk_engine::java_hash::string_hash_code(name);
-    let mut buckets: Vec<Vec<(String, ())>> = vec![Vec::new(); partitions];
-    for read in reads.iter() {
-        if gatk_engine::read::is_unmapped(read) {
-            continue;
+/// `PSBwaUtils.removeUnmappedHeaderSequences`: the contigs some read landed on, in the order they
+/// were first met.
+#[derive(Default)]
+struct UsedSequences {
+    seen: std::collections::HashSet<i32>,
+    met: Vec<i32>,
+}
+
+impl UsedSequences {
+    fn see(&mut self, read: &BamRecord) {
+        if !gatk_engine::read::is_unmapped(read) && self.seen.insert(read.reference_index) {
+            self.met.push(read.reference_index);
         }
-        let Some(sequence) = usize::try_from(read.reference_index)
-            .ok()
-            .and_then(|index| header.sequences.get(index))
-        else {
-            continue;
+    }
+
+    /// Leaves `header` those contigs, in the order `distinct` over `partitions` partitions collects
+    /// them, and moves a read to the shorter dictionary.
+    fn keep(self, header: &mut SamHeader, partitions: usize) -> impl Fn(&mut BamRecord) {
+        let hash = |name: &String| gatk_engine::java_hash::string_hash_code(name);
+        let mut buckets: Vec<Vec<(String, usize)>> = vec![Vec::new(); partitions];
+        for met in self.met {
+            let at = usize::try_from(met).unwrap_or(usize::MAX);
+            if let Some(sequence) = header.sequences.get(at) {
+                let bucket = hash(&sequence.name).rem_euclid(partitions as i32) as usize;
+                buckets[bucket].push((sequence.name.clone(), at));
+            }
+        }
+        let kept: Vec<usize> = buckets
+            .into_iter()
+            .flat_map(|names| gatk_tools::sv_discovery::append_only_group(names, hash))
+            .map(|(_, at)| at[0])
+            .collect();
+        let mut moved = vec![-1; header.sequences.len()];
+        for (to, from) in kept.iter().enumerate() {
+            moved[*from] = to as i32;
+        }
+        header.sequences = kept
+            .into_iter()
+            .map(|at| header.sequences[at].clone())
+            .collect();
+        let moved = move |index: i32| {
+            let index = usize::try_from(index).ok();
+            index
+                .and_then(|index| moved.get(index))
+                .map_or(-1, |to| *to)
         };
-        let bucket = hash(&sequence.name).rem_euclid(partitions as i32) as usize;
-        buckets[bucket].push((sequence.name.clone(), ()));
+        move |read| {
+            read.reference_index = moved(read.reference_index);
+            read.mate_reference_index = moved(read.mate_reference_index);
+        }
     }
-    let reduced: Vec<String> = buckets
-        .into_iter()
-        .flat_map(|names| {
-            gatk_tools::sv_discovery::append_only_group(names, hash)
-                .into_iter()
-                .map(|(name, _)| name)
-        })
-        .collect();
-    let used: Vec<_> = reduced
-        .into_iter()
-        .filter_map(|name| {
-            header
-                .sequences
-                .iter()
-                .find(|sequence| sequence.name == name)
-                .cloned()
-        })
-        .collect();
-    let moved = |index: i32, from: &[htsjdk_bam::header::SequenceRecord]| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|index| from.get(index))
-            .and_then(|sequence| used.iter().position(|kept| kept.name == sequence.name))
-            .map_or(-1, |at| at as i32)
-    };
-    for read in reads.iter_mut() {
-        read.reference_index = moved(read.reference_index, &header.sequences);
-        read.mate_reference_index = moved(read.mate_reference_index, &header.sequences);
+}
+
+/// `PathSeq`'s reads by the template, the first `paired` of them two at a time, each scored on its
+/// way.
+fn pathseq_scored<'a, 'b, R: Iterator<Item = Result<BamRecord, Thrown>>>(
+    scorer: &'a RefCell<gatk_tools::pathseq_score::Scorer<'b>>,
+    mut reads: R,
+    mut paired: usize,
+) -> impl Iterator<Item = Result<BamRecord, Thrown>> + use<'a, 'b, R> {
+    use gatk_tools::pathseq_score::ScoreError;
+    let mut scored = Vec::new().into_iter();
+    std::iter::from_fn(move || loop {
+        if let Some(read) = scored.next() {
+            return Some(Ok(read));
+        }
+        let of_two = paired > 0;
+        paired = paired.saturating_sub(2);
+        let template = reads.by_ref().take(1 + usize::from(of_two)).collect();
+        let mut template: Vec<BamRecord> = match template {
+            Ok(template) => template,
+            Err(thrown) => return Some(Err(thrown)),
+        };
+        if template.is_empty() {
+            return None;
+        }
+        if let Err(error) = scorer.borrow_mut().score(&mut template, of_two) {
+            return Some(Err(pathseq_task_failure(match error {
+                ScoreError::BadInput(message) => format!("Bad input: {message}"),
+                ScoreError::Other { message, .. } => message,
+            })));
+        }
+        scored = template.into_iter();
+    })
+}
+
+/// What `PathSeqScoreSpark`'s arguments tell the scorer.
+fn pathseq_scoring<'a>(
+    parser: &Parser,
+    contigs: &'a [String],
+    database: &'a gatk_tools::pathseq_score::TaxonomyDatabase,
+) -> gatk_tools::pathseq_score::Scoring<'a> {
+    gatk_tools::pathseq_score::Scoring {
+        contigs,
+        database,
+        min_identity: double_or(parser, "min-score-identity", 0.90),
+        identity_margin: double_or(parser, "identity-margin", 0.02),
+        divide_by_genome_length: flag(parser, "divide-by-genome-length"),
+        not_normalized_by_kingdom: flag(parser, "not-normalized-by-kingdom"),
     }
-    header.sequences = used;
 }
 
 /// `ParallelCopyGCSDirectoryIntoHDFSSpark.runTool`: what a machine with neither service can see.
@@ -3669,6 +3786,7 @@ pub fn parallel_copy_gcs_directory_into_hdfs_spark(parser: &Parser) -> Outcome {
 /// `PathSeqBwaSpark.runTool`: each input aligned on its own and written with only the contigs its
 /// reads landed on.
 pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
+    use gatk_tools::bwa_aligner::{align_for_pathseq, Index};
     let tool = "PathSeqBwaSpark";
     spark_startup_without_reads(parser, tool)?;
     if !arguments(parser, "input").is_empty() {
@@ -3686,7 +3804,7 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
     }
     let image = argument(parser, "microbe-bwa-image").expect("a required argument");
     let options = pathseq_bwa_options(parser);
-    let threads = bwa_threads();
+    let mut index: Option<Rc<Index>> = None;
     let mut loaded = false;
     for (input, output, paired) in [
         ("paired-input", "paired-output", true),
@@ -3713,22 +3831,34 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
                 "Paired input BAM must be sorted by queryname".to_string(),
             ));
         }
-        let reads = gatk_tools::read_walker::traverse(&source, &[], &|_| true)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        let bytes = bwa_image(&image)?;
-        if paired && reads.len() % 2 != 0 {
-            return Err(pathseq_task_failure(
-                "Bad input: Expected paired reads but there are an odd number".to_string(),
-            ));
-        }
-        let mut aligned = gatk_tools::bwa_aligner::align_for_pathseq(
-            &reads, paired, &bytes, &header, &options, threads,
-        )
-        .map_err(pathseq_task_failure)?;
-        pathseq_used_sequences(&mut header, &mut aligned, 1);
+        let index = || {
+            if index.is_none() {
+                index = Some(Rc::new(Index::new(bwa_image(&image)?)));
+            }
+            Ok(index.clone().expect("just made"))
+        };
+        let reads = || traversed((&source, &[], &|_| true));
+        let whole = header.clone();
+        let threads = bwa_threads();
+        let aligned = align_for_pathseq(reads, paired, index, &whole, &options, threads)
+            .map_err(pathseq_align_failure)?;
+        // The header names what they landed on, so they wait for it.
+        let mut used = UsedSequences::default();
+        let aligned = aligned.map(|read| {
+            let read = read.map_err(pathseq_align_failure)?;
+            used.see(&read);
+            Ok(read)
+        });
+        let aligned = take_reads(parser, None, aligned, &path)?;
+        let moved = used.keep(&mut header, 1);
         let output = argument(parser, output).ok_or_else(null_pathseq_output)?;
         let reducers = pathseq_reducers(parser, &path);
-        write_pathseq_bam(parser, &header, &aligned, &output, reducers)?;
+        let aligned = taken_records(aligned, &path)?.map(|read| {
+            let mut read = read?;
+            moved(&mut read);
+            Ok(read)
+        });
+        write_pathseq_bam(parser, &header, aligned, &output, reducers)?;
     }
     if !loaded {
         return Err(bad_input(
@@ -4070,10 +4200,10 @@ impl QualityRange {
 /// `RevertSamSpark.sanitize` past its sort: each run of one name in a partition judged alone, and
 /// the reads of the `illumina` read groups brought down to Phred.
 fn sanitized(
-    parts: impl Iterator<Item = Part<'static>>,
+    parts: impl Iterator<Item = Part>,
     keep_first: bool,
     illumina: std::collections::HashSet<String>,
-) -> impl Iterator<Item = Part<'static>> {
+) -> impl Iterator<Item = Part> {
     let mut parts = parts.peekable();
     let mut admitted = Vec::new().into_iter();
     let mut opened = None;
@@ -4146,7 +4276,7 @@ fn admit(mut run: Vec<SortedRead>, keep_first: bool) -> Vec<SortedRead> {
 fn lowered(
     read: SortedRead,
     illumina: &std::collections::HashSet<String>,
-) -> Result<Written<'static>, Thrown> {
+) -> Result<Written, Thrown> {
     if illumina.is_empty() {
         return Ok(Written::Sorted(read));
     }
@@ -4163,51 +4293,6 @@ fn lowered(
         }
     }
     Ok(record.into())
-}
-
-/// A read, or a partition's opening, on its way to one of the files `RevertSamSpark` writes.
-struct Shelved {
-    file: u32,
-    partition: u32,
-    read: Option<Written<'static>>,
-}
-
-impl gatk_tools::external_sort::Spill for Shelved {
-    fn footprint(&self) -> usize {
-        match &self.read {
-            Some(Written::Sorted(read)) => read.footprint(),
-            // A read held as it was given is held where nothing is to be spilled.
-            _ => 0,
-        }
-    }
-
-    fn spill(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
-        out.extend_from_slice(&self.file.to_le_bytes());
-        out.extend_from_slice(&self.partition.to_le_bytes());
-        out.push(u8::from(self.read.is_some()));
-        match &self.read {
-            Some(Written::Sorted(read)) => read.spill(out),
-            _ => Ok(()),
-        }
-    }
-
-    fn unspill(input: &mut impl std::io::BufRead) -> std::io::Result<Option<Self>> {
-        if input.fill_buf()?.is_empty() {
-            return Ok(None);
-        }
-        let mut fixed = [0; 9];
-        input.read_exact(&mut fixed)?;
-        let int = |at: usize| u32::from_le_bytes(std::array::from_fn(|byte| fixed[at + byte]));
-        let read = match fixed[8] {
-            0 => None,
-            _ => SortedRead::unspill(input)?.map(Written::Sorted),
-        };
-        Ok(Some(Shelved {
-            file: int(0),
-            partition: int(4),
-            read,
-        }))
-    }
 }
 
 /// `RevertSamSpark.runTool`.
@@ -4335,7 +4420,7 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     let alone = match files.as_slice() {
         [(None, file)]
             if (file.ends_with(".bam") || file.ends_with(".sam"))
-                && streams_spark_output(parser, file) =>
+                && streams_spark_output(parser) =>
         {
             Some(file)
         }
@@ -4349,10 +4434,9 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     // `--attributes-to-clear RG`, or a read that never had one, fails the first task.
     let looks_up_group =
         (sanitize && !driver.read_groups.is_empty()) || flag(parser, "output-by-readgroup");
-    let bams =
-        flag(parser, "sharded-output") || files.iter().all(|(_, file)| file.ends_with(".bam"));
-    // Reverted in their bytes where they can be, which a SAM would only decode again.
-    let in_bytes = bams
+    // Reverted in their bytes where they can be, which a SAM written as it is read would only
+    // decode again.
+    let in_bytes = !alone.is_some_and(|file| file.ends_with(".sam"))
         && !keep_alignment
         && !illegal
         && looks_at_no_more(&filters)
@@ -4382,7 +4466,7 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         let records = records.map_err(traversal)?;
         Box::new(records.map(|record| record.map(AsRead::from).map_err(traversal)))
     };
-    let revert = |read: AsRead| -> Result<Written<'static>, Thrown> {
+    let revert = |read: AsRead| -> Result<Written, Thrown> {
         Ok(match read.into_parts() {
             Ok(bytes) => Written::Sorted(SortedRead::encoding(bytes)),
             Err(record) => Written::from(revert(*record)?),
@@ -4395,24 +4479,16 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     }
 
     // Otherwise no file is begun before every read is reverted: they wait in `--tmp-dir`, by name
-    // for `--sanitize`, by file for more than one. A SAM or a CRAM takes its reads as they were
-    // given, from memory.
-    let budget = if bams { SORT_BUDGET } else { usize::MAX };
-    let mut shelves = gatk_tools::external_sort::ExternalSorter::new(
-        |a: &Shelved, b: &Shelved| a.file.cmp(&b.file),
-        budget,
-        tmp_dir(parser),
-    );
+    // for `--sanitize`, by file for more than one.
+    let mut shelves = Placed::sorter(tmp_dir(parser));
     let output = argument(parser, "output").unwrap_or_default();
-    let mut shelve = |(partition, read): (usize, Option<Written<'static>>)| {
-        let partition = partition as u32;
-        let shelved = |(file, read)| Shelved {
-            file: file as u32,
-            partition,
+    let mut shelve = |(partition, read): (usize, Option<Written>)| {
+        let shelved = |file: usize, read| Placed {
+            place: (file as u32, partition as u32),
             read,
         };
         let Some(read) = read else {
-            return (0..files.len()).try_for_each(|file| shelves.push(shelved((file, None))));
+            return (0..files.len()).try_for_each(|file| shelves.push(shelved(file, None)));
         };
         let file = match files.as_slice() {
             [(None, _)] => Some(0),
@@ -4420,13 +4496,8 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
                 read.look(|group, _, _| files.iter().position(|(id, _)| id.as_deref() == group))
             }
         };
-        let read = if bams {
-            Written::Sorted(read.into())
-        } else {
-            read
-        };
         match file {
-            Some(file) => shelves.push(shelved((file, Some(read)))),
+            Some(file) => shelves.push(shelved(file, Some(read.into()))),
             None => Ok(()),
         }
     };
@@ -4525,7 +4596,7 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         } else {
             recommended_reducers(parser)
         };
-        let taken = Taken::Sorting(by_name, compare);
+        let taken = Taken::Sorting(by_name, Some(compare));
         let parts = partition_reads(taken, partitions, None, &output)?;
         let mut parts = sanitized(parts, keep_first, illumina);
         if let Some(file) = alone {
@@ -4543,10 +4614,13 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     for (index, (group, file)) in files.iter().enumerate() {
         // The files come in their order, so what is left of the ones before is dropped here.
         let parts = std::iter::from_fn(|| {
-            let own = |shelved: &Shelved| shelved.file as usize == index;
+            let own = |shelved: &Placed| shelved.place.0 as usize == index;
             shelved.next_if(|next| next.as_ref().map_or(true, own))
         })
-        .map(|shelved| shelved.map(|shelved| (shelved.partition as usize, shelved.read)));
+        .map(|shelved| {
+            let shelved = shelved?;
+            Ok((shelved.place.1 as usize, shelved.read.map(Written::Sorted)))
+        });
         let Some(id) = group else {
             write_reverted(parser, &out_header(), &sort_order, parts, file)?;
             continue;
@@ -4601,7 +4675,7 @@ fn write_reverted_streamed<T>(
     header: &SamHeader,
     sort_order: &str,
     mut records: impl Iterator<Item = Result<T, Thrown>>,
-    revert: impl Fn(T) -> Part<'static>,
+    revert: impl Fn(T) -> Part,
     output: &str,
 ) -> Result<(), Thrown> {
     // The directory the writer needs, which the reference makes only once every read is reverted:
@@ -4646,7 +4720,7 @@ fn write_reverted(
     parser: &Parser,
     header: &SamHeader,
     sort_order: &str,
-    parts: impl Iterator<Item = Part<'static>>,
+    parts: impl Iterator<Item = Part>,
     output: &str,
 ) -> Result<(), Thrown> {
     refuse_spark_cram_3_0(parser, output)?;
@@ -4692,13 +4766,7 @@ pub fn extract_original_alignment_records_by_name_spark(parser: &Parser) -> Outc
     let invert = flag(parser, "invert-match");
     // The name test is the traversal's filter, so only the kept reads are ever held.
     let by_name: Filter = Box::new(|record| names.contains(&record.read_name) != invert);
-    if streams_spark_output(parser, &output) {
-        write_spark_untouched(parser, &header, (&source, &intervals, &by_name), &output)?;
-        return Ok(None);
-    }
-    let kept = gatk_tools::read_walker::traverse(&source, &intervals, &by_name)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    write_spark_reads(parser, &header, &kept, &output, false, None)?;
+    write_spark_untouched(parser, &header, (&source, &intervals, &by_name), &output)?;
     Ok(None)
 }
 
@@ -5860,14 +5928,12 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     // What is to be removed is not known yet, and [`streams_spark_output`] is what may be written
     // before the last read is marked.
     let removing = remove_all || remove_sequencing;
-    if matches!(order, MarkedOrder::InPlace(_))
-        && (removing || !streams_spark_output(parser, &output))
-    {
+    if matches!(order, MarkedOrder::InPlace(_)) && (removing || !streams_spark_output(parser)) {
         order = MarkedOrder::Any;
     }
 
     // The second pass: each read marked, counted for the metrics, and kept unless removed.
-    let metrics = std::cell::RefCell::new(md::Metrics::default());
+    let metrics = RefCell::new(md::Metrics::default());
     let duplicate_type = htsjdk_bam::tag::Tag::new(&md::DUPLICATE_TYPE);
     let to_mark = |at: usize| -> Result<Reads<'_, AsRead>, Thrown> {
         if translating || !looks_at_no_more(&filters) {
@@ -6037,7 +6103,7 @@ enum MarkedOrder {
 /// takes them as they are asked for.
 fn sort_marked<'a>(
     parser: &Parser,
-    marked: impl Iterator<Item = Result<impl Into<Written<'static>>, Thrown>> + 'a,
+    marked: impl Iterator<Item = Result<impl Into<Written>, Thrown>> + 'a,
     order: MarkedOrder,
     output: &str,
 ) -> Result<Taken<'a>, Thrown> {
@@ -6056,10 +6122,7 @@ fn sort_marked<'a>(
         MarkedOrder::ByNameFirst => {}
     }
     let by_name = take_reads(parser, Some("queryname"), marked, output)?;
-    let by_name = partition_reads(by_name, 1, None, output)?.filter_map(|part| match part {
-        Ok((_, record)) => record.map(|record| Ok(record.into_record())),
-        Err(error) => Some(Err(error)),
-    });
+    let by_name = taken_records(by_name, output)?;
     take_reads(parser, Some("coordinate"), by_name, output)
 }
 
@@ -6241,7 +6304,7 @@ pub(super) fn reads_pipeline_reads(
         |apply| {
             let recalibrated = traversed((&marked, &[], &|_| true))?.map(|record| {
                 let record = apply(&record?).map_err(apply_bqsr_thrown)?;
-                Ok((0, Some(Written::Given(std::borrow::Cow::Owned(record)))))
+                Ok((0, Some(record.into())))
             });
             scratch_reads(parser, &reads_header, recalibrated)
         },
@@ -6257,10 +6320,10 @@ pub(super) fn reads_pipeline_reads(
 
 /// Reads in coordinate order as a source of their own, over a file of `--tmp-dir` that is gone once
 /// the source is.
-fn scratch_reads<'a>(
+fn scratch_reads(
     parser: &Parser,
     header: &SamHeader,
-    parts: impl Iterator<Item = Part<'a>>,
+    parts: impl Iterator<Item = Part>,
 ) -> Result<ReadsDataSource, Thrown> {
     let lost = |error: String| Thrown::non_user(PORT_FAILURE, error);
     let directory =
@@ -6275,61 +6338,32 @@ fn scratch_reads<'a>(
         .map_err(|error| lost(format!("{error:?}")))
 }
 
-/// `GATKSparkTool.writeReads` through `ReadsSparkSink` and Disq, as described above.
-///
-/// With `sort_to_header`, a coordinate-sorted header is sorted to first (`sortSamRecordsToMatchHeader`), over
-/// `getRecommendedNumReducers()` partitions, and Disq writes ONE STREAM PER PARTITION: a part file
-/// each for `--sharded-output`, and for a single file each partition's records compressed on
-/// their own between the header and the terminator, the `.sbi` merged part by part.
-fn write_spark_reads(
-    parser: &Parser,
-    header: &SamHeader,
-    records: &[BamRecord],
-    output: &str,
-    sort_to_header: bool,
-    sketch: Option<Sketch>,
-) -> Result<(), Thrown> {
-    if sort_to_header {
-        return write_spark_sorted(
-            parser,
-            header,
-            records.iter().cloned().map(Ok),
-            output,
-            sketch,
-        );
-    }
-    refuse_spark_cram_3_0(parser, output)?;
-    let (header, sort_order) = disq_header(header);
-    write_spark_partitions(
-        parser,
-        &header,
-        sort_order.as_deref(),
-        parts_of([records]),
-        output,
-    )
-}
-
 /// Whether an unsorted write to `output` can take its reads as they come. A sharded output writes
-/// its parts as it goes and a CRAM refuses its version only once every read is read, so a refusal
-/// partway would leave a part behind, or come before the version's; both keep the list.
-fn streams_spark_output(parser: &Parser, output: &str) -> bool {
-    !flag(parser, "sharded-output") && !output.ends_with(".cram")
+/// its parts as it goes, so a refusal partway would leave a part behind: its reads are all taken
+/// first.
+fn streams_spark_output(parser: &Parser) -> bool {
+    !flag(parser, "sharded-output")
 }
 
-/// [`write_spark_reads`] unsorted, the reads taken as they come, for an output
-/// [`streams_spark_output`] accepts: one partition, as `parts_of` makes of the list.
+/// `GATKSparkTool.writeReads` through `ReadsSparkSink` and Disq, as described above, unsorted: one
+/// partition, the reads taken as they come where [`streams_spark_output`] lets them.
 ///
 /// A refusal leaves no output: the writer renames its scratch file only at the end.
 fn write_spark_streamed(
     parser: &Parser,
     header: &SamHeader,
-    records: impl Iterator<Item = Result<impl Into<Written<'static>>, Thrown>>,
+    records: impl Iterator<Item = Result<impl Into<Written>, Thrown>>,
     output: &str,
 ) -> Result<(), Thrown> {
     let (header, sort_order) = disq_header(header);
     written_as_read(records, |records| {
-        let reads = records.map(|record| Ok((0, Some(record?.into()))));
-        let parts = std::iter::once(Ok((0, None))).chain(reads);
+        let parts: Reads<_> = if streams_spark_output(parser) {
+            Box::new(records.map(|record| Ok((0, Some(record?.into())))))
+        } else {
+            partition_reads(take_reads(parser, None, records, output)?, 1, None, output)?
+        };
+        refuse_spark_cram_3_0(parser, output)?;
+        let parts = std::iter::once(Ok((0, None))).chain(parts);
         write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
     })
 }
@@ -6366,17 +6400,20 @@ fn written_as_read<T>(
     }
 }
 
-/// [`write_spark_reads`] sorting to the header, the reads taken as they come: they are all taken,
+/// [`write_spark_streamed`] sorting to the header first (`sortSamRecordsToMatchHeader`), over
+/// `getRecommendedNumReducers()` partitions, of which Disq writes ONE STREAM EACH: a part file for
+/// `--sharded-output`, and for a single file each partition's records compressed on their own
+/// between the header and the terminator, the `.sbi` merged part by part. The reads are all taken,
 /// their refusals with them, before anything is written.
 fn write_spark_sorted(
     parser: &Parser,
     header: &SamHeader,
-    records: impl IntoIterator<Item = Result<impl Into<Written<'static>>, Thrown>>,
+    records: impl IntoIterator<Item = Result<impl Into<Written>, Thrown>>,
     output: &str,
     sketch: Option<Sketch>,
 ) -> Result<(), Thrown> {
     let compare = sort_comparator(header.attributes.get("SO"));
-    if compare.is_none() && streams_spark_output(parser, output) {
+    if compare.is_none() {
         return write_spark_streamed(parser, header, records.into_iter(), output);
     }
     let (header, sort_order) = disq_header(header);
@@ -6411,7 +6448,7 @@ fn write_spark_sorted(
     write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
 }
 
-/// [`write_spark_reads`] for the aligners, which call `ReadsSparkSink.writeReads` themselves, by the
+/// [`write_spark_sorted`] for the aligners, which call `ReadsSparkSink.writeReads` themselves, by the
 /// overload that writes the `.bai` and the `.sbi` whatever the command line asked for.
 fn write_aligned_reads(
     parser: &Parser,
@@ -6449,21 +6486,21 @@ fn disq_header(header: &SamHeader) -> (SamHeader, Option<String>) {
 
 /// A read of the output and the partition it is written in, partitions in order; `None` opens a
 /// partition that may hold nothing, which `--sharded-output` still writes a part for.
-type Part<'a> = Result<(usize, Option<Written<'a>>), Thrown>;
+type Part = Result<(usize, Option<Written>), Thrown>;
 
 /// A read to write: as the tool holds it, or encoded already, by a sort or in the input.
 #[derive(Clone)]
-enum Written<'a> {
-    Given(std::borrow::Cow<'a, BamRecord>),
+enum Written {
+    Given(Box<BamRecord>),
     Sorted(SortedRead),
 }
 
-impl Written<'_> {
+impl Written {
     /// `f` of the read group it names, its qualities, and how many bases it has.
     fn look<T>(&self, f: impl FnOnce(Option<&str>, &[u8], usize) -> T) -> T {
         let decoded;
         let record = match self {
-            Written::Given(record) => &**record,
+            Written::Given(record) => record,
             Written::Sorted(read) => {
                 if let Some(look) = read.encoded().and_then(lean_record::group_and_qualities) {
                     let (group, qualities, bases) = look;
@@ -6480,71 +6517,45 @@ impl Written<'_> {
 
     fn into_record(self) -> BamRecord {
         match self {
-            Written::Given(record) => record.into_owned(),
+            Written::Given(record) => *record,
             Written::Sorted(read) => read.into_record(),
         }
     }
 }
 
-impl From<BamRecord> for Written<'_> {
+impl From<BamRecord> for Written {
     fn from(record: BamRecord) -> Self {
-        Written::Given(std::borrow::Cow::Owned(record))
+        Written::Given(Box::new(record))
     }
 }
 
-impl From<AsRead> for Written<'_> {
+impl From<SortedRead> for Written {
+    fn from(read: SortedRead) -> Self {
+        Written::Sorted(read)
+    }
+}
+
+impl From<AsRead> for Written {
     fn from(read: AsRead) -> Self {
         Written::Sorted(read.into())
     }
 }
 
-impl From<Written<'_>> for SortedRead {
+impl From<Written> for SortedRead {
     fn from(read: Written) -> Self {
         match read {
-            Written::Given(record) => SortedRead::new(record.into_owned()),
+            Written::Given(record) => SortedRead::new(*record),
             Written::Sorted(read) => read,
         }
     }
 }
 
-/// Partitions already in memory, as [`write_spark_indexed`] takes them.
-fn parts_of<'a>(
-    partitions: impl IntoIterator<Item = &'a [BamRecord]>,
-) -> impl Iterator<Item = Part<'a>> {
-    partitions
-        .into_iter()
-        .enumerate()
-        .flat_map(|(index, partition)| {
-            std::iter::once(Ok((index, None))).chain(partition.iter().map(move |record| {
-                Ok((
-                    index,
-                    Some(Written::Given(std::borrow::Cow::Borrowed(record))),
-                ))
-            }))
-        })
-}
-
-/// The parts back in memory, for a caller that goes over the partitions itself.
-fn collect_partitions<'a>(
-    parts: impl Iterator<Item = Part<'a>>,
-) -> Result<Vec<Vec<BamRecord>>, Thrown> {
-    let mut partitions: Vec<Vec<BamRecord>> = Vec::new();
-    for part in parts {
-        let (index, record) = part?;
-        partitions.resize_with(partitions.len().max(index + 1), Vec::new);
-        if let Some(record) = record {
-            partitions[index].push(record.into_record());
-        }
-    }
-    Ok(partitions)
-}
-
-/// [`write_spark_reads`] past the sort: the header as Disq writes it, and one stream per partition.
-fn write_spark_partitions<'a>(
+/// [`write_spark_sorted`] past the sort: the header as Disq writes it, and one stream per partition.
+fn write_spark_partitions(
     parser: &Parser,
     header: &SamHeader,
     sort_order: Option<&str>,
-    parts: impl IntoIterator<Item = Part<'a>>,
+    parts: impl IntoIterator<Item = Part>,
     output: &str,
 ) -> Result<(), Thrown> {
     let indices = (
@@ -6562,11 +6573,11 @@ fn write_failure(what: &str, error: String) -> Thrown {
 ///
 /// The reads are written as they come, to a scratch file renamed over `output` once they all are,
 /// and both indices are built beside them.
-fn write_spark_indexed<'a>(
+fn write_spark_indexed(
     parser: &Parser,
     header: &SamHeader,
     sort_order: Option<&str>,
-    parts: impl IntoIterator<Item = Part<'a>>,
+    parts: impl IntoIterator<Item = Part>,
     output: &str,
     (write_bai, write_sbi): (bool, bool),
 ) -> Result<(), Thrown> {
@@ -6620,7 +6631,7 @@ fn write_spark_indexed<'a>(
     }
 
     if output.ends_with(".cram") {
-        return write_disq_cram(parser, header, &collect_partitions(parts)?, output);
+        return write_disq_cram(parser, header, parts, output);
     }
 
     if output.ends_with(".sam") {
@@ -6671,10 +6682,10 @@ fn write_spark_indexed<'a>(
 
 /// The BAM of [`write_spark_indexed`]: the `.bai` beside a coordinate-sorted one, if asked, and the
 /// `.sbi` of a granularity.
-fn write_bam_parts<'a>(
+fn write_bam_parts(
     header: &SamHeader,
     sort_order: Option<&str>,
-    parts: impl IntoIterator<Item = Part<'a>>,
+    parts: impl IntoIterator<Item = Part>,
     output: &str,
     (write_bai, splitting): (bool, Option<u64>),
     (level, deflater): (u32, htsjdk_bgzf::Deflater),
@@ -6817,9 +6828,10 @@ fn write_bam_parts<'a>(
 fn write_disq_cram(
     parser: &Parser,
     header: &SamHeader,
-    partitions: &[Vec<BamRecord>],
+    parts: impl Iterator<Item = Part>,
     output: &str,
 ) -> Result<(), Thrown> {
+    use htsjdk_cram::writer::CramWriter;
     // `ReadsSparkSource.checkCramReference`, which `ReadsSparkSink.writeReads` opens with.
     let reference = argument(parser, "reference")
         .ok_or_else(|| Thrown::user("A reference is required for CRAM input".to_string()))?;
@@ -6828,9 +6840,9 @@ fn write_disq_cram(
             "The specified fasta file ({reference}) does not exist."
         )));
     }
-    let parts =
+    let directory =
         argument(parser, "output-shard-tmp-dir").unwrap_or_else(|| format!("{output}.parts/"));
-    let header_id = format!("{parts}/header");
+    let header_id = format!("{directory}/header");
     let mut source = htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
     let refused = |error: htsjdk_cram::reader::CramError| {
         Thrown::non_user(error.java_exception(), error.message())
@@ -6839,31 +6851,35 @@ fn write_disq_cram(
     let options = super::reads_output::cram_options(1);
     // A writer given no records writes its header and the terminator; a partition's containers
     // are what a writer of the same header writes between the two.
-    let empty =
-        htsjdk_cram::writer::write_cram_with(header, &[], &header_id, &mut source, options, false)
-            .map_err(refused)?
-            .0;
+    let empty = CramWriter::with_options(header, &header_id, &mut source, options);
+    let empty = empty.finish().map_err(refused)?.0;
     // `CramIO.ZERO_F_EOF_MARKER`, the version 3 terminator every writer ends with.
     let eof = 38;
-    let header_length = empty.len() - eof;
-    let mut cram = empty[..header_length].to_vec();
-    for partition in partitions {
-        let part = htsjdk_cram::writer::write_cram_with(
-            header,
-            partition,
-            &header_id,
-            &mut source,
-            options,
-            false,
-        )
-        .map_err(refused)?
-        .0;
-        cram.extend_from_slice(&part[header_length..part.len() - eof]);
-    }
-    cram.extend_from_slice(&empty[header_length..]);
-    std::fs::write(output, cram).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })
+    let (start, terminator) = empty.split_at(empty.len() - eof);
+    let io = |error: std::io::Error| write_failure(output, error.to_string());
+    let mut parts = parts.peekable();
+    let written = gatk_tools::sam_output::write_file(std::path::Path::new(output), |out| {
+        out.write_all(start).map_err(io)?;
+        while let Some(Ok((partition, _))) = parts.peek() {
+            let partition = *partition;
+            let mut writer = CramWriter::with_options(header, &header_id, &mut source, options);
+            // The header, which is written.
+            writer.take_output();
+            let own = |part: &Part| part.as_ref().is_ok_and(|(next, _)| *next == partition);
+            while let Some(part) = parts.next_if(own) {
+                let Some(record) = part?.1 else { continue };
+                writer.write(record.into_record()).map_err(refused)?;
+                out.write_all(&writer.take_output()).map_err(io)?;
+            }
+            let rest = writer.finish().map_err(refused)?.0;
+            out.write_all(&rest[..rest.len() - eof]).map_err(io)?;
+        }
+        if let Some(Err(thrown)) = parts.next() {
+            return Err(thrown);
+        }
+        out.write_all(terminator).map_err(io)
+    })?;
+    written.map_err(io)
 }
 
 /// `BAMIndexer.processAlignment` for a read `BuildBamIndex` read back, which refuses a read past
@@ -6912,13 +6928,13 @@ const SORT_BUDGET: usize = 128 << 20;
 /// The reads `sortSamRecordsToMatchHeader` takes: in the sort the header's order names, or as
 /// they came for any other order.
 enum Taken<'a> {
+    /// In the order it compares by, or as they came.
     Sorting(
         gatk_tools::external_sort::ExternalSorter<SortedRead, Compare>,
-        Compare,
+        Option<Compare>,
     ),
     /// Coordinate-sorted as they are taken, and how many there are.
     InPlace(Reads<'a, SortedRead>, u64),
-    AsRead(Vec<Written<'static>>),
 }
 
 /// `--tmp-dir`, else the system's.
@@ -6933,22 +6949,35 @@ fn tmp_dir(parser: &Parser) -> std::path::PathBuf {
 fn take_reads(
     parser: &Parser,
     sort_order: Option<&str>,
-    records: impl IntoIterator<Item = Result<impl Into<Written<'static>>, Thrown>>,
+    records: impl IntoIterator<Item = Result<impl Into<Written>, Thrown>>,
     output: &str,
 ) -> Result<Taken<'static>, Thrown> {
-    let records = records.into_iter().map(|record| record.map(Into::into));
-    let Some(compare) = sort_comparator(sort_order) else {
-        return records.collect::<Result<_, _>>().map(Taken::AsRead);
-    };
-    let mut sorter =
-        gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, tmp_dir(parser));
+    let compare = sort_comparator(sort_order);
+    let mut sorter = gatk_tools::external_sort::ExternalSorter::new(
+        compare.unwrap_or(|_, _| std::cmp::Ordering::Equal),
+        SORT_BUDGET,
+        tmp_dir(parser),
+    );
     if sort_order == Some("queryname") {
         sorter = sorter.with_keys(SortedRead::name_keys);
     }
     for record in records {
-        sorter.push(record?.into()).map_err(sort_failure(output))?;
+        let record: Written = record?.into();
+        sorter.push(record.into()).map_err(sort_failure(output))?;
     }
     Ok(Taken::Sorting(sorter, compare))
+}
+
+/// The reads [`take_reads`] took, in their order.
+fn taken_records<'a>(
+    taken: Taken<'a>,
+    output: &str,
+) -> Result<impl Iterator<Item = Result<BamRecord, Thrown>> + 'a, Thrown> {
+    let parts = partition_reads(taken, 1, None, output)?;
+    Ok(parts.filter_map(|part| match part {
+        Ok((_, record)) => record.map(|record| Ok(record.into_record())),
+        Err(error) => Some(Err(error)),
+    }))
 }
 
 /// A run that could not be written or read back, or a read its run refused, as the writer would.
@@ -6980,7 +7009,7 @@ fn sorted_partitions(
     sort_order: Option<&str>,
     records: impl IntoIterator<Item = Result<BamRecord, Thrown>>,
     output: &str,
-) -> Result<Box<dyn Iterator<Item = Part<'static>>>, Thrown> {
+) -> Result<Box<dyn Iterator<Item = Part>>, Thrown> {
     let taken = take_reads(parser, sort_order, records, output)?;
     partition_reads(taken, recommended_reducers(parser), None, output)
 }
@@ -7073,7 +7102,7 @@ fn sketched_reads<'a, T: Borrow<BamRecord> + From<BamRecord> + 'a>(
             return Ok((Box::new(records), sketch));
         }
     }
-    let next = Rc::new(std::cell::RefCell::new(next));
+    let next = Rc::new(RefCell::new(next));
     let read = move |mut records: Records<'a>| {
         let next = next.clone();
         std::iter::from_fn(move || (next.borrow_mut())(&mut records))
@@ -7163,7 +7192,7 @@ impl Sketching {
 
     /// The next read in input order; past the sizes counted, the last partition takes it and
     /// [`Sketching::finish`] finds the count does not add up.
-    fn push(&mut self, record: &Written<'static>) {
+    fn push(&mut self, record: &Written) {
         let at = match &mut self.inputs {
             Inputs::Counted {
                 sizes,
@@ -7235,13 +7264,9 @@ fn partition_reads<'a>(
     partitions: usize,
     sketched: Option<Vec<SortedRead>>,
     output: &str,
-) -> Result<Box<dyn Iterator<Item = Part<'static>> + 'a>, Thrown> {
-    let (mut sorted, count, compare): (Reads<SortedRead>, _, Compare) = match taken {
-        Taken::AsRead(records) => {
-            let records = records.into_iter().map(|record| Ok((0, Some(record))));
-            return Ok(Box::new(std::iter::once(Ok((0, None))).chain(records)));
-        }
-        Taken::InPlace(reads, count) => (reads, count, SortedRead::by_coordinate),
+) -> Result<Box<dyn Iterator<Item = Part> + 'a>, Thrown> {
+    let (mut sorted, count, compare): (Reads<SortedRead>, _, Option<Compare>) = match taken {
+        Taken::InPlace(reads, count) => (reads, count, Some(SortedRead::by_coordinate)),
         Taken::Sorting(sorter, compare) => {
             let count = sorter.len();
             let sorted = sorter.finish().map_err(sort_failure(output))?;
@@ -7251,10 +7276,10 @@ fn partition_reads<'a>(
         }
     };
     let count = count as usize;
-    let bounds = if partitions <= 1 || count == 0 {
-        0
-    } else {
-        partitions.min(count) - 1
+    // Unsorted reads stay in the one partition they came in.
+    let (compare, bounds): (Compare, _) = match compare {
+        Some(compare) if partitions > 1 && count > 0 => (compare, partitions.min(count) - 1),
+        _ => (|_, _| std::cmp::Ordering::Equal, 0),
     };
     let step = count as f64 / (bounds + 1) as f64;
     let mut cumulative = 0.0f64;

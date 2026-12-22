@@ -27,6 +27,8 @@ use htsjdk_bam::sequence::complement;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 
+use crate::bwa_aligner::Fastq;
+use crate::external_sort::{Placed, Sorted, SortedRead};
 use crate::pathseq_kmers::{kmerize, Kmer};
 use crate::sv_kmer::fnv_long_64;
 
@@ -62,13 +64,21 @@ pub struct FilterArguments {
 
 /// What the tool hands the writer and the logger.
 pub struct Filtered {
-    pub paired: Vec<BamRecord>,
-    pub unpaired: Vec<BamRecord>,
+    /// The reads that stay, in the places they were given.
+    pub reads: Sorted<Placed, fn(&Placed, &Placed) -> std::cmp::Ordering>,
+    pub counts: Counts,
     pub metrics: FilterMetrics,
 }
 
-/// `PSBwaFilter.apply`, given to `do_filter` by whoever holds the image.
-pub type HostFilter<'a> = dyn Fn(Vec<BamRecord>) -> Result<Vec<BamRecord>, String> + 'a;
+/// How many reads have their mate beside them, and how many do not.
+#[derive(Clone, Copy)]
+pub struct Counts {
+    pub paired: usize,
+    pub unpaired: usize,
+}
+
+/// `PSBwaFilter.apply`: the reads on their way to it, and which of them it keeps.
+pub type HostFilter<'a> = (Fastq, &'a dyn Fn(Fastq) -> Result<Vec<bool>, String>);
 
 /// `PSFilterMetrics`.
 #[derive(Debug, Clone, Default)]
@@ -366,20 +376,21 @@ fn reverse_complement(bases: &[u8]) -> Vec<u8> {
     bases.iter().rev().map(|base| complement(*base)).collect()
 }
 
+/// The flags `clearReadAlignment` leaves a read of these.
+fn cleared_flags(flags: u16) -> u16 {
+    match (flags & 0x1 != 0, flags & 0x40 != 0, flags & 0x80 != 0) {
+        (false, ..) => 0x4,
+        (true, true, _) => 0x4d,
+        (true, false, true) => 0x8d,
+        (true, false, false) => 0xd,
+    }
+}
+
 /// `clearReadAlignment`.
 fn cleared(record: BamRecord) -> BamRecord {
-    let mut flags = 0x4u16;
-    if read::is_paired(&record) {
-        flags |= 0x1 | 0x8;
-        if read::is_first_of_pair(&record) {
-            flags |= 0x40;
-        } else if read::is_second_of_pair(&record) {
-            flags |= 0x80;
-        }
-    }
     // A reverse read stays as it is: the reference reverses `getBases()`, which is a copy.
     let mut out = BamRecord {
-        flags,
+        flags: cleared_flags(record.flags),
         ..BamRecord::default()
     };
     let group = Tag::new(b"RG");
@@ -800,53 +811,47 @@ fn group_by_key<T>(pairs: Vec<(i64, T)>) -> Vec<Vec<T>> {
 }
 
 /// `getPairedAndUnpairedLists`: a name seen twice joins the paired list, ahead of the read waiting.
-fn paired_and_unpaired(reads: Vec<BamRecord>, guess: i32) -> (Vec<BamRecord>, Vec<BamRecord>) {
+/// The reads are by their places in `names`.
+fn paired_and_unpaired(reads: &[u32], names: &[String], guess: i32) -> (Vec<u32>, Vec<u32>) {
     let mut paired = Vec::new();
-    let mut waiting: JavaHashMap<String, BamRecord> = JavaHashMap::with_capacity(guess as usize);
-    for record in reads {
-        match waiting.remove(&record.read_name) {
-            Some(mate) => {
-                paired.push(record);
-                paired.push(mate);
-            }
+    let mut waiting: JavaHashMap<&str, u32> = JavaHashMap::with_capacity(guess as usize);
+    for &read in reads {
+        let name = names[read as usize].as_str();
+        match waiting.remove(&name) {
+            Some(mate) => paired.extend([read, mate]),
             None => {
-                waiting.insert(record.read_name.clone(), record);
+                waiting.insert(name, read);
             }
         }
     }
-    let unpaired = waiting.iter().map(|(_, read)| read.clone()).collect();
+    let unpaired = waiting.iter().map(|(_, read)| *read).collect();
     (paired, unpaired)
 }
 
 /// `setPairFlags`.
-fn set_pair_flags(reads: Vec<BamRecord>, guess: i32) -> Vec<BamRecord> {
-    let (mut all, unpaired) = paired_and_unpaired(reads, guess);
-    for mut record in unpaired {
+fn set_pair_flags(reads: &[u32], names: &[String], flags: &mut [u16], guess: i32) -> Vec<u32> {
+    let (mut all, unpaired) = paired_and_unpaired(reads, names, guess);
+    for &read in &unpaired {
         // `setIsPaired(false)`: the proper-pair flag goes with it, the mate flags stay.
-        record.flags &= !(0x1 | 0x2);
-        all.push(record);
+        flags[read as usize] &= !(0x1 | 0x2);
     }
+    all.extend(unpaired);
     all
 }
 
+/// What `filterDuplicateSequences` groups a read by.
+fn sequence_key(bases: &[u8]) -> i64 {
+    fnv_byte_array_64(bases).min(fnv_byte_array_64(&reverse_complement(bases)))
+}
+
 /// `filterDuplicateSequences`: the first unpaired read of a sequence, else its first read.
-fn filter_duplicate_sequences(reads: Vec<BamRecord>) -> Vec<BamRecord> {
-    let pairs = reads
+fn filter_duplicate_sequences(reads: &[u32], keys: &[i64], flags: &[u16]) -> Vec<u32> {
+    let pairs = reads.iter().map(|&read| (keys[read as usize], read));
+    group_by_key(pairs.collect())
         .into_iter()
-        .map(|record| {
-            let forward = fnv_byte_array_64(&record.read_bases);
-            let reverse = fnv_byte_array_64(&reverse_complement(&record.read_bases));
-            (forward.min(reverse), record)
-        })
-        .collect();
-    group_by_key(pairs)
-        .into_iter()
-        .map(|mut group| {
-            let at = group
-                .iter()
-                .position(|record| !read::is_paired(record))
-                .unwrap_or(0);
-            group.swap_remove(at)
+        .map(|group| {
+            let unpaired = |read: &&u32| flags[**read as usize] & 0x1 == 0;
+            *group.iter().find(unpaired).unwrap_or(&group[0])
         })
         .collect()
 }
@@ -897,17 +902,24 @@ fn is_host(library: &KmerLibrary, bases: &[u8], threshold: i32) -> bool {
 /// `PSFilter.doFilter`, with `load` opening the k-mer file on the first read that needs it, as the
 /// task's filter does. `ambiguous` and the rest stay arguments for the caller's read filters.
 ///
-/// Only the reads that are not the host's are held, from the first step that needs them together.
-pub fn do_filter(
+/// The reads that are not the host's wait in `directory` past what a sort holds in memory: the
+/// steps that need them together look at their names, their flags and a number for their bases.
+/// `place` is where the caller wants each, of so many: the paired ones, mates together, then the
+/// others.
+pub fn do_filter<P: Fn(usize) -> (u32, u32)>(
     reads: impl Iterator<Item = BamRecord>,
     contigs: &[String],
     arguments: &FilterArguments,
     load_kmers: Option<&dyn Fn() -> Result<KmerLibrary, String>>,
-    host_filter: Option<&HostFilter<'_>>,
+    mut host_filter: Option<HostFilter<'_>>,
+    directory: &std::path::Path,
+    place: impl FnOnce(Counts) -> P,
 ) -> Result<Filtered, String> {
+    let failed = |error: std::io::Error| error.to_string();
     let mut metrics = FilterMetrics::default();
     let mut library: Option<Result<KmerLibrary, String>> = None;
-    let mut kept = Vec::new();
+    let mut kept = Placed::sorter(directory);
+    let (mut names, mut flags, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for record in reads {
         if read::is_secondary_alignment(&record) || read::is_supplementary_alignment(&record) {
             continue;
@@ -941,32 +953,62 @@ pub fn do_filter(
                 Err(_) => continue,
             }
         }
-        kept.push(record);
+        if let Some((fastq, _)) = &mut host_filter {
+            fastq.push(&record).map_err(failed)?;
+        }
+        if arguments.filter_duplicates {
+            keys.push(sequence_key(&record.read_bases));
+        }
+        flags.push(record.flags);
+        names.push(record.read_name.clone());
+        let (place, read) = ((0, 0), Some(SortedRead::new(record)));
+        kept.push(Placed { place, read }).map_err(failed)?;
     }
     if let Some(library) = library {
         library?;
     }
-    let mut reads = kept;
-    if let Some(run) = host_filter {
-        reads = run(reads)?;
+    let mut reads: Vec<u32> = (0..names.len() as u32).collect();
+    if let Some((fastq, run)) = host_filter {
+        let keeps = run(fastq)?;
+        reads.retain(|read| keeps[*read as usize]);
     }
     metrics.after_host = reads.len() as i64;
 
     let guess = arguments.reads_per_partition;
     if arguments.filter_duplicates {
-        reads = filter_duplicate_sequences(set_pair_flags(reads, guess));
+        reads = set_pair_flags(&reads, &names, &mut flags, guess);
+        reads = filter_duplicate_sequences(&reads, &keys, &flags);
     }
     metrics.after_deduplication = reads.len() as i64;
 
-    let reads: Vec<BamRecord> = set_pair_flags(reads, guess)
-        .into_iter()
-        .map(cleared)
-        .collect();
-    let (paired, unpaired) = paired_and_unpaired(reads, guess);
+    let reads = set_pair_flags(&reads, &names, &mut flags, guess);
+    let (paired, unpaired) = paired_and_unpaired(&reads, &names, guess);
     metrics.final_paired = paired.len() as i64;
+    drop(names);
+    let counts = Counts {
+        paired: paired.len(),
+        unpaired: unpaired.len(),
+    };
+    let place = place(counts);
+    let mut places = vec![None; flags.len()];
+    for (at, read) in paired.into_iter().chain(unpaired).enumerate() {
+        places[read as usize] = Some(place(at));
+    }
+    let mut placed = Placed::sorter(directory);
+    let kept = kept.finish().map_err(failed)?;
+    for ((kept, place), flags) in kept.zip(places).zip(flags) {
+        let (mut kept, Some(place)) = (kept.map_err(failed)?, place) else {
+            continue;
+        };
+        kept.place = place;
+        if let Some(read) = &mut kept.read {
+            read.set_flags(cleared_flags(flags));
+        }
+        placed.push(kept).map_err(failed)?;
+    }
     Ok(Filtered {
-        paired,
-        unpaired,
+        reads: placed.finish().map_err(failed)?,
+        counts,
         metrics,
     })
 }
@@ -1031,19 +1073,14 @@ fn spark_xorshift_start(index: i64, bound: i32) -> i32 {
 }
 
 /// `RDD.repartition` of one partition: round the new partitions from where the generator of that
-/// partition starts, each keeping the order items came in.
-pub fn spark_repartition<T>(items: Vec<T>, partitions: usize) -> Vec<Vec<T>> {
-    let mut output: Vec<Vec<T>> = (0..partitions).map(|_| Vec::new()).collect();
-    let mut position = if partitions == 1 {
+/// partition starts. Where each item goes, each partition keeping the order they came in.
+pub fn spark_repartition(partitions: usize) -> impl Fn(usize) -> usize {
+    let start = if partitions == 1 {
         0
     } else {
         spark_xorshift_start(0, partitions as i32) as usize
     };
-    for item in items {
-        position += 1;
-        output[position % partitions].push(item);
-    }
-    output
+    move |item| (start + item + 1) % partitions
 }
 
 #[cfg(test)]
