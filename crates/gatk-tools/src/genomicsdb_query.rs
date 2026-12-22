@@ -2377,6 +2377,7 @@ impl<'a> Operator<'a> {
             || name.is_empty()
             || name[0] == b'#'
             || name.iter().any(|byte| *byte == b'\t' || *byte == b'\n')
+            || begin < self.contig.offset
             || !number(begin - self.contig.offset + 1)
             || (end > begin && !number(end - self.contig.offset + 1))
             || merged_ref.len() != 1
