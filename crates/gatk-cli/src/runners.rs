@@ -16959,7 +16959,8 @@ pub(crate) fn recalibration_table(
             mismatches_context_size: number_or(parser, "mismatches-context-size", 2),
             indels_context_size: number_or(parser, "indels-context-size", 3),
             maximum_cycle_value: number_or(parser, "maximum-cycle-value", 500),
-            low_qual_tail: u8::try_from(number_or(parser, "low-quality-tail", 2)).unwrap_or(2),
+            // The bits of a Java byte: below zero, no tail is low.
+            low_qual_tail: number_or(parser, "low-quality-tail", 2) as u8,
             binary_tag_name: argument(parser, "binary-tag-name"),
         },
         enable_baq: flag(parser, "enable-baq"),
@@ -16988,6 +16989,10 @@ pub(crate) fn recalibration_table(
         {
             return Err(Thrown::command_line(error.message()))
         }
+        // The quantization is the driver's too, after the traversal.
+        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(
+            gatk_engine::base_recalibration_engine::EngineError::Quantizer(error),
+        )) => return Err(Thrown::non_user(error.java_class(), error.message())),
         Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(error)) => {
             return Ok(Err(error))
         }

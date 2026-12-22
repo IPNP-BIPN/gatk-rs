@@ -301,6 +301,68 @@ fn a_value_no_task_looks_at_is_refused_on_the_command_line() {
     }
 }
 
+/// What GATK throws after the last read, on the driver, and the byte its table spells.
+#[test]
+fn the_table_is_made_of_the_arguments_as_given() {
+    let sam = matching(9, "10M", 10, "RG:Z:g1");
+    for (levels, refusal) in [
+        (
+            "0",
+            "Cannot read field \"subIntervals\" because \"minMerge\" is null",
+        ),
+        ("-1", "nLevels must be >= 0"),
+    ] {
+        let args = [&RECALIBRATE[..], &["--quantizing-levels", levels]].concat();
+        let (status, stderr, table) = run("levels", &sam, &args);
+        assert_eq!((status, table.as_str()), (3, ""), "{levels}: {stderr}");
+        assert!(stderr.contains(refusal), "{levels}: {stderr}");
+    }
+    let args = [&RECALIBRATE[..], &["--low-quality-tail", "-1"]].concat();
+    let (status, stderr, table) = run("tail", &sam, &args);
+    assert_eq!(status, 0, "{stderr}");
+    let tail = table
+        .lines()
+        .find(|line| line.starts_with("low_quality_tail"));
+    let tail = tail.and_then(|line| line.split_whitespace().nth(1));
+    assert_eq!(tail, Some("-1"));
+}
+
+/// `-L unmapped` alone leaves no shard for a read to be missing from.
+#[test]
+fn a_pileup_of_no_interval_is_empty() {
+    let sam = matching(9, "10M", 10, "RG:Z:g1");
+    let (header, records) = htsjdk_bam::sam_file::read_sam(&sam).expect("the SAM text");
+    let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header)
+        .expect("a writer")
+        .with_index();
+    for record in &records {
+        writer.write(record).expect("a record");
+    }
+    let (bytes, index) = writer.finish_with_index().expect("the BAM");
+    let bam = std::env::temp_dir().join(format!("gatk-cli-indexed-{}.bam", std::process::id()));
+    let bam = bam.to_string_lossy().to_string();
+    let bai = format!("{bam}.bai");
+    std::fs::write(&bam, bytes).expect("the BAM file");
+    std::fs::write(&bai, index).expect("the index file");
+    let pileup = [
+        "PileupSpark",
+        "-I",
+        &bam,
+        "-R",
+        "{ref}",
+        "-O",
+        "{out}",
+        "-L",
+    ];
+    // An interval without a read is a shard, and refused.
+    for (interval, expected) in [("unmapped", 0), ("chr1:500-510", 3)] {
+        let (status, stderr, _) = run("interval", &sam, &[&pileup[..], &[interval]].concat());
+        assert_eq!(status, expected, "{interval}: {stderr}");
+    }
+    let _ = std::fs::remove_file(&bam);
+    let _ = std::fs::remove_file(&bai);
+}
+
 /// The writer of a single BAM asks for the references in order, for its index, and no more.
 #[test]
 fn a_bam_whose_references_go_back_is_not_indexed() {

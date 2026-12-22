@@ -436,7 +436,7 @@ fn report(
     engine
         .finalize_data()
         .map_err(BaseRecalibratorError::Engine)?;
-    let quantization = quantization_info(&engine, quantizing_levels);
+    let quantization = quantization_info(&engine, quantizing_levels)?;
     Ok(output_recalibration_report(
         &arguments.covariates,
         quantizing_levels,
@@ -554,7 +554,10 @@ impl KnownSites {
 ///
 /// It is built from the **finalised** tables, so the empirical qualities it bins are the ones the
 /// rounding left behind.
-fn quantization_info(engine: &BaseRecalibrationEngine, levels: i32) -> QuantizationInfo {
+fn quantization_info(
+    engine: &BaseRecalibrationEngine,
+    levels: i32,
+) -> Result<QuantizationInfo, BaseRecalibratorError> {
     let mut histogram = vec![0i64; 94];
     for (_, datum) in engine.tables.quality_score_table().all_leaves() {
         let empirical =
@@ -563,12 +566,12 @@ fn quantization_info(engine: &BaseRecalibrationEngine, levels: i32) -> Quantizat
             histogram[empirical] += datum.borrow().num_observations();
         }
     }
-    match QualQuantizer::new(&histogram, levels, MIN_USABLE_Q_SCORE) {
-        Ok(quantizer) => QuantizationInfo::new(quantizer.original_to_quantized_map, histogram),
-        // `nLevels = 0` is the reference's own null dereference; the tool never passes it, because
-        // its argument's default is sixteen.
-        Err(_) => QuantizationInfo::new(vec![0; 94], histogram),
-    }
+    let quantizer = QualQuantizer::new(&histogram, levels, MIN_USABLE_Q_SCORE)
+        .map_err(|error| BaseRecalibratorError::Engine(EngineError::Quantizer(error)))?;
+    Ok(QuantizationInfo::new(
+        quantizer.original_to_quantized_map,
+        histogram,
+    ))
 }
 
 #[cfg(test)]

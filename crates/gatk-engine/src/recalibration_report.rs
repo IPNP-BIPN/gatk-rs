@@ -512,7 +512,7 @@ fn parse_arguments(
                 arguments.maximum_cycle_value = value.parse().unwrap_or(500);
             }
             ("low_quality_tail", Some(value)) => {
-                arguments.low_qual_tail = value.parse().unwrap_or(2);
+                arguments.low_qual_tail = value.parse::<i8>().unwrap_or(2) as u8;
             }
             ("binary_tag_name", value) => {
                 arguments.binary_tag_name = value.map(str::to_string);

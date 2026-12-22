@@ -119,6 +119,8 @@ pub enum EngineError {
     Covariate(CovariateError),
     Nested(NestedArrayError),
     Datum(RecalDatumError),
+    /// `new QuantizationInfo` after the last read, on `--quantizing-levels`.
+    Quantizer(crate::qual_quantizer::QuantizerError),
     /// What a read that cannot be prepared for the counting makes a class of the reference's throw.
     Unprepared {
         class: &'static str,
@@ -140,6 +142,7 @@ impl EngineError {
             EngineError::RoundToZeroPlaces | EngineError::Nested(_) | EngineError::Datum(_) => {
                 "java.lang.IllegalArgumentException"
             }
+            EngineError::Quantizer(error) => error.java_class(),
             EngineError::Unprepared { class, .. } => class,
         }
     }
@@ -159,6 +162,7 @@ impl EngineError {
             EngineError::Covariate(error) => error.message(),
             EngineError::Nested(error) => error.message(),
             EngineError::Datum(error) => error.message(),
+            EngineError::Quantizer(error) => error.message(),
             EngineError::Unprepared { message, .. } => message.clone(),
         }
     }
