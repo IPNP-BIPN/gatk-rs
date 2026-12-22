@@ -16,7 +16,7 @@ use htsjdk_vcf::reader::VcfFile;
 use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes, RecordError};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::VcfHeader;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Where the header ends: just past the `#CHROM` line, or `None` when there is none.
@@ -107,8 +107,19 @@ pub enum Failure {
     Read(std::io::Error),
 }
 
+/// Where the record of a line is, with the record when only decoding the line could tell.
+pub struct Met {
+    pub start: i64,
+    pub stop: i64,
+    pub record: Option<VariantContext>,
+}
+
 /// Which record lines [`Records::skipping`] passes over.
 type Skip<'a> = Box<dyn FnMut(&str) -> bool + 'a>;
+
+/// Whether a query of [`Records::within`]'s intervals, from one of them on, reads a line that does
+/// not say where it is and comes after the start of a record of a contig.
+type Unplaced<'a> = Box<dyn Fn(usize, &str, i64) -> bool + 'a>;
 
 /// The records after a header `read_vcf` established from `header_lines` lines of text.
 pub struct Records<'a> {
@@ -131,6 +142,7 @@ pub struct Records<'a> {
     /// Where a deferred parse reads the header from, and the last record's contig.
     deferred: Option<(Arc<VcfGenotypeSource>, Arc<str>)>,
     traversal: Option<Traversal>,
+    unplaced: Option<Unplaced<'a>>,
 }
 
 impl<'a> Records<'a> {
@@ -154,6 +166,7 @@ impl<'a> Records<'a> {
             sites: false,
             deferred: None,
             traversal: None,
+            unplaced: None,
         }
     }
 
@@ -170,11 +183,17 @@ impl<'a> Records<'a> {
 
     /// The records [`Self::within`] intervals of a file with a Tribble index, which reads `blocks`,
     /// from a first byte to a last, for them: htsjdk decodes all a block holds, up to one record
-    /// past the interval, so it refuses a malformed line there that no interval has.
-    pub fn queried(mut self, blocks: Vec<(u64, u64)>) -> Self {
+    /// past the interval, so it refuses a malformed line there that no interval has. `unplaced`
+    /// tells a line without a POS that a query reads from one that none does.
+    pub fn queried(
+        mut self,
+        blocks: Vec<(u64, u64)>,
+        unplaced: impl Fn(usize, &str, i64) -> bool + 'a,
+    ) -> Self {
         if let Some(traversal) = &mut self.traversal {
             traversal.queried = blocks;
         }
+        self.unplaced = Some(Box::new(unplaced));
         self
     }
 
@@ -240,13 +259,19 @@ impl Records<'_> {
                 if self.line.starts_with('#') || (tabix && self.line.is_empty()) {
                     continue;
                 }
-                match traversal.place(&self.line) {
+                let span = line_span(&self.line);
+                if let (None, Some(unplaced)) = (&span, &self.unplaced) {
+                    if !unplaced(traversal.at, &traversal.contig, traversal.start) {
+                        self.line_number += 1;
+                        continue;
+                    }
+                }
+                match span.and_then(|span| traversal.place(span)) {
                     Some(Place::Inside) => {}
                     Some(Place::Unsure) => unsure = true,
                     Some(place @ (Place::Outside | Place::Past)) => {
                         if traversal.decoded(self.offset) {
-                            let ends = line_span(&self.line).and_then(|(.., stop)| stop);
-                            if let Err(error) = self.pass_over(ends) {
+                            if let Err(error) = self.meet() {
                                 return Some(Err(error));
                             }
                         } else {
@@ -308,18 +333,42 @@ impl Records<'_> {
         }
     }
 
-    /// The line read last, whose record no one asks for, refused when it does not decode. `ends` is
-    /// where the record stops, when no `END` can move it.
-    fn pass_over(&mut self, ends: Option<i64>) -> Result<(), Failure> {
-        if ends.is_none()
-            || !self.samples_were_already_sorted
-            || !ordinary(&self.line, !self.samples.is_empty())
-        {
-            self.decode()?;
-        } else {
-            self.line_number += 1;
+    /// `line` met by a query: refused when the codec refuses it, `None` for a `#` line, else where
+    /// its record is.
+    pub fn met(&mut self, line: &str) -> Result<Option<Met>, Failure> {
+        self.line.clear();
+        self.line.push_str(line);
+        if line.starts_with('#') {
+            return Ok(None);
         }
-        Ok(())
+        self.meet()
+    }
+
+    /// [`Self::met`] of the line read last.
+    fn meet(&mut self) -> Result<Option<Met>, Failure> {
+        if let Some((_, start, Some(stop))) = line_span(&self.line) {
+            if self.samples_were_already_sorted && ordinary(&self.line, !self.samples.is_empty()) {
+                self.line_number += 1;
+                return Ok(Some(Met {
+                    start,
+                    stop,
+                    record: None,
+                }));
+            }
+        }
+        Ok(self.decode()?.map(|record| Met {
+            start: record.start,
+            stop: record.stop,
+            record: Some(record),
+        }))
+    }
+
+    /// The record of `line`, which [`Self::met`] has taken and counted.
+    pub fn record(&mut self, line: &str) -> Result<VariantContext, Failure> {
+        self.line.clear();
+        self.line.push_str(line);
+        self.line_number -= 1;
+        Ok(self.decode()?.expect("a record line"))
     }
 
     /// The record of `self.line`: `None` for a `#` line, which is not counted.
@@ -379,7 +428,7 @@ impl Records<'_> {
 }
 
 /// A record line's contig, start and, when no `END` can move it, stop.
-fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
+pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     let mut fields = line.split('\t');
     let contig = fields.next()?;
     let start: i64 = fields.next()?.parse().ok()?;
@@ -477,9 +526,8 @@ impl Traversal {
         })
     }
 
-    /// `None` when the file goes back.
-    fn place(&mut self, line: &str) -> Option<Place> {
-        let (contig, start, stop) = line_span(line)?;
+    /// Where the next line of the file is, by its [`line_span`]; `None` when the file goes back.
+    fn place(&mut self, (contig, start, stop): (&str, i64, Option<i64>)) -> Option<Place> {
         if contig != self.contig {
             match self.contigs.get_mut(contig) {
                 Some(part) => {
@@ -530,137 +578,6 @@ impl Traversal {
     /// Whether the last line's record, which stops at `stop`, overlaps an interval.
     fn overlaps(&self, stop: i64) -> bool {
         self.at < self.end && self.spans[self.at].0 <= stop
-    }
-}
-
-/// A sorted VCF's records about where a traversal is, read as the traversal moves forward: what a
-/// tool that queries a feature input at each of its own records needs of it. Their genotypes are
-/// what the records given to [`Window::new`] do with them.
-///
-/// Lines the traversal has passed are not decoded, but for one that may be malformed, and lines it
-/// never reaches are not read: the reference queries by the index, so it does not see them either.
-// shortcut: everything before the traversal's first record is read and passed over; seek by the
-// index when a feature input is much larger than the traversal it serves.
-pub struct Window<'a> {
-    records: Records<'a>,
-    /// Each contig's rank in the traversal's order.
-    ranks: HashMap<&'a str, usize>,
-    held: VecDeque<VariantContext>,
-    /// Whether `records.line` is a line past the last query, and where it starts and stops.
-    pending: Option<((usize, i64), Option<i64>)>,
-    ended: bool,
-    /// The last line's contig and rank, `None` for one the traversal does not name.
-    contig: (String, Option<usize>),
-    read: (usize, i64),
-    reached: (usize, i64),
-    /// How far the reference has read: see [`LOOKAHEAD`].
-    cached: (usize, i64),
-}
-
-/// `VariantWalkerBase.DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES`: a query its feature cache does not hold decodes
-/// every record from its start to this many bases past its end.
-pub(crate) const LOOKAHEAD: i64 = 100_000;
-
-impl<'a> Window<'a> {
-    /// `order` is the contigs in the traversal's order.
-    pub fn new(records: Records<'a>, order: impl Iterator<Item = &'a str>) -> Self {
-        Window {
-            records,
-            ranks: order.enumerate().map(|(rank, name)| (name, rank)).collect(),
-            held: VecDeque::new(),
-            pending: None,
-            ended: false,
-            contig: (String::new(), None),
-            read: (0, 0),
-            reached: (0, 0),
-            cached: (0, 0),
-        }
-    }
-
-    /// The next record line's rank and start, and its stop when no `END` can move it, or what is
-    /// pending; `None` at the end. The outer `None` is [`Self::reach`]'s.
-    #[allow(clippy::type_complexity)]
-    fn next_line(&mut self) -> Option<Option<((usize, i64), Option<i64>)>> {
-        if let Some(pending) = self.pending.take() {
-            return Some(Some(pending));
-        }
-        while !self.ended {
-            if !self.records.read_line().ok()? {
-                self.ended = true;
-                break;
-            }
-            if self.records.line.starts_with('#') {
-                continue;
-            }
-            let (name, position, stop) = line_span(&self.records.line)?;
-            if name != self.contig.0 {
-                self.contig = (name.to_string(), self.ranks.get(name).copied());
-            }
-            let Some(rank) = self.contig.1 else {
-                continue;
-            };
-            if (rank, position) < self.read {
-                return None;
-            }
-            self.read = (rank, position);
-            return Some(Some((self.read, stop)));
-        }
-        Some(None)
-    }
-
-    /// `None` when the line, which no query asks for, does not decode.
-    fn pass_over(&mut self, ends: Option<i64>) -> Option<()> {
-        self.records.pass_over(ends).ok()
-    }
-
-    /// The rest of what the reference read, once the traversal is over. `None` when a line of it
-    /// does not decode.
-    pub fn finish(mut self) -> Option<()> {
-        while let Some((at, ends)) = self.next_line()? {
-            if at > self.cached {
-                break;
-            }
-            self.pass_over(ends)?;
-        }
-        Some(())
-    }
-
-    /// The window moved to `[start, stop]`, after which [`Self::sites`] holds every record that
-    /// overlaps it or starts at `start`, in the file's order. `None` when that cannot be promised:
-    /// the traversal or the file goes back, or a line does not decode.
-    pub fn reach(&mut self, contig: &str, start: i64, stop: i64) -> Option<()> {
-        let rank = *self.ranks.get(contig)?;
-        if (rank, start) < self.reached {
-            return None;
-        }
-        if rank > self.reached.0 {
-            self.held.clear();
-        }
-        self.reached = (rank, start);
-        self.held
-            .retain(|record| record.stop >= start || record.start >= start);
-        if self.cached < (rank, stop) {
-            self.cached = (rank, stop + LOOKAHEAD);
-        }
-        while let Some((at, ends)) = self.next_line()? {
-            if at > (rank, stop) {
-                self.pending = Some((at, ends));
-                break;
-            }
-            if at.0 < rank || (at.1 < start && ends.is_some_and(|stop| stop < start)) {
-                self.pass_over(ends)?;
-                continue;
-            }
-            let record = self.records.decode().ok()??;
-            if record.stop >= start || record.start >= start {
-                self.held.push_back(record);
-            }
-        }
-        Some(())
-    }
-
-    pub fn sites(&self) -> impl Iterator<Item = &VariantContext> {
-        self.held.iter()
     }
 }
 
@@ -723,75 +640,23 @@ mod tests {
         check(Records::new(Body::Stream(reader), &file, count).collect());
     }
 
-    /// At every query of a traversal that moves forward, the window holds what a scan of the file
-    /// finds, genotypes included; one that goes back, or a file that does, is refused.
+    /// A line a query meets is refused where the codec refuses it, and `ordinary` vouches for none
+    /// that it does; the record of one it takes is the codec's.
     #[test]
-    fn a_window_holds_what_a_scan_finds() {
-        let header = "##fileformat=VCFv4.2\n\
-                      ##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop\">\n\
-                      ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
-                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n";
-        let body = "1\t10\t.\tA\tC\t.\t.\t.\tGT\t0/1\n\
-                    1\t12\t.\tACGTACGT\tA\t.\t.\t.\tGT\t0/1\n\
-                    1\t13\t.\tA\t<DEL>\t.\t.\tEND=40\tGT\t0/1\n\
-                    1\t19\t.\tA\tC\t.\t.\t.\tGT\t0/1\n\
-                    other\t5\t.\tA\tC\t.\t.\t.\tGT\t0/1\n\
-                    2\t7\t.\tAC\tA\t.\t.\t.\tGT\t0/1\n\
-                    2\t7\t.\tA\tG\t.\t.\t.\tGT\t0/1\n\
-                    3\t9\t.\tA\tG\t.\t.\t.\tGT\t0/1\n";
-        let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{body}")).unwrap();
-        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
-        let window = |body: &'static str| {
-            Window::new(
-                Records::new(Body::Text(body.lines()), &file, 4),
-                ["1", "2", "3"].into_iter(),
-            )
-        };
-        let mut moving = window(body);
-        for (contig, start, stop) in [
-            ("1", 10, 10),
-            ("1", 11, 14),
-            ("1", 11, 11),
-            ("1", 19, 19),
-            ("1", 30, 31),
-            ("1", 41, 50),
-            ("2", 1, 7),
-            ("2", 8, 8),
-            ("3", 9, 9),
-            ("3", 10, 10),
-        ] {
-            moving.reach(contig, start, stop).expect("a forward query");
-            let overlapping = |record: &&VariantContext| {
-                record.contig == contig && record.start <= stop && start <= record.stop
-            };
-            assert_eq!(
-                moving.sites().filter(overlapping).collect::<Vec<_>>(),
-                whole.records.iter().filter(overlapping).collect::<Vec<_>>(),
-                "{contig}:{start}-{stop}"
-            );
-        }
-        assert!(moving.reach("3", 9, 9).is_none());
-        assert!(moving.reach("other", 5, 5).is_none());
-        let unsorted = "1\t10\t.\tA\tC\t.\t.\t.\tGT\t0/1\n1\t9\t.\tA\tC\t.\t.\t.\tGT\t0/1\n";
-        assert!(window(unsorted).reach("1", 20, 20).is_none());
-    }
-
-    /// A line no query asks for is refused all the same when the codec refuses it, up to where the
-    /// reference has read, and `ordinary` vouches for none that it does.
-    #[test]
-    fn a_malformed_line_passed_over_is_refused() {
+    fn a_line_met_is_refused_as_the_codec_refuses_it() {
         let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
         let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
-        let passes = |position: i64, rest: &str| {
-            let body = format!("1\t{position}\t{rest}\n");
-            let records = Records::new(Body::Text(body.lines()), &file, 2);
-            let mut window = Window::new(records, ["1", "2"].into_iter());
-            let after = window.reach("1", 50, 50).is_some() && window.finish().is_some();
-            // Passed over in the middle of the traversal, and with its contig.
-            let records = Records::new(Body::Text(body.lines()), &file, 2);
-            let mut window = Window::new(records, ["1", "2"].into_iter());
-            let within = window.reach("2", 50, 50).is_some();
-            (after, within)
+        let taken = |rest: &str| {
+            let line = format!("1\t60\t{rest}");
+            let mut records = Records::new(Body::Text("".lines()), &file, 2);
+            let Ok(met) = records.met(&line) else {
+                return false;
+            };
+            let (met, record) = (met.unwrap(), records.record(&line).unwrap());
+            let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{line}\n")).unwrap();
+            assert_eq!((met.start, met.stop), (record.start, record.stop), "{rest}");
+            assert_eq!([record], whole.records[..], "{rest}");
+            true
         };
         let good = [
             ".\tA\tC\t.\t.\t.",
@@ -818,15 +683,12 @@ mod tests {
             ".\tA\tC\t.\t.\tEND=x",
             ".\tA\tC\t.\t.\t.\tGT\t0/1",
         ];
-        for position in [10, 60, 100_050] {
-            for rest in good {
-                assert_eq!(passes(position, rest), (true, true), "{position} {rest}");
-            }
-            for rest in bad {
-                assert_eq!(passes(position, rest), (false, false), "{position} {rest}");
-            }
+        for rest in good {
+            assert!(taken(rest), "{rest}");
         }
-        assert_eq!(passes(100_051, bad[0]), (true, false));
+        for rest in bad {
+            assert!(!taken(rest), "{rest}");
+        }
     }
 
     /// Over a sorted file, `within` hands over what the traversal of the whole file's records does.
@@ -934,7 +796,7 @@ mod tests {
                 let reader = std::io::Cursor::new(body.into_bytes());
                 let body = Body::Stream(LineReader::new(Box::new(reader), false));
                 let records = Records::new(body, &file, 2).within(Some(&intervals));
-                let mut records = records.unwrap().queried(blocks.clone());
+                let mut records = records.unwrap().queried(blocks.clone(), |_, _, _| true);
                 records.any(|record| record.is_err())
             };
             (0..10).filter(refuses).collect()

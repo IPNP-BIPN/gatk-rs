@@ -6,6 +6,7 @@ use gatk_tools::filter_vcf::{
 };
 use gatk_tools::javascript_variant_filter::{JavascriptVariantFilter, SCRIPT_ERROR};
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+use gatk_tools::output_file::{variant_format, VariantFormat};
 use htsjdk_vcf::bcf2::writer::Origin;
 use htsjdk_vcf::reader::{read_vcf, ReadError, ReadFailure};
 
@@ -79,10 +80,11 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         .map_err(|error| thrown(error.java_class(), error.message()))?;
     // Picard 3.5.0 sets or unsets `INDEX_ON_THE_FLY` from `CREATE_INDEX` (b976447cf); 3.4.0 kept
     // the builder's default and indexed whatever it said.
-    if crate::bcf::is_bcf(&input) && crate::bcf::is_bcf(&output) {
+    let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
+    if crate::bcf::is_bcf(&input) && to_bcf {
         write_bcf(&input, &output, &filtered, flag(parser, "CREATE_INDEX"))?;
     } else {
-        if crate::bcf::is_bcf(&output) {
+        if to_bcf {
             // The VCF codec's records, under the filters in the order the iterator adds them.
             if let Ok(file) = read_vcf(&filtered) {
                 for mut record in file.records {

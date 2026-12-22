@@ -673,6 +673,14 @@ pub fn apply(
 
 /// One record as the posteriors read it: the alleles, the counts in INFO, and the genotypes.
 pub fn record_from_vc(vc: &htsjdk_vcf::variant::VariantContext) -> Record {
+    record_with(vc, &vc.genotypes)
+}
+
+/// [`record_from_vc`] with these `genotypes`, none for a caller that needs none of the record's.
+pub fn record_with(
+    vc: &htsjdk_vcf::variant::VariantContext,
+    genotypes: &[htsjdk_vcf::variant::Genotype],
+) -> Record {
     let mut attributes = std::collections::BTreeMap::new();
     for key in ["AC", "AN", "MLEAC"] {
         if let Some((_, value)) = vc.attributes.iter().find(|(name, _)| name == key) {
@@ -693,8 +701,7 @@ pub fn record_from_vc(vc: &htsjdk_vcf::variant::VariantContext) -> Record {
             })
             .collect(),
         attributes,
-        genotypes: vc
-            .genotypes
+        genotypes: genotypes
             .iter()
             .map(|genotype| Genotype {
                 sample: genotype.sample_name.clone(),

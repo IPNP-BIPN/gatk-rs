@@ -1881,6 +1881,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
             return Err(unimplemented_bcf());
         }
+        super::spark_runners::block_compressed(&output)?;
         if let Some(path) = argument(parser, "bam-output") {
             std::fs::write(&path, b"").map_err(|error| {
                 Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))

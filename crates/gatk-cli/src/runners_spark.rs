@@ -536,10 +536,7 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     })?;
     // With no `-L` every record is kept and the block question never arises; a plain-text output
     // is the header and the records, which can go out as they are read.
-    let plain = [".gz", ".bgz", ".bcf"]
-        .iter()
-        .all(|extension| !output.ends_with(extension));
-    if intervals.is_none() && plain {
+    if intervals.is_none() && matches!(block_compressed(&output), Ok(false)) {
         if let Some(outcome) = print_variants_streamed(&variant, &output) {
             return outcome;
         }
@@ -642,9 +639,9 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
             "Index -1 out of bounds for length 1",
         ));
     }
-    if kept.is_empty()
+    if block_compressed(&output)?
+        && kept.is_empty()
         && !touches_block
-        && (output.ends_with(".gz") || output.ends_with(".bgz"))
         && flag(parser, "create-output-variant-index")
     {
         return Err(Thrown::non_user(
@@ -722,6 +719,24 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
     )
 }
 
+/// Whether Disq's `HtsjdkVariantsRddStorage.write` block compresses `output`, by the name alone and
+/// in its case, or its refusal of any other.
+pub(super) fn block_compressed(output: &str) -> Result<bool, Thrown> {
+    if [".vcf.gz", ".vcf.bgz"]
+        .iter()
+        .any(|name| output.ends_with(name))
+    {
+        Ok(true)
+    } else if output.ends_with(".vcf") {
+        Ok(false)
+    } else {
+        Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Path does not end in VCF extension, and format not specified.",
+        ))
+    }
+}
+
 /// `VariantsSparkSink.writeVariants`: the header and the records as two parts, block compressed by
 /// name, with the index Disq finalizes.
 pub(super) fn write_spark_vcf(
@@ -734,8 +749,7 @@ pub(super) fn write_spark_vcf(
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     };
     let records_text = &*gatk_engine::vcf_text::ListFiller::new(header_text).text(records_text);
-    let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
-    if !block_compressed {
+    if !block_compressed(output)? {
         std::fs::write(output, format!("{header_text}{records_text}"))
             .map_err(|error| failed(error.to_string()))?;
         return Ok(None);
