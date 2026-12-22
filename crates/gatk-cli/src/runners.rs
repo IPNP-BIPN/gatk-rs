@@ -31955,6 +31955,7 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
             Thrown::non_user("java.lang.NumberFormatException", error.message())
         }
         annotate::AnnotateError::InvalidInterval { .. } => illegal(error.message()),
+        annotate::AnnotateError::Thrown(thrown) => thrown,
     };
 
     let file = parsed_vcf(&input, &text)?;
@@ -32030,9 +32031,6 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
             .any(|existing| same_compound_id(existing, line))
     });
     header.lines.extend(added);
-    header
-        .lines
-        .extend(default_tool_vcf_header_lines(parser, "SVAnnotate"));
 
     let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
         let mut header = header.clone();
@@ -32136,6 +32134,10 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
                     Some(value) => vec![text_of(&value)],
                 },
             };
+            if gtf.is_some() || bed.is_some() {
+                annotate::off_the_trees(&variant, max_breakend_len, gtf.is_some(), &contigs)
+                    .map_err(refused)?;
+            }
             let annotation = annotate::annotate_structural_variant(
                 &variant,
                 &transcripts,

@@ -8,6 +8,9 @@
 //! lookup fast: the transcripts a variant reaches are given to the rules directly. Every rule that
 //! turns a variant and a transcript into a word is.
 
+use crate::main_entry::Thrown;
+use crate::sv_contig_alignments::{GATK_EXCEPTION, ILLEGAL_ARGUMENT};
+
 /// The consequence words, as `GATKSVVCFConstants` spells them in the output.
 pub const LOF: &str = "PREDICTED_LOF";
 pub const INT_EXON_DUP: &str = "PREDICTED_INTRAGENIC_EXON_DUP";
@@ -53,20 +56,21 @@ pub const PROTEIN_CODING_CONSEQUENCES: &[&str] = &[
     BREAKEND_EXON,
 ];
 
-/// `GATKSVVCFConstants.StructuralVariantAnnotationType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `GATKSVVCFConstants.StructuralVariantAnnotationType`, in its order, which sorts two segments of
+/// the same interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SvType {
     Del,
     Dup,
-    Cnv,
     Ins,
     Inv,
+    Cpx,
     Bnd,
     Ctx,
-    Cpx,
+    Cnv,
 }
 
-/// The complex subtypes the annotation rules ask about by name.
+/// `GATKSVVCFConstants.ComplexVariantSubtype`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComplexSubtype {
     DDup,
@@ -80,6 +84,8 @@ pub enum ComplexSubtype {
     DelInv,
     InvDel,
     DelInvDel,
+    PiDupFr,
+    PiDupRf,
     CtxPpQq,
     CtxPqQp,
     CtxInv,
@@ -128,6 +134,32 @@ impl Interval {
     pub fn contains(&self, other: &Interval) -> bool {
         self.contig == other.contig && self.start <= other.start && other.end <= self.end
     }
+
+    /// `subtract`, which leaves the last base of `other` in the rest.
+    fn subtract(&self, other: &Interval) -> Result<Interval, AnnotateError> {
+        let refused = |why: String| illegal(format!("SimpleIntervaL::subtract(): {why}"));
+        if !self.overlaps(other) {
+            return Err(refused(format!(
+                "The two intervals need to overlap: {self}, {other}"
+            )));
+        }
+        if other.contains(self) {
+            return Err(refused(format!(
+                "Interval to subtract {other} cannot contain starting interval {self}"
+            )));
+        }
+        if self.start < other.start {
+            Interval::new(&self.contig, self.start, other.start)
+        } else {
+            Interval::new(&self.contig, other.end, self.end)
+        }
+    }
+}
+
+impl std::fmt::Display for Interval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}-{}", self.contig, self.start, self.end)
+    }
 }
 
 /// What this tool refuses, and what it accepts and then crashes on.
@@ -147,6 +179,12 @@ pub enum AnnotateError {
     NumberFormat {
         text: String,
     },
+    /// What is thrown over the intervals of a complex variant.
+    Thrown(Thrown),
+}
+
+fn illegal(message: String) -> AnnotateError {
+    AnnotateError::Thrown(Thrown::non_user(ILLEGAL_ARGUMENT, message))
 }
 
 impl AnnotateError {
@@ -167,6 +205,7 @@ impl AnnotateError {
                 format!("Invalid interval. Contig:{contig} start:{start} end:{end}")
             }
             AnnotateError::NumberFormat { text } => format!("For input string: \"{text}\""),
+            AnnotateError::Thrown(thrown) => thrown.message.clone().unwrap_or_default(),
         }
     }
 }
@@ -501,7 +540,7 @@ pub fn sv_segments(
             let mut out = complex_annotation_intervals(
                 &parse_complex_intervals(&variant.complex_intervals)?,
                 variant.complex_type,
-            );
+            )?;
             if variant.complex_type == Some(ComplexSubtype::DDup) {
                 // The sink site, which a dDUP carries in CHROM and POS rather than in the
                 // intervals field.
@@ -519,7 +558,7 @@ pub fn sv_segments(
                 complex_annotation_intervals(
                     &parse_complex_intervals(&variant.complex_intervals)?,
                     variant.complex_type,
-                )
+                )?
             } else {
                 Vec::new()
             };
@@ -596,42 +635,86 @@ pub fn sv_segments(
     }
 }
 
-/// `parseComplexIntervals`: each item reads `SVTYPE_CHROM:POS-END`.
+/// `parseComplexIntervals`: each item reads `SVTYPE_CHROM:POS-END`, and they come back sorted.
+///
+/// The reference splits an item at EVERY underscore, so the interval on a contig whose name holds
+/// one is all of the contig named before it: `DEL_chr1_KI270706v1_random:5-9` is chr1.
 pub fn parse_complex_intervals(items: &[String]) -> Result<Vec<SvSegment>, AnnotateError> {
     let mut out = Vec::new();
     for item in items {
-        let (type_text, locus) = item.split_once('_').expect("a type and a locus");
-        let (contig, range) = locus.split_once(':').expect("a contig and a range");
-        let (start, end) = range.split_once('-').expect("a start and an end");
-        let parse = |text: &str| {
-            text.parse::<i32>()
-                .map_err(|_| AnnotateError::NumberFormat {
-                    text: text.to_string(),
-                })
-        };
+        // `String.split` drops the empty strings at the end.
+        let mut parts = item.trim_end_matches('_').split('_');
+        let name = parts.next().unwrap_or_default();
+        let sv_type = sv_type_named(name).ok_or_else(|| {
+            illegal(format!(
+                "No enum constant org.broadinstitute.hellbender.tools.spark.sv.utils.GATKSVVCFConstants.StructuralVariantAnnotationType.{name}"
+            ))
+        })?;
+        let locus = parts.next().ok_or_else(|| {
+            AnnotateError::Thrown(Thrown::non_user(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                "Index 1 out of bounds for length 1",
+            ))
+        })?;
+        let (contig, start, end) =
+            crate::sv_call_record::simple_interval(locus).map_err(|error| {
+                let message = error.message();
+                if locus.is_empty() {
+                    illegal(message)
+                } else {
+                    AnnotateError::Thrown(Thrown::user(message))
+                }
+            })?;
         out.push(SvSegment {
-            sv_type: match type_text {
-                "DEL" => SvType::Del,
-                "DUP" => SvType::Dup,
-                "INV" => SvType::Inv,
-                "INS" => SvType::Ins,
-                "CNV" => SvType::Cnv,
-                "CTX" => SvType::Ctx,
-                _ => SvType::Bnd,
-            },
-            interval: Interval::new(contig, parse(start)?, parse(end)?)?,
+            sv_type,
+            interval: Interval::new(&contig, start, end)?,
         });
     }
+    out.sort_by(|one, other| {
+        let key = |segment: &SvSegment| (segment.interval.start, segment.interval.end);
+        (one.interval.contig.cmp(&other.interval.contig))
+            .then_with(|| key(one).cmp(&key(other)))
+            .then_with(|| one.sv_type.cmp(&other.sv_type))
+    });
     Ok(out)
 }
 
-/// `getComplexAnnotationIntervals`, reduced to what the segments carry here: the intervals are
-/// taken as they were parsed.
+/// `getComplexAnnotationIntervals`: the segments a complex variant is annotated by.
+///
+/// An inversion of the copy that was inserted says nothing of the bases it was copied from: it is
+/// dropped when the copy went elsewhere, and loses the duplicated ends, coming last, when the copy
+/// stayed beside them. The source of an `INS_iDEL` is dropped too, being a duplication or a
+/// deletion and nobody knows which.
 pub fn complex_annotation_intervals(
     segments: &[SvSegment],
-    _complex_type: Option<ComplexSubtype>,
-) -> Vec<SvSegment> {
-    segments.to_vec()
+    complex_type: Option<ComplexSubtype>,
+) -> Result<Vec<SvSegment>, AnnotateError> {
+    use ComplexSubtype::{
+        DDup, DDupIDel, DelInvDup, DupInv, DupInvDel, DupInvDup, InsIDel, InvDup,
+    };
+    let mut kept = Vec::new();
+    let mut inversion: Option<Interval> = None;
+    for segment in segments {
+        match (segment.sv_type, complex_type) {
+            (SvType::Inv, Some(DDup | DDupIDel | InsIDel)) | (SvType::Ins, Some(InsIDel)) => {}
+            (SvType::Inv, Some(DupInv | InvDup | DupInvDup | DupInvDel | DelInvDup)) => {
+                inversion = Some(segment.interval.clone());
+            }
+            _ => kept.push(segment.clone()),
+        }
+    }
+    if let Some(mut inversion) = inversion {
+        for segment in segments {
+            if segment.sv_type == SvType::Dup {
+                inversion = inversion.subtract(&segment.interval)?;
+            }
+        }
+        kept.push(SvSegment {
+            sv_type: SvType::Inv,
+            interval: inversion,
+        });
+    }
+    Ok(kept)
 }
 
 /// `getSegmentsForNonCodingAnnotations`: a complex variant's DUP segments are always dispersed, so
@@ -646,6 +729,34 @@ pub fn segments_for_non_coding(segments: &[SvSegment], is_complex: bool) -> Vec<
     } else {
         segments.to_vec()
     }
+}
+
+/// `SVUtils.locatableToSVInterval`, with which the genes' tree is asked for each segment and the
+/// non-coding elements' for those [`segments_for_non_coding`] leaves: a contig the VCF does not
+/// name has no index there, and one read to its end no end.
+pub fn off_the_trees(
+    variant: &Variant,
+    max_breakend_len: i32,
+    have_gtf: bool,
+    contigs: &[String],
+) -> Result<(), AnnotateError> {
+    let dispersed = includes_dispersed_duplication(variant.complex_type);
+    let mut segments = sv_segments(variant, max_breakend_len)?;
+    if !have_gtf {
+        segments = segments_for_non_coding(&segments, dispersed);
+    }
+    for Interval { contig, end, .. } in segments.iter().map(|segment| &segment.interval) {
+        if !contigs.contains(contig) {
+            return Err(illegal(format!(
+                "Contig {contig} not in provided contig ID to name map"
+            )));
+        }
+        if *end == i32::MAX {
+            let message = format!("provided end is negative: {}", i32::MIN);
+            return Err(illegal(message));
+        }
+    }
+    Ok(())
 }
 
 /// `isIntergenic`: true when nothing protein-coding was found. `PARTIAL_DISPERSED_DUP` is not in
@@ -796,9 +907,11 @@ pub fn annotate_structural_variant(
         }
     }
 
+    // Merged whether or not they are used, so segments that cannot be are refused here.
+    let nearest_segments = segments_for_nearest_tss(&non_coding_segments, complex_type)?;
     // The nearest start site, for an intergenic variant that reached no promoter.
     if have_gtf && !consequences.contains(PROMOTER) && intergenic {
-        for segment in segments_for_nearest_tss(&non_coding_segments, complex_type) {
+        for segment in nearest_segments {
             if let Some(gene) = nearest_transcription_start_site(&segment.interval, transcripts) {
                 consequences.add(NEAREST_TSS, &gene);
             }
@@ -813,11 +926,12 @@ pub fn annotate_structural_variant(
 }
 
 /// `getSegmentForNearestTSS`: the subtypes whose remaining segments are merged into one, so that a
-/// complex event gets a single nearest start site from its outer breakpoints.
+/// complex event gets a single nearest start site from its outer breakpoints. Segments that do not
+/// touch are refused, and so is an event left with none.
 pub fn segments_for_nearest_tss(
     segments: &[SvSegment],
     complex_type: Option<ComplexSubtype>,
-) -> Vec<SvSegment> {
+) -> Result<Vec<SvSegment>, AnnotateError> {
     let merged = matches!(
         complex_type,
         Some(ComplexSubtype::InsIDel)
@@ -828,18 +942,35 @@ pub fn segments_for_nearest_tss(
             | Some(ComplexSubtype::DelInvDup)
             | Some(ComplexSubtype::DelInvDel)
     );
-    if !merged || segments.is_empty() {
-        return segments.to_vec();
+    if !merged {
+        return Ok(segments.to_vec());
     }
-    let mut span = segments[0].interval.clone();
-    for segment in &segments[1..] {
-        span.start = span.start.min(segment.interval.start);
-        span.end = span.end.max(segment.interval.end);
+    let thrown = |class, message: String| AnnotateError::Thrown(Thrown::non_user(class, message));
+    let (first, rest) = segments.split_first().ok_or_else(|| {
+        thrown(
+            "java.lang.IndexOutOfBoundsException",
+            "Index 0 out of bounds for length 0".to_string(),
+        )
+    })?;
+    let mut span = first.interval.clone();
+    for next in rest.iter().map(|segment| &segment.interval) {
+        // `SimpleInterval.contiguous`, whose sums wrap as an `int` does.
+        let contiguous = span.contig == next.contig
+            && span.start <= next.end.wrapping_add(1)
+            && next.start <= span.end.wrapping_add(1);
+        if !contiguous {
+            return Err(thrown(
+                GATK_EXCEPTION,
+                format!("The two intervals need to be contiguous: {span} {next}"),
+            ));
+        }
+        span.start = span.start.min(next.start);
+        span.end = span.end.max(next.end);
     }
-    vec![SvSegment {
+    Ok(vec![SvSegment {
         sv_type: SvType::Del,
         interval: span,
-    }]
+    }])
 }
 
 /// `annotateNearestTranscriptionStartSite`: the nearest start site on the SAME contig.
@@ -880,8 +1011,7 @@ pub fn nearest_transcription_start_site(
     best.map(|(_, _, gene)| gene)
 }
 
-/// `ComplexVariantSubtype` by its VCF name, over the subtypes the rules tell apart; the others
-/// (`piDUP_FR`, `piDUP_RF`) are valid and simply carry no rule.
+/// `COMPLEX_VARIANT_SUBTYPE_MAP`: a subtype by its VCF name.
 pub fn complex_subtype(name: &str) -> Option<ComplexSubtype> {
     Some(match name {
         "dDUP" => ComplexSubtype::DDup,
@@ -895,6 +1025,8 @@ pub fn complex_subtype(name: &str) -> Option<ComplexSubtype> {
         "delINV" => ComplexSubtype::DelInv,
         "INVdel" => ComplexSubtype::InvDel,
         "delINVdel" => ComplexSubtype::DelInvDel,
+        "piDUP_FR" => ComplexSubtype::PiDupFr,
+        "piDUP_RF" => ComplexSubtype::PiDupRf,
         "CTX_PP/QQ" => ComplexSubtype::CtxPpQq,
         "CTX_PQ/QP" => ComplexSubtype::CtxPqQp,
         "CTX_INV" => ComplexSubtype::CtxInv,
