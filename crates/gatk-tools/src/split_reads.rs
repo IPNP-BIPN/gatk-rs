@@ -330,7 +330,8 @@ pub type SplitFile = (std::path::PathBuf, Option<Vec<u8>>);
 
 /// [`split_reads_with`] into `directory` as the reads come, holding neither the reads nor the
 /// files: each file waits in a scratch file, put in place once every read is written. The first
-/// refusal, the traversal's or a key's, leaves `directory` as it was. Returns each file in the order the files were opened.
+/// refusal, the traversal's or a key's, leaves `directory` as it was. Returns each file in the
+/// order the files were opened.
 #[allow(clippy::too_many_arguments)]
 pub fn split_reads_to(
     directory: &std::path::Path,

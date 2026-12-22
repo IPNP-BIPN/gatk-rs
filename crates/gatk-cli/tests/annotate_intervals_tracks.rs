@@ -70,7 +70,7 @@ fn a_track_with_a_malformed_line_is_refused() {
     let outcome = gatk_cli::run(&args);
     assert_eq!(outcome.status, 3, "{}", outcome.stderr);
     let refusal = "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing \
-                   htsjdk.tribble.readers.LineIteratorImpl just after record at: chr1:21-30, \
+                   LineIteratorImpl(SynchronousLineReader) just after record at: chr1:21-30, \
                    for input source: ";
     assert!(outcome.stderr.contains(refusal), "{}", outcome.stderr);
 }

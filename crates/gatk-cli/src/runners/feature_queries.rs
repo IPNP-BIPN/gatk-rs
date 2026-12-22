@@ -6,7 +6,9 @@ use super::*;
 use crate::vcf_stream::{Body, Failure, LineReader, Records, LOOKAHEAD};
 use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
 use gatk_tools::variant_filtration::Mask;
-use htsjdk_tribble::{bed, index::TribbleIndex, interval_list, tabix_reader::TabixReader};
+use htsjdk_tribble::index::{self, TribbleIndex};
+use htsjdk_tribble::tabix_reader::{TabixReadError, TabixReader};
+use htsjdk_tribble::{bed, interval_list};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
@@ -19,13 +21,15 @@ enum Codec {
     IntervalList(SamHeader),
     Table,
     Gff3,
+    /// Another of GATK's, of a file without an index, which the first query refuses unread.
+    Unindexed,
 }
 
 /// Why a codec refuses a line: the class and the message of what it throws, and the line.
 struct Unread(&'static str, String, String);
 
 /// Where a feature is, or why its line does not say.
-type Locus = Result<(i32, i32), Unread>;
+type Locus = Result<(String, i32, i32), Unread>;
 
 enum Index {
     Text(TribbleIndex, File),
@@ -38,6 +42,9 @@ enum Index {
 pub(super) struct FeatureQueries {
     path: String,
     codec: Codec,
+    /// The lines a VCF's codec has read, which its refusals count: the header's, and each line as
+    /// often as a query decoded it.
+    lines: usize,
     /// `None` for a file without one, which the first query refuses and nothing before it: with a
     /// `-L` that holds no record, GATK takes an unindexed BED (measured).
     index: Option<Index>,
@@ -67,8 +74,14 @@ impl FeatureQueries {
             Ok(_) => None,
         };
         if let Some(why) = unreadable {
+            // `toUri` ends a directory's name with a slash.
+            let slash = if std::path::Path::new(path).is_dir() {
+                "/"
+            } else {
+                ""
+            };
             return Err(Thrown::user(format!(
-                "Couldn't read file file://{}. Error was: {why}",
+                "Couldn't read file file://{}{slash}. Error was: {why}",
                 java_absolute_path(path)
             )));
         }
@@ -86,8 +99,10 @@ impl FeatureQueries {
             return Self::bcf(path);
         }
         let claimed = gatk_tools::feature_codec::codec_for(path);
+        let mut read = 0;
         let codec = if claimed == Some(gatk_tools::feature_codec::Codec::Vcf) {
-            let (header, _) = lines.read_header().map_err(|_| refused())?;
+            let header;
+            (header, read) = lines.read_header().map_err(|_| refused())?;
             Codec::Vcf(Box::new(
                 htsjdk_vcf::reader::read_vcf(&header).map_err(|_| refused())?,
             ))
@@ -112,6 +127,8 @@ impl FeatureQueries {
                 return Err(refused());
             }
             Codec::Gff3
+        } else if has_unread_format(path) && !has_feature_index(path) {
+            Codec::Unindexed
         } else if has_unread_format(path) {
             return Err(Thrown::non_user(
                 PORT_LIMITATION,
@@ -122,30 +139,42 @@ impl FeatureQueries {
                 ),
             ));
         } else {
-            let path = path.to_string();
+            let path = java_absolute_path(path);
             return Err(Thrown::user(
                 index_feature_file::Refusal::NoSuitableCodecs { path }.message(),
             ));
         };
-        let index = match std::fs::read(index_feature_file::default_output(path)) {
+        let index_path = index_feature_file::default_output(path);
+        let index = match std::fs::read(&index_path) {
             Err(_) => None,
             Ok(bytes) if compressed => {
                 let text = htsjdk_bgzf::read::BgzfReader::new(BufReader::new(open()?));
-                let reader = TabixReader::new(text, &bytes).map_err(|_| refused())?;
+                let reader = TabixReader::new(text, &bytes).map_err(|error| match error {
+                    // The one refusal GATK does not wrap: no `TribbleException`.
+                    TabixReadError::Io(error) if breaks_off(&error) => Thrown::non_user(
+                        "htsjdk.samtools.FileTruncatedException",
+                        format!("Premature end of file: {}", java_absolute_path(&index_path)),
+                    ),
+                    _ => refused(),
+                })?;
                 Some(Index::BlockCompressed(Box::new(reader)))
             }
             Ok(bytes) => {
-                let index = TribbleIndex::read(&bytes).map_err(|_| refused())?;
+                let index = TribbleIndex::read(&bytes).map_err(|_| unread_index(&bytes))?;
                 Some(Index::Text(index, open()?))
             }
         };
-        Ok(Self::new(path, codec, index, Vec::new()))
+        Ok(FeatureQueries {
+            lines: read,
+            ..Self::new(path, codec, index, Vec::new())
+        })
     }
 
     fn new(path: &str, codec: Codec, index: Option<Index>, found: Vec<(String, i32, i32)>) -> Self {
         FeatureQueries {
             path: path.to_string(),
             codec,
+            lines: 0,
             index,
             cached: None,
             found,
@@ -171,6 +200,18 @@ impl FeatureQueries {
         }
         let index = has_feature_index(path).then_some(Index::Bcf);
         Ok(Self::new(path, Codec::Vcf(Box::new(file)), index, found))
+    }
+
+    /// `FeatureDataSource.getSequenceDictionary`, none or one: the contigs of a VCF's header, else
+    /// those of the index.
+    pub(super) fn dictionary(&self) -> Vec<Vec<htsjdk_bam::header::SequenceRecord>> {
+        let lines = match &self.codec {
+            Codec::Vcf(file) => &file.header.lines[..],
+            _ => &[],
+        };
+        let mut dictionary = Vec::new();
+        push_supporting_dictionary(&mut dictionary, lines, &self.path);
+        dictionary
     }
 
     /// `queryAndPrefetch(contig:start-end)`: whatever overlaps it is in the next [`Self::mask`].
@@ -229,15 +270,20 @@ impl FeatureQueries {
         self.last = self.found.len();
         self.cached = Some((contig.to_string(), start, end));
         let mut place = format!("at the first queried after {contig}:{start}");
+        // The first feature a query gives names the contig it is taken to be on, and one on another
+        // ends the block.
+        let mut named = None;
         for text in &texts {
-            for locus in self.codec.features(text) {
-                let (from, to) = locus.map_err(|Unread(class, message, line)| {
+            for locus in self.codec.features(text, self.lines) {
+                self.lines += 1;
+                let (name, from, to) = locus.map_err(|Unread(class, message, line)| {
                     unread_line(Some(path), &line, class, &message, &place)
                 })?;
-                if from > end {
+                if from > end || named.as_ref().is_some_and(|named| *named != name) {
                     break;
                 }
                 if start <= to {
+                    named.get_or_insert(name);
                     self.found.push((contig.to_string(), from, to));
                     place = format!("just after record at: {contig}:{from}-{to}");
                 }
@@ -257,14 +303,14 @@ impl FeatureQueries {
 }
 
 impl Codec {
-    /// The features of `text`, in the order the codec gives them.
-    fn features<'t>(&'t self, text: &'t str) -> Box<dyn Iterator<Item = Locus> + 't> {
+    /// The features of `text`, in the order the codec gives them, which has read `lines` before.
+    fn features<'t>(&'t self, text: &'t str, lines: usize) -> Box<dyn Iterator<Item = Locus> + 't> {
         match self {
             Codec::Vcf(file) => {
-                let mut records = Records::new(Body::Text(text.lines()), file, 0).sites();
+                let mut records = Records::new(Body::Text(text.lines()), file, lines).sites();
                 Box::new(std::iter::from_fn(move || {
                     Some(match records.next()? {
-                        Ok(site) => Ok((site.start as i32, site.stop as i32)),
+                        Ok(site) => Ok((site.contig, site.start as i32, site.stop as i32)),
                         Err(Failure::Record(error)) => Err(Unread(
                             error.class(),
                             error.message().to_string(),
@@ -276,13 +322,13 @@ impl Codec {
             }
             Codec::Bed => Box::new(text.lines().filter_map(|line| {
                 bed::decode(line, bed::StartOffset::One)
-                    .map(|feature| feature.map(|feature| (feature.start, feature.end)))
+                    .map(|feature| feature.map(|one| (one.contig, one.start, one.end)))
                     .map_err(|error| Unread(error.class(), error.message(), line.to_string()))
                     .transpose()
             })),
             Codec::IntervalList(dictionary) => Box::new(text.lines().filter_map(|line| {
                 interval_list::decode(line, Some(dictionary))
-                    .map(|interval| interval.map(|interval| (interval.start, interval.end)))
+                    .map(|interval| interval.map(|one| (one.contig, one.start, one.end)))
                     .map_err(|error| Unread(error.class(), error.message(), line.to_string()))
                     .transpose()
             })),
@@ -297,7 +343,7 @@ impl Codec {
             Codec::Gff3 => match gatk_tools::gene_expression_evaluation::parse_gff3(text) {
                 Ok(features) => Box::new(
                     (features.into_iter())
-                        .map(|feature| Ok((feature.base.start, feature.base.end))),
+                        .map(|one| Ok((one.base.contig, one.base.start, one.base.end))),
                 ),
                 Err(message) => Box::new(std::iter::once(Err(Unread(
                     "htsjdk.tribble.TribbleException",
@@ -305,8 +351,33 @@ impl Codec {
                     String::new(),
                 )))),
             },
+            Codec::Unindexed => Box::new(std::iter::empty()),
         }
     }
+}
+
+/// Whether a block compressed file ends inside a block.
+fn breaks_off(error: &std::io::Error) -> bool {
+    let inner = error.get_ref().and_then(|inner| inner.downcast_ref());
+    matches!(inner, Some(htsjdk_bgzf::read::BgzfError::PrematureEnd))
+}
+
+/// What `IndexFactory.loadIndex` throws at an index file of these `bytes`, which are none.
+fn unread_index(bytes: &[u8]) -> Thrown {
+    let word = |at: usize| Some(i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let message = match (word(0), word(4)) {
+        (Some(index::MAGIC_NUMBER), Some(index::LINEAR | index::INTERVAL_TREE)) => {
+            "Failed to create index from stream."
+        }
+        (Some(magic), Some(kind)) => {
+            return Thrown::non_user(
+                "htsjdk.tribble.TribbleException$UnableToCreateCorrectIndexType",
+                format!("Unknown index type.  magic number: 0x{magic:x}; type {kind}"),
+            )
+        }
+        _ => "Problem detecting index type",
+    };
+    Thrown::non_user("htsjdk.tribble.TribbleException", message)
 }
 
 /// `TableCodec.readActualHeader`, `false` where it refuses: the first line that is no comment must
@@ -322,7 +393,7 @@ fn has_table_header(lines: &mut LineReader) -> std::io::Result<bool> {
 }
 
 /// `TableCodec.decode`, whose first column is a `SimpleInterval`.
-fn table_locus(line: &str) -> Result<Option<(i32, i32)>, Unread> {
+fn table_locus(line: &str) -> Result<Option<(String, i32, i32)>, Unread> {
     if ["HEADER", "#", "track"]
         .iter()
         .any(|start| line.starts_with(start))
@@ -359,7 +430,7 @@ fn table_locus(line: &str) -> Result<Option<(i32, i32)>, Unread> {
         let message = format!("Invalid interval. Contig:{contig} start:{start} end:{end}");
         return Err(Unread(ILLEGAL_ARGUMENT, message, String::new()));
     }
-    Ok(Some((start, end)))
+    Ok(Some((contig, start, end)))
 }
 
 /// `Gff3Codec.canDecode`: by the name, the version directive and the shape of the first feature.

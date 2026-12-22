@@ -46,18 +46,25 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 `grep -rn PORT_LIMITATION crates/` lists every site with its message.
 
 **Feature inputs.** What GATK takes as "any file with features" (`FeatureInput<Feature>`) is read
-through its codecs' rules, with these gaps, each refused and none skipped:
+through its codecs' rules, with these gaps, of which the last is silent:
 
 - `VariantFiltration --mask` reads VCF, BCF, BED, interval_list, table and GFF3, through the index as
   GATK does. The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
   `PortLimitation`.
 - BaseRecalibrator `--known-sites`, Pileup `--metadata` and VariantEval `--strat-intervals` and
   `--known-cnvs` read VCF, BCF and BED. GATK takes the formats above there too.
-- A BED line `BEDCodec` refuses ends the run wherever it is in these files. GATK reads by the index
-  and never meets one its queries stay short of.
-- An unreadable line is quoted as GATK quotes it, but for the object GATK prints before the place:
-  `Error parsing htsjdk.tribble.readers.LineIteratorImpl@1b2c6ec2 just after record at: …` has the
-  object's identity hash, which changes from run to run; the port leaves out `@` and what follows.
+- A line its codec refuses ends the run wherever it is in these files, and in the VCFs that
+  HaplotypeCaller and Mutect2 take beside the reads. GATK reads by the index and never meets a line
+  its queries stay short of, nor parses a genotype nobody asks for: BaseRecalibrator `--known-sites`
+  with a `GT` of `0/7` beside one `ALT` is exit 0 there and exit 3 in the port.
+- An unreadable line is refused in GATK's words, but for two details of a run with `-L`: over a plain
+  VCF the port names the record before the line in the file ("just after record at: c1:598-598")
+  where GATK names the last one of the interval ("at the first queried after c1:1200"), and a `POS`
+  that is no number in a `.vcf.gz` is a bare `java.lang.NumberFormatException` in GATK.
+- Only `--mask` and CalculateGenotypePosteriors `--supporting-callsets` are compared with the run's
+  sequence dictionary. A VCF whose contigs have other lengths, given as VariantAnnotator `--dbsnp` or
+  SelectVariants `--concordance`, is exit 2 in GATK ("Input files best available and features have
+  incompatible contigs") and exit 0 in the port.
 
 **VCF fields htsjdk 5.0.0 reads and the port refuses.** `QUAL` goes through Java's
 `Double.parseDouble`, which takes `50f` and ` 50 `, and an `ALT` of `C,` loses its empty last allele.

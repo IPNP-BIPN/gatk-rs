@@ -162,7 +162,7 @@ fn a_negative_allele_index_ends_a_validation_that_only_warns() {
 fn features(format: &str) -> String {
     let (head, line): (&str, fn(i32) -> String) = match format {
         "vcf" => (
-            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000000>\n\
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
             |at| format!("chr1\t{at}\t.\tAC\tA\t50\t.\t.\n"),
         ),
@@ -279,6 +279,23 @@ fn a_mask_that_does_not_read_is_refused() {
     write("cut.vcf.gz", &bytes);
     assert_eq!(run(&["IndexFeatureFile", "-I", &path("cut.vcf.gz")]).0, 0);
     write("cut.vcf.gz", &bytes[..bytes.len() / 2]);
+    // Sound masks of another assembly, by the lengths in a header and by the names in an index.
+    let other = features("vcf").replace("length=1000", "length=999");
+    write("other.vcf", other.as_bytes());
+    write("other.bed", features("bed").replace("chr1", "1").as_bytes());
+    assert_eq!(run(&["IndexFeatureFile", "-I", &path("other.bed")]).0, 0);
+    write("garbage.bed", features("bed").as_bytes());
+    write("garbage.bed.idx", b"garbage");
+    write("half.bed", features("bed").as_bytes());
+    write("half.vcf.gz", &bytes);
+    for (whole, half) in [
+        ("other.bed.idx", "half.bed.idx"),
+        ("cut.vcf.gz.tbi", "half.vcf.gz.tbi"),
+    ] {
+        let index = std::fs::read(path(whole)).expect("an index");
+        write(half, &index[..index.len() / 2]);
+    }
+    write("none.pileup", b"chr1\t20\tA\t1\t.\tI\n");
     for (name, status, refusal) in [
         (
             "none.bed",
@@ -291,6 +308,29 @@ fn a_mask_that_does_not_read_is_refused() {
             3,
             "GATKException: Error initializing feature reader for path",
         ),
+        (
+            "other.vcf",
+            2,
+            "Input files best available and features have incompatible contigs: Found contigs with \
+             the same name but different lengths",
+        ),
+        ("other.bed", 2, "incompatible contigs: No overlapping contigs found"),
+        (
+            "garbage.bed",
+            3,
+            "htsjdk.tribble.TribbleException: Problem detecting index type",
+        ),
+        (
+            "half.bed",
+            3,
+            "htsjdk.tribble.TribbleException: Failed to create index from stream.",
+        ),
+        (
+            "half.vcf.gz",
+            3,
+            "htsjdk.samtools.FileTruncatedException: Premature end of file: /",
+        ),
+        ("none.pileup", 2, "must support random access"),
     ] {
         let (ran, stderr, _) = masked(&path, name);
         assert_eq!(ran, status, "{name}: {stderr}");
@@ -300,17 +340,19 @@ fn a_mask_that_does_not_read_is_refused() {
     for (format, sound, spoilt, status, refusal) in [
         (
             "vcf",
-            "\t20\t.\tAC\tA\t50",
-            "\t20\t.\tAC\tA\t5x",
+            "\t20\t.\tAC\tA",
+            "\t20\t.\tAC\tQ",
             3,
-            "MalformedFeatureFile: Error parsing",
+            "htsjdk.tribble.TribbleException: The provided VCF file is malformed at approximately \
+             line number 4: unparsable vcf record with allele Q, for input source: ",
         ),
         (
             "bed",
             "\t19\t21",
             "\t1x\t21",
             3,
-            "MalformedFeatureFile: Error parsing",
+            "MalformedFeatureFile: Error parsing LineIteratorImpl(SynchronousLineReader) at the \
+             first queried after chr1:10, for input source: ",
         ),
         (
             "interval_list",
