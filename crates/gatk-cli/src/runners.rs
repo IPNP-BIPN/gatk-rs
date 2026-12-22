@@ -4131,7 +4131,7 @@ pub(crate) fn open_pileup_metadata(
         let source = match codec {
             gatk_tools::feature_codec::Codec::Vcf => PileupMetadata::Vcf(
                 htsjdk_vcf::reader::read_vcf(&text)
-                    .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?
+                    .map_err(malformed_vcf)?
                     .records,
             ),
             gatk_tools::feature_codec::Codec::Bed => PileupMetadata::Bed(
@@ -7044,15 +7044,11 @@ fn left_align_header(
     }
     if arguments.split_multiallelics {
         for key in ["AC", "AF", "AN"] {
-            lines.retain(|line| {
-                !matches!(
-                    line,
-                    htsjdk_vcf::header::HeaderLine::Compound { key: k, id, .. }
-                        if k == "INFO" && id == key
-                )
-            });
+            // A set: the input's line stays beside a standard one that differs from it.
             if let Some(standard) = htsjdk_vcf::standard_header_lines::standard_info_line(key) {
-                lines.push(standard);
+                if !lines.contains(&standard) {
+                    lines.push(standard);
+                }
             }
         }
     }
@@ -7602,6 +7598,15 @@ fn streamed_walk(parser: &Parser, run: impl Fn(bool) -> Outcome) -> Outcome {
         return run(false);
     }
     streamed_first(run)
+}
+
+/// The refusal of a VCF that does not read, in the codec's words.
+fn malformed_vcf(failure: htsjdk_vcf::reader::ReadFailure) -> Thrown {
+    Thrown {
+        failure: Failure::User,
+        exception: failure.error.class(),
+        message: Some(failure.error.message()),
+    }
 }
 
 /// The driving records of a variant walker, once each in the traversal's order.
@@ -9356,15 +9361,11 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     // columns come out sorted whatever order the input had.
     header.samples.sort();
     for key in ["AC", "AF", "AN"] {
-        header.lines.retain(|line| {
-            !matches!(
-                line,
-                htsjdk_vcf::header::HeaderLine::Compound { key: k, id, .. }
-                    if k == "INFO" && id == key
-            )
-        });
+        // A set: the input's line stays beside a standard one that differs from it.
         if let Some(standard) = htsjdk_vcf::standard_header_lines::standard_info_line(key) {
-            header.lines.push(standard);
+            if !header.lines.contains(&standard) {
+                header.lines.push(standard);
+            }
         }
     }
     for (key, id, number, line_type, description) in [
@@ -9570,6 +9571,9 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
             gatk_tools::population_priors::chromosome_counts(&mut vc);
         }
         write(vc)?;
+    }
+    for callset in callsets {
+        callset.finish()?;
     }
     writer.finish(parser)?;
     Ok(None)
@@ -10963,7 +10967,7 @@ where
         None => None,
     };
 
-    let records = records()?;
+    let mut records = records()?;
 
     let mut order = validate::OrderCheck::new();
     let mut covered: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
@@ -10973,7 +10977,8 @@ where
     // overlapping interval and the assignment makes it the last.
     let mut previous_is_reference = false;
     let mut overlapping: Option<gatk_engine::interval::SimpleInterval> = None;
-    for vc in records {
+    let mut refused = None;
+    for vc in records.by_ref() {
         let vc = vc?;
         let vc = vc.borrow();
         // The calls where a check reads them: the alleles', or the chromosome counts' on a record
@@ -10992,8 +10997,9 @@ where
         if validate_gvcf {
             if let Err(error) = order.check(&record) {
                 let error = order.check(&full()).err().unwrap_or(error);
-                if let Some(thrown) = refuse(error) {
-                    return Err(thrown);
+                refused = refuse(error);
+                if refused.is_some() {
+                    break;
                 }
             }
             // The blocks a GVCF writes are adjacent rather than overlapping, so the reference
@@ -11070,11 +11076,30 @@ where
             validate::validate_record(record, input, &types, observed, &rs_ids, &arguments)
         };
         if let Err(error) = check(&record) {
+            // The tool reports a `TribbleException`, and a sample column's bad number is not one.
+            if let (Err(message), Err(parse)) = (&record.genotypes, vc.genotypes.try_get()) {
+                if parse.class == "java.lang.NumberFormatException"
+                    && error.message().ends_with(message)
+                {
+                    return Err(Thrown::non_user(parse.class, message.clone()));
+                }
+            }
             let error = check(&full()).err().unwrap_or(error);
-            if let Some(thrown) = refuse(error) {
-                return Err(thrown);
+            refused = refuse(error);
+            if refused.is_some() {
+                break;
             }
         }
+    }
+    if let Some(refused) = refused {
+        // The reference reads a record ahead, so it meets the next one's refusal first.
+        return Err(match records.next() {
+            Some(Err(malformed)) => malformed,
+            _ => refused,
+        });
+    }
+    if let Some(dbsnp) = dbsnp {
+        dbsnp.finish()?;
     }
 
     if validate_gvcf {
@@ -11492,8 +11517,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         None => None,
     };
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let samples = file.header.samples.clone();
 
     let mut header = htsjdk_vcf::header::VcfHeader::new();
@@ -12073,8 +12097,7 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
         _ => Strategy::OptimalFScore,
     };
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
 
     // `onTraversalStart`'s header: the input's lines less `filtering_status`, a new
     // `filtering_status`, the STRQ and AS_FilterStatus INFO lines, every Mutect FILTER line and the
@@ -16219,7 +16242,7 @@ fn ground_truth_scorer_traverse(
             let (_, text) = open_feature_input(&path)?;
             Some(
                 htsjdk_vcf::reader::read_vcf(&text)
-                    .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?
+                    .map_err(malformed_vcf)?
                     .records,
             )
         }
@@ -18920,8 +18943,7 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
     } else {
         variant_walker_startup(parser, "VariantsToTable")?
     };
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let declared = vcf_declarations(&text);
     let mut fields = arguments(parser, "fields");
     let mut genotype_fields = arguments(parser, "genotype-fields");
@@ -20161,8 +20183,7 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
     if let Some(path) = &dbsnp {
         open_feature_input(path)?;
     }
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
 
     // `--only-output-calls-starting-in-intervals` is STARTS_IN by another name.
     let starts_in = flag(parser, "only-output-calls-starting-in-intervals");
@@ -20475,8 +20496,7 @@ fn read_bed_features(path: &str) -> Result<Vec<gatk_tools::variant_eval_engine::
     let (_, text) = open_feature_input(path)?;
     let mut features = Vec::new();
     if path.ends_with(".vcf") || path.ends_with(".vcf.gz") {
-        let file = htsjdk_vcf::reader::read_vcf(&text)
-            .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+        let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
         for record in file.records {
             features.push(gatk_tools::variant_eval_engine::Feature {
                 contig: record.contig,
@@ -20803,7 +20823,7 @@ fn variant_eval_report_run(
             let (_, text) = open_feature_input(&path)?;
             Some(
                 htsjdk_vcf::reader::read_vcf(&text)
-                    .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?
+                    .map_err(malformed_vcf)?
                     .records,
             )
         }
@@ -21234,8 +21254,7 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
     let open_features = |path: &str| {
         VcfInput::open(path, stream, |path| {
             let (_, text) = open_feature_input(path)?;
-            let file = htsjdk_vcf::reader::read_vcf(&text)
-                .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+            let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
             Ok((text, file))
         })
     };
@@ -21505,7 +21524,7 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
             record.genotypes = Vec::new().into();
         }
         if stream {
-            return writer.write_strict(&encoder, &record);
+            return writer.write(&encoder, &record);
         }
         written.push(record);
         Ok(())
@@ -21621,9 +21640,15 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
         emit(annotated)?;
     }
     drop(random);
+    for records in (dbsnp_records.into_iter())
+        .chain(comp_records)
+        .chain(resource_records)
+    {
+        records.finish()?;
+    }
 
     for record in &written {
-        writer.write_strict(&encoder, record)?;
+        writer.write(&encoder, record)?;
     }
     writer.finish(parser)?;
     Ok(None)
@@ -21692,8 +21717,7 @@ fn read_dbsnp(path: &str) -> Result<gatk_tools::genotype_gvcfs::Dbsnp, Thrown> {
         return Ok(dbsnp);
     }
     let (_, text) = open_feature_input(path)?;
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     Ok(Dbsnp::new(file.records))
 }
 
@@ -21798,8 +21822,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
              sites.In both cases, variant sites are genotyped as usual.",
         ));
     }
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let dictionary = vcf_dictionary(&text);
     let mut force_output: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
     for query in &force_output_strings {
@@ -22245,8 +22268,7 @@ pub fn remove_nearby_indels(parser: &Parser) -> Outcome {
     // without it however sensible the default looks.
     let spacing = number_or(parser, "min-indel-spacing", 1);
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let records: Vec<htsjdk_vcf::variant::VariantContext> = kept.into_iter().cloned().collect();
 
@@ -22608,8 +22630,7 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
 
     let refuse = update_vcf_sequence_dictionary_refusal;
 
@@ -23342,6 +23363,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             }
         }
     }
+    tracks.finish()?;
     for (_, vc) in pending.drain() {
         emit(vc)?;
     }
@@ -23674,6 +23696,13 @@ impl SelectTracks<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Once the traversal is over.
+    fn finish(self) -> Result<(), Thrown> {
+        (self.discordance.into_iter())
+            .chain(self.concordance)
+            .try_for_each(FeatureLookup::finish)
     }
 }
 
@@ -24352,27 +24381,6 @@ impl VariantStreamWriter {
     }
 
     pub(crate) fn write(
-        &mut self,
-        encoder: &htsjdk_vcf::encoder::VcfEncoder,
-        record: &htsjdk_vcf::variant::VariantContext,
-    ) -> Result<(), Thrown> {
-        let mut line = std::mem::take(&mut self.line);
-        line.clear();
-        encoder
-            .encode_into(record, &mut line)
-            .map_err(|error| Thrown {
-                failure: Failure::User,
-                exception: "org.broadinstitute.hellbender.exceptions.UserException",
-                message: Some(format!("{error:?}")),
-            })?;
-        line.push('\n');
-        self.write_line(&line)?;
-        self.line = line;
-        Ok(())
-    }
-
-    /// [`Self::write`] as [`encode_vcf_until_refused`] writes a record.
-    fn write_strict(
         &mut self,
         encoder: &htsjdk_vcf::encoder::VcfEncoder,
         record: &htsjdk_vcf::variant::VariantContext,
@@ -26274,8 +26282,7 @@ pub fn numt_filter_tool(parser: &Parser) -> Outcome {
     };
     let illegal = |message: String| Thrown::non_user("java.lang.IllegalArgumentException", message);
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let mut header = file.header.clone();
     if !header.has_filter_line(numt::FILTER_NAME) {
@@ -26385,8 +26392,7 @@ pub fn mt_low_heteroplasmy_filter_tool(parser: &Parser) -> Outcome {
         max_allowed_low_hets: number_or(parser, "max-allowed-low-hets", 3),
     };
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let mut header = file.header.clone();
     if !header.has_filter_line(low_het::FILTER_NAME) {
@@ -26609,8 +26615,7 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
         message: Some(error.message()),
     };
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let mut header = average::header_with_averages(&file.header, &annotations).map_err(refused)?;
     let keep = variant_output_filter(parser, intervals.as_deref())?;
@@ -26781,6 +26786,14 @@ impl<'a> FeatureLookup<'a> {
         }
     }
 
+    /// Once the traversal is over: what the reference read past its last record is read too.
+    fn finish(self) -> Result<(), Thrown> {
+        match self {
+            FeatureLookup::Whole(_) => Ok(()),
+            FeatureLookup::Streamed(window) => window.finish().ok_or_else(streamed_run_restart),
+        }
+    }
+
     /// The records overlapping `record`, in the file's order.
     fn overlapping(
         &self,
@@ -26920,8 +26933,7 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
         };
-        let file = htsjdk_vcf::reader::read_vcf(&text)
-            .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+        let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
         Ok((text, file))
     };
     let mut resources = Vec::new();
@@ -26935,8 +26947,7 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
     let indel_tranches =
         tranches::validate_tranches(&doubles("indel-tranche", 99.4)).map_err(refused)?;
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let kept = if stream {
         Vec::new()
     } else {
@@ -27093,6 +27104,9 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
                 }
             }
         }
+    }
+    for (_, _, resource) in lookups {
+        resource.finish()?;
     }
     let (snp_cutoffs, indel_cutoffs) = match tranches::cutoffs(
         &snp_scores,
@@ -27880,8 +27894,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
             } else {
                 String::from_utf8_lossy(&recal_bytes).into_owned()
             };
-            htsjdk_vcf::reader::read_vcf(&recal_text)
-                .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?
+            htsjdk_vcf::reader::read_vcf(&recal_text).map_err(malformed_vcf)?
         }),
     };
     let recal_indexed = has_feature_index(&recal_path);
@@ -30374,6 +30387,10 @@ pub(crate) fn encode_refusal(error: htsjdk_vcf::encoder::EncodeError) -> Thrown 
                  headers by default."
             ),
         ),
+        htsjdk_vcf::encoder::EncodeError::UnavailableGenotype(_) => Thrown::non_user(
+            "java.lang.IllegalStateException",
+            "GTs cannot be missing for some samples if they are available for others in the record",
+        ),
         other => Thrown::user(format!("{other:?}")),
     }
 }
@@ -30606,8 +30623,7 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         annotate::AnnotateError::InvalidInterval { .. } => illegal(error.message()),
     };
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let contigs: Vec<String> = sequence_dictionary_of(&file.header)
         .into_iter()
         .map(|(name, _)| name)
@@ -31431,8 +31447,7 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
         _ => ff::AlleleFrequencySource::Exac,
     };
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(malformed_vcf)?;
     let description = file.header.lines.iter().find_map(|line| match line {
         HeaderLine::Compound {
             key,

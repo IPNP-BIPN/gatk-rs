@@ -333,6 +333,33 @@ fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     Some((contig, start, stop))
 }
 
+/// Whether a record line without an `END` is one the codec decodes, whatever its genotypes: the
+/// shapes nearly every line has. `false` only means that decoding it will tell.
+fn ordinary(line: &str, genotypes: bool) -> bool {
+    let bases = |allele: &str| {
+        let plain =
+            |base: u8| matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N');
+        !allele.is_empty() && allele.bytes().all(plain)
+    };
+    let mut fields = line.split('\t');
+    let mut next = || fields.next().unwrap_or("");
+    let (contig, start, id, reference) = (next(), next(), next(), next());
+    let (alternates, quality, filter, info) = (next(), next(), next(), next());
+    !contig.is_empty()
+        && start.parse::<i64>().is_ok()
+        && !id.is_empty()
+        && bases(reference)
+        && alternates.split(',').enumerate().all(|(index, allele)| {
+            let mut before = alternates.split(',').take(index).chain([reference]);
+            bases(allele) && !before.any(|other| other.eq_ignore_ascii_case(allele))
+        })
+        && (quality == "." || quality.parse::<f64>().is_ok())
+        && !matches!(filter, "" | "0")
+        && !info.is_empty()
+        && !info.contains(' ')
+        && fields.next().is_some() == genotypes
+}
+
 /// Where [`Records::within`] is in its intervals.
 struct Traversal {
     /// The intervals' starts and ends, and the part of them each contig has until the file reaches
@@ -438,8 +465,8 @@ impl Traversal {
 /// tool that queries a feature input at each of its own records needs of it. Their genotypes are
 /// what the records given to [`Window::new`] do with them.
 ///
-/// Lines the traversal has passed are not decoded, and lines it never reaches are not read: the
-/// reference queries by the index, so it does not see them either.
+/// Lines the traversal has passed are not decoded, but for one that may be malformed, and lines it
+/// never reaches are not read: the reference queries by the index, so it does not see them either.
 // shortcut: everything before the traversal's first record is read and passed over; seek by the
 // index when a feature input is much larger than the traversal it serves.
 pub struct Window<'a> {
@@ -454,7 +481,13 @@ pub struct Window<'a> {
     contig: (String, Option<usize>),
     read: (usize, i64),
     reached: (usize, i64),
+    /// How far the reference has read: see [`LOOKAHEAD`].
+    cached: (usize, i64),
 }
+
+/// `VariantWalkerBase.DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES`: a query its feature cache does not hold decodes
+/// every record from its start to this many bases past its end.
+const LOOKAHEAD: i64 = 100_000;
 
 impl<'a> Window<'a> {
     /// `order` is the contigs in the traversal's order.
@@ -468,7 +501,59 @@ impl<'a> Window<'a> {
             contig: (String::new(), None),
             read: (0, 0),
             reached: (0, 0),
+            cached: (0, 0),
         }
+    }
+
+    /// The next record line's rank and start, and its stop when no `END` can move it, or what is
+    /// pending; `None` at the end. The outer `None` is [`Self::reach`]'s.
+    #[allow(clippy::type_complexity)]
+    fn next_line(&mut self) -> Option<Option<((usize, i64), Option<i64>)>> {
+        if let Some(pending) = self.pending.take() {
+            return Some(Some(pending));
+        }
+        while !self.ended {
+            if !self.records.read_line().ok()? {
+                self.ended = true;
+                break;
+            }
+            if self.records.line.starts_with('#') {
+                continue;
+            }
+            let (name, position, stop) = line_span(&self.records.line)?;
+            if name != self.contig.0 {
+                self.contig = (name.to_string(), self.ranks.get(name).copied());
+            }
+            let Some(rank) = self.contig.1 else {
+                continue;
+            };
+            if (rank, position) < self.read {
+                return None;
+            }
+            self.read = (rank, position);
+            return Some(Some((self.read, stop)));
+        }
+        Some(None)
+    }
+
+    /// `None` when the line, which no query asks for, does not decode.
+    fn pass_over(&mut self, ends: Option<i64>) -> Option<()> {
+        if ends.is_none() || !ordinary(&self.records.line, !self.records.samples.is_empty()) {
+            self.records.decode().ok()?;
+        }
+        Some(())
+    }
+
+    /// The rest of what the reference read, once the traversal is over. `None` when a line of it
+    /// does not decode.
+    pub fn finish(mut self) -> Option<()> {
+        while let Some((at, ends)) = self.next_line()? {
+            if at > self.cached {
+                break;
+            }
+            self.pass_over(ends)?;
+        }
+        Some(())
     }
 
     /// The window moved to `[start, stop]`, after which [`Self::sites`] holds every record that
@@ -485,36 +570,16 @@ impl<'a> Window<'a> {
         self.reached = (rank, start);
         self.held
             .retain(|record| record.stop >= start || record.start >= start);
-        while !self.ended {
-            let (at, ends) = match self.pending.take() {
-                Some(at) => at,
-                None => {
-                    if !self.records.read_line().ok()? {
-                        self.ended = true;
-                        break;
-                    }
-                    if self.records.line.starts_with('#') {
-                        continue;
-                    }
-                    let (name, position, stop) = line_span(&self.records.line)?;
-                    if name != self.contig.0 {
-                        self.contig = (name.to_string(), self.ranks.get(name).copied());
-                    }
-                    let Some(rank) = self.contig.1 else {
-                        continue;
-                    };
-                    if (rank, position) < self.read {
-                        return None;
-                    }
-                    self.read = (rank, position);
-                    (self.read, stop)
-                }
-            };
+        if self.cached < (rank, stop) {
+            self.cached = (rank, stop + LOOKAHEAD);
+        }
+        while let Some((at, ends)) = self.next_line()? {
             if at > (rank, stop) {
                 self.pending = Some((at, ends));
                 break;
             }
             if at.0 < rank || (at.1 < start && ends.is_some_and(|stop| stop < start)) {
+                self.pass_over(ends)?;
                 continue;
             }
             let record = self.records.decode().ok()??;
@@ -640,6 +705,59 @@ mod tests {
         assert!(moving.reach("other", 5, 5).is_none());
         let unsorted = "1\t10\t.\tA\tC\t.\t.\t.\tGT\t0/1\n1\t9\t.\tA\tC\t.\t.\t.\tGT\t0/1\n";
         assert!(window(unsorted).reach("1", 20, 20).is_none());
+    }
+
+    /// A line no query asks for is refused all the same when the codec refuses it, up to where the
+    /// reference has read, and `ordinary` vouches for none that it does.
+    #[test]
+    fn a_malformed_line_passed_over_is_refused() {
+        let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let passes = |position: i64, rest: &str| {
+            let body = format!("1\t{position}\t{rest}\n");
+            let records = Records::new(Body::Text(body.lines()), &file, 2);
+            let mut window = Window::new(records, ["1", "2"].into_iter());
+            let after = window.reach("1", 50, 50).is_some() && window.finish().is_some();
+            // Passed over in the middle of the traversal, and with its contig.
+            let records = Records::new(Body::Text(body.lines()), &file, 2);
+            let mut window = Window::new(records, ["1", "2"].into_iter());
+            let within = window.reach("2", 50, 50).is_some();
+            (after, within)
+        };
+        let good = [
+            ".\tA\tC\t.\t.\t.",
+            "rs1\tac\tT,<DEL>,*\t50.1\tq10;q20\tDP=1;AF=0.1,0.2",
+            ".\tN\t.\t-1\tPASS\tEND=70",
+            ".\tA\tA[2:7[\t1e3\tPASS\tDB",
+        ];
+        let bad = [
+            "\tA\tC\t.\t.\t.",
+            ".\t\tC\t.\t.\t.",
+            ".\tA\t\t.\t.\t.",
+            ".\tA\tC,\t.\t.\t.",
+            ".\tA\ta\t.\t.\t.",
+            ".\tA\tC,c\t.\t.\t.",
+            ".\tR\tC\t.\t.\t.",
+            ".\t<A>\tC\t.\t.\t.",
+            ".\tA\tI2\t.\t.\t.",
+            ".\tA\tC\tx\t.\t.",
+            ".\tA\tC\t\t.\t.",
+            ".\tA\tC\t.\t0\t.",
+            ".\tA\tC\t.\t\t.",
+            ".\tA\tC\t.\t.\t",
+            ".\tA\tC\t.\t.\tA B",
+            ".\tA\tC\t.\t.\tEND=x",
+            ".\tA\tC\t.\t.\t.\tGT\t0/1",
+        ];
+        for position in [10, 60, 100_050] {
+            for rest in good {
+                assert_eq!(passes(position, rest), (true, true), "{position} {rest}");
+            }
+            for rest in bad {
+                assert_eq!(passes(position, rest), (false, false), "{position} {rest}");
+            }
+        }
+        assert_eq!(passes(100_051, bad[0]), (true, false));
     }
 
     /// Over a sorted file, `within` hands over what the traversal of the whole file's records does.
