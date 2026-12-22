@@ -1314,12 +1314,11 @@ mod dbsnp_tests {
         let cursor = Dbsnp::cursor(
             Box::new(std::iter::empty()),
             Box::new(|contig, start| {
-                let mut from = records().into_iter().skip_while({
+                let from = records().into_iter().skip_while({
                     let contig = contig.to_string();
                     move |record| record.contig != contig || record.start < start - 3
                 });
-                let first = from.next()?;
-                Some(Box::new(std::iter::once(first).chain(from).map(Ok)) as DbsnpRecords)
+                Some(Box::new(from.map(Ok)) as DbsnpRecords)
             }),
         );
         for (contig, start) in [
