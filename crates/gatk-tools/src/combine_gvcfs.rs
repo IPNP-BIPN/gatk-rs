@@ -809,7 +809,7 @@ impl Closing<'_> {
                 (Some(base), _)
                 | (
                     None,
-                    Form::Block {
+                    &Form::Block {
                         reference: base, ..
                     },
                 ) => Allele::create(&[base], true).map_err(|error| Failure::Runtime {
