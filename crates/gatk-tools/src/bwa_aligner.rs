@@ -14,6 +14,8 @@
 use std::path::PathBuf;
 
 use bwa_mem3_rs::{AlignScratch, BwaIndex, IdBases, MemOpts, MemPeStat, ReadBatch, RecordOrigin};
+#[cfg(target_arch = "x86_64")]
+use gatk_engine::pair_hmm::Kernel;
 use htsjdk_bam::cigar::Cigar;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -36,7 +38,7 @@ impl ImageIndex {
     pub fn from_image(image: &[u8]) -> Result<ImageIndex, String> {
         // bwa-mem3-sys compiles all but its kernels for AVX2, which would be a SIGILL, not an error.
         #[cfg(target_arch = "x86_64")]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !Kernel::available().contains(&Kernel::Avx2) {
             return Err("BWA needs an x86-64 CPU with AVX2".to_string());
         }
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
