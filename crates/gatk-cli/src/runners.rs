@@ -1841,11 +1841,14 @@ pub(crate) fn feature_index_refusal(display: &str, path: &str) -> Result<(), Thr
             .iter()
             .any(|index| std::path::Path::new(&format!("{path}{index}")).exists());
     if blocked {
-        return Err(Thrown::user(format!(
-            "An index is required but was not found for file {display}. Support for unindexed \
-             block-compressed files has been temporarily disabled. Try running IndexFeatureFile \
-             on the input."
-        )));
+        return Err(Thrown::of_class(
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingIndex",
+            format!(
+                "An index is required but was not found for file {display}. Support for unindexed \
+                 block-compressed files has been temporarily disabled. Try running \
+                 IndexFeatureFile on the input."
+            ),
+        ));
     }
     Ok(())
 }

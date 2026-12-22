@@ -14,8 +14,9 @@ const SHORT: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n\
                      @RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n";
 
 /// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{bam}` and
-/// `{sam}` for one of that name, `{ref}` and `{sites}` for a reference and for no known site: the
-/// exit status, the standard error and the output, empty where there is none.
+/// `{sam}` and `{vcf}` for one of that name, `{ref}` for a reference, `{sites}` and `{unindexed}` for
+/// no known site, with an index and without: the exit status, the standard error and the output,
+/// empty where there is none.
 fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let dir = std::env::temp_dir().join(format!("gatk-cli-reads-{case}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -31,6 +32,14 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     ] {
         std::fs::write(path(name), text).expect("an input");
     }
+    if args.contains(&"{sites}") {
+        let index = [
+            "IndexFeatureFile".to_string(),
+            "-I".into(),
+            path("sites.vcf"),
+        ];
+        assert_eq!(gatk_cli::run(&index).status, 0, "{case}");
+    }
     let args: Vec<String> = args
         .iter()
         .map(|arg| match *arg {
@@ -39,14 +48,11 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
             "{bam}" => path("out.bam"),
             "{sam}" => path("out.sam"),
             "{ref}" => path("ref.fasta"),
-            "{sites}" => path("sites.vcf"),
+            "{sites}" | "{unindexed}" => path("sites.vcf"),
+            "{vcf}" => path("out.vcf"),
             arg => arg.to_string(),
         })
         .collect();
-    if args.contains(&path("sites.vcf")) {
-        let index = ["IndexFeatureFile", "-I", &path("sites.vcf")].map(str::to_string);
-        assert_eq!(gatk_cli::run(&index).status, 0, "{case}: the index");
-    }
     let outcome = gatk_cli::run(&args);
     let bam = || -> std::io::Result<String> {
         let bytes = std::fs::read(path("out.bam"))?;
@@ -421,7 +427,7 @@ fn a_pileup_of_no_interval_is_empty() {
 }
 
 /// The shards of the Spark walkers are compared with the contig of each read, which an unmapped one
-/// does not have. Measured in `PileupSpark`; the other two are from the source.
+/// does not have. Measured in the three tools.
 #[test]
 fn an_unmapped_read_stops_the_sharding() {
     let read = "b\t4\tchr1\t120\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
@@ -439,6 +445,11 @@ fn an_unmapped_read_stops_the_sharding() {
             "Can't do comparison because Locatables' contigs not found in sequence dictionary";
         assert!(stderr.contains(refusal), "{tool}: {stderr}");
     }
+    // Among the lines of a SAM it overlaps no contig, and is not loaded.
+    let args = "HaplotypeCallerSpark -I {in} -R {ref} -O {vcf}";
+    let args = format!("{args} --disable-tool-default-read-filters true");
+    let (status, stderr, _) = run("lines", &sam, &args.split(' ').collect::<Vec<_>>());
+    assert_eq!(status, 0, "{stderr}");
 }
 
 /// The writer of a single BAM asks for the references in order, for its index, and no more.
@@ -624,6 +635,59 @@ fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
     let (status, stderr, _) = run("spelled", &sam, print);
     assert_eq!(status, 0, "{stderr}");
 }
+
+/// Known sites are queried, which takes their index. The Spark tools ask for it in a task, so its
+/// lack is no error of the user's, and with no read to query for it is not missed.
+#[test]
+fn known_sites_without_an_index_are_refused_by_a_task() {
+    let read = matching(9, "10M", 10, "RG:Z:g1");
+    let missing = "java.io.FileNotFoundException: File file:/none.vcf does not exist";
+    for (tool, sam, sites, expected, refusal) in [
+        (
+            "BaseRecalibratorSpark -O {out}",
+            &read[..],
+            "{unindexed}",
+            3,
+            RANDOM_ACCESS,
+        ),
+        (
+            "BQSRPipelineSpark -O {bam}",
+            &read,
+            "{unindexed}",
+            3,
+            RANDOM_ACCESS,
+        ),
+        (
+            "ReadsPipelineSpark -O {vcf}",
+            &read,
+            "{unindexed}",
+            3,
+            RANDOM_ACCESS,
+        ),
+        (
+            "BaseRecalibratorSpark -O {out}",
+            SHORT,
+            "{unindexed}",
+            0,
+            "",
+        ),
+        (
+            "BaseRecalibratorSpark -O {out}",
+            SHORT,
+            "/none.vcf",
+            3,
+            missing,
+        ),
+    ] {
+        let command = format!("{tool} -I {{in}} -R {{ref}} --known-sites {sites}");
+        let command: Vec<_> = command.split(' ').collect();
+        let (status, stderr, _) = run("unindexed", sam, &command);
+        assert_eq!(status, expected, "{command:?}: {stderr}");
+        assert!(stderr.contains(refusal), "{command:?}: {stderr}");
+    }
+}
+
+const RANDOM_ACCESS: &str = "must support random access to enable queries by interval";
 
 /// To Java a quality of 128 or more is negative: too low to be recalibrated or counted, and refused
 /// where a read is given its qualities. Measured in the recalibration tools and

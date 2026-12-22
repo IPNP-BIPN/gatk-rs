@@ -1120,8 +1120,17 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         read_filter(parser, &filters, &header)?
     };
     let transform_mapping_quality = flag(parser, "transform-dragen-mapping-quality");
-    // `getReads`; the pipeline has done its own.
+    // `getReads`; the pipeline has done its own. An index gives an unmapped read where its mate put
+    // it; among the lines of a SAM, each looked at for itself, it overlaps nothing.
+    let lines = arguments(parser, "input")
+        .concat()
+        .to_lowercase()
+        .ends_with(".sam");
     let is_loaded = |read: &htsjdk_bam::record::BamRecord| {
+        let end = match read.read_unmapped() && !lines {
+            true => read.alignment_start,
+            false => read.alignment_end(),
+        };
         pipeline
             || loaded.iter().any(|interval| {
                 header
@@ -1129,7 +1138,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                     .get(read.reference_index.max(0) as usize)
                     .is_some_and(|sequence| sequence.name == interval.contig)
                     && read.alignment_start <= interval.end
-                    && read.alignment_end() >= interval.start
+                    && end >= interval.start
             })
     };
     let prepare = |mut read: htsjdk_bam::record::BamRecord| -> Result<_, Thrown> {

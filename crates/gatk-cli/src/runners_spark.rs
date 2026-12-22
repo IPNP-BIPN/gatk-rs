@@ -1976,7 +1976,7 @@ fn sv_partitioned_metadata(
     builder.finish().map_err(sv_metadata_failure)
 }
 
-fn evidence_task_failure(message: &str) -> Thrown {
+pub(super) fn evidence_task_failure(message: &str) -> Thrown {
     eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
     Thrown::non_user(
         "org.apache.spark.SparkException",
