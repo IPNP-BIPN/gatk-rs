@@ -1681,10 +1681,10 @@ Over the whole of chr20, 4 threads, one run each, the output also identical: `Ha
 
 What is left in `HaplotypeCaller`: on this region the Java-order PairHMM (35% of the time), the
 allocator (14%, spread; entry 7 says why the system's stays) and assembly (16%, spread); in a dense
-region, chr20:28.5-28.7 Mb, the PairHMM is 85% (entry 13). In memory, what is left is the contig's bases and the
-allocator's fragmentation. `GenomicsDBImport` is unchanged: half of it is the C zlib deflate
-TileDB's bytes need. `GenotypeGVCFs --include-non-variant-sites` spends 45% in the allocator, a
-record at a time.
+region, chr20:28.5-28.7 Mb, the PairHMM is 85% (entry 13). In memory, what is left is the contig's
+bases and the allocator's fragmentation. `GenomicsDBImport` is unchanged: half of it is the C zlib
+deflate TileDB's bytes need. `GenotypeGVCFs --include-non-variant-sites` spends 45% in the
+allocator, a record at a time.
 
 ## 13. The PairHMM answers that do not count
 
@@ -1707,14 +1707,14 @@ order's, bit for bit. The callers' goldens run the default, but most of their re
 haplotypes for fgkl.
 
 **Result.** HG002 chr20, 4 threads, one run each, macOS arm64, the output identical once decompressed.
-The machine was shared, so the instructions retired are the firmer figure.
+The machine was shared, so only the instructions retired are given.
 
-| | Instructions | CPU | Peak RSS |
-|---|---:|---:|---:|
-| `HaplotypeCaller` | 8,686 → 6,609 G | 476 → 382 s | 401 → 487 MiB |
-| `HaplotypeCaller -ERC GVCF` | 10,464 → 8,373 G | 652 → 532 s | 430 → 435 MiB |
-| `Mutect2` | 9,691 → 7,592 G | 582 → 461 s | 395 → 464 MiB |
-| `Mutect2`, resource, panel, F1R2 | 11,043 → 8,932 G | 646 → 575 s | 388 → 460 MiB |
+| | Instructions |
+|---|---:|
+| `HaplotypeCaller` | 8,686 → 6,609 G |
+| `HaplotypeCaller -ERC GVCF` | 10,464 → 8,373 G |
+| `Mutect2` | 9,691 → 7,592 G |
+| `Mutect2`, resource, panel, F1R2 | 11,043 → 8,932 G |
 
 **What was tried and left out.** Two rows of the Java-order sweep at a time, for the same bits: 8%
 more cycles, since the arithmetic bounds it and not the wait on a row's deletions. fgkl below 16
