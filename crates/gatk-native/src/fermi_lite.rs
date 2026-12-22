@@ -11,7 +11,7 @@
 use gatk_fermilite::{assemble_read_data, Contig, FmlOpt};
 use jni::objects::{JByteBuffer, JClass};
 use jni::sys::{jobject, jstring};
-use jni::JNIEnv;
+use jni::{Env, EnvUnowned};
 
 use crate::{guard, jni_error};
 
@@ -145,7 +145,7 @@ pub(crate) unsafe fn free_buffer(data: *mut u8) {
     )));
 }
 
-pub(crate) fn new_direct_buffer(env: &mut JNIEnv<'_>, bytes: &[u8]) -> Result<jobject, String> {
+pub(crate) fn new_direct_buffer(env: &mut Env<'_>, bytes: &[u8]) -> Result<jobject, String> {
     let (data, len) = leak_buffer(bytes);
     // SAFETY: `data` is `len` bytes that live until `destroyByteBuffer`.
     match unsafe { env.new_direct_byte_buffer(data, len) } {
@@ -158,7 +158,7 @@ pub(crate) fn new_direct_buffer(env: &mut JNIEnv<'_>, bytes: &[u8]) -> Result<jo
 }
 
 pub(crate) fn direct_bytes<'a>(
-    env: &mut JNIEnv<'_>,
+    env: &mut Env<'_>,
     buffer: &'a JByteBuffer<'_>,
 ) -> Result<&'a [u8], String> {
     let address = env.get_direct_buffer_address(buffer).map_err(jni_error)?;
@@ -171,7 +171,7 @@ pub(crate) fn direct_bytes<'a>(
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_createDefaultOptions<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jobject {
     guard(&mut env, std::ptr::null_mut(), |env| {
@@ -183,7 +183,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteA
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_createAssemblyData<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     opts: JByteBuffer<'local>,
     reads: JByteBuffer<'local>,
@@ -200,7 +200,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteA
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_destroyByteBuffer<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     buffer: JByteBuffer<'local>,
 ) {
@@ -216,7 +216,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteA
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_getVersion<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
     guard(&mut env, std::ptr::null_mut(), |env| {

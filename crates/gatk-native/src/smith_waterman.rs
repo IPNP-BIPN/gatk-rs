@@ -6,7 +6,7 @@ use gatk_engine::smith_waterman::{
 };
 use jni::objects::{JByteArray, JClass, JIntArray};
 use jni::sys::{jint, jstring};
-use jni::JNIEnv;
+use jni::EnvUnowned;
 
 use crate::{guard, jni_error};
 
@@ -42,7 +42,7 @@ pub fn align(
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustSmithWaterman_alignNative<'local>(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     reference: JByteArray<'local>,
     alternate: JByteArray<'local>,
@@ -64,7 +64,8 @@ pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustSmithWaterman_alignNat
         );
         let (cigar, alignment_offset) =
             align(&reference, &alternate, parameters, overhang_strategy)?;
-        env.set_int_array_region(&offset, 0, &[alignment_offset])
+        offset
+            .set_region(env, 0, &[alignment_offset])
             .map_err(jni_error)?;
         Ok(env.new_string(cigar).map_err(jni_error)?.into_raw())
     })

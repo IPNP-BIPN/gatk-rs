@@ -17,8 +17,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use clap::Parser;
 use gatk_tools::bwa_aligner::{fasta_from_image, ContigAligner, ContigAlignment};
 use jni::objects::{JByteBuffer, JClass, JString};
+use jni::strings::JNIString;
 use jni::sys::{jboolean, jint, jlong, jobject, jstring, JNI_FALSE, JNI_TRUE};
-use jni::JNIEnv;
+use jni::{jni_str, Env, EnvUnowned};
 
 use crate::fermi_lite::{direct_bytes, free_buffer, new_direct_buffer};
 use crate::{guard, jni_error};
@@ -728,15 +729,15 @@ fn indexed_prefixes() -> &'static Mutex<HashMap<String, PathBuf>> {
     PREFIXES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn string(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
-    Ok(env.get_string(s).map_err(jni_error)?.into())
+fn string(env: &mut Env<'_>, s: &JString<'_>) -> Result<String, String> {
+    s.try_to_string(env).map_err(jni_error)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createReferenceIndex<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     reference: JString<'local>,
     prefix: JString<'local>,
@@ -748,8 +749,8 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
         let algorithm = string(env, &algorithm)?;
         if !["auto", "is", "rb2"].contains(&algorithm.as_str()) {
             env.throw_new(
-                "java/lang/IllegalArgumentException",
-                format!("wrong algorithm name '{algorithm}'"),
+                jni_str!("java/lang/IllegalArgumentException"),
+                JNIString::from(format!("wrong algorithm name '{algorithm}'")),
             )
             .map_err(jni_error)?;
             return Ok(JNI_FALSE);
@@ -768,7 +769,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createIndexImageFile<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     prefix: JString<'local>,
     image: JString<'local>,
@@ -797,7 +798,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_openIndex<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     image: JString<'local>,
 ) -> jlong {
@@ -811,7 +812,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_destroyIndex<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     address: jlong,
 ) -> jint {
@@ -828,7 +829,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createDefaultOptions<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jobject {
     guard(&mut env, std::ptr::null_mut(), |env| {
@@ -840,7 +841,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_getRefContigNames<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     address: jlong,
 ) -> jobject {
@@ -864,7 +865,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createAlignments<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     sequences_buffer: JByteBuffer<'local>,
     address: jlong,
@@ -887,7 +888,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_destroyByteBuffer<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     buffer: JByteBuffer<'local>,
 ) {
@@ -903,7 +904,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_getVersion<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
     guard(&mut env, std::ptr::null_mut(), |env| {
