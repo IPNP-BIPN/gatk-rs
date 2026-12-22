@@ -264,6 +264,11 @@ text-late-header|PrintReads -I inputs/text_late_header.sam -O {out}/o.sam
 text-late-header-spark|PrintReadsSpark -I inputs/text_late_header.sam -O {out}/o.sam
 text-empty-name-spark|PrintReadsSpark -I inputs/text_empty_name.sam -O {out}/o.sam
 text-position-spark|PrintReadsSpark -I inputs/text_position.sam -O {out}/o.sam
+text-empty|PrintReads -I inputs/text_empty.sam -O {out}/o.sam
+text-empty-bgzf|CountReads -I inputs/text_empty.sam.gz -O {out}/o.txt
+text-empty-intervals|CountReads -I inputs/text_empty.sam -L chr1:1-200 -O {out}/o.txt
+text-empty-sample|GetSampleName -I inputs/text_empty.sam -O {out}/o.txt
+text-empty-spark|CountReadsSpark -I inputs/text_empty.sam -O {out}/o.txt
 sharded-spark|PrintReadsSpark -I inputs/ties.sam --sharded-output true -O {out}/o
 sharded-spark-again|PrintReadsSpark -I inputs/ties.sam --sharded-output true -O read-inputs/sharded-spark/o
 order-sharded-spark|PrintReadsSpark -I inputs/unsorted.sam --sharded-output true -O {out}/o

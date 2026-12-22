@@ -83,7 +83,7 @@ fn open(
         .and_then(|source| source.validating(&named_path(path), stringency))
         .map_err(reads_traversal_error)
     };
-    if magic(path) == b"CRAM" {
+    if magic(path).is_ok_and(|magic| magic == b"CRAM") {
         return cram_source(path, cram_reference()?, index, stringency, false);
     }
     if !is_sam_text(path) {
@@ -92,13 +92,12 @@ fn open(
     sam_source(path, stringency, false)?.map_or_else(as_bam, Ok)
 }
 
-/// The first four bytes of the file at `path`, or as many as can be read.
-fn magic(path: &Path) -> Vec<u8> {
+/// The first four bytes of the file at `path`, or as many as it has.
+fn magic(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut magic = Vec::new();
-    if let Ok(file) = gatk_engine::reads::open_path(path) {
-        let _ = file.take(4).read_to_end(&mut magic);
-    }
-    magic
+    let file = gatk_engine::reads::open_path(path)?;
+    file.take(4).read_to_end(&mut magic)?;
+    Ok(magic)
 }
 
 /// The file at `path`, inflated when it is compressed, and whether it is.
@@ -265,18 +264,21 @@ where
 }
 
 /// Whether `path` is SAM text, which `SamReaderFactory.open` takes any file for that is no BAM and
-/// no CRAM, one in BGZF or gzip too. htsjdk cannot query it, and it has no index whatever sits
-/// beside it.
+/// no CRAM, one in BGZF or gzip too, and an empty one. htsjdk cannot query it, and it has no index
+/// whatever sits beside it.
 pub(crate) fn is_sam_text(path: &Path) -> bool {
     use gatk_tools::read_walker_refusal::{is_block_compressed, BAM_MAGIC};
-    let magic = magic(path);
-    if is_block_compressed(&magic) {
-        let mut inflated = [0; 4];
-        let read = gatk_engine::reads::open_path(path)
-            .and_then(|file| flate2::read::MultiGzDecoder::new(file).read_exact(&mut inflated));
-        return read.is_ok() && inflated != BAM_MAGIC;
-    }
-    !magic.is_empty() && magic != BAM_MAGIC && magic != b"CRAM"
+    let magic = magic(path).and_then(|magic| {
+        if !is_block_compressed(&magic) {
+            return Ok(magic);
+        }
+        let mut inflated = Vec::new();
+        let file = gatk_engine::reads::open_path(path)?;
+        let file = flate2::read::MultiGzDecoder::new(file);
+        file.take(4).read_to_end(&mut inflated)?;
+        Ok(inflated)
+    });
+    magic.is_ok_and(|magic| magic != BAM_MAGIC && magic != b"CRAM")
 }
 
 /// `ReadsPathDataSource.isQueryableByInterval` for one file: an index found beside it, which SAM
