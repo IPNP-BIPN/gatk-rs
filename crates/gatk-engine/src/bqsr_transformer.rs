@@ -459,16 +459,14 @@ fn read_group_attribute(read: &BamRecord) -> Option<String> {
     })
 }
 
-/// `ReadUtils.resetOriginalBaseQualities`: the `OQ` tag decoded back into qualities.
-fn read_original_qualities(read: &BamRecord) -> Option<Vec<u8>> {
-    read.tags.iter().find_map(|(tag, value)| {
-        (tag.name() == *b"OQ").then(|| match value {
-            htsjdk_bam::tag::TagValue::Str(text) => {
-                text.bytes().map(|character| character - 33).collect()
-            }
-            _ => read.base_qualities.clone(),
-        })
-    })
+/// `ReadUtils.getOriginalBaseQualities`: the `OQ` tag decoded, nothing for an absent or empty one.
+pub(crate) fn read_original_qualities(read: &BamRecord) -> Option<Vec<u8>> {
+    match read.tags.get(htsjdk_bam::tag::Tag::new(b"OQ")) {
+        Some(htsjdk_bam::tag::TagValue::Str(text)) if !text.is_empty() => {
+            Some(text.bytes().map(|character| character - 33).collect())
+        }
+        _ => None,
+    }
 }
 
 fn set_tag(read: &mut BamRecord, name: &[u8; 2], value: &str) {
