@@ -17,8 +17,7 @@
 //! GATK 4.6.2.0.
 
 use crate::funcotator as fu;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 // ================================================================================================
 // The GTF.
@@ -101,28 +100,21 @@ pub struct Gene {
 }
 
 /// One GTF line, as the codec's base data reads it.
-struct GtfLine<'a> {
-    contig: &'a str,
-    feature: &'a str,
+#[derive(Debug, Clone)]
+struct GtfLine {
+    contig: String,
+    feature: String,
     span: Span,
     strand: Strand,
-    attributes: &'a str,
+    attributes: Vec<(String, String)>,
 }
 
-impl<'a> GtfLine<'a> {
-    /// The ninth column's `key "value"` pairs.
-    fn attributes(&self) -> impl Iterator<Item = (&'a str, &'a str)> {
-        self.attributes.split(';').filter_map(|part| {
-            let part = part.trim();
-            let (key, value) = part.split_once(' ').unwrap_or((part, ""));
-            (!part.is_empty()).then_some((key, value.trim().trim_matches('"')))
-        })
-    }
-
-    fn attribute(&self, key: &str) -> Option<&'a str> {
-        self.attributes()
-            .find(|(name, _)| *name == key)
-            .map(|(_, value)| value)
+impl GtfLine {
+    fn attribute(&self, key: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -130,7 +122,7 @@ impl<'a> GtfLine<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GtfError(pub String);
 
-fn parse_gtf_line(line: &str) -> Result<GtfLine<'_>, GtfError> {
+fn parse_gtf_line(line: &str) -> Result<GtfLine, GtfError> {
     let fields: Vec<&str> = line.split('\t').collect();
     if fields.len() != 9 {
         return Err(GtfError(format!(
@@ -146,36 +138,45 @@ fn parse_gtf_line(line: &str) -> Result<GtfLine<'_>, GtfError> {
         "-" => Strand::Negative,
         _ => return Err(GtfError(format!("Unsupported strand: {line}"))),
     };
+    let mut attributes = Vec::new();
+    for part in fields[8].split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (key, value) = part.split_once(' ').unwrap_or((part, ""));
+        attributes.push((key.to_string(), value.trim().trim_matches('"').to_string()));
+    }
     Ok(GtfLine {
-        contig: fields[0],
-        feature: fields[2],
+        contig: fields[0].to_string(),
+        feature: fields[2].to_string(),
         span: Span::new(number(fields[3])?, number(fields[4])?),
         strand,
-        attributes: fields[8],
+        attributes,
     })
 }
 
 /// A transcript still being read: itself, its exons, and the leaf features not yet attached.
-type OpenTranscript = (Transcript, Vec<Exon>, Vec<(String, Span)>);
+type OpenTranscript = (Transcript, Vec<Exon>, Vec<GtfLine>);
 
 /// `GencodeGtfCodec.decode` over a whole file: the five header lines, then each gene with its
 /// transcripts, each transcript with its exons, and each CDS, codon and UTR attached to the exon
 /// that CONTAINS it (a UTR goes to the transcript).
-pub fn parse_gencode_gtf(lines: impl Iterator<Item = String>) -> Result<Vec<Gene>, GtfError> {
+pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
     let mut genes: Vec<Gene> = Vec::new();
     let mut current: Option<(Gene, Option<OpenTranscript>)> = None;
     let flush_transcript = |gene: &mut Gene, transcript: Option<OpenTranscript>| {
         if let Some((mut transcript, exons, mut leaves)) = transcript {
             for mut exon in exons {
-                leaves.retain(|(feature, span)| {
-                    if !exon.span.contains(span) {
+                leaves.retain(|leaf| {
+                    if !exon.span.contains(&leaf.span) {
                         return true;
                     }
-                    match feature.as_str() {
-                        "CDS" => exon.cds = Some(*span),
-                        "start_codon" => exon.start_codon = Some(*span),
-                        "stop_codon" => exon.stop_codon = Some(*span),
-                        "UTR" => transcript.utrs.push(*span),
+                    match leaf.feature.as_str() {
+                        "CDS" => exon.cds = Some(leaf.span),
+                        "start_codon" => exon.start_codon = Some(leaf.span),
+                        "stop_codon" => exon.stop_codon = Some(leaf.span),
+                        "UTR" => transcript.utrs.push(leaf.span),
                         _ => {}
                     }
                     false
@@ -185,12 +186,12 @@ pub fn parse_gencode_gtf(lines: impl Iterator<Item = String>) -> Result<Vec<Gene
             gene.transcripts.push(transcript);
         }
     };
-    for line in lines {
+    for line in text.lines() {
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
-        let parsed = parse_gtf_line(&line)?;
-        match parsed.feature {
+        let parsed = parse_gtf_line(line)?;
+        match parsed.feature.as_str() {
             "gene" => {
                 if let Some((mut gene, transcript)) = current.take() {
                     flush_transcript(&mut gene, transcript);
@@ -198,7 +199,7 @@ pub fn parse_gencode_gtf(lines: impl Iterator<Item = String>) -> Result<Vec<Gene
                 }
                 current = Some((
                     Gene {
-                        contig: parsed.contig.to_string(),
+                        contig: parsed.contig.clone(),
                         span: parsed.span,
                         transcripts: Vec::new(),
                     },
@@ -211,13 +212,14 @@ pub fn parse_gencode_gtf(lines: impl Iterator<Item = String>) -> Result<Vec<Gene
                 };
                 flush_transcript(gene, transcript.take());
                 let tags = parsed
-                    .attributes()
-                    .filter(|(key, _)| *key == "tag")
-                    .map(|(_, value)| value.to_string())
+                    .attributes
+                    .iter()
+                    .filter(|(key, _)| key == "tag")
+                    .map(|(_, value)| value.clone())
                     .collect();
                 *transcript = Some((
                     Transcript {
-                        contig: parsed.contig.to_string(),
+                        contig: parsed.contig.clone(),
                         span: parsed.span,
                         strand: parsed.strand,
                         transcript_id: parsed.attribute("transcript_id").unwrap_or("").to_string(),
@@ -256,7 +258,7 @@ pub fn parse_gencode_gtf(lines: impl Iterator<Item = String>) -> Result<Vec<Gene
                 let Some((_, Some((_, _, leaves)))) = current.as_mut() else {
                     return Err(GtfError(format!("A feature before any transcript: {line}")));
                 };
-                leaves.push((parsed.feature.to_string(), parsed.span));
+                leaves.push(parsed);
             }
         }
     }
@@ -292,7 +294,7 @@ pub struct TranscriptFasta {
 impl TranscriptFasta {
     /// `createTranscriptIdMap` over a FASTA's records: each record's name split at `|`, every
     /// piece mapped to the record's coordinates. A later record claiming a piece wins it.
-    pub fn parse(lines: impl Iterator<Item = String>) -> TranscriptFasta {
+    pub fn parse(text: &str) -> TranscriptFasta {
         let mut out = TranscriptFasta::default();
         let mut name: Option<String> = None;
         let mut bases: Vec<u8> = Vec::new();
@@ -337,12 +339,12 @@ impl TranscriptFasta {
                 out.sequences.insert(name, std::mem::take(bases));
             }
         };
-        for line in lines {
+        for line in text.lines() {
             if let Some(header) = line.strip_prefix('>') {
                 finish(name.take(), &mut bases, &mut out);
                 name = Some(header.split_whitespace().next().unwrap_or("").to_string());
             } else {
-                bases.extend_from_slice(line.trim_end().as_bytes());
+                bases.extend(line.trim_end().bytes());
             }
         }
         finish(name.take(), &mut bases, &mut out);
@@ -804,35 +806,34 @@ impl GencodeFuncotation {
     pub fn field(&self, name: &str) -> Option<String> {
         let prefix = self.prefix();
         let short = name.strip_prefix(&prefix).unwrap_or(name);
-        (GENCODE_FIELDS.contains(&short)).then(|| self.value(short).into_owned())
-    }
-
-    /// The value of one of [`GENCODE_FIELDS`].
-    fn value(&self, short: &str) -> Cow<'_, str> {
+        if !GENCODE_FIELDS.contains(&short) {
+            return None;
+        }
         if let Some(value) = self.overrides.get(short) {
-            return value.into();
+            return Some(value.clone());
         }
-        fn text(value: &Option<String>) -> Cow<'_, str> {
-            value.as_deref().unwrap_or_default().into()
-        }
-        match short {
+        let text = |value: &Option<String>| value.clone().unwrap_or_default();
+        Some(match short {
             "hugoSymbol" => match &self.hugo_symbol {
-                Some(symbol) if !symbol.is_empty() => symbol.into(),
-                _ => fu::UNKNOWN_GENE.into(),
+                Some(symbol) if !symbol.is_empty() => symbol.clone(),
+                _ => fu::UNKNOWN_GENE.to_string(),
             },
             "ncbiBuild" => text(&self.ncbi_build),
             "chromosome" => text(&self.chromosome),
-            "start" => self.start.to_string().into(),
-            "end" => self.end.to_string().into(),
+            "start" => self.start.to_string(),
+            "end" => self.end.to_string(),
             "variantClassification" => self
                 .variant_classification
-                .map_or("", |vc| vc.name())
-                .into(),
+                .map(|vc| vc.name().to_string())
+                .unwrap_or_default(),
             "secondaryVariantClassification" => self
                 .secondary_variant_classification
-                .map_or("", |vc| vc.name())
-                .into(),
-            "variantType" => self.variant_type.map_or("", |vt| vt.name()).into(),
+                .map(|vc| vc.name().to_string())
+                .unwrap_or_default(),
+            "variantType" => self
+                .variant_type
+                .map(|vt| vt.name().to_string())
+                .unwrap_or_default(),
             "refAllele" | "tumorSeqAllele1" => text(&self.ref_allele),
             "tumorSeqAllele2" => text(&self.tumor_seq_allele2),
             "genomeChange" => text(&self.genome_change),
@@ -841,26 +842,23 @@ impl GencodeFuncotation {
             "transcriptExon" => self
                 .transcript_exon
                 .map(|exon| exon.to_string())
-                .unwrap_or_default()
-                .into(),
-            "transcriptPos" => self.transcript_pos_string().into(),
+                .unwrap_or_default(),
+            "transcriptPos" => self.transcript_pos_string(),
             "cDnaChange" => text(&self.cdna_change),
             "codonChange" => text(&self.codon_change),
             "proteinChange" => text(&self.protein_change),
             "gcContent" => self
                 .gc_content
                 .map(gatk_engine::tsv_table::java_double_to_string)
-                .unwrap_or_default()
-                .into(),
+                .unwrap_or_default(),
             "referenceContext" => text(&self.reference_context),
             "otherTranscripts" => self
                 .other_transcripts
                 .as_ref()
                 .map(|others| others.join("/"))
-                .unwrap_or_default()
-                .into(),
+                .unwrap_or_default(),
             _ => unreachable!("the field list is closed"),
-        }
+        })
     }
 
     /// `setFieldSerializationOverrideValue`, which strips the prefix from the given name.
@@ -1072,23 +1070,6 @@ impl Funcotation {
             Funcotation::Table(t) => t.fields.iter().map(|(name, _)| name.clone()).collect(),
         }
     }
-    /// Every field, under its name.
-    fn fields(&self) -> Vec<(Cow<'_, str>, Cow<'_, str>)> {
-        match self {
-            Funcotation::Gencode(g) => {
-                let prefix = g.prefix();
-                (GENCODE_FIELDS.iter())
-                    .map(|field| (format!("{prefix}{field}").into(), g.value(field)))
-                    .collect()
-            }
-            Funcotation::Table(t) => (t.fields.iter())
-                .map(|(name, _)| {
-                    let first = t.fields.iter().find(|(field, _)| field == name);
-                    (name.into(), (&first.expect("the field itself").1).into())
-                })
-                .collect(),
-        }
-    }
     pub fn field(&self, name: &str) -> Option<String> {
         match self {
             Funcotation::Gencode(g) => g.field(name),
@@ -1103,36 +1084,6 @@ impl Funcotation {
         match self {
             Funcotation::Gencode(g) => g.alt_allele(),
             Funcotation::Table(t) => t.alt_allele.clone(),
-        }
-    }
-    /// Whether [`Self::alt_allele`] is `allele`.
-    fn is_of(&self, allele: &Allele) -> bool {
-        match self {
-            Funcotation::Gencode(g) => g.tumor_seq_allele2.as_deref().unwrap_or("") == allele.0,
-            Funcotation::Table(t) => t.alt_allele == *allele,
-        }
-    }
-    /// `renderSanitizedFuncotationForVcf` onto the end of `out`.
-    fn render_for_vcf(&self, included: &[String], out: &mut String) {
-        let g = match self {
-            Funcotation::Gencode(g) => g,
-            Funcotation::Table(t) => {
-                out.push_str(&fu::render_sanitized_funcotation_for_vcf(
-                    &t.fields, included,
-                ));
-                return;
-            }
-        };
-        let prefix = g.prefix();
-        let included: Vec<&str> = included
-            .iter()
-            .filter_map(|name| name.strip_prefix(&prefix))
-            .collect();
-        let mut separator = "";
-        for field in GENCODE_FIELDS.iter().filter(|f| included.contains(f)) {
-            out.push_str(separator);
-            separator = "|";
-            fu::push_sanitized_for_vcf(&g.value(field), out);
         }
     }
     pub fn data_source_name(&self) -> &str {
@@ -2645,9 +2596,16 @@ fn aligned_coding_sequence_allele(
     Ok(aligned)
 }
 
-/// The letter at `codon` of `createAminoAcidSequence`.
-fn amino_acid(coding: &str, codon: usize) -> &'static str {
-    fu::eukaryotic_amino_acid_by_codon(&coding[3 * codon..3 * codon + 3]).unwrap_or("?")
+/// `createAminoAcidSequence`.
+fn amino_acids(coding: &str) -> String {
+    let max = coding.len() - coding.len() % 3;
+    let mut out = String::new();
+    let mut i = 0;
+    while i < max {
+        out.push_str(fu::eukaryotic_amino_acid_by_codon(&coding[i..i + 3]).unwrap_or("?"));
+        i += 3;
+    }
+    out
 }
 
 /// `ProteinChangeInfo` for a substitution.
@@ -2665,43 +2623,35 @@ fn protein_change(
         alt_allele,
         &coding[from + ref_allele.len()..]
     );
-    let (reference, alternate) = (coding.len() / 3, alt_coding.len() / 3);
-    let both = reference.min(alternate);
-    // Two equal codons are one amino acid, so only the ones that changed are translated.
-    let differ = |codon: &usize| {
-        let bases = 3 * codon..3 * codon + 3;
-        coding.as_bytes()[bases.clone()] != alt_coding.as_bytes()[bases]
-            && amino_acid(coding, *codon) != amino_acid(&alt_coding, *codon)
-    };
-    let start = match (0..both).find(differ) {
-        Some(codon) => codon,
-        None if reference != alternate => both,
-        None => ((aligned_start - 1) / 3) as usize,
-    };
-    let end = (start..both).find(|codon| !differ(codon));
-    let end = end.unwrap_or(start.max(both));
-    if start == end {
-        let aa = if start < reference {
-            amino_acid(coding, start)
-        } else {
-            ""
-        };
+    let reference_protein = amino_acids(coding);
+    let alternate_protein = amino_acids(&alt_coding);
+    let r: Vec<char> = reference_protein.chars().collect();
+    let a: Vec<char> = alternate_protein.chars().collect();
+    let mut start = ((aligned_start - 1) / 3) as usize;
+    for i in 0..r.len().max(a.len()) {
+        if i >= r.len() || i >= a.len() || r[i] != a[i] {
+            start = i;
+            break;
+        }
+    }
+    let mut i = start;
+    while i < r.len() && i < a.len() && r[i] != a[i] {
+        i += 1;
+    }
+    if start == i {
+        let aa: String = r.get(start).map(|c| c.to_string()).unwrap_or_default();
         ProteinChange {
             start: start as i32 + 1,
             end: start as i32 + 1,
-            ref_aa: aa.to_string(),
-            alt_aa: aa.to_string(),
+            ref_aa: aa.clone(),
+            alt_aa: aa,
         }
     } else {
         ProteinChange {
             start: start as i32 + 1,
-            end: end as i32,
-            ref_aa: (start..end)
-                .map(|codon| amino_acid(coding, codon))
-                .collect(),
-            alt_aa: (start..end)
-                .map(|codon| amino_acid(&alt_coding, codon))
-                .collect(),
+            end: i as i32,
+            ref_aa: r[start..i].iter().collect(),
+            alt_aa: a[start..i].iter().collect(),
         }
     }
 }
@@ -2808,28 +2758,16 @@ pub struct FuncotationMap {
 
 impl FuncotationMap {
     /// `createFromGencodeFuncotations`: each under its own transcript.
-    pub fn from_gencode(list: Vec<Funcotation>) -> FuncotationMap {
+    pub fn from_gencode(list: &[Funcotation]) -> FuncotationMap {
         let mut map = FuncotationMap::default();
         for f in list {
-            let key = match &f {
+            let key = match f {
                 Funcotation::Gencode(g) => g.annotation_transcript.clone().unwrap_or_default(),
                 Funcotation::Table(_) => NO_TRANSCRIPT_KEY.to_string(),
             };
-            let list = map.list_of(&key);
-            if !list.contains(&f) {
-                list.push(f);
-            }
+            map.add(&key, std::slice::from_ref(f));
         }
         map
-    }
-
-    fn list_of(&mut self, transcript: &str) -> &mut Vec<Funcotation> {
-        let known = self.entries.iter().position(|(key, _)| key == transcript);
-        let index = known.unwrap_or_else(|| {
-            self.entries.push((transcript.to_string(), Vec::new()));
-            self.entries.len() - 1
-        });
-        &mut self.entries[index].1
     }
 
     /// `createNoTranscriptInfo`.
@@ -2840,10 +2778,16 @@ impl FuncotationMap {
     }
 
     pub fn add(&mut self, transcript: &str, list: &[Funcotation]) {
-        let held = self.list_of(transcript);
+        let index = match self.entries.iter().position(|(key, _)| key == transcript) {
+            Some(index) => index,
+            None => {
+                self.entries.push((transcript.to_string(), Vec::new()));
+                self.entries.len() - 1
+            }
+        };
         for f in list {
-            if !held.contains(f) {
-                held.push(f.clone());
+            if !self.entries[index].1.contains(f) {
+                self.entries[index].1.push(f.clone());
             }
         }
     }
@@ -2895,7 +2839,7 @@ impl FuncotationMap {
     ) -> Result<Option<String>, EngineError> {
         let mut values: Vec<String> = Vec::new();
         for f in self.get(transcript) {
-            if !f.is_of(allele) {
+            if f.alt_allele() != *allele {
                 continue;
             }
             if let Some(value) = f.field(field) {
@@ -2981,20 +2925,29 @@ pub fn vcf_funcotation(
             out.push_str(previous);
             out.push('|');
         }
-        let manual_f = table(manual, alternate, "UnaccountedManualAnnotations");
-        for (_, funcotations) in &map.entries {
+        for transcript in map.transcripts() {
             out.push('[');
-            let rendered = funcotations
+            let manual_f = table(manual, alternate, "UnaccountedManualAnnotations");
+            let rendered: Vec<String> = map
+                .get(&transcript)
                 .iter()
                 .chain(std::iter::once(&manual_f))
-                .filter(|f| f.is_of(alternate) && f.data_source_name() != "INPUT_VCF")
-                .filter(|f| !matches!(f, Funcotation::Table(t) if t.fields.is_empty()));
-            for (at, f) in rendered.enumerate() {
-                if at > 0 {
-                    out.push('|');
-                }
-                f.render_for_vcf(included, &mut out);
-            }
+                .filter(|f| f.alt_allele() == *alternate)
+                .filter(|f| !f.field_names().is_empty())
+                .filter(|f| f.data_source_name() != "INPUT_VCF")
+                .map(|f| {
+                    let fields: Vec<(String, String)> = f
+                        .field_names()
+                        .into_iter()
+                        .map(|name| {
+                            let value = f.field(&name).unwrap_or_default();
+                            (name, value)
+                        })
+                        .collect();
+                    fu::render_sanitized_funcotation_for_vcf(&fields, included)
+                })
+                .collect();
+            out.push_str(&rendered.join("|"));
             out.push_str("]#");
         }
         out.pop();
@@ -3784,16 +3737,16 @@ pub fn b37_to_hg19_contig(contig: &str) -> String {
 }
 
 /// `mafTransform`.
-fn maf_transform<'a>(key: &str, value: Cow<'a, str>, reference_version: &str) -> Cow<'a, str> {
+fn maf_transform(key: &str, value: &str, reference_version: &str) -> String {
     match key {
         "Variant_Classification" => {
-            if let Some(mapped) = maf_variant_classification(&value) {
-                return mapped.to_string().into();
+            if let Some(mapped) = maf_variant_classification(value) {
+                return mapped.to_string();
             }
         }
         "Chromosome" => {
             if value == "chrM" {
-                return "MT".into();
+                return "MT".to_string();
             }
             let version = reference_version.to_lowercase();
             if value.to_lowercase().starts_with("chr") && (version == "hg19" || version == "b37") {
@@ -3803,16 +3756,14 @@ fn maf_transform<'a>(key: &str, value: Cow<'a, str>, reference_version: &str) ->
                         .parse::<u32>()
                         .is_ok_and(|n| (1..=22).contains(&n) && trimmed == n.to_string());
                 if numbered {
-                    return trimmed.to_string().into();
+                    return trimmed.to_string();
                 }
             }
         }
-        "Other_Transcripts" if !value.is_empty() => {
-            return replace_classifications(&value).replace('/', "|").into()
-        }
+        "Other_Transcripts" => return replace_classifications(value),
         _ => {}
     }
-    value
+    value.to_string()
 }
 
 /// The MAF renderer's state: the default map, the aliases, and whether the header is out.
@@ -3825,16 +3776,12 @@ pub struct MafRenderer {
     pub excluded: Vec<String>,
     pub reference_version: String,
     pub header_written: bool,
-    /// Where each name is in `default_map`, whose first columns are those of [`MAF_ALIASES`].
-    places: HashMap<String, usize>,
-    /// The columns each alias may fill, with its rank among the column's aliases.
-    aliases: HashMap<&'static str, Vec<(usize, usize)>>,
 }
 
-fn put<K: PartialEq, V>(map: &mut Vec<(K, V)>, key: K, value: V) {
-    match map.iter_mut().find(|(k, _)| *k == key) {
+fn put(map: &mut Vec<(String, String)>, key: &str, value: String) {
+    match map.iter_mut().find(|(k, _)| k == key) {
         Some(slot) => slot.1 = value,
-        None => map.push((key, value)),
+        None => map.push((key.to_string(), value)),
     }
 }
 
@@ -3873,33 +3820,23 @@ impl MafRenderer {
         let mut manual: Vec<(String, String)> = Vec::new();
         for (key, value) in defaults {
             if default_map.iter().any(|(k, _)| k == key) {
-                put(&mut default_map, key.clone(), value.clone());
+                put(&mut default_map, key, value.clone());
                 continue;
             }
             let mut aliased = false;
             for (column, aliases) in MAF_ALIASES {
                 if aliases.contains(&key.as_str()) {
                     aliased = true;
-                    put(&mut default_map, column.to_string(), value.clone());
+                    put(&mut default_map, column, value.clone());
                 }
             }
             if !aliased {
                 manual.push((key.clone(), value.clone()));
             }
         }
-        put(&mut default_map, "Score".to_string(), "NA".to_string());
-        put(&mut default_map, "BAM_File".to_string(), "NA".to_string());
-        let mut aliases: HashMap<&'static str, Vec<(usize, usize)>> = HashMap::new();
-        for (column, (_, names)) in MAF_ALIASES.iter().enumerate() {
-            for (rank, name) in names.iter().enumerate() {
-                aliases.entry(name).or_default().push((column, rank));
-            }
-        }
+        put(&mut default_map, "Score", "NA".to_string());
+        put(&mut default_map, "BAM_File", "NA".to_string());
         MafRenderer {
-            places: (default_map.iter().enumerate().rev())
-                .map(|(place, (name, _))| (name.clone(), place))
-                .collect(),
-            aliases,
             default_map,
             manual,
             overrides: overrides.to_vec(),
@@ -3910,58 +3847,50 @@ impl MafRenderer {
     }
 
     /// `createMafCompliantOutputMap`.
-    pub fn row<'a>(
-        &'a self,
-        alternate: &Allele,
-        funcotations: &'a [Funcotation],
-    ) -> Vec<(Cow<'a, str>, Cow<'a, str>)> {
-        let mut extra: Vec<(Cow<str>, Cow<str>)> = Vec::new();
-        for f in funcotations.iter().filter(|f| f.is_of(alternate)) {
-            // The names of one GENCODE funcotation are all different.
-            if extra.is_empty() && matches!(f, Funcotation::Gencode(_)) {
-                extra = f.fields();
-                continue;
-            }
-            for (name, value) in f.fields() {
-                put(&mut extra, name, value);
+    pub fn row(&self, alternate: &Allele, funcotations: &[Funcotation]) -> Vec<(String, String)> {
+        let mut output = self.default_map.clone();
+        let mut extra: Vec<(String, String)> = Vec::new();
+        for f in funcotations {
+            if f.alt_allele() == *alternate {
+                for name in f.field_names() {
+                    let value = f.field(&name).unwrap_or_else(|| "__UNKNOWN__".to_string());
+                    put(&mut extra, &name, value);
+                }
             }
         }
         for (key, value) in &self.overrides {
-            put(&mut extra, key.into(), value.into());
+            put(&mut extra, key, value.clone());
         }
-        // Each column takes the first of its aliases there is, and no two take the same one.
-        let mut fits: Vec<((usize, usize), usize)> = Vec::new();
-        for (at, (name, _)) in extra.iter().enumerate() {
-            let columns = self.aliases.get(&**name).into_iter().flatten();
-            fits.extend(columns.map(|fit| (*fit, at)));
+        for (column, aliases) in MAF_ALIASES {
+            for alias in *aliases {
+                if let Some(index) = extra.iter().position(|(k, _)| k == alias) {
+                    let (_, value) = extra.remove(index);
+                    put(&mut output, column, value);
+                    break;
+                }
+            }
         }
-        fits.sort_unstable();
-        let mut output: Vec<(Cow<str>, Cow<str>)> = (self.default_map.iter())
-            .map(|(name, value)| (name.into(), value.into()))
+        for (key, value) in extra {
+            put(&mut output, &key, value);
+        }
+        let mut transformed: Vec<(String, String)> = output
+            .into_iter()
+            .map(|(key, value)| {
+                let value = maf_transform(&key, &value, &self.reference_version);
+                (key, value)
+            })
             .collect();
-        let mut extra: Vec<Option<(Cow<str>, Cow<str>)>> = extra.into_iter().map(Some).collect();
-        let mut filled = None;
-        for ((column, _), at) in fits {
-            if filled == Some(column) {
-                continue;
-            }
-            if let Some((_, value)) = extra[at].take() {
-                output[column].1 = value;
-                filled = Some(column);
-            }
+        if let Some(slot) = transformed
+            .iter_mut()
+            .find(|(k, _)| k == "Other_Transcripts")
+        {
+            slot.1 = slot.1.replace('/', "|");
         }
-        for (name, value) in extra.into_iter().flatten() {
-            match self.places.get(&*name) {
-                Some(place) => output[*place].1 = value,
-                None => put(&mut output, name, value),
-            }
-        }
-        output.retain(|(name, _)| !self.excluded.iter().any(|excluded| excluded == name));
-        for (name, value) in &mut output {
-            let transformed = maf_transform(name, std::mem::take(value), &self.reference_version);
-            *value = fu::sanitize_funcotation_field_for_maf(transformed);
-        }
-        output
+        transformed
+            .into_iter()
+            .filter(|(key, _)| !self.excluded.contains(key))
+            .map(|(key, value)| (key, fu::sanitize_funcotation_field_for_maf(&value)))
+            .collect()
     }
 
     /// `writeHeader`.
