@@ -800,6 +800,35 @@ fn a_reverted_read_is_not_written_with_the_tags_as_they_were_read() {
     }
 }
 
+/// An output that is a link stays one, and the file it leads to holds the reads.
+#[test]
+fn reads_are_written_through_a_link() {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-links-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let sam = matching(9, "10M", 10, "RG:Z:g1");
+    for kind in ["sam", "bam", "cram"] {
+        let (file, link) = (dir.join(kind), dir.join(format!("link.{kind}")));
+        std::fs::write(&file, "before").expect("a file");
+        std::os::unix::fs::symlink(&file, &link).expect("a link");
+        let output = link.to_string_lossy();
+        let args = [
+            "PrintReadsSpark",
+            "-I",
+            "{in}",
+            "-R",
+            "{ref}",
+            "-O",
+            &output,
+        ];
+        let (status, stderr, _) = run("link", &sam, &args);
+        assert_eq!(status, 0, "{kind}: {stderr}");
+        assert!(link.is_symlink(), "{kind}");
+        let written = std::fs::read(&file).expect("the file");
+        assert_ne!(written, b"before", "{kind}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `CollectAllelicCounts` names its sample before the traversal looks at its depth, and the Spark
 /// tools look at the depth before anything of their own.
 #[test]
