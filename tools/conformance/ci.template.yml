@@ -982,13 +982,9 @@ jobs:
     # and the log names its crate. rustc still links through `cc`, which is the linker driver and
     # not a compiler a build script can reach; the second step checks what the binary links.
     #
-    # Allowed to fail, and kept out of `CI complete`, until two things leave the graph: the
-    # htsjdk-rs crates (htsjdk-bgzf turns on flate2's C zlib and links libdeflate; the noodles
-    # migration removes them) and ring, which compiles C and waits on the TLS decision. Then drop
-    # `continue-on-error` and add this job to `ci`'s needs.
+    # Some crates still need C: they are listed below, each with why, and a new one fails the job.
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    continue-on-error: true
     runs-on: ubuntu-latest
     container: rust:1.98.0-slim-bookworm
     env:
@@ -1002,14 +998,14 @@ jobs:
         #   libz-sys        htsjdk-bgzf turns on flate2's C zlib; it leaves with the noodles migration
         #   libdeflate-sys  htsjdk-bgzf's deflater, which leaves with the noodles migration, and the
         #                   GenomicsDB query's inflater, until a Rust one is as fast
-        #   libsais-sys     bwa-mem4's C suffix array; a pure-Rust one replaces it if as fast
-        #   bzip2-sys, zstd-sys  needletail's formats in bwa-mem4; bwa-mem4#158 drops them
+        #   libsais-sys     the suffix array of bwa-mem4-index, which indexes an image's reference
+        #   bwa-mem3-sys    bwa-mem3 is C++, by the decision docs/bwa-mem3.md records; it stays
         #   ring            TLS, waiting on Benjamin's decision
         # A crate not on the list fails the job; one on the list that no longer needs C is printed
         # so the list can shrink.
         run: |
           set -o pipefail
-          allowed="bzip2-sys libdeflate-sys libsais-sys libz-sys ring zstd-sys"
+          allowed="bwa-mem3-sys libdeflate-sys libsais-sys libz-sys ring"
           status=0
           cargo build --profile dist --locked -p gatk-cli --keep-going 2>&1 | tee build.log || status=1
           needs_c=$(sed -n 's/.*failed to run custom build command for `\([^ ]*\) v.*/\1/p' build.log | sort -u)
