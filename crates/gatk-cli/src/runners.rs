@@ -2403,7 +2403,8 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
 
     if flag(parser, "create-bai") {
         // Only the `.bai` path reads the records, so only it cares how they are sorted.
-        let bai = build(open_file(&input).map_err(cannot_read)?).map_err(|error| match error {
+        let reads = open_file(&input).map_err(cannot_read)?;
+        let bai = build(reads, reads_input::stringency(parser)).map_err(|error| match error {
             IndexError::NotCoordinateSorted => bad_input(
                 "Cannot create a .bai index for a file that isn't coordinate sorted.".to_string(),
             ),
