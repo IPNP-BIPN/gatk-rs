@@ -159,7 +159,23 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
         ("missing", &one, vec![g, &missing]),
     ];
     let shown = dir.to_string_lossy().to_string();
-    for (case, bam, extra) in runs {
+    // Twice: the resources held, then block compressed and indexed, and read near each locus.
+    let indexed = |path: &str| {
+        let Ok(resource) = std::fs::read(path) else {
+            return path.to_string();
+        };
+        let path = format!("{path}.gz");
+        let mut writer = gatk_engine::bgzf::writer(Vec::new(), 5);
+        std::io::Write::write_all(&mut writer, &resource).expect("the resource");
+        std::fs::write(&path, writer.finish().expect("the resource")).expect("the resource");
+        let outcome = gatk_cli::run(&["IndexFeatureFile", "-I", &path].map(str::to_string));
+        assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+        path
+    };
+    let twice = [false, true].into_iter().flat_map(|near| {
+        (runs.iter()).map(move |(case, bam, extra)| (near, *case, *bam, extra.clone()))
+    });
+    for (near, case, bam, extra) in twice {
         let output = dir.join(format!("out-{case}.vcf"));
         let mut args: Vec<String> = [
             "Mutect2",
@@ -173,7 +189,13 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
         .iter()
         .map(|arg| arg.to_string())
         .collect();
-        args.extend(extra.iter().map(|arg| arg.to_string()));
+        args.extend(extra.iter().map(|arg| {
+            if near && arg.ends_with(".vcf") {
+                indexed(arg)
+            } else {
+                arg.to_string()
+            }
+        }));
         let outcome = gatk_cli::run(&args);
         let refusal = text
             .lines()
@@ -201,6 +223,6 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             })
             .map(|line| format!("{line}\n"))
             .collect();
-        assert_eq!(body, section(&text, "out", case), "{case}");
+        assert_eq!(body, section(&text, "out", case), "{case}, near: {near}");
     }
 }

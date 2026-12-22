@@ -12,13 +12,15 @@ look by hand.
    Picard's default branches over its `htsjdk/` and `picard/` classes. Each jar goes in the pinned
    oracle image (`Dockerfile` here, `FROM gatk-rs-oracle:4.7.0.0`). The jar is built with
    `-DversionOverride=4.7.0.0`. Without it every golden would differ on the version string in its
-   `@PG` or `##GATKCommandLine` line.
+   `@PG` or `##GATKCommandLine` line. Its entries are put in the released jar's order: Barclay finds
+   the read filters in a jar's own order and declares and prints them in it, so a jar rebuilt from the
+   very same source gave other declarations and another usage text (gatk-rs issue 1808).
 2. **replay**: runs every suite of `tools/conformance/manifest.json` against both oracles, using
    `run_suite.py --oracle-image`, in 8 shards each. A divergence of `head` counts only where
    `gatk-head` still agrees with 4.7.0.0: a dependency head that breaks GATK (it happens, see
    below) then cannot hide GATK's own changes. It also runs the critical-path covering arrays
-   against 4.7.0.0 and `gatk-head` with `run_array.py` (`GATK_RS_ORACLE_IMAGE`) and compares the
-   two corpora row by row. Suites pinned to another image (the Broad's, for R) are left out: they
+   against 4.7.0.0 and `gatk-head` with `run_array.py` (`GATK_RS_ORACLE_IMAGE`), both over one set
+   of inputs made by 4.7.0.0, and compares the two corpora row by row. Suites pinned to another image (the Broad's, for R) are left out: they
    cannot follow upstream.
 3. **report**: for each divergence that no open issue holds yet, bisects over one sequence of
    commits: GATK's commits since 4.7.0.0, then htsjdk's since 5.0.0 with GATK at its head, then
@@ -34,7 +36,14 @@ An issue names an upstream commit as a SHA and a subject in a code span. It neve
 a `#number`, so a nightly job never posts cross-references on another project's pull requests.
 
 A divergence measures upstream: it is not a failure of the port. When one appears, decide whether
-the port should follow, then record the decision in the issue.
+the port should follow, write the decision in the issue and close it with the label
+`drift-decided`. The checks it lists are then left alone until the pins move: the decision was
+taken at those pins, which the issue's body names.
+
+A download the network refuses is not a commit that does not build: the search stops there and
+goes on the next night. The clones are full ones for the same reason. With blobs fetched on demand,
+GitHub answered 403 in the middle of a night and 219 checks were reported as an "unbuildable
+range" (gatk-rs issue 1807).
 
 ## Locally
 

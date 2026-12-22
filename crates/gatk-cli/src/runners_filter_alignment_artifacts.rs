@@ -58,6 +58,7 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
     let driving = multi_variant::open(
         inputs,
         !flag(parser, "disable-sequence-dictionary-validation"),
+        intervals_specified(parser),
     )?;
     let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
@@ -102,18 +103,25 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
         write_file(&index, b"")?;
     }
 
-    // The reads, every one that could cover a call, filtered as the tool's filters say.
+    // The reads over a call, from the files' indexes; files without one are held, as GATK, which
+    // needs the index, never does.
+    let sources = indexed_reads(parser).unwrap_or_default();
+    let mut windows = read_windows(parser, &resolved, &sources)?;
+    let unreadable = |error: gatk_engine::reads::ReadsError| Thrown::user(format!("{error:?}"));
+    let held = if sources.is_empty() {
+        arguments(parser, "input")
+    } else {
+        Vec::new()
+    };
     let mut reads: Vec<(String, artifacts::Read)> = Vec::new();
-    for path in arguments(parser, "input") {
+    for path in held {
         let source =
             gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .map_err(unreadable)?;
         let sequences = source.header().sequences.clone();
         let header = source.header().clone();
         let filter = read_filter(parser, &resolved, &header)?;
-        for read in gatk_tools::read_walker::traverse(&source, &[], &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-        {
+        for read in gatk_tools::read_walker::traverse(&source, &[], &filter).map_err(unreadable)? {
             let contig = sequences
                 .get(read.reference_index as usize)
                 .map(|sequence| sequence.name.clone())
@@ -140,9 +148,24 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
                 .map(|allele| allele.display_string().into_bytes())
                 .collect(),
         };
-        let supported = reads.iter().any(|(contig, read)| {
+        let mut supported = reads.iter().any(|(contig, read)| {
             *contig == record.contig && artifacts::supports_variant(read, &variant, tolerance)
         });
+        let locus = gatk_engine::interval::SimpleInterval {
+            contig: record.contig.clone(),
+            start: record.start as i32,
+            end: record.stop as i32,
+        };
+        for window in &mut windows {
+            supported = supported
+                || window
+                    .query(&locus)
+                    .map_err(unreadable)?
+                    .iter()
+                    .any(|read| {
+                        artifacts::supports_variant(&support_read(read), &variant, tolerance)
+                    });
+        }
         if supported {
             return Err(Thrown::non_user(
                 PORT_LIMITATION,

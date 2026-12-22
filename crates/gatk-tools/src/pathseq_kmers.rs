@@ -214,46 +214,48 @@ pub fn parse_mask(argument: &str, kmer_size: usize) -> Result<Vec<u8>, KmerError
 ///
 /// `spacing` is `--kmer-spacing`: the counter is rewound to `kmer_size - spacing` after each
 /// k-mer rather than to zero.
-pub fn kmerize(bases: &[u8], kmer_size: usize, spacing: usize) -> Vec<Kmer> {
-    let advance = kmer_size as i32 - spacing as i32;
-    let mut out = Vec::new();
-    let mut kmer = Kmer(0);
-    let mut valid = 0i32;
-    let mut index = 0usize;
-    loop {
-        let mut emitted = false;
-        while index < bases.len() {
-            match base_value(bases[index]) {
-                Some(value) => kmer = kmer.successor(value, kmer_size),
-                // A bad base restarts the count, and the increment below takes -1 back to zero.
-                None => valid = -1,
-            }
-            index += 1;
-            valid += 1;
-            if valid == kmer_size as i32 {
-                out.push(kmer);
-                emitted = true;
-                break;
-            }
+pub struct Kmerizer {
+    kmer_size: usize,
+    advance: i32,
+    kmer: Kmer,
+    valid: i32,
+}
+
+impl Kmerizer {
+    pub fn new(kmer_size: usize, spacing: usize) -> Self {
+        Kmerizer {
+            kmer_size,
+            advance: kmer_size as i32 - spacing as i32,
+            kmer: Kmer(0),
+            valid: 0,
         }
-        if !emitted {
-            return out;
+    }
+
+    /// The k-mer `base` completes, if it completes one. A byte that is no base starts again, so
+    /// one between two sequences keeps them apart.
+    pub fn push(&mut self, base: u8) -> Option<Kmer> {
+        match base_value(base) {
+            Some(value) => self.kmer = self.kmer.successor(value, self.kmer_size),
+            // A bad base restarts the count, and the increment below takes -1 back to zero.
+            None => self.valid = -1,
         }
-        valid = advance;
+        self.valid += 1;
+        (self.valid == self.kmer_size as i32).then(|| {
+            self.valid = self.advance;
+            self.kmer
+        })
     }
 }
 
-/// `PSKmerCollection.canonicalizeAndMask` over every k-mer of one sequence.
-pub fn masked_kmers(
-    bases: &[u8],
-    kmer_size: usize,
-    spacing: usize,
-    mask: Kmer,
-) -> Result<Vec<u64>, KmerError> {
-    kmerize(bases, kmer_size, spacing)
-        .into_iter()
-        .map(|kmer| Ok(kmer.canonical(kmer_size)?.mask(mask).0))
-        .collect()
+/// The k-mers of one sequence.
+pub fn kmerize(bases: &[u8], kmer_size: usize, spacing: usize) -> impl Iterator<Item = Kmer> + '_ {
+    let mut kmerizer = Kmerizer::new(kmer_size, spacing);
+    bases.iter().filter_map(move |base| kmerizer.push(*base))
+}
+
+/// `PSKmerCollection.canonicalizeAndMask`.
+pub fn canonicalize_and_mask(kmer: Kmer, kmer_size: usize, mask: Kmer) -> Result<u64, KmerError> {
+    Ok(kmer.canonical(kmer_size)?.mask(mask).0)
 }
 
 /// The whole tool: the contigs in, the distinct longs out.
@@ -267,8 +269,8 @@ pub fn build(
     let mask = get_mask(&positions, kmer_size);
     let mut set = BTreeSet::new();
     for bases in contigs {
-        for value in masked_kmers(bases, kmer_size, spacing, mask)? {
-            set.insert(value);
+        for kmer in kmerize(bases, kmer_size, spacing) {
+            set.insert(canonicalize_and_mask(kmer, kmer_size, mask)?);
         }
     }
     if set.is_empty() {

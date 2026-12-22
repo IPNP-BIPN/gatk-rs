@@ -355,7 +355,7 @@ impl JtPath {
 
     /// `getBases()`: the first vertex's k-mer, then each target's last base.
     pub fn bases(&self, graph: &ReadThreadingGraph) -> Vec<u8> {
-        let mut out = graph.vertex(self.first).sequence.clone();
+        let mut out = graph.vertex(self.first).sequence.to_vec();
         out.extend(
             self.edges
                 .iter()

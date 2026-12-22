@@ -94,10 +94,7 @@ pub(super) fn genomicsdb_startup(
         &mut |_| Ok(()),
     )
     .map_err(limitation)?;
-    if let Some(header) = &bcf {
-        records = gatk_tools::genomicsdb_query::as_bcf2_decoded(header, &records);
-    }
-    start.text.push_str(&records);
+    start.text.push_str(&decoded(bcf.as_deref(), records));
     Ok(start)
 }
 
@@ -145,12 +142,9 @@ pub(super) fn genomicsdb_startup_streamed(
                 &mut records,
                 &mut |text| {
                     let capacity = text.capacity();
-                    let mut lines = std::mem::replace(text, String::with_capacity(capacity));
-                    if let Some(header) = &bcf {
-                        lines = gatk_tools::genomicsdb_query::as_bcf2_decoded(header, &lines);
-                    }
+                    let records = std::mem::replace(text, String::with_capacity(capacity));
                     sender
-                        .send(Message::Text(lines))
+                        .send(Message::Text(decoded(bcf.as_deref(), records)))
                         .map_err(|_| "the reader of the query stopped.".to_string())
                 },
             )
@@ -242,8 +236,16 @@ struct Opened {
     traversal: Option<Vec<gatk_engine::interval::SimpleInterval>>,
     options: ExportOptions,
     source: gatk_engine::reference::ReferenceFileSource,
-    /// The workspace's header under `--genomicsdb-use-bcf-codec`, whose records are re-encoded.
+    /// The workspace's header, when `--genomicsdb-use-bcf-codec` has `BCF2Codec` read the records.
     bcf: Option<String>,
+}
+
+/// The query's records as the codec asked for decodes them.
+fn decoded(bcf: Option<&str>, records: String) -> String {
+    match bcf {
+        Some(header) => gatk_tools::genomicsdb_query::as_bcf2_decoded(header, &records),
+        None => records,
+    }
 }
 
 /// The query: every array over its whole span, or each interval's arrays clipped to it.

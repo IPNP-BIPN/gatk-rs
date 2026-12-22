@@ -327,12 +327,7 @@ pub(super) fn labelled_walker_start(
     let mut resources = Vec::new();
     for (path, attributes) in &resource_values {
         let (_, resource_text) = open_feature_input(path)?;
-        let resource_file =
-            htsjdk_vcf::reader::read_vcf(&resource_text).map_err(|failure| Thrown {
-                failure: Failure::User,
-                exception: "htsjdk.tribble.TribbleException",
-                message: Some(failure.error.message()),
-            })?;
+        let resource_file = parsed_vcf(path, &resource_text)?;
         resources.push((path.clone(), attributes.clone(), resource_file));
     }
 
@@ -478,11 +473,7 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
     let prefix = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(failure.error.message()),
-    })?;
+    let file = parsed_vcf(&input, &text)?;
 
     let LabelledStart {
         annotations_path,

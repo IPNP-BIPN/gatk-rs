@@ -22,6 +22,7 @@ is how a bit-identity claim quietly weakens.
 
 import gzip
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -201,6 +202,12 @@ def parse_lines(path, compare_spec):
 # --------------------------------------------------------------------------------------
 
 
+def apart(real, committed):
+    """200 characters of each, from just before they part: from the start, two long lines look equal."""
+    start = max(0, len(os.path.commonprefix([real, committed])) - 60)
+    return real[start:start + 200], committed[start:start + 200]
+
+
 def compare_case(real_path, golden_path, compare_spec):
     """Compare one regenerated dump against its committed golden.
 
@@ -216,9 +223,10 @@ def compare_case(real_path, golden_path, compare_spec):
             out.append(f"lines differ: real={len(real)} committed={len(committed)}")
             for i, (r, c) in enumerate(zip(real, committed)):
                 if r != c:
+                    r, c = apart(r, c)
                     out.append(f"  first diff at line {i}")
-                    out.append(f"    real     ={r[:200]}")
-                    out.append(f"    committed={c[:200]}")
+                    out.append(f"    real     ={r}")
+                    out.append(f"    committed={c}")
                     break
             return False, len(real), out
         return True, len(real), out
@@ -234,8 +242,9 @@ def compare_case(real_path, golden_path, compare_spec):
     bad = [k for k in real if real[k] != committed[k]]
     for k in bad[:5]:
         out.append(f"  {k}")
-        out.append(f"    real     ={real[k][:200]}")
-        out.append(f"    committed={committed[k][:200]}")
+        r, c = apart(real[k], committed[k])
+        out.append(f"    real     ={r}")
+        out.append(f"    committed={c}")
     return not bad, len(real), out
 
 

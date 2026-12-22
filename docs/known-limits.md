@@ -30,7 +30,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 | kind | what is refused |
 |---|---|
 | formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; Funcotator `vcf`/`simpleXSV` data sources; an indexless `--features-file` |
-| engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions; PrintFileDiagnostics analyzers |
+| engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
 | second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT`; FilterAlignmentArtifacts realignment |
 | PairHMM | `-pairHMM ORIGINAL` and `EXACT` |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
@@ -46,6 +46,39 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 
 picard-rs and htsjdk-rs have no such type: they refuse through `Failure::Escaped` ("not ported"),
 about 52 sites in picard-rs and 9 in htsjdk-rs.
+
+**Feature inputs.** What GATK takes as "any file with features" (`FeatureInput<Feature>`) is read
+through its codecs' rules, with these gaps, of which the last is silent:
+
+- `VariantFiltration --mask` reads VCF, BCF, BED, interval_list, table and GFF3, through the index as
+  GATK does. The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
+  `PortLimitation`.
+- BaseRecalibrator `--known-sites`, Pileup `--metadata` and VariantEval `--strat-intervals` and
+  `--known-cnvs` read VCF, BCF and BED. GATK takes the formats above there too.
+- A line its codec refuses ends the run wherever it is in these files, and in the VCFs that
+  HaplotypeCaller and Mutect2 take beside the reads. GATK reads by the index and never meets a line
+  its queries stay short of, nor parses a genotype nobody asks for: BaseRecalibrator `--known-sites`
+  with a `GT` of `0/7` beside one `ALT` is exit 0 there and exit 3 in the port.
+- An unreadable line is refused in GATK's words, but for two details of a run with `-L`: over a plain
+  VCF the port names the record before the line in the file ("just after record at: c1:598-598")
+  where GATK names the last one of the interval ("at the first queried after c1:1200"), and a `POS`
+  that is no number in a `.vcf.gz` is a bare `java.lang.NumberFormatException` in GATK.
+- Beside the driving file, only `--mask` and CalculateGenotypePosteriors `--supporting-callsets` are
+  compared with the run's sequence dictionary. A VCF whose contigs have other lengths, given as
+  VariantAnnotator `--dbsnp` or SelectVariants `--concordance`, is exit 2 in GATK ("Input files best
+  available and features have incompatible contigs") and exit 0 in the port.
+
+**VCF fields htsjdk 5.0.0 reads and the port refuses.** `QUAL` goes through Java's
+`Double.parseDouble`, which takes `50f` and ` 50 `, and an `ALT` of `C,` loses its empty last allele.
+`VariantsToTable -F POS -F QUAL` over such a record is exit 0 in GATK 4.7.0.0 and exit 3 in the port,
+as in every tool that reads a VCF. The parser is htsjdk-rs's, at the revision pinned in `Cargo.toml`.
+
+**A run refused part way leaves no output.** GATK opens its output before the first record and leaves
+there what it had written: `VariantFiltration` with a `--mask` whose line at c1:482000 does not parse
+is exit 3 with a VCF of 84 records, up to c1:417000, and its index. The port puts an output in place
+once the run is over: the exit code and the message are the same, there is no new file, and one that
+was there stays as it was. Two refusals leave what GATK leaves: `VariantFiltration`'s of a record with
+a `FILTER` the header does not declare, and `FilterVariantTranches`' of resources that overlap nothing.
 
 ## 2. The reference's own tests
 
@@ -71,7 +104,6 @@ stay, and why:
 | Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | the Permutect training set is drawn with an unseeded shuffle: the reference differs from itself |
 | Funcotator (2), FuncotateSegments (3) | `simpleXSV` and `vcf` data sources (section 1) |
 | GenomicsDBImport `testGenomicsDBImportFileInputsAgainstCombineGVCFMergeContigsToSinglePartition` | the contig merge (section 1) |
-| PrintFileDiagnostics (2) | the CRAM and CRAI analyzers (section 1) |
 | FilterAlignmentArtifacts `testDreamTruthData` | the realignment (section 1) |
 | HaplotypeCaller `testPairHMMResultsFile[2]`, `[3]` | the `ORIGINAL` and `EXACT` PairHMM (section 1) |
 | RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score, a difference of `Math.log10`: HotSpot's x86-64 intrinsic is not its arm64 one, and the port writes what GATK writes on arm64 |
@@ -157,6 +189,22 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
 - **Upstream.** Fixes are prepared for GATK (`AS_RMSMappingQuality`, `AS_StrandBiasTest`) and for
   htsjdk (`VCFEncoder` writing an empty element read back from a file). Once they are accepted,
   the divergence goes away.
+
+**A total above 2^31 is not negative.** GATK's `MathUtils.sum(long[])` adds in an `int`. On a chr20
+genome (2.63 G bases) its `CompareBaseQualities` writes `-156.2881` as the `%total` of the equal
+qualities; the port writes the percentage, and the same counts. `DepthOfCoverage` takes its quartiles
+with the same sum. Fix open upstream: broadinstitute/gatk#9146.
+
+## 6. Covering arrays that compare refusals only
+
+An array row the reference refuses is compared like any other, so a tool can stand at share 1.000
+with no accepted run behind it. Two do, because no row of theirs can be accepted offline in the
+pinned image. `compare_measured.py` fails CI when a tool goes from some accepted rows to none.
+
+| tool | why | what compares an accepted run |
+|---|---|---|
+| NVScoreVariants | the image has no python, so the import in `onStartup` fails before an input is opened | the `nvscorevariants` CI job, in the Broad image ([nvscorevariants.md](nvscorevariants.md)) |
+| ParallelCopyGCSDirectoryIntoHDFSSpark | `runTool` demands `gs://` and `hdfs://` paths, then connects to an HDFS name node and lists the bucket | nothing: past those two refusals the port stops with its own `PortLimitation` (section 1) |
 
 ## Compressed size of block-compressed VCFs
 

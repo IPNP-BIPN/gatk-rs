@@ -44,7 +44,7 @@
 //! # Reading this file without reading Rust
 //!
 //! - `output: &mut Output` is the Kryo `Output` borrowed for writing; the caller keeps it;
-//! - `|inner| write_kmer_set(inner, ...)` is a closure, Java's `inner -> writeKmerSet(inner, ...)`;
+//! - `|inner| write_tree(inner, ...)` is a closure, Java's `inner -> writeTree(inner, ...)`;
 //! - `n as i32` converts a `usize` count to Java's `int` without a range check (a count above
 //!   `i32::MAX` would wrap rather than fail);
 //! - `?` after a call returns its error to the caller at once, Java's `throws` at one call site;
@@ -99,6 +99,35 @@ pub fn write_large_hopscotch_set(output: &mut Output, set: &LargeLongHopscotchSe
     }
 }
 
+/// The whole file `PathSeqBuildKmers` writes, reference marker included.
+///
+/// `PSKmerUtils.writeKryoObject` uses a default `new Kryo()`, so references are on and the file
+/// opens with `01`. This is the `else` branch of `PathSeqBuildKmers` (`bloomFpp` zero); the
+/// `PSKmerBloomFilter` it writes when `bloomFpp > 0` is
+/// [`crate::pathseq_filter::LongBloomFilter::kmer_file`]'s.
+pub fn kmer_set_file(kmer_size: i32, kmer_mask: i64, set: &LargeLongHopscotchSet) -> Vec<u8> {
+    let mut file = Vec::new();
+    write_kmer_set_file(&mut file, kmer_size, kmer_mask, set).expect("a Vec takes every write");
+    file
+}
+
+/// [`kmer_set_file`] written a partition at a time, so the file is never held beside the set.
+///
+/// The file, from its first byte:
+///
+/// | bytes | what |
+/// |---|---|
+/// | 1 | `01`, the marker of the `PSKmerSet` |
+/// | 4, 8 | the k-mer size and the mask |
+/// | 1 | `01`, the marker of the `LargeLongHopscotchSet` |
+/// | 4 | the number of partitions |
+/// | 4, 4, 8 each | per partition, its capacity, its size and its entries |
+///
+/// Nothing in it says how long the file or an object is, and nothing after the second marker is a
+/// reference, so a partition's bytes are the same whatever comes before them. That is what lets
+/// each go through an [`Output`] of its own and to the file before the next is encoded, where
+/// Kryo flushes one buffer as it fills.
+///
 /// `PSKmerSet.serialize`: the k-mer size, the mask as a long, and the set.
 ///
 /// The set is written through `kryo.writeObject`, and `PSKmerSet` does NOT turn references off, so
@@ -111,29 +140,26 @@ pub fn write_large_hopscotch_set(output: &mut Output, set: &LargeLongHopscotchSe
 /// output.writeLong(kmerMask.getLong());
 /// kryo.writeObject(output, kmerSet);
 /// ```
-pub fn write_kmer_set(
-    output: &mut Output,
+pub fn write_kmer_set_file(
+    file: &mut dyn std::io::Write,
     kmer_size: i32,
     kmer_mask: i64,
     set: &LargeLongHopscotchSet,
-) {
-    output.write_int(kmer_size);
-    output.write_long(kmer_mask);
-    output.write_object(true, |inner| write_large_hopscotch_set(inner, set));
-}
-
-/// The whole file `PathSeqBuildKmers` writes, reference marker included.
-///
-/// `PSKmerUtils.writeKryoObject` uses a default `new Kryo()`, so references are on and the file
-/// opens with `01`. This is the `else` branch of `PathSeqBuildKmers` (`bloomFpp` zero); the
-/// `PSKmerBloomFilter` it writes when `bloomFpp > 0` is
-/// [`crate::pathseq_filter::LongBloomFilter::kmer_file`]'s.
-pub fn kmer_set_file(kmer_size: i32, kmer_mask: i64, set: &LargeLongHopscotchSet) -> Vec<u8> {
+) -> std::io::Result<()> {
     let mut output = Output::new();
     output.write_object(true, |inner| {
-        write_kmer_set(inner, kmer_size, kmer_mask, set)
+        inner.write_int(kmer_size);
+        inner.write_long(kmer_mask);
+        inner.write_object(true, |inner| inner.write_int(set.sets().len() as i32));
     });
-    output.bytes().to_vec()
+    file.write_all(output.bytes())?;
+    // `write_large_hopscotch_set`'s loop, one partition's bytes in memory at a time.
+    for partition in set.sets() {
+        let mut output = Output::new();
+        write_hopscotch_set(&mut output, partition);
+        file.write_all(output.bytes())?;
+    }
+    Ok(())
 }
 
 /// `PSTreeNode.serialize`.

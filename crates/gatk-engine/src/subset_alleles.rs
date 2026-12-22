@@ -45,7 +45,7 @@ pub enum AssignmentMethod {
 pub const SUM_GL_THRESH_NOCALL: f64 = -0.1;
 
 /// One sample's call, as much of it as subsetting touches.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Genotype {
     /// Allele indices into the record's list; `None` is a no-call.
     pub alleles: Vec<Option<usize>>,

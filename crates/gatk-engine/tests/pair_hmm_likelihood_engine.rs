@@ -522,7 +522,7 @@ fn preamble() -> Vec<String> {
             let (unit, length) = find_tandem_repeat_units(s.as_bytes(), offset);
             out.push(format!(
                 "repeat\t{s}\t{offset}\t{}\t{length}",
-                String::from_utf8_lossy(&unit)
+                String::from_utf8_lossy(unit)
             ));
         }
     }

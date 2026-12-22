@@ -20,9 +20,13 @@ use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_hash::{JavaHashCode, JavaHashMap};
+use gatk_engine::reads::ReadsError;
 use htsjdk_bam::header::{ProgramRecord, ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
+
+use crate::external_sort::ExternalSorter;
+use crate::haplotype_caller::BamoutArguments;
 
 /// `DEFAULT_HAPLOTYPE_READ_GROUP_ID`.
 pub const HAPLOTYPE_READ_GROUP_ID: &str = "ArtificialHaplotypeRG";
@@ -67,19 +71,28 @@ impl JavaHashCode for HaplotypeKey {
     }
 }
 
-/// The writer, holding what it was given until it closes.
-#[derive(Debug, Clone)]
+/// What the writer holds of its records before a sorted run of them goes to disk.
+const SORT_BUDGET: usize = 32 << 20;
+
+type Compare = fn(&BamRecord, &BamRecord) -> std::cmp::Ordering;
+
+/// The writer: its records go through a sort that spills, as htsjdk's do, until it closes.
 pub struct HaplotypeBamWriter {
     kind: WriterType,
     header: SamHeader,
-    records: Vec<BamRecord>,
+    records: ExternalSorter<BamRecord, Compare>,
     counter: i64,
 }
 
 impl HaplotypeBamWriter {
     /// `new HaplotypeBAMWriter(type, path, ...)`: the source's dictionary, coordinate order, its
     /// read groups and the artificial one (unless `NO_HAPLOTYPES`), its programs and one more.
-    pub fn new(kind: WriterType, source: &SamHeader) -> HaplotypeBamWriter {
+    /// What does not fit in memory is sorted in `directory`.
+    pub fn new(
+        kind: WriterType,
+        source: &SamHeader,
+        directory: &std::path::Path,
+    ) -> HaplotypeBamWriter {
         let mut header = SamHeader {
             sequences: source.sequences.clone(),
             ..SamHeader::default()
@@ -99,7 +112,7 @@ impl HaplotypeBamWriter {
         HaplotypeBamWriter {
             kind,
             header,
-            records: Vec::new(),
+            records: ExternalSorter::new(htsjdk_bam::coordinate::compare, SORT_BUDGET, directory),
             counter: 1,
         }
     }
@@ -107,7 +120,8 @@ impl HaplotypeBamWriter {
     /// `writeReadsAlignedToHaplotypes(haplotypes, paddedReferenceLoc, haplotypes,
     /// calledHaplotypes, readLikelihoods, callableRegion)`: `called` are the genotyping engine's
     /// called haplotypes in the order its set was filled, `extra_called` one added to the copy (the
-    /// reference, under `--disable-optimizations`), `supported` each read's `XA`.
+    /// reference, under `--disable-optimizations`), `supported` what the `XA` of the read at a
+    /// sample and evidence index of `likelihoods` gains.
     #[allow(clippy::too_many_arguments)]
     pub fn write_region(
         &mut self,
@@ -117,7 +131,7 @@ impl HaplotypeBamWriter {
         extra_called: Option<&Haplotype>,
         likelihoods: &AlleleLikelihoods<BamRecord, Haplotype>,
         callable: &SimpleInterval,
-        supported: &dyn Fn(&BamRecord) -> Option<String>,
+        supported: &dyn Fn(usize, usize) -> Option<String>,
     ) -> Result<(), String> {
         match self.kind {
             WriterType::CalledHaplotypes | WriterType::CalledHaplotypesNoReads => {
@@ -179,13 +193,18 @@ impl HaplotypeBamWriter {
                     set_tag(&mut read, b"AR", TagValue::Str(region));
                 }
                 set_tag(&mut read, b"CR", TagValue::Str(render(callable)));
-                if let Some(xa) = supported(&read) {
+                // Appended to the read's own `XA`, such as BWA's alternative hits.
+                if let Some(text) = supported(sample, index) {
+                    let xa = match crate::transfer_read_tags::attribute_as_string(&read, "XA") {
+                        Some(own) => format!("{own}, {text}"),
+                        None => text,
+                    };
                     set_tag(&mut read, b"XA", TagValue::Str(xa));
                 }
                 for tag in ORIGINAL_SOFTCLIP_TAGS {
                     read.tags.remove(Tag::new(tag));
                 }
-                self.records.push(read);
+                self.records.push(read).map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -240,26 +259,33 @@ impl HaplotypeBamWriter {
         if haplotype.is_collapsed() {
             set_tag(&mut record, b"XC", TagValue::Str("1".to_string()));
         }
-        self.records.push(record);
-        Ok(())
+        self.records.push(record).map_err(|e| e.to_string())
     }
 
-    /// `close()`: the records sorted by coordinate, stably, and written.
-    pub fn finish(
-        mut self,
-        create_index: bool,
-        level: u32,
-        deflater: htsjdk_bgzf::Deflater,
-    ) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-        self.records.sort_by(htsjdk_bam::coordinate::compare);
-        crate::sam_output::write_records_with(
+    /// `close()`: the records sorted by coordinate, stably, and written with their index (the
+    /// output's extension replaced by `.bai`) and their MD5.
+    pub fn close(self, arguments: &BamoutArguments) -> Result<(), String> {
+        let records = self.records.finish().map_err(|e| e.to_string())?;
+        let written = crate::sam_output::write_bam_file(
+            &arguments.path,
             &self.header,
-            &self.records,
-            create_index,
-            level,
-            deflater,
+            records.map(|record| record.map_err(|e| ReadsError::Io(e.to_string()))),
+            arguments.create_index,
+            arguments.level,
+            arguments.deflater,
+            arguments.create_md5,
         )
-        .map_err(|e| format!("{e:?}"))
+        .map_err(|e| format!("{e:?}"))?
+        .map_err(|e| e.to_string())?;
+        if let Some(bai) = written.index {
+            std::fs::write(arguments.path.with_extension("bai"), bai).map_err(|e| e.to_string())?;
+        }
+        if let Some(md5) = written.md5 {
+            let mut digest = arguments.path.clone().into_os_string();
+            digest.push(".md5");
+            std::fs::write(digest, md5).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 

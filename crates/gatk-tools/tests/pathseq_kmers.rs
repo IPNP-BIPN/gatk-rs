@@ -16,7 +16,7 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::pathseq_filter::LongBloomFilter;
-use gatk_tools::pathseq_kmers::{build, get_mask, masked_kmers, parse_mask, Kmer, KmerError};
+use gatk_tools::pathseq_kmers::{build, get_mask, kmerize, parse_mask, Kmer, KmerError};
 
 fn golden() -> String {
     corpus::read_golden(
@@ -192,7 +192,7 @@ fn the_bloom_filter_holds_the_same_kmers() {
     // `numLongs` counts a repeated k-mer each time.
     let total: usize = contigs(&text)
         .iter()
-        .map(|contig| masked_kmers(contig, 5, 1, get_mask(&[], 5)).unwrap().len())
+        .map(|contig| kmerize(contig, 5, 1).count())
         .sum();
     let mut filter = LongBloomFilter::new(total as i64, 0.01).expect("a filter");
     set.iter().for_each(|value| filter.add(*value as i64));
