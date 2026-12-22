@@ -143,8 +143,9 @@ fn the_reference_refuses_these_inputs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What GATK takes: a Spark tool's FASTA with a dictionary and no index, and a column line that ends
-/// with a tab, which names no sample.
+/// What GATK takes: a Spark tool's FASTA with a dictionary and no index, a column line that ends
+/// with a tab, which names no sample, and alleles to force whose genotypes, which nothing asks for,
+/// are missing.
 #[test]
 fn the_reference_takes_these_inputs() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/calibrate_dragstr_parallel");
@@ -160,9 +161,28 @@ fn the_reference_takes_these_inputs() {
         .unwrap();
     }
     std::fs::write(at("in.vcf"), VCF.replace("\ts1\n", "\ts1\t\n")).unwrap();
+    let header = VCF.split("chr2").next().unwrap();
+    let forced = header.replace("\ts2\ts1\n", "\ts1\n") + "chr1\t9\t.\tA\tC\t.\t.\t.\t\t.\n";
+    std::fs::write(at("forced.vcf"), forced).unwrap();
     let (vcf, table) = (at("in.vcf"), at("table"));
+    let (forced, called) = (at("forced.vcf"), at("called.vcf"));
+    let whole = data.join("reference.fasta").display().to_string();
     let bam = bam.display().to_string();
     for arguments in [
+        vec!["IndexFeatureFile", "-I", &forced],
+        vec![
+            "HaplotypeCaller",
+            "-I",
+            &bam,
+            "-R",
+            &whole,
+            "-L",
+            "chr1:1-99",
+            "--alleles",
+            &forced,
+            "-O",
+            &called,
+        ],
         vec!["CountReadsSpark", "-I", &bam, "-R", &fasta],
         vec!["VariantsToTable", "-V", &vcf, "-GF", "RD", "-O", &table],
     ] {
@@ -171,6 +191,34 @@ fn the_reference_takes_these_inputs() {
     let table = std::fs::read_to_string(table).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(table, "s1.RD\ts2.RD\nNA\t2\n");
+}
+
+/// GATK's `SelectVariants` over a VCF 3.3, which passes a record with the FILTER `0`.
+#[test]
+fn a_vcf_3_is_read() {
+    let dir = std::env::temp_dir().join(format!("replay-vcf3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let vcf = "##fileformat=VCFv3.3\n\
+        ##FILTER=q10,\"Quality, below 10\"\n\
+        ##FORMAT=GT,1,String,\"Genotype\"\n\
+        ##INFO=DB,0,Flag,\"In dbSNP\"\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n\
+        1\t5\t.\tA\tC\t9\t0\tDB\tGT\t0/1\n\
+        1\t9\t.\tA\tC\t9\tq10\t.\tGT\t0/1\n";
+    std::fs::write(at("in.vcf"), vcf).unwrap();
+    let (vcf, out) = (at("in.vcf"), at("out.vcf"));
+    let quiet = ["--add-output-vcf-command-line", "false"];
+    let run = refusal(&["SelectVariants", "-V", &vcf, "-O", &out, quiet[0], quiet[1]]);
+    let text = std::fs::read_to_string(out).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(run, (0, String::new()));
+    let expected = "##FILTER=<ID=q10,Description=\"Quality, below 10\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n";
+    assert!(text.contains(expected), "{text}");
+    assert!(text.contains("##INFO=<ID=DB,Number=0,Type=Flag,Description=\"In dbSNP\">\n"));
+    let records = "s1\n1\t5\t.\tA\tC\t9\tPASS\tDB\tGT\t0/1\n1\t9\t.\tA\tC\t9\tq10\t.\tGT\t0/1\n";
+    assert!(text.ends_with(records), "{text}");
 }
 
 /// `MendelianViolation.isViolation` asks a called child for its second allele, so a haploid one

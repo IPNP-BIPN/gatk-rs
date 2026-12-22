@@ -235,7 +235,7 @@ impl FeatureIntervals for RegisteredCodecs {
             let Ok(bytes) = std::fs::read(path) else {
                 return None;
             };
-            if !vcf::can_decode(&bytes) {
+            if !vcf::can_decode(&bytes) && !crate::vcf3::can_decode(&bytes) {
                 return None;
             }
             Claimed::Vcf
@@ -262,7 +262,7 @@ impl FeatureIntervals for RegisteredCodecs {
         Some(match claimed {
             Claimed::Bed => self.bed_intervals(&text, header, &name),
             Claimed::IntervalList => self.interval_list_intervals(&text, header),
-            Claimed::Vcf => self.vcf_intervals(&text, header, &name),
+            Claimed::Vcf => self.vcf_intervals(&crate::vcf3::text(text), header, &name),
         })
     }
 }

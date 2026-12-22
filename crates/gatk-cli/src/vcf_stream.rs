@@ -39,6 +39,8 @@ pub fn header_end(text: &str) -> Option<usize> {
 pub struct LineReader {
     reader: Box<dyn std::io::BufRead>,
     strict: bool,
+    /// The lines are a VCF 3.3's, handed over as a VCF 4's.
+    vcf3: bool,
     bytes: Vec<u8>,
     /// Where the next line starts, from where the reading did.
     offset: u64,
@@ -49,9 +51,16 @@ impl LineReader {
         LineReader {
             reader,
             strict,
+            vcf3: false,
             bytes: Vec::new(),
             offset: 0,
         }
+    }
+
+    /// The same lines, as the codec of the file at `path` reads them.
+    pub fn of(mut self, path: &str) -> Self {
+        self.vcf3 = gatk_tools::feature_codec::is_vcf3(path);
+        self
     }
 
     /// The next line into `line`, without its `\n` or `\r\n`; `false` at the end.
@@ -75,6 +84,9 @@ impl LineReader {
             line.push_str(text);
         } else {
             line.push_str(&String::from_utf8_lossy(&self.bytes));
+        }
+        if self.vcf3 {
+            *line = gatk_engine::vcf3::line(line).into_owned();
         }
         Ok(true)
     }

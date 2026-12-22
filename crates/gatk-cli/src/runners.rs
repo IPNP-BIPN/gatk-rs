@@ -1883,7 +1883,7 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    Ok((codec, text))
+    Ok((codec, gatk_engine::vcf3::text(text)))
 }
 
 /// A feature input that is a VCF, read whole: its text and its records.
@@ -2107,7 +2107,7 @@ fn open_feature_stream(
     } else {
         crate::vcf_stream::LineReader::new(Box::new(file), false)
     };
-    Ok((codec, reader))
+    Ok((codec, reader.of(input)))
 }
 
 /// What [`open_feature_input`] says of a block compressed file it cannot decompress as UTF-8.
@@ -11483,7 +11483,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         .and_then(|text| text.parse::<f64>().ok())
         .unwrap_or(pon::DEFAULT_MAX_GERMLINE_PROBABILITY);
     let germline = match argument(parser, "germline-resource") {
-        Some(path) => Some(feature_variants(&path)?.0),
+        Some(path) => Some(feature_sites(&path)?),
         None => None,
     };
 
@@ -14424,9 +14424,8 @@ pub(crate) fn given_alleles(
     let Some(path) = argument(parser, "alleles") else {
         return Ok(None);
     };
-    let (records, _) = feature_variants(&path)?;
     Ok(Some(gatk_tools::given_alleles::GivenAlleles::new(
-        records,
+        feature_sites(&path)?,
         flag(parser, "force-call-filtered-alleles"),
     )))
 }
@@ -14455,7 +14454,7 @@ pub(crate) fn variant_resources(
             .flatten();
         let records = match cursor {
             Some(cursor) => cursor,
-            None => gatk_tools::genotype_gvcfs::Dbsnp::new(feature_variants(path)?.0),
+            None => gatk_tools::genotype_gvcfs::Dbsnp::new(feature_sites(path)?),
         };
         Ok(std::rc::Rc::new(records))
     };
@@ -14505,6 +14504,20 @@ fn feature_variants(
 ) -> Result<(Vec<htsjdk_vcf::variant::VariantContext>, Vec<String>), Thrown> {
     let (_, file) = feature_vcf(path)?;
     Ok((file.records, file.header.samples))
+}
+
+/// The records of a `FeatureInput<VariantContext>` no tool asks for the genotypes of: GATK never
+/// parses those, so it takes a file whose sample columns are malformed.
+fn feature_sites(path: &str) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
+    use htsjdk_vcf::reader::{read_vcf_with, GenotypeParsing};
+    let (_, text) = open_feature_input(path)?;
+    let file = read_vcf_with(&text, GenotypeParsing::Deferred)
+        .map_err(|failure| refused_vcf(path, &text, failure))?;
+    let sites = file.records.into_iter().map(|mut site| {
+        site.genotypes = Default::default();
+        site
+    });
+    Ok(sites.collect())
 }
 
 /// What `FastaAlternateReferenceMaker` refused with, told apart by whose refusal it is.
@@ -17326,7 +17339,7 @@ fn read_known_sites(
     } else {
         Box::new(file)
     };
-    let mut lines = LineReader::new(reader, compressed);
+    let mut lines = LineReader::new(reader, compressed).of(path);
 
     match gatk_tools::feature_codec::codec_for(path) {
         Some(gatk_tools::feature_codec::Codec::Bed) => {
@@ -17975,7 +17988,7 @@ fn pileup_summaries_streamed(
     } else {
         crate::vcf_stream::LineReader::new(Box::new(file), true)
     };
-    let mut lines = lines;
+    let mut lines = lines.of(variants);
     let (header_text, header_lines) = lines.read_header().ok()?;
     crate::vcf_stream::header_end(&header_text)?;
     let vcf = htsjdk_vcf::reader::read_vcf(&header_text).ok()?;

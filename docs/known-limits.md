@@ -107,7 +107,6 @@ stay, and why:
 | GenomicsDBImport `testGenomicsDBImportFileInputsAgainstCombineGVCFMergeContigsToSinglePartition` | the contig merge (section 1) |
 | RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score, a difference of `Math.log10`: HotSpot's x86-64 intrinsic is not its arm64 one, and the port writes what GATK writes on arm64 |
 | DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts (section 3) |
-| SelectVariants `testRepeatedLineSelectionAndExludeFiltered` | its input is VCF 3.3, whose header lines no reader here parses |
 
 ## 3. Instabilities of the reference
 

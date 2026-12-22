@@ -40,6 +40,11 @@ pub enum Codec {
 /// `VCFCodec.VCF4_MAGIC_HEADER`, which `canDecode` compares the file's first bytes with.
 pub const VCF4_MAGIC_HEADER: &str = "##fileformat=VCFv4";
 
+/// Whether `VCF3Codec` is the codec of the file at `path`.
+pub fn is_vcf3(path: &str) -> bool {
+    file_head(path).is_some_and(|head| gatk_engine::vcf3::can_decode(&head))
+}
+
 /// `FeatureManager.getCodecForFile`, for the two formats this port reads.
 ///
 /// `VCFCodec.canDecode` reads the file's first bytes, plain or through BGZF, whatever it is called,
@@ -66,7 +71,7 @@ pub fn codec_for(path: &str) -> Option<Codec> {
 // shortcut: a VCF named `.bed` takes the VCF codec where GATK refuses it as claimed by two
 // codecs, upgrade if that refusal is ever needed.
 pub fn codec_of(head: &[u8], file_name: &str) -> Option<Codec> {
-    if head.starts_with(VCF4_MAGIC_HEADER.as_bytes()) {
+    if head.starts_with(VCF4_MAGIC_HEADER.as_bytes()) || gatk_engine::vcf3::can_decode(head) {
         Some(Codec::Vcf)
     } else if codec_by_name(file_name) == Some(Codec::Bed) {
         Some(Codec::Bed)

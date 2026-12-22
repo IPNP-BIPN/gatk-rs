@@ -1150,7 +1150,7 @@ fn resource(
     }
     Ok(m2::Resource::held(match resource_near(path, traversal) {
         Some(records) => records,
-        None => resource_records(path)?,
+        None => feature_sites(path)?,
     }))
 }
 
@@ -1303,11 +1303,6 @@ fn line_span(line: &[u8]) -> Option<(&[u8], i32, i32)> {
     Some((contig, start, end))
 }
 
-/// A feature input the engine queries, read whole.
-fn resource_records(path: &str) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
-    Ok(feature_variants(path)?.0)
-}
-
 /// `--permutect-training-dataset` and `--permutect-test-dataset`, each with its truth, as
 /// `SomaticGenotypingEngine` builds their engines.
 fn permutect_datasets(
@@ -1329,7 +1324,7 @@ fn permutect_datasets(
             continue;
         }
         let truth = match argument(parser, truth) {
-            Some(path) => Some(resource_records(&path)?),
+            Some(path) => Some(feature_sites(&path)?),
             None => None,
         };
         engines.push(permutect::DatasetEngine::new(training, truth));

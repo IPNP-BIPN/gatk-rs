@@ -50,6 +50,8 @@ pub(super) struct FeatureQueries {
     /// The lines a VCF's codec has read, which its refusals count: the header's, and each line as
     /// often as a query decoded it.
     lines: usize,
+    /// The file is a VCF 3.3, whose lines are put in version 4's words.
+    vcf3: bool,
     /// `None` for a file without one, which the first query refuses and nothing before it: with a
     /// `-L` that holds no record, GATK takes an unindexed BED (measured).
     index: Option<Index>,
@@ -83,7 +85,8 @@ impl FeatureQueries {
             LineReader::new(Box::new(BufReader::new(text)), true)
         } else {
             LineReader::new(Box::new(file), false)
-        };
+        }
+        .of(path);
         let mut magic = [0; 4];
         if open()?.read_exact(&mut magic).is_ok() && &magic == b"BCF\x02" {
             return Self::bcf(path);
@@ -156,6 +159,7 @@ impl FeatureQueries {
         };
         Ok(FeatureQueries {
             lines: read,
+            vcf3: gatk_tools::feature_codec::is_vcf3(path),
             ..Self::new(path, codec, index, Vec::new())
         })
     }
@@ -165,6 +169,7 @@ impl FeatureQueries {
             path: path.to_string(),
             codec,
             lines: 0,
+            vcf3: false,
             index,
             lookahead: LOOKAHEAD as i32,
             cached: None,
@@ -289,6 +294,11 @@ impl FeatureQueries {
         // The first feature a query gives names the contig it is taken to be on, and one on another
         // ends the block.
         let mut named = None;
+        if self.vcf3 {
+            for text in &mut texts {
+                *text = gatk_engine::vcf3::lines(text);
+            }
+        }
         for text in &texts {
             for found in self.codec.features(text, self.lines) {
                 self.lines += 1;

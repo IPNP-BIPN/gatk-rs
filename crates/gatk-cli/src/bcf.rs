@@ -89,7 +89,9 @@ fn keep_noted(kept: &mut HashMap<String, Vec<Kept>>) {
             bytes
         };
         // A file the tool could read is one this parses; one it could not wrote no BCF.
-        let Ok(file) = htsjdk_vcf::reader::read_vcf(&String::from_utf8_lossy(&bytes)) else {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = gatk_engine::vcf3::text(text);
+        let Ok(file) = htsjdk_vcf::reader::read_vcf(&text) else {
             continue;
         };
         let encoder = VcfEncoder::new(&file.header);
