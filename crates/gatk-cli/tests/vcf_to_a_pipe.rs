@@ -62,13 +62,10 @@ fn a_pipe_receives_the_file_once() {
             command
         };
         for (index, status) in [("false", 0), ("true", 3)] {
-            let mut reader = Command::new("cat");
-            let reader = reader.arg(path("pipe.vcf")).stdout(Stdio::piped()).spawn();
-            let ran = run(&path("pipe.vcf"), index).output().expect("a run");
-            let read = reader.expect("a reader").wait_with_output().expect("read");
+            let (ran, read) = piped(run(&path("pipe.vcf"), index), &path("pipe.vcf"));
             let stderr = String::from_utf8_lossy(&ran.stderr);
             assert_eq!(ran.status.code(), Some(status), "{tool} {index}: {stderr}");
-            assert_eq!(records(&read.stdout), expected, "{tool} {index}");
+            assert_eq!(records(&read), expected, "{tool} {index}");
         }
         let ran = run("/dev/stdout", "false").output().expect("a run");
         assert_eq!(ran.status.code(), Some(0), "{tool}");
@@ -106,22 +103,20 @@ fn a_gvcf_tool_writes_a_pipe_once() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_gatk-rs"));
         command.args([tool, "-V", &path("in.g.vcf"), "-R", &path("ref.fasta")]);
         command.args(["-O", output, "--create-output-variant-index", index]);
-        command.output().expect("a run")
+        command
     };
     for tool in ["GenotypeGVCFs", "CombineGVCFs", "ReblockGVCF"] {
-        let ran = run(tool, &path("file.vcf"), "false");
+        let ran = run(tool, &path("file.vcf"), "false").output();
+        let ran = ran.expect("a run");
         let stderr = String::from_utf8_lossy(&ran.stderr);
         assert_eq!(ran.status.code(), Some(0), "{tool}: {stderr}");
         let expected = records(&std::fs::read(path("file.vcf")).expect("the output"));
         assert!(expected.len() > 1, "{tool} wrote no record");
         for (index, status) in [("false", 0), ("true", 3)] {
-            let mut reader = Command::new("cat");
-            let reader = reader.arg(path("pipe.vcf")).stdout(Stdio::piped()).spawn();
-            let ran = run(tool, &path("pipe.vcf"), index);
-            let read = reader.expect("a reader").wait_with_output().expect("read");
+            let (ran, read) = piped(run(tool, &path("pipe.vcf"), index), &path("pipe.vcf"));
             let stderr = String::from_utf8_lossy(&ran.stderr);
             assert_eq!(ran.status.code(), Some(status), "{tool} {index}: {stderr}");
-            assert_eq!(records(&read.stdout), expected, "{tool} {index}");
+            assert_eq!(records(&read), expected, "{tool} {index}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
