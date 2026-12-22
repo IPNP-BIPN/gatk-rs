@@ -478,6 +478,8 @@ impl<'a> MetadataBuilder<'a> {
             span: 0,
         };
         let mut span = 0;
+        // The last read's group and its library: most reads are of the group before them.
+        let (mut group, mut library) = (None::<String>, LibraryName(None));
         for record in records {
             let record = record.borrow();
             if !is_mapped_primary(record) {
@@ -491,14 +493,13 @@ impl<'a> MetadataBuilder<'a> {
                 span += partition.last_end;
                 span -= record.alignment_start;
             }
-            let group = record
-                .tags
-                .with_str(Tag::new(b"RG"), |id| id.map(str::to_string));
-            let library = LibraryName(
-                group
-                    .and_then(|id| self.read_group_to_library.get(&id).cloned())
-                    .flatten(),
-            );
+            record.tags.with_str(Tag::new(b"RG"), |id| {
+                if group.as_deref() != id {
+                    group = id.map(str::to_string);
+                    let known = group.as_ref().map(|id| self.read_group_to_library.get(id));
+                    library = LibraryName(known.flatten().cloned().flatten());
+                }
+            });
             let testable = is_template_length_testable(record, arguments)?;
             if !raw.contains_key(&library) {
                 raw.insert(
