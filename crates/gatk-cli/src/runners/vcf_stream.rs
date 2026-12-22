@@ -9,9 +9,9 @@
 
 use std::io::Write;
 
-use gatk_engine::bgzf::WriterExt as _;
-
+use gatk_engine::bgzf::ThreadedWriter;
 use gatk_tools::index_feature_file::{self, TabixStream};
+use htsjdk_tribble::index_write::Feature;
 use md5::{Digest, Md5};
 
 use gatk_barclay::Parser;
@@ -41,7 +41,7 @@ impl Write for Counted {
 
 enum Body {
     Plain(Counted),
-    Block(Box<gatk_engine::bgzf::Writer<Counted>>),
+    Block(Box<ThreadedWriter<Counted, Feature>>),
     /// A `.bcf`, which [`crate::bcf::write_text`] writes from the whole text.
     Bcf {
         text: String,
@@ -166,7 +166,9 @@ impl VcfStream {
                     md5: create_md5.then(Md5::new),
                 };
                 stream.body = Some(if block_compressed {
-                    Body::Block(Box::new(gatk_engine::bgzf::writer(counted, level)))
+                    // Four keep up with what a tool's own threads make.
+                    let threads = gatk_tools::in_order::threads().min(4);
+                    Body::Block(Box::new(ThreadedWriter::new(counted, level, threads)))
                 } else {
                     Body::Plain(counted)
                 });
@@ -177,7 +179,7 @@ impl VcfStream {
             stream.write_line(line);
         }
         if let (true, Some(Body::Block(writer))) = (spark, &mut stream.body) {
-            if let Err(error) = writer.flush() {
+            if let Err(error) = writer.end_block() {
                 stream.failed.get_or_insert(error);
             }
         }
@@ -203,13 +205,10 @@ impl VcfStream {
                     if let Some(feature) =
                         index_feature_file::feature_of_line(line, index_feature_file::Codec::Vcf)
                     {
-                        match writer.file_pointer() {
-                            Ok(offset) => index.add(feature, offset as i64),
-                            Err(error) => {
-                                self.failed = Some(error);
-                                return;
-                            }
-                        }
+                        writer.mark(feature);
+                    }
+                    for (feature, offset) in writer.placed() {
+                        index.add(feature, offset as i64);
                     }
                 }
                 writer.write_all(line.as_bytes())
@@ -248,23 +247,22 @@ impl VcfStream {
                 self.abandon();
                 return crate::bcf::write_text(&output, &text, dictionary.as_deref(), create_md5);
             }
-            Some(Body::Block(mut writer)) => {
-                // The index ends where the last block ends, before the empty block that closes
-                // the file.
-                let end = writer
-                    .flush()
-                    .and_then(|()| writer.file_pointer())
-                    .map_err(|error| self.failed.get_or_insert(error).kind());
-                let counted = (*writer).finish();
-                match (end, counted) {
-                    (Ok(end), Ok(counted)) => (counted, Some(end as i64)),
-                    (_, Err(error)) => {
-                        self.failed.get_or_insert(error);
-                        return Err(self.fail());
+            // The index ends where the last block ends, before the empty block that closes the
+            // file.
+            Some(Body::Block(writer)) => match writer.finish() {
+                Ok((counted, placed, end)) => {
+                    if let Index::Tabix(index) = &mut self.index {
+                        for (feature, offset) in placed {
+                            index.add(feature, offset as i64);
+                        }
                     }
-                    (Err(_), Ok(_)) => return Err(self.fail()),
+                    (counted, Some(end as i64))
                 }
-            }
+                Err(error) => {
+                    self.failed.get_or_insert(error);
+                    return Err(self.fail());
+                }
+            },
             None => return Err(self.fail()),
         };
         if let Some(error) = self.failed.take() {
