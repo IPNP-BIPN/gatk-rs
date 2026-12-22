@@ -108,14 +108,16 @@ impl SamPileupFeature {
 /// What the codec refuses, and how.
 ///
 /// An `enum` here is a closed set of variants that may each carry data, closer to a sealed
-/// class hierarchy than to a Java `enum`. Two variants because the reference throws two different
-/// classes, and the class is part of what the golden `sam_pileup.txt.gz` records.
+/// class hierarchy than to a Java `enum`. Three variants because the reference throws three
+/// different classes, and the class is part of what the golden `sam_pileup.txt.gz` records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PileupCodecError {
     /// `CodecLineParsingException` with the codec's own message.
     Parsing(String),
     /// The raw `ArrayIndexOutOfBoundsException` a five-column line produces, with Java's own text.
     IndexOutOfBounds { index: usize, length: usize },
+    /// `SAMUtils.fastqToPhred`'s `IllegalArgumentException`, which no `catch` of the codec takes.
+    InvalidQuality(char),
 }
 
 impl PileupCodecError {
@@ -127,14 +129,18 @@ impl PileupCodecError {
             PileupCodecError::IndexOutOfBounds { index, length } => {
                 format!("Index {index} out of bounds for length {length}")
             }
+            PileupCodecError::InvalidQuality(quality) => {
+                format!("Invalid fastq character: {quality}")
+            }
         }
     }
 
-    /// The Java class the reference throws, which is not the same for the two.
+    /// The Java class the reference throws, which is not the same for the three.
     pub fn java_class(&self) -> &'static str {
         match self {
             PileupCodecError::Parsing(_) => "htsjdk.tribble.exception.CodecLineParsingException",
             PileupCodecError::IndexOutOfBounds { .. } => "java.lang.ArrayIndexOutOfBoundsException",
+            PileupCodecError::InvalidQuality(_) => "java.lang.IllegalArgumentException",
         }
     }
 }
@@ -148,11 +154,7 @@ impl PileupCodecError {
 /// check the element count against the coverage. The order is what decides which of two faults in
 /// one line is reported.
 pub fn decode(line: &str) -> Result<SamPileupFeature, PileupCodecError> {
-    // `SPLIT_PATTERN.split(line.trim(), -1)`, keeping trailing empty fields as `-1` does.
-    // The Java pattern is `Pattern.compile("\\t|( +)")`, a tab OR a run of spaces, and this
-    // splits on tabs only: a space-separated line the reference decodes is refused here as having
-    // too few columns. No input line in the golden is space-delimited.
-    let tokens: Vec<&str> = line.trim().split('\t').collect();
+    let tokens = split_columns(line.trim_matches(|c: char| c <= ' '));
     if tokens.len() < MINIMUM_FIELDS || tokens.len() > MAXIMUM_FIELDS {
         return Err(PileupCodecError::Parsing(format!(
             "The SAM pileup line didn't have the expected number of columns ({MINIMUM_FIELDS}-{MAXIMUM_FIELDS}): {line}. \
@@ -205,6 +207,19 @@ Note that this codes is only valid for single-sample pileups",
     })
 }
 
+/// `SPLIT_PATTERN.split(line, -1)`: at each tab and at each run of spaces, the empty columns kept.
+fn split_columns(line: &str) -> Vec<&str> {
+    let mut columns = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find(['\t', ' ']) {
+        columns.push(&rest[..at]);
+        let after = &rest[at..];
+        rest = (after.strip_prefix('\t')).unwrap_or_else(|| after.trim_start_matches(' '));
+    }
+    columns.push(rest);
+    columns
+}
+
 /// `parseBasesAndQuals(bases, qualities, ref)`.
 ///
 /// **What**: the elements of one locus, one per base that consumes a quality.
@@ -245,7 +260,7 @@ pub fn parse_bases_and_quals(
                 j += 1;
                 elements.push(SamPileupElement {
                     base: reference_base,
-                    qual: fastq_to_phred(qual),
+                    qual: fastq_to_phred(qual)?,
                 });
             }
             b'*' => {
@@ -254,7 +269,7 @@ pub fn parse_bases_and_quals(
                 // `BaseUtils.Base.D.base`, which is not a base the reads column would accept.
                 elements.push(SamPileupElement {
                     base: b'D',
-                    qual: fastq_to_phred(qual),
+                    qual: fastq_to_phred(qual)?,
                 });
             }
             b'+' | b'-' => {
@@ -271,8 +286,7 @@ pub fn parse_bases_and_quals(
                 let length_text = std::str::from_utf8(&rest[..digits]).expect("ASCII digits");
                 let indel_length = parse_integer(length_text, "indel-length")?;
                 // The number's own characters plus that many bases, and the `+`/`-` comes from the
-                // increment at the end of the loop. Nothing checks that the indel's bases are
-                // there: a length past the end of the column leaves `i` past the end too.
+                // increment at the end of the loop.
                 i += indel_length as usize + digits;
             }
             other => {
@@ -281,19 +295,16 @@ pub fn parse_bases_and_quals(
                 j += 1;
                 elements.push(SamPileupElement {
                     base,
-                    qual: fastq_to_phred(qual),
+                    qual: fastq_to_phred(qual)?,
                 });
             }
         }
         i += 1;
     }
 
-    // The Java tests `i != bases.length() || j != qualities.length()`, and only the second half
-    // is ported. The first half CAN fail: a `^` as the last character, or an indel length that
-    // runs past the end, leaves `i` beyond `bases.length()` when the loop stops. For
-    // `chr1\t10\tA\t1\t.^\tI` the reference throws "Not all bases/qualities have been parsed
-    // because of a malformed line" and this returns one element. No golden row covers it.
-    if j != qualities.len() {
+    // A `^` as the last character, or an indel length that runs past the end, leaves `i` beyond
+    // the column when the loop stops.
+    if i != bases.len() || j != qualities.len() {
         return Err(PileupCodecError::Parsing(
             "Not all bases/qualities have been parsed because of a malformed line".to_string(),
         ));
@@ -311,16 +322,14 @@ pub fn parse_bases_and_quals(
 ///     noBlockCompressedPath = FilenameUtils.removeExtension(path).toLowerCase();
 /// ```
 ///
-/// `IOUtil.hasBlockCompressedExtension` tests `FileExtensions.BLOCK_COMPRESSED`, which in htsjdk
-/// 5.0.0 is `".gz", ".gzip", ".bgz", ".bgzf"`. The list below lacks `.gzip`, so
-/// `x.pileup.gzip` is `true` in the reference and `false` here. That helper also strips an
-/// `http://` or `https://` query string before testing; this does not. No golden row has either.
+/// `IOUtil.hasBlockCompressedExtension` also strips the query string of an `http://` or `https://`
+/// name before testing; this does not. No golden row has one.
 pub fn can_decode(path: &str) -> bool {
     // Lower-casing first and then cutting at the last `.` gives the same stem as the Java's
     // cut-then-lower-case: the cut point is the `.` of the compression extension either way.
     let lower = path.to_lowercase();
-    let stripped = if lower.ends_with(".gz") || lower.ends_with(".bgz") || lower.ends_with(".bgzf")
-    {
+    let blocked = [".gz", ".gzip", ".bgz", ".bgzf"];
+    let stripped = if blocked.iter().any(|extension| lower.ends_with(extension)) {
         match lower.rfind('.') {
             Some(index) => lower[..index].to_string(),
             None => lower.clone(),
@@ -333,20 +342,13 @@ pub fn can_decode(path: &str) -> bool {
 
 /// `SAMUtils.fastqToPhred`: the quality character minus 33.
 ///
-/// The Java refuses a character outside the printable range before subtracting:
-///
-/// ```java
-/// if (ch < 33 || ch > 126) {
-///     throw new IllegalArgumentException("Invalid fastq character: " + ch);
-/// ```
-///
-/// That check is not ported, and the exception is not an `IndexOutOfBoundsException`, so the
-/// codec's `catch` would not have turned it into a codec message. A quality of DEL (127) is
-/// thrown on by the reference and decodes as 94 here; a byte below 33 underflows the `u8`
-/// subtraction, which panics in a debug build and wraps in a release one (the workspace sets no
-/// `overflow-checks`). No golden row has such a quality.
-fn fastq_to_phred(character: u8) -> u8 {
-    character - 33
+/// The Java refuses a character outside the printable range before subtracting, and its exception
+/// is not the `IndexOutOfBoundsException` the codec catches.
+fn fastq_to_phred(character: u8) -> Result<u8, PileupCodecError> {
+    match character {
+        33..=126 => Ok(character - 33),
+        _ => Err(PileupCodecError::InvalidQuality(character as char)),
+    }
 }
 
 /// `parseInteger(token, parsedValue)`: `Integer.parseInt`, with its `NumberFormatException`
@@ -396,6 +398,29 @@ fn parse_base(base: u8, parsed_value: &str) -> Result<u8, PileupCodecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What CheckPileup of GATK 4.7.0.0 says of each line, read through its index.
+    #[test]
+    fn a_line_is_split_at_spaces_and_read_to_the_end_of_both_columns() {
+        let read = decode("chr1  10 A\t1   . I ").expect("spaces part the columns too");
+        assert_eq!((read.bases_string(), read.position), ("A".to_string(), 10));
+        assert_eq!(split_columns("a \tb"), ["a", "", "b"]);
+        let parsed = "Not all bases/qualities have been parsed because of a malformed line";
+        let short = "Malformed SAM pileup: Different number of bases and qualities found.";
+        for (bases, qualities, message) in [
+            (".^", "I", parsed),
+            (".+5AC", "I", parsed),
+            (".", "II", parsed),
+            // A control character at the end of the line is trimmed off it.
+            ("..", "I\u{1f}", short),
+            (".", "\u{7f}", "Invalid fastq character: \u{7f}"),
+        ] {
+            let line = format!("chr1\t10\tA\t1\t{bases}\t{qualities}");
+            let refused = decode(&line).expect_err(message);
+            assert_eq!(refused.message(), message, "{line}");
+        }
+        assert!(can_decode("x.pileup.gzip"));
+    }
 
     #[test]
     fn a_dot_is_the_reference_base_and_a_star_is_a_d() {

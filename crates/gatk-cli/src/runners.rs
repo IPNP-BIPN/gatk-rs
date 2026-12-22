@@ -4570,6 +4570,8 @@ fn pileup_line(
 /// `FeatureInput`, which is why the file has to be indexed for the reference to run at all; what
 /// the index buys there is the query, and a port that holds every feature answers the same
 /// question from memory.
+// shortcut: a malformed line is refused at the first locus wherever it is, where GATK refuses it
+// when a query reads its block, upgrade when a file broken outside the traversal matters.
 pub fn check_pileup(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
         source,
@@ -4593,17 +4595,7 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     // the same check `Pileup` makes and for the same reason: a master dictionary declaring a
     // contig the FASTA does not is refused here rather than answered with `N`.
 
-    let text = std::fs::read_to_string(&truth_path)
-        .map_err(|error| Thrown::user(format!("{truth_path}: {error}")))?;
-    let mut truth: Vec<gatk_engine::sam_pileup::SamPileupFeature> = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let feature = gatk_engine::sam_pileup::decode(line).map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: error.java_class(),
-            message: Some(error.message()),
-        })?;
-        truth.push(feature);
-    }
+    let text = pileup_text(&truth_path)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
@@ -4627,6 +4619,15 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     )
     .map_err(locus_traversal_error)?;
 
+    let output = argument(parser, "output");
+    // The first locus queries the file before it asks the reference, and the output is there by then.
+    let truth = if applied.is_empty() {
+        Default::default()
+    } else {
+        pileup_by_locus(&truth_path, &text)
+            .or_else(|thrown| write_report(&output, "").and(Err(thrown)))?
+    };
+
     // `MissingContigInSequenceDictionary`, raised when a LOCUS asks the reference for its base: the
     // reads are read first, and a traversal that visits no locus never asks at all. Both halves are
     // measured, on row 8 of this tool's array and on row 4 of `Pileup`'s.
@@ -4648,7 +4649,6 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
         ignore_overlaps: flag(parser, "ignore-overlaps"),
         continue_after_error: flag(parser, "continue-after-error"),
     };
-    let output = argument(parser, "output");
     let mut report = String::new();
     let mut loci = 0i64;
     let mut bases = 0i64;
@@ -4661,9 +4661,7 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
         // `featureContext.getValues(mpileup)`, which is every feature OVERLAPPING the locus and of
         // which the tool takes the first. A samtools pileup feature is one base wide, so the
         // overlap is an equality.
-        let feature = truth.iter().find(|feature| {
-            feature.contig == one.context.contig && feature.position == one.context.position
-        });
+        let feature = truth.get(&(one.context.contig.clone(), one.context.position));
         let (line, error) =
             gatk_tools::check_pileup::apply(&one.context, base, feature, &arguments);
         if let Some(line) = line {
@@ -4685,6 +4683,60 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     Ok(output
         .is_some()
         .then(|| gatk_tools::check_pileup::summary(loci, bases)))
+}
+
+/// The text of `--pileup`, opened at startup as `FeatureManager` opens a feature input.
+fn pileup_text(path: &str) -> Result<String, Thrown> {
+    let uri = java_path_uri(path);
+    let bytes = std::fs::read(path).map_err(|_| {
+        Thrown::user(format!(
+            "Couldn't read file {uri}. Error was: It doesn't exist."
+        ))
+    })?;
+    if !gatk_engine::sam_pileup::can_decode(path) {
+        return Err(Thrown::user(format!(
+            "Cannot read {uri} because no suitable codecs found"
+        )));
+    }
+    let bytes = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        let absolute = absolute_path(path);
+        if !has_feature_index(path) {
+            return Err(Thrown::user(format!(
+                "An index is required but was not found for file {absolute}. Support for unindexed \
+                 block-compressed files has been temporarily disabled. Try running IndexFeatureFile \
+                 on the input."
+            )));
+        }
+        gatk_engine::bgzf::decompress_all(&bytes)
+            .map_err(|error| Thrown::user(format!("{absolute}: {error}")))?
+    } else {
+        bytes
+    };
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The lines of `--pileup` by locus, the first of each being the one the tool takes.
+fn pileup_by_locus(
+    path: &str,
+    text: &str,
+) -> Result<
+    std::collections::HashMap<(String, i32), gatk_engine::sam_pileup::SamPileupFeature>,
+    Thrown,
+> {
+    if !has_feature_index(path) {
+        return Err(Thrown::user(format!(
+            "Input {path} must support random access to enable queries by interval. If it's a \
+             file, please index it using the bundled tool IndexFeatureFile"
+        )));
+    }
+    let mut truth = std::collections::HashMap::new();
+    for line in text.lines() {
+        let feature = gatk_engine::sam_pileup::decode(line)
+            .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+        let locus = (feature.contig.clone(), feature.position);
+        truth.entry(locus).or_insert(feature);
+    }
+    Ok(truth)
 }
 
 /// The report, to the file `--output` names or to stdout when it names none.
