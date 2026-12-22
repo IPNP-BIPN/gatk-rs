@@ -240,12 +240,11 @@ impl PairHmmLikelihoodEngine {
         if self.arguments.pcr_error_model == PcrErrorModel::None {
             return;
         }
-        for i in 1..bases.len() {
-            let (_, repeat_length) = find_tandem_repeat_units(bases, i - 1);
+        for_each_tandem_repeat_length(bases, |offset, repeat_length| {
             let cap = self.pcr_indel_error_model_cache[repeat_length as usize];
-            insertion[i - 1] = insertion[i - 1].min(cap);
-            deletion[i - 1] = deletion[i - 1].min(cap);
-        }
+            insertion[offset] = insertion[offset].min(cap);
+            deletion[offset] = deletion[offset].min(cap);
+        });
     }
 
     /// `capMinimumReadQualities`; `setToFixedValueIfTooLow` compares signed bytes.
@@ -763,4 +762,88 @@ pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (&[u8], i32) {
         best_unit = best_fw_unit;
     }
     (best_unit, max_rl.min(MAX_REPEAT_LENGTH))
+}
+
+/// The length [`find_tandem_repeat_units`] gives at every offset but the last, from the last back.
+///
+/// Where a base follows, the unit is the one of the bases after the offset, and its length is how
+/// often it comes there and, going back, before. A unit of `n` bases comes twice where `n` bases in
+/// a row equal the one `n` further on, and `k + 1` times where `k * n` do. Those runs are carried
+/// from base to base for every `n` at once, instead of comparing units at each offset.
+fn for_each_tandem_repeat_length(bases: &[u8], mut each: impl FnMut(usize, i32)) {
+    // `runs[n - 1]`: the bases from `at` on that equal the one `n` further on. At 255 a run is past
+    // `MAX_REPEAT_LENGTH` units of any length.
+    let mut runs = [0u8; MAX_STR_UNIT_LENGTH];
+    for at in (1..bases.len()).rev() {
+        let base = bases[at];
+        // Past the last base there is none equal.
+        let mut further = [!base; MAX_STR_UNIT_LENGTH];
+        match bases.get(at + 1..=at + MAX_STR_UNIT_LENGTH) {
+            Some(next) => further.copy_from_slice(next),
+            None => further[..bases.len() - at - 1].copy_from_slice(&bases[at + 1..]),
+        }
+        let mut twice = [0u8; MAX_STR_UNIT_LENGTH];
+        for n in 0..MAX_STR_UNIT_LENGTH {
+            runs[n] = if further[n] == base {
+                runs[n].saturating_add(1)
+            } else {
+                0
+            };
+            twice[n] = u8::from(runs[n] > n as u8);
+        }
+        // The shortest unit that comes twice, or the base alone.
+        let shortest = u64::from_le_bytes(twice).trailing_zeros() as usize / 8;
+        let (unit, forwards) = match runs.get(shortest) {
+            Some(run) => (shortest + 1, 1 + usize::from(*run) / (shortest + 1)),
+            None => (1, 1),
+        };
+        let offset = at - 1;
+        let backwards = if bases[offset] == bases[offset + unit] {
+            find_number_of_repetitions(&bases[at..at + unit], &bases[..at], false)
+        } else {
+            0
+        };
+        each(offset, (forwards as i32 + backwards).min(MAX_REPEAT_LENGTH));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_offset_has_the_repeat_length_found_there() {
+        let mut state = 1u32;
+        let mut draw = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % below
+        };
+        let mut longest = 0;
+        for length in 0..600 {
+            // Repeats of drawn units, the odd base wrong, in an alphabet of one to four letters.
+            let letters = 1 + draw(4);
+            let mut bases = Vec::new();
+            while bases.len() < length {
+                let unit: Vec<u8> = (0..1 + draw(10))
+                    .map(|_| b"ACGT"[draw(letters) as usize])
+                    .collect();
+                for _ in 0..1 + draw(30) {
+                    bases.extend(&unit);
+                }
+                if draw(3) == 0 {
+                    bases.push(b'N');
+                }
+            }
+            bases.truncate(length);
+            let mut offsets = (0..length.saturating_sub(1)).rev();
+            for_each_tandem_repeat_length(&bases, |offset, found| {
+                assert_eq!(Some(offset), offsets.next());
+                let expected = find_tandem_repeat_units(&bases, offset).1;
+                assert_eq!(found, expected, "{offset} of {bases:?}");
+                longest = longest.max(found);
+            });
+            assert_eq!(offsets.next(), None);
+        }
+        assert_eq!(longest, MAX_REPEAT_LENGTH);
+    }
 }
