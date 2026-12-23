@@ -147,7 +147,10 @@ impl Lines {
     fn open(path: &str) -> Option<Lines> {
         let mut file = File::open(path).ok()?;
         let mut first = Vec::new();
-        file.by_ref().take(18).read_to_end(&mut first).ok()?;
+        std::io::Read::by_ref(&mut file)
+            .take(18)
+            .read_to_end(&mut first)
+            .ok()?;
         let compressed = first.starts_with(&[0x1f, 0x8b]);
         if compressed && !htsjdk_bgzf::read::is_valid_block_header(&first) {
             return None;

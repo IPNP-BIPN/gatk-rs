@@ -19,23 +19,16 @@
 use super::*;
 use gatk_tools::extract_variant_annotations as extract;
 use gatk_tools::hdf5_writer::Hdf5File;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// One extracted record: its alternates, type and labels, as `Triple`s per datum.
 pub(super) type Metadata = Vec<extract::Extracted>;
 
-/// A resource: its labels and its records, each with the genotype facts the polymorphism check
-/// reads.
+/// A resource: its labels and its file, asked where each record is.
 pub(super) struct Resource {
-    /// The path as given, where no index stands beside it to answer a query.
-    unindexed: Option<String>,
     labels: BTreeSet<String>,
-    /// By where they start, which is all a match compares first; in file order within a start.
-    records: HashMap<(String, i32), Vec<ResourceRecord>>,
+    records: std::cell::RefCell<FeatureLookup<'static>>,
 }
-
-/// A resource record, with `hasGenotypes` and `isPolymorphicInSamples`.
-type ResourceRecord = (extract::Record, bool, bool);
 
 /// The port's reduced record, from a decoded one.
 pub(super) fn reduced(record: &htsjdk_vcf::variant::VariantContext) -> extract::Record {
@@ -125,11 +118,12 @@ pub(super) fn datum(
     Ok(extract::row(reduced, extracted, names, allele_specific))
 }
 
-/// `hasGenotypes` and `isPolymorphicInSamples` of a resource record.
-fn genotype_facts(record: &htsjdk_vcf::variant::VariantContext) -> (bool, bool) {
-    let has = record.genotypes.iter().next().is_some();
+/// `!hasGenotypes() || isPolymorphicInSamples()` of a resource record.
+fn may_be_polymorphic(record: &htsjdk_vcf::variant::VariantContext) -> Result<bool, Thrown> {
+    let genotypes =
+        (record.genotypes.try_get()).map_err(|error| unread_genotypes(record, error))?;
     let (mut called, mut reference) = (0, 0);
-    for genotype in record.genotypes.iter() {
+    for genotype in genotypes {
         for allele in &genotype.alleles {
             if allele.is_no_call() {
                 continue;
@@ -140,7 +134,7 @@ fn genotype_facts(record: &htsjdk_vcf::variant::VariantContext) -> (bool, bool) 
             }
         }
     }
-    (has, record.alleles.len() > 1 && called != reference)
+    Ok(genotypes.is_empty() || (record.alleles.len() > 1 && called != reference))
 }
 
 /// The labels the resources give one record, or one of its alternates.
@@ -152,24 +146,21 @@ fn matching_labels(
 ) -> Result<BTreeSet<String>, Thrown> {
     let mut labels = BTreeSet::new();
     for resource in resources {
-        // `FeatureContext.getValues`, which is the first this run asks of the resource.
-        if let Some(path) = &resource.unindexed {
-            return Err(Thrown::user(format!(
-                "Input {path} must support random access to enable queries by interval. If it's a \
-                 file, please index it using the bundled tool IndexFeatureFile"
-            )));
-        }
-        let at = resource.records.get(&(record.contig.clone(), record.start));
-        for (candidate, has_genotypes, polymorphic) in at.into_iter().flatten() {
-            if extract::is_matching_variant(
-                record,
-                candidate,
-                alternate,
-                arguments.trust_all_polymorphic,
-                *polymorphic,
-                *has_genotypes,
-                arguments.strategy,
-            ) {
+        // `FeatureContext.getValues(resource, start)`.
+        let (contig, start) = (&record.contig[..], record.start);
+        let end = start + record.reference.len() as i32 - 1;
+        let mut records = resource.records.borrow_mut();
+        records.query(contig, start, end)?;
+        for candidate in records.over(contig, start.into(), end.into()) {
+            if candidate.start != i64::from(start) {
+                continue;
+            }
+            // Its genotypes are read only where the rest holds.
+            let trust = arguments.trust_all_polymorphic;
+            let (site, strategy) = (reduced(candidate), arguments.strategy);
+            if extract::is_matching_variant(record, &site, alternate, trust, true, true, strategy)
+                && (trust || may_be_polymorphic(candidate)?)
+            {
                 labels.extend(resource.labels.iter().cloned());
             }
         }
@@ -353,6 +344,7 @@ pub(super) struct LabelledStart {
 /// `LabeledVariantAnnotationsWalker.onTraversalStart`, up to the VCF's header.
 pub(super) fn labelled_walker_start(
     parser: &Parser,
+    tool: &str,
     prefix: &str,
     header_lines: &[htsjdk_vcf::header::HeaderLine],
 ) -> Result<LabelledStart, Thrown> {
@@ -377,9 +369,7 @@ pub(super) fn labelled_walker_start(
         .unwrap_or_default();
     let mut resources = Vec::new();
     for (path, attributes) in &resource_values {
-        let (_, resource_text) = open_feature_input(path)?;
-        let resource_file = parsed_vcf(path, &resource_text)?;
-        resources.push((path.clone(), attributes.clone(), resource_file));
+        resources.push((attributes, SideVariants::open(parser, tool, path)?));
     }
 
     // `onTraversalStart`.
@@ -414,31 +404,18 @@ pub(super) fn labelled_walker_start(
     validate_output_files(&[&annotations_path, &vcf_path])?;
     let mut labels: BTreeSet<String> = BTreeSet::new();
     let mut loaded = Vec::new();
-    for (path, attributes, resource_file) in resources {
+    for (attributes, resource) in resources {
         let own: BTreeSet<String> = attributes
             .iter()
             .filter(|(_, value)| value == "true")
             .map(|(key, _)| key.clone())
             .collect();
         labels.extend(own.iter().cloned());
-        let indexed = std::path::Path::new(&index_feature_file::default_output(&path)).is_file();
+        // The queries borrow the file for as long as the run asks: one leak per resource.
+        let resource = Box::leak(Box::new(resource)).lookup(Calls::Copied);
         loaded.push(Resource {
-            unindexed: (!indexed).then_some(path),
             labels: own,
-            records: resource_file
-                .records
-                .iter()
-                .fold(HashMap::new(), |mut by_start, record| {
-                    let (has, polymorphic) = genotype_facts(record);
-                    let mut reduced = reduced(record);
-                    // A resource is matched on its site, alleles and filters; its INFO is never read.
-                    reduced.attributes = Vec::new();
-                    by_start
-                        .entry((reduced.contig.clone(), reduced.start))
-                        .or_insert_with(Vec::new)
-                        .push((reduced, has, polymorphic));
-                    by_start
-                }),
+            records: std::cell::RefCell::new(resource),
         });
     }
     extract::check_resource_labels(&labels).map_err(|message| Thrown {
@@ -534,7 +511,12 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
         allele_specific,
         names,
         sorted_labels,
-    } = labelled_walker_start(parser, &prefix, &file.header.lines)?;
+    } = labelled_walker_start(
+        parser,
+        "ExtractVariantAnnotations",
+        &prefix,
+        &file.header.lines,
+    )?;
 
     // The VCF's header, written before the first record.
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};

@@ -395,7 +395,7 @@ impl Engine {
                     put(attributes, &expression.full_name, Value::Str(text));
                 }
                 field => {
-                    let Some(value) = attribute(source, field) else {
+                    let Some(value) = gatk_engine::variant_getters::attribute(source, field) else {
                         continue;
                     };
                     let count = expression.count;

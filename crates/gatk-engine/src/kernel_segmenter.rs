@@ -407,6 +407,17 @@ struct Segment {
     cost: f64,
 }
 
+/// `list.indexOf(Collections.max(list))` for `Greater`, of `Collections.min` for `Less`: the first
+/// of equal values by `Double.compareTo`, for which a NaN equals another and is above the rest.
+fn first_where(values: &[f64], order: std::cmp::Ordering) -> usize {
+    (1..values.len()).fold(0, |best, at| {
+        match crate::persistence_optimizer::java_compare(values[at], values[best]) == order {
+            true => at,
+            false => best,
+        }
+    })
+}
+
 /// `selectChangepoints`: merge the cheapest adjacent pair until one segment is left.
 ///
 /// The changepoints come out in the order they were merged away, which is increasing cost, and the
@@ -464,24 +475,7 @@ fn select_changepoints(
     for _ in 0..(num_segments - 1) {
         // `Collections.max` keeps the first of equal values, and `indexOf` then finds that first
         // one, so ties go to the leftmost pair.
-        let maximum = costs_for_merging
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, |best, value| {
-                if crate::persistence_optimizer::java_compare(value, best)
-                    == std::cmp::Ordering::Greater
-                {
-                    value
-                } else {
-                    best
-                }
-            });
-        // `List.indexOf` compares with `Double.equals`, which is bit equality on the canonical
-        // NaN rather than `==`: it holds for two NaNs and fails between the two zeros.
-        let index = costs_for_merging
-            .iter()
-            .position(|value| value.to_bits() == maximum.to_bits())
-            .expect("the maximum is in the list");
+        let index = first_where(&costs_for_merging, std::cmp::Ordering::Greater);
 
         let new_cost = costs_for_merged[index];
         let new_start = segments[index].start;
@@ -527,20 +521,7 @@ fn select_changepoints(
     let with_penalties: Vec<f64> = (0..=effective_max)
         .map(|i| total_costs[i] + penalties[i])
         .collect();
-    let minimum = with_penalties
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, |best, value| {
-            if crate::persistence_optimizer::java_compare(value, best) == std::cmp::Ordering::Less {
-                value
-            } else {
-                best
-            }
-        });
-    let optimal = with_penalties
-        .iter()
-        .position(|value| value.to_bits() == minimum.to_bits())
-        .expect("the minimum is in the list");
+    let optimal = first_where(&with_penalties, std::cmp::Ordering::Less);
 
     changepoints.truncate(optimal);
     changepoints
@@ -625,4 +606,18 @@ where
         selected.sort_unstable();
     }
     selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering::{Greater, Less};
+
+    #[test]
+    fn a_nan_is_the_extremum_of_a_list_of_nothing_else() {
+        assert_eq!(first_where(&[f64::NAN, -f64::NAN], Less), 0);
+        assert_eq!(first_where(&[1.0, f64::NAN, 1.0], Less), 0);
+        assert_eq!(first_where(&[1.0, -f64::NAN, f64::NAN], Greater), 1);
+        assert_eq!(first_where(&[0.0, -0.0, -0.0], Less), 1);
+    }
 }

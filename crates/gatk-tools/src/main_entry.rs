@@ -197,6 +197,12 @@ impl From<gatk_engine::tsv_table::TableError> for Thrown {
     }
 }
 
+impl From<gatk_engine::concordance_walker::UnknownContig> for Thrown {
+    fn from(error: gatk_engine::concordance_walker::UnknownContig) -> Self {
+        Self::non_user(error.java_class(), error.message())
+    }
+}
+
 /// `mainEntry`'s catch blocks, in the order they are written.
 pub fn exit_status(failure: Failure) -> i32 {
     match failure {

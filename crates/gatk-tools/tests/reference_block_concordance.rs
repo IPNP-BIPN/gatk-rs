@@ -19,6 +19,7 @@
 
 use gatk_corpus as corpus;
 use gatk_engine::concordance_walker::concordance_stream;
+use gatk_tools::main_entry::Thrown;
 use gatk_tools::reference_block_concordance::{write_histogram, Block, Histograms, MultiSample};
 
 fn golden() -> String {
@@ -107,11 +108,15 @@ fn run(text: &str, label: &str) -> (String, String, String) {
     let mut histograms = Histograms::default();
     // `areVariantsAtSameLocusConcordant` is `true` for this tool.
     concordance_stream(
-        truth.into_iter().map(Ok::<_, MultiSample>),
+        truth.into_iter().map(Ok::<_, Thrown>),
         eval.into_iter().map(Ok),
         &["chr1".to_string()],
         |_, _| true,
-        |truth, eval, _| histograms.apply(truth, eval),
+        |truth, eval, _| {
+            (histograms.apply(truth, eval)).map_err(|refused| {
+                Thrown::non_user("java.lang.IllegalStateException", refused.message())
+            })
+        },
     )
     .expect("a run the tool allows");
     // The two headers the engine writes, which the golden masks.

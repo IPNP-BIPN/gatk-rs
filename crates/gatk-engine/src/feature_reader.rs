@@ -17,6 +17,7 @@ pub fn read_vcf(text: &str) -> Result<VcfFile, ReadFailure> {
 
 /// [`htsjdk_vcf::reader::read_vcf_with`].
 pub fn read_vcf_with(text: &str, parsing: GenotypeParsing) -> Result<VcfFile, ReadFailure> {
+    let text = &*samples_named_once(text);
     let mut read = htsjdk_vcf::reader::read_vcf_with(text, parsing);
     let records = match &mut read {
         Ok(file) => &mut file.records,
@@ -35,6 +36,32 @@ pub fn read_vcf_with(text: &str, parsing: GenotypeParsing) -> Result<VcfFile, Re
         error: ReadError::Record(malformed(line, &message)),
         records,
     })
+}
+
+/// `parseHeaderFromLines` keeps the samples in a `LinkedHashSet`: a name given twice is one sample,
+/// and `ParsingUtils.split` leaves the columns that are then too many unread.
+fn samples_named_once(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut start = 0;
+    for line in text
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with('#'))
+    {
+        if line.starts_with("#CHROM") {
+            let columns: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
+            let mut seen = std::collections::HashSet::new();
+            let kept: Vec<&str> = (columns.iter().enumerate())
+                .filter(|(at, name)| *at < 9 || seen.insert(**name))
+                .map(|(_, name)| *name)
+                .collect();
+            if kept.len() < columns.len() {
+                let (before, after) = (&text[..start], &text[start + line.len()..]);
+                return format!("{before}{}\n{after}", kept.join("\t")).into();
+            }
+            break;
+        }
+        start += line.len();
+    }
+    text.into()
 }
 
 /// [`htsjdk_vcf::record_parse::decode_line_with`].
@@ -269,6 +296,22 @@ mod tests {
 
     const HEADER: &str = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
     const GOOD: &str = "1\t5\t.\tA\tC\t.\t.\t.\n";
+
+    #[test]
+    fn a_sample_named_twice_is_one_sample() {
+        let header = HEADER.replace("INFO\n", "INFO\tFORMAT\tb\ta\tb\n");
+        assert_eq!(read_vcf(&header).unwrap().header.samples, ["b", "a"]);
+        let record = "1\t5\t.\tA\tC\t.\t.\t.\tGT\t0/1\t1/1\t0/0\n";
+        let file = read_vcf(&format!("{header}{record}")).unwrap();
+        let genotypes = file.records[0].genotypes.try_get().unwrap();
+        let of = |sample: usize| {
+            (
+                &genotypes[sample].sample_name[..],
+                genotypes[sample].is_het(),
+            )
+        };
+        assert_eq!([of(0), of(1)], [("b", true), ("a", false)]);
+    }
 
     /// The refusal of the record after a good one, by the whole read and by the line's.
     fn refused(record: &str) -> String {

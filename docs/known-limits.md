@@ -48,26 +48,25 @@ picard-rs and htsjdk-rs have no such type: they refuse through `Failure::Escaped
 about 52 sites in picard-rs and 9 in htsjdk-rs.
 
 **Feature inputs.** What GATK takes as "any file with features" (`FeatureInput<Feature>`) is read
-through its codecs' rules, with these gaps, of which the last is silent:
+through its codecs' rules, with these gaps, none of them silent:
 
 - `VariantFiltration --mask`, BaseRecalibrator `--known-sites` and VariantEval `--strat-intervals` and
   `--known-cnvs` read VCF, BCF, BED, interval_list, table and GFF3, through the index as GATK does.
   The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
-  `PortLimitation`. Pileup `--metadata` reads the same and prints a VCF's records: a feature of
-  another format over a locus is a `PortLimitation`.
-- A line its codec refuses ends the run wherever it is in the side files still read whole: `--variant`
-  of GetPileupSummaries, ASEReadCounter and FastaAlternateReferenceMaker, `--snp-mask`, Pileup
-  `--metadata`, ApplyVQSR `--recal-file`, the resources of VariantRecalibrator and of the
-  VariantAnnotations tools. GATK reads them by the index too and never meets a line its queries stay
-  short of.
-- An unreadable line is refused in GATK's words, but for two details of a run with `-L`: over a plain
-  VCF the port names the record before the line in the file ("just after record at: c1:598-598")
-  where GATK names the last one of the interval ("at the first queried after c1:1200"), and a `POS`
-  that is no number in a `.vcf.gz` is a bare `java.lang.NumberFormatException` in GATK.
-- Beside the driving file, only `--mask` and CalculateGenotypePosteriors `--supporting-callsets` are
-  compared with the run's sequence dictionary. A VCF whose contigs have other lengths, given as
-  VariantAnnotator `--dbsnp` or SelectVariants `--concordance`, is exit 2 in GATK ("Input files best
-  available and features have incompatible contigs") and exit 0 in the port.
+  `PortLimitation`: `VariantFiltration --mask g.seg` is exit 0 in GATK 4.7.0.0 and exit 3 in the
+  port, and so are `g.refseq`, `g.pileup`, `g.counts.tsv`, `g.rd.txt` and `g.baf.txt`. Pileup
+  `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
+  a `PortLimitation`.
+- A line its codec refuses ends the run wherever it is in the side files still read whole, VariantEval
+  `--gold-standard` and GroundTruthScorer `--features-file`. GATK reads them by the index and never
+  meets a line its queries stay short of. Mutect2 reads a plain `.vcf` given as
+  `--germline-resource` or `--panel-of-normals` over the whole of each interval, and a `.vcf.gz` near
+  the loci it asks for: `Mutect2 -L c1:500-1300 --germline-resource x.vcf`, where the record at
+  c1:1008 has the `QUAL` `50x`, is exit 3 in the port and exit 0 in GATK 4.7.0.0.
+- A genotype that does not parse (`0/7` with one alternate, at c1:1008) is refused by CombineGVCFs and
+  VariantEval in GATK's class and exit code, but GATK's "Exception thrown at" names the record after
+  it (c1:1221), at which these walkers handle the ones before. In a VariantEval `--comp` or `--dbsnp`
+  the same genotype is exit 0 in GATK, which never decodes it, and exit 3 in the port.
 
 **VCF fields htsjdk 5.0.0 reads and the port refuses.** `QUAL` goes through Java's
 `Double.parseDouble`, which takes `50f` and ` 50 `, and an `ALT` of `C,` loses its empty last allele.

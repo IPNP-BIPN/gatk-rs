@@ -57,6 +57,55 @@ fn a_malformed_record_of_a_track_is_refused_between_the_driving_records() {
     );
 }
 
+/// The reference and the walk's dictionary are asked for the contig of the record they are at; the
+/// messages are read in the Java.
+#[test]
+fn a_contig_the_reference_or_the_truth_lacks_is_refused() {
+    let known = vcf("known-contig", &[GOOD]);
+    let input = vcf("unknown-contig", &[GOOD, &GOOD.replace("chr1", "chr2")]);
+    let past = vcf("past-the-contig", &[GOOD, LATER]);
+    let fasta = format!("{known}.fasta");
+    std::fs::write(&fasta, format!(">chr1\n{}\n", "A".repeat(500))).expect("a reference");
+    std::fs::write(format!("{fasta}.fai"), "chr1\t500\t6\t500\t501\n").expect("its index");
+    let dictionary = fasta.replace(".fasta", ".dict");
+    std::fs::write(dictionary, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:500\n").expect("a dictionary");
+    let output = format!("{input}.out");
+    let annotate = [
+        "VariantAnnotator",
+        "-R",
+        &fasta,
+        "--disable-sequence-dictionary-validation",
+        "-O",
+        &output,
+        "-V",
+    ];
+    for (input, expected, what) in [
+        (
+            &input,
+            2,
+            "Contig chr2 not present in the sequence dictionary [chr1]",
+        ),
+        (
+            &past,
+            3,
+            "htsjdk.samtools.SAMException: Query asks for data past end of contig. Query contig \
+             chr1 start:900 stop:900 contigLength:500",
+        ),
+    ] {
+        let (status, stderr) = run(&[&annotate[..], &[input.as_str()]].concat());
+        assert_eq!(status, expected, "{stderr}");
+        assert!(stderr.contains(what), "{stderr}");
+    }
+    let summary = ["--evaluation", &input, "--summary", &output];
+    let longer = vcf("known-contig-longer", &[GOOD, LATER]);
+    let (status, stderr) = run(&line("Concordance", "--truth", &longer, &summary));
+    assert_eq!(status, 3, "{stderr}");
+    assert!(
+        stderr.contains("java.lang.NullPointerException"),
+        "{stderr}"
+    );
+}
+
 /// The command line `tool` `flag` `input` `more`.
 fn line<'a>(tool: &'a str, flag: &'a str, input: &'a str, more: &[&'a str]) -> Vec<&'a str> {
     [&[tool, flag, input][..], more].concat()
@@ -241,7 +290,7 @@ fn a_file_of_other_features_is_no_variant_file() {
 #[test]
 fn an_undeclared_key_is_an_illegal_state_unless_lenient() {
     let record = "chr1\t10\t.\tA\tC\t50\t.\tYY=5\tGT:DP\t0/1:3\n";
-    let input = vcf("undeclared", &[record]);
+    let input = vcf("undeclared-key", &[record]);
     let output = format!("{input}.out.vcf");
     for tool in [
         &["SelectVariants"][..],
@@ -536,6 +585,14 @@ fn a_record_no_query_meets_is_not_refused() {
     let (status, stderr) = run(&[&filter[..], &cluster].concat());
     assert_eq!(status, 0, "{stderr}");
     assert_eq!(records(&out).len(), 2);
+    // A SNP's neighbours are asked of the input, by its index.
+    let unindexed = path("unindexed.vcf");
+    std::fs::write(&unindexed, format!("{header}{GOOD}{LATER}")).expect("the input");
+    let filter = ["VariantFiltration", "-V", &unindexed, "-O", &out];
+    let (status, stderr) = run(&[&filter[..], &cluster].concat());
+    assert_eq!(status, 2, "{stderr}");
+    let refusal = "must support random access to enable queries by interval";
+    assert!(stderr.contains(refusal), "{stderr}");
 
     let fasta = path("out.fasta");
     let alternate = ["FastaAlternateReferenceMaker", "-R", &reference, "-V"];
@@ -551,18 +608,15 @@ fn a_record_no_query_meets_is_not_refused() {
         assert_eq!(status, 0, "{more:?}: {stderr}");
     }
 
-    // The tool's own refusal is what is said.
     let genotype = ["GenotypeGVCFs", "-R", &reference, "-V", &sites, "-O", &out];
     let (status, stderr) = run(&[&genotype[..], &["-L", "chr1"]].concat());
-    assert_eq!(status, 2, "{stderr}");
-    assert!(stderr.contains("must contain <NON_REF>"), "{stderr}");
+    assert_eq!(status, 0, "{stderr}");
 
     for (name, message) in [
         (
             "met.vcf",
-            "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing \
-             LineIteratorImpl(SynchronousLineReader) just after record at: chr1:10-10, for input \
-             source: ",
+            "htsjdk.tribble.TribbleException: The provided VCF file is malformed at approximately \
+             line number 12: 9x0 is not a valid start position in the VCF format, for input source: ",
         ),
         (
             "met.vcf.gz",
@@ -571,9 +625,11 @@ fn a_record_no_query_meets_is_not_refused() {
     ] {
         let met = format!("{GOOD}{LATER}{other}");
         let met = written(name, &met, ("\t900\t", "\t9x0\t"));
-        let (status, stderr) = run(&["CountVariants", "-V", &met, "-L", "chr1"]);
-        assert_eq!(status, 3, "{name}: {stderr}");
-        assert!(stderr.contains(message), "{name}: {stderr}");
+        for tool in ["CountVariants", "SelectVariants"] {
+            let (status, stderr) = run(&[tool, "-V", &met, "-L", "chr1", "-O", &out]);
+            assert_eq!(status, 3, "{tool} {name}: {stderr}");
+            assert!(stderr.contains(message), "{tool} {name}: {stderr}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

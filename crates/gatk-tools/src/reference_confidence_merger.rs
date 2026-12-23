@@ -1495,13 +1495,13 @@ fn combine_raw_data(
                 }
                 let mut parsed: Vec<(Allele, Option<i64>)> = Vec::new();
                 for (index, token) in tokens.iter().enumerate() {
-                    let allele = source_alleles.get(index).ok_or_else(|| {
+                    let allele = source_alleles.get(index).ok_or(
                         site::AsSiteStatisticError::IndexOutOfBounds {
                             index,
                             length: source_alleles.len(),
                             array: false,
-                        }
-                    })?;
+                        },
+                    )?;
                     let value = if token.is_empty() || *token == "." {
                         None
                     } else {

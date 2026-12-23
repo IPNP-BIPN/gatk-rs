@@ -356,6 +356,8 @@ pub struct SubsetArguments {
     /// selected samples, so `subContextFromSamples` takes its fast path and the record is written
     /// as read, with no AC, AN, AF or DP recomputed (broadinstitute/gatk#9646).
     pub concordance_track: bool,
+    /// `--fully-decode`, under which `addAnnotations` leaves the counts and the depth as they were.
+    pub fully_decode: bool,
 }
 
 /// A record and the names its genotype columns carry, which the engine's `Variant` does not hold.
@@ -482,7 +484,9 @@ pub fn into_subset(
     variant
         .attributes
         .retain(|(key, _)| key != "MLEAC" && key != "MLEAF");
-    add_annotations(&mut variant, allele_count, depth, &kept_alleles, arguments);
+    if !arguments.fully_decode {
+        add_annotations(&mut variant, allele_count, depth, &kept_alleles, arguments);
+    }
 
     if !arguments.preserve_alleles && !never_trimmed(&variant.alleles) {
         // The trimmer refuses nothing this path can produce: the alleles come from the record's

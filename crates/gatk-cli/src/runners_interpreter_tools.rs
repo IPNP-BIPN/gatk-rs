@@ -1601,7 +1601,12 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         allele_specific,
         names,
         sorted_labels,
-    } = labelled_walker_start(parser, &prefix, &file.header.lines)?;
+    } = labelled_walker_start(
+        parser,
+        "ScoreVariantAnnotations",
+        &prefix,
+        &file.header.lines,
+    )?;
 
     // `createVCFWriter` opens the file, and `writeHeader` leaves its bytes in the writer's buffer.
     write_file(&vcf_path, b"")?;
