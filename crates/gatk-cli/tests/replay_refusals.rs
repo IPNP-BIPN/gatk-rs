@@ -741,3 +741,35 @@ fn a_block_compressed_bed_is_read_as_the_plain_one() {
     );
     assert_eq!(annotated[0], annotated[1]);
 }
+
+/// `DragstrParamUtils.parse` inflates nothing, unlike the readers of GATK's other tables.
+#[test]
+fn gzipped_dragstr_parameters_are_refused() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/calibrate_dragstr_parallel");
+    let bam = data.join("reads.bam").display().to_string();
+    let fasta = data.join("reference.fasta").display().to_string();
+    let dir = std::env::temp_dir().join(format!("dragstr-refusal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let parameters = at("parameters.txt.gz");
+    std::fs::write(&parameters, b"\x1f\x8b\x08\0\0\0\0\0").unwrap();
+    let (output, name) = (at("out.vcf"), "--dragstr-params-path");
+    assert_eq!(
+        refusal(&[
+            "HaplotypeCaller",
+            "-I",
+            &bam,
+            "-R",
+            &fasta,
+            "-O",
+            &output,
+            name,
+            &parameters
+        ]),
+        (
+            2,
+            format!("Couldn't read file. Error was: {parameters} with exception: Input length = 1")
+        )
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
