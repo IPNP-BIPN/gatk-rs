@@ -190,7 +190,6 @@
         "FilterMutectCalls",
         "FilterVariantTranches",
         "FilterVcf",
-        "FindBreakpointEvidenceSpark",
         "FixVcfHeader",
         "FlowFeatureMapper",
         "FuncotateSegments",
