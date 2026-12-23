@@ -373,9 +373,10 @@
         "arm64 (Java 17.0.21.1): the command of `DepthOfCoverageIntegrationTest`'s",
         "`testGeneListAllGenesCompletelyCoveredByIntervals`, run seven times, as it is, twice, and with",
         "`-XX:+UnlockExperimentalVMOptions -XX:hashCode=N` for N = 5 (the default), 0, 2, 3 and 1. The first",
-        "three give one order of `sample_gene_summary` and each of the other four an order of its own: gene",
-        "SLC35E2B's 1425331 comes before its 1530856, and after it with N = 1. Sorted, the rows of all seven",
-        "are the same. The same jar on x86-64 gives another order again, of the same rows."
+        "three give one order of `sample_gene_summary` and each of the other four an order of its own.",
+        "With N = 2, which gives every object the same hash, all six files GATK writes are byte for byte the",
+        "port's (d97b05b66). Sorted, the rows of all seven are the same. The same jar on x86-64 gives",
+        "another order again, of the same rows."
       ]
     },
     {
