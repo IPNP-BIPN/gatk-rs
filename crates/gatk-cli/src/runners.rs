@@ -17169,6 +17169,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
     };
 
     let filter = read_filter(parser, &filters, &header)?;
+    let lean = lean(parser, &filters);
     let command_line = crate::command_line::expanded("ClipReads", parser);
     let options = gatk_tools::sam_output::Options {
         intervals: intervals.clone(),
@@ -17196,6 +17197,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
             &options,
             &arguments_for_clip,
             &filter,
+            lean,
             &tmp_dir(parser),
             level,
             deflater,
