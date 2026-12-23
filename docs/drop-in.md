@@ -144,16 +144,12 @@ refuses them.
 - GenomicsDBImport refuses 18 options, among them
   `--merge-contigs-into-num-partitions`, `--consolidate` over an update, and remote workspaces.
   `--genomicsdb-update-workspace-path` adds samples to a workspace this port or GATK wrote.
-- GenotypeGVCFs refuses annotations it does not finalize yet, by name, and the deprecated `RAW_MQ`
-  key in the cases where GATK refuses or reformats it.
-- ReblockGVCF refuses pedigree annotations and `--population-callset`; GnarlyGenotyper refuses
-  `--population-callset`.
-- CalculateGenotypePosteriors refuses `--pedigree` family priors.
 
 **Annotation and evaluation.**
 - VariantAnnotator refuses more than one `--input` in no common order.
-- VariantEval refuses `--pedigree` and `--list`.
-- VariantEval refuses a JEXL construct (`--select`) the port does not evaluate, by name.
+- An expression (`--filter-expression`, `--select`, `--read-filter-expression`) is refused by name
+  where it holds a map, `if`, `for`, `while`, `new`, or a literal only a BigInteger or a BigDecimal
+  holds (`1h`, `1.5b`), or calls a method of `vc`, `g` or an allele that the port lacks.
 
 **Formats.**
 - BCF in VcfFormatConverter, FilterVcf and SplitVcfs.

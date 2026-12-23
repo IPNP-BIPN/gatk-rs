@@ -147,7 +147,7 @@ pub fn attribute_as_string(read: &BamRecord, name: &str) -> Option<String> {
         // Every integral Java box type reaches `toString` as a decimal, and htsjdk narrows them all
         // to one variant.
         TagValue::Int(value) => Some(value.to_string()),
-        TagValue::Float(value) => Some(format_java_float(*value)),
+        TagValue::Float(value) => Some(jmath::to_string::float_to_string(*value)),
         // `instanceof byte[]`: decoded as UTF-8, and `""` when empty.
         TagValue::ByteArray { values, .. } => Some(if values.is_empty() {
             String::new()
@@ -159,15 +159,6 @@ pub fn attribute_as_string(read: &BamRecord, name: &str) -> Option<String> {
         // `Object.toString`, which is `[S@1b6d3586`: an identity hash, not reproducible and not
         // meaningful. The reference produces it; this port refuses to invent one.
         _ => None,
-    }
-}
-
-/// `Float.toString`, which always prints a decimal point.
-fn format_java_float(value: f32) -> String {
-    if value == value.trunc() && value.is_finite() && value.abs() < 1e7 {
-        format!("{value:.1}")
-    } else {
-        format!("{value}")
     }
 }
 
@@ -375,7 +366,7 @@ mod tests {
             Some(&TagValue::Str("1.5".to_string()))
         );
         // `Float.toString` always prints a decimal point, which Rust's `{}` does not.
-        assert_eq!(format_java_float(2.0), "2.0");
+        assert_eq!(jmath::to_string::float_to_string(2.0), "2.0");
     }
 
     #[test]

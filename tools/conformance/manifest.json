@@ -1341,7 +1341,7 @@
         {
           "dump": "JexlFilterDump",
           "golden": "crates/gatk-readfilter/tests/data/jexl_filter.txt.gz",
-          "why": "From the pinned container on a real x86-64 runner: 186 evaluations and 186 filter decisions over 6 reads. It corrected the port on the sharpest point: an absent tag does not evaluate to null. Interpreter.visit(ASTIdentifier) throws JexlException.Variable when the value is null and context.has(name) is false, and setLenient(false) makes the engine strict, so even ZZ == null throws rather than answering true. An absent tag can never be tested for."
+          "why": "From the pinned container on a real x86-64 runner: 186 evaluations and 186 filter decisions over 6 reads. It corrected the port on the sharpest point: an absent tag does not evaluate to null. Interpreter.visit(ASTIdentifier) throws JexlException.Variable when the value is null and context.has(name) is false, and setLenient(false) makes the engine strict, so even ZZ == null throws rather than answering true. An absent tag can never be tested for. Since 2026-12-23 the dump also runs the engine by itself: 3,449 expressions over sixteen typed values, 443 of them written out and 3,006 drawn from the grammar, each with its value and class or the message of its exception. That corrected the port on and, or, not and the other operators in words, which it refused, on % of a negative integer, on the truth of a text, and on chained comparisons, which JEXL does not parse."
         }
       ]
     },
@@ -9095,6 +9095,30 @@
           "dump": "GcnvPloidyPathsDump",
           "golden": "crates/gatk-tools/tests/data/gcnv_ploidy_paths.txt.gz",
           "why": "Made under amd64 emulation, and compared here with what a real x86-64 runner computes."
+        }
+      ]
+    },
+    {
+      "id": "jexl-variants",
+      "title": "JEXL expressions over records and genotypes, through the two tools that take them",
+      "status": "oracle-backed",
+      "harness": "tools/readfilter-conformance",
+      "tools": [
+        "VariantFiltration",
+        "SelectVariants"
+      ],
+      "why": "The names of a VariantContext answer with the types htsjdk holds (a count is an Integer, an INFO field a String, a field of several values an ArrayList, a flag a Boolean, vc and g objects whose methods are called), so the same expression that reads a tag of a read behaves otherwise here. The two tools also treat the engine's exceptions differently: SelectVariants makes a user error of them, VariantFiltration has silenced the engine and counts a missing value, and what the engine does not wrap ends both. A dotted name is looked up a step at a time and then whole, which is how an INFO field with a dot in its name is read. Several expressions are evaluated in the order of a HashMap of their names, which decides which one is reported when two fail.",
+      "java_props": [
+        "-XX:-OmitStackTraceInFastThrow"
+      ],
+      "compare": {
+        "mode": "lines"
+      },
+      "cases": [
+        {
+          "dump": "JexlVariantsDump",
+          "golden": "crates/gatk-cli/tests/data/jexl_variants.txt.gz",
+          "why": "281 expressions over 24 records of two samples, each through SelectVariants (record, genotype, record after a subset) and VariantFiltration (record, genotype), and ten command lines with several expressions."
         }
       ]
     }

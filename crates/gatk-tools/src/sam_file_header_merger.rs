@@ -152,6 +152,10 @@ pub struct WalkerMerged {
     pub programs: Vec<HashMap<String, String>>,
     /// `createSequenceMapping`, where the dictionaries were merged: for each input, the place of each
     /// of its contigs in the merged dictionary. Empty where every input has the same dictionary.
+    ///
+    /// A record's `RNAME` and `RNEXT` go through it before two inputs' records are compared, as
+    /// `MergingSamRecordIterator` sets the merged header on each record before its comparator sees it:
+    /// the order of the merge is that of the merged dictionary and not of any input's own.
     pub contigs: Vec<Vec<i32>>,
 }
 
@@ -181,19 +185,19 @@ pub fn merge_for_walker(headers: &[SamHeader]) -> Result<WalkerMerged, String> {
         "unsorted".to_string()
     };
     let (merged, tables) = merge_in_order(headers, &order)?;
-    let contigs = if merged.merged_dictionaries {
-        let places: HashMap<&str, i32> = (merged.header.sequences.iter().zip(0..))
-            .map(|(contig, place)| (contig.name.as_str(), place))
-            .collect();
-        // Every contig of an input is in the merged dictionary under its own name.
-        let mapped = |header: &SamHeader| {
-            (header.sequences.iter())
-                .map(|contig| places[contig.name.as_str()])
-                .collect()
-        };
-        headers.iter().map(mapped).collect()
-    } else {
-        Vec::new()
+    // The Java maps an index to an index in every case (`getMergedSequenceIndex`). With equal
+    // dictionaries the map changes nothing, so none is built and the reads go through as they are.
+    let places: HashMap<&str, i32> = (merged.header.sequences.iter().zip(0..))
+        .map(|(contig, place)| (contig.name.as_str(), place))
+        .collect();
+    // By name, because the merge keeps the first input's order and puts what it lacks between or
+    // after: the same contig can stand elsewhere in each input. Every one of them is found, since the
+    // merged dictionary is made of them.
+    let place = |contig: &SequenceRecord| places.get(contig.name.as_str()).copied();
+    let mapped = |header: &SamHeader| header.sequences.iter().filter_map(place).collect();
+    let contigs = match merged.merged_dictionaries {
+        true => headers.iter().map(mapped).collect(),
+        false => Vec::new(),
     };
     Ok(WalkerMerged {
         merged,
