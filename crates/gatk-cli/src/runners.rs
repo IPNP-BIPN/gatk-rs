@@ -552,20 +552,28 @@ fn walk_queried<O>(
     use gatk_engine::assembly_region_walker::{overlaps_shard, WalkerReads, WINDOW};
     use gatk_tools::in_order::Stream;
     let missing = (!source.has_index()).then(|| reads_input::missing_index(parser, NOT_INDEXED));
-    let unread = |error| Thrown::user(format!("{error:?}"));
     let read = |shard: &ReadShard| -> Stream<'_, BamRecord> {
         if let Some(refusal) = missing.clone() {
             return Box::new(std::iter::once(Err(refusal)));
         }
         let records = match source.query_iter(&shard.padded_intervals) {
             Ok(records) => records,
-            Err(error) => return Box::new(std::iter::once(Err(unread(error)))),
+            Err(error) => return Box::new(std::iter::once(Err(reads_traversal_error(error)))),
         };
         let shard = shard.clone();
         Box::new(
             records
-                .map(move |read| prepare(read.map_err(unread)?))
+                .map(move |read| prepare(read.map_err(reads_traversal_error)?))
                 .filter_map(Result::transpose)
+                .map(|read| match read {
+                    // It has no contig, whatever its record says, and `ReadStateManager` asks.
+                    Ok(read) if gatk_engine::read::is_unmapped(&read) => Err(Thrown::non_user(
+                        "java.lang.NullPointerException",
+                        "Cannot invoke \"String.equals(Object)\" because the return value of \
+                         \"org.broadinstitute.hellbender.utils.read.GATKRead.getContig()\" is null",
+                    )),
+                    read => read,
+                })
                 .filter(move |read| {
                     read.as_ref()
                         .map_or(true, |read| overlaps_shard(read, &shard, header))
@@ -3663,6 +3671,9 @@ pub(crate) fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalker
             let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
             Thrown::non_user(error.class(), error.message())
         }
+        gatk_tools::locus_walker::LocusWalkerError::States(
+            gatk_engine::read_states::ReadStateError::Malformed(message),
+        ) => Thrown::user(message),
         gatk_tools::locus_walker::LocusWalkerError::ContigNotInDictionary => Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "Can't do comparison because Locatables' contigs not found in sequence dictionary",
@@ -8672,7 +8683,7 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             // The reads are the traversal's already, so the walker's own filter has run.
             let mut contexts =
                 gatk_tools::locus_walker::stream(&records, &header, options, &|_| true)
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?
+                    .map_err(locus_traversal_error)?
                     .peekable();
             for position in shard_start..=shard_end {
                 // Contexts before this locus (reads hanging past an interval) are not loci of the run.
@@ -8684,7 +8695,8 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                     }
                 }
                 if let Some(Err(error)) = contexts.peek() {
-                    return Err(Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+                    let error = gatk_tools::locus_walker::LocusWalkerError::States(error.clone());
+                    return Err(locus_traversal_error(error));
                 }
                 let covered = matches!(
                     contexts.peek(),

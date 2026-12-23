@@ -1105,7 +1105,8 @@ fn shard_reach(
         .collect();
     let every_read = shards.is_none();
     move |read: &htsjdk_bam::record::BamRecord| {
-        if every_read {
+        // The query hands over an unmapped read by its record's place, and the walk ends there.
+        if every_read || gatk_engine::read::is_unmapped(read) {
             return true;
         }
         let Some(contig) = usize::try_from(read.reference_index)

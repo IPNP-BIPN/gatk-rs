@@ -13,6 +13,7 @@ use gatk_annotation::catalogue;
 use gatk_engine::allele_frequency_calculator::Priors;
 use gatk_engine::assembly_region_iterator::AssemblyRegionArgs;
 use gatk_engine::assembly_region_trimmer::TrimmerArguments;
+use gatk_engine::assembly_region_walker::{WalkerError, WalkerReads, MALFORMED_READ};
 use gatk_engine::pair_hmm_likelihood_engine::{LikelihoodEngineArguments, PcrErrorModel};
 use gatk_engine::read_threading_assembler::AssemblerSettings;
 use gatk_tools::genotyping_engine::{Configuration, SubsetMethod};
@@ -475,6 +476,18 @@ fn contamination_downsampling(
         )),
     }))
 }
+
+/// A read that a task cannot pile up. HaplotypeCallerSpark throws the task's own `UserException`
+/// again where the job that failed is not the one that writes the calls.
+fn malformed_in_a_task(rethrown: bool, message: &str) -> Thrown {
+    if rethrown {
+        return Thrown::user(message);
+    }
+    super::spark_runners::evidence_task_failure(&format!("{MALFORMED_READ}: {message}"))
+}
+
+/// What `SparkSharder` says of a read longer than a shard.
+const TOO_LONG: &str = "Max size of locatable exceeded.";
 
 /// The engine a Spark task built, refusing there what the walker refuses on the driver.
 fn spark_task_failure(spark: bool, message: &str) -> bool {
@@ -1516,6 +1529,29 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         )),
     };
     let sizes = (shard_size, shard_padding);
+    // What the strict mode's first job, the activity's, ends with where a read of a shard before
+    // the refusal it met cannot be piled up.
+    let misread = |shuffle: bool| -> Option<Thrown> {
+        use super::spark_runners::reads_per_shard;
+        use gatk_engine::locus_iterator::{Contexts, LocusIteratorOptions};
+        use gatk_engine::read_states::{DownsamplingInfo, ReadStateError, ReadStateManager};
+        let samples: Vec<_> = (hc::samples_from_header(&header).into_iter().map(Some)).collect();
+        for shard in reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, load().ok()?) {
+            let (shard, reads) = shard.ok()?;
+            let states = ReadStateManager::new(samples.clone(), DownsamplingInfo::NONE).ok()?;
+            let options = LocusIteratorOptions::default();
+            // The activity takes loci in up to the shard's last one, or the first after it.
+            let error = Contexts::new(&reads, samples.clone(), &header, options, states, &|_| true)
+                .find(|locus| !matches!(locus, Ok(locus) if locus.position < shard.end))
+                .and_then(Result::err);
+            if let Some(error) = error {
+                let malformed = matches!(error, ReadStateError::Malformed(_));
+                let message = WalkerError::from(error).message();
+                return malformed.then(|| malformed_in_a_task(!pipeline, &message));
+            }
+        }
+        None
+    };
     let mut unindexed = Vec::new();
     if spark {
         use super::spark_runners as spark;
@@ -1534,7 +1570,15 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 let sharded =
                     spark::reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads);
                 for shard in sharded {
-                    let (shard, reads) = shard?;
+                    let (shard, reads) = shard.map_err(|refusal| {
+                        misread(false).unwrap_or_else(|| match refusal.message {
+                            // A `UserException` too, which this tool throws again.
+                            Some(message) if !pipeline && message.starts_with(TOO_LONG) => {
+                                Thrown::user(message)
+                            }
+                            _ => refusal,
+                        })
+                    })?;
                     if reads.is_empty() && !spark::in_order(&places) {
                         arguments.shards_without_reads.push(shard);
                     }
@@ -1731,7 +1775,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 load()?,
             );
             for region in regions {
-                region?;
+                region.map_err(|refusal| misread(true).unwrap_or(refusal))?;
             }
         }
     }
@@ -1763,7 +1807,6 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
     };
     let mut streamed = StreamedVcf::new(parser, &output, &final_header, combiner, &lines, spark);
-    use gatk_engine::assembly_region_walker::WalkerReads;
     let called = if spark && !strict {
         use super::spark_runners as spark;
         let read = |_: &()| -> gatk_tools::in_order::Stream<'_, htsjdk_bam::record::BamRecord> {
@@ -1897,6 +1940,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 || (spark
                     && emit_mode == "GVCF"
                     && !error.at_startup
+                    && error.class != MALFORMED_READ
                     && streamed.stream.is_none()) =>
         {
             eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
@@ -1910,11 +1954,11 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             if error.closing && !spark {
                 streamed.discard();
             }
-            Some(super::walk_failure(
-                refused.take(),
-                &error.class,
-                error.message,
-            ))
+            Some(if spark && error.class == MALFORMED_READ {
+                malformed_in_a_task(strict && !pipeline, &error.message)
+            } else {
+                super::walk_failure(refused.take(), &error.class, error.message)
+            })
         }
     };
 
