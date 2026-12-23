@@ -1021,12 +1021,17 @@ mod tests {
             "rs1\tac\tT,<DEL>,*\t50.1\tq10;q20\tDP=1;AF=0.1,0.2",
             ".\tN\t.\t-1\tPASS\tEND=70",
             ".\tA\tA[2:7[\t1e3\tPASS\tDB",
+            // `String.split` drops the empty alleles at the end, and those only.
+            ".\tA\tC,\t.\t.\t.",
+            ".\tA\tC,,\t.\t.\t.",
+            ".\tA\t,\t.\t.\t.",
         ];
         let bad = [
             "\tA\tC\t.\t.\t.",
             ".\t\tC\t.\t.\t.",
             ".\tA\t\t.\t.\t.",
-            ".\tA\tC,\t.\t.\t.",
+            ".\tA\t,C\t.\t.\t.",
+            ".\tA\tC,,T\t.\t.\t.",
             ".\tA\ta\t.\t.\t.",
             ".\tA\tC,c\t.\t.\t.",
             ".\tR\tC\t.\t.\t.",
