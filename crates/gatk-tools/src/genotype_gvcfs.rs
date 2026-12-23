@@ -148,9 +148,12 @@ impl StartingIn {
     pub fn at(&self, start: i64) -> Result<Vec<&VariantContext>, String> {
         match &self.failure {
             Some((last, message)) if start >= *last => Err(message.clone()),
-            _ => Ok((self.records.iter())
-                .filter(|record| record.start == start)
-                .collect()),
+            _ => {
+                let first = self.records.partition_point(|record| record.start < start);
+                Ok((self.records[first..].iter())
+                    .take_while(|record| record.start == start)
+                    .collect())
+            }
         }
     }
 }
@@ -915,33 +918,404 @@ impl Engine<'_> {
         records: impl Iterator<Item = Result<VariantContext, E>>,
         mut each: impl FnMut(Ahead),
     ) -> Result<(), E> {
-        let untouched = JavaRandom::new(0);
-        let mut unknown_to = (String::new(), 0);
+        let mut unknown = Unknown::default();
         for record in records {
             let record = record?;
             let (contig, start) = (&record.contig, record.start);
-            let mut random = untouched.clone();
             // The base is the merger's for a site no record starts at.
             let over = std::slice::from_ref(&record);
-            let called = self.call_region(contig, start, over, b'N', false, &mut random);
-            let near = unknown_to.0 == *contig && start <= unknown_to.1;
-            let unsure = near || self.genotyping.is_unsure();
-            if unsure {
-                self.genotyping.forget(contig, start);
-                let reaches = start + record.reference().len() as i64;
-                unknown_to = match near {
-                    true => (unknown_to.0, unknown_to.1.max(reaches)),
-                    false => (contig.clone(), reaches),
-                };
-            }
-            if unsure || random != untouched {
-                let so_far = self.genotyping.clone();
-                each(Ahead::InTurn(Box::new((record, so_far))));
-            } else if let Some(call) = called?.filter(|call| !is_spanning_deletion_only(call)) {
-                each(Ahead::Called(Box::new(call)));
+            match self.site_ahead(contig, start, over, b'N', false, &mut unknown)? {
+                None => {
+                    let so_far = self.genotyping.clone();
+                    each(Ahead::InTurn(Box::new((record, so_far))));
+                }
+                Some(call) => {
+                    if let Some(call) = call.filter(|call| !is_spanning_deletion_only(call)) {
+                        each(Ahead::Called(Box::new(call)));
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// [`Self::call_region`] before those of the sites ahead of it, as [`Self::call_ahead`] says;
+    /// `None` when it hangs on them.
+    fn site_ahead(
+        &mut self,
+        contig: &str,
+        start: i64,
+        over: &[VariantContext],
+        base: u8,
+        force: bool,
+        unknown: &mut Unknown,
+    ) -> Result<Option<Option<VariantContext>>, EngineError> {
+        let untouched = JavaRandom::new(0);
+        let mut random = untouched.clone();
+        let called = self.call_region(contig, start, over, base, force, &mut random);
+        let near = unknown.contig == contig && start <= unknown.to;
+        let engine = if force {
+            &mut self.forced
+        } else {
+            &mut self.genotyping
+        };
+        let unsure = near || engine.is_unsure();
+        if unsure {
+            engine.forget(contig, start);
+            let longest = (over.iter().map(|record| record.reference().len()))
+                .max()
+                .unwrap_or(0);
+            let reaches = start + longest as i64;
+            unknown.to = if near {
+                unknown.to.max(reaches)
+            } else {
+                reaches
+            };
+            unknown.contig.replace_range(.., contig);
+        }
+        if unsure || random != untouched {
+            return Ok(None);
+        }
+        called.map(Some)
+    }
+
+    /// The loci from `from` to `to` of `contig` that `wanted` answers for, as [`Self::call_ahead`]
+    /// does records: each with the records over it among `records`, the contig's in their order, and
+    /// the reference's base there. `wanted` says whether a site is written whatever its call.
+    ///
+    /// From one locus to the next under the same reference blocks the answer has another position
+    /// and another base and nothing else, so it is made once for each base. A block alone over its
+    /// loci is answered from its line; `decode` makes the record of one that is not.
+    #[allow(clippy::too_many_arguments)]
+    pub fn loci_ahead<E: From<EngineError>>(
+        &mut self,
+        contig: &str,
+        (from, to, last): (i64, i64, i64),
+        records: impl Iterator<Item = Result<Over, E>>,
+        mut decode: impl FnMut(&str) -> Result<VariantContext, E>,
+        wanted: impl Fn(i64) -> Option<bool>,
+        mut base: impl FnMut(i64) -> u8,
+        mut each: impl FnMut(LocusAhead<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let gone_back = || E::from(limitation("the records go back".to_string()));
+        let mut unknown = Unknown::default();
+        let mut window = LocusWindow::new(last.min(to));
+        let mut answers = Answers::default();
+        let mut records = records.fuse();
+        let mut alone: Option<ReferenceBlock> = None;
+        loop {
+            let next = records.next().transpose()?;
+            let until = match &next {
+                Some(Over::Record(record)) => record.start,
+                Some(Over::Block(block)) => block.start,
+                None => i64::MAX,
+            };
+            if let Some(block) = alone.take() {
+                if block.stop < until {
+                    block.loci((from, to.min(last)), contig, &wanted, &mut base, &mut each)?;
+                } else {
+                    answers = Answers::default();
+                    if !window.push(decode(&block.line)?) {
+                        return Err(gone_back());
+                    }
+                }
+            }
+            window.walk_to(until, |locus, over| -> Result<(), E> {
+                let Some(force) = wanted(locus).filter(|_| locus >= from) else {
+                    return Ok(());
+                };
+                let base = base(locus);
+                let under = answers.under(over, locus, base);
+                let made = under.and_then(|base| {
+                    (answers.made.iter()).position(|made| (made.force, made.base) == (force, base))
+                });
+                if let Some(at) = made {
+                    let made = &mut answers.made[at];
+                    let Some(call) = &mut made.call else {
+                        return Ok(());
+                    };
+                    call.start = locus;
+                    call.stop = locus;
+                    return each(LocusAhead::Called {
+                        call,
+                        force,
+                        after_position: &mut made.after_position,
+                    });
+                }
+                let Some(call) = self.site_ahead(contig, locus, over, base, force, &mut unknown)?
+                else {
+                    return each(LocusAhead::InTurn(Box::new(InTurn {
+                        locus,
+                        over: over.to_vec(),
+                        base,
+                        force,
+                        before: (self.genotyping.clone(), self.forced.clone()),
+                    })));
+                };
+                let mut made = Made {
+                    force,
+                    base: under.unwrap_or(base),
+                    call,
+                    after_position: String::new(),
+                };
+                if let Some(call) = &mut made.call {
+                    each(LocusAhead::Called {
+                        call,
+                        force,
+                        after_position: &mut made.after_position,
+                    })?;
+                }
+                if under.is_some() {
+                    answers.made.push(made);
+                }
+                Ok(())
+            })?;
+            let record = match next {
+                None => return Ok(()),
+                Some(Over::Block(block)) if window.is_left_by(block.start) => {
+                    alone = Some(*block);
+                    continue;
+                }
+                Some(Over::Block(block)) => decode(&block.line)?,
+                Some(Over::Record(record)) => record,
+            };
+            answers = Answers::default();
+            if !window.push(record) {
+                return Err(gone_back());
+            }
+        }
+    }
+
+    /// The call of a site [`Self::loci_ahead`] left for its turn, which is now.
+    pub fn in_turn(
+        &mut self,
+        contig: &str,
+        site: InTurn,
+        random: &mut JavaRandom,
+    ) -> Result<Option<VariantContext>, EngineError> {
+        self.follow(site.before);
+        self.call_region(
+            contig, site.locus, &site.over, site.base, site.force, random,
+        )
+    }
+
+    /// Takes in what the engines of the sites since left, as [`GenotypingEngine::follow`] does.
+    pub fn follow(&mut self, (genotyping, forced): (GenotypingEngine, GenotypingEngine)) {
+        self.genotyping.follow(genotyping);
+        self.forced.follow(forced);
+    }
+}
+
+/// The last base a deletion that hangs on the sites before may reach.
+#[derive(Default)]
+struct Unknown {
+    contig: String,
+    to: i64,
+}
+
+/// A record of [`Engine::loci_ahead`].
+// Boxing the record would allocate once per record for a file without blocks.
+#[allow(clippy::large_enum_variant)]
+pub enum Over {
+    Record(VariantContext),
+    Block(Box<ReferenceBlock>),
+}
+
+/// A reference block's line that says what [`Engine::call_region`] answers at each of its loci and
+/// how the encoder writes it, with no other record over them: a site no sample varies at has the
+/// depth and the GQ of each block, and nothing an annotation adds.
+pub struct ReferenceBlock {
+    line: String,
+    start: i64,
+    stop: i64,
+    base: u8,
+    /// A locus' line after its position; its base is at [`Self::BASE`].
+    after_position: String,
+}
+
+impl ReferenceBlock {
+    const BASE: usize = "\t.\t".len();
+
+    /// That of a line that is one of [`is_plain_reference_block`]'s, under a merger that says they
+    /// are inert, over `samples` samples that come in the output's order.
+    pub fn of(line: &str, samples: usize) -> Option<ReferenceBlock> {
+        use std::fmt::Write as _;
+        let mut fields = line.split('\t');
+        let start = fields.nth(1)?;
+        let [base] = fields.nth(1)?.as_bytes() else {
+            return None;
+        };
+        if !crate::reference_confidence_merger::is_plain_reference_block(line, samples) {
+            return None;
+        }
+        let start = start.parse().ok()?;
+        let stop = match fields.nth(3)?.strip_prefix("END=") {
+            Some(end) => end.parse().ok()?,
+            None => start,
+        };
+        let by_query = fields.next()?.ends_with(":DP");
+        let mut depth = 0;
+        let mut columns = String::new();
+        for column in fields {
+            let mut values = column.split(':');
+            let mut next = || values.next().unwrap_or("");
+            let haploid = !next().contains('/');
+            // The five values are GT:DP:GQ:MIN_DP:PL, or the query's GT:GQ:MIN_DP:PL:DP.
+            let first = next();
+            let (dp, gq, least) = match by_query {
+                true => {
+                    let least = next();
+                    next();
+                    (next(), first, least)
+                }
+                false => (first, next(), next()),
+            };
+            let number = |text: &str| text.parse::<i64>().ok();
+            let (dp, gq, least) = (number(dp)?, number(gq)?, number(least)?);
+            // The merge clears some genotypes of no depth, `MIN_DP` with it.
+            if dp == 0 && least > 0 {
+                return None;
+            }
+            depth += least;
+            columns.push_str(match (haploid, least > 0 && gq > 0) {
+                (true, true) => "\t0",
+                (true, false) => "\t.",
+                (false, true) => "\t0/0",
+                (false, false) => "\t./.",
+            });
+            if least > 0 {
+                let _ = write!(columns, ":{least}:{gq}");
+            }
+        }
+        let mut after_position = format!("\t.\t{}\t.\t.\t.\t", char::from(*base));
+        let _ = match depth {
+            0 => write!(after_position, ".\tGT"),
+            _ => write!(after_position, "DP={depth}\tGT:DP:RGQ"),
+        };
+        after_position.push_str(&columns);
+        after_position.push('\n');
+        Some(ReferenceBlock {
+            line: line.to_string(),
+            start,
+            stop,
+            base: *base,
+            after_position,
+        })
+    }
+
+    /// Its loci from `from` to `to`.
+    fn loci<E>(
+        self,
+        (from, to): (i64, i64),
+        contig: &str,
+        wanted: &impl Fn(i64) -> Option<bool>,
+        base: &mut impl FnMut(i64) -> u8,
+        each: &mut impl FnMut(LocusAhead<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut made: Vec<(u8, VariantContext, String)> = Vec::new();
+        for locus in self.start.max(from)..=self.stop.min(to) {
+            // A site no sample varies at is written only where every site is.
+            if wanted(locus) != Some(true) {
+                continue;
+            }
+            let base = match locus == self.start {
+                true => self.base,
+                false => base(locus),
+            };
+            let at = match made.iter().position(|(of, ..)| *of == base) {
+                Some(at) => at,
+                None => {
+                    let reference = Allele::create(&[base], true);
+                    let reference = reference.expect("a base of the reference");
+                    let name = reference.base_string();
+                    let mut after_position = self.after_position.clone();
+                    after_position.replace_range(Self::BASE..=Self::BASE, &name);
+                    let call = VariantContext::new(contig, locus, vec![reference]);
+                    made.push((base, call, after_position));
+                    made.len() - 1
+                }
+            };
+            let (_, call, after_position) = &mut made[at];
+            (call.start, call.stop) = (locus, locus);
+            each(LocusAhead::Called {
+                call,
+                force: true,
+                after_position,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// A locus of [`Engine::loci_ahead`].
+pub enum LocusAhead<'a> {
+    Called {
+        /// The call; when `after_position` came filled, its place and its alleles alone.
+        call: &'a mut VariantContext,
+        /// Whether it is written whatever its call.
+        force: bool,
+        /// The line of the call after its position, its newline too. Empty until the caller fills
+        /// it: it comes back at the next locus whose call is this one but for the position.
+        after_position: &'a mut String,
+    },
+    /// One whose call hangs on those before it.
+    InTurn(Box<InTurn>),
+}
+
+/// A locus for [`Engine::in_turn`]: what is over it, and the engines the ones before it left.
+pub struct InTurn {
+    pub locus: i64,
+    over: Vec<VariantContext>,
+    base: u8,
+    pub force: bool,
+    before: (GenotypingEngine, GenotypingEngine),
+}
+
+/// The answers under the records over the last locus.
+#[derive(Default)]
+struct Answers {
+    /// How many they are.
+    over: usize,
+    /// Whether they are all reference blocks.
+    blocks: bool,
+    made: Vec<Made>,
+}
+
+struct Made {
+    force: bool,
+    base: u8,
+    call: Option<VariantContext>,
+    after_position: String,
+}
+
+impl Answers {
+    /// The one base of the reference `locus` has an answer by, when it is that of any other locus
+    /// under the same records: they are reference blocks, whose merge has no alternate, and none of
+    /// them starts there. One alone may, with nothing but its `END`, which the merge drops.
+    fn under(&mut self, over: &[VariantContext], locus: i64, base: u8) -> Option<u8> {
+        // The window only lets records go until the next one comes.
+        if self.over != over.len() {
+            *self = Answers {
+                over: over.len(),
+                blocks: over.iter().all(|record| {
+                    record.alleles.len() == 2
+                        && record.alleles[1] == crate::reference_confidence_merger::non_ref()
+                }),
+                made: Vec::new(),
+            };
+        }
+        let newest = over.last()?;
+        if !self.blocks {
+            return None;
+        }
+        if newest.start < locus {
+            return Some(base);
+        }
+        let bare = over.len() == 1 && newest.attributes.iter().all(|(key, _)| key == "END");
+        match newest.reference().base_string().as_bytes() {
+            [base] if bare => Some(*base),
+            _ => None,
+        }
     }
 }
 
@@ -1512,6 +1886,12 @@ impl<V: std::borrow::Borrow<VariantContext>> LocusWindow<V> {
         Ok(())
     }
 
+    /// Whether no record held reaches `start`, which the walk has not passed.
+    fn is_left_by(&self, start: i64) -> bool {
+        let stop = |record: &V| record.borrow().stop.max(record.borrow().start);
+        self.locus <= start && self.over.iter().all(|record| stop(record) < start)
+    }
+
     /// One more record of the contig, once the walk has reached its start. `false`: it starts
     /// before the last one pushed.
     pub fn push(&mut self, record: V) -> bool {
@@ -1939,5 +2319,283 @@ mod tests {
             let annotated = engine.annotate_context(finalized, false, &mut random);
             assert_eq!(annotated.unwrap().attributes, vc.attributes[..kept]);
         }
+    }
+
+    /// A drawn GVCF of two samples: blocks and variants that overlap as they come, deletions with
+    /// `*` under them, depths low enough for `QualByDepth` to draw.
+    fn drawn_gvcf(draw: &mut JavaRandom) -> String {
+        let mut text = String::from(
+            "##fileformat=VCFv4.2\n\
+             ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+             ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"MIN_DP\">\n\
+             ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n\
+             ##FORMAT=<ID=RGQ,Number=1,Type=Integer,Description=\"RGQ\">\n\
+             ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"END\">\n\
+             ##INFO=<ID=MQ0,Number=1,Type=Integer,Description=\"MQ0\">\n\
+             ##contig=<ID=chr1,length=400>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\n",
+        );
+        let mut below = |bound: i32| draw.next_int_bound(bound);
+        let mut start = 1;
+        while start < 300 {
+            let alternates = [
+                "<NON_REF>",
+                "<NON_REF>",
+                "<NON_REF>",
+                "T,<NON_REF>",
+                "*,<NON_REF>",
+                "T,*,<NON_REF>",
+                "T",
+            ][below(7) as usize];
+            let count = alternates.split(',').count();
+            let block = alternates == "<NON_REF>";
+            let reference = match below(4) {
+                0 => "A".repeat(1 + below(9) as usize),
+                _ => "A".to_string(),
+            };
+            let info = match (block, below(5)) {
+                (true, 0) => ".".to_string(),
+                (true, 1) => format!("MQ0={};END={}", below(4), start + below(12)),
+                (true, _) => format!("END={}", start + below(20)),
+                (false, 0) => ".".to_string(),
+                (false, _) => format!("DP={}", 1 + below(30)),
+            };
+            text += &format!("chr1\t{start}\t.\t{reference}\t{alternates}\t.\t.\t{info}\t");
+            let by_query = block && below(3) == 0;
+            text += match (block, by_query) {
+                (true, true) => "GT:GQ:MIN_DP:PL:DP",
+                (true, false) => "GT:DP:GQ:MIN_DP:PL",
+                _ => "GT:DP:GQ:PL:AD",
+            };
+            for _ in 0..2 {
+                let depth = below(30).max(below(3) * 5);
+                let haploid = block && below(4) == 0;
+                let genotypes = match haploid {
+                    true => 2,
+                    false => (count + 1) * (count + 2) / 2,
+                };
+                let least = below(genotypes as i32) as usize;
+                let likelihoods: Vec<String> = (0..genotypes)
+                    .map(|at| if at == least { 0 } else { below(1500) }.to_string())
+                    .collect();
+                let likelihoods = likelihoods.join(",");
+                let quality = [0, below(99)][below(5).min(1) as usize];
+                let genotype = [["0/0", "./."], ["0", "."]][usize::from(haploid)];
+                let genotype = genotype[below(2) as usize];
+                let least = depth.min(below(30));
+                text += &match (block, by_query) {
+                    (true, true) => {
+                        format!("\t{genotype}:{quality}:{least}:{likelihoods}:{depth}")
+                    }
+                    (true, false) => {
+                        format!("\t{genotype}:{depth}:{quality}:{least}:{likelihoods}")
+                    }
+                    _ => {
+                        let depths = format!("{depth}{}", ",3".repeat(count));
+                        format!("\t{genotype}:{depth}:{quality}:{likelihoods}:{depths}")
+                    }
+                };
+            }
+            text += "\n";
+            // Now and then two at one start, or nothing for a while.
+            start += [0, 1, 1, 1, 2, 3, 25][below(60).min(6) as usize].max(below(4).min(1));
+        }
+        text
+    }
+
+    /// The loci of stretches, each called before those ahead of it and taken in turn, are the
+    /// walk's, whatever the cuts: every line, and the generator at the end.
+    #[test]
+    fn loci_called_ahead_are_the_walks() {
+        let resolved = gatk_annotation::catalogue::resolve(
+            &gatk_annotation::catalogue::AnnotationArguments {
+                annotations: Vec::new(),
+                groups: Vec::new(),
+                excluded: Vec::new(),
+                disable_tool_defaults: false,
+                enable_all: false,
+            },
+            &["StandardAnnotation"],
+            &[],
+        )
+        .unwrap();
+        let configuration = |emit_all_active_sites| crate::genotyping_engine::Configuration {
+            standard_confidence_for_calling: 30.0,
+            max_alternate_alleles: 6,
+            sample_ploidy: 2,
+            annotate_number_of_alleles_discovered: false,
+            emit_all_active_sites,
+            allele_specific: false,
+            emit_all_confident_sites: false,
+            annotate_all_sites_with_pls: false,
+            force_keep_all_alleles: false,
+            force_keep_non_ref: false,
+            assignment_method: crate::genotyping_engine::SubsetMethod::PreferPls,
+        };
+        let priors = gatk_engine::allele_frequency_calculator::Priors {
+            snp_heterozygosity: 1e-3,
+            indel_heterozygosity: 1.0 / 8000.0,
+            heterozygosity_standard_deviation: 0.01,
+            sample_ploidy: 2,
+        };
+        let calculator =
+            gatk_engine::allele_frequency_calculator::AlleleFrequencyCalculator::make_calculator(
+                &priors,
+            );
+        let mut draw = JavaRandom::new(11);
+        let (mut waited, mut again, mut walked, mut drew, mut lone) = (0, 0, 0, 0, 0);
+        for round in 0..200 {
+            let text = drawn_gvcf(&mut draw);
+            let file = htsjdk_vcf::reader::read_vcf(&text).unwrap();
+            let gvcf_lines: Vec<&str> = (text.lines())
+                .filter(|line| !line.starts_with('#'))
+                .collect();
+            // The keys a call's annotations put are not what is compared here.
+            let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header)
+                .with_missing_fields(htsjdk_vcf::encoder::MissingFields::Allow);
+            let encode = |call: &VariantContext| {
+                let mut line = String::new();
+                encoder.encode_into(call, &mut line).unwrap();
+                line + "\n"
+            };
+            let every_site = round % 2 == 0;
+            let engine = || Engine {
+                merger: Merger {
+                    header: &file.header,
+                    annotations: resolved.clone(),
+                    somatic: false,
+                    drop_somatic_filtering_annotations: false,
+                    call_genotypes: true,
+                },
+                genotyping: GenotypingEngine::new(configuration(false), calculator),
+                forced: GenotypingEngine::new(configuration(true), calculator),
+                annotations: AnnotationEngine {
+                    resolved: resolved.clone(),
+                    keep_combined: false,
+                    raw_keys_to_keep: Vec::new(),
+                    dbsnp: None,
+                    founder_ids: Vec::new(),
+                    allow_old_rms: false,
+                },
+                arguments: Arguments {
+                    include_non_variants: every_site,
+                    keep_sb: false,
+                },
+                output_header: &file.header,
+                notes: MergeNotes::default(),
+                somatic: None,
+            };
+            let traversed = |locus: i64| locus % 50 != 7;
+            let forced = |locus: i64| locus % 3 == 0;
+            let base = |locus: i64| b"ACGTN"[(locus % 5) as usize];
+            const LAST: i64 = 290;
+            let mut random = JavaRandom::new(5);
+            let expected = walk(
+                &mut engine(),
+                &file.records,
+                true,
+                &|_, locus| traversed(locus),
+                &|_| LAST,
+                &|_, locus| forced(locus),
+                &mut |_, locus| base(locus),
+                &mut random,
+            );
+
+            let mut main = engine();
+            let mut in_order = JavaRandom::new(5);
+            let mut run = || -> Result<Vec<String>, EngineError> {
+                let mut calls: Vec<String> = Vec::new();
+                let mut from = file.records[0].start;
+                while from <= LAST {
+                    // The records that reach into the stretch, and the ones that start in it.
+                    let to = match draw.next_int_bound(4) {
+                        0 => LAST + 100,
+                        _ => from + i64::from(draw.next_int_bound(60)),
+                    };
+                    let records = (file.records.iter().zip(&gvcf_lines))
+                        .filter(|(record, _)| record.stop >= from && record.start <= to)
+                        .map(|(record, line)| {
+                            let block = ReferenceBlock::of(line, 2);
+                            lone += usize::from(block.is_some());
+                            Ok::<_, EngineError>(match block {
+                                Some(block) => Over::Block(Box::new(block)),
+                                None => Over::Record(record.clone()),
+                            })
+                        });
+                    let decode = |line: &str| {
+                        let at = gvcf_lines.iter().position(|other| *other == line).unwrap();
+                        Ok(file.records[at].clone())
+                    };
+                    let mut stretch = engine();
+                    let mut sites = Vec::new();
+                    stretch.loci_ahead(
+                        "chr1",
+                        (from, to, LAST),
+                        records,
+                        decode,
+                        |locus| traversed(locus).then(|| every_site || forced(locus)),
+                        base,
+                        |site| {
+                            match site {
+                                LocusAhead::Called {
+                                    call,
+                                    force,
+                                    after_position,
+                                } if force || !is_spanning_deletion_only(call) => {
+                                    let place = format!("chr1\t{}", call.start);
+                                    if after_position.is_empty() {
+                                        *after_position = encode(call).split_off(place.len());
+                                    } else {
+                                        again += 1;
+                                    }
+                                    sites.push(Ok(place + after_position));
+                                }
+                                LocusAhead::Called { .. } => {}
+                                LocusAhead::InTurn(site) => sites.push(Err(site)),
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    for site in sites {
+                        match site {
+                            Ok(line) => calls.push(line),
+                            Err(site) => {
+                                waited += 1;
+                                let force = site.force;
+                                let call = main.in_turn("chr1", *site, &mut in_order)?;
+                                let call =
+                                    call.filter(|call| force || !is_spanning_deletion_only(call));
+                                calls.extend(call.iter().map(&encode));
+                            }
+                        }
+                    }
+                    main.follow((stretch.genotyping, stretch.forced));
+                    from = to + 1;
+                }
+                Ok(calls)
+            };
+            let ahead = run();
+            match (expected, ahead) {
+                (Ok(expected), Ok(ahead)) => {
+                    let expected: Vec<String> = expected.iter().map(&encode).collect();
+                    walked += expected.len();
+                    drew += usize::from(random != JavaRandom::new(5));
+                    assert_eq!(expected, ahead, "round {round}");
+                    assert_eq!(random, in_order, "round {round}");
+                }
+                (Err(_), Err(_)) => {}
+                (expected, ahead) => panic!("{round}: {:?} {:?}", expected.err(), ahead.err()),
+            }
+        }
+        // The drawing meets each case.
+        assert!(
+            waited > 100 && again > 1000 && lone > 300,
+            "{waited} {again} {lone}"
+        );
+        assert!(walked > 5000 && drew > 10, "{walked} {drew}");
     }
 }

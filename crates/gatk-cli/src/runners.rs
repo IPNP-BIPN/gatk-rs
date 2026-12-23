@@ -22929,58 +22929,209 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             writer.finish(parser)?;
             return Ok(None);
         }
-        let records = streamed_walk_records(&input, lines, &file, traversal.as_deref())
-            .ok_or_else(stopped)?;
-        let mut call = |contig: &str,
-                        start: i64,
-                        over: &[htsjdk_vcf::variant::VariantContext]|
-         -> Result<(), Thrown> {
-            let force = include_non_variants || forced(contig, start);
-            let base = reference_base(contig, start);
-            let called = engine
-                .call_region(contig, start, over, base, force, &mut random)
-                .map_err(|_| stopped())?;
-            let Some(mut vc) = called else { return Ok(()) };
-            if (!force && ggvcfs::is_spanning_deletion_only(&vc))
-                || !keep(&vc)
-                || !starts_in_intervals(&vc)
-            {
-                return Ok(());
+        let intervals_walked = traversal.as_deref();
+        let (lines, traversal) =
+            streamed_walk_lines(&input, lines.0, intervals_walked).ok_or_else(stopped)?;
+        use gatk_tools::in_order::{each_in_order, threads, Numbered};
+        let pieces = crate::vcf_stream::Pieces::new(lines, traversal, 1 << 16);
+        // `--dbsnp` is asked in the file's order for what starts under the records, at the loci the
+        // traversal has.
+        let dbsnp = engine.annotations.dbsnp.take();
+        let mut spans: std::collections::HashMap<String, Vec<(i64, i64)>> = Default::default();
+        for interval in intervals_walked.unwrap_or_default() {
+            let span = (i64::from(interval.start), i64::from(interval.end));
+            spans.entry(interval.contig.clone()).or_default().push(span);
+        }
+        // Whatever stops it, the whole file's run says it.
+        let refused = || genotyping::EngineError::Limitation(String::new());
+        let stretches = crate::vcf_stream::Stretches::new(pieces).map(move |stretch| {
+            let stretch = stretch.map_err(|_| refused())?;
+            let mut known = Vec::new();
+            if let (Some(dbsnp), Some(spans)) = (&dbsnp, spans.get(&stretch.contig)) {
+                for &(from, to) in &stretch.covered {
+                    let first = spans.partition_point(|(_, end)| *end < from);
+                    for (start, end) in (spans[first..].iter()).take_while(|span| span.0 <= to) {
+                        let (from, to) = (from.max(*start), to.min(*end));
+                        known.push((to, dbsnp.starting_in(&stretch.contig, from, to)));
+                    }
+                }
+            }
+            Ok::<_, genotyping::EngineError>((stretch, known))
+        });
+        let stretches = Numbered::new(stretches);
+        let reference = std::sync::Mutex::new(reference);
+        let written = |vc: &htsjdk_vcf::variant::VariantContext, force: bool| {
+            (force || !ggvcfs::is_spanning_deletion_only(vc)) && keep(vc) && starts_in_intervals(vc)
+        };
+        // One call's line, `known` being the records of `--dbsnp` that start at it.
+        let encode = |vc: &htsjdk_vcf::variant::VariantContext,
+                      known: &[&htsjdk_vcf::variant::VariantContext],
+                      lines: &mut String|
+         -> Result<(), genotyping::EngineError> {
+            let mut vc = std::borrow::Cow::Borrowed(vc);
+            // A somatic site is not annotated.
+            if somatic.is_none() && !known.is_empty() {
+                let named = gatk_tools::variant_overlap::annotate(known, vc.into_owned());
+                vc = std::borrow::Cow::Owned(named.map_err(|_| refused())?);
             }
             if sites_only {
-                vc.genotypes = Vec::new().into();
+                vc.to_mut().genotypes = Vec::new().into();
             }
-            writer.write(&encoder, &vc)
+            encoder.encode_into(&vc, lines).map_err(|_| refused())?;
+            lines.push('\n');
+            Ok(())
         };
-        let mut records = records;
-        let mut window = ggvcfs::LocusWindow::new(0);
-        let mut contig = String::new();
-        let mut contigs = std::collections::HashSet::new();
-        loop {
-            let record = records.next().transpose().map_err(|_| stopped())?;
-            let until = match &record {
-                Some(record) if record.contig == contig => record.start,
-                _ => i64::MAX,
+        enum Site {
+            Lines(String),
+            InTurn(
+                String,
+                Box<ggvcfs::InTurn>,
+                Vec<htsjdk_vcf::variant::VariantContext>,
+            ),
+        }
+        // Whether a plain block's line gives those of its loci: a site-only output has others, and
+        // the samples are written sorted.
+        let formats = ["GT", "DP"].iter().all(|format| {
+            (header.lines.iter()).any(|line| {
+                matches!(line, HeaderLine::Compound { key, id, .. } if key == "FORMAT" && id == format)
+            })
+        });
+        let from_lines = engine.merger.plain_reference_blocks_are_inert(&file.header)
+            && formats
+            && header.samples == file.header.samples;
+        /// A piece of the reference, held for a stretch's loci.
+        const BASES: i64 = 1 << 12;
+        let work = |number: usize| -> Result<_, genotyping::EngineError> {
+            let Some((stretch, known)) = stretches.take(number).transpose()? else {
+                return Ok(None);
             };
-            window.walk_to(until, |locus, over| {
-                if traversed(&contig, locus) {
-                    call(&contig, locus, over)?;
+            let contig = stretch.contig.as_str();
+            let length = lengths.get(contig).copied().unwrap_or(0);
+            let mut bases = (0, Vec::new());
+            let base = |locus: i64| -> u8 {
+                let held = |(from, bases): &(i64, Vec<u8>)| {
+                    (usize::try_from(locus - from).ok()).and_then(|at| bases.get(at).copied())
+                };
+                held(&bases).unwrap_or_else(|| {
+                    let mut reference = reference.lock().expect("a query does not panic");
+                    let mut query = |to: i64| {
+                        let found = reference.query(contig, locus as i32, to as i32);
+                        found.ok().map(|found| (locus, found))
+                    };
+                    // What a base further on refuses is not this one's.
+                    let ahead = query((locus + BASES - 1).min(length));
+                    bases = (ahead.or_else(|| query(locus))).unwrap_or_default();
+                    held(&bases).unwrap_or(b'N')
+                })
+            };
+            let mut stretch_known = known.iter().peekable();
+            let mut known_at = |locus: i64| {
+                while (stretch_known.peek()).is_some_and(|(to, _)| *to < locus) {
+                    stretch_known.next();
+                }
+                match stretch_known.peek() {
+                    Some((_, known)) => known.at(locus).map_err(|_| refused()),
+                    None => Ok(Vec::new()),
+                }
+            };
+            let mut engine = make_engine(None);
+            let mut sites = Vec::new();
+            let mut lines = String::new();
+            let mut records = stretch.records(&file);
+            let records = std::iter::from_fn(|| {
+                let next = records.next_with(&mut |line| {
+                    let block = from_lines.then(|| ggvcfs::ReferenceBlock::of(line, samples));
+                    block.flatten()
+                })?;
+                Some(match next {
+                    Ok(crate::vcf_stream::Taken::Line(block)) => {
+                        Ok(ggvcfs::Over::Block(Box::new(block)))
+                    }
+                    Ok(crate::vcf_stream::Taken::Record(record)) => {
+                        Ok(ggvcfs::Over::Record(record))
+                    }
+                    Err(_) => Err(refused()),
+                })
+            });
+            let decoder = crate::vcf_stream::LineDecoder::new(&file);
+            let decode = |line: &str| {
+                let record = decoder.decode(line, &mut 0, false, None);
+                record.ok().flatten().ok_or_else(refused)
+            };
+            let own = (stretch.from, stretch.to, last(contig));
+            let wanted = |locus: i64| {
+                traversed(contig, locus).then(|| include_non_variants || forced(contig, locus))
+            };
+            engine.loci_ahead(contig, own, records, decode, wanted, base, |site| {
+                match site {
+                    ggvcfs::LocusAhead::InTurn(site) => {
+                        let known = known_at(site.locus)?.into_iter().cloned().collect();
+                        sites.push(Site::InTurn(std::mem::take(&mut lines), site, known));
+                    }
+                    ggvcfs::LocusAhead::Called {
+                        call,
+                        force,
+                        after_position,
+                    } => {
+                        if !written(call, force) {
+                            return Ok(());
+                        }
+                        let known = known_at(call.start)?;
+                        // What has no name is written as if nothing were known.
+                        if !known.is_empty() && somatic.is_none() {
+                            let id = gatk_tools::variant_overlap::rs_id(&known, call);
+                            if id.map_err(|_| refused())?.is_some() {
+                                return encode(call, &known, &mut lines);
+                            }
+                        }
+                        let place = format!("{contig}\t{}", call.start);
+                        if after_position.is_empty() {
+                            encode(call, &[], after_position)?;
+                            after_position.drain(..place.len());
+                        }
+                        lines.push_str(&place);
+                        lines.push_str(after_position);
+                    }
                 }
                 Ok(())
             })?;
-            let Some(record) = record else { break };
-            if record.contig != contig {
-                // A contig in two blocks is the whole read's.
-                if !contigs.insert(record.contig.clone()) {
-                    return Err(stopped());
+            sites.push(Site::Lines(lines));
+            Ok(Some((
+                contig.to_string(),
+                sites,
+                engine.genotyping,
+                engine.forced,
+            )))
+        };
+        let over = std::cell::Cell::new(false);
+        let numbers = (0..).take_while(|_| !over.get());
+        let calling = threads().saturating_sub(querying);
+        each_in_order(calling, numbers, work, |answers| -> Result<(), Thrown> {
+            let Some((contig, sites, genotyping, forced)) = answers.map_err(|_| stopped())? else {
+                over.set(true);
+                return Ok(());
+            };
+            let mut write = |lines: String| {
+                (lines.split_inclusive('\n')).try_for_each(|line| writer.write_line(line))
+            };
+            for site in sites {
+                match site {
+                    Site::Lines(lines) => write(lines)?,
+                    Site::InTurn(mut lines, site, known) => {
+                        let force = site.force;
+                        let called = engine.in_turn(&contig, *site, &mut random);
+                        let called = called.map_err(|_| stopped())?;
+                        if let Some(vc) = called.filter(|vc| written(vc, force)) {
+                            let known: Vec<_> = known.iter().collect();
+                            encode(&vc, &known, &mut lines).map_err(|_| stopped())?;
+                        }
+                        write(lines)?;
+                    }
                 }
-                contig.clone_from(&record.contig);
-                window = ggvcfs::LocusWindow::new(last(&contig));
             }
-            if !window.push(record) {
-                return Err(stopped());
-            }
-        }
+            engine.follow((genotyping, forced));
+            Ok(())
+        })?;
         drop(random);
         writer.finish(parser)?;
         return Ok(None);

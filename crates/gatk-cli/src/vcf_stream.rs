@@ -17,7 +17,7 @@ use htsjdk_vcf::reader::VcfFile;
 use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes, RecordError};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::VcfHeader;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// Where the header ends: just past the `#CHROM` line, or `None` when there is none.
@@ -575,6 +575,147 @@ impl Iterator for Pieces {
     }
 }
 
+/// The lines of a contig, or of a part of one, for a walk by locus on any thread.
+pub struct Stretch {
+    pub contig: String,
+    /// The first and the last of the stretch's own loci: the next stretch has those after it.
+    pub from: i64,
+    pub to: i64,
+    /// What the stretch's lines cover of its loci, in order and apart.
+    pub covered: Vec<(i64, i64)>,
+    /// Its lines, after those of the stretches before that reach into it.
+    piece: Piece,
+}
+
+impl Stretch {
+    /// [`Piece::records`], those of the stretches before that reach into this one among them.
+    pub fn records<'a>(&'a self, file: &'a VcfFile) -> Records<'a> {
+        self.piece.records(file)
+    }
+
+    /// The lines that reach past [`Self::to`], now that it is known.
+    fn close(&mut self, to: i64) -> Result<String, Failure> {
+        self.to = to;
+        let mut past = String::new();
+        for line in (self.piece.text.lines()).filter(|line| !line.starts_with('#')) {
+            let (_, start, stop) = line_span(line).ok_or_else(out_of_order)?;
+            let stop = match stop {
+                Some(stop) => stop,
+                None => only_end(line).ok_or_else(out_of_order)?.max(start),
+            };
+            // The file goes back.
+            if start > to.saturating_add(1) {
+                return Err(out_of_order());
+            }
+            if stop > to {
+                past.push_str(line);
+                past.push('\n');
+            }
+            let (start, stop) = (start.max(self.from), stop.min(to));
+            match self.covered.last_mut() {
+                Some((_, last)) if start <= *last + 1 => *last = stop.max(*last),
+                _ if start <= stop => self.covered.push((start, stop)),
+                _ => {}
+            }
+        }
+        Ok(past)
+    }
+}
+
+/// The value of a line's one `END`.
+fn only_end(line: &str) -> Option<i64> {
+    let mut ends = (line.split('\t').nth(7)?.split(';')).filter(|field| field.starts_with("END"));
+    let end = ends.next()?.strip_prefix("END=")?;
+    number(end).filter(|_| ends.next().is_none()).map(i64::from)
+}
+
+/// The stretches a file's pieces make: one for each contig a piece has. A file whose contigs are
+/// not each in one block, or whose starts go back, is a [`Failure::Read`].
+pub struct Stretches<I> {
+    pieces: I,
+    /// The last one is open: its lines are not all read, or where the next one starts is not.
+    ready: VecDeque<Stretch>,
+    contigs: HashSet<String>,
+    over: bool,
+}
+
+impl<I: Iterator<Item = Result<Piece, Failure>>> Stretches<I> {
+    pub fn new(pieces: I) -> Self {
+        Stretches {
+            pieces,
+            ready: VecDeque::new(),
+            contigs: HashSet::new(),
+            over: false,
+        }
+    }
+
+    fn cut(&mut self, piece: Piece) -> Result<(), Failure> {
+        let Piece {
+            text,
+            traversal,
+            queried,
+        } = piece;
+        let mut rest = text.as_str();
+        while let Some(line) = rest.lines().find(|line| !line.starts_with('#')) {
+            let (contig, from, _) = line_span(line).ok_or_else(out_of_order)?;
+            let mut length = 0;
+            for line in rest.split_inclusive('\n') {
+                let named = (line.strip_prefix(contig)).is_some_and(|line| line.starts_with('\t'));
+                if !named && !line.starts_with('#') {
+                    break;
+                }
+                length += line.len();
+            }
+            if (self.ready.back()).is_none_or(|last| last.contig != contig)
+                && !self.contigs.insert(contig.to_string())
+            {
+                return Err(out_of_order());
+            }
+            self.ready.push_back(Stretch {
+                contig: contig.to_string(),
+                from,
+                to: i64::MAX,
+                covered: Vec::new(),
+                piece: Piece {
+                    text: rest[..length].to_string(),
+                    traversal: traversal.clone(),
+                    queried,
+                },
+            });
+            rest = &rest[length..];
+        }
+        Ok(())
+    }
+
+    fn whole(&mut self) -> Result<Option<Stretch>, Failure> {
+        while self.ready.len() < 2 && !self.over {
+            match self.pieces.next().transpose()? {
+                Some(piece) => self.cut(piece)?,
+                None => self.over = true,
+            }
+        }
+        let Some(mut stretch) = self.ready.pop_front() else {
+            return Ok(None);
+        };
+        match self.ready.front_mut() {
+            Some(next) if next.contig == stretch.contig => {
+                let past = stretch.close(next.from - 1)?;
+                next.piece.text.insert_str(0, &past);
+            }
+            _ => drop(stretch.close(i64::MAX - 1)?),
+        }
+        Ok(Some(stretch))
+    }
+}
+
+impl<I: Iterator<Item = Result<Piece, Failure>>> Iterator for Stretches<I> {
+    type Item = Result<Stretch, Failure>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.whole().transpose()
+    }
+}
+
 fn out_of_order() -> Failure {
     Failure::Read(std::io::Error::other(
         "the records are not in the traversal's order",
@@ -907,6 +1048,91 @@ mod tests {
         assert_eq!(count, lines);
         let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
         check(Records::new(Body::Stream(reader), &file, count).collect());
+    }
+
+    /// Whatever the pieces, the stretches walk each base some record covers once and in order, with
+    /// the records a scan finds over it; `covered` is those bases.
+    #[test]
+    fn stretches_walk_each_base_once() {
+        let header = "##fileformat=VCFv4.2\n\
+                      ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+                      ##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop\">\n\
+                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let body = "1\t10\ta\tA\t<DEL>\t.\t.\tEND=80\n\
+                    1\t12\tb\tACGTACGT\tA\t.\t.\t.\n\
+                    #a comment\n\
+                    1\t13\tc\tA\t<DEL>\t.\t.\tDP=4;END=40\n\
+                    1\t13\td\tA\tC\t.\t.\t.\n\
+                    1\t19\te\tA\t<DEL>\t.\t.\tEND=19\n\
+                    1\t90\tf\tAC\tA\t.\t.\t.\n\
+                    1\t95\tg\tA\t<DEL>\t.\t.\tEND=99\n\
+                    12\t95\th\tA\t<DEL>\t.\t.\tEND=99\n\
+                    2\t7\ti\tAC\tA\t.\t.\t.\n\
+                    2\t8\tj\tA\tG\t.\t.\t.\n";
+        let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{body}")).unwrap();
+        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let mut scanned = Vec::new();
+        for contig in ["1", "12", "2"] {
+            for locus in 1..100 {
+                let over: String = (whole.records.iter())
+                    .filter(|r| r.contig == contig && (r.start..=r.stop).contains(&locus))
+                    .map(|r| r.id.as_str())
+                    .collect();
+                if !over.is_empty() {
+                    scanned.push((contig.to_string(), locus, over));
+                }
+            }
+        }
+        for size in 1..body.len() + 2 {
+            let lines = LineReader::new(Box::new(body.as_bytes()), true);
+            let (mut walked, mut covered) = (Vec::new(), Vec::new());
+            for stretch in Stretches::new(Pieces::new(lines, None, size)) {
+                let stretch = stretch.unwrap();
+                let mut window = gatk_tools::genotype_gvcfs::LocusWindow::new(stretch.to);
+                let mut records = stretch.records(&file).map(Result::unwrap);
+                loop {
+                    let record = records.next();
+                    let until = record.as_ref().map_or(i64::MAX, |record| record.start);
+                    let visited = window.walk_to(until, |locus, over: &[VariantContext]| {
+                        if locus >= stretch.from {
+                            let over = over.iter().map(|record| record.id.as_str()).collect();
+                            walked.push((stretch.contig.clone(), locus, over));
+                        }
+                        Ok::<_, ()>(())
+                    });
+                    visited.unwrap();
+                    let Some(record) = record else { break };
+                    assert!(window.push(record));
+                }
+                for &(from, to) in &stretch.covered {
+                    covered.extend((from..=to).map(|locus| (stretch.contig.clone(), locus)));
+                }
+            }
+            assert_eq!(walked, scanned, "size {size}");
+            let loci = scanned
+                .iter()
+                .map(|(contig, locus, _)| (contig.clone(), *locus));
+            assert_eq!(covered, loci.collect::<Vec<_>>(), "size {size}");
+        }
+        // A contig in two blocks, and a start that goes back.
+        for more in ["1\t100\t.\tA\tC\t.\t.\t.\n", "2\t6\t.\tA\tC\t.\t.\t.\n"] {
+            let body = format!("{body}{more}");
+            for size in 1..body.len() + 2 {
+                let lines = LineReader::new(Box::new(std::io::Cursor::new(body.clone())), true);
+                let mut stretches = Stretches::new(Pieces::new(lines, None, size));
+                assert!(stretches.any(|stretch| match stretch {
+                    // The records' own order is checked as they are read.
+                    Ok(stretch) => {
+                        let starts: Vec<_> = stretch
+                            .records(&file)
+                            .map(|record| record.unwrap().start)
+                            .collect();
+                        !starts.is_sorted()
+                    }
+                    Err(_) => true,
+                }));
+            }
+        }
     }
 
     /// At every query of a traversal that moves forward, the window holds what a scan of the file
