@@ -269,6 +269,7 @@ pub struct Records<'a> {
     /// A line outside the traversal's intervals is refused when it does not decode, whatever its
     /// place in the file.
     queried: bool,
+    walked: bool,
 }
 
 impl<'a> Records<'a> {
@@ -285,6 +286,7 @@ impl<'a> Records<'a> {
             deferred: None,
             traversal: None,
             queried: false,
+            walked: false,
         }
     }
 
@@ -328,6 +330,13 @@ impl<'a> Records<'a> {
     /// records (the line numbers of later refusals do not move) and never decoded.
     pub fn skipping(mut self, skip: impl FnMut(&str) -> bool + Send + 'a) -> Self {
         self.skip = Some(Box::new(skip));
+        self
+    }
+
+    /// The same records as a walker by variant takes them, which makes a `SimpleInterval` of each:
+    /// one that is none ends them as a [`Failure::Read`], for the whole run to say what that does.
+    pub fn walked(mut self) -> Self {
+        self.walked = true;
         self
     }
 
@@ -410,6 +419,12 @@ impl Records<'_> {
                     }
                     if let Some(taken) = take(&self.line) {
                         return Some(Ok(Taken::Line(taken)));
+                    }
+                }
+                if let (true, Ok(record)) = (self.walked, &decoded) {
+                    if record.start < 1 || record.stop < record.start {
+                        let error = std::io::Error::other("a record without an interval");
+                        return Some(Err(Failure::Read(error)));
                     }
                 }
                 return Some(decoded.map(Taken::Record));

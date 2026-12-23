@@ -7690,7 +7690,7 @@ fn driving_records<'a>(
     file: &'a htsjdk_vcf::reader::VcfFile,
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Result<crate::vcf_stream::Records<'a>, Thrown> {
-    records_again(path, file, intervals)
+    records_again(path, file, intervals).map(crate::vcf_stream::Records::walked)
 }
 
 /// What a tool does with the genotypes of the records it streams. The reference parses them where
