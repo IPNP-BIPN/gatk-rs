@@ -210,4 +210,20 @@ judged, rules = fragment_answer(1)
 assert judged == fragment_answer(9)[0] and rules == {"genomicsdb-names", "genomicsdb-tiles"}, (judged, rules)
 assert judged != fragment_answer(1, last=b"XND")[0]
 assert judged != fragment_answer(1, moved=1)[0]
+
+
+# Which files are as long as another's second offset is the deflate's doing, and says nothing; what
+# a list names does, be it the wrong stream of its file or the starts of another file.
+def numbered(b, named=None):
+    """`b_var`'s second stream starts at `b`, and `a_var` is 30 long; `named` is what b's list says."""
+    tiles = {"a.tdb": ([0, 7], 14), "a_var.tdb": ([0, 10], 30), "b.tdb": ([0, 7], 14),
+             "b_var.tdb": ([0, b], b + 5), "__coords.tdb": ([0, 9], 18)}
+    lists = [[0, 7], [0, 7], [0, 9], [0, 10], named or [0, b], [50, 60], [70, 80]]
+    words = [word for held in lists for word in (len(held), *held)] + [3]
+    raw = gzip.compress(b"domain" + b"".join(word.to_bytes(8, "little") for word in words), mtime=0)
+    return run_array.book_keeping_numbered(raw, tiles) or raw
+
+
+assert numbered(30) == numbered(31)
+assert all(numbered(31) != numbered(31, named) for named in ([31, 0], [0, 0], [0, 36], [0, 10]))
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")

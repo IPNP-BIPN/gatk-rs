@@ -785,7 +785,8 @@ def book_keeping_numbered(raw, tiles):
     Its tail, as the writer lays it out: a list of tile offsets per attribute and one for the
     coordinates, a list of var-tile offsets and one of var-tile sizes per attribute (empty for a
     fixed one), then the last tile's cell count. `tiles` is each tile file's stream starts and its
-    length, by name, which gives how long that tail is. None when an offset falls on no stream.
+    length, by name, which gives how long that tail is. A list belongs to a file all of whose
+    streams it names. None when it belongs to none, or when a file is left that no list names.
     """
     import gzip
 
@@ -804,19 +805,23 @@ def book_keeping_numbered(raw, tiles):
         return None
     values, at = list(struct.unpack(f"<{words}q", plain[head:])), 0
     for files, lists in ((fixed, len(fixed)), (var, len(fixed) - 1)):
+        named = [False] * len(files)
         for _ in range(lists):
             if at >= words or not 0 <= values[at] < words - at:
                 return None
             offsets = values[at + 1 : at + 1 + values[at]]
-            for starts, length in files:
-                number = {length: len(starts), **{start: index for index, start in enumerate(starts)}}
-                if all(o in number for o in offsets) and (files is var or len(offsets) == len(starts)):
-                    values[at + 1 : at + 1 + len(offsets)] = [number[o] for o in offsets]
-                    break
-            else:
-                if offsets:
-                    return None
+            numbers = None
+            for index, (starts, length) in enumerate(files):
+                number = {length: len(starts), **{start: stream for stream, start in enumerate(starts)}}
+                if set(starts) <= set(offsets) <= set(number) and (files is var or len(offsets) == len(starts)):
+                    # The same numbers whichever file takes the list.
+                    numbers, named[index] = [number[o] for o in offsets], True
+            if numbers is None and offsets:
+                return None
+            values[at + 1 : at + 1 + len(offsets)] = numbers or []
             at += 1 + len(offsets)
+        if not all(named):
+            return None
     return plain[:head] + struct.pack(f"<{words}q", *values)
 
 
