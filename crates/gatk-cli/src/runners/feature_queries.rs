@@ -25,7 +25,7 @@ const LOOKAHEAD: i32 = 100_000;
 
 /// `ReadWalker.FEATURE_CACHE_LOOKAHEAD` and `FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES`: the
 /// same for a read or a locus walker, a caller or a Spark tool.
-const READS_LOOKAHEAD: i32 = gatk_tools::hc_genotyping::FEATURE_LOOKAHEAD;
+pub(super) const READS_LOOKAHEAD: i32 = gatk_tools::hc_genotyping::FEATURE_LOOKAHEAD;
 
 /// The same for [`VariantQueries::read_ahead`], so that few regions make it read again.
 const AHEAD_LOOKAHEAD: i32 = 1 << 16;
@@ -731,6 +731,10 @@ impl VariantQueries<'_> {
     pub(super) fn look_ahead_for_reads(&mut self) {
         self.lookahead = READS_LOOKAHEAD;
         self.stretch = matches!(self.index, Some(Index::BlockCompressed(_))).then(Default::default);
+    }
+
+    pub(super) fn look_ahead(&mut self, bases: i32) {
+        self.lookahead = bases;
     }
 
     /// [`Self::query`] for a call that may not come, by a reader of its own: what the query of any

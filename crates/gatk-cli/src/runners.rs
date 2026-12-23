@@ -14229,8 +14229,9 @@ pub(crate) fn given_alleles(
 
 /// What `keep` makes of the records of a `FeatureInput<VariantContext>` that a caller asks for at
 /// each locus of `traversal` and over each of its regions' padded spans.
-// shortcut: they are read at once, as far as the last query may read, and held; ask where the
-// caller is when a malformed line of the last kilobase, or a genome of records, matters.
+// shortcut: they are read at once and held, as far as the queries of the loci read. What a region's
+// query alone meets, past the traversal, is not refused; ask where the caller is when that, or a
+// genome of records, matters.
 pub(crate) fn records_near<T>(
     parser: &Parser,
     tool: &str,
@@ -14241,12 +14242,15 @@ pub(crate) fn records_near<T>(
     /// How much of a contig is asked for at once.
     const TILE: i32 = 1_000_000;
     let mut input = SideVariants::open(parser, tool, path)?;
-    let mut lookup = input.lookup(Calls::Copied).for_reads();
+    let mut lookup = input.lookup(Calls::Copied);
+    lookup.look_ahead(0);
     // A tool without regions, whose arguments declare none, asks at its loci alone.
     let padding = number_or(parser, "assembly-region-padding", 0);
     let mut near = Vec::new();
     // Where the last query of the contig ended: what starts there or before was found then.
     let mut asked: Option<(&str, i32)> = None;
+    // How far the loci's queries have read the contig.
+    let mut read: Option<(&str, i32)> = None;
     for interval in traversal {
         let contig = &interval.contig[..];
         let end = interval.end.saturating_add(padding);
@@ -14260,7 +14264,19 @@ pub(crate) fn records_near<T>(
                 break;
             }
             let to = end.min(from.saturating_add(TILE - 1));
-            lookup.query(contig, from, to)?;
+            if let Err(refused) = lookup.query(contig, from, to) {
+                let (first, last) = (from.max(interval.start), to.min(interval.end));
+                if (first, last) == (from, to) {
+                    return Err(refused);
+                }
+                if first <= last {
+                    lookup.query(contig, first, last)?;
+                } else {
+                    asked = Some((contig, to));
+                    from = to.saturating_add(1);
+                    continue;
+                }
+            }
             for record in lookup.over(contig, from.into(), to.into()) {
                 if before.is_none_or(|before| record.start > i64::from(before)) {
                     near.push(keep(record)?);
@@ -14268,6 +14284,16 @@ pub(crate) fn records_near<T>(
             }
             asked = Some((contig, to));
             from = to.saturating_add(1);
+        }
+        // Each query that its cache does not answer reads as far ahead.
+        let from = (read.filter(|&(name, to)| name == contig && interval.start <= to))
+            .map_or(interval.start, |(_, to)| to.saturating_add(1));
+        if from <= interval.end {
+            let ahead = feature_queries::READS_LOOKAHEAD;
+            let last = interval.end - (interval.end - from) % (ahead + 1);
+            let to = feature_queries::add_exact(last, ahead)?;
+            lookup.query(contig, interval.end, to)?;
+            read = Some((contig, to));
         }
     }
     Ok(near)
@@ -27373,6 +27399,13 @@ impl FeatureLookup<'_> {
             queries.look_ahead_for_reads();
         }
         self
+    }
+
+    /// The same input, a query of which reads `bases` past its end.
+    fn look_ahead(&mut self, bases: i32) {
+        if let FeatureLookup::Queried(queries) = self {
+            queries.look_ahead(bases);
+        }
     }
 
     /// The query itself, before [`Self::over`] is asked about `contig:start-end`: what refuses an

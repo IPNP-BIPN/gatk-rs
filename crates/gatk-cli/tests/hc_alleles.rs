@@ -31,8 +31,8 @@ fn section(text: &str, kind: &str, name: &str) -> String {
     )
 }
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-hc-alleles");
+fn scratch(case: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-hc-alleles-{case}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -74,10 +74,48 @@ fn write_bam(dir: &std::path::Path, sam: &str) -> String {
     dir.join("input.bam").to_string_lossy().to_string()
 }
 
+/// The loci before 150 read the given alleles as far as 1001 and one record past that, so the one
+/// after is not refused.
+#[test]
+fn a_record_past_every_query_is_not_refused() {
+    let text = golden();
+    let dir = scratch("past");
+    let contigs = ["chr1", "chr2"];
+    let contigs = contigs.map(|name| (name, section(&text, "fasta", &format!("e2e:{name}"))));
+    let reference = write_reference(&dir, &contigs);
+    let bam = write_bam(&dir, &section(&text, "sam", "e2e"));
+    let path = dir.join("given.vcf").to_string_lossy().to_string();
+    let output = dir.join("out.vcf").to_string_lossy().to_string();
+    let run =
+        |args: &[&str]| gatk_cli::run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+    let last = "chr1\t1215\t.\tT\tA\t";
+    let good = section(&text, "vcf", "e2e");
+    let good = good
+        .replace(last, &format!("{last}.\t.\t.\n{last}51\t.\t.\n"))
+        .replace(".\n\t.\t.\n", ".\n");
+    std::fs::write(&path, &good).expect("the given alleles");
+    let outcome = run(&["IndexFeatureFile", "-I", &path]);
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+    std::fs::write(&path, good.replace("\t51\t", "\t5x\t")).expect("the given alleles");
+    for (interval, status) in [("chr1:1-150", 0), ("chr1:1100-1300", 3)] {
+        let args = [
+            "HaplotypeCaller",
+            "-I",
+            &bam,
+            "-R",
+            &reference,
+            "-O",
+            &output,
+        ];
+        let outcome = run(&[&args[..], &["--alleles", &path, "-L", interval]].concat());
+        assert_eq!(outcome.status, status, "{}", outcome.stderr);
+    }
+}
+
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
-    let dir = scratch();
+    let dir = scratch("golden");
     let set = |name: &str, contigs: &[&str]| -> (String, String) {
         let sub = dir.join(name);
         std::fs::create_dir_all(&sub).expect("a set directory");
