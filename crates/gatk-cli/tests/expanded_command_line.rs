@@ -16,6 +16,8 @@
 //!  * **a flag given with no value printing one**;
 //!  * **a tag and its `key=value` attributes joining the name in the order typed**, with a
 //!    `FeatureInput` printing `tag:absolutePath` and a plain `GATKPath` its path then `:tag,…`;
+//!  * **a `FeatureInput` without a tag printing its absolute path alone**;
+//!  * **a list file printed as typed**, not as the values it stands for;
 //!  * **and a default of `null` being omitted where an EMPTY default is printed with a trailing
 //!    space.**
 //!
@@ -120,6 +122,29 @@ const CASES: &[(&str, &str, &[&str])] = &[
             "--resource:dbsnp",
             "/dev/null",
         ],
+    ),
+    (
+        "VariantRecalibrator",
+        "untagged-resource",
+        &[
+            "-V",
+            "/dev/null",
+            "-O",
+            "/dev/null",
+            "--tranches-file",
+            "/dev/null",
+            "-an",
+            "QD",
+            "-mode",
+            "SNP",
+            "--resource",
+            "file:///dev/null",
+        ],
+    ),
+    (
+        "PrintReads",
+        "a-list-file",
+        &["-I", "tests/data/inputs.list", "-O", "/dev/null"],
     ),
 ];
 
