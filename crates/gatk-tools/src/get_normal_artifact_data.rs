@@ -24,6 +24,7 @@
 //! "before a deletion start". An index at or above 4 makes the record an `INDEL`, which is how an
 //! indel becomes an allele without ever being a base.
 
+use gatk_engine::pileup::PileupElement;
 use gatk_engine::read_pileup::ReadPileup;
 use gatk_readfilter::{self as filters, with_header, Parameterized};
 use htsjdk_bam::header::SamHeader;
@@ -102,8 +103,16 @@ pub struct NormalArtifactRecord {
 /// base that differs from the reference is counted at all, which is what makes these counts
 /// alternate counts rather than depths.
 pub fn base_counts(pileup: &ReadPileup, reference_base: u8) -> [f64; 6] {
+    counts_of(pileup.elements.iter(), reference_base)
+}
+
+/// [`base_counts`] over part of a pileup, so that a locus is split by sample without a copy.
+pub fn counts_of<'e, 'r: 'e>(
+    elements: impl Iterator<Item = &'e PileupElement<'r>>,
+    reference_base: u8,
+) -> [f64; 6] {
     let mut counts = [0.0; 6];
-    for element in &pileup.elements {
+    for element in elements {
         if element.is_deletion() {
             continue;
         } else if element.is_before_insertion() {
@@ -142,19 +151,38 @@ pub fn apply(
     error_probability: f64,
     draw: impl FnOnce() -> f64,
 ) -> Outcome {
-    let normal_counts = base_counts(normal, reference_base);
-    let best_allele = gatk_engine::math_utils::max_element_index(&normal_counts, 0, 6);
+    apply_counts(
+        &base_counts(normal, reference_base),
+        normal.size(),
+        || base_counts(tumor, reference_base),
+        tumor.size(),
+        error_probability,
+        draw,
+    )
+}
+
+/// [`apply`] on the two samples' counts and depths; the tumour's are counted only at a locus whose
+/// normal has an alternate, which few have.
+pub fn apply_counts(
+    normal_counts: &[f64; 6],
+    normal_size: usize,
+    tumor_counts: impl FnOnce() -> [f64; 6],
+    tumor_size: usize,
+    error_probability: f64,
+    draw: impl FnOnce() -> f64,
+) -> Outcome {
+    let best_allele = gatk_engine::math_utils::max_element_index(normal_counts, 0, 6);
     let normal_alt_count = normal_counts[best_allele] as i32;
     // No alternate at all, or so much of one that this is a variant rather than an artefact.
-    if normal_alt_count == 0 || f64::from(normal_alt_count) > 0.2 * normal.size() as f64 {
+    if normal_alt_count == 0 || f64::from(normal_alt_count) > 0.2 * normal_size as f64 {
         return Outcome::SkippedBeforeDraw;
     }
 
-    let tumor_alt_count = base_counts(tumor, reference_base)[best_allele] as i32;
+    let tumor_alt_count = tumor_counts()[best_allele] as i32;
     // `1 - BinomialDistribution(tumorDepth, errorProb).cumulativeProbability(tumorAlt - 1)`, which
     // for a count of zero is `1 - 0` because the distribution answers zero below its support.
     let cumulative = jmath::binomial::cumulative_probability(
-        tumor.size() as i32,
+        tumor_size as i32,
         error_probability,
         tumor_alt_count - 1,
     )
@@ -167,15 +195,15 @@ pub fn apply(
     if draw() > downsampling {
         return Outcome::SkippedAfterDraw;
     }
-    if f64::from(tumor_alt_count) > 0.5 * tumor.size() as f64 {
+    if f64::from(tumor_alt_count) > 0.5 * tumor_size as f64 {
         return Outcome::SkippedAfterDraw;
     }
 
     Outcome::Kept(Box::new(NormalArtifactRecord {
         normal_alt_count,
-        normal_depth: normal.size() as i32,
+        normal_depth: normal_size as i32,
         tumor_alt_count,
-        tumor_depth: tumor.size() as i32,
+        tumor_depth: tumor_size as i32,
         downsampling,
         kind: if best_allele < 4 { "SNV" } else { "INDEL" },
     }))

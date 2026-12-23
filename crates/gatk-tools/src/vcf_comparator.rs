@@ -212,9 +212,9 @@ pub enum Failure {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stopped {
     pub failure: Failure,
-    /// `(input, record)`: the record whose `apply` threw, which the walker names when it wraps the
+    /// The record whose `apply` threw and its input, which the walker names when it wraps the
     /// failure. `None` for a failure after the traversal, which reaches the user unwrapped.
-    pub at: Option<(usize, usize)>,
+    pub at: Option<(usize, Box<VariantContext>)>,
     /// What `throwOrWarn` printed to `--output-warnings` before the run stopped, which the stream
     /// keeps when `closeTool` closes it.
     pub thrown: Vec<String>,
@@ -537,17 +537,12 @@ fn copied_capacity(size: usize) -> usize {
 }
 
 impl Record {
-    /// A record as the codec decoded it. The INFO field is parsed into one map and handed to the
+    /// A record's attributes as the codec decoded them. The INFO field is parsed into one map and handed to the
     /// builder, which copies it into another; every later builder copies it again at the same
     /// size, which keeps the order, so this is the order every comparison iterates in.
-    fn decoded(source: &str, vc: &VariantContext) -> Result<Record, Failure> {
+    fn attributes(vc: &VariantContext) -> Result<Vec<(String, Value)>, Failure> {
         let parsed = hash_order(&vc.attributes, None)?;
-        let attributes = hash_order(&parsed, Some(copied_capacity(parsed.len())))?;
-        Ok(Record {
-            source: source.to_string(),
-            vc: vc.clone(),
-            attributes,
-        })
+        hash_order(&parsed, Some(copied_capacity(parsed.len())))
     }
 
     fn attribute(&self, key: &str) -> Option<&Value> {
@@ -809,13 +804,13 @@ struct Comparator<'a> {
     allele_number_is_different: bool,
     inbreeding_coeff_is_different: bool,
     fail_on_completion: bool,
-    warnings: Vec<String>,
+    log: &'a mut dyn FnMut(&str),
     thrown: Vec<String>,
 }
 
 impl Comparator<'_> {
     fn warn(&mut self, message: String) {
-        self.warnings.push(message);
+        (self.log)(&message);
     }
 
     /// `throwOrWarn`.
@@ -2196,11 +2191,7 @@ fn spanning_reference(
     }
 }
 
-/// The traversal: the merged records grouped by overlap, each group compared when the next record
-/// does not overlap it, the last after the traversal, and the deferred failure at the end.
-///
-/// `start_intervals` is `-L` for `--ignore-variants-starting-outside-interval`; the records are
-/// already the ones the traversal reaches. `reference` is the reference's contigs.
+/// [`compare_merged`] over inputs already read, merged by [`merged_order`], its warnings kept.
 pub fn compare(
     inputs: &[Input],
     contigs: &[String],
@@ -2208,7 +2199,47 @@ pub fn compare(
     reference: Option<&[String]>,
     options: &Options,
 ) -> Result<Finished, Stopped> {
-    let mut samples: Vec<&String> = inputs.iter().flat_map(|input| &input.samples).collect();
+    let order = merged_order(inputs, contigs).map_err(|failure| Stopped {
+        failure,
+        at: None,
+        thrown: Vec::new(),
+    })?;
+    let records = order
+        .into_iter()
+        .map(|(input, index)| Ok((input, inputs[input].records[index].clone())));
+    let sources: Vec<_> = inputs
+        .iter()
+        .map(|input| (input.name.as_str(), input.samples.as_slice()))
+        .collect();
+    let mut warnings = Vec::new();
+    let thrown = compare_merged(
+        &sources,
+        records,
+        start_intervals,
+        reference,
+        options,
+        &mut |message| warnings.push(message.to_string()),
+    )?;
+    Ok(Finished { warnings, thrown })
+}
+
+/// The traversal: the merged records grouped by overlap, each group compared when the next record
+/// does not overlap it, the last after the traversal, and the deferred failure at the end.
+///
+/// `sources` is each input's name and samples, and `records` every record with its input's index,
+/// in the merge's order, a failure of which ends the run. `start_intervals` is `-L` for
+/// `--ignore-variants-starting-outside-interval`; the records are already the ones the traversal
+/// reaches. `reference` is the reference's contigs. `log` is handed each warning as it is made;
+/// what comes back is what `throwOrWarn` prints to `--output-warnings`.
+pub fn compare_merged(
+    sources: &[(&str, &[String])],
+    records: impl Iterator<Item = Result<(usize, VariantContext), Failure>>,
+    start_intervals: Option<&[SimpleInterval]>,
+    reference: Option<&[String]>,
+    options: &Options,
+    log: &mut dyn FnMut(&str),
+) -> Result<Vec<String>, Stopped> {
+    let mut samples: Vec<&String> = sources.iter().flat_map(|source| source.1).collect();
     samples.sort();
     samples.dedup();
     let mut comparator = Comparator {
@@ -2217,52 +2248,43 @@ pub fn compare(
         allele_number_is_different: false,
         inbreeding_coeff_is_different: false,
         fail_on_completion: false,
-        warnings: Vec::new(),
+        log,
         thrown: Vec::new(),
     };
-    match traverse(
+    let outcome = traverse(
         &mut comparator,
-        inputs,
-        contigs,
+        sources,
+        records,
         start_intervals,
         reference,
         options,
-    ) {
-        Ok(()) => Ok(Finished {
-            warnings: comparator.warnings,
-            thrown: comparator.thrown,
-        }),
-        Err(stopped) => Err(Stopped {
-            thrown: comparator.thrown,
-            ..stopped
+    );
+    let thrown = comparator.thrown;
+    match outcome {
+        Ok(()) => Ok(thrown),
+        Err((failure, at)) => Err(Stopped {
+            failure,
+            at,
+            thrown,
         }),
     }
 }
 
 /// `apply` over every group of overlapping records, then `onTraversalSuccess`.
+#[allow(clippy::type_complexity)]
 fn traverse(
     comparator: &mut Comparator,
-    inputs: &[Input],
-    contigs: &[String],
+    sources: &[(&str, &[String])],
+    records: impl Iterator<Item = Result<(usize, VariantContext), Failure>>,
     start_intervals: Option<&[SimpleInterval]>,
     reference: Option<&[String]>,
     options: &Options,
-) -> Result<(), Stopped> {
-    let order = merged_order(inputs, contigs).map_err(|failure| Stopped {
-        failure,
-        at: None,
-        thrown: Vec::new(),
-    })?;
+) -> Result<(), (Failure, Option<(usize, Box<VariantContext>)>)> {
     let mut current: Vec<Record> = Vec::new();
     let mut last_contig = String::new();
     let mut last_end: i64 = 0;
-    for (input, index) in order {
-        let vc = &inputs[input].records[index];
-        let stop = |failure: Failure| Stopped {
-            failure,
-            at: Some((input, index)),
-            thrown: Vec::new(),
-        };
+    for record in records {
+        let (input, vc) = record.map_err(|failure| (failure, None))?;
         if options.ignore_variants_starting_outside_interval {
             if let Some(intervals) = start_intervals {
                 let start = vc.start as i32;
@@ -2277,19 +2299,29 @@ fn traverse(
         if options.ignore_reference_blocks && vc.alleles.len() == 2 && is_non_ref(&vc.alleles[1]) {
             continue;
         }
-        let record = Record::decoded(&inputs[input].name, vc).map_err(stop)?;
+        let attributes = match Record::attributes(&vc) {
+            Ok(attributes) => attributes,
+            Err(failure) => return Err((failure, Some((input, Box::new(vc))))),
+        };
         if current.is_empty() {
-            last_contig = vc.contig.clone();
+            last_contig.clone_from(&vc.contig);
         } else if current[0].contig() != vc.contig || vc.start > last_end {
-            let group = std::mem::take(&mut current);
-            spanning_reference(&group, reference, options.reference_padding).map_err(stop)?;
-            comparator.apply(&group).map_err(stop)?;
+            let compared = spanning_reference(&current, reference, options.reference_padding)
+                .and_then(|()| comparator.apply(&current));
+            if let Err(failure) = compared {
+                return Err((failure, Some((input, Box::new(vc)))));
+            }
+            current.clear();
         }
-        current.push(record);
         if vc.stop > last_end || last_contig != vc.contig {
             last_end = vc.stop;
-            last_contig = vc.contig.clone();
+            last_contig.clone_from(&vc.contig);
         }
+        current.push(Record {
+            source: sources[input].0.to_string(),
+            vc,
+            attributes,
+        });
     }
     if current.is_empty() {
         comparator.warn(
@@ -2298,20 +2330,12 @@ fn traverse(
     } else {
         spanning_reference(&current, reference, options.reference_padding)
             .and_then(|()| comparator.apply(&current))
-            .map_err(|failure| Stopped {
-                failure,
-                at: None,
-                thrown: Vec::new(),
-            })?;
+            .map_err(|failure| (failure, None))?;
     }
     if comparator.fail_on_completion {
-        return Err(Stopped {
-            failure: Failure::User(
-                "Some comparisons failed.  See stderr log for details.".to_string(),
-            ),
-            at: None,
-            thrown: Vec::new(),
-        });
+        let failure =
+            Failure::User("Some comparisons failed.  See stderr log for details.".to_string());
+        return Err((failure, None));
     }
     Ok(())
 }

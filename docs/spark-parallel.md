@@ -7,7 +7,7 @@ it is a golden.
 ## The port's own threads
 
 The only parallel path in the Spark tools is bwa-mem3's batch, split over threads by
-`gatk_tools::bwa_aligner::align_sequences` with one insert-size model and global read numbers for
+`gatk_tools::bwa_aligner::align_batch` with one insert-size model and global read numbers for
 the whole batch. It is reached by `BwaSpark`,
 `BwaAndMarkDuplicatesPipelineSpark`, `ReadsPipelineSpark`, `PathSeqBwaSpark`, `PathSeqFilterSpark`
 and `PathSeqPipelineSpark`, and `bwa_threads` ties its thread count to `RAYON_NUM_THREADS`. No gatk-rs crate

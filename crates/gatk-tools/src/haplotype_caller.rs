@@ -53,6 +53,9 @@ pub struct HaplotypeCallerArguments {
     pub ploidy_regions: Vec<PloidyRegion>,
     /// `PileupDetectionArgumentCollection`.
     pub pileup_detection: crate::pileup_based_alleles::PileupDetectionArguments,
+    /// `trackPileups`: whether a region keeps the pileups the detection reads, which
+    /// HaplotypeCallerSpark's never do.
+    pub track_pileups: bool,
     /// `--use-pdhmm` and its switches.
     pub pdhmm: Option<PdhmmArguments>,
     /// `--alleles`' records, and `--force-call-filtered-alleles`.
@@ -449,6 +452,7 @@ fn call_variants_into(
                 expected_error_rate_per_base: arguments.likelihoods.expected_error_rate_per_base,
                 dynamic_disqualification: arguments.likelihoods.dynamic_disqualification,
                 read_disqualification_scale: arguments.likelihoods.read_disqualification_scale,
+                filter_poorly_modeled: true,
             },
         )
     });
@@ -504,6 +508,7 @@ fn call_variants_into(
         let failure: std::cell::RefCell<Option<HaplotypeCallerError>> = Default::default();
         // `region.getAlignmentData()`: every locus walked, kept only with pileup detection.
         let detection = &arguments.pileup_detection;
+        let track_pileups = detection.use_pileup_detection && arguments.track_pileups;
         let loci: std::cell::RefCell<Vec<crate::pileup_based_alleles::LocusSummary>> =
             Default::default();
         // The reads `isActive` gives `MZ`: every read of a non-empty pileup it examines.
@@ -517,7 +522,7 @@ fn call_variants_into(
             // A locus a usable given record overlaps is active, before anything else.
             if let Some(alleles) = &arguments.given_alleles {
                 if alleles.forced_at(&locus.contig, locus.start) {
-                    if detection.use_pileup_detection {
+                    if track_pileups {
                         loci.borrow_mut().extend(context.and_then(|context| {
                             crate::pileup_based_alleles::LocusSummary::new(
                                 context,
@@ -550,6 +555,8 @@ fn call_variants_into(
             let state = local.is_active(context, ref_base, header);
             if detection.use_pileup_detection {
                 seen.borrow_mut().see(context);
+            }
+            if track_pileups {
                 let score = state.as_ref().map_or(0.0, |s| s.original_active_prob);
                 loci.borrow_mut()
                     .extend(crate::pileup_based_alleles::LocusSummary::new(

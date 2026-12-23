@@ -18,7 +18,6 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Mutex;
 
@@ -35,21 +34,19 @@ use htsjdk_bam::tag::{Tag, TagValue, Tags};
 
 use crate::in_order::map_in_order;
 
-/// The reference an image holds, indexed for bwa-mem3 in a directory of its own.
-///
-/// bwa-mem3 neither reads bwa 0.7's image nor builds an index, so the image's FASTA is indexed by
-/// `bwa-mem4-index`, whose files are byte for byte those of `bwa-mem2 index`, which bwa-mem3 loads.
-/// shortcut: every call that opens an image re-indexes its reference, seconds for chr20 and minutes
-/// for a human genome; reusing an index built once beside the image is the upgrade.
+/// The files both aligners load an index from, which an image's is written out as.
+fn write_index(image: &[u8], prefix: &std::path::Path) -> Result<(), String> {
+    let image = crate::bwa_index_files::Image::new(image)?;
+    image.write(prefix).map_err(|error| error.to_string())
+}
+
+/// The reference an image holds, loaded into bwa-mem3, which has no more use for the files then.
 pub struct ImageIndex {
     pub index: BwaIndex,
-    /// The index's prefix, the FASTA itself.
-    pub fasta: PathBuf,
-    _directory: tempfile::TempDir,
 }
 
 impl ImageIndex {
-    /// The image is let go before the index is built, which takes as much again.
+    /// The image is let go before the index is loaded, which takes as much again.
     pub fn from_image(image: Vec<u8>) -> Result<ImageIndex, String> {
         // bwa-mem3-sys is compiled for SSE4.2 at least, a SIGILL and not an error without it, and AVX2
         // is the narrowest CPU this port asks about.
@@ -58,17 +55,12 @@ impl ImageIndex {
             return Err("BWA needs an x86-64 CPU with AVX2".to_string());
         }
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let fasta = directory.path().join("reference.fa");
-        std::fs::write(&fasta, fasta_from_image(&image)?).map_err(|error| error.to_string())?;
+        let prefix = directory.path().join("reference");
+        write_index(&image, &prefix)?;
         drop(image);
-        bwa_index::build_index(&fasta).map_err(|error| error.to_string())?;
         quiet();
-        let index = BwaIndex::load(&fasta).map_err(|error| error.to_string())?;
-        Ok(ImageIndex {
-            index,
-            fasta,
-            _directory: directory,
-        })
+        let index = BwaIndex::load(&prefix).map_err(|error| error.to_string())?;
+        Ok(ImageIndex { index })
     }
 }
 
@@ -107,82 +99,10 @@ impl AlignerOptions {
 
 /// The contigs an image holds, in its order.
 pub fn image_contigs(image: &[u8]) -> Result<Vec<String>, String> {
-    let fasta = fasta_from_image(image)?;
-    Ok(String::from_utf8_lossy(&fasta)
-        .lines()
-        .filter_map(|line| line.strip_prefix('>').map(str::to_string))
-        .collect())
+    Ok(crate::bwa_index_files::Image::new(image)?.contigs())
 }
 
-/// `FmIndex` and `BntSeq` read a prefix on disk, and the image is the only thing naming the contigs.
-pub fn fasta_from_image(image: &[u8]) -> Result<Vec<u8>, String> {
-    let bad = || "not a BWA-MEM index image".to_string();
-    let read64 = |at: usize| -> Result<u64, String> {
-        image
-            .get(at..at + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
-            .ok_or_else(bad)
-    };
-    let read32 = |at: usize| -> Result<u32, String> {
-        image
-            .get(at..at + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")))
-            .ok_or_else(bad)
-    };
-    let bwt_size = read64(56)? as usize;
-    let n_sa = read64(1104)? as usize;
-    let bns = crate::bwa_index_image::BWT_STRUCT_BYTES
-        .checked_add(bwt_size.checked_mul(4).ok_or_else(bad)?)
-        .and_then(|at| at.checked_add(n_sa.checked_mul(8)?))
-        .ok_or_else(bad)?;
-    let l_pac = read64(bns)? as usize;
-    let n_seqs = read32(bns + 8)? as usize;
-    let n_holes = read32(bns + 24)? as usize;
-    let holes = bns + crate::bwa_index_image::BNS_STRUCT_BYTES;
-    let anns = holes + n_holes * crate::bwa_index_image::AMB_STRUCT_BYTES;
-    let mut text = anns + n_seqs * crate::bwa_index_image::ANN_STRUCT_BYTES;
-    let mut names = Vec::with_capacity(n_seqs);
-    for _ in 0..n_seqs {
-        let end_of = |from: usize| {
-            image
-                .get(from..)
-                .and_then(|rest| rest.iter().position(|&byte| byte == 0))
-                .map(|length| from + length)
-                .ok_or_else(bad)
-        };
-        let name_end = end_of(text)?;
-        names.push(image[text..name_end].to_vec());
-        text = end_of(name_end + 1)? + 1;
-    }
-    let pac = image.get(text..text + l_pac / 4 + 1).ok_or_else(bad)?;
-    let mut bases: Vec<u8> = (0..l_pac)
-        .map(|i| b"ACGT"[usize::from(pac[i >> 2] >> ((!i & 3) << 1) & 3)])
-        .collect();
-    // A hole goes back to being a hole, so that the index's own `lrand48` fills it again.
-    for hole in 0..n_holes {
-        let at = holes + hole * crate::bwa_index_image::AMB_STRUCT_BYTES;
-        let offset = read64(at)? as usize;
-        let length = read32(at + 8)? as usize;
-        bases
-            .get_mut(offset..offset + length)
-            .ok_or_else(bad)?
-            .fill(b'N');
-    }
-    let mut fasta = Vec::with_capacity(l_pac + n_seqs * 32);
-    for (index, name) in names.iter().enumerate() {
-        let at = anns + index * crate::bwa_index_image::ANN_STRUCT_BYTES;
-        let offset = read64(at)? as usize;
-        let length = read32(at + 8)? as usize;
-        fasta.push(b'>');
-        fasta.extend_from_slice(name);
-        fasta.push(b'\n');
-        fasta.extend_from_slice(bases.get(offset..offset + length).ok_or_else(bad)?);
-        fasta.push(b'\n');
-    }
-    Ok(fasta)
-}
-
-/// An image's contigs, indexed once a read is there to align.
+/// An image's index, loaded once a read is there to align.
 pub struct Index {
     image: RefCell<Vec<u8>>,
     built: OnceCell<Result<ImageIndex, String>>,
@@ -756,12 +676,16 @@ pub struct ContigAligner {
 
 impl ContigAligner {
     pub fn from_image(image: &[u8], z_dropoff: i32) -> Result<ContigAligner, String> {
+        // Off, bwa-mem4's skip of a seed inside a longer one, which takes the longer one to have been
+        // extended first. Past some 690 bases the seeds are scored again, and it may not have been.
+        // Once: bwa-mem4 reads the variable once, and other threads may be reading the environment.
+        static SKIP_OFF: std::sync::Once = std::sync::Once::new();
+        SKIP_OFF.call_once(|| std::env::set_var("BWA4_NO_SKIP_CONTAINED", "1"));
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let fasta = directory.path().join("reference.fa");
-        std::fs::write(&fasta, fasta_from_image(image)?).map_err(|error| error.to_string())?;
-        bwa_index::build_index(&fasta).map_err(|error| error.to_string())?;
-        let fm = bwa_index::FmIndex::load(&fasta).map_err(|error| error.to_string())?;
-        let bns = bwa_index::BntSeq::load(&fasta).map_err(|error| error.to_string())?;
+        let prefix = directory.path().join("reference");
+        write_index(image, &prefix)?;
+        let fm = bwa_index::FmIndex::load(&prefix).map_err(|error| error.to_string())?;
+        let bns = bwa_index::BntSeq::load(&prefix).map_err(|error| error.to_string())?;
         let options = bwa_mem4_core::MemOpt {
             o_del: 16,
             o_ins: 16,
@@ -905,5 +829,125 @@ mod tests {
                 assert_eq!(record.cigar.to_text(), format!("{length}M"));
             }
         }
+    }
+
+    /// Contigs of random bases, and their image.
+    fn reference(names: &[&str], length: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let mut state = 7u32;
+        let mut random = || -> Vec<u8> {
+            (0..length)
+                .map(|_| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    b"ACGT"[(state >> 16) as usize & 3]
+                })
+                .collect()
+        };
+        let contigs: Vec<Vec<u8>> = names.iter().map(|_| random()).collect();
+        let mut fasta = Vec::new();
+        for (name, bases) in names.iter().zip(&contigs) {
+            fasta.extend_from_slice(format!(">{name}\n").as_bytes());
+            fasta.extend_from_slice(bases);
+            fasta.push(b'\n');
+        }
+        let image = crate::bwa_index_image::build_image(&fasta).expect("an image");
+        (contigs, image)
+    }
+
+    /// Two batches through one index: a read of no bases first, among and after the others, one that
+    /// aligns nowhere, and a contig the header does not name.
+    #[test]
+    fn the_answers_come_back_in_the_order_of_the_reads() {
+        let (contigs, image) = reference(&["one", "two"], 2_000);
+        let elsewhere = b"ACCAGTTTGC".repeat(10);
+        let named = |names: &[&str]| SamHeader {
+            sequences: (names.iter())
+                .map(|name| htsjdk_bam::header::SequenceRecord::new(name, 2_000))
+                .collect(),
+            ..SamHeader::default()
+        };
+        let read = |bases: &[u8]| BamRecord {
+            read_bases: bases.to_vec(),
+            base_qualities: vec![30; bases.len()],
+            ..BamRecord::default()
+        };
+        let reads = [
+            read(b""),
+            read(&contigs[1][500..600]),
+            read(b""),
+            read(&elsewhere),
+            read(&contigs[0][100..200]),
+            read(b""),
+        ];
+        let align = |reads: &[BamRecord], paired, index: &Rc<Index>, header: &SamHeader| {
+            align_for_pathseq(
+                || Ok::<_, String>(reads.iter().cloned().map(Ok)),
+                paired,
+                || Ok(index.clone()),
+                header,
+                &AlignerOptions::default(),
+                2,
+            )
+            .and_then(Iterator::collect::<Result<Vec<BamRecord>, _>>)
+        };
+        let index = Rc::new(Index::new(image.clone()));
+        // The header has the contigs the other way round.
+        let header = named(&["two", "one"]);
+        for paired in [false, true] {
+            let Ok(aligned) = align(&reads, paired, &index, &header) else {
+                panic!("BWA refused the reads");
+            };
+            let places: Vec<(i32, i32)> = (aligned.iter())
+                .map(|read| match read.flags & 0x4 {
+                    0 => (read.reference_index, read.alignment_start),
+                    _ => (-1, 0),
+                })
+                .collect();
+            let none = (-1, 0);
+            assert_eq!(places, [none, (0, 501), none, none, (1, 101), none]);
+        }
+        assert!(align(&[], false, &index, &header).is_ok_and(|none| none.is_empty()));
+        let index = Rc::new(Index::new(image));
+        let refusal = align(&reads[1..2], false, &index, &named(&["one"]));
+        assert!(
+            matches!(refusal, Err(AlignError::Aligner(message)) if message.contains("'two'")),
+            "a contig the header does not name"
+        );
+    }
+
+    /// Batches of more than one chunk, whose reads are to find their own alignments on any number of
+    /// threads.
+    #[test]
+    fn a_batch_of_many_pieces_is_numbered_throughout() {
+        let (contigs, image) = reference(&["one"], 9_000);
+        let index = ImageIndex::from_image(image).unwrap().index;
+        let mut opts = AlignerOptions::default().mem_opts().unwrap();
+        let starts: Vec<usize> = (0..4 * bwa_mem3_rs::kernel_batch_size() + 100)
+            .map(|read| read / 2 % 8_000 + read % 2 * 200)
+            .collect();
+        let reads: Vec<Vec<u8>> = (starts.iter().enumerate())
+            .map(|(read, &start)| {
+                let bases = &contigs[0][start..start + 70];
+                match read % 2 {
+                    0 => bases.to_vec(),
+                    // The far read of a pair, on the other strand.
+                    _ => (bases.iter().rev())
+                        .map(|base| b"TGAC"[b"ACTG".iter().position(|of| of == base).unwrap()])
+                        .collect(),
+                }
+            })
+            .collect();
+        let reads: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
+        for paired in [false, true] {
+            let mut align =
+                |threads| align_sequences(&index, &mut opts, &reads, paired, threads).unwrap();
+            let one = align(1);
+            for (start, lines) in starts.iter().zip(&one) {
+                let found: Vec<i32> = lines.iter().map(|line| line.alignment_start).collect();
+                assert_eq!(found, [*start as i32 + 1]);
+                assert_eq!(lines[0].flags & 0x2 != 0, paired);
+            }
+            assert!(one == align(3));
+        }
+        assert!(align_sequences(&index, &mut opts, &reads[1..], true, 1).is_err());
     }
 }

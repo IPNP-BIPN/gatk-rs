@@ -112,13 +112,46 @@ fn attribute_int_list(vc: &VariantContext, key: &str) -> Result<Vec<i64>, Engine
 /// `RMSMappingQuality.finalizeRawMQ(vc)`.
 pub fn finalize_raw_mq(vc: &VariantContext) -> Result<VariantContext, EngineError> {
     let Some(raw) = attribute(vc, "RAW_MQandDP").map(value_to_string) else {
-        if attribute(vc, "MQ_DP").is_some() {
-            return Err(EngineError::Limitation(
-                "the deprecated MQ_DP and RAW_MQ keys are not ported for GnarlyGenotyper."
+        let Some(depth) = attribute(vc, "MQ_DP").map(value_to_string) else {
+            return Ok(vc.clone());
+        };
+        // `getAttributeAsInt(MQ_DP, ..)`, then `parseDeprecatedRawDataString(RAW_MQ)`: the first
+        // comma-separated value.
+        // shortcut: Rust's parse is stricter than Double.parseDouble (no "1d", no hex), upgrade
+        // if a GVCF writes RAW_MQ that way.
+        // shortcut: MQ_DP=. (Java's default, getNumOfReads) and MQ_DP=0 (an Infinity MQ) are not
+        // measured against GATK; upgrade when a GVCF carries either.
+        let num_of_reads: i32 = depth.parse().map_err(|_| number_format(&depth))?;
+        let deprecated = attribute(vc, "RAW_MQ")
+            .map(value_to_string)
+            .ok_or_else(|| EngineError::Runtime {
+                class: "java.lang.NullPointerException".to_string(),
+                message: "Cannot invoke \"String.split(String)\" because \"rawDataString\" is null"
                     .to_string(),
-            ));
-        }
-        return Ok(vc.clone());
+            })?;
+        let square_sum: f64 = deprecated
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .map_err(|_| EngineError::Runtime {
+                class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
+                    .to_string(),
+                message: format!("Bad input: malformed RAW_MQ annotation: {deprecated}"),
+            })?;
+        let mut out = vc.clone();
+        remove(&mut out, "RAW_MQ");
+        remove(&mut out, "RAW_MQandDP");
+        put(
+            &mut out,
+            "MQ",
+            Value::Str(gatk_annotation::mapping_quality::rms_from_deprecated(
+                square_sum,
+                num_of_reads,
+            )),
+        );
+        return Ok(out);
     };
     let (square_sum, depth) = gatk_annotation::mapping_quality::parse_raw_data_string(&raw)
         .map_err(|error| EngineError::Runtime {
@@ -281,7 +314,7 @@ impl GnarlyEngine {
                 continue;
             }
             let finalized =
-                crate::genotype_gvcfs::finalize_raw_data(entry, &with_mq, variant, random)?;
+                crate::genotype_gvcfs::finalize_raw_data(entry, &with_mq, variant, random, false)?;
             for (key, value) in finalized {
                 match modified.iter_mut().find(|(name, _)| *name == key) {
                     Some((_, slot)) => *slot = value,
@@ -622,4 +655,56 @@ fn second_smallest_minus_smallest(values: &[i32], default: i32) -> i32 {
         }
     }
     second.wrapping_sub(smallest)
+}
+
+#[cfg(test)]
+mod deprecated_mq_dp_tests {
+    use super::*;
+
+    fn finalized(info: &str) -> Result<VariantContext, EngineError> {
+        let vcf = format!(
+            "##fileformat=VCFv4.2\n##contig=<ID=20,length=1000>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n20\t10\t.\tA\tC\t.\t.\t{info}\n"
+        );
+        let vc = htsjdk_vcf::reader::read_vcf(&vcf)
+            .expect("the VCF")
+            .records
+            .remove(0);
+        finalize_raw_mq(&vc)
+    }
+
+    #[test]
+    fn sqrt_of_raw_mq_over_mq_dp_keeping_mq_dp() {
+        // sqrt(3600.5 / 10) = 18.97498..., unrounded here (GenotypeGVCFs rounds RAW_MQ first); only RAW_MQ goes.
+        let out = finalized("RAW_MQ=3600.50;MQ_DP=10").expect("finalized");
+        assert_eq!(
+            attribute(&out, "MQ").map(value_to_string).as_deref(),
+            Some("18.97")
+        );
+        assert!(attribute(&out, "RAW_MQ").is_none());
+        assert!(attribute(&out, "MQ_DP").is_some());
+    }
+
+    #[test]
+    fn a_malformed_raw_mq_is_bad_input() {
+        let Err(EngineError::Runtime { class, message }) = finalized("RAW_MQ=x;MQ_DP=10") else {
+            panic!("a refusal")
+        };
+        assert!(class.ends_with("UserException$BadInput"));
+        assert_eq!(message, "Bad input: malformed RAW_MQ annotation: x");
+    }
+
+    #[test]
+    fn a_multi_valued_raw_mq_is_refused_as_java_refuses_it() {
+        // The codec makes `3600.50,7` a List, `getAttributeAsString` renders it `[3600.50, 7]`,
+        // and `split(",")[0]` is `[3600.50`: GATK's "first value only" never parses.
+        let Err(EngineError::Runtime { message, .. }) = finalized("RAW_MQ=3600.50,7;MQ_DP=10")
+        else {
+            panic!("a refusal")
+        };
+        assert_eq!(
+            message,
+            "Bad input: malformed RAW_MQ annotation: [3600.50, 7]"
+        );
+    }
 }

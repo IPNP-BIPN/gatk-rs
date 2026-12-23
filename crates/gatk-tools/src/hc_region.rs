@@ -1222,7 +1222,7 @@ fn finish_region(
                 reference,
                 likelihoods,
                 genotyping_region.span(),
-                &|read| tags.supported_for(read).map(str::to_string),
+                &|sample, index| tags.supported_for(sample, index).map(str::to_string),
             )
             .map_err(calling)?;
     }

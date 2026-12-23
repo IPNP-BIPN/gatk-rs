@@ -36,6 +36,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 
+use gatk_engine::read::mate_is_unmapped;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 
 use crate::sam_output::{header_for_sam_writer, Options};
@@ -54,8 +55,6 @@ pub const OA_SEPARATOR: char = ',';
 const READ_PAIRED: u16 = 0x1;
 /// `SAMFlag.READ_UNMAPPED`.
 const READ_UNMAPPED: u16 = 0x4;
-/// `SAMFlag.MATE_UNMAPPED`.
-const MATE_UNMAPPED: u16 = 0x8;
 /// `SAMFlag.READ_REVERSE_STRAND`.
 const READ_REVERSE_STRAND: u16 = 0x10;
 
@@ -111,14 +110,14 @@ fn sequence_name(header: &SamHeader, index: i32) -> String {
         .unwrap_or_default()
 }
 
-/// `addMateContigTag`: the mate's contig, or `*` when the mate is unmapped.
+/// `addMateContigTag`: the mate's contig, or `*` when the mate is unmapped or has no contig or start.
 ///
 /// Refuses an unpaired read, because `mateIsUnmapped` is only defined for a paired one.
 pub fn mate_contig_value(read: &BamRecord, header: &SamHeader) -> Result<String, UnpairedRead> {
     if read.flags & READ_PAIRED == 0 {
         return Err(UnpairedRead);
     }
-    if read.flags & MATE_UNMAPPED != 0 {
+    if mate_is_unmapped(read) {
         return Ok("*".to_string());
     }
     Ok(sequence_name(header, read.mate_reference_index))

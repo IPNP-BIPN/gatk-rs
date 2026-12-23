@@ -90,8 +90,36 @@ pub trait ConcordanceRecord {
     fn is_filtered(&self) -> bool;
 }
 
+impl ConcordanceRecord for htsjdk_vcf::variant::VariantContext {
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+    fn start(&self) -> i32 {
+        self.start as i32
+    }
+    fn is_filtered(&self) -> bool {
+        self.is_filtered()
+    }
+}
+
+/// A record and its place in its file, which is what [`concordance`] walks.
+impl<T: ConcordanceRecord> ConcordanceRecord for (usize, &T) {
+    fn contig(&self) -> &str {
+        self.1.contig()
+    }
+    fn start(&self) -> i32 {
+        self.1.start()
+    }
+    fn is_filtered(&self) -> bool {
+        self.1.is_filtered()
+    }
+}
+
 /// `VariantContextComparator`: the contig's index in the dictionary, then the start.
 fn compare<T: ConcordanceRecord>(left: &T, right: &T, dictionary: &[String]) -> std::cmp::Ordering {
+    if left.contig() == right.contig() {
+        return left.start().cmp(&right.start());
+    }
     let index = |record: &T| {
         dictionary
             .iter()
@@ -115,78 +143,84 @@ pub fn concordance<T: ConcordanceRecord>(
     dictionary: &[String],
     concordant: impl Fn(&T, &T) -> bool,
 ) -> Vec<TruthVersusEval> {
+    let numbered = |records| <[T]>::iter(records).enumerate().map(Ok);
     let mut steps = Vec::new();
-    let mut t = 0usize;
-    let mut e = 0usize;
-
-    while t < truth.len() || e < eval.len() {
-        if t >= truth.len() {
-            // Eval alone: filtered or not decides the label.
-            steps.push(eval_only(e, eval[e].is_filtered()));
-            e += 1;
-            continue;
-        }
-        if e >= eval.len() {
-            steps.push(truth_only(t));
-            t += 1;
-            continue;
-        }
-
-        match compare(&truth[t], &eval[e], dictionary) {
-            std::cmp::Ordering::Greater => {
-                steps.push(eval_only(e, eval[e].is_filtered()));
-                e += 1;
-            }
-            std::cmp::Ordering::Less => {
-                steps.push(truth_only(t));
-                t += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                if eval[e].is_filtered() {
-                    // Both consumed, and the agreement is never tested.
-                    steps.push(TruthVersusEval {
-                        truth: Some(t),
-                        eval: Some(e),
-                        state: ConcordanceState::FilteredFalseNegative,
-                    });
-                    t += 1;
-                    e += 1;
-                } else if concordant(&truth[t], &eval[e]) {
-                    steps.push(TruthVersusEval {
-                        truth: Some(t),
-                        eval: Some(e),
-                        state: ConcordanceState::TruePositive,
-                    });
-                    t += 1;
-                    e += 1;
-                } else {
-                    // The choice the reference's own comment calls arbitrary: truth alone.
-                    steps.push(truth_only(t));
-                    t += 1;
-                }
-            }
-        }
-    }
+    let Ok(()) = concordance_stream(
+        numbered(truth),
+        numbered(eval),
+        dictionary,
+        |truth, eval| concordant(truth.1, eval.1),
+        |truth, eval, state| {
+            steps.push(TruthVersusEval {
+                truth: truth.map(|(index, _)| index),
+                eval: eval.map(|(index, _)| index),
+                state,
+            });
+            Ok::<(), std::convert::Infallible>(())
+        },
+    );
     steps
 }
 
-fn eval_only(index: usize, filtered: bool) -> TruthVersusEval {
-    TruthVersusEval {
-        truth: None,
-        eval: Some(index),
-        state: if filtered {
+/// [`concordance`] over records read as the walk needs them: each side holds the one record it is
+/// at, and `step` is given the records of a step, truth then eval, with its state. The walk ends at
+/// the first error, a record's or `step`'s.
+pub fn concordance_stream<T: ConcordanceRecord, E>(
+    mut truth: impl Iterator<Item = Result<T, E>>,
+    mut eval: impl Iterator<Item = Result<T, E>>,
+    dictionary: &[String],
+    concordant: impl Fn(&T, &T) -> bool,
+    mut step: impl FnMut(Option<T>, Option<T>, ConcordanceState) -> Result<(), E>,
+) -> Result<(), E> {
+    // Eval alone: filtered or not decides the label.
+    let alone = |record: &T| {
+        if record.is_filtered() {
             ConcordanceState::FilteredTrueNegative
         } else {
             ConcordanceState::FalsePositive
-        },
-    }
-}
-
-fn truth_only(index: usize) -> TruthVersusEval {
-    TruthVersusEval {
-        truth: Some(index),
-        eval: None,
-        state: ConcordanceState::FalseNegative,
+        }
+    };
+    let mut at_truth = truth.next().transpose()?;
+    let mut at_eval = eval.next().transpose()?;
+    loop {
+        let state = match (&at_truth, &at_eval) {
+            (None, None) => return Ok(()),
+            (None, Some(eval)) => alone(eval),
+            (Some(_), None) => ConcordanceState::FalseNegative,
+            (Some(truth), Some(eval)) => match compare(truth, eval, dictionary) {
+                std::cmp::Ordering::Greater => alone(eval),
+                std::cmp::Ordering::Less => ConcordanceState::FalseNegative,
+                // Both consumed, and the agreement is never tested.
+                std::cmp::Ordering::Equal if eval.is_filtered() => {
+                    ConcordanceState::FilteredFalseNegative
+                }
+                std::cmp::Ordering::Equal if concordant(truth, eval) => {
+                    ConcordanceState::TruePositive
+                }
+                // The choice the reference's own comment calls arbitrary: truth alone.
+                std::cmp::Ordering::Equal => ConcordanceState::FalseNegative,
+            },
+        };
+        let (takes_truth, takes_eval) = match state {
+            ConcordanceState::TruePositive | ConcordanceState::FilteredFalseNegative => {
+                (true, true)
+            }
+            ConcordanceState::FalseNegative => (true, false),
+            ConcordanceState::FalsePositive | ConcordanceState::FilteredTrueNegative => {
+                (false, true)
+            }
+        };
+        let taken_truth = if takes_truth {
+            std::mem::replace(&mut at_truth, truth.next().transpose()?)
+        } else {
+            None
+        };
+        let taken_eval = if takes_eval {
+            std::mem::replace(&mut at_eval, eval.next().transpose()?)
+        } else {
+            None
+        };
+        step(taken_truth, taken_eval, state)?;
     }
 }
 

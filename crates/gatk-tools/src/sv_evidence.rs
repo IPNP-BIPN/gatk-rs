@@ -29,6 +29,7 @@ use gatk_engine::read_utils;
 use htsjdk_bam::cigar::{CigarElement, Op};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
+use std::borrow::Borrow;
 
 /// `FindBreakpointEvidenceSpark.DEPTH_WINDOW_SIZE`.
 const DEPTH_WINDOW_SIZE: i32 = 100000;
@@ -866,18 +867,6 @@ fn is_different_by_ks(fractions: &[f32], n_counts: i64, sample: &[i64], m_counts
     false
 }
 
-/// `findGenomewideHighCoverageIntervalsToIgnore`, over one partition.
-pub fn high_coverage_intervals(
-    records: &[BamRecord],
-    metadata: &ReadMetadata,
-    contig_lengths: &[i32],
-    arguments: &EvidenceArguments,
-) -> Vec<SvInterval> {
-    let mut finder = CoverageFinder::new(metadata, contig_lengths, arguments);
-    finder.add_partition(records);
-    finder.finish()
-}
-
 /// `findGenomewideHighCoverageIntervalsToIgnore`, whose `reduceByKey` sums the arrays of a window
 /// over the partitions that reached it, and whose driver sorts what comes back, so that nothing here
 /// shows the order of the shuffle.
@@ -917,10 +906,11 @@ impl<'a> CoverageFinder<'a> {
     }
 
     /// `IntervalCoverageFinder`, whose walk over the windows begins again with each partition.
-    pub fn add_partition(&mut self, records: &[BamRecord]) {
+    pub fn add_partition(&mut self, records: impl IntoIterator<Item = impl Borrow<BamRecord>>) {
         let (windows, coverage) = (&self.windows, &mut self.coverage);
         let mut index = 0;
         for record in records {
+            let record = record.borrow();
             if !is_mapped(record) || self.metadata.ignore_cross_contig(record.reference_index) {
                 continue;
             }
@@ -1060,7 +1050,7 @@ pub fn high_coverage_bed(intervals: &[SvInterval], metadata: &ReadMetadata) -> S
 
 /// `ReadClassifier` over one partition and its sentinel, each piece of evidence through `stringRep`.
 pub fn classify(
-    records: &[BamRecord],
+    records: impl IntoIterator<Item = impl Borrow<BamRecord>>,
     metadata: &ReadMetadata,
     ignored: &[SvInterval],
     arguments: &MetadataArguments,
@@ -1102,7 +1092,7 @@ pub(crate) fn contained_in_region_to_ignore(interval: &SvInterval, ignored: &[Sv
 
 /// `ReadClassifier` over one partition and its sentinel.
 pub fn evidence(
-    records: &[BamRecord],
+    records: impl IntoIterator<Item = impl Borrow<BamRecord>>,
     metadata: &ReadMetadata,
     ignored: &[SvInterval],
     arguments: &MetadataArguments,
@@ -1111,6 +1101,7 @@ pub fn evidence(
     let mut lines = Vec::new();
     let min_mapq = i32::from(arguments.min_evidence_mapq);
     for record in records {
+        let record = record.borrow();
         if !is_mapped(record) || metadata.ignore_cross_contig(record.reference_index) {
             continue;
         }

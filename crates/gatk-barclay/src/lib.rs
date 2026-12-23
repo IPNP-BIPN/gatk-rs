@@ -1245,6 +1245,8 @@ pub struct PluginResolution {
 /// `CommandLineArgumentParser` over a set of definitions.
 pub struct Parser {
     definitions: Vec<Definition>,
+    /// The definitions as the command line left them, kept from the first value a mode sets.
+    as_parsed: Option<Vec<Definition>>,
     /// The descriptor's own `validateAndResolvePlugins`, if the caller has one.
     plugin_resolution: Option<PluginResolution>,
     /// The plugins the tool handed the descriptor as defaults, which count as selected.
@@ -1288,6 +1290,7 @@ impl Parser {
             positional: None,
             positional_values: Vec::new(),
             arguments_files_loaded_already: Vec::new(),
+            as_parsed: None,
         }
     }
 
@@ -1342,6 +1345,12 @@ impl Parser {
         &self.definitions
     }
 
+    /// What `getCommandLine()` was rendered from: `instanceMain` asks for it once the arguments
+    /// are parsed, before `customCommandLineValidation` lets a mode set any of its own.
+    pub fn definitions_as_parsed(&self) -> &[Definition] {
+        self.as_parsed.as_deref().unwrap_or(&self.definitions)
+    }
+
     /// `ModeArgumentUtils.setArgValues(parser, argValues, modeName)`: each argument a mode names
     /// takes the mode's value, unless the command line already set it. The arguments it did set
     /// are only logged by the reference, so they are not returned.
@@ -1349,6 +1358,8 @@ impl Parser {
     /// An alias the parser does not know is the reference's `IllegalArgumentException`, which is
     /// a programming error in the mode's table rather than a user's.
     pub fn set_mode_values(&mut self, pairs: &[(&str, &str)]) -> Result<(), Error> {
+        self.as_parsed
+            .get_or_insert_with(|| self.definitions.clone());
         for (alias, value) in pairs {
             let index = self.index_of_alias(alias).ok_or_else(|| Error {
                 class: "java.lang.IllegalArgumentException",
@@ -1370,6 +1381,8 @@ impl Parser {
     /// with a resolved plugin's field: the value replaces whatever the command line gave, and the
     /// argument counts as set.
     pub fn override_value(&mut self, alias: &str, value: &str) -> Result<(), Error> {
+        self.as_parsed
+            .get_or_insert_with(|| self.definitions.clone());
         let index = self.index_of_alias(alias).ok_or_else(|| Error {
             class: "java.lang.IllegalArgumentException",
             message: format!("alias not found: {alias}"),

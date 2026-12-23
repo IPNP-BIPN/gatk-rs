@@ -13,6 +13,7 @@ so a source that changed under its URL is caught before anything is timed on it.
 
 import hashlib
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -29,15 +30,20 @@ def sha256(path):
 
 
 def derive(entry, spec, data):
-    command = entry["derive"].format(**{k: v["url"] for k, v in spec["sources"].items()})
-    print(f"deriving {entry['name']}: {command}", flush=True)
-    result = subprocess.run(
-        [
-            "docker", "run", "--rm", "--platform", "linux/amd64",
-            "-v", f"{data.resolve()}:/data", "-w", "/data",
-            spec["images"][entry["image"]], "sh", "-c", f"set -e; {command}",
-        ],
-    )
+    urls = {k: v["url"] for k, v in spec["sources"].items()}
+    docker = ["docker", "run", "--rm", "-i", "--platform", "linux/amd64", "-v", f"{data.resolve()}:/data", "-w", "/data"]
+    if entry["image"] == "host":
+        # A pipeline of the pinned images' tools and scale_special.py, which has no image of its own:
+        # it writes text, so the bytes do not depend on the host's Python.
+        tools = {tool: shlex.join([*docker, image, tool]) for tool, image in spec["images"].items()}
+        special = shlex.join([sys.executable, str(Path(__file__).resolve().parent / "scale_special.py")])
+        command = entry["derive"].format(**urls, **tools, special=special)
+        run = ["bash", "-c", f"set -eo pipefail; {command}"]
+    else:
+        command = entry["derive"].format(**urls)
+        run = [*docker, spec["images"][entry["image"]], "sh", "-c", f"set -e; {command}"]
+    print(f"deriving {entry['name']}: {entry['derive']}", flush=True)
+    result = subprocess.run(run, cwd=data)
     if result.returncode != 0:
         (data / entry["name"]).unlink(missing_ok=True)
         raise SystemExit(f"could not derive {entry['name']}")

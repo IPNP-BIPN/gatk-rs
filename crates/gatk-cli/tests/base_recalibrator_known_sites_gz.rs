@@ -209,4 +209,17 @@ fn a_bgzipped_known_sites_file_gives_the_plain_files_table() {
         message.contains("An index is required but was not found for file"),
         "{message}"
     );
+
+    // A line of a BED that `BEDCodec` refuses ends the run and is not one site less.
+    let bed = dir.join("sites.bed").to_string_lossy().to_string();
+    std::fs::write(&bed, "chr1\t40\t41\nchr1\t80\t81\n").expect("the BED");
+    let index = ["IndexFeatureFile", "-I", &bed].map(str::to_string);
+    assert_eq!(gatk_cli::run(&index).status, 0);
+    let (status, from_bed) = recalibrate(&dir, "bed", &bed);
+    assert_eq!(status, 0, "{from_bed}");
+    std::fs::write(&bed, "chr1\t40\t41\nchr1\t8x\t81\n").expect("the spoilt BED");
+    let (status, message) = recalibrate(&dir, "spoilt", &bed);
+    assert_eq!(status, 3, "{message}");
+    let refusal = "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing";
+    assert!(message.contains(refusal), "{message}");
 }

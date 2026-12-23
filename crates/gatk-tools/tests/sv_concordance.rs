@@ -25,7 +25,9 @@ use gatk_tools::sv_concordance::{
     Annotation, Engine, Genotype, Record,
 };
 use gatk_tools::sv_stratify::SvType;
+use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::variant::format_vcf_double;
+use std::slice::from_ref;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -52,6 +54,14 @@ fn refusal(text: &str, label: &str) -> (String, String) {
         .unwrap_or_else(|| panic!("the golden carries error/{label}"));
     let (class, message) = line.split_once(':').expect("a class and a message");
     (class.to_string(), unescape(message))
+}
+
+fn alleles(reference: &str, alternates: &str) -> Vec<Allele> {
+    let alternates = alternates.split(',').filter(|text| *text != ".");
+    std::iter::once((reference, true))
+        .chain(alternates.map(|text| (text, false)))
+        .map(|(text, is_reference)| Allele::from_str(text, is_reference).expect("an allele"))
+        .collect()
 }
 
 /// One input VCF, read as the records the tool builds from it.
@@ -88,15 +98,18 @@ fn records(text: &str, which: &str) -> Vec<Record> {
             .enumerate()
             .map(|(index, sample)| {
                 let parts: Vec<&str> = columns[9 + index].split(':').collect();
+                let copy_number = copy_number_index
+                    .and_then(|at| parts.get(at))
+                    .and_then(|value| value.parse::<i32>().ok());
                 Genotype {
                     sample: sample.clone(),
                     alleles: parts[genotype_index]
                         .split(['/', '|'])
                         .map(|allele| allele.parse::<i32>().ok())
                         .collect(),
-                    copy_number: copy_number_index
-                        .and_then(|at| parts.get(at))
-                        .and_then(|value| value.parse::<i32>().ok()),
+                    copy_number,
+                    copy_state: copy_number.unwrap_or(-1),
+                    expected_copy_number: -1,
                 }
             })
             .collect();
@@ -149,6 +162,7 @@ fn records(text: &str, which: &str) -> Vec<Record> {
                 cpx_subtype: None,
                 cpx_intervals: Vec::new(),
             },
+            alleles: alleles(columns[3], columns[4]),
             genotypes,
             allele_counts,
         });
@@ -437,12 +451,12 @@ fn the_cnv_override_is_asymmetric() {
     // The eval CNV against a truth DEL is refused.
     assert_eq!(eval_cnv.call.sv_type, SvType::Cnv);
     assert_eq!(truth_del.call.sv_type, SvType::Del);
-    assert!(!are_clusterable(&linkage, &eval_cnv.call, &truth_del.call).result);
+    assert!(!are_clusterable(&linkage, &eval_cnv, &truth_del).result);
 
     // The eval DEL against a truth CNV is not.
     assert_eq!(eval_del.call.sv_type, SvType::Del);
     assert_eq!(truth_cnv.call.sv_type, SvType::Cnv);
-    assert!(are_clusterable(&linkage, &eval_del.call, &truth_cnv.call).result);
+    assert!(are_clusterable(&linkage, &eval_del, &truth_cnv).result);
 
     // And the base linkage would have allowed BOTH, so the override is what makes the difference
     // in one direction and nothing in the other.
@@ -564,6 +578,8 @@ fn a_truth_records_allele_counts_are_copied_or_recounted() {
             sample: "s2".to_string(),
             alleles: vec![None, None],
             copy_number: Some(2),
+            copy_state: 2,
+            expected_copy_number: 2,
         }],
     );
     assert_eq!(none_called.number, 0);
@@ -740,6 +756,7 @@ fn records_that_finish_together_keep_the_maps_order() {
             cpx_subtype: None,
             cpx_intervals: Vec::new(),
         },
+        alleles: alleles("N", "<DEL>"),
         genotypes: Vec::new(),
         allele_counts: None,
     };
@@ -762,4 +779,87 @@ fn records_that_finish_together_keep_the_maps_order() {
         .collect();
     let expected: Vec<u64> = (32..38).chain(20..32).collect();
     assert_eq!(ids, expected);
+}
+
+/// `SVConcordanceIntegrationTest.testRefPanel`: an `<INS>` matched to an `<INS:ME:ALU>` counts none
+/// of the truth's alternates, because the counter looks for the eval record's own allele.
+#[test]
+fn a_truth_alternate_of_another_name_is_not_counted() {
+    let record = |alternate: &str| Record {
+        call: call(SvType::Ins, &["s1"]),
+        alleles: alleles("N", alternate),
+        genotypes: vec![genotype("s1", 2, 2)],
+        allele_counts: None,
+    };
+    let eval = record("<INS>");
+    for (truth, count) in [("<INS>", 1), ("<INS:ME:ALU>", 0)] {
+        let matched = Some((record(truth), LinkageResult::default()));
+        let annotation = annotate(&eval, matched.as_ref().map(|(r, l)| (r, *l)), &[]);
+        let counted = annotation.truth_allele_counts.expect("truth counts");
+        assert_eq!((counted.count, counted.number), (vec![count], 2), "{truth}");
+    }
+}
+
+/// `testRefPanelWithSampleOverlap`: `--pesr-sample-overlap` asks for shared carriers, or for equal
+/// copy states of two CNVs, a sample one side lacks being at the copy number the other expects.
+#[test]
+fn the_sample_overlap_is_asked_of_carriers_or_of_copy_states() {
+    let mut linkage = Linkage::default();
+    linkage.pesr.sample_overlap = 0.5;
+    let linked = |sv_type: SvType, a: &[Genotype], b: &[Genotype]| {
+        let record = |genotypes: &[Genotype]| {
+            let carriers: Vec<&str> = genotypes
+                .iter()
+                .filter(|genotype| genotype.copy_state != genotype.expected_copy_number)
+                .map(|genotype| genotype.sample.as_str())
+                .collect();
+            Record {
+                call: call(sv_type, &carriers),
+                alleles: alleles("N", "<DEL>"),
+                genotypes: genotypes.to_vec(),
+                allele_counts: None,
+            }
+        };
+        are_clusterable(&linkage, &record(a), &record(b)).result
+    };
+    let (s1, s2) = (genotype("s1", 1, 2), genotype("s2", 1, 2));
+    assert!(linked(SvType::Del, from_ref(&s1), from_ref(&s1)));
+    assert!(!linked(SvType::Del, from_ref(&s1), from_ref(&s2)));
+    // Each lacks the other's sample, whose copy state is not the expected one.
+    assert!(!linked(SvType::Cnv, from_ref(&s1), from_ref(&s2)));
+    assert!(linked(
+        SvType::Cnv,
+        from_ref(&s1),
+        &[s1.clone(), genotype("s3", 2, 2)]
+    ));
+    assert!(!linked(SvType::Cnv, &[s1], &[genotype("s1", 3, 2)]));
+}
+
+fn genotype(sample: &str, copy_state: i32, expected_copy_number: i32) -> Genotype {
+    Genotype {
+        sample: sample.to_string(),
+        alleles: vec![Some(0), Some(1)],
+        copy_number: Some(copy_state),
+        copy_state,
+        expected_copy_number,
+    }
+}
+
+/// A record of 101 bases called by a split-read caller.
+fn call(sv_type: SvType, carriers: &[&str]) -> CallRecord {
+    CallRecord {
+        id: "id".to_string(),
+        sv_type,
+        contig_a: "chr1".to_string(),
+        position_a: 1000,
+        contig_b: "chr1".to_string(),
+        position_b: 1100,
+        strand_a: None,
+        strand_b: None,
+        length: Some(101),
+        algorithms: vec!["manta".to_string()],
+        carriers: carriers.iter().map(|sample| sample.to_string()).collect(),
+        cpx_subtype: None,
+        cpx_intervals: Vec::new(),
+    }
 }

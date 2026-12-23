@@ -30,38 +30,32 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     Ok(0)
 }
 
-/// [`convert`] a record at a time, written beside `output` and renamed onto it at the end.
+/// [`convert`] a record at a time, into a scratch file put in place at the end.
 ///
-/// `None` when anything is refused or fails: the scratch file is removed and nothing is written,
-/// so the whole-text path refuses in its own words. The text is the one [`vcf_text`] reads
-/// ([`vcf_lines`]).
+/// `None` when anything is refused or fails: nothing is written, so the whole-text path refuses in
+/// its own words. The text is the one [`vcf_text`] reads ([`vcf_lines`]).
 fn streamed(input: &str, output: &str, include_filtered: bool, method: IdMethod) -> Option<()> {
     let mut lines = vcf_lines(input)?;
     let (header, header_lines) = lines.read_header().ok()?;
     let vcf = htsjdk_vcf::reader::read_vcf(&header).ok()?;
     let sequences = dictionary(&vcf.header)?;
 
-    let partial = format!("{output}.partial");
-    let written = (|| {
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&partial).ok()?);
-        out.write_all(list_header(&sequences).as_bytes()).ok()?;
-        let (mut count, mut merger) = (0, Merger::new(method.concatenates()));
-        for record in Records::new(Body::Stream(lines), &vcf, header_lines) {
-            let record = record.ok()?;
-            if let Some(interval) = to_interval(&record, include_filtered, &mut count) {
-                if let Some(merged) = merger.push(interval) {
-                    write_interval(&mut out, &merged).ok()?;
-                }
+    let output = std::path::Path::new(output);
+    let (scratch, file) = gatk_tools::output_file::Scratch::create(output).ok()?;
+    let mut out = std::io::BufWriter::new(file);
+    out.write_all(list_header(&sequences).as_bytes()).ok()?;
+    let (mut count, mut merger) = (0, Merger::new(method.concatenates()));
+    for record in Records::new(Body::Stream(lines), &vcf, header_lines).deferring(&vcf) {
+        let record = record.ok()?;
+        if let Some(interval) = to_interval(&record, include_filtered, &mut count) {
+            if let Some(merged) = merger.push(interval) {
+                write_interval(&mut out, &merged).ok()?;
             }
         }
-        if let Some(merged) = merger.finish() {
-            write_interval(&mut out, &merged).ok()?;
-        }
-        out.into_inner().ok()?;
-        std::fs::rename(&partial, output).ok()
-    })();
-    if written.is_none() {
-        let _ = std::fs::remove_file(&partial);
     }
-    written
+    if let Some(merged) = merger.finish() {
+        write_interval(&mut out, &merged).ok()?;
+    }
+    out.into_inner().ok()?;
+    scratch.put_in_place(output).ok()
 }
