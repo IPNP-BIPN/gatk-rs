@@ -29,11 +29,13 @@ use gatk_barclay::{Parser, Value};
 use gatk_engine::bgzf::WriterExt as _;
 use gatk_engine::interval::MergingRule;
 use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
+use gatk_engine::read_validation::{decode_header, report};
 use gatk_engine::reads::ReadsDataSource;
 use gatk_tools::hc_genotyping::OverlapInput;
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
 use gatk_tools::output_file::{self, variant_format, Scratch, VariantFormat};
+use gatk_tools::print_file_diagnostics::{read_block, read_cram_version, DiagnosticsError};
 use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -1089,22 +1091,46 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let dictionary = dictionary_path(&path)?;
     let text = std::fs::read_to_string(&dictionary)
         .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&path, false)))?;
-    Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
+    decoded_header(&text).map(Some)
 }
 
-/// `--sequence-dictionary`: the MASTER dictionary, read off a `.dict` file.
+/// `SAMTextHeaderCodec.decode` of a dictionary or of another tool's text, which is SILENT.
+fn decoded_header(text: &str) -> Result<SamHeader, Thrown> {
+    Ok(decode_header(text).map_err(reads_traversal_error)?.0)
+}
+
+/// `--sequence-dictionary`: the MASTER dictionary, which `ReferenceUtils.loadFastaDictionary` reads
+/// as SAM text whatever the file is.
 ///
-/// A `.dict` is a SAM header with `@SQ` lines and no records, so it parses as one. `None` where
-/// the argument was not given, which is what `masterSequenceDictionary == null` means.
+/// `None` where the argument was not given, which is what `masterSequenceDictionary == null` means.
 fn master_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let Some(path) = argument(parser, "sequence-dictionary") else {
         return Ok(None);
     };
-    // `SAMSequenceDictionaryExtractor` wraps the missing file in a bare `RuntimeException` with the
-    // path it was given for a message.
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| Thrown::non_user("java.lang.RuntimeException", path.clone()))?;
-    Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
+    let file = std::fs::File::open(&path).map_err(|_| no_input_stream(&path))?;
+    let file = std::io::BufReader::new(file);
+    let header = text_header(file, ValidationStringency::Silent).map_err(|error| {
+        Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            format!("java.io.IOException: {error}"),
+        )
+    })??;
+    if header.sequences.is_empty() {
+        return Err(Thrown::user(format!(
+            "Unknown file is malformed: Could not read sequence dictionary from given fasta file \
+             {path}"
+        )));
+    }
+    Ok(Some(header))
+}
+
+/// `GATKPath.getInputStream` for a file that cannot be opened.
+fn no_input_stream(path: &str) -> Thrown {
+    let uri = gatk_tools::gatk_path::file_uri(path);
+    Thrown::non_user(
+        "java.lang.RuntimeException",
+        format!("Could not create open input stream for {path} (as URI {uri})"),
+    )
 }
 
 pub(crate) use gatk_tools::gatk_path::absolute_path as java_absolute_path;
@@ -1323,9 +1349,9 @@ struct Transcoded {
     inflated_start: Vec<u8>,
 }
 
-/// `SamReaderFactory.open` for the two formats that are not BAM: `None` for a BAM, a block
-/// compressed file, a file that cannot be read, and text that does not start as SAM
-/// (whose refusal is `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK
+/// `SamReaderFactory.open` for the two formats that are not BAM: `None` for a BAM, an empty file, a
+/// file that cannot be read, and text, compressed or not, that does not start as SAM (whose refusal
+/// is `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK
 /// refuses it, and one that does not decode, or a line that does not parse, where the traversal
 /// reaches it.
 /// It is the `at`th of so many inputs, which is what gives a CRAM its `--read-index`; `None` for
@@ -1338,6 +1364,7 @@ fn transcode_reads(
     let Some(start) = gatk_engine::reads::file_start(path) else {
         return Ok(None);
     };
+    let stringency = reads_input::stringency(parser);
     let transcoded = |source: ReadsDataSource| {
         let (empty, _) = reads_input::write_scratch(source.header(), std::iter::empty(), false)?;
         let inflated_start = gatk_engine::reads::inflated_start(&empty.0)
@@ -1357,20 +1384,30 @@ fn transcode_reads(
             None => None,
         };
         let index = index.or_else(|| gatk_engine::reads::find_index(path));
-        let source =
-            reads_input::cram_source(path, Some(reference), index.as_deref(), at.is_none())?;
+        let source = reads_input::cram_source(
+            path,
+            Some(reference),
+            index.as_deref(),
+            stringency,
+            at.is_none(),
+        )?;
         return transcoded(source).map(Some);
     }
-    if start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-        || gatk_tools::read_walker_refusal::is_block_compressed(&start)
+    // Disq takes a compressed text for no format that it knows.
+    if !reads_input::is_sam_text(path)
+        || (at.is_none() && gatk_tools::read_walker_refusal::is_block_compressed(&start))
     {
         return Ok(None);
     }
     // The text branch of `SamReaderFactory.open` refuses a named index before it reads the header.
     if let Some((at, inputs)) = at {
-        read_index_at(parser, inputs, at, false, false)?;
+        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&start);
+        read_index_at(parser, inputs, at, false, compressed)?;
     }
-    (reads_input::sam_source(path, reads_input::stringency(parser))?.map(transcoded)).transpose()
+    let disq = at.is_none();
+    let to_text = disq && argument(parser, "output").is_some_and(|output| output.ends_with(".sam"));
+    let text = reads_input::sam_source(path, stringency, disq, to_text)?;
+    text.map(transcoded).transpose()
 }
 
 fn read_walker_startup(parser: &Parser, tool: &str) -> Result<ReadWalkerStart, Thrown> {
@@ -1410,17 +1447,8 @@ fn open_walker_reads(
     // traversal reads it, as `SamReaderFactory.open` reads only the header.
     let bytes = gatk_engine::reads::file_start(path);
     // SAM text and CRAM are read as the BAM they transcode to, a BGZF stream whose inflated
-    // start is what the checks below see; a BAM or a block-compressed file goes on as before. An
-    // empty file is SAM text to htsjdk, whatever its extension: no header, no reads.
-    let transcoded = match &bytes {
-        Some(start)
-            if !start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-                && !gatk_tools::read_walker_refusal::is_block_compressed(start) =>
-        {
-            transcode_reads(parser, path, Some((at, count)))?
-        }
-        _ => None,
-    };
+    // start is what the checks below see; a BAM or an empty file goes on as before.
+    let transcoded = transcode_reads(parser, path, Some((at, count)))?;
     let compressed = transcoded.is_some()
         || bytes
             .as_deref()
@@ -1478,28 +1506,33 @@ fn open_walker_reads(
     } else {
         None
     };
+    let stringency = reads_input::stringency(parser);
     let source = if deferred_parse_refusal.is_some() {
         None
     } else if let Some(transcoded) = transcoded {
         Some(transcoded.source)
-    } else if let (Some(_), true, Some(_)) = (bytes, compressed, decompressed) {
-        // The answer is `open`'s or its fallback's: a header that does not parse is the
-        // fallback's refusal, and an index that does not parse is no index.
-        let mut source = ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?;
-        if let Some(index) = &index {
-            let _ = source.load_index(index);
-        }
-        Some(source)
     } else {
-        Some(match &index {
-            // An index that does not parse is not refused here: htsjdk opens it lazily, so the
-            // checks after this one run first and one of them is usually what refuses.
-            Some(index) => match ReadsDataSource::open(path, index) {
-                Ok(source) => source,
-                Err(_) => ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?,
-            },
-            None => ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?,
-        })
+        let source = if let (Some(_), true, Some(_)) = (bytes, compressed, decompressed) {
+            // The answer is `open`'s or its fallback's: a header that does not parse is the
+            // fallback's refusal, and an index that does not parse is no index.
+            ReadsDataSource::open_unindexed(path).map(|mut source| {
+                if let Some(index) = &index {
+                    let _ = source.load_index(index);
+                }
+                source
+            })
+        } else {
+            match &index {
+                // An index that does not parse is not refused here: htsjdk opens it lazily, so the
+                // checks after this one run first and one of them is usually what refuses.
+                Some(index) => ReadsDataSource::open(path, index)
+                    .or_else(|_| ReadsDataSource::open_unindexed(path)),
+                None => ReadsDataSource::open_unindexed(path),
+            }
+        };
+        let file = gatk_engine::reads::named_path(path);
+        let source = source.and_then(|source| source.validating(&file, stringency));
+        Some(source.map_err(reads_traversal_error)?)
     };
     Ok((source, index, deferred_parse_refusal))
 }
@@ -1647,6 +1680,10 @@ fn read_walker_startup_with(
         .clone()
         .or_else(|| reference.clone())
         .unwrap_or_else(|| header.clone());
+    if best.sequences.is_empty() && intervals_specified(parser) {
+        let refusal = gatk_tools::read_walker_refusal::Refusal::EmptyDictionary;
+        return Err(Thrown::non_user(refusal.exception(), refusal.message()));
+    }
     let (intervals, traverse_unmapped) = match interval_arguments(parser, &best)? {
         Some(parameters) => (
             transform(parameters.intervals, &best)?,
@@ -2343,14 +2380,7 @@ fn reads_dictionary(
     // `--read-index` is refused while the reads are OPENED, so it refuses here too: a walker that
     // only wants the dictionary still opens them.
     let _ = read_index(parser, inputs, is_binary || is_cram, compressed)?;
-    if is_cram || (!is_binary && !compressed) {
-        return Ok(reads_input::non_bam_header(parser, file)?.sequences);
-    }
-    if !is_binary {
-        return Ok(Vec::new());
-    }
-    let source = ReadsDataSource::open_unindexed(file).map_err(reads_traversal_error)?;
-    Ok(source.header().sequences.clone())
+    Ok(reads_input::reads_header(parser, file)?.sequences)
 }
 
 /// Where `span`, a reference `traverse` returned into `spans`, sits in it: its address, in
@@ -2552,7 +2582,9 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
     if flag(parser, "create-bai") {
         // Only the `.bai` path reads the records, so only it cares how they are sorted.
         let reads = open_file(&input).map_err(cannot_read)?;
-        let bai = build(reads, reads_input::stringency(parser)).map_err(|error| match error {
+        let name = java_absolute_path(&input);
+        let bai = build(reads, &name, reads_input::stringency(parser));
+        let bai = bai.map_err(|error| match error {
             IndexError::NotCoordinateSorted => bad_input(
                 "Cannot create a .bai index for a file that isn't coordinate sorted.".to_string(),
             ),
@@ -4114,12 +4146,12 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     // `featureContext.getValues(mpileup)`, which is every feature OVERLAPPING the locus and of
     // which the tool takes the first. A samtools pileup feature is one base wide, so the overlap
     // is an equality.
-    let feature_at = |contig: &str, position: i32| {
-        truth
-            .iter()
-            .flatten()
-            .find(|feature| feature.contig == contig && feature.position == position)
-    };
+    let mut first = std::collections::HashMap::new();
+    for feature in truth.iter().flatten() {
+        let locus = (feature.contig.as_str(), feature.position);
+        first.entry(locus).or_insert(feature);
+    }
+    let feature_at = |contig: &str, position: i32| first.get(&(contig, position)).copied();
 
     // A locus at a time. Anything but a clean run, a refusal or an unknown contig included, is
     // answered again from the whole traversal below, which refuses where it always did.
@@ -4343,31 +4375,38 @@ fn write_beside(
     write_file(&dictionary_path(output)?, outputs.dictionary.as_bytes())
 }
 
+/// `FileExtensions.FASTA`, in the order its `HashSet` prints them.
+const FASTA_EXTENSIONS: &[&str] = &[
+    ".fa.gz",
+    ".fna.gz",
+    ".txt",
+    ".fasta.gz",
+    ".fa",
+    ".fas",
+    ".fasta",
+    ".fna",
+    ".txt.gz",
+    ".fas.gz",
+];
+
 /// `ReferenceSequenceFileFactory.getDefaultDictionaryForReferenceSequence`: the FASTA's extension
 /// replaced by `.dict`, and a name with no extension of that kind refused. A `.2bit` reference's
 /// dictionary sits beside it the same way (`X.20.21.2bit`, `X.20.21.dict`).
 fn dictionary_path(output: &str) -> Result<String, Thrown> {
-    [
-        ".fasta",
-        ".fa",
-        ".fna",
-        ".fasta.gz",
-        ".fa.gz",
-        ".fna.gz",
-        ".2bit",
-    ]
-    .iter()
-    .find_map(|extension| output.strip_suffix(extension))
-    .map(|stem| format!("{stem}.dict"))
-    .ok_or_else(|| {
-        Thrown::non_user(
-            "java.lang.IllegalArgumentException",
-            format!(
-                "File is not a supported reference file type: {}",
-                java_absolute_path(output)
-            ),
-        )
-    })
+    FASTA_EXTENSIONS
+        .iter()
+        .chain(&[".2bit"])
+        .find_map(|extension| output.strip_suffix(extension))
+        .map(|stem| format!("{stem}.dict"))
+        .ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                format!(
+                    "File is not a supported reference file type: {}",
+                    java_absolute_path(output)
+                ),
+            )
+        })
 }
 
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
@@ -11599,21 +11638,23 @@ fn panel_site(
 
 /// `SplitCRAM`, a `CommandLineProgram` that cuts a CRAM at container boundaries.
 ///
-/// Where the cuts fall is [`gatk_tools::split_cram::plan`]'s. What the runner adds is the bytes of
-/// each shard, which are htsjdk's writers rather than a copy of the input's first bytes:
+/// Where the cuts fall is [`gatk_tools::split_cram::Cuts`]'s. What the runner adds is the bytes of
+/// each shard, which are htsjdk's writers rather than a copy of the input's:
 ///
 ///   - the file definition, written back from the one read;
 ///   - the SAM header container, REBUILT: the header text is parsed and encoded again, the block is
 ///     GZIP at `Defaults.COMPRESSION_LEVEL`, which `GATKConfig` sets to two, and the container
 ///     header is `makeSAMFileHeaderContainer`'s, unmapped with one block and no landmark;
-///   - every data container as it was read, which `Container.write` reproduces for a file htsjdk
-///     wrote, its blocks keeping their compressed bytes;
-///   - and the version 3 EOF container.
+///   - every data container as `Container.write` writes one that was read
+///     ([`gatk_tools::split_cram::rewritten`]);
+///   - and the EOF container of the input's version.
 ///
-/// Nothing is printed: `doWork` returns null.
+/// One container is in memory at a time, and a damaged one leaves the shards before it. Nothing is
+/// printed: `doWork` returns null.
 pub fn split_cram(parser: &Parser) -> Outcome {
     use gatk_tools::split_cram as split;
     use htsjdk_cram::varint::{write_unsigned_itf8, write_unsigned_ltf8};
+    use std::io::Write;
 
     let input = argument(parser, "input").ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
@@ -11644,28 +11685,14 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         ))
     };
     let mut cram = CramFile::open(&input).ok_or_else(missing)?;
-    if cram.bytes(0, 4).ok_or_else(missing)? != b"CRAM" {
-        return Err(Thrown::non_user(
-            "java.lang.RuntimeException",
-            "Input does not have a valid CRAM header.",
-        ));
-    }
-    let walk = cram
-        .walk()
+    let (definition, sam_header, mut at) = cram
+        .grown(0, 0, cram_preamble)
         .ok_or_else(missing)?
-        .map_err(CramWalkError::thrown)?;
-    let major = walk.definition.major;
+        .unwrap_or_else(|error| Err(error.into()))
+        .map_err(cram_damage)?;
+    let major = definition.major;
 
-    // `CramIO.readSAMFileHeader`: a little-endian length, then that many bytes of text.
-    let text_length = walk
-        .sam_header
-        .get(..4)
-        .map(|bytes| i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(0) as usize)
-        .unwrap_or(0);
-    let text_end = (4 + text_length).min(walk.sam_header.len());
-    let text = String::from_utf8_lossy(walk.sam_header.get(4..text_end).unwrap_or(&[]));
-    let header = htsjdk_bam::reader::parse_header_text(&text);
-    let encoded = header.encode_replacing_version();
+    let encoded = cram_header(&sam_header)?.encode_replacing_version();
 
     // `samHeaderToByteArray`, then `createGZIPFileHeaderBlock` and the block's own `write`.
     let mut raw = (encoded.len() as i32).to_le_bytes().to_vec();
@@ -11694,43 +11721,51 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         let crc = htsjdk_cram::compression_header::crc32(&container);
         container.extend_from_slice(&crc.to_le_bytes());
     }
-    let mut preamble = walk.definition.write();
+    let mut preamble = definition.write();
     preamble.extend_from_slice(&container);
     preamble.extend_from_slice(&block);
 
-    // The data containers, as byte ranges, stopping at the EOF container the iterator does not
-    // return.
-    let containers: Vec<(std::ops::Range<usize>, i32)> = walk
-        .containers
-        .iter()
-        .filter(|one| !one.header.is_eof())
-        .map(|one| (one.range.clone(), one.header.record_count))
-        .collect();
-    let counts: Vec<i32> = containers.iter().map(|(_, count)| *count).collect();
-    let shards = split::plan(&counts, shard_records, max_output_count, &template)
-        .map_err(|error| Thrown::non_user("java.lang.IllegalArgumentException", error.message()))?;
-
-    // Each shard copied from the input a container at a time.
-    let mut next = 0usize;
-    for shard in &shards {
-        let failed = |error: std::io::Error| {
-            Thrown::non_user(PORT_FAILURE, format!("{}: {error}", shard.name))
+    let failed =
+        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{template}: {error}"));
+    let mut cuts = split::Cuts::new(shard_records, max_output_count);
+    let mut out: Option<std::io::BufWriter<std::fs::File>> = None;
+    loop {
+        let (container, blocks, end) = cram
+            .container(at, major)
+            .ok_or_else(missing)?
+            .map_err(cram_damage)?;
+        let place = if container.header.is_eof() {
+            split::Place::Nowhere
+        } else {
+            cuts.place(container.header.record_count)
         };
-        let mut out = std::io::BufWriter::with_capacity(
-            1 << 20,
-            std::fs::File::create(&shard.name).map_err(failed)?,
-        );
-        std::io::Write::write_all(&mut out, &preamble).map_err(failed)?;
-        for _ in &shard.containers {
-            let range = containers[next].0.clone();
-            let bytes = cram.bytes(range.start, range.len()).ok_or_else(missing)?;
-            std::io::Write::write_all(&mut out, &bytes).map_err(failed)?;
-            next += 1;
+        if place != split::Place::Continues {
+            if let Some(mut out) = out.take() {
+                let end = if major >= 3 {
+                    &CRAM_V3_EOF[..]
+                } else {
+                    &CRAM_V2_EOF
+                };
+                out.write_all(end).map_err(failed)?;
+                out.flush().map_err(failed)?;
+            }
         }
-        std::io::Write::write_all(&mut out, &CRAM_V3_EOF).map_err(failed)?;
-        std::io::Write::flush(&mut out).map_err(failed)?;
+        match place {
+            split::Place::Nowhere => return Ok(None),
+            split::Place::Continues => {}
+            split::Place::Opens(shard) => {
+                let name = split::format_name(&template, shard).expect("it was checked above");
+                let file = std::fs::File::create(name).map_err(failed)?;
+                let shard = out.insert(std::io::BufWriter::with_capacity(1 << 20, file));
+                shard.write_all(&preamble).map_err(failed)?;
+            }
+        }
+        let bytes = cram.bytes(at, end - at).ok_or_else(missing)?;
+        let written = split::rewritten(&container, &blocks, &bytes, major);
+        let shard = out.as_mut().expect("the first container opens one");
+        shard.write_all(&written).map_err(failed)?;
+        at = end;
     }
-    Ok(None)
 }
 
 /// A CRAM read where it is needed rather than whole: [`htsjdk_cram::file::read_file`]'s walk, one
@@ -11759,64 +11794,85 @@ struct CramContainer {
     embedded_reference: Option<i32>,
 }
 
-/// Why a [`CramFile::walk`] stopped short of the end.
-enum CramWalkError {
-    File(htsjdk_cram::file::FileError),
-    /// `Block.read`'s checksum, `java.lang.RuntimeException`.
-    Checksum(String),
-}
+/// A container, the blocks it left compressed and where it ends.
+type CramBlocks = (
+    htsjdk_cram::file::ContainerWalk,
+    Vec<htsjdk_cram::file::DeferredBlock>,
+    usize,
+);
 
-impl From<htsjdk_cram::file::FileError> for CramWalkError {
-    fn from(error: htsjdk_cram::file::FileError) -> Self {
-        CramWalkError::File(error)
+/// What htsjdk throws at a CRAM it cannot walk.
+pub(crate) fn cram_damage(error: DiagnosticsError) -> Thrown {
+    Thrown {
+        failure: Failure::Other,
+        exception: error.java_class(),
+        message: error.message(),
     }
 }
 
-impl CramWalkError {
-    fn thrown(self) -> Thrown {
-        match self {
-            CramWalkError::File(error) => reads_input::cram_refusal(error.into()),
-            CramWalkError::Checksum(message) => {
-                Thrown::non_user("java.lang.RuntimeException", message)
-            }
-        }
-    }
-}
-
-/// `Block.read`'s checksums over the blocks of the container `bytes` starts with.
-fn check_cram_blocks(
+/// `Block.read`'s refusal of a block of the container that `bytes` holds, whole unless the file ends
+/// in it.
+pub(crate) fn damaged_cram_block(
     bytes: &[u8],
     header: &htsjdk_cram::container::ContainerHeader,
     major: u8,
-) -> Result<(), CramWalkError> {
-    use htsjdk_cram::file::FileError::Truncated;
+) -> Option<DiagnosticsError> {
     // An EOF container is recognised by its header and its blocks skipped.
     if major < 3 || header.is_eof() {
-        return Ok(());
+        return None;
     }
     let mut at = header.byte_length;
     let end = at + header.blocks_byte_size.max(0) as usize;
+    let cut = bytes.len() < end;
     while at < end {
-        let block = bytes.get(at..end).ok_or(Truncated)?;
+        let block = bytes.get(at..).unwrap_or_default();
         let length = htsjdk_cram::block::BlockHeader::read(block)
-            .map_err(htsjdk_cram::file::FileError::from)?
-            .total_length(major);
-        let (content, checksum) = block
-            .get(..length)
-            .and_then(|block| block.split_last_chunk::<4>())
-            .ok_or(Truncated)?;
-        let mut actual = flate2::Crc::new();
-        actual.update(content);
-        let (actual, checksum) = (actual.sum(), u32::from_le_bytes(*checksum));
-        if actual != checksum {
-            // The two are the reference's way round.
-            return Err(CramWalkError::Checksum(format!(
-                "Block CRC32 mismatch, actual: {checksum:04x} expected: {actual:04x}"
-            )));
+            .map_or(0, |header| header.total_length(major));
+        // One that does not end in its container is for the container's reader.
+        if !cut && (length == 0 || at + length > end) {
+            return None;
+        }
+        if let Err(damaged) = read_block(block, major) {
+            return Some(damaged);
         }
         at += length;
     }
-    Ok(())
+    None
+}
+
+/// The header in the first block of a CRAM: the length of the text, then the text, which is UTF-8
+/// and which `SAMTextHeaderCodec` decodes at SILENT.
+pub(crate) fn cram_header(block: &[u8]) -> Result<SamHeader, Thrown> {
+    let length = block
+        .first_chunk()
+        .map_or(0, |length| i32::from_le_bytes(*length));
+    let text = block.get(4..).unwrap_or_default();
+    let text = &text[..text.len().min(length.max(0) as usize)];
+    decoded_header(&String::from_utf8_lossy(text))
+}
+
+/// What a CRAM starts with: the definition, the SAM header's block and where the containers start.
+type CramPreamble = (htsjdk_cram::container::FileDefinition, Vec<u8>, usize);
+
+/// [`htsjdk_cram::file::read_preamble`], the block's checksum compared once the container, which is
+/// read first, is whole.
+pub(crate) fn cram_preamble(
+    bytes: &[u8],
+) -> Result<Result<CramPreamble, DiagnosticsError>, htsjdk_cram::file::FileError> {
+    use htsjdk_cram::container::{ContainerHeader, FILE_DEFINITION_LENGTH};
+    let major = match read_cram_version(bytes) {
+        Ok((major, _)) => major,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    let container = &bytes[FILE_DEFINITION_LENGTH..];
+    let header = ContainerHeader::read(container, major)?;
+    let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
+    let container = container.get(..size);
+    let container = container.ok_or(htsjdk_cram::file::FileError::Truncated)?;
+    match damaged_cram_block(container, &header, major) {
+        Some(damaged) => Ok(Err(damaged)),
+        None => htsjdk_cram::file::read_preamble(bytes).map(Ok),
+    }
 }
 
 impl CramFile {
@@ -11856,40 +11912,44 @@ impl CramFile {
         }
     }
 
-    /// [`htsjdk_cram::file::read_file`]'s walk, `None` where the file cannot be read.
-    fn walk(&mut self) -> Option<Result<CramWalk, CramWalkError>> {
+    /// The container at `at` as `new Container` reads it, its blocks left compressed and their
+    /// checksums compared, and where it ends. `None` where the file cannot be read.
+    fn container(&mut self, at: usize, major: u8) -> Option<Result<CramBlocks, DiagnosticsError>> {
         use htsjdk_cram::container::ContainerHeader;
-        use htsjdk_cram::file::FileError;
-        let (definition, sam_header, mut at) =
-            match self.grown(0, 0, htsjdk_cram::file::read_preamble)? {
-                Ok(preamble) => preamble,
-                Err(error) => return Some(Err(error.into())),
-            };
+        let header = match self.grown(at, 0, |bytes| Ok(ContainerHeader::read(bytes, major)?))? {
+            Ok(header) => header,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
+        let read = self.grown(at, size, |bytes| {
+            // Before what does not parse: a damaged block is refused as it is read.
+            if let Some(damaged) = damaged_cram_block(bytes, &header, major) {
+                return Ok(Err(damaged));
+            }
+            let (container, blocks, length) =
+                htsjdk_cram::file::read_container_deferred(bytes, 0, major)?;
+            Ok(Ok((container, blocks, at + length)))
+        })?;
+        Some(read.unwrap_or_else(|error| Err(error.into())))
+    }
+
+    /// [`htsjdk_cram::file::read_file`]'s walk, `None` where the file cannot be read.
+    fn walk(&mut self) -> Option<Result<CramWalk, DiagnosticsError>> {
+        let (definition, sam_header, mut at) = match self.grown(0, 0, cram_preamble)? {
+            Ok(Ok(preamble)) => preamble,
+            Ok(Err(damaged)) => return Some(Err(damaged)),
+            Err(error) => return Some(Err(error.into())),
+        };
         let major = definition.major;
         let mut containers = Vec::new();
         loop {
-            let header = self.grown(at, 0, |bytes| {
-                ContainerHeader::read(bytes, major).map_err(FileError::from)
-            })?;
-            let header = match header {
-                Ok(header) => header,
-                Err(error) => return Some(Err(error.into())),
-            };
-            let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
-            let (container, length, blocks) = match self.grown(at, size, |bytes| {
-                let (container, _, end) =
-                    htsjdk_cram::file::read_container_deferred(bytes, 0, major)?;
-                Ok((container, end, check_cram_blocks(bytes, &header, major)))
-            })? {
+            let (container, _, end) = match self.container(at, major)? {
                 Ok(read) => read,
-                Err(error) => return Some(Err(error.into())),
+                Err(error) => return Some(Err(error)),
             };
-            if let Err(error) = blocks {
-                return Some(Err(error));
-            }
-            let end = at + length;
+            let header = container.header;
             let eof = header.is_eof();
-            let clipped = at..(at + size).min(self.length);
+            let clipped = at..end.min(self.length);
             containers.push(CramContainer {
                 header,
                 range: clipped,
@@ -11918,6 +11978,12 @@ impl CramFile {
         }))
     }
 }
+
+/// `CramIO.ZERO_B_EOF_MARKER`, the version 2.1 EOF container.
+const CRAM_V2_EOF: [u8; 30] = [
+    0x0b, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe0, 0x45, 0x4f, 0x46, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x06, 0x06, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+];
 
 /// `CramIO.ZERO_F_EOF_MARKER`, the version 3 EOF container.
 const CRAM_V3_EOF: [u8; 38] = [
@@ -14023,28 +14089,8 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
         Thrown::non_user(PORT_FAILURE, format!("{input}: {error}"))
     };
     let mut cram = CramFile::open(&input).ok_or_else(unreadable)?;
-    if cram.bytes(0, 4).ok_or_else(unreadable)? != b"CRAM" {
-        return Err(Thrown::non_user(
-            "java.lang.RuntimeException",
-            "Input does not have a valid CRAM header.",
-        ));
-    }
-    let walk = cram
-        .walk()
-        .ok_or_else(unreadable)?
-        .map_err(CramWalkError::thrown)?;
-    let text_length = walk
-        .sam_header
-        .get(..4)
-        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).max(0) as usize)
-        .unwrap_or(0);
-    let header_text = String::from_utf8_lossy(
-        walk.sam_header
-            .get(4..(4 + text_length).min(walk.sam_header.len()))
-            .unwrap_or(&[]),
-    )
-    .into_owned();
-    let sam_header = htsjdk_bam::reader::parse_header_text(&header_text);
+    let walk = cram.walk().ok_or_else(unreadable)?.map_err(cram_damage)?;
+    let sam_header = cram_header(&walk.sam_header)?;
     let names: Vec<String> = sam_header
         .sequences
         .iter()
@@ -16651,155 +16697,6 @@ fn java_float_to_string(value: f32) -> String {
     jmath::to_string::float_to_string(value)
 }
 
-/// The span `decode_line` gives a site line that it can be shown to accept, without building the
-/// record: decoding every INFO field of dbSNP's 1.4 million lines at chr20 was most of the CPU
-/// spent before counting. `None` for any line this cannot vouch for, which `decode_line` then
-/// decodes or refuses with its own message.
-///
-/// Vouched for, check by check against `decode_line` on a file without samples: exactly eight
-/// non-empty columns (so the splitter's condensing never applies), a `POS` that parses, any `ID`,
-/// a `QUAL` that is `.` or parses, a `FILTER` other than `0`, an INFO without a space and without
-/// an `END` key (the one key that moves the stop), a reference of `ACGTN` in either case and
-/// alternates of upper-case `ACGTN`, none equal to the reference or to another. The stop is then
-/// the record's: the start plus the reference's length, less one.
-fn plain_site_span(line: &str) -> Option<(&str, i64, i64)> {
-    let plain = |allele: &[u8], any_case: bool| {
-        !allele.is_empty()
-            && allele.iter().all(|&base| {
-                let base = if any_case {
-                    base.to_ascii_uppercase()
-                } else {
-                    base
-                };
-                matches!(base, b'A' | b'C' | b'G' | b'T' | b'N')
-            })
-    };
-    if line.starts_with('#') {
-        return None;
-    }
-    let mut columns = line.split('\t');
-    let mut next = || columns.next().filter(|column| !column.is_empty());
-    let (contig, pos, _id, reference, alternates, qual, filter, info) = (
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-    );
-    if columns.next().is_some() {
-        return None;
-    }
-    let start: i64 = pos.parse().ok()?;
-    if qual != "." && qual.parse::<f64>().is_err() {
-        return None;
-    }
-    if filter == "0" || info.contains(' ') {
-        return None;
-    }
-    if info
-        .split(';')
-        .any(|field| field.split('=').next() == Some("END"))
-    {
-        return None;
-    }
-    if !plain(reference.as_bytes(), true) {
-        return None;
-    }
-    let mut seen: Vec<&[u8]> = Vec::new();
-    for alternate in alternates.split(',') {
-        let alternate = alternate.as_bytes();
-        if !plain(alternate, false)
-            || alternate.eq_ignore_ascii_case(reference.as_bytes())
-            || seen.contains(&alternate)
-        {
-            return None;
-        }
-        seen.push(alternate);
-    }
-    Some((contig, start, start + reference.len() as i64 - 1))
-}
-
-#[cfg(test)]
-mod plain_site_span_tests {
-    use super::plain_site_span;
-
-    /// Every line the fast path vouches for, `decode_line` decodes to the same span. The lines are
-    /// the cases each check is there for; `GATK_RS_KNOWN_SITES_CHECK` names a real VCF (dbSNP, say)
-    /// to hold every one of its lines to the same rule.
-    #[test]
-    fn a_span_vouched_for_is_the_decoded_records() {
-        const HEADER: &str = "##fileformat=VCFv4.2\n\
-            ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
-            ##INFO=<ID=F,Number=0,Type=Flag,Description=\"Flag\">\n\
-            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        let crafted = [
-            ("chr20\t100\trs1\tA\tC\t.\tPASS\tF;X=1", true),
-            ("chr20\t100\t.\tACGT\tA,AC\t30.5\t.\t.", true),
-            ("chr20\t100\t.\tacgn\tA\t1e3\tq10;s50\tX=a,b", true),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tXEND=5", true),
-            ("chr20\t100\t.\tA\ta\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tEND=500", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tF;END", false),
-            ("chr20\t100\t.\tA\t.\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tA\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC,C\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\t<DEL>\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\t*\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\t0\t.", false),
-            ("chr20\t100\t.\tA\tC\tabc\tPASS\t.", false),
-            ("chr20\tx\t.\tA\tC\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\t.\textra", false),
-            ("chr20\t100\t\tA\tC\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tX=a b", false),
-            ("#chr20\t100\t.\tA\tC\t.\tPASS\t.", false),
-        ];
-        let file = htsjdk_vcf::reader::read_vcf(HEADER).expect("the header parses");
-        for (line, vouched) in crafted {
-            assert_eq!(plain_site_span(line).is_some(), vouched, "{line}");
-            agrees(line, &file);
-        }
-        if let Ok(path) = std::env::var("GATK_RS_KNOWN_SITES_CHECK") {
-            let text = std::fs::read_to_string(&path).expect("the file reads");
-            let file = htsjdk_vcf::reader::read_vcf(
-                &text
-                    .lines()
-                    .take_while(|line| line.starts_with('#'))
-                    .map(|line| format!("{line}\n"))
-                    .collect::<String>(),
-            )
-            .expect("the header parses");
-            let (mut lines, mut vouched) = (0, 0);
-            for line in text.lines().filter(|line| !line.starts_with('#')) {
-                lines += 1;
-                vouched += usize::from(agrees(line, &file));
-            }
-            println!("{path}: {vouched} of {lines} lines vouched for, every one as decoded");
-        }
-    }
-
-    /// Whether the fast path vouched for `line`; panics if it did and `decode_line` disagrees.
-    fn agrees(line: &str, file: &htsjdk_vcf::reader::VcfFile) -> bool {
-        let Some((contig, start, stop)) = plain_site_span(line) else {
-            return false;
-        };
-        let decoded =
-            htsjdk_vcf::record_parse::decode_line(line, &file.header, 1, file.codec_version)
-                .unwrap_or_else(|error| panic!("{line}: vouched for, refused with {error:?}"))
-                .unwrap_or_else(|| panic!("{line}: vouched for, skipped"));
-        let record = decoded.variant;
-        assert_eq!(
-            (record.contig.as_str(), record.start, record.stop),
-            (contig, start, stop),
-            "{line}"
-        );
-        true
-    }
-}
-
 /// A flow read the reference throws on, or one the port does not read.
 fn flow_refusal(refusal: gatk_tools::flow_based_read::FlowReadError) -> Thrown {
     if refusal.port_limitation {
@@ -16877,9 +16774,7 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
         .map_err(|error| {
             rewrite_failure(&output, error, reads_traversal_error, |error| match error {
                 Refusal::Reference(error) => reference_failure(error),
-                Refusal::Alignment(error) => {
-                    Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
-                }
+                Refusal::Alignment(error) => Thrown::non_user(error.class(), error.message()),
             })
         })
     })
@@ -16980,6 +16875,7 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
             &arguments,
             &options,
             &filter,
+            &tmp_dir(parser),
             level,
             deflater,
             md5,
@@ -16997,13 +16893,9 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
 /// written when they refuse.
 pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
     use gatk_tools::print_file_diagnostics::{
-        analyzer_for, bai_report, crai_report, cram_report, Analyzer, DiagnosticsError,
+        analyzer_for, bai_report, crai_report, cram_report, Analyzer,
     };
-    let refused = |error: DiagnosticsError| Thrown {
-        failure: Failure::Other,
-        exception: error.java_class(),
-        message: error.message(),
-    };
+    let refused = cram_damage;
 
     let input = argument(parser, "input").ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
@@ -17016,10 +16908,17 @@ pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
     };
     // `HTSAnalyzerFactory.getFileAnalyzer` prints the input as given before it chooses anything.
     println!("{input}");
-    let analyzer = analyzer_for(&input).map_err(refused)?;
+    // A directory's URI ends in a slash, so its name has no extension.
+    let slash = if std::path::Path::new(&input).is_dir() {
+        "/"
+    } else {
+        ""
+    };
+    let analyzer = analyzer_for(&format!("{input}{slash}")).map_err(refused)?;
     if analyzer == Analyzer::Bai {
-        let bytes = std::fs::read(&input)
-            .map_err(|error| Thrown::user(format!("Couldn't read {input}: {error}")))?;
+        let bytes = std::fs::read(&input).map_err(|_| {
+            Thrown::non_user("htsjdk.samtools.util.RuntimeIOException", input.clone())
+        })?;
         let report = bai_report(&bytes).map_err(refused)?;
         std::fs::write(&output, report).map_err(unwritten)?;
         // `BAIAnalyzer.doAnalysis` prints where it wrote, `analyze` then emits an empty line, and
@@ -17031,6 +16930,9 @@ pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
 
     let mut out = std::io::BufWriter::new(std::fs::File::create(&output).map_err(unwritten)?);
     let file = std::io::BufReader::new(std::fs::File::open(&input).map_err(|error| {
+        if analyzer == Analyzer::Crai {
+            return no_input_stream(&input);
+        }
         Thrown::non_user(
             "htsjdk.samtools.util.RuntimeIOException",
             match error.kind() {
@@ -17240,6 +17142,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
             &options,
             &arguments_for_clip,
             &filter,
+            &tmp_dir(parser),
             level,
             deflater,
             md5,
@@ -17371,6 +17274,8 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
 /// the run's own DATE, which is why the suite's comparable runs turn it off. The line is built here
 /// because the tool takes the default lines as a parameter for that reason.
 pub fn methylation_type_caller(parser: &Parser) -> Outcome {
+    use gatk_tools::methylation_type_caller as caller;
+
     let ReadWalkerStart {
         source,
         header,
@@ -17404,25 +17309,19 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         });
     }
 
-    let text = gatk_tools::methylation_type_caller::methylation_type_caller(
-        &source,
-        &mut reference,
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        default_lines,
-        flag(parser, "sites-only-vcf-output"),
-        // A command line adds to the tool's default filters and can invert or disable them, and a
-        // row that keeps no read writes a header and nothing else. Measured on row 13 of this
-        // tool's array, where `--inverted-read-filter PrimaryLineReadFilter` keeps only the
-        // non-primary reads and the corpus has none.
-        &read_filter(parser, &filters, &header)?,
-    )
-    .map_err(|error| Thrown::user(error.message()))?;
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
+    // A command line adds to the tool's default filters and can invert or disable them, and a row
+    // that keeps no read writes a header and nothing else. Measured on row 13 of this tool's array,
+    // where `--inverted-read-filter PrimaryLineReadFilter` keeps only the non-primary reads and the
+    // corpus has none.
+    let filter = read_filter(parser, &filters, &header)?;
+    let sites_only = flag(parser, "sites-only-vcf-output");
     // `getBestAvailableSequenceDictionary`, which the index's `DICT:` properties come from: a
     // `--sequence-dictionary` OUTRANKS the reference's own. Measured on row 6 of this tool's
     // array, where `--reference other.fasta` and `--sequence-dictionary matching.dict` disagree
@@ -17441,6 +17340,33 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
     } else {
         None
     };
+
+    // A locus at a time. Anything but a clean run is answered again from the whole traversal below,
+    // which refuses where it always did.
+    let vcf_header = caller::create_methylation_header(&header, default_lines.clone(), sites_only);
+    let mut writer =
+        VariantStreamWriter::create(parser, &output, &vcf_header.write(), dictionary.clone())?;
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&vcf_header);
+    let write = |record| writer.write(&encoder, &record);
+    if let Some(written) = caller::each_record(&source, &mut reference, bounds, &filter, write) {
+        written?;
+        writer.finish(parser)?;
+        return Ok(None);
+    }
+    drop(writer);
+    let text = caller::methylation_type_caller(
+        &source,
+        &mut reference,
+        bounds,
+        default_lines,
+        sites_only,
+        &filter,
+    )
+    .map_err(|error| match error {
+        caller::MethylationError::Reads(error) => reads_traversal_error(error),
+        caller::MethylationError::Loci(error) => locus_traversal_error(error),
+        error => Thrown::user(error.message()),
+    })?;
     write_variant_output_indexed_by(parser, &output, &text, dictionary)?;
     Ok(None)
 }
@@ -17520,90 +17446,9 @@ fn validate_feature_dictionaries(
     Ok(())
 }
 
-/// One `--known-sites` file's loci, streamed: a bgzipped one (`Mills.vcf.gz`, dbSNP, the
-/// best-practices form) is inflated as it is read rather than held whole (#1453). `false` where
-/// that stops, at a line the codec refuses, or does not start, in another format than VCF and BED:
-/// GATK reads no more of the file than its queries reach, so [`ask_known_sites`] then asks it.
-///
-/// The codec is chosen by the file's NAME, which is what `FeatureManager` does. Neither is read as
-/// an interval argument: these are features, so they are not checked against the reference's
-/// dictionary and a site on a contig the reference does not carry is simply a site no read is at.
-///
-/// Only each record's span is kept, in [`gatk_tools::base_recalibrator::KnownSites`]: holding every
-/// record with its INFO was 3 GB at chr20 for dbSNP's 1.4 million spans.
-fn read_known_sites(
-    path: &str,
-    known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
-) -> Result<bool, Thrown> {
-    use crate::vcf_stream::{Body, LineReader, Records, Taken};
-    use std::io::BufRead;
-    feature_file_refusal(path)?;
-    let broken = |error| broken_input(path, error);
-    // The Spark tools' `JoinReadsWithVariants` opens each one untagged; `BaseRecalibrator`'s are
-    // `FeatureInput`s, already refused by the dispatcher with their tags.
-    feature_index_refusal(&absolute_path(path), path)?;
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(broken)?);
-    let head = file.fill_buf().map_err(broken)?;
-    let bcf = head.starts_with(b"BCF\x02");
-    let compressed = gatk_tools::read_walker_refusal::is_block_compressed(head);
-    let reader: Box<dyn BufRead + Send> = if compressed {
-        let text = flate2::read::MultiGzDecoder::new(file);
-        Box::new(std::io::BufReader::new(text))
-    } else {
-        Box::new(file)
-    };
-    let mut lines = LineReader::new(reader, compressed);
-
-    match gatk_tools::feature_codec::codec_for(path) {
-        Some(gatk_tools::feature_codec::Codec::Bed) => {
-            let mut line = String::new();
-            loop {
-                match lines.next_line(&mut line) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(true),
-                    Err(_) => return Ok(false),
-                }
-                match htsjdk_tribble::bed::decode(&line, htsjdk_tribble::bed::StartOffset::One) {
-                    Ok(Some(one)) => known_sites.push(&one.contig, one.start, one.end),
-                    Ok(None) => {}
-                    Err(_) => return Ok(false),
-                }
-            }
-        }
-        Some(gatk_tools::feature_codec::Codec::Vcf) if !bcf => {}
-        _ => return Ok(false),
-    }
-
-    // The header is every line up to `#CHROM`, which is where the VCF reader starts the body: a
-    // record's INFO is decoded against the declarations above it.
-    let Ok((header, header_lines)) = lines.read_header() else {
-        return Ok(false);
-    };
-    let file = parsed_vcf(path, &header)?;
-    // With no `#CHROM` line the header read above was the whole file.
-    for record in &file.records {
-        known_sites.push(&record.contig, record.start as i32, record.stop as i32);
-    }
-    let mut records = Records::new(Body::Stream(lines), &file, header_lines).sites();
-    while let Some(next) = records.next_with(&mut |line| {
-        let (contig, start, stop) = plain_site_span(line)?;
-        known_sites.push(contig, start as i32, stop as i32);
-        Some(())
-    }) {
-        match next {
-            Ok(Taken::Line(())) => {}
-            Ok(Taken::Record(one)) => {
-                known_sites.push(&one.contig, one.start as i32, one.stop as i32)
-            }
-            Err(_) => return Ok(false),
-        }
-    }
-    Ok(true)
-}
-
-/// The sites of the known-sites `files` no sweep reads through, asked as `BaseRecalibrator` and
-/// `JoinReadsWithVariants` ask them: for what overlaps each read counted, in the traversal's order.
-/// A refusal comes with how many reads are counted before the one that met it.
+/// The sites of the known-sites `files` as `BaseRecalibrator` and `JoinReadsWithVariants` ask for
+/// them: for what overlaps each read counted, in the traversal's order. A refusal comes with how
+/// many reads are counted before the one that met it.
 fn ask_known_sites(
     header: &SamHeader,
     reads: impl Iterator<Item = BamRecord>,
@@ -17611,13 +17456,10 @@ fn ask_known_sites(
     known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
 ) -> Result<(), (usize, Thrown)> {
     for (before, record) in reads.enumerate() {
-        let contig = usize::try_from(record.reference_index).ok();
-        let contig = contig.and_then(|index| header.sequences.get(index));
-        let (start, end) = (record.alignment_start, record.alignment_end());
         // A read whose span is no valid interval is handed no feature.
-        if let Some(contig) = contig.filter(|_| start >= 1 && end >= start) {
+        if let Some((contig, start, end)) = gatk_tools::base_recalibrator::span(&record, header) {
             for file in files.iter_mut() {
-                (file.query(&contig.name, start, end)).map_err(|refusal| (before, refusal))?;
+                (file.query(contig, start, end)).map_err(|refusal| (before, refusal))?;
                 for (contig, from, to) in file.taken() {
                     known_sites.push(&contig, from, to);
                 }
@@ -17646,7 +17488,7 @@ pub(crate) fn recalibration_table(
 }
 
 /// [`recalibration_table`] of the reads under a header, which are asked for once the reference and
-/// the known sites are open: twice where a file of sites has to be asked read by read.
+/// the known sites are open, and once more where a file of sites has to be asked read by read.
 pub(crate) fn recalibration_table_of<R>(
     parser: &Parser,
     (reads_header, reads): (
@@ -17674,34 +17516,24 @@ where
             "Argument known-sites was missing: Argument 'known-sites' is required",
         ));
     }
-    // The Spark tools open and query the sites in a task, whose failure is not the user's error.
-    let sites_refused = |thrown: Thrown| match walker {
+    // On Spark the known sites are a task's, which opens them before it takes a read.
+    let refused = |thrown: Thrown| match walker {
         true => thrown,
-        false => spark_runners::evidence_task_failure(&format!(
-            "{}: {}",
-            thrown.exception,
-            thrown.message.unwrap_or_default()
-        )),
+        false => spark_runners::task_failed(thrown),
     };
-    let mut known_sites = gatk_tools::base_recalibrator::KnownSites::default();
-    let mut asked = Vec::new();
-    for path in &sites_paths {
-        // A file without an index refuses the first query.
-        let read = read_known_sites(path, &mut known_sites).map_err(sites_refused)?;
-        if !read || !has_feature_index(path) {
-            let file = feature_queries::FeatureQueries::open(path).map_err(sites_refused)?;
-            asked.push(if walker { file.for_reads() } else { file });
-        }
-    }
-    let filter = read_filter(parser, filters, header)?;
-    let mut met = None;
-    if !asked.is_empty() {
-        // Reads that are refused, all or from one on, are refused by the pass that counts.
-        let reads = reads().into_iter().flatten().map_while(Result::ok);
-        met = ask_known_sites(header, reads.filter(&filter), &mut asked, &mut known_sites).err();
-    }
-    let before = met.as_ref().map_or(usize::MAX, |(before, _)| *before);
-    known_sites.sort();
+    // The Spark tools' `JoinReadsWithVariants` opens each one untagged; `BaseRecalibrator`'s are
+    // `FeatureInput`s, already refused by the dispatcher with their tags.
+    let open = |path: &String| {
+        feature_file_refusal(path)?;
+        feature_index_refusal(&absolute_path(path), path)?;
+        let file = feature_queries::FeatureQueries::open(path)?;
+        Ok(if walker { file.for_reads() } else { file })
+    };
+    let open_sites = || {
+        let files: Result<Vec<_>, _> = sites_paths.iter().map(open).collect();
+        files.map_err(refused)
+    };
+    let mut asked = open_sites()?;
 
     // The contig each READ is on, whole: the counting pass compares a read's bases against the
     // reference, so the contig it needs is its own and not whichever the reference lists first.
@@ -17775,40 +17607,71 @@ where
         use_original_base_qualities: flag(parser, "use-original-qualities"),
     };
     let quantizing_levels = number_or(parser, "quantizing-levels", 16);
-    let table = reads()
-        .map_err(gatk_tools::base_recalibrator::BaseRecalibratorError::Reads)
-        .and_then(|reads| {
-            gatk_tools::base_recalibrator::base_recalibrator(
-                reads_header,
-                (reads.filter(|read| read.as_ref().map_or(true, &filter))).take(before),
-                &mut bases,
-                &known_sites,
-                &arguments_for_engine,
-                quantizing_levels,
-            )
-        });
-    // What a read met comes after what refuses one before it, and before the quantization.
-    use gatk_engine::base_recalibration_engine::EngineError::Quantizer;
-    use gatk_tools::base_recalibrator::BaseRecalibratorError::Engine;
-    if let (Some((_, refusal)), Ok(_) | Err(Engine(Quantizer(_)))) = (met, &table) {
-        return Err(sites_refused(refusal));
+    let filter = read_filter(parser, filters, header)?;
+    use gatk_tools::base_recalibrator::{self as bqsr, BaseRecalibratorError};
+    let kept = || {
+        let kept = |read: &Result<BamRecord, _>| read.as_ref().map_or(true, &filter);
+        reads().map(|reads| reads.filter(kept))
+    };
+    let mut count = |known_sites: &bqsr::SitesIn<'_>, before: usize| {
+        bqsr::base_recalibrator(
+            reads_header,
+            kept().map_err(BaseRecalibratorError::Reads)?.take(before),
+            &mut bases,
+            known_sites,
+            &arguments_for_engine,
+            quantizing_levels,
+        )
+    };
+    let mut table = None;
+    if asked
+        .iter()
+        .all(feature_queries::FeatureQueries::have_sites)
+    {
+        let windows = known_sites::Windows::new(std::mem::take(&mut asked));
+        let counted = count(
+            &|contig, start, end| windows.sites(contig, start, end),
+            usize::MAX,
+        );
+        match windows.damaged() {
+            true => asked = open_sites()?,
+            false => table = Some(counted),
+        }
     }
+    let table = match table {
+        Some(table) => table,
+        None => {
+            // Reads that are refused, all or from one on, are refused by the pass that counts.
+            let reads = kept().into_iter().flatten().map_while(Result::ok);
+            let mut known_sites = bqsr::KnownSites::default();
+            let met = ask_known_sites(header, reads, &mut asked, &mut known_sites).err();
+            let before = met.as_ref().map_or(usize::MAX, |(before, _)| *before);
+            known_sites.sort();
+            let known_sites = std::sync::Arc::new(known_sites);
+            let table = count(&|_, _, _| known_sites.clone(), before);
+            // What a read met comes after what refuses one before it, and before the quantization.
+            use gatk_engine::base_recalibration_engine::EngineError::Quantizer;
+            use BaseRecalibratorError::Engine;
+            if let (Some((_, refusal)), Ok(_) | Err(Engine(Quantizer(_)))) = (met, &table) {
+                return Err(refused(refusal));
+            }
+            table
+        }
+    };
     let error = match table {
         Ok(table) => return Ok(Ok(table)),
         // The context sizes are looked at before the traversal, on the driver.
-        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(error))
+        Err(BaseRecalibratorError::Engine(error))
             if error.java_class().contains(".CommandLineException") =>
         {
             return Err(Thrown::command_line(error.message()))
         }
         // The quantization is the driver's too, after the traversal.
-        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(
+        Err(BaseRecalibratorError::Engine(
             gatk_engine::base_recalibration_engine::EngineError::Quantizer(error),
         )) => return Err(Thrown::non_user(error.java_class(), error.message())),
-        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(error)) => {
-            return Ok(Err(error))
-        }
-        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(error)) => error,
+        Err(BaseRecalibratorError::Engine(error)) => return Ok(Err(error)),
+        Err(BaseRecalibratorError::Reads(error)) => error,
     };
     Err(match error {
         // On Spark both are a task's. `-L` names the reference's contigs, so one of those is a
@@ -17836,7 +17699,8 @@ where
             }
             Thrown::user(message)
         }
-        error => reads_traversal_error(error),
+        error if walker => reads_traversal_error(error),
+        error => spark_runners::reads_traversal_error(error),
     })
 }
 
@@ -17998,7 +17862,7 @@ fn temporary_directory(parser: &Parser) -> std::path::PathBuf {
 }
 
 /// Why a read-at-a-time rewrite stopped, in the words of the tool it is for.
-fn rewrite_failure<E>(
+pub(crate) fn rewrite_failure<E>(
     output: &str,
     error: gatk_tools::sam_output::RewriteError<E>,
     traversal: impl FnOnce(gatk_engine::reads::ReadsError) -> Thrown,
@@ -19042,8 +18906,9 @@ pub fn transfer_read_tags(parser: &Parser) -> Outcome {
     })?;
     let read_tags = arguments(parser, "read-tags");
     // `new ReadsPathDataSource(unmappedSamFile.toPath())`: no reference reaches it.
-    let unmapped = reads_input::open_reads_without_reference(
+    let unmapped = reads_input::open_reads_against(
         std::path::Path::new(&unmapped_path),
+        None,
         ValidationStringency::Silent,
     )?;
 
@@ -19446,12 +19311,9 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
     }
     let open = |path: &str| {
         let path = std::path::Path::new(path);
-        // Picard's `REFERENCE_SEQUENCE`, which a CRAM that needs none does without.
-        if argument(parser, "reference").is_some() {
-            reads_input::open_reads(parser, path, None)
-        } else {
-            reads_input::open_reads_without_reference(path, reads_input::stringency(parser))
-        }
+        // `new ReferenceSource(null)` finds no sequence, as one over a FASTA that is not there.
+        let reference = argument(parser, "reference").unwrap_or_default();
+        reads_input::open_reads_against(path, Some(reference), reads_input::stringency(parser))
     };
     let (left, right) = (open(&first)?, open(&second)?);
     let failure = std::cell::RefCell::new(None);
@@ -23450,7 +23312,10 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
     // the `.dict` beside it.
     let source = match argument(parser, "source-dictionary") {
         None => None,
-        Some(path) => Some((path.clone(), dictionary_from_any(&path)?)),
+        Some(path) => Some((
+            path.clone(),
+            extracted_dictionary(&path, ValidationStringency::Strict)?.unwrap_or_default(),
+        )),
     };
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
@@ -23606,8 +23471,8 @@ fn update_vcf_sequence_dictionary_streamed(
     let refuse = update_vcf_sequence_dictionary_refusal;
     let source = match argument(parser, "source-dictionary") {
         None => None,
-        Some(path) => match dictionary_from_any(&path) {
-            Ok(sequences) => Some((path.clone(), sequences)),
+        Some(path) => match extracted_dictionary(&path, ValidationStringency::Strict) {
+            Ok(sequences) => Some((path.clone(), sequences.unwrap_or_default())),
             Err(thrown) => return Err(settle(&mut records, thrown)),
         },
     };
@@ -23700,36 +23565,99 @@ fn update_vcf_sequence_dictionary_streamed(
     Ok(None)
 }
 
-/// `SAMSequenceDictionaryExtractor.extractDictionary`, over the file kinds the corpus can hold.
-///
-/// A `.dict` and a SAM header are the same lines; a BAM carries them in its header; a VCF declares
-/// them as `##contig`; and a FASTA has none of its own, so the dictionary is the `.dict` beside it,
-/// which is what `ReferenceSequenceFileFactory` names.
-pub(crate) fn dictionary_from_any(
+/// `SAMSequenceDictionaryExtractor.extractDictionary`, which goes by the end of the file's name.
+/// `None` for a VCF without contig lines. `stringency` is `SamReaderFactory`'s.
+pub(crate) fn extracted_dictionary(
     path: &str,
-) -> Result<Vec<htsjdk_bam::header::SequenceRecord>, Thrown> {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        return Ok(vcf_dictionary(&text).sequences);
-    }
-    if lower.ends_with(".fasta") || lower.ends_with(".fa") || lower.ends_with(".fna") {
-        let beside = dictionary_path(path)?;
-        let text = std::fs::read_to_string(&beside)
-            .map_err(|error| Thrown::user(format!("{beside}: {error}")))?;
-        return Ok(htsjdk_bam::reader::parse_header_text(&text).sequences);
-    }
-    if lower.ends_with(".bam") {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(path))
-                .map_err(reads_traversal_error)?;
-        return Ok(source.header().sequences.clone());
-    }
-    let text =
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-    Ok(htsjdk_bam::reader::parse_header_text(&text).sequences)
+    stringency: ValidationStringency,
+) -> Result<Option<Vec<htsjdk_bam::header::SequenceRecord>>, Thrown> {
+    // `TYPE`, each with its extensions in the order they are printed.
+    const TYPES: [(&str, &[&str]); 6] = [
+        ("FASTA", FASTA_EXTENSIONS),
+        ("DICTIONARY", &[".dict"]),
+        ("CRAM", &[".cram"]),
+        ("SAM", &[".bam", ".sam"]),
+        ("VCF", &[".bcf", ".vcf.gz", ".vcf.bgz", ".vcf"]),
+        ("INTERVAL_LIST", &[".interval_list.gz", ".interval_list"]),
+    ];
+    let uri = gatk_tools::gatk_path::file_uri(path);
+    let refused = |message: String| Thrown::non_user("htsjdk.samtools.SAMException", message);
+    let is = |extensions: &[&str]| extensions.iter().any(|extension| uri.ends_with(extension));
+    let Some((kind, _)) = TYPES.iter().find(|(_, extensions)| is(extensions)) else {
+        let types = TYPES.map(|(kind, extensions)| format!("{kind}: [{}]", extensions.join(", ")));
+        return Err(refused(format!(
+            "Cannot figure out type of file {uri} from extension. Current implementation \
+             understands the following types: [{}]",
+            types.join(", ")
+        )));
+    };
+    let unopened =
+        |_: std::io::Error| refused(format!("Could not open sequence dictionary file: {path}"));
+    let dictionary = |path: &str| {
+        let file = std::fs::File::open(path).map_err(unopened)?;
+        let file = std::io::BufReader::new(file);
+        text_header(file, ValidationStringency::Silent).map_err(unopened)?
+    };
+    let file = std::path::Path::new(path);
+    let header = match *kind {
+        "FASTA" => {
+            let beside = [dictionary_path(path)?, format!("{path}.dict")];
+            let beside = beside
+                .iter()
+                .find(|path| std::path::Path::new(path).exists());
+            let header = beside.map(|path| dictionary(path)).transpose()?;
+            header
+                .filter(|header| !header.sequences.is_empty())
+                .ok_or_else(|| {
+                    refused(format!(
+                        "Could not find dictionary next to reference file {uri}"
+                    ))
+                })?
+        }
+        "DICTIONARY" => dictionary(path)?,
+        "CRAM" => reads_input::open_cram(file)?,
+        "SAM" => reads_input::file_header(file, stringency)?,
+        "VCF" => {
+            let text = match crate::picard::vcf_lines(path) {
+                Some(mut lines) if !crate::bcf::is_bcf(path) => {
+                    lines.read_header().map_err(unopened)?.0
+                }
+                _ => crate::picard::vcf_text(path)?,
+            };
+            let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| {
+                crate::picard::thrown(failure.error.class(), failure.error.message())
+            })?;
+            let sequences = gatk_tools::vcf_to_interval_list::dictionary(&file.header);
+            return Ok(sequences.map(|sequences| {
+                let record = |sequence: gatk_tools::vcf_to_interval_list::Sequence| {
+                    let mut record = htsjdk_bam::header::SequenceRecord::new(
+                        &sequence.name,
+                        sequence.length as i32,
+                    );
+                    if let Some(assembly) = &sequence.assembly {
+                        record.attributes.set("AS", assembly);
+                    }
+                    record
+                };
+                sequences.into_iter().map(record).collect()
+            }));
+        }
+        // shortcut: the intervals are not read, so a list `IntervalListCodec` refuses passes.
+        _ => {
+            use std::io::BufRead;
+            let (mut list, _) = reads_input::text(file).map_err(unopened)?;
+            if !list.fill_buf().map_err(unopened)?.starts_with(b"@") {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalStateException",
+                    "Interval list file must contain header. ",
+                ));
+            }
+            text_header(list, ValidationStringency::Silent).map_err(unopened)??
+        }
+    };
+    Ok(Some(header.sequences))
 }
+
 /// `SelectVariants.doWork`: the records the arguments select, written as a VCF.
 ///
 /// The tool is a variant walker like `CountVariants`, so the whole startup is shared -- and shared
@@ -30538,7 +30466,7 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
     let donor = required("bam-with-header")?;
     let output = required("output")?;
 
-    let header = donor_header(&donor)?;
+    let header = reads_input::file_header(donor.as_ref(), ValidationStringency::Silent)?;
 
     let writing = || Thrown::user(format!("Error writing to {}", java_absolute_path(&output)));
     let mut out = std::fs::File::create(&output).map_err(|_| writing())?;
@@ -30555,80 +30483,30 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// `SamReaderFactory.makeDefault().validationStringency(SILENT).open(file).getFileHeader()`.
-///
-/// Measured on the reference rather than read from htsjdk: a gzip or BGZF stream whose content is
-/// not `BAM\1` is read as SAM text, like an uncompressed one, and SAM text's header is its leading
-/// `@` lines, so a VCF, an empty file and a bare word all give the empty header.
-fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
-    use std::io::{BufRead, Read};
-
-    let unreadable = |reason: &str| {
-        Thrown::non_user(
-            "htsjdk.samtools.util.RuntimeIOException",
-            format!("java.io.FileNotFoundException: {donor} ({reason})"),
-        )
-    };
-    let path = std::path::Path::new(donor);
-    if path.is_dir() {
-        return Err(unreadable("Is a directory"));
+/// `SAMTextHeaderCodec.decode`, which reads a text's leading `@` lines.
+fn text_header(
+    mut input: impl std::io::BufRead,
+    stringency: ValidationStringency,
+) -> std::io::Result<Result<SamHeader, Thrown>> {
+    let mut leading = Vec::new();
+    while input.fill_buf()?.starts_with(b"@") {
+        input.read_until(b'\n', &mut leading)?;
     }
-    let failed =
-        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error}"));
-    let mut file = std::io::BufReader::new(
-        std::fs::File::open(path).map_err(|_| unreadable("No such file or directory"))?,
-    );
-    let start = file.fill_buf().map_err(failed)?;
-    if start.starts_with(b"CRAM") {
-        // The header container is all `getFileHeader` reads, so no reference is asked for.
-        let bytes = std::fs::read(path).map_err(failed)?;
-        return htsjdk_cram::reader::CramReader::new(&bytes)
-            .map(|reader| reader.header)
-            .map_err(|error| Thrown::non_user(error.java_exception(), error.message()));
-    }
-    let mut content: Box<dyn BufRead> = if start.starts_with(&[0x1f, 0x8b]) {
-        Box::new(std::io::BufReader::new(
-            flate2::bufread::MultiGzDecoder::new(file),
-        ))
-    } else {
-        Box::new(file)
-    };
-    if content
-        .fill_buf()
-        .map_err(failed)?
-        .starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-    {
-        // Only the header is read, as `getFileHeader` reads it.
-        if let Ok(source) = gatk_engine::reads::ReadsDataSource::open_unindexed(path) {
-            return Ok(source.header().clone());
-        }
-        // A BAM in plain gzip, which has no blocks to read the header from.
-        let mut whole = Vec::new();
-        content.read_to_end(&mut whole).map_err(failed)?;
-        return htsjdk_bam::reader::BamReader::new(&whole)
-            .map(|reader| reader.header.text)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error:?}")));
-    }
-    let mut leading = String::new();
-    let mut line = Vec::new();
-    while content.fill_buf().map_err(failed)?.first() == Some(&b'@') {
-        line.clear();
-        content.read_until(b'\n', &mut line).map_err(failed)?;
-        let text = String::from_utf8_lossy(&line);
-        leading.push_str(text.lines().next().unwrap_or_default());
-        leading.push('\n');
-    }
+    let leading = String::from_utf8_lossy(&leading);
     // `SAMTextHeaderCodec.decode` fills a `new SAMFileHeader()`, whose constructor has already set
     // `VN:1.6`: a text with no `@HD` keeps that line, and one with an `@HD` overwrites it in place.
-    let parsed = htsjdk_bam::reader::parse_header_text(&leading);
-    let mut header = SamHeader::default();
-    for (key, value) in parsed.attributes.iter() {
-        header.attributes.set(key, value);
-    }
-    Ok(SamHeader {
-        attributes: header.attributes,
-        ..parsed
-    })
+    let decoded = decode_header(&leading)
+        .and_then(|(header, errors)| report(&errors, None, stringency).map(|()| header));
+    Ok(decoded.map_err(reads_traversal_error).map(|parsed| {
+        let mut header = SamHeader::default();
+        for (key, value) in parsed.attributes.iter() {
+            header.attributes.set(key, value);
+        }
+        SamHeader {
+            attributes: header.attributes,
+            ..parsed
+        }
+    }))
 }
 
 /// `SVCluster`: SV records grouped by the canonical linkage and each group written as one record.
@@ -33931,6 +33809,8 @@ mod cram_decode;
 /// `FilterAlignmentArtifacts`, whose realignment is not ported and whose walker is.
 #[path = "runners_filter_alignment_artifacts.rs"]
 mod filter_alignment_artifacts_runner;
+#[path = "runners_known_sites.rs"]
+mod known_sites;
 #[path = "runners_reads_input.rs"]
 pub(crate) mod reads_input;
 pub use filter_alignment_artifacts_runner::filter_alignment_artifacts;

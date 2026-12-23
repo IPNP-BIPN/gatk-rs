@@ -39,8 +39,8 @@ pub enum Refusal {
         reason: String,
         /// The file's name where the reader still had it, which a decompressed stream does not.
         file: Option<String>,
-        /// The line's number, from one.
-        number: usize,
+        /// The line's number, from one, where the reader counts them.
+        number: Option<usize>,
         line: String,
     },
     /// `IllegalArgumentException`, status three: an interval was given and the dictionary is empty.
@@ -49,7 +49,7 @@ pub enum Refusal {
 
 pub const COULD_NOT_READ: &str =
     "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile";
-pub const SAM_FORMAT: &str = "htsjdk.samtools.SAMFormatException";
+pub use gatk_engine::reads::SAM_FORMAT;
 pub const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
 /// `BinaryCodec.readBytes` when the record body it was promised is not there.
 pub const RUNTIME_EOF: &str = "htsjdk.samtools.util.RuntimeEOFException";
@@ -85,6 +85,7 @@ impl Refusal {
                     Some(name) => format!(" File {name};"),
                     None => String::new(),
                 };
+                let number = number.map_or("unknown".to_string(), |number| number.to_string());
                 format!("Error parsing text SAM file. {reason};{named} Line {number}\nLine: {line}")
             }
             Refusal::EmptyDictionary => "Dictionary cannot have size zero".to_string(),
@@ -159,7 +160,7 @@ pub fn refusal(
         } else {
             Some(path.to_string())
         },
-        number: 1,
+        number: Some(1),
         line,
     })
 }

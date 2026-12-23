@@ -285,6 +285,7 @@ pub fn read_anonymizer_to(
     arguments: &AnonymizerArguments,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
@@ -309,7 +310,7 @@ pub fn read_anonymizer_to(
     });
     let header = header_for_sam_writer(source_header, TOOL_NAME, options);
     // `createSAMWriter(output, false)`: reads at one place change order.
-    let sorted = crate::sam_output::sorted_as_written(&header, anonymised)?;
+    let sorted = crate::sam_output::sorted_as_written(&header, anonymised, tmp_dir)?;
     crate::sam_output::write_bam_file(
         path,
         &header,

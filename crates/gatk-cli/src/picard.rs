@@ -17,7 +17,7 @@ use gatk_barclay::Parser;
 use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
 use gatk_tools::output_file::{variant_format, VariantFormat};
 
-use crate::runners::{flag, scalar};
+use crate::runners::{argument, flag, scalar};
 
 mod add_comments_to_bam;
 mod build_bam_index;
@@ -185,15 +185,13 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             ))
         }
         Ok(parser) => {
-            let _ = gatk_tools::tool_stdout::take();
-            let result = Thrown::catch(|| work(&parser, &mut stderr));
+            let result = crate::run_capturing(|| work(&parser, &mut stderr), &mut stdout);
             // `instanceMain`'s `finally`: a non-zero return earns the FAQ link, the run's last line.
             if matches!(result, Ok(code) if code != 0) && !flag(&parser, "QUIET") {
                 stderr.push_str(
                     "To get help, see http://broadinstitute.github.io/picard/index.html#GettingHelp\n",
                 );
             }
-            stdout.push_str(&gatk_tools::tool_stdout::take());
             result
         }
     };
@@ -582,6 +580,20 @@ impl<'a> VcfStream<'a> {
     pub(crate) fn finish_or_refuse(self, parser: &Parser) -> Result<(), Thrown> {
         self.writer.finish(parser)
     }
+}
+
+/// `SamReaderFactory.makeDefault().getFileHeader(SEQUENCE_DICTIONARY).getSequenceDictionary()`: a
+/// BAM's, a CRAM's or SAM text's, whatever the file's name. Any other file, a VCF or a FASTA, is text
+/// without a header, whose dictionary is empty.
+pub(crate) fn given_dictionary(
+    parser: &Parser,
+) -> Result<Option<Vec<htsjdk_bam::header::SequenceRecord>>, Thrown> {
+    use crate::runners::reads_input::{file_header, stringency};
+    let Some(path) = argument(parser, "SEQUENCE_DICTIONARY") else {
+        return Ok(None);
+    };
+    let header = file_header(absolute(&path).as_ref(), stringency(parser))?;
+    Ok(Some(header.sequences))
 }
 
 /// `VCFHeader.setSequenceDictionary` on a header that has no contig lines: the dictionary's, in

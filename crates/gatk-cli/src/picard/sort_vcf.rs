@@ -13,9 +13,10 @@ use gatk_tools::sort_vcf::{contig_indexes, sort, Checks, SortError};
 use std::io::{BufRead, Write};
 
 use super::{
-    absolute, assert_readable, thrown, vcf_lines, vcf_text, with_contigs, write_vcf, VcfStream,
+    absolute, assert_readable, given_dictionary, thrown, vcf_lines, vcf_text, with_contigs,
+    write_vcf, VcfStream,
 };
-use crate::runners::{argument, arguments, dictionary_from_any, flag};
+use crate::runners::{argument, arguments, flag};
 use crate::vcf_stream::{Body, Records};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -24,13 +25,10 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     for input in &inputs {
         assert_readable(input)?;
     }
-    let dictionary = match argument(parser, "SEQUENCE_DICTIONARY") {
-        None => None,
-        Some(path) => {
-            assert_readable(&path)?;
-            Some(dictionary_from_any(&path)?)
-        }
-    };
+    if let Some(path) = argument(parser, "SEQUENCE_DICTIONARY") {
+        assert_readable(&path)?;
+    }
+    let dictionary = given_dictionary(parser)?;
 
     let create_index = flag(parser, "CREATE_INDEX");
     if streamed(
@@ -66,7 +64,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         });
     }
 
-    let sorted = sort(&texts).map_err(|error| {
+    let sorted = sort(&texts, dictionary.is_some()).map_err(|error| {
         // The library masks the path its message names; the tool prints the input's absolute one.
         let culprit = match error {
             SortError::MissingDictionary => {
@@ -112,7 +110,7 @@ fn streamed(
     dictionary: Option<&[htsjdk_bam::header::SequenceRecord]>,
     create_index: bool,
 ) -> Option<()> {
-    let mut checks = Checks::new();
+    let mut checks = Checks::new(dictionary.is_some());
     let (mut readers, mut files) = (Vec::new(), Vec::new());
     for input in inputs {
         let mut lines = vcf_lines(input)?;

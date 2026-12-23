@@ -8907,12 +8907,17 @@
         "Pileup",
         "PostProcessReadsForRSEM",
         "PrintDistantMates",
+        "PrintFileDiagnostics",
         "PrintReads",
+        "PrintReadsHeader",
         "PrintReadsSpark",
         "ReadAnonymizer",
+        "SplitCRAM",
         "SplitNCigarReads",
         "SplitReads",
-        "UnmarkDuplicates"
+        "UnmarkDuplicates",
+        "UpdateVCFSequenceDictionary",
+        "UpdateVcfSequenceDictionary"
       ],
       "compare": {
         "mode": "lines"
