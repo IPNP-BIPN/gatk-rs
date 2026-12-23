@@ -22508,13 +22508,26 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             },
         )?;
     let dictionary = vcf_dictionary(&text);
-    let mut force_output: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
-    for query in &force_output_strings {
-        force_output.push(
-            gatk_engine::interval::parse_interval(query, &dictionary)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        );
-    }
+    // `IntervalUtils.loadIntervals`, so a file of intervals is read as one.
+    let force_output = if force_output_strings.is_empty() {
+        Vec::new()
+    } else {
+        gatk_engine::interval_arguments::traversal_parameters(
+            &force_output_strings,
+            &[],
+            &dictionary,
+            SetRule::Union,
+            MergingRule::All,
+            0,
+            0,
+        )
+        .map_err(|error| Thrown {
+            failure: Failure::User,
+            exception: error.java_class(),
+            message: Some(error.message()),
+        })?
+        .intervals
+    };
     let keep_specified = arguments(parser, "keep-specific-combined-raw-annotation");
     let mut raw_keys_to_keep: Vec<&'static str> = Vec::new();
     for name in &keep_specified {
@@ -22816,7 +22829,9 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             let (lines, traversal) =
                 streamed_walk_lines(&input, lines.0, traversal.as_deref()).ok_or_else(stopped)?;
             // The writer's thread names the calls: `--dbsnp` is asked about them alone, in order.
-            let mut dbsnp = engine.annotations.dbsnp.take();
+            // `regenotypeSomaticVC` does not annotate, so a somatic call keeps no name.
+            let dbsnp = engine.annotations.dbsnp.take();
+            let mut dbsnp = dbsnp.filter(|_| somatic.is_none());
             use gatk_tools::in_order::{each_in_order, threads, write_behind, Numbered};
             let pieces = crate::vcf_stream::Pieces::new(lines, traversal, 1 << 18);
             let pieces = Numbered::new(pieces);
