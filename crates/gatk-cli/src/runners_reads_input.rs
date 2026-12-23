@@ -664,8 +664,8 @@ fn cram_index(path: &Path, header: &SamHeader) -> Result<htsjdk_bam::index::BamI
             ));
         }
         let mut text = Vec::new();
-        // GATK reads on: `Scanner` takes a stream that fails for one that has ended, and a cut index
-        // leaves it most often no read, and no word of it.
+        // GATK's `Scanner` takes a stream that fails for one that has ended, and forgets what it had
+        // read ahead: by where the cut is, all the reads, a refusal, or none of them without a word.
         decoder.read_to_end(&mut text).map_err(|error| {
             let path = path.display();
             refused(format!("The CRAI index {path} is cut or damaged: {error}"))
