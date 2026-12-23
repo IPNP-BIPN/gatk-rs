@@ -133,6 +133,14 @@ fn quick_decimals(value: f64, places: usize) -> Option<String> {
 }
 
 /// [`format_decimals`] by the digits `Double.toString` produces.
+///
+/// **How**: as on paper. 9.996 to two places is written `9.996`; the digits kept are `9`, `9`, `9`,
+/// the first one dropped is a `6`, so one is added to the last kept, and the carry makes the three
+/// `1`, `0`, `0`, `0`. The point goes back two digits from the end: `10.00`.
+///
+/// **Why it stays beside the quick way**: that one answers only where these digits cannot matter.
+/// On a tie, for ten places and more, and where the places leave a number of 2^52 or above, they
+/// are the answer.
 fn decimals_from_digits(value: f64, places: usize) -> String {
     if value.is_nan() {
         return "NaN".to_string();
@@ -224,6 +232,8 @@ pub fn format_scientific_upper(value: f64, places: usize) -> String {
         .map(|b| b - b'0')
         .collect();
     // The value is 0.<all> times ten to the (point + exponent); leading zeros move the exponent.
+    // `0.0042` has the point after one digit and three zeros before the 4: 1 + 0 - 3 - 1 is -3, and
+    // the value is 4.2E-03.
     let leading = all.iter().take_while(|digit| **digit == 0).count();
     let mut digits: Vec<u8> = all[leading..].to_vec();
     while digits.last() == Some(&0) && digits.len() > 1 {
@@ -233,6 +243,9 @@ pub fn format_scientific_upper(value: f64, places: usize) -> String {
     let wanted = places + 1;
     if digits.len() > wanted {
         let round_up = digits[wanted] >= 5;
+        // `truncate` keeps the first `wanted`. The carry then runs left over the nines, as in
+        // `decimals_from_digits`; where all are nines, `9.995` to two places, it leaves a 1 and one
+        // zero too many, which goes, and the exponent is one more: `1.00`, ten times as much.
         digits.truncate(wanted);
         if round_up {
             let mut index = wanted;
@@ -332,6 +345,8 @@ mod tests {
     }
 
     /// A tie is one of the digits: 0.1025 is a little less than that, and Java still rounds it up.
+    /// Then a zero before the digits, a carry into the exponent, a tie six places down, and the two
+    /// kinds of value that have no digits to round.
     #[test]
     fn the_exponent_form_rounds_the_digits_half_up() {
         assert_eq!(format_scientific(0.1025, 2), "1.03e-01");
@@ -354,6 +369,7 @@ mod tests {
         assert_eq!(format_decimals(f64::NEG_INFINITY, 2), "-Infinity");
     }
 
+    /// `ClipReads` prints what share of the bases it clipped, 0 of 0 where it saw no read.
     #[test]
     fn the_percentages_clip_reads_prints() {
         assert_eq!(format_decimals(100.0 * 2.0 / 7.0, 2), "28.57");
