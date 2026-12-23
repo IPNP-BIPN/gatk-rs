@@ -415,26 +415,20 @@ impl Collector {
             return;
         }
 
-        // One sample filters the pileup down to it; any other count splits the pileup by sample,
-        // and the split holds only the samples that have a read HERE, in the hash order of that
-        // subset.
-        let split;
-        let order: &[usize] = if self.samples.len() == 1 {
-            &[0]
+        // One sample filters the pileup down to it.
+        let order = if self.samples.len() == 1 {
+            vec![0]
         } else {
-            let mut present: Vec<String> = Vec::new();
+            let mut present = Vec::new();
             for element in elements {
-                if !present.iter().any(|known| known == element.sample) {
-                    present.push(element.sample.to_string());
+                let sample = self.index_of(element.sample).expect("a known sample");
+                if !present.contains(&sample) {
+                    present.push(sample);
                 }
             }
-            split = (sample_order(&present).iter())
-                .map(|name| self.index_of(name).expect("a known sample"))
-                .collect::<Vec<_>>();
-            &split
+            self.order_of(&present)
         };
-
-        for &sample in order {
+        for sample in order {
             let mut site = Site::EMPTY;
             for element in elements {
                 if element.sample == self.samples[sample] {
@@ -446,6 +440,16 @@ impl Collector {
                 return;
             }
         }
+    }
+
+    /// The samples of a locus in their turn, by index: any count of them but one splits the pileup by
+    /// sample, and the split holds only those that have a read HERE, `present`, in the hash order
+    /// of that subset.
+    pub fn order_of(&self, present: &[usize]) -> Vec<usize> {
+        let names: Vec<String> = present.iter().map(|&i| self.samples[i].clone()).collect();
+        let order = sample_order(&names);
+        let index = |name: &String| self.index_of(name).expect("one of them");
+        order.iter().map(index).collect()
     }
 
     /// One sample's part of [`Self::process`]: whether the next sample has its turn, which is only
@@ -501,7 +505,7 @@ impl Collector {
         true
     }
 
-    fn index_of(&self, sample: &str) -> Option<usize> {
+    pub fn index_of(&self, sample: &str) -> Option<usize> {
         self.samples.iter().position(|known| known == sample)
     }
 
