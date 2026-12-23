@@ -207,10 +207,18 @@ pub fn ordinary(line: &str, genotypes: bool) -> bool {
                     && !before.any(|other| other.eq_ignore_ascii_case(allele))
             }))
         && (quality == "." || quality.parse::<f64>().is_ok_and(|quality| quality >= 0.0))
-        && !matches!(filter, "" | "0")
+        && ordinary_filter(filter)
         && !info.is_empty()
         && !info.contains(' ')
         && fields.next().is_some() == genotypes
+}
+
+/// Whether a FILTER column names nothing that the codec refuses.
+pub fn ordinary_filter(column: &str) -> bool {
+    !matches!(column, "" | "0")
+        && column.bytes().all(|byte| byte.is_ascii_graphic())
+        && !column.starts_with(';')
+        && !column.contains(";;")
 }
 
 /// What htsjdk's codec does with a record that `htsjdk_vcf` has taken: its refusal, or the filters
@@ -242,7 +250,18 @@ fn settle(record: &mut VariantContext) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    // `VariantContext.validateFilters`, whose message has a stray `;'`.
+    let named = |name: &String| {
+        let plain = |byte: u8| byte.is_ascii_graphic() && byte != b';';
+        !name.is_empty() && name.bytes().all(plain)
+    };
+    match record.filters.iter().flatten().find(|name| !named(name)) {
+        Some(name) => Err(format!(
+            "Filter '{name}' contains an illegal character. It must conform to the regex \
+             ;'^[!-:<-~]+$"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `AbstractVCFCodec.generateException`.
@@ -389,6 +408,11 @@ mod tests {
             refused("1\t9\t.\tA\tC\t-5\t.\t."),
             format!("{at}BUG: log10PError cannot be > 0 : 1.0")
         );
+        for (column, name) in [(";q", ""), ("q;;r", ""), ("low q", "low q")] {
+            let told = format!("{at}Filter '{name}' contains an illegal character. ");
+            let refusal = refused(&format!("1\t9\t.\tA\tC\t.\t{column}\t."));
+            assert!(refusal.starts_with(&told), "{refusal}");
+        }
     }
 
     #[test]
