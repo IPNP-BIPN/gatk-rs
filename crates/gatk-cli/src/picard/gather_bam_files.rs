@@ -13,6 +13,7 @@ use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE, PORT_LIMITATION};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::text_parse::ValidationStringency;
 
 use super::add_comments_to_bam::{termination, Head};
 use super::{absolute, assert_readable, assert_writable, thrown};
@@ -70,7 +71,8 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 .and_then(|_| std::io::copy(&mut (&mut file).take(end), &mut out))
                 .map_err(|error| failed(&output, error))?;
         } else {
-            Head::read(input)?
+            // `findVirtualOffsetOfFirstRecordInBam` reads the header SILENT.
+            Head::read(input, ValidationStringency::Silent)?
                 .copy_records(&mut file, end, compression, &mut out)
                 .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?;
         }

@@ -48,6 +48,7 @@ use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::{SamHeader, SequenceRecord};
 use htsjdk_bam::record::{cg_tag, is_sentinel_cigar, BamRecord, DecodeError, MAX_CIGAR_OPERATORS};
 use htsjdk_bam::tag::TagValue;
+use htsjdk_bam::text_parse::ValidationStringency;
 use htsjdk_bgzf::read::{BgzfError, BgzfReader};
 use htsjdk_bgzf::vfp;
 
@@ -723,13 +724,157 @@ impl Prefetch {
 }
 
 /// [`read_header`] of the BAM at `path`, for a tool that copies its blocks and opens no source.
-pub fn bam_header(path: &Path) -> Result<(SamHeader, usize), ReadsError> {
-    read_header(&CompressedFile::open(path)?)
+pub fn bam_header(
+    path: &Path,
+    stringency: ValidationStringency,
+) -> Result<(SamHeader, usize), ReadsError> {
+    read_header(&CompressedFile::open(path)?, stringency)
+}
+
+/// A header's text as `SAMTextHeaderCodec.decode` takes it: up to the first line that is none of a
+/// header, without the lines and the fields it passes over. STRICT refuses the first of those, in
+/// its words; `file` is the source it names.
+///
+/// shortcut: a `DT` that is no ISO 8601 date is let through even when STRICT, since `decodeDate`
+/// then tries the JVM's own date formats, which are not ported; to be added with those.
+fn header_text(
+    text: &str,
+    file: &str,
+    stringency: ValidationStringency,
+) -> Result<String, ReadsError> {
+    let mut taken = String::with_capacity(text.len() + 12);
+    // A new `SAMFileHeader` has its version, which an `@HD` line then replaces where it stands.
+    taken.push_str("@HD\tVN:1.6\n");
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines = text.split('\n').take_while(|line| line.starts_with('@'));
+    for (at, line) in lines.enumerate() {
+        let refused = |message| ReadsError::Thrown {
+            class: SAM_FORMAT,
+            message,
+        };
+        // `reportErrorParsingLine`, which only notes it when not STRICT.
+        let report = |reason: String| match stringency {
+            ValidationStringency::Strict => Err(refused(format!(
+                "Error parsing SAM header. {reason}. Line:\n{line}; File {file}; Line number {}",
+                at + 1
+            ))),
+            _ => Ok(()),
+        };
+        let mut fields = line.strip_suffix('\t').unwrap_or(line).split('\t');
+        let kind = fields.next().unwrap_or_default();
+        // The tags without which the line is nothing.
+        let required: &[&str] = match kind {
+            "@CO" => {
+                // `addComment` puts its own `@CO` before what does not begin with one and a tab.
+                let prefix = if line == "@CO" { "@CO\t" } else { "" };
+                taken.extend([prefix, line, "\n"]);
+                continue;
+            }
+            "@HD" => &["VN"],
+            "@SQ" => &["SN", "LN"],
+            "@RG" | "@PG" => &["ID"],
+            _ => {
+                report("Unrecognized header record type".to_string())?;
+                continue;
+            }
+        };
+        let mut values: Vec<(&str, &str)> = Vec::new();
+        for field in fields {
+            let problem = format!("Problem parsing {kind} key:value pair");
+            let Some((key, value)) = field.split_once(':').filter(|(_, value)| !value.is_empty())
+            else {
+                report(problem)?;
+                continue;
+            };
+            match values.iter().find(|(known, _)| *known == key) {
+                Some((_, known)) if *known != value => {
+                    report(format!(
+                        "{problem} {key}:{value} clashes with {key}:{known}"
+                    ))?;
+                }
+                Some(_) => {}
+                None if key.len() != 2 => {
+                    report(format!("{problem} {key}:<value> key is not two characters"))?;
+                }
+                None => {
+                    let orders = [
+                        "unsorted",
+                        "queryname",
+                        "coordinate",
+                        "duplicate",
+                        "unknown",
+                    ];
+                    let known = key != "SO" || orders.contains(&value);
+                    if !known && stringency == ValidationStringency::Strict {
+                        return Err(refused(format!(
+                            "Found non-conforming header SO tag: {value}, exiting because \
+                             VALIDATION_STRINGENCY=STRICT"
+                        )));
+                    }
+                    values.push((key, if known { value } else { "unknown" }));
+                }
+            }
+        }
+        let value = |key: &str| {
+            values
+                .iter()
+                .find(|(known, _)| *known == key)
+                .map(|known| known.1)
+        };
+        let line_missing = |tag: &str| report(format!("{kind} line missing {tag} tag"));
+        if let Some(tag) = required.iter().find(|tag| value(tag).is_none()) {
+            line_missing(tag)?;
+            continue;
+        }
+        match kind {
+            "@HD" => {
+                let orders = ["none", "query", "reference"];
+                if let Some(order) = value("GO").filter(|order| !orders.contains(order)) {
+                    report(format!(
+                        "@HD line has non-conforming GO tag value: {order}."
+                    ))?;
+                }
+            }
+            "@SQ" => {
+                let length = value("LN").unwrap_or_default();
+                length.parse::<i32>().map_err(|_| ReadsError::Thrown {
+                    class: "java.lang.NumberFormatException",
+                    message: format!("For input string: \"{length}\""),
+                })?;
+            }
+            "@RG" => {
+                if value("SM").is_none() {
+                    line_missing("SM")?;
+                }
+                if let Some(size) = value("PI").filter(|size| size.parse::<i32>().is_err()) {
+                    report(format!("PI is not numeric: {size}"))?;
+                }
+            }
+            _ => {}
+        }
+        taken.push_str(kind);
+        for (key, value) in values {
+            let name = kind == "@SQ" && key == "SN";
+            let value = if name { sequence_name(value) } else { value };
+            taken.extend(["\t", key, ":", value]);
+        }
+        taken.push('\n');
+    }
+    Ok(taken)
+}
+
+/// `SAMSequenceRecord.truncateSequenceName`: up to the first whitespace.
+pub fn sequence_name(name: &str) -> &str {
+    let end = name.find([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    &name[..end.unwrap_or(name.len())]
 }
 
 /// `BAMFileReader.readHeader`, inflating only the blocks the header spans: the header, and where
 /// the records start.
-fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsError> {
+fn read_header(
+    compressed: &CompressedFile,
+    stringency: ValidationStringency,
+) -> Result<(SamHeader, usize), ReadsError> {
     let mut blocks = compressed.blocks_from(0);
     let mut inflated = Vec::new();
     // `BinaryCodec.readBytes`, whose stream the header's reader gives no name.
@@ -739,24 +884,34 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
             class: "java.lang.StringIndexOutOfBoundsException",
             message: format!("offset 0, count {length}, length 16"),
         })?;
-        while inflated.len() - at < length {
-            let block = blocks.next_block();
-            match block.map_err(|error| compressed.refused(error, address))? {
-                Some(block) => {
-                    inflated.extend_from_slice(&block.data);
-                    address += block.block_compressed_size as u64;
-                }
-                None => {
-                    return Err(ReadsError::Thrown {
-                        class: RUNTIME_EOF,
-                        message: format!(
-                            "Premature EOF. Expected {length} but only received {}; BinaryCodec in \
-                             readmode; streamed file (filename not available)",
-                            inflated.len() - at
-                        ),
-                    })
+        // `BlockCompressedInputStream.read` ends at an empty block with what it has, and is asked
+        // for the rest; one that begins with an empty block says the file is at its end.
+        let (mut received, mut taken) = (0, 0);
+        while received < length {
+            if inflated.len() == at + received {
+                let block = blocks.next_block();
+                let block = block.map_err(|error| compressed.refused(error, address))?;
+                address += (block.as_ref()).map_or(0, |block| block.block_compressed_size as u64);
+                match block.filter(|block| !block.data.is_empty()) {
+                    Some(block) => inflated.extend_from_slice(&block.data),
+                    None if taken > 0 => {
+                        taken = 0;
+                        continue;
+                    }
+                    None => {
+                        return Err(ReadsError::Thrown {
+                            class: RUNTIME_EOF,
+                            message: format!(
+                                "Premature EOF. Expected {length} but only received {received}; \
+                                 BinaryCodec in readmode; streamed file (filename not available)"
+                            ),
+                        })
+                    }
                 }
             }
+            let some = (inflated.len() - at - received).min(length - received);
+            received += some;
+            taken += some;
         }
         at += length;
         Ok(inflated[at - length..at].to_vec())
@@ -793,12 +948,7 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
         });
     }
     let length = int(read(4)?);
-    // `parseSQLine` passes over a line without either tag.
-    let named = |line: &&str| {
-        !line.starts_with("@SQ\t") || (line.contains("\tSN:") && line.contains("\tLN:"))
-    };
-    let text = string(read(length)?);
-    let text: String = text.split_inclusive('\n').filter(named).collect();
+    let text = header_text(&string(read(length)?), &compressed.name, stringency)?;
     let mut header = htsjdk_bam::reader::parse_header_text(&text);
     each_once(&header.sequences)?;
     let count = int(read(4)?);
@@ -820,6 +970,7 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
             return refused("Invalid BAM file header: missing sequence name in".to_string());
         }
         let name = string(read(length - 1)?);
+        let name = sequence_name(&name);
         // `readByte`, whose own words count nothing.
         read(1).map_err(|error| match error {
             ReadsError::Thrown {
@@ -834,7 +985,7 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
         })?;
         let length = int(read(4)?);
         if binary_only {
-            header.sequences.push(SequenceRecord::new(&name, length));
+            header.sequences.push(SequenceRecord::new(name, length));
         } else if header.sequences[index].name != name {
             return refused(format!(
                 "For sequence {index}, text and binary have different names in"
@@ -1198,7 +1349,7 @@ impl ReadsDataSource {
     /// refused when a traversal reaches it, and one an indexed query never reaches is never read.
     pub fn open_unindexed(path: &Path) -> Result<ReadsDataSource, ReadsError> {
         let compressed = CompressedFile::open(path)?;
-        let (header, records_start) = read_header(&compressed)?;
+        let (header, records_start) = read_header(&compressed, ValidationStringency::Silent)?;
         let bam = Bam {
             compressed,
             records_start,
@@ -1263,7 +1414,7 @@ impl ReadsDataSource {
         let opened = CompressedFile::open(&scratch);
         let _ = std::fs::remove_file(&scratch);
         let compressed = opened?;
-        let (header, records_start) = read_header(&compressed)?;
+        let (header, records_start) = read_header(&compressed, ValidationStringency::Silent)?;
         let bam = Bam {
             compressed,
             records_start,
@@ -2174,7 +2325,7 @@ impl ReadsDataSource {
     /// whole file inflated at once is what a split exists to avoid.
     pub fn open_for_splits(path: &Path, bai: Option<&Path>) -> Result<ReadsDataSource, ReadsError> {
         let compressed = CompressedFile::open(path)?;
-        let (header, records_start) = read_header(&compressed)?;
+        let (header, records_start) = read_header(&compressed, ValidationStringency::Silent)?;
         let index = match bai {
             Some(bai) => Self::read_reference_indexes(bai)?,
             None => Vec::new(),
