@@ -214,6 +214,12 @@ fn layouts(text: &str, root: &std::path::Path) {
         run(format!(
             "{options}{samples} --genomicsdb-workspace-path {workspace}"
         ));
+        if name == "merged-apart" {
+            let arrays = ["0", "1"].map(|array| format!("{workspace}/{array}/__array_schema.tdb"));
+            assert!(arrays
+                .iter()
+                .all(|array| std::path::Path::new(array).is_file()));
+        }
         if update {
             run(format!(
                 "GenomicsDBImport{c} --genomicsdb-update-workspace-path {workspace}"

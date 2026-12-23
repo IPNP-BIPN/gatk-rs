@@ -344,9 +344,10 @@ fn partitions(
         };
         (interval, contig.offset)
     };
-    let between = |(begin, end)| Partition {
-        // The native library names an array that is not on one contig by its first column.
-        name: i64::to_string(&begin),
+    let between = |(rank, (begin, end)): (usize, (i64, i64))| Partition {
+        // `updateConfigPartitionsAndLbUb` names an array that is not on one contig by its place in
+        // the list: the names' order for a workspace being updated, so "10" comes before "2".
+        name: rank.to_string(),
         begin,
         end,
         intervals: (vid.contigs.iter())
@@ -354,7 +355,7 @@ fn partitions(
             .map(whole)
             .collect(),
     };
-    merged.into_iter().map(between).collect()
+    merged.into_iter().enumerate().map(between).collect()
 }
 
 /// The samples and streams of a `callset.json` this port would have written, in row order; `None`
