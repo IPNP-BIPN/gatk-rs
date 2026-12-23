@@ -103,8 +103,7 @@ pub struct Filtered {
     pub no_called: Vec<bool>,
 }
 
-/// The whole traversal, which the cluster test makes non-local: a record's filters depend on its
-/// neighbours.
+/// Records that are the whole input, each with its neighbours among them.
 pub fn filter_records(
     records: &[VariantContext],
     site_expressions: &[MatchExp],
@@ -112,15 +111,26 @@ pub fn filter_records(
     mask: &Mask,
     arguments: &Arguments,
 ) -> Result<Vec<Filtered>, Refusal> {
-    let clusters = ClusterIndex::new(records, arguments);
+    let clusters = Clusters::new(records, arguments);
+    let (site, genotype) = (site_expressions, genotype_expressions);
+    filter_among(records, &clusters, site, genotype, mask, arguments)
+}
+
+/// The filters of `records`, whose neighbours `clusters` holds.
+pub fn filter_among(
+    records: &[VariantContext],
+    clusters: &Clusters,
+    site_expressions: &[MatchExp],
+    genotype_expressions: &[MatchExp],
+    mask: &Mask,
+    arguments: &Arguments,
+) -> Result<Vec<Filtered>, Refusal> {
     records
         .iter()
-        .enumerate()
-        .map(|(index, record)| {
+        .map(|record| {
             filter_one(
                 record,
-                &clusters,
-                index,
+                clusters,
                 site_expressions,
                 genotype_expressions,
                 mask,
@@ -165,34 +175,85 @@ impl Mask {
     }
 }
 
-/// The SNP starts of every contig, sorted, so the cluster test of one SNP reads only its window.
-pub struct ClusterIndex {
-    starts: std::collections::HashMap<String, Vec<i32>>,
-    /// The start each record was indexed under, `None` where it is not a SNP.
-    indexed: Vec<Option<i32>>,
-}
+/// The SNPs of every contig by start, so the cluster test of one SNP reads only those around it:
+/// the start, the stop, and the furthest stop of the SNPs up to it.
+#[derive(Default)]
+pub struct Clusters(std::collections::HashMap<String, Vec<(i64, i64, i64)>>);
 
-impl ClusterIndex {
+impl Clusters {
+    /// `records` is the whole input: GATK asks the file for a SNP's neighbours, so `-L` hides none.
     /// Empty when the window is closed, which is when no record is ever tested.
     pub fn new(records: &[VariantContext], arguments: &Arguments) -> Self {
-        let mut starts: std::collections::HashMap<String, Vec<i32>> = Default::default();
-        let mut indexed = Vec::new();
-        if arguments.cluster_window >= 1 {
-            indexed = records
-                .iter()
-                .map(|record| {
-                    is_snp(record).then(|| {
-                        starts
-                            .entry(record.contig.clone())
-                            .or_default()
-                            .push(record.start as i32);
-                        record.start as i32
-                    })
-                })
-                .collect();
-            starts.values_mut().for_each(|list| list.sort_unstable());
+        let mut clusters = Clusters::default();
+        clusters.add(records, arguments);
+        clusters
+    }
+
+    /// The SNPs of `records` beside those held, for a file read a part at a time.
+    pub fn add(&mut self, records: &[VariantContext], arguments: &Arguments) {
+        if arguments.cluster_window < 1 {
+            return;
         }
-        ClusterIndex { starts, indexed }
+        for vc in records.iter().filter(|vc| is_snp(vc)) {
+            let snps = self.0.entry(vc.contig.clone()).or_default();
+            snps.push((vc.start, vc.stop, vc.stop));
+        }
+        for snps in self.0.values_mut() {
+            snps.sort_unstable();
+            let mut furthest = i64::MIN;
+            for snp in snps {
+                furthest = furthest.max(snp.1);
+                snp.2 = furthest;
+            }
+        }
+    }
+
+    /// How many of `read`, in the file's order, have all their neighbours among them: a record that
+    /// starts further than the window after a SNP is needed for that, unless `read` is the `last`.
+    pub fn settled(read: &[VariantContext], last: bool, arguments: &Arguments) -> usize {
+        let window = i64::from(arguments.cluster_window);
+        let Some(end) = read.last().filter(|_| !last && window >= 1) else {
+            return read.len();
+        };
+        let waits = |vc: &VariantContext| vc.contig == end.contig && vc.stop + window >= end.start;
+        (read.iter().position(|vc| is_snp(vc) && waits(vc))).unwrap_or(read.len() - 1)
+    }
+
+    /// Lets go of the SNPs that no record from the first of `left` on is near.
+    pub fn leave(&mut self, left: &[VariantContext], arguments: &Arguments) {
+        let low = |vc: &VariantContext| vc.start - i64::from(arguments.cluster_window);
+        let first = left.first();
+        self.0.retain(|contig, snps| match first {
+            Some(first) if first.contig == *contig => {
+                snps.retain(|&(_, stop, _)| stop >= low(first));
+                true
+            }
+            _ => left.iter().any(|vc| vc.contig == *contig),
+        });
+    }
+
+    /// `areClusteredSNPs`: only SNPs count, as candidate and as neighbour.
+    ///
+    /// The run of `clusterSize` neighbours has to start at or before the record and nothing more:
+    /// it may end before it too, so the SNP after a cluster is filtered as long as the cluster is
+    /// in its window. The run spans less than the window, not as much.
+    fn hold(&self, vc: &VariantContext, arguments: &Arguments) -> bool {
+        let Some(snps) = self.0.get(&vc.contig).filter(|_| is_snp(vc)) else {
+            return false;
+        };
+        let window = i64::from(arguments.cluster_window);
+        let (low, high) = (vc.start - window, vc.stop + window);
+        let first = snps.partition_point(|&(_, _, furthest)| furthest < low);
+        let vicinity: Vec<i64> = snps[first..]
+            .iter()
+            .take_while(|&&(start, _, _)| start <= high)
+            .filter(|&&(_, stop, _)| stop >= low)
+            .map(|&(start, _, _)| start)
+            .collect();
+        let size = arguments.cluster_size as usize;
+        vicinity
+            .windows(size)
+            .any(|run| run[0] <= vc.start && run[size - 1] - run[0] < window)
     }
 }
 
@@ -200,12 +261,10 @@ fn is_snp(record: &VariantContext) -> bool {
     variant_type(record) == VariantType::Snp
 }
 
-/// One record's filters, against its neighbours. `record` is the `index`-th of those `clusters` was
-/// built from, or an allele-specific split of it.
+/// One record's filters, or those of an allele-specific split of it, its neighbours in `clusters`.
 pub fn filter_one(
     record: &VariantContext,
-    clusters: &ClusterIndex,
-    index: usize,
+    clusters: &Clusters,
     site_expressions: &[MatchExp],
     genotype_expressions: &[MatchExp],
     mask: &Mask,
@@ -228,7 +287,7 @@ pub fn filter_one(
         }
     }
 
-    if are_clustered_snps(record, clusters, index, arguments) {
+    if clusters.hold(record, arguments) {
         filters.push(CLUSTERED_SNP_FILTER_NAME.to_string());
     }
 
@@ -357,50 +416,6 @@ pub fn add_allele_and_site_filters(
         (false, _) => Some(site),
     };
     Some((encode_as_filters(&updated), filters))
-}
-
-/// `areClusteredSNPs`: a window below 1 disables it, and only SNPs count, as candidate and as
-/// neighbour.
-fn are_clustered_snps(
-    current: &VariantContext,
-    clusters: &ClusterIndex,
-    index: usize,
-    arguments: &Arguments,
-) -> bool {
-    if arguments.cluster_window < 1 {
-        return false;
-    }
-    if !is_snp(current) {
-        return false;
-    }
-    let start = current.start as i32;
-    // Every SNP of the contig whose start is within the window, this one as it now is.
-    let all = clusters
-        .starts
-        .get(&current.contig)
-        .map_or(&[][..], Vec::as_slice);
-    let low = all.partition_point(|&other| other < start - arguments.cluster_window);
-    let high = all.partition_point(|&other| other <= start + arguments.cluster_window);
-    let mut nearby = all[low..high].to_vec();
-    if let Some(indexed) = clusters.indexed.get(index).copied().flatten() {
-        if let Some(at) = nearby.iter().position(|&other| other == indexed) {
-            nearby.swap_remove(at);
-        }
-    }
-    nearby.push(start);
-    if (nearby.len() as i32) < arguments.cluster_size {
-        return false;
-    }
-
-    // Any run of `clusterSize` neighbours containing this one and spanning no more than the window.
-    let mut sorted = nearby;
-    sorted.sort_unstable();
-    let size = arguments.cluster_size as usize;
-    sorted.windows(size).any(|run| {
-        run.first().copied().unwrap_or(0) <= start
-            && start <= run.last().copied().unwrap_or(0)
-            && run[size - 1] - run[0] <= arguments.cluster_window
-    })
 }
 
 /// A `LinkedHashSet` keeps the first insertion and ignores the rest.
@@ -608,37 +623,42 @@ mod tests {
         }
     }
 
-    fn clustered_by_scan(records: &[VariantContext], index: usize, arguments: &Arguments) -> bool {
-        let current = &records[index];
-        if arguments.cluster_window < 1 || !is_snp(current) {
+    /// `areClusteredSNPs` as GATK writes it, over every record for every SNP.
+    fn clustered_by_scan(
+        records: &[VariantContext],
+        current: &VariantContext,
+        arguments: &Arguments,
+    ) -> bool {
+        let window = i64::from(arguments.cluster_window);
+        if window < 1 || !is_snp(current) {
             return false;
         }
-        let mut sorted: Vec<i32> = records
+        let mut starts: Vec<i64> = records
             .iter()
             .filter(|other| {
                 is_snp(other)
                     && other.contig == current.contig
-                    && other.start >= current.start - i64::from(arguments.cluster_window)
-                    && other.start <= current.start + i64::from(arguments.cluster_window)
+                    && other.stop >= current.start - window
+                    && other.start <= current.stop + window
             })
-            .map(|other| other.start as i32)
+            .map(|other| other.start)
             .collect();
-        if (sorted.len() as i32) < arguments.cluster_size {
-            return false;
+        starts.sort_unstable();
+        let n = arguments.cluster_size as usize - 1;
+        let mut first = 0;
+        while first + n < starts.len() && starts[first] <= current.start {
+            if starts[first + n] - starts[first] < window {
+                return true;
+            }
+            first += 1;
         }
-        sorted.sort_unstable();
-        let size = arguments.cluster_size as usize;
-        sorted.windows(size).any(|run| {
-            run[0] <= current.start as i32
-                && current.start as i32 <= run[size - 1]
-                && run[size - 1] - run[0] <= arguments.cluster_window
-        })
+        false
     }
 
     #[test]
     fn the_cluster_index_answers_as_the_scan_did() {
-        // Three contigs, unsorted, with repeated starts, indels, and runs that sit exactly on the
-        // window's edges and exactly at the cluster size.
+        // Three contigs, unsorted, with repeated starts, indels, SNPs whose END is further, and
+        // runs that sit exactly on the window's edges and exactly at the cluster size.
         let mut state: u64 = 0x2545_f491_4f6c_dd1d;
         let mut next = |bound: u64| {
             state = state
@@ -650,11 +670,12 @@ mod tests {
         for _ in 0..600 {
             let mut one = record(1 + next(400) as i32, next(4) != 0, &[], None);
             one.contig = ["chr1", "chr2", "chrX"][next(3) as usize].to_string();
+            one.stop += if next(20) == 0 { 60 } else { 0 };
             records.push(one);
         }
-        for start in [1000, 1010, 1020, 2000, 2010, 2011] {
-            records.push(record(start, true, &[], None));
-        }
+        records.extend(
+            [1000, 1010, 1020, 2000, 2010, 2011].map(|start| record(start, true, &[], None)),
+        );
         for window in [1, 5, 10, 30] {
             for size in [1, 2, 3, 4] {
                 let arguments = Arguments {
@@ -662,56 +683,67 @@ mod tests {
                     cluster_window: window,
                     ..Arguments::default()
                 };
-                let clusters = ClusterIndex::new(&records, &arguments);
-                for index in 0..records.len() {
-                    assert_eq!(
-                        are_clustered_snps(&records[index], &clusters, index, &arguments),
-                        clustered_by_scan(&records, index, &arguments),
-                        "window {window}, size {size}, record {index}"
-                    );
+                let clusters = Clusters::new(&records, &arguments);
+                // Read a part at a time, sorted as an indexed file is, each record answers the same.
+                let mut sorted = records.clone();
+                sorted.sort_by(|a, b| (&a.contig, a.start).cmp(&(&b.contig, b.start)));
+                let (mut held, mut read, mut answered) = (Clusters::default(), Vec::new(), 0);
+                for part in sorted.chunks(7).chain([&[][..]]) {
+                    held.add(part, &arguments);
+                    read.extend_from_slice(part);
+                    let settled = Clusters::settled(&read, part.is_empty(), &arguments);
+                    for one in read.drain(..settled) {
+                        assert_eq!(held.hold(&one, &arguments), clusters.hold(&one, &arguments));
+                        answered += 1;
+                    }
+                    held.leave(&read, &arguments);
                 }
-                // An allele-specific split put in a record's place, as the runner does it.
-                let mut replaced = records.clone();
-                for index in (0..records.len()).step_by(7) {
-                    let saved = replaced[index].clone();
-                    replaced[index].alleles = alleles(!is_snp(&saved));
-                    assert_eq!(
-                        are_clustered_snps(&replaced[index], &clusters, index, &arguments),
-                        clustered_by_scan(&replaced, index, &arguments),
-                        "split, window {window}, size {size}, record {index}"
-                    );
-                    replaced[index] = saved;
+                assert_eq!(answered, records.len());
+                for (index, one) in records.iter().enumerate() {
+                    // The record, and an allele-specific split of it that is no SNP or a SNP.
+                    let mut split = record(one.start as i32, !is_snp(one), &[], None);
+                    split.contig.clone_from(&one.contig);
+                    for one in [one, &split] {
+                        assert_eq!(
+                            clusters.hold(one, &arguments),
+                            clustered_by_scan(&records, one, &arguments),
+                            "window {window}, size {size}, record {index}"
+                        );
+                    }
                 }
             }
         }
     }
 
+    /// Measured on GATK 4.7.0.0 with these positions: a run as long as the window is no cluster, an
+    /// indel is never in one, and the SNP a window after two at one position is filtered with them.
     #[test]
     fn the_cluster_test_ignores_indels_and_a_narrow_window() {
-        let records = vec![
-            record(1000, true, &[], None),
-            record(1005, false, &[], None),
-            record(1010, true, &[], None),
-            record(1015, true, &[], None),
-            record(9000, true, &[], None),
-        ];
-        let wide = Arguments {
-            cluster_size: 3,
-            cluster_window: 20,
-            ..Arguments::default()
-        };
-        let kept = filter_records(&records, &[], &[], &Mask::default(), &wide).expect("answers");
-        let rendered: Vec<String> = kept.iter().map(rendered_filters).collect();
-        assert_eq!(
-            rendered,
-            vec!["SnpCluster", "PASS", "SnpCluster", "SnpCluster", "PASS"]
-        );
-
-        let narrow = Arguments {
-            cluster_window: 5,
-            ..wide
-        };
-        let kept = filter_records(&records, &[], &[], &Mask::default(), &narrow).expect("answers");
-        assert!(kept.iter().all(|one| rendered_filters(one) == "PASS"));
+        let records: Vec<VariantContext> = [500, 500, 520, 600, 605, 610, 700, 704, 709]
+            .iter()
+            .map(|&start| record(start, start != 704, &[], None))
+            .collect();
+        for (cluster_size, cluster_window, clustered) in [
+            (2, 9, vec![500, 500, 600, 605, 610]),
+            (2, 10, vec![500, 500, 600, 605, 610, 700, 709]),
+            (2, 20, vec![500, 500, 520, 600, 605, 610, 700, 709]),
+            (3, 10, vec![]),
+            (3, 11, vec![600, 605, 610]),
+        ] {
+            let arguments = Arguments {
+                cluster_size,
+                cluster_window,
+                ..Arguments::default()
+            };
+            let kept = filter_records(&records, &[], &[], &Mask::default(), &arguments);
+            let filters: Vec<String> = (kept.expect("answers").iter())
+                .map(rendered_filters)
+                .collect();
+            let found: Vec<i64> = (records.iter().zip(&filters))
+                .filter(|(_, filters)| *filters == "SnpCluster")
+                .map(|(one, _)| one.start)
+                .collect();
+            assert_eq!(found, clustered, "{cluster_size} in {cluster_window}");
+        }
     }
 }

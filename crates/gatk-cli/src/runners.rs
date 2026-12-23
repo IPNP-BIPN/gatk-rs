@@ -5692,9 +5692,10 @@ pub fn variant_filtration(parser: &Parser) -> Outcome {
 }
 
 /// The tool, its records read, filtered and written a chunk at a time when `stream` says so and
-/// no record's filters depend on another's or on what the whole path checks first: a `--mask` that
-/// has its index, no `--cluster-window-size`, no `--max-variants-per-shard`, a header declaring its
-/// contigs (the index's dictionary is the whole path's) and no BCF to write, which is held whole.
+/// nothing depends on what the whole path checks first: a `--mask` that has its index, so an input
+/// under `--cluster-window-size` (and no filters by allele), no `--max-variants-per-shard`, a header
+/// declaring its contigs (the index's dictionary is the whole path's) and no BCF to write, which is
+/// held whole.
 fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::variant_filtration as filtration;
 
@@ -5712,7 +5713,8 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     } = start;
     if streamed
         && (argument(parser, "mask").is_some_and(|path| !has_feature_index(&path))
-            || number_or(parser, "cluster-window-size", 0) >= 1
+            || (number_or(parser, "cluster-window-size", 0) >= 1
+                && (!has_feature_index(&input) || flag(parser, "apply-allele-specific-filters")))
             || number_or(parser, "max-variants-per-shard", 0) > 0)
     {
         return Err(streamed_run_restart());
@@ -5741,7 +5743,14 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         .map(feature_queries::FeatureQueries::open)
         .transpose()?;
 
-    let mut file = driving_vcf(&input, &text, intervals.as_deref())?;
+    // A SNP's neighbours in the window may be outside of the intervals.
+    let window = number_or(parser, "cluster-window-size", 0);
+    let reached = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref())
+        .filter(|_| window >= 1);
+    let around = reached.map(|reached| widened(reached, window));
+    let spans = around.as_deref().or(intervals.as_deref());
+    let reached = reached.map(|reached| gatk_engine::interval::build_detector(reached.to_vec()));
+    let mut file = driving_vcf(&input, &text, spans)?;
 
     // `onTraversalStart`'s refusals, in its order.
     let bad_value = |name: &str, why: &str| {
@@ -5834,9 +5843,11 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     if tool_arguments.cluster_window >= 1 && !has_feature_index(&input) && kept.iter().any(is_snp) {
         return Err(feature_queries::unindexed(&input));
     }
-    // The records' filters and genotypes, a chunk of them at a time when streamed: with no cluster
-    // window, a record's filters read no other record.
-    let mut filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>|
+    let mut clusters = filtration::Clusters::new(&file.records, &tool_arguments);
+    // The records' filters and genotypes, a chunk of them at a time when streamed: of the others, a
+    // record's filters read those `clusters` holds.
+    let mut filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>,
+                            clusters: &filtration::Clusters|
      -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
         // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, which
         // has no filter yet.
@@ -5853,9 +5864,12 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
             // A record that has the mask's filter already is not asked about.
             let masked = |record: &htsjdk_vcf::variant::VariantContext| {
                 !tool_arguments.invalidate_previous_filters
-                    && (record.filters.iter().flatten()).any(|name| *name == tool_arguments.mask_name)
+                    && (record.filters.iter().flatten())
+                        .any(|name| *name == tool_arguments.mask_name)
             };
-            let whole = kept.iter().filter(|record| !allele_specific && !masked(record));
+            let whole = kept
+                .iter()
+                .filter(|record| !allele_specific && !masked(record));
             for record in whole.chain(splits.iter().flatten()) {
                 let extension = tool_arguments.mask_extension;
                 let start = (record.start as i32).saturating_sub(extension).max(1);
@@ -5869,25 +5883,16 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         let filtered = if allele_specific {
             Vec::new()
         } else {
-            filtration::filter_records(&kept, &site, &genotype, &mask, &tool_arguments)
+            let (site, genotype) = (&site, &genotype);
+            filtration::filter_among(&kept, clusters, site, genotype, &mask, &tool_arguments)
                 .map_err(refused_match)?
         };
-        // The neighbours a cluster test reads are the file's, around the split.
-        let clusters = filtration::ClusterIndex::new(&kept, &tool_arguments);
         let mut allele_filters: Vec<Vec<Vec<String>>> = Vec::new();
-        for (index, split) in splits.iter().enumerate() {
+        for split in &splits {
             let filters = split.iter().map(|split| {
                 let (site, genotype, mask) = (&site, &genotype, &mask);
-                filtration::filter_one(
-                    split,
-                    &clusters,
-                    index,
-                    site,
-                    genotype,
-                    mask,
-                    &tool_arguments,
-                )
-                .map(|one| one.filters.unwrap_or_default())
+                filtration::filter_one(split, clusters, site, genotype, mask, &tool_arguments)
+                    .map(|one| one.filters.unwrap_or_default())
             });
             allele_filters.push(filters.collect::<Result<_, _>>().map_err(refused_match)?);
         }
@@ -5948,7 +5953,7 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     if to_bcf {
         sources.extend((kept.iter()).map(|record| crate::bcf::source_of(&file.header, record)));
     }
-    let mut written = filter_chunk(kept)?;
+    let mut written = filter_chunk(kept, &clusters)?;
 
     // The header gains one `##FILTER` line per filter this run can apply, in the reference's own
     // order: the clustered-SNP name first when the window is open, then the site expressions, then
@@ -6114,25 +6119,38 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
             gatk_engine::feature_reader::read_vcf(&text).map_err(|_| streamed_run_restart())?;
         apply_sites_only(parser, &mut file.header, &mut []);
         let mut sink = RecordSink::open(parser, &output, &file.header);
-        let mut records = match driving_records(&input, &source, intervals.as_deref()) {
+        let mut records = match driving_records(&input, &source, spans) {
             Ok(records) if genotypes => records,
             Ok(records) => records.deferring(&source),
             Err(_) => return sink.restart(),
         };
+        let mut read = Vec::with_capacity(4096);
         loop {
-            let mut chunk = Vec::with_capacity(4096);
+            let held = read.len();
             for record in records.by_ref().take(4096) {
                 match record {
-                    Ok(record) => chunk.push(record),
+                    Ok(record) => read.push(record),
                     Err(_) => return sink.restart(),
                 }
             }
-            if chunk.is_empty() {
-                break;
+            let last = read.len() == held;
+            clusters.add(&read[held..], &tool_arguments);
+            let settled = filtration::Clusters::settled(&read, last, &tool_arguments);
+            let left = read.split_off(settled);
+            let mut chunk = std::mem::replace(&mut read, left);
+            if let Some(reached) = &reached {
+                chunk.retain(|one| {
+                    reached.overlaps_any(&one.contig, one.start as i32, one.stop as i32)
+                });
             }
-            let written = filter_chunk(chunk).map(|mut filtered| sink.write(&mut filtered, &keep));
+            let filtered = filter_chunk(chunk, &clusters);
+            clusters.leave(&read, &tool_arguments);
+            let written = filtered.map(|mut filtered| sink.write(&mut filtered, &keep));
             if written != Ok(true) {
                 return sink.restart();
+            }
+            if last {
+                break;
             }
         }
         return sink.finish();
@@ -6198,6 +6216,29 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         Some(refusal) => Err(refusal),
         None => Ok(None),
     }
+}
+
+/// `intervals`, sorted, with `window` bases more on both sides, those that then meet made one.
+fn widened(
+    intervals: &[gatk_engine::interval::SimpleInterval],
+    window: i32,
+) -> Vec<gatk_engine::interval::SimpleInterval> {
+    let mut wide: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
+    for interval in intervals {
+        let start = interval.start.saturating_sub(window).max(1);
+        let end = interval.end.saturating_add(window);
+        match wide.last_mut() {
+            Some(before) if before.contig == interval.contig && start <= before.end => {
+                before.end = end.max(before.end);
+            }
+            _ => wide.push(gatk_engine::interval::SimpleInterval {
+                contig: interval.contig.clone(),
+                start,
+                end,
+            }),
+        }
+    }
+    wide
 }
 
 /// `calculateChromosomeCounts(vc, attributes, true, samples)`, which `setFilteredGenotypeToNocall`
