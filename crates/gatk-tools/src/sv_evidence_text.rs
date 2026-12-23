@@ -51,7 +51,7 @@ impl Kind {
             .find(|kind| kind.class() == feature_type)
     }
 
-    fn tabix(self) -> TabixFormat {
+    pub(crate) fn tabix(self) -> TabixFormat {
         match self {
             Kind::Depth => TabixFormat::new(ZERO_BASED, 1, 2, 3, b'#', 1),
             _ => TabixFormat::new(ZERO_BASED, 1, 2, 2, b'#', 0),
@@ -121,7 +121,19 @@ fn illegal(message: String) -> Refusal {
 
 /// `Integer.parseUnsignedInt`.
 fn unsigned(field: &str) -> Result<i32, Refusal> {
-    let value = field.parse::<u32>().map_err(|_| not_a_number(field))?;
+    let refusal = |message| ("java.lang.NumberFormatException", message);
+    if field.starts_with('-') {
+        return Err(refusal(format!(
+            "Illegal leading minus sign on unsigned string {field}."
+        )));
+    }
+    // Read as a `long`, whose own range is refused as text that is no number.
+    let value = field.parse::<i64>().map_err(|_| not_a_number(field))?;
+    let value = u32::try_from(value).map_err(|_| {
+        refusal(format!(
+            "String value {field} exceeds range of unsigned int."
+        ))
+    })?;
     Ok(value as i32)
 }
 

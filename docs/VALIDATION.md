@@ -115,7 +115,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | ComposeSTRTableFile | gatk-rs | oracle-backed | 12 suite | 0 suite | 23/23 (100.0%) | 2 | 2371 probes (+23), 0/15 diverge | 3/3 | 7 | 0 | none | yes |
 | Concordance | gatk-rs | oracle-backed | 84 suite | 0 suite | 16/16 (100.0%) | 2 | 2517 probes (+17), 0/7 diverge | 6/24 | 4 | 0 | none | tests |
 | CondenseDepthEvidence | gatk-rs | oracle-backed | 234 suite | 0 suite | 29/29 (100.0%) | 2 | 2201 probes (+3), 0/9 diverge | 2/2 | 5 | 0 | none | yes |
-| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 86 suite | 5 suite | 22/22 (100.0%) | 2 | 2383 probes (+7), 0/11 diverge | 2/2 | 5 | 0 | none | yes |
+| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 156 suite | 5 suite | 22/22 (100.0%) | 2 | 2383 probes (+7), 0/11 diverge | 2/2 | 5 | 0 | none | yes |
 | ConvertHaplotypeDatabaseToVcf | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ConvertHeaderlessHadoopBamShardToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 15/15 (100.0%) | 2 | 985 probes (+2), 0/6 diverge | 1/1 | 6 | 0 | none | yes |
 | ConvertSequencingArtifactToOxoG | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -205,7 +205,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | IdentifyContaminant | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | IlluminaBasecallsToFastq | picard-rs | oracle-backed | not vendored | not vendored | 30/30 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | IlluminaBasecallsToSam | picard-rs | oracle-backed | not vendored | not vendored | 31/31 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| IndexFeatureFile | gatk-rs | oracle-backed | 36278 suite | 0 suite | 10/10 (100.0%) | 2 | 1216 probes (+7), 0/8 diverge | 19/23 (1 inapplicable) | 5 | 0 | none | tests |
+| IndexFeatureFile | gatk-rs | oracle-backed | 36555 suite | 0 suite | 10/10 (100.0%) | 2 | 1216 probes (+7), 0/8 diverge | 19/23 (1 inapplicable) | 5 | 0 | none | tests |
 | IntervalListToBed | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | IntervalListTools | picard-rs | oracle-backed | not vendored | not vendored | 34/34 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | JointGermlineCNVSegmentation | gatk-rs | oracle-backed | 258 suite | 0 suite | 23/23 (100.0%) | 2 | 4420 probes (+2), 0/13 diverge | 5/5 | 9 | 0 | run_array:md5-of-compressed | quarantine |
@@ -262,7 +262,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintReads | gatk-rs | oracle-backed | 36899 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 144/147 (4 inapplicable) | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 1/1 | 4 | 0 | none | yes |
 | PrintReadsSpark | gatk-rs | oracle-backed | 27 | 11 | 25/25 (100.0%) | 2 | 2332 probes (+4), 0/11 diverge | 69/69 (1 unextracted, 2 inapplicable) | 6 | 0 | none | tests |
-| PrintSVEvidence | gatk-rs | oracle-backed | 395 suite | 0 suite | 17/17 (100.0%) | 2 | 2287 probes (+0), 0/9 diverge | 8/8 | 8 | 0 | none | yes |
+| PrintSVEvidence | gatk-rs | oracle-backed | 997 suite | 0 suite | 17/17 (100.0%) | 2 | 2287 probes (+0), 0/9 diverge | 8/8 | 8 | 0 | none | yes |
 | PrintVariantsSpark | gatk-rs | oracle-backed | 19 | 5 | 27/27 (100.0%) | 2 | 2245 probes (+2), 0/9 diverge | 0/0 (1 inapplicable) | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | yes |
 | QualityScoreDistribution | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | QualityScoreDistributionSpark | gatk-rs | oracle-backed | 6 | 2 | 23/23 (100.0%) | 2 | 2138 probes (+4), 0/14 diverge | 1/8 | 4 | 1 | none; limit [array-wall-clock](#array-wall-clock) | tests, held-out |
@@ -1620,7 +1620,7 @@ Every row reaches the pinned htsget-rs server run_array.py starts beside it, ser
 
 ### IndexFeatureFile
 
-Suites: `index-feature-file`, `tool-argument-declarations`, `tool-argument-enums`.
+Suites: `index-feature-file`, `tool-argument-declarations`, `tool-argument-enums`, `evidence-files`.
 
 Inputs: `indexed.bcf`, `reads.bam`, `reads.vcf`, `reads.vcf.gz`, `regions.bed`.
 

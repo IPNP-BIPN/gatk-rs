@@ -60,6 +60,176 @@ enum Index {
     Bcf,
 }
 
+impl Index {
+    /// The index beside the feature file at `path`, as htsjdk's reader of the file opens it; `None`
+    /// where there is none.
+    fn of(path: &str) -> Result<Option<Self>, Thrown> {
+        let refused = || uninitialized(path);
+        let index_path = index_feature_file::default_output(path);
+        let Ok(bytes) = std::fs::read(&index_path) else {
+            return Ok(None);
+        };
+        let file = File::open(path).map_err(|_| refused())?;
+        if !has_block_compressed_extension(path) {
+            let index = TribbleIndex::read(&bytes).map_err(|_| unread_index(&bytes))?;
+            return Ok(Some(Index::Text(index, file)));
+        }
+        let text = htsjdk_bgzf::read::BgzfReader::new(BufReader::new(file));
+        let reader = TabixReader::new(text, &bytes).map_err(|error| match error {
+            // The one refusal GATK does not wrap: no `TribbleException`.
+            TabixReadError::Io(error) if breaks_off(&error) => Thrown::non_user(
+                "htsjdk.samtools.FileTruncatedException",
+                format!("Premature end of file: {}", java_absolute_path(&index_path)),
+            ),
+            _ => refused(),
+        })?;
+        Ok(Some(Index::BlockCompressed(Box::new(reader))))
+    }
+}
+
+/// A feature file no reader is made of.
+fn uninitialized(path: &str) -> Thrown {
+    Thrown::non_user(
+        "org.broadinstitute.hellbender.exceptions.GATKException",
+        format!("Error initializing feature reader for path {path}"),
+    )
+}
+
+/// A codec whose features are a line each, over its file: the record of a line, `None` for a line
+/// that holds none, or what the file's reader throws there. The place it says is asked for only then.
+pub(super) type Decode =
+    Box<dyn Fn(&str, &dyn Fn() -> String) -> Result<Option<evidence_text::Record>, Thrown> + Send>;
+
+/// `FeatureIntervalIterator` over the indexed text file at `path`: the records that overlap each of
+/// `intervals`, once, read and decoded on a thread of their own.
+pub(super) fn within(
+    path: &str,
+    intervals: Vec<gatk_engine::interval::SimpleInterval>,
+    decode: Decode,
+) -> Result<EvidenceRecords, Thrown> {
+    /// How many are handed over at once, and how many times before the reader waits.
+    const TOGETHER: usize = 256;
+    const AHEAD: usize = 8;
+    let mut index = Index::of(path)?.ok_or_else(|| uninitialized(path))?;
+    let path = path.to_string();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(AHEAD);
+    let mut reader = Some(std::thread::spawn(move || {
+        let mut some = Vec::new();
+        // `false` once nobody reads the records any more.
+        let mut hand = |record| {
+            some.push(record);
+            some.len() < TOGETHER || sender.send(std::mem::take(&mut some)).is_ok()
+        };
+        if let Err(refused) = walk(&path, &mut index, &intervals, &decode, &mut |one| {
+            hand(Ok(one))
+        }) {
+            hand(Err(refused));
+        }
+        let _ = sender.send(some);
+    }));
+    let mut records = receiver.into_iter().flatten();
+    Ok(Box::new(read_ahead(std::iter::from_fn(move || {
+        let next = records.next();
+        if next.is_none() {
+            if let Some(Err(panic)) = reader.take().map(std::thread::JoinHandle::join) {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        next
+    }))))
+}
+
+/// The queries of [`within`], one after the other; `hand` says whether to go on.
+fn walk(
+    path: &str,
+    index: &mut Index,
+    intervals: &[gatk_engine::interval::SimpleInterval],
+    decode: &Decode,
+    hand: &mut dyn FnMut(evidence_text::Record) -> bool,
+) -> Result<(), Thrown> {
+    for (at, interval) in intervals.iter().enumerate() {
+        let previous = at.checked_sub(1).map(|at| &intervals[at]);
+        // One that overlaps the interval before was handed over there.
+        let mut novel = |record: evidence_text::Record| {
+            let Some(previous) = previous else {
+                return Ok(hand(record));
+            };
+            let record = walked(record)?;
+            let seen = previous.contig == record.contig
+                && previous.start <= record.end
+                && record.start <= previous.end;
+            Ok(seen || hand(record))
+        };
+        let (contig, start, end) = (&interval.contig, interval.start, interval.end);
+        // A query gives a record once it has read the next one.
+        let mut held: Option<evidence_text::Record> = None;
+        // Whether to go on with the block, and with the walk.
+        let mut read = |line: &str| -> Result<(bool, bool), Thrown> {
+            let place = || match &held {
+                Some(last) => {
+                    place_after(Some((&last.contig[..], last.start.into(), last.end.into())))
+                }
+                None => format!("at the first queried after {contig}:{start}"),
+            };
+            let Some(record) = decode(line, &place)? else {
+                return Ok((true, true));
+            };
+            let other = |held: &evidence_text::Record| held.contig != record.contig;
+            if record.start > end || held.as_ref().is_some_and(other) {
+                return Ok((false, true));
+            }
+            if record.end < start {
+                return Ok((true, true));
+            }
+            let on = held.replace(record).map_or(Ok(true), &mut novel)?;
+            Ok((on, on))
+        };
+        match index {
+            Index::Text(index, _) => {
+                // A contig the index does not name has no feature.
+                let blocks = index.blocks(contig, start - 1, end).unwrap_or_default();
+                let mut line = String::new();
+                for block in blocks {
+                    let broken = |error| broken_input(path, error);
+                    let mut file = File::open(path).map_err(broken)?;
+                    file.seek(SeekFrom::Start(block.start as u64))
+                        .map_err(broken)?;
+                    let text = BufReader::new(file.take(block.size as u64));
+                    let mut lines = LineReader::new(Box::new(text), false);
+                    while lines.next_line(&mut line).map_err(broken)? {
+                        match read(&line)? {
+                            (_, false) => return Ok(()),
+                            (false, _) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Index::BlockCompressed(reader) => {
+                for line in reader.query_name(contig, start - 1, end) {
+                    let line = line.map_err(|error| match error {
+                        TabixReadError::Io(error) => broken_input(path, error),
+                        TabixReadError::NumberFormat(_) => {
+                            Thrown::non_user("java.lang.NumberFormatException", error.message())
+                        }
+                        _ => Thrown::non_user(PORT_FAILURE, error.message()),
+                    })?;
+                    match read(&String::from_utf8_lossy(&line))? {
+                        (_, false) => return Ok(()),
+                        (false, _) => break,
+                        _ => {}
+                    }
+                }
+            }
+            Index::Bcf => unreachable!("no text"),
+        }
+        if !held.map_or(Ok(true), &mut novel)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct FeatureQueries {
     path: String,
     codec: Codec,
@@ -84,12 +254,7 @@ impl FeatureQueries {
     /// The file opened, its header read, as `FeatureManager` opens each feature input of a variant
     /// walker at startup.
     pub(super) fn open(path: &str) -> Result<Self, Thrown> {
-        let refused = || {
-            Thrown::non_user(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                format!("Error initializing feature reader for path {path}"),
-            )
-        };
+        let refused = || uninitialized(path);
         feature_file_refusal(path)?;
         let open = || File::open(path).map_err(|_| refused());
         let compressed = has_block_compressed_extension(path);
@@ -143,26 +308,7 @@ impl FeatureQueries {
                 index_feature_file::Refusal::NoSuitableCodecs { path }.message(),
             ));
         };
-        let index_path = index_feature_file::default_output(path);
-        let index = match std::fs::read(&index_path) {
-            Err(_) => None,
-            Ok(bytes) if compressed => {
-                let text = htsjdk_bgzf::read::BgzfReader::new(BufReader::new(open()?));
-                let reader = TabixReader::new(text, &bytes).map_err(|error| match error {
-                    // The one refusal GATK does not wrap: no `TribbleException`.
-                    TabixReadError::Io(error) if breaks_off(&error) => Thrown::non_user(
-                        "htsjdk.samtools.FileTruncatedException",
-                        format!("Premature end of file: {}", java_absolute_path(&index_path)),
-                    ),
-                    _ => refused(),
-                })?;
-                Some(Index::BlockCompressed(Box::new(reader)))
-            }
-            Ok(bytes) => {
-                let index = TribbleIndex::read(&bytes).map_err(|_| unread_index(&bytes))?;
-                Some(Index::Text(index, open()?))
-            }
-        };
+        let index = Index::of(path)?;
         Ok(FeatureQueries {
             lines: read,
             ..Self::new(path, codec, index, Vec::new())

@@ -160,6 +160,15 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
             ));
         }
     }
+    // A `.bci` is taken by its name, and its codec has no `decodeLoc` to index it with.
+    if gatk_tools::sv_feature_codecs::find(&input)
+        .is_some_and(|codec| codec.encoding == gatk_tools::sv_feature_codecs::Encoding::Bci)
+    {
+        return Err(Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            "unimplemented method",
+        ));
+    }
     // A BCF's records are read by its own codec below, and its bytes are no text.
     let text = if crate::bcf::is_bcf(&input) {
         String::new()
@@ -26136,10 +26145,10 @@ struct EvidenceInput {
     records: EvidenceFile,
 }
 
-/// The records before the walk's intervals are known: a text file's are read in its order and then
-/// picked, and a `.bci` is queried by its own index.
+/// The records before the walk's intervals are known: a text file's in its order, with the codec that
+/// reads them where an interval's are, and a `.bci`, which is queried by its own index.
 enum EvidenceFile {
-    Text(EvidenceRecords),
+    Text(EvidenceRecords, feature_queries::Decode),
     Bci(Box<sv_bci::Reader<std::io::BufReader<std::fs::File>>>),
 }
 
@@ -26186,7 +26195,7 @@ fn open_evidence(wanted: &str, input: &str) -> Result<EvidenceInput, Thrown> {
             records: EvidenceFile::Bci(Box::new(file)),
         });
     }
-    let path = input.to_string();
+    let (path, whole) = (input.to_string(), input.to_string());
     let mut lines = crate::picard::vcf_lines(input).ok_or_else(|| missing_feature_input(input))?;
     let mut line = String::new();
     let mut samples = Vec::new();
@@ -26205,6 +26214,11 @@ fn open_evidence(wanted: &str, input: &str) -> Result<EvidenceInput, Thrown> {
         }
         samples = columns[3..].to_vec();
     }
+    let decode = move |line: &str, place: &dyn Fn() -> String| {
+        evidence_text::decode(kind, line)
+            .map_err(|(class, message)| unread_line(Some(&path), line, class, &message, &place()))
+    };
+    let codec: feature_queries::Decode = Box::new(decode.clone());
     // The last record read, by its place.
     let mut last: Option<(String, i32, i32)> = None;
     let records = read_ahead(std::iter::from_fn(move || loop {
@@ -26212,36 +26226,29 @@ fn open_evidence(wanted: &str, input: &str) -> Result<EvidenceInput, Thrown> {
             match lines.next_line(&mut line) {
                 Ok(true) => {}
                 Ok(false) => return None,
-                Err(error) => return Some(Err(broken_input(&path, error))),
+                Err(error) => return Some(Err(broken_input(&whole, error))),
             }
         }
-        match evidence_text::decode(kind, &line) {
-            Ok(None) => {}
-            Ok(Some(record)) => {
-                let (contig, start, end) = last.get_or_insert_default();
-                contig.clone_from(&record.contig);
-                (*start, *end) = (record.start, record.end);
-                return Some(Ok(record));
-            }
-            Err((class, message)) => {
-                let last = (last.as_ref())
-                    .map(|(contig, start, end)| (&contig[..], (*start).into(), (*end).into()));
-                let place = place_after(last);
-                return Some(Err(unread_line(
-                    Some(&path),
-                    &line,
-                    class,
-                    &message,
-                    &place,
-                )));
-            }
+        let place = || {
+            let last = (last.as_ref())
+                .map(|(contig, start, end)| (&contig[..], (*start).into(), (*end).into()));
+            place_after(last)
+        };
+        let record = decode(&line, &place);
+        if let Ok(Some(record)) = &record {
+            let (contig, start, end) = last.get_or_insert_default();
+            contig.clone_from(&record.contig);
+            (*start, *end) = (record.start, record.end);
+        }
+        if let Some(record) = record.transpose() {
+            return Some(record);
         }
     }));
     Ok(EvidenceInput {
         kind,
         samples,
         dictionary: None,
-        records: EvidenceFile::Text(Box::new(records)),
+        records: EvidenceFile::Text(Box::new(records), codec),
     })
 }
 
@@ -26279,19 +26286,22 @@ fn open_counts(input: &str) -> Result<(SamHeader, String, EvidenceFile), Thrown>
         })?;
     let header = std::mem::take(&mut counts.header);
     let sample = std::mem::take(&mut counts.sample);
-    let records = read_ahead(counts.map(|count| match count {
-        Ok(count) => Ok(count.into()),
-        Err(refused) => Err(Thrown {
-            failure: if refused.user {
-                Failure::User
-            } else {
-                Failure::Other
-            },
-            exception: refused.java_class,
-            message: Some(refused.message),
-        }),
-    }));
-    Ok((header, sample, EvidenceFile::Text(Box::new(records))))
+    let refused = |refused: convert::Refused| Thrown {
+        failure: if refused.user {
+            Failure::User
+        } else {
+            Failure::Other
+        },
+        exception: refused.java_class,
+        message: Some(refused.message),
+    };
+    let records = read_ahead(counts.map(move |count| count.map(Into::into).map_err(refused)));
+    let codec = move |line: &str, _: &dyn Fn() -> String| {
+        let count = convert::decode_line(line).map_err(refused)?;
+        Ok(count.map(Into::into))
+    };
+    let records = EvidenceFile::Text(Box::new(records), Box::new(codec));
+    Ok((header, sample, records))
 }
 
 /// The feature a walker hands to its tool, for which it makes a `SimpleInterval` first.
@@ -26358,33 +26368,16 @@ fn evidence_within(
     require_feature_index(input, intervals)?;
     let intervals = gatk_engine::variant_source::intervals_for_traversal(intervals);
     let read = |record: Result<_, BciError>| record.map_err(bci_refusal);
-    let (records, intervals) = match (file, intervals) {
-        (EvidenceFile::Text(records), Some(intervals)) => (records, intervals),
-        (EvidenceFile::Text(records), None) => return Ok(records),
-        (EvidenceFile::Bci(file), Some(intervals)) => {
-            let records = file.within(intervals.to_vec()).map(read);
-            return Ok(Box::new(read_ahead(records)));
+    Ok(match (file, intervals) {
+        (EvidenceFile::Text(_, codec), Some(intervals)) => {
+            return feature_queries::within(input, intervals.to_vec(), codec)
         }
-        (EvidenceFile::Bci(file), None) => return Ok(Box::new(file.records().map(read))),
-    };
-    // The intervals are merged, so on one contig their ends are in order too.
-    let mut spans: std::collections::HashMap<String, Vec<(i32, i32)>> =
-        std::collections::HashMap::new();
-    for interval in intervals {
-        spans
-            .entry(interval.contig.clone())
-            .or_default()
-            .push((interval.start, interval.end));
-    }
-    Ok(Box::new(records.filter(move |record| {
-        let Ok(record) = record else { return true };
-        spans.get(&record.contig).is_some_and(|spans| {
-            let first = spans.partition_point(|(_, end)| *end < record.start);
-            spans
-                .get(first)
-                .is_some_and(|(start, _)| *start <= record.end)
-        })
-    })))
+        (EvidenceFile::Text(records, _), None) => records,
+        (EvidenceFile::Bci(file), Some(intervals)) => {
+            Box::new(read_ahead(file.within(intervals.to_vec()).map(read)))
+        }
+        (EvidenceFile::Bci(file), None) => Box::new(file.records().map(read)),
+    })
 }
 
 /// The sink of an SV evidence tool, its file and its codec chosen by the output's name.

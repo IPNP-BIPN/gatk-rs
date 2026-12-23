@@ -8994,6 +8994,7 @@
         "CondenseDepthEvidence",
         "ConvertCountsToDepthFile",
         "ExampleMultiFeatureWalker",
+        "IndexFeatureFile",
         "PrintReadCounts",
         "PrintSVEvidence",
         "SiteDepthtoBAF"

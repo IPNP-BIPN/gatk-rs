@@ -357,3 +357,393 @@ baf.reads.tiles.bed	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/s
 baf.in.nothere.vcf	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/nothere.vcf	-O	out/baf.nothere.vcf.baf.txt	--QUIET	--verbosity	ERROR
 baf.reads.tiles.list	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	reads/tiles.list	-O	out/baf.tiles.list.baf.txt	--QUIET	--verbosity	ERROR
 baf.reads.sites.vcf	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	reads/sites.vcf	-O	out/baf.sites.vcf.baf.txt	--QUIET	--verbosity	ERROR
+by.index.whole.rd.txt	IndexFeatureFile	-I	in/whole.by.rd.txt	-O	in/whole.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+by.whole.before.rd.txt	PrintSVEvidence	-F	in/whole.by.rd.txt	-O	out/by.whole.before.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.early.rd.txt	PrintSVEvidence	-F	in/whole.by.rd.txt	-O	out/by.whole.early.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.all.rd.txt	PrintSVEvidence	-F	in/whole.by.rd.txt	-O	out/by.whole.all.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.rd.txt	PrintSVEvidence	-F	in/whole.by.rd.txt	-O	out/by.whole.two.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.cut.rd.txt	PrintSVEvidence	-F	in/whole.by.rd.txt	-O	out/by.whole.cut.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.rd.txt	PrintSVEvidence	-F	in/whole.by.rd.txt	-O	out/by.whole.far.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.past.rd.txt	PrintSVEvidence	-F	in/whole.by.rd.txt	-O	out/by.whole.past.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.other.rd.txt	PrintSVEvidence	-F	in/whole.by.rd.txt	-O	out/by.whole.other.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.rd.txt.gz	IndexFeatureFile	-I	in/whole.by.rd.txt.gz	-O	in/whole.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.whole.before.rd.txt.gz	PrintSVEvidence	-F	in/whole.by.rd.txt.gz	-O	out/by.whole.before.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.early.rd.txt.gz	PrintSVEvidence	-F	in/whole.by.rd.txt.gz	-O	out/by.whole.early.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.all.rd.txt.gz	PrintSVEvidence	-F	in/whole.by.rd.txt.gz	-O	out/by.whole.all.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.rd.txt.gz	PrintSVEvidence	-F	in/whole.by.rd.txt.gz	-O	out/by.whole.two.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.cut.rd.txt.gz	PrintSVEvidence	-F	in/whole.by.rd.txt.gz	-O	out/by.whole.cut.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.rd.txt.gz	PrintSVEvidence	-F	in/whole.by.rd.txt.gz	-O	out/by.whole.far.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.past.rd.txt.gz	PrintSVEvidence	-F	in/whole.by.rd.txt.gz	-O	out/by.whole.past.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.other.rd.txt.gz	PrintSVEvidence	-F	in/whole.by.rd.txt.gz	-O	out/by.whole.other.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.early.rd.txt	IndexFeatureFile	-I	in/whole.by.rd.txt	-O	in/early.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+by.early.before.rd.txt	PrintSVEvidence	-F	in/early.by.rd.txt	-O	out/by.early.before.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.early.rd.txt	PrintSVEvidence	-F	in/early.by.rd.txt	-O	out/by.early.early.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.all.rd.txt	PrintSVEvidence	-F	in/early.by.rd.txt	-O	out/by.early.all.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.two.rd.txt	PrintSVEvidence	-F	in/early.by.rd.txt	-O	out/by.early.two.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.cut.rd.txt	PrintSVEvidence	-F	in/early.by.rd.txt	-O	out/by.early.cut.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.far.rd.txt	PrintSVEvidence	-F	in/early.by.rd.txt	-O	out/by.early.far.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.past.rd.txt	PrintSVEvidence	-F	in/early.by.rd.txt	-O	out/by.early.past.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.other.rd.txt	PrintSVEvidence	-F	in/early.by.rd.txt	-O	out/by.early.other.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.early.rd.txt.gz	IndexFeatureFile	-I	in/whole.by.rd.txt.gz	-O	in/early.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.early.before.rd.txt.gz	PrintSVEvidence	-F	in/early.by.rd.txt.gz	-O	out/by.early.before.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.early.rd.txt.gz	PrintSVEvidence	-F	in/early.by.rd.txt.gz	-O	out/by.early.early.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.all.rd.txt.gz	PrintSVEvidence	-F	in/early.by.rd.txt.gz	-O	out/by.early.all.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.two.rd.txt.gz	PrintSVEvidence	-F	in/early.by.rd.txt.gz	-O	out/by.early.two.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.cut.rd.txt.gz	PrintSVEvidence	-F	in/early.by.rd.txt.gz	-O	out/by.early.cut.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.far.rd.txt.gz	PrintSVEvidence	-F	in/early.by.rd.txt.gz	-O	out/by.early.far.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.past.rd.txt.gz	PrintSVEvidence	-F	in/early.by.rd.txt.gz	-O	out/by.early.past.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.other.rd.txt.gz	PrintSVEvidence	-F	in/early.by.rd.txt.gz	-O	out/by.early.other.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.rd.txt	IndexFeatureFile	-I	in/whole.by.rd.txt	-O	in/late.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+by.late.before.rd.txt	PrintSVEvidence	-F	in/late.by.rd.txt	-O	out/by.late.before.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.early.rd.txt	PrintSVEvidence	-F	in/late.by.rd.txt	-O	out/by.late.early.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.all.rd.txt	PrintSVEvidence	-F	in/late.by.rd.txt	-O	out/by.late.all.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.rd.txt	PrintSVEvidence	-F	in/late.by.rd.txt	-O	out/by.late.two.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.cut.rd.txt	PrintSVEvidence	-F	in/late.by.rd.txt	-O	out/by.late.cut.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.rd.txt	PrintSVEvidence	-F	in/late.by.rd.txt	-O	out/by.late.far.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.past.rd.txt	PrintSVEvidence	-F	in/late.by.rd.txt	-O	out/by.late.past.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.other.rd.txt	PrintSVEvidence	-F	in/late.by.rd.txt	-O	out/by.late.other.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.rd.txt.gz	IndexFeatureFile	-I	in/whole.by.rd.txt.gz	-O	in/late.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.late.before.rd.txt.gz	PrintSVEvidence	-F	in/late.by.rd.txt.gz	-O	out/by.late.before.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.early.rd.txt.gz	PrintSVEvidence	-F	in/late.by.rd.txt.gz	-O	out/by.late.early.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.all.rd.txt.gz	PrintSVEvidence	-F	in/late.by.rd.txt.gz	-O	out/by.late.all.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.rd.txt.gz	PrintSVEvidence	-F	in/late.by.rd.txt.gz	-O	out/by.late.two.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.cut.rd.txt.gz	PrintSVEvidence	-F	in/late.by.rd.txt.gz	-O	out/by.late.cut.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.rd.txt.gz	PrintSVEvidence	-F	in/late.by.rd.txt.gz	-O	out/by.late.far.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.past.rd.txt.gz	PrintSVEvidence	-F	in/late.by.rd.txt.gz	-O	out/by.late.past.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.other.rd.txt.gz	PrintSVEvidence	-F	in/late.by.rd.txt.gz	-O	out/by.late.other.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.second.rd.txt	IndexFeatureFile	-I	in/whole.by.rd.txt	-O	in/second.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+by.second.before.rd.txt	PrintSVEvidence	-F	in/second.by.rd.txt	-O	out/by.second.before.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.early.rd.txt	PrintSVEvidence	-F	in/second.by.rd.txt	-O	out/by.second.early.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.all.rd.txt	PrintSVEvidence	-F	in/second.by.rd.txt	-O	out/by.second.all.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.two.rd.txt	PrintSVEvidence	-F	in/second.by.rd.txt	-O	out/by.second.two.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.cut.rd.txt	PrintSVEvidence	-F	in/second.by.rd.txt	-O	out/by.second.cut.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.far.rd.txt	PrintSVEvidence	-F	in/second.by.rd.txt	-O	out/by.second.far.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.past.rd.txt	PrintSVEvidence	-F	in/second.by.rd.txt	-O	out/by.second.past.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.other.rd.txt	PrintSVEvidence	-F	in/second.by.rd.txt	-O	out/by.second.other.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.second.rd.txt.gz	IndexFeatureFile	-I	in/whole.by.rd.txt.gz	-O	in/second.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.second.before.rd.txt.gz	PrintSVEvidence	-F	in/second.by.rd.txt.gz	-O	out/by.second.before.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.early.rd.txt.gz	PrintSVEvidence	-F	in/second.by.rd.txt.gz	-O	out/by.second.early.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.all.rd.txt.gz	PrintSVEvidence	-F	in/second.by.rd.txt.gz	-O	out/by.second.all.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.two.rd.txt.gz	PrintSVEvidence	-F	in/second.by.rd.txt.gz	-O	out/by.second.two.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.cut.rd.txt.gz	PrintSVEvidence	-F	in/second.by.rd.txt.gz	-O	out/by.second.cut.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.far.rd.txt.gz	PrintSVEvidence	-F	in/second.by.rd.txt.gz	-O	out/by.second.far.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.past.rd.txt.gz	PrintSVEvidence	-F	in/second.by.rd.txt.gz	-O	out/by.second.past.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.other.rd.txt.gz	PrintSVEvidence	-F	in/second.by.rd.txt.gz	-O	out/by.second.other.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.narrow.rd.txt	IndexFeatureFile	-I	in/whole.by.rd.txt	-O	in/narrow.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+by.narrow.before.rd.txt	PrintSVEvidence	-F	in/narrow.by.rd.txt	-O	out/by.narrow.before.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.early.rd.txt	PrintSVEvidence	-F	in/narrow.by.rd.txt	-O	out/by.narrow.early.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.all.rd.txt	PrintSVEvidence	-F	in/narrow.by.rd.txt	-O	out/by.narrow.all.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.two.rd.txt	PrintSVEvidence	-F	in/narrow.by.rd.txt	-O	out/by.narrow.two.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.cut.rd.txt	PrintSVEvidence	-F	in/narrow.by.rd.txt	-O	out/by.narrow.cut.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.far.rd.txt	PrintSVEvidence	-F	in/narrow.by.rd.txt	-O	out/by.narrow.far.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.past.rd.txt	PrintSVEvidence	-F	in/narrow.by.rd.txt	-O	out/by.narrow.past.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.other.rd.txt	PrintSVEvidence	-F	in/narrow.by.rd.txt	-O	out/by.narrow.other.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.narrow.rd.txt.gz	IndexFeatureFile	-I	in/whole.by.rd.txt.gz	-O	in/narrow.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.narrow.before.rd.txt.gz	PrintSVEvidence	-F	in/narrow.by.rd.txt.gz	-O	out/by.narrow.before.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.early.rd.txt.gz	PrintSVEvidence	-F	in/narrow.by.rd.txt.gz	-O	out/by.narrow.early.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.all.rd.txt.gz	PrintSVEvidence	-F	in/narrow.by.rd.txt.gz	-O	out/by.narrow.all.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.two.rd.txt.gz	PrintSVEvidence	-F	in/narrow.by.rd.txt.gz	-O	out/by.narrow.two.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.cut.rd.txt.gz	PrintSVEvidence	-F	in/narrow.by.rd.txt.gz	-O	out/by.narrow.cut.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.far.rd.txt.gz	PrintSVEvidence	-F	in/narrow.by.rd.txt.gz	-O	out/by.narrow.far.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.past.rd.txt.gz	PrintSVEvidence	-F	in/narrow.by.rd.txt.gz	-O	out/by.narrow.past.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.other.rd.txt.gz	PrintSVEvidence	-F	in/narrow.by.rd.txt.gz	-O	out/by.narrow.other.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.narrow2.rd.txt	IndexFeatureFile	-I	in/whole.by.rd.txt	-O	in/narrow2.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+by.narrow2.before.rd.txt	PrintSVEvidence	-F	in/narrow2.by.rd.txt	-O	out/by.narrow2.before.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.early.rd.txt	PrintSVEvidence	-F	in/narrow2.by.rd.txt	-O	out/by.narrow2.early.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.all.rd.txt	PrintSVEvidence	-F	in/narrow2.by.rd.txt	-O	out/by.narrow2.all.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.two.rd.txt	PrintSVEvidence	-F	in/narrow2.by.rd.txt	-O	out/by.narrow2.two.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.cut.rd.txt	PrintSVEvidence	-F	in/narrow2.by.rd.txt	-O	out/by.narrow2.cut.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.far.rd.txt	PrintSVEvidence	-F	in/narrow2.by.rd.txt	-O	out/by.narrow2.far.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.past.rd.txt	PrintSVEvidence	-F	in/narrow2.by.rd.txt	-O	out/by.narrow2.past.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.other.rd.txt	PrintSVEvidence	-F	in/narrow2.by.rd.txt	-O	out/by.narrow2.other.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.narrow2.rd.txt.gz	IndexFeatureFile	-I	in/whole.by.rd.txt.gz	-O	in/narrow2.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.narrow2.before.rd.txt.gz	PrintSVEvidence	-F	in/narrow2.by.rd.txt.gz	-O	out/by.narrow2.before.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.early.rd.txt.gz	PrintSVEvidence	-F	in/narrow2.by.rd.txt.gz	-O	out/by.narrow2.early.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.all.rd.txt.gz	PrintSVEvidence	-F	in/narrow2.by.rd.txt.gz	-O	out/by.narrow2.all.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.two.rd.txt.gz	PrintSVEvidence	-F	in/narrow2.by.rd.txt.gz	-O	out/by.narrow2.two.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.cut.rd.txt.gz	PrintSVEvidence	-F	in/narrow2.by.rd.txt.gz	-O	out/by.narrow2.cut.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.far.rd.txt.gz	PrintSVEvidence	-F	in/narrow2.by.rd.txt.gz	-O	out/by.narrow2.far.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.past.rd.txt.gz	PrintSVEvidence	-F	in/narrow2.by.rd.txt.gz	-O	out/by.narrow2.past.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow2.other.rd.txt.gz	PrintSVEvidence	-F	in/narrow2.by.rd.txt.gz	-O	out/by.narrow2.other.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.place.rd.txt	IndexFeatureFile	-I	in/whole.by.rd.txt	-O	in/place.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+by.place.before.rd.txt	PrintSVEvidence	-F	in/place.by.rd.txt	-O	out/by.place.before.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.early.rd.txt	PrintSVEvidence	-F	in/place.by.rd.txt	-O	out/by.place.early.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.all.rd.txt	PrintSVEvidence	-F	in/place.by.rd.txt	-O	out/by.place.all.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.two.rd.txt	PrintSVEvidence	-F	in/place.by.rd.txt	-O	out/by.place.two.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.cut.rd.txt	PrintSVEvidence	-F	in/place.by.rd.txt	-O	out/by.place.cut.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.far.rd.txt	PrintSVEvidence	-F	in/place.by.rd.txt	-O	out/by.place.far.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.past.rd.txt	PrintSVEvidence	-F	in/place.by.rd.txt	-O	out/by.place.past.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.other.rd.txt	PrintSVEvidence	-F	in/place.by.rd.txt	-O	out/by.place.other.rd.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.place.rd.txt.gz	IndexFeatureFile	-I	in/whole.by.rd.txt.gz	-O	in/place.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.place.before.rd.txt.gz	PrintSVEvidence	-F	in/place.by.rd.txt.gz	-O	out/by.place.before.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.early.rd.txt.gz	PrintSVEvidence	-F	in/place.by.rd.txt.gz	-O	out/by.place.early.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.all.rd.txt.gz	PrintSVEvidence	-F	in/place.by.rd.txt.gz	-O	out/by.place.all.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.two.rd.txt.gz	PrintSVEvidence	-F	in/place.by.rd.txt.gz	-O	out/by.place.two.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.cut.rd.txt.gz	PrintSVEvidence	-F	in/place.by.rd.txt.gz	-O	out/by.place.cut.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.far.rd.txt.gz	PrintSVEvidence	-F	in/place.by.rd.txt.gz	-O	out/by.place.far.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.past.rd.txt.gz	PrintSVEvidence	-F	in/place.by.rd.txt.gz	-O	out/by.place.past.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.place.other.rd.txt.gz	PrintSVEvidence	-F	in/place.by.rd.txt.gz	-O	out/by.place.other.rd.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.pe.txt	IndexFeatureFile	-I	in/whole.by.pe.txt	-O	in/whole.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+by.whole.before.pe.txt	PrintSVEvidence	-F	in/whole.by.pe.txt	-O	out/by.whole.before.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.early.pe.txt	PrintSVEvidence	-F	in/whole.by.pe.txt	-O	out/by.whole.early.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.all.pe.txt	PrintSVEvidence	-F	in/whole.by.pe.txt	-O	out/by.whole.all.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.pe.txt	PrintSVEvidence	-F	in/whole.by.pe.txt	-O	out/by.whole.two.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.cut.pe.txt	PrintSVEvidence	-F	in/whole.by.pe.txt	-O	out/by.whole.cut.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.pe.txt	PrintSVEvidence	-F	in/whole.by.pe.txt	-O	out/by.whole.far.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.past.pe.txt	PrintSVEvidence	-F	in/whole.by.pe.txt	-O	out/by.whole.past.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.other.pe.txt	PrintSVEvidence	-F	in/whole.by.pe.txt	-O	out/by.whole.other.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.pe.txt.gz	IndexFeatureFile	-I	in/whole.by.pe.txt.gz	-O	in/whole.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.whole.before.pe.txt.gz	PrintSVEvidence	-F	in/whole.by.pe.txt.gz	-O	out/by.whole.before.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.early.pe.txt.gz	PrintSVEvidence	-F	in/whole.by.pe.txt.gz	-O	out/by.whole.early.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.all.pe.txt.gz	PrintSVEvidence	-F	in/whole.by.pe.txt.gz	-O	out/by.whole.all.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.pe.txt.gz	PrintSVEvidence	-F	in/whole.by.pe.txt.gz	-O	out/by.whole.two.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.cut.pe.txt.gz	PrintSVEvidence	-F	in/whole.by.pe.txt.gz	-O	out/by.whole.cut.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.pe.txt.gz	PrintSVEvidence	-F	in/whole.by.pe.txt.gz	-O	out/by.whole.far.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.past.pe.txt.gz	PrintSVEvidence	-F	in/whole.by.pe.txt.gz	-O	out/by.whole.past.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.other.pe.txt.gz	PrintSVEvidence	-F	in/whole.by.pe.txt.gz	-O	out/by.whole.other.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.early.pe.txt	IndexFeatureFile	-I	in/whole.by.pe.txt	-O	in/early.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+by.early.before.pe.txt	PrintSVEvidence	-F	in/early.by.pe.txt	-O	out/by.early.before.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.early.pe.txt	PrintSVEvidence	-F	in/early.by.pe.txt	-O	out/by.early.early.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.all.pe.txt	PrintSVEvidence	-F	in/early.by.pe.txt	-O	out/by.early.all.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.two.pe.txt	PrintSVEvidence	-F	in/early.by.pe.txt	-O	out/by.early.two.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.cut.pe.txt	PrintSVEvidence	-F	in/early.by.pe.txt	-O	out/by.early.cut.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.far.pe.txt	PrintSVEvidence	-F	in/early.by.pe.txt	-O	out/by.early.far.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.past.pe.txt	PrintSVEvidence	-F	in/early.by.pe.txt	-O	out/by.early.past.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.other.pe.txt	PrintSVEvidence	-F	in/early.by.pe.txt	-O	out/by.early.other.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.early.pe.txt.gz	IndexFeatureFile	-I	in/whole.by.pe.txt.gz	-O	in/early.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.early.before.pe.txt.gz	PrintSVEvidence	-F	in/early.by.pe.txt.gz	-O	out/by.early.before.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.early.pe.txt.gz	PrintSVEvidence	-F	in/early.by.pe.txt.gz	-O	out/by.early.early.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.all.pe.txt.gz	PrintSVEvidence	-F	in/early.by.pe.txt.gz	-O	out/by.early.all.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.two.pe.txt.gz	PrintSVEvidence	-F	in/early.by.pe.txt.gz	-O	out/by.early.two.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.cut.pe.txt.gz	PrintSVEvidence	-F	in/early.by.pe.txt.gz	-O	out/by.early.cut.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.far.pe.txt.gz	PrintSVEvidence	-F	in/early.by.pe.txt.gz	-O	out/by.early.far.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.past.pe.txt.gz	PrintSVEvidence	-F	in/early.by.pe.txt.gz	-O	out/by.early.past.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.early.other.pe.txt.gz	PrintSVEvidence	-F	in/early.by.pe.txt.gz	-O	out/by.early.other.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.pe.txt	IndexFeatureFile	-I	in/whole.by.pe.txt	-O	in/late.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+by.late.before.pe.txt	PrintSVEvidence	-F	in/late.by.pe.txt	-O	out/by.late.before.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.early.pe.txt	PrintSVEvidence	-F	in/late.by.pe.txt	-O	out/by.late.early.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.all.pe.txt	PrintSVEvidence	-F	in/late.by.pe.txt	-O	out/by.late.all.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.pe.txt	PrintSVEvidence	-F	in/late.by.pe.txt	-O	out/by.late.two.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.cut.pe.txt	PrintSVEvidence	-F	in/late.by.pe.txt	-O	out/by.late.cut.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.pe.txt	PrintSVEvidence	-F	in/late.by.pe.txt	-O	out/by.late.far.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.past.pe.txt	PrintSVEvidence	-F	in/late.by.pe.txt	-O	out/by.late.past.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.other.pe.txt	PrintSVEvidence	-F	in/late.by.pe.txt	-O	out/by.late.other.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.pe.txt.gz	IndexFeatureFile	-I	in/whole.by.pe.txt.gz	-O	in/late.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.late.before.pe.txt.gz	PrintSVEvidence	-F	in/late.by.pe.txt.gz	-O	out/by.late.before.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.early.pe.txt.gz	PrintSVEvidence	-F	in/late.by.pe.txt.gz	-O	out/by.late.early.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.all.pe.txt.gz	PrintSVEvidence	-F	in/late.by.pe.txt.gz	-O	out/by.late.all.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.pe.txt.gz	PrintSVEvidence	-F	in/late.by.pe.txt.gz	-O	out/by.late.two.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.cut.pe.txt.gz	PrintSVEvidence	-F	in/late.by.pe.txt.gz	-O	out/by.late.cut.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.pe.txt.gz	PrintSVEvidence	-F	in/late.by.pe.txt.gz	-O	out/by.late.far.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.past.pe.txt.gz	PrintSVEvidence	-F	in/late.by.pe.txt.gz	-O	out/by.late.past.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.other.pe.txt.gz	PrintSVEvidence	-F	in/late.by.pe.txt.gz	-O	out/by.late.other.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.second.pe.txt	IndexFeatureFile	-I	in/whole.by.pe.txt	-O	in/second.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+by.second.before.pe.txt	PrintSVEvidence	-F	in/second.by.pe.txt	-O	out/by.second.before.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.early.pe.txt	PrintSVEvidence	-F	in/second.by.pe.txt	-O	out/by.second.early.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.all.pe.txt	PrintSVEvidence	-F	in/second.by.pe.txt	-O	out/by.second.all.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.two.pe.txt	PrintSVEvidence	-F	in/second.by.pe.txt	-O	out/by.second.two.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.cut.pe.txt	PrintSVEvidence	-F	in/second.by.pe.txt	-O	out/by.second.cut.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.far.pe.txt	PrintSVEvidence	-F	in/second.by.pe.txt	-O	out/by.second.far.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.past.pe.txt	PrintSVEvidence	-F	in/second.by.pe.txt	-O	out/by.second.past.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.other.pe.txt	PrintSVEvidence	-F	in/second.by.pe.txt	-O	out/by.second.other.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.second.pe.txt.gz	IndexFeatureFile	-I	in/whole.by.pe.txt.gz	-O	in/second.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.second.before.pe.txt.gz	PrintSVEvidence	-F	in/second.by.pe.txt.gz	-O	out/by.second.before.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.early.pe.txt.gz	PrintSVEvidence	-F	in/second.by.pe.txt.gz	-O	out/by.second.early.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.all.pe.txt.gz	PrintSVEvidence	-F	in/second.by.pe.txt.gz	-O	out/by.second.all.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.two.pe.txt.gz	PrintSVEvidence	-F	in/second.by.pe.txt.gz	-O	out/by.second.two.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.cut.pe.txt.gz	PrintSVEvidence	-F	in/second.by.pe.txt.gz	-O	out/by.second.cut.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.far.pe.txt.gz	PrintSVEvidence	-F	in/second.by.pe.txt.gz	-O	out/by.second.far.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.past.pe.txt.gz	PrintSVEvidence	-F	in/second.by.pe.txt.gz	-O	out/by.second.past.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.second.other.pe.txt.gz	PrintSVEvidence	-F	in/second.by.pe.txt.gz	-O	out/by.second.other.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.strand.pe.txt	IndexFeatureFile	-I	in/whole.by.pe.txt	-O	in/strand.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+by.strand.before.pe.txt	PrintSVEvidence	-F	in/strand.by.pe.txt	-O	out/by.strand.before.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.early.pe.txt	PrintSVEvidence	-F	in/strand.by.pe.txt	-O	out/by.strand.early.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.all.pe.txt	PrintSVEvidence	-F	in/strand.by.pe.txt	-O	out/by.strand.all.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.two.pe.txt	PrintSVEvidence	-F	in/strand.by.pe.txt	-O	out/by.strand.two.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.cut.pe.txt	PrintSVEvidence	-F	in/strand.by.pe.txt	-O	out/by.strand.cut.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.far.pe.txt	PrintSVEvidence	-F	in/strand.by.pe.txt	-O	out/by.strand.far.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.past.pe.txt	PrintSVEvidence	-F	in/strand.by.pe.txt	-O	out/by.strand.past.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.other.pe.txt	PrintSVEvidence	-F	in/strand.by.pe.txt	-O	out/by.strand.other.pe.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.strand.pe.txt.gz	IndexFeatureFile	-I	in/whole.by.pe.txt.gz	-O	in/strand.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.strand.before.pe.txt.gz	PrintSVEvidence	-F	in/strand.by.pe.txt.gz	-O	out/by.strand.before.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1-150	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.early.pe.txt.gz	PrintSVEvidence	-F	in/strand.by.pe.txt.gz	-O	out/by.strand.early.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:200-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.all.pe.txt.gz	PrintSVEvidence	-F	in/strand.by.pe.txt.gz	-O	out/by.strand.all.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.two.pe.txt.gz	PrintSVEvidence	-F	in/strand.by.pe.txt.gz	-O	out/by.strand.two.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.cut.pe.txt.gz	PrintSVEvidence	-F	in/strand.by.pe.txt.gz	-O	out/by.strand.cut.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:110-120	-L	chr1:130-140	-L	chr1:150-700	-L	chr1:702-703	-L	chr1:860-870	-L	chr1:872-1100	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.far.pe.txt.gz	PrintSVEvidence	-F	in/strand.by.pe.txt.gz	-O	out/by.strand.far.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.past.pe.txt.gz	PrintSVEvidence	-F	in/strand.by.pe.txt.gz	-O	out/by.strand.past.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr1:1240-1300	-L	chr2:1-300	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.strand.other.pe.txt.gz	PrintSVEvidence	-F	in/strand.by.pe.txt.gz	-O	out/by.strand.other.pe.gz.pe.txt	--sequence-dictionary	in/sv.dict	-L	chr2:900000-900010	-L	chr1:800-850	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.counts.tsv	IndexFeatureFile	-I	in/whole.by.counts.tsv	-O	in/whole.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+by.whole.all.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/whole.by.counts.tsv	-O	out/by.whole.all.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/whole.by.counts.tsv	-O	out/by.whole.two.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/whole.by.counts.tsv	-O	out/by.whole.far.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.counts.tsv.gz	IndexFeatureFile	-I	in/whole.by.counts.tsv.gz	-O	in/whole.by.counts.tsv.gz.tbi	--QUIET	--verbosity	ERROR
+by.whole.all.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/whole.by.counts.tsv.gz	-O	out/by.whole.all.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/whole.by.counts.tsv.gz	-O	out/by.whole.two.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/whole.by.counts.tsv.gz	-O	out/by.whole.far.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.counts.tsv	IndexFeatureFile	-I	in/whole.by.counts.tsv	-O	in/late.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+by.late.all.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/late.by.counts.tsv	-O	out/by.late.all.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/late.by.counts.tsv	-O	out/by.late.two.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/late.by.counts.tsv	-O	out/by.late.far.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.counts.tsv.gz	IndexFeatureFile	-I	in/whole.by.counts.tsv.gz	-O	in/late.by.counts.tsv.gz.tbi	--QUIET	--verbosity	ERROR
+by.late.all.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/late.by.counts.tsv.gz	-O	out/by.late.all.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/late.by.counts.tsv.gz	-O	out/by.late.two.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/late.by.counts.tsv.gz	-O	out/by.late.far.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.narrow.counts.tsv	IndexFeatureFile	-I	in/whole.by.counts.tsv	-O	in/narrow.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+by.narrow.all.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/narrow.by.counts.tsv	-O	out/by.narrow.all.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.two.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/narrow.by.counts.tsv	-O	out/by.narrow.two.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.far.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/narrow.by.counts.tsv	-O	out/by.narrow.far.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.narrow.counts.tsv.gz	IndexFeatureFile	-I	in/whole.by.counts.tsv.gz	-O	in/narrow.by.counts.tsv.gz.tbi	--QUIET	--verbosity	ERROR
+by.narrow.all.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/narrow.by.counts.tsv.gz	-O	out/by.narrow.all.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.two.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/narrow.by.counts.tsv.gz	-O	out/by.narrow.two.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.narrow.far.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/narrow.by.counts.tsv.gz	-O	out/by.narrow.far.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.count.counts.tsv	IndexFeatureFile	-I	in/whole.by.counts.tsv	-O	in/count.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+by.count.all.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/count.by.counts.tsv	-O	out/by.count.all.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.count.two.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/count.by.counts.tsv	-O	out/by.count.two.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.count.far.counts.tsv	ConvertCountsToDepthFile	--counts-filename	in/count.by.counts.tsv	-O	out/by.count.far.counts.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.count.counts.tsv.gz	IndexFeatureFile	-I	in/whole.by.counts.tsv.gz	-O	in/count.by.counts.tsv.gz.tbi	--QUIET	--verbosity	ERROR
+by.count.all.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/count.by.counts.tsv.gz	-O	out/by.count.all.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.count.two.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/count.by.counts.tsv.gz	-O	out/by.count.two.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.count.far.counts.tsv.gz	ConvertCountsToDepthFile	--counts-filename	in/count.by.counts.tsv.gz	-O	out/by.count.far.counts.gz.rd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.baf.txt	IndexFeatureFile	-I	in/whole.by.baf.txt	-O	in/whole.by.baf.txt.idx	--QUIET	--verbosity	ERROR
+by.whole.all.baf.txt	PrintSVEvidence	-F	in/whole.by.baf.txt	-O	out/by.whole.all.baf.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.baf.txt	PrintSVEvidence	-F	in/whole.by.baf.txt	-O	out/by.whole.two.baf.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.baf.txt	PrintSVEvidence	-F	in/whole.by.baf.txt	-O	out/by.whole.far.baf.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.baf.txt.gz	IndexFeatureFile	-I	in/whole.by.baf.txt.gz	-O	in/whole.by.baf.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.whole.all.baf.txt.gz	PrintSVEvidence	-F	in/whole.by.baf.txt.gz	-O	out/by.whole.all.baf.gz.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.baf.txt.gz	PrintSVEvidence	-F	in/whole.by.baf.txt.gz	-O	out/by.whole.two.baf.gz.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.baf.txt.gz	PrintSVEvidence	-F	in/whole.by.baf.txt.gz	-O	out/by.whole.far.baf.gz.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.baf.txt	IndexFeatureFile	-I	in/whole.by.baf.txt	-O	in/late.by.baf.txt.idx	--QUIET	--verbosity	ERROR
+by.late.all.baf.txt	PrintSVEvidence	-F	in/late.by.baf.txt	-O	out/by.late.all.baf.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.baf.txt	PrintSVEvidence	-F	in/late.by.baf.txt	-O	out/by.late.two.baf.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.baf.txt	PrintSVEvidence	-F	in/late.by.baf.txt	-O	out/by.late.far.baf.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.baf.txt.gz	IndexFeatureFile	-I	in/whole.by.baf.txt.gz	-O	in/late.by.baf.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.late.all.baf.txt.gz	PrintSVEvidence	-F	in/late.by.baf.txt.gz	-O	out/by.late.all.baf.gz.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.baf.txt.gz	PrintSVEvidence	-F	in/late.by.baf.txt.gz	-O	out/by.late.two.baf.gz.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.baf.txt.gz	PrintSVEvidence	-F	in/late.by.baf.txt.gz	-O	out/by.late.far.baf.gz.baf.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.sr.txt	IndexFeatureFile	-I	in/whole.by.sr.txt	-O	in/whole.by.sr.txt.idx	--QUIET	--verbosity	ERROR
+by.whole.all.sr.txt	PrintSVEvidence	-F	in/whole.by.sr.txt	-O	out/by.whole.all.sr.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.sr.txt	PrintSVEvidence	-F	in/whole.by.sr.txt	-O	out/by.whole.two.sr.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.sr.txt	PrintSVEvidence	-F	in/whole.by.sr.txt	-O	out/by.whole.far.sr.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.sr.txt.gz	IndexFeatureFile	-I	in/whole.by.sr.txt.gz	-O	in/whole.by.sr.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.whole.all.sr.txt.gz	PrintSVEvidence	-F	in/whole.by.sr.txt.gz	-O	out/by.whole.all.sr.gz.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.sr.txt.gz	PrintSVEvidence	-F	in/whole.by.sr.txt.gz	-O	out/by.whole.two.sr.gz.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.sr.txt.gz	PrintSVEvidence	-F	in/whole.by.sr.txt.gz	-O	out/by.whole.far.sr.gz.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.sr.txt	IndexFeatureFile	-I	in/whole.by.sr.txt	-O	in/late.by.sr.txt.idx	--QUIET	--verbosity	ERROR
+by.late.all.sr.txt	PrintSVEvidence	-F	in/late.by.sr.txt	-O	out/by.late.all.sr.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.sr.txt	PrintSVEvidence	-F	in/late.by.sr.txt	-O	out/by.late.two.sr.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.sr.txt	PrintSVEvidence	-F	in/late.by.sr.txt	-O	out/by.late.far.sr.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.sr.txt.gz	IndexFeatureFile	-I	in/whole.by.sr.txt.gz	-O	in/late.by.sr.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.late.all.sr.txt.gz	PrintSVEvidence	-F	in/late.by.sr.txt.gz	-O	out/by.late.all.sr.gz.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.sr.txt.gz	PrintSVEvidence	-F	in/late.by.sr.txt.gz	-O	out/by.late.two.sr.gz.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.sr.txt.gz	PrintSVEvidence	-F	in/late.by.sr.txt.gz	-O	out/by.late.far.sr.gz.sr.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.sd.txt	IndexFeatureFile	-I	in/whole.by.sd.txt	-O	in/whole.by.sd.txt.idx	--QUIET	--verbosity	ERROR
+by.whole.all.sd.txt	PrintSVEvidence	-F	in/whole.by.sd.txt	-O	out/by.whole.all.sd.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.sd.txt	PrintSVEvidence	-F	in/whole.by.sd.txt	-O	out/by.whole.two.sd.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.sd.txt	PrintSVEvidence	-F	in/whole.by.sd.txt	-O	out/by.whole.far.sd.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.whole.sd.txt.gz	IndexFeatureFile	-I	in/whole.by.sd.txt.gz	-O	in/whole.by.sd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.whole.all.sd.txt.gz	PrintSVEvidence	-F	in/whole.by.sd.txt.gz	-O	out/by.whole.all.sd.gz.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.two.sd.txt.gz	PrintSVEvidence	-F	in/whole.by.sd.txt.gz	-O	out/by.whole.two.sd.gz.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.whole.far.sd.txt.gz	PrintSVEvidence	-F	in/whole.by.sd.txt.gz	-O	out/by.whole.far.sd.gz.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.sd.txt	IndexFeatureFile	-I	in/whole.by.sd.txt	-O	in/late.by.sd.txt.idx	--QUIET	--verbosity	ERROR
+by.late.all.sd.txt	PrintSVEvidence	-F	in/late.by.sd.txt	-O	out/by.late.all.sd.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.sd.txt	PrintSVEvidence	-F	in/late.by.sd.txt	-O	out/by.late.two.sd.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.sd.txt	PrintSVEvidence	-F	in/late.by.sd.txt	-O	out/by.late.far.sd.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.index.late.sd.txt.gz	IndexFeatureFile	-I	in/whole.by.sd.txt.gz	-O	in/late.by.sd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+by.late.all.sd.txt.gz	PrintSVEvidence	-F	in/late.by.sd.txt.gz	-O	out/by.late.all.sd.gz.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr1	-L	chr2	-L	chr3	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.two.sd.txt.gz	PrintSVEvidence	-F	in/late.by.sd.txt.gz	-O	out/by.late.two.sd.gz.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr1:120-450	-L	chr1:460-900	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+by.late.far.sd.txt.gz	PrintSVEvidence	-F	in/late.by.sd.txt.gz	-O	out/by.late.far.sd.gz.sd.txt	--sequence-dictionary	in/sv.dict	-L	chr2	-L	chr3:300-600	-imr	OVERLAPPING_ONLY	--QUIET	--verbosity	ERROR
+index.back.rd.txt	IndexFeatureFile	-I	in/back.rd.txt	-O	in/index.back.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.blank.sr.txt	IndexFeatureFile	-I	in/blank.sr.txt	-O	in/index.blank.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.cols.baf.txt	IndexFeatureFile	-I	in/cols.baf.txt	-O	in/index.cols.baf.txt.idx	--QUIET	--verbosity	ERROR
+index.cols.pe.txt	IndexFeatureFile	-I	in/cols.pe.txt	-O	in/index.cols.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.cols.rd.txt	IndexFeatureFile	-I	in/cols.rd.txt	-O	in/index.cols.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.cols.sd.txt	IndexFeatureFile	-I	in/cols.sd.txt	-O	in/index.cols.sd.txt.idx	--QUIET	--verbosity	ERROR
+index.cols.sr.txt	IndexFeatureFile	-I	in/cols.sr.txt	-O	in/index.cols.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.columns.by.counts.tsv	IndexFeatureFile	-I	in/columns.by.counts.tsv	-O	in/index.columns.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+index.comment.sr.txt	IndexFeatureFile	-I	in/comment.sr.txt	-O	in/index.comment.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.count.by.counts.tsv	IndexFeatureFile	-I	in/count.by.counts.tsv	-O	in/index.count.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+index.count.by.counts.tsv.gz	IndexFeatureFile	-I	in/count.by.counts.tsv.gz	-O	out/index.count.by.counts.tsv.gz.tbi	--QUIET	--verbosity	ERROR
+index.dir.sr.txt	IndexFeatureFile	-I	in/dir.sr.txt	-O	in/index.dir.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.early.by.pe.txt	IndexFeatureFile	-I	in/early.by.pe.txt	-O	in/index.early.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.early.by.pe.txt.gz	IndexFeatureFile	-I	in/early.by.pe.txt.gz	-O	out/index.early.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.early.by.rd.txt	IndexFeatureFile	-I	in/early.by.rd.txt	-O	in/index.early.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.early.by.rd.txt.gz	IndexFeatureFile	-I	in/early.by.rd.txt.gz	-O	out/index.early.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.empty.rd.txt	IndexFeatureFile	-I	in/empty.rd.txt	-O	in/index.empty.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.empty.sr.txt	IndexFeatureFile	-I	in/empty.sr.txt	-O	in/index.empty.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.fewer.rd.txt	IndexFeatureFile	-I	in/fewer.rd.txt	-O	in/index.fewer.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.head.rd.txt	IndexFeatureFile	-I	in/head.rd.txt	-O	in/index.head.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.headless.by.counts.tsv	IndexFeatureFile	-I	in/headless.by.counts.tsv	-O	in/index.headless.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+index.huge.sd.txt	IndexFeatureFile	-I	in/huge.sd.txt	-O	in/index.huge.sd.txt.idx	--QUIET	--verbosity	ERROR
+index.huge.sr.txt	IndexFeatureFile	-I	in/huge.sr.txt	-O	in/index.huge.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.huge2.sr.txt	IndexFeatureFile	-I	in/huge2.sr.txt	-O	in/index.huge2.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.late.by.baf.txt	IndexFeatureFile	-I	in/late.by.baf.txt	-O	in/index.late.by.baf.txt.idx	--QUIET	--verbosity	ERROR
+index.late.by.baf.txt.gz	IndexFeatureFile	-I	in/late.by.baf.txt.gz	-O	out/index.late.by.baf.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.late.by.counts.tsv	IndexFeatureFile	-I	in/late.by.counts.tsv	-O	in/index.late.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+index.late.by.counts.tsv.gz	IndexFeatureFile	-I	in/late.by.counts.tsv.gz	-O	out/index.late.by.counts.tsv.gz.tbi	--QUIET	--verbosity	ERROR
+index.late.by.pe.txt	IndexFeatureFile	-I	in/late.by.pe.txt	-O	in/index.late.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.late.by.pe.txt.gz	IndexFeatureFile	-I	in/late.by.pe.txt.gz	-O	out/index.late.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.late.by.rd.txt	IndexFeatureFile	-I	in/late.by.rd.txt	-O	in/index.late.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.late.by.rd.txt.gz	IndexFeatureFile	-I	in/late.by.rd.txt.gz	-O	out/index.late.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.late.by.sd.txt	IndexFeatureFile	-I	in/late.by.sd.txt	-O	in/index.late.by.sd.txt.idx	--QUIET	--verbosity	ERROR
+index.late.by.sd.txt.gz	IndexFeatureFile	-I	in/late.by.sd.txt.gz	-O	out/index.late.by.sd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.late.by.sr.txt	IndexFeatureFile	-I	in/late.by.sr.txt	-O	in/index.late.by.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.late.by.sr.txt.gz	IndexFeatureFile	-I	in/late.by.sr.txt.gz	-O	out/index.late.by.sr.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.more.rd.txt	IndexFeatureFile	-I	in/more.rd.txt	-O	in/index.more.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.narrow.by.counts.tsv	IndexFeatureFile	-I	in/narrow.by.counts.tsv	-O	in/index.narrow.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+index.narrow.by.counts.tsv.gz	IndexFeatureFile	-I	in/narrow.by.counts.tsv.gz	-O	out/index.narrow.by.counts.tsv.gz.tbi	--QUIET	--verbosity	ERROR
+index.narrow.by.rd.txt	IndexFeatureFile	-I	in/narrow.by.rd.txt	-O	in/index.narrow.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.narrow.by.rd.txt.gz	IndexFeatureFile	-I	in/narrow.by.rd.txt.gz	-O	out/index.narrow.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.narrow2.by.rd.txt	IndexFeatureFile	-I	in/narrow2.by.rd.txt	-O	in/index.narrow2.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.narrow2.by.rd.txt.gz	IndexFeatureFile	-I	in/narrow2.by.rd.txt.gz	-O	out/index.narrow2.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.neg.sd.txt	IndexFeatureFile	-I	in/neg.sd.txt	-O	in/index.neg.sd.txt.idx	--QUIET	--verbosity	ERROR
+index.nohead.rd.txt	IndexFeatureFile	-I	in/nohead.rd.txt	-O	in/index.nohead.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.num.baf.txt	IndexFeatureFile	-I	in/num.baf.txt	-O	in/index.num.baf.txt.idx	--QUIET	--verbosity	ERROR
+index.num.rd.txt	IndexFeatureFile	-I	in/num.rd.txt	-O	in/index.num.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.num.sd.txt	IndexFeatureFile	-I	in/num.sd.txt	-O	in/index.num.sd.txt.idx	--QUIET	--verbosity	ERROR
+index.num.sr.txt	IndexFeatureFile	-I	in/num.sr.txt	-O	in/index.num.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.place.by.rd.txt	IndexFeatureFile	-I	in/place.by.rd.txt	-O	in/index.place.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.place.by.rd.txt.gz	IndexFeatureFile	-I	in/place.by.rd.txt.gz	-O	out/index.place.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.second.by.pe.txt	IndexFeatureFile	-I	in/second.by.pe.txt	-O	in/index.second.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.second.by.pe.txt.gz	IndexFeatureFile	-I	in/second.by.pe.txt.gz	-O	out/index.second.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.second.by.rd.txt	IndexFeatureFile	-I	in/second.by.rd.txt	-O	in/index.second.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.second.by.rd.txt.gz	IndexFeatureFile	-I	in/second.by.rd.txt.gz	-O	out/index.second.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.small.baf.txt	IndexFeatureFile	-I	in/small.baf.txt	-O	in/index.small.baf.txt.idx	--QUIET	--verbosity	ERROR
+index.small.pe.txt	IndexFeatureFile	-I	in/small.pe.txt	-O	in/index.small.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.small.rd.txt	IndexFeatureFile	-I	in/small.rd.txt	-O	in/index.small.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.small.sd.txt	IndexFeatureFile	-I	in/small.sd.txt	-O	in/index.small.sd.txt.idx	--QUIET	--verbosity	ERROR
+index.small.sr.txt	IndexFeatureFile	-I	in/small.sr.txt	-O	in/index.small.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.strand.by.pe.txt	IndexFeatureFile	-I	in/strand.by.pe.txt	-O	in/index.strand.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.strand.by.pe.txt.gz	IndexFeatureFile	-I	in/strand.by.pe.txt.gz	-O	out/index.strand.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.strand.pe.txt	IndexFeatureFile	-I	in/strand.pe.txt	-O	in/index.strand.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.swapbad.by.pe.txt	IndexFeatureFile	-I	in/swapbad.by.pe.txt	-O	in/index.swapbad.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.swapped.by.pe.txt	IndexFeatureFile	-I	in/swapped.by.pe.txt	-O	in/index.swapped.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.twice.by.pe.txt	IndexFeatureFile	-I	in/twice.by.pe.txt	-O	in/index.twice.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.values.baf.txt	IndexFeatureFile	-I	in/values.baf.txt	-O	in/index.values.baf.txt.idx	--QUIET	--verbosity	ERROR
+index.whole.by.baf.txt	IndexFeatureFile	-I	in/whole.by.baf.txt	-O	in/index.whole.by.baf.txt.idx	--QUIET	--verbosity	ERROR
+index.whole.by.baf.txt.gz	IndexFeatureFile	-I	in/whole.by.baf.txt.gz	-O	out/index.whole.by.baf.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.whole.by.counts.tsv	IndexFeatureFile	-I	in/whole.by.counts.tsv	-O	in/index.whole.by.counts.tsv.idx	--QUIET	--verbosity	ERROR
+index.whole.by.counts.tsv.gz	IndexFeatureFile	-I	in/whole.by.counts.tsv.gz	-O	out/index.whole.by.counts.tsv.gz.tbi	--QUIET	--verbosity	ERROR
+index.whole.by.pe.txt	IndexFeatureFile	-I	in/whole.by.pe.txt	-O	in/index.whole.by.pe.txt.idx	--QUIET	--verbosity	ERROR
+index.whole.by.pe.txt.gz	IndexFeatureFile	-I	in/whole.by.pe.txt.gz	-O	out/index.whole.by.pe.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.whole.by.rd.txt	IndexFeatureFile	-I	in/whole.by.rd.txt	-O	in/index.whole.by.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.whole.by.rd.txt.gz	IndexFeatureFile	-I	in/whole.by.rd.txt.gz	-O	out/index.whole.by.rd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.whole.by.sd.txt	IndexFeatureFile	-I	in/whole.by.sd.txt	-O	in/index.whole.by.sd.txt.idx	--QUIET	--verbosity	ERROR
+index.whole.by.sd.txt.gz	IndexFeatureFile	-I	in/whole.by.sd.txt.gz	-O	out/index.whole.by.sd.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.whole.by.sr.txt	IndexFeatureFile	-I	in/whole.by.sr.txt	-O	in/index.whole.by.sr.txt.idx	--QUIET	--verbosity	ERROR
+index.whole.by.sr.txt.gz	IndexFeatureFile	-I	in/whole.by.sr.txt.gz	-O	out/index.whole.by.sr.txt.gz.tbi	--QUIET	--verbosity	ERROR
+index.x.counts.tsv	IndexFeatureFile	-I	in/x.counts.tsv	-O	in/index.x.counts.tsv.idx	--QUIET	--verbosity	ERROR
+index.zero.rd.txt	IndexFeatureFile	-I	in/zero.rd.txt	-O	in/index.zero.rd.txt.idx	--QUIET	--verbosity	ERROR
+index.bci	IndexFeatureFile	-I	in/norecords.rd.bci	-O	in/index.bci.idx	--QUIET	--verbosity	ERROR
+index.badcontig.rd.bci	IndexFeatureFile	-I	in/badcontig.rd.bci	-O	in/index.badcontig.rd.bci.idx	--QUIET	--verbosity	ERROR
+index.badsample.sd.bci	IndexFeatureFile	-I	in/badsample.sd.bci	-O	in/index.badsample.sd.bci.idx	--QUIET	--verbosity	ERROR
+index.cut.rd.bci	IndexFeatureFile	-I	in/cut.rd.bci	-O	in/index.cut.rd.bci.idx	--QUIET	--verbosity	ERROR
+index.empty.rd.bci	IndexFeatureFile	-I	in/empty.rd.bci	-O	in/index.empty.rd.bci.idx	--QUIET	--verbosity	ERROR
+index.norecords.rd.bci	IndexFeatureFile	-I	in/norecords.rd.bci	-O	in/index.norecords.rd.bci.idx	--QUIET	--verbosity	ERROR
+index.notail.rd.bci	IndexFeatureFile	-I	in/notail.rd.bci	-O	in/index.notail.rd.bci.idx	--QUIET	--verbosity	ERROR
+index.short.rd.bci	IndexFeatureFile	-I	in/short.rd.bci	-O	in/index.short.rd.bci.idx	--QUIET	--verbosity	ERROR
+index.text.rd.bci	IndexFeatureFile	-I	in/text.rd.bci	-O	in/index.text.rd.bci.idx	--QUIET	--verbosity	ERROR
+index.version.none.rd.bci	IndexFeatureFile	-I	in/version.none.rd.bci	-O	in/index.version.none.rd.bci.idx	--QUIET	--verbosity	ERROR
+index.version.rd.bci	IndexFeatureFile	-I	in/version.rd.bci	-O	in/index.version.rd.bci.idx	--QUIET	--verbosity	ERROR
+index.version.sd.bci	IndexFeatureFile	-I	in/version.sd.bci	-O	in/index.version.sd.bci.idx	--QUIET	--verbosity	ERROR
+index.wrongname.baf.bci	IndexFeatureFile	-I	in/wrongname.baf.bci	-O	in/index.wrongname.baf.bci.idx	--QUIET	--verbosity	ERROR

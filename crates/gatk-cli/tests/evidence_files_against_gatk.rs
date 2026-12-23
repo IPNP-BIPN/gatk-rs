@@ -148,6 +148,16 @@ fn every_case_is_the_reference_s_answer() {
         let expected = left.remove(case).unwrap_or_default();
         for name in expected.keys().chain(changed.keys()) {
             let (theirs, ours) = (expected.get(name), changed.get(name));
+            // `IndexFeatureFile` deflates an index with its own library, whatever it is told: what
+            // is in the blocks is compared.
+            if name.ends_with(".tbi") && case.starts_with("index.") {
+                let inside = |content: Option<&Vec<u8>>| {
+                    content.map(|content| gatk_engine::bgzf::decompress_all(content).expect("BGZF"))
+                };
+                if inside(theirs) == inside(ours) {
+                    continue;
+                }
+            }
             if theirs != ours {
                 let shown = |content: Option<&Vec<u8>>| match content {
                     Some(content) => {
