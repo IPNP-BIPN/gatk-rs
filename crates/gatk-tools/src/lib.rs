@@ -251,6 +251,7 @@ pub mod sv_kmer;
 pub mod sv_novel_adjacency;
 pub mod sv_stratify;
 pub mod tag_germline_events;
+pub mod text_input;
 pub mod tool_declarations;
 pub mod tool_stdout;
 pub mod transfer_read_tags;
