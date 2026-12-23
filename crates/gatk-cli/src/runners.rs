@@ -2065,8 +2065,6 @@ struct VariantWalkerStart {
     input: String,
     /// The file's text, decompressed if it was block compressed.
     text: String,
-    /// The codec the file's name resolved to.
-    codec: gatk_tools::feature_codec::Codec,
     /// `-L`, resolved against the best available dictionary, or `None` when none was given.
     intervals: Option<Vec<gatk_engine::interval::SimpleInterval>>,
 }
@@ -2094,10 +2092,11 @@ fn variant_walker_startup_over(
     parser: &Parser,
     input: String,
 ) -> Result<VariantWalkerStart, Thrown> {
+    variant_type_refusal(&input)?;
     driving_variant_index_refusal(&input)?;
-    let (codec, text) = open_feature_input(&input)?;
+    let (_, text) = open_feature_input(&input)?;
     let header = vcf_dictionary(&text);
-    variant_walker_validation(parser, input, text, codec, header)
+    variant_walker_validation(parser, input, text, header)
 }
 
 /// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for: a pipe is refused and
@@ -2129,6 +2128,26 @@ fn feature_input_codec(input: &str) -> Result<gatk_tools::feature_codec::Codec, 
             "Cannot read {} because no suitable codecs found",
             java_path_uri(input)
         ))
+    })
+}
+
+/// [`feature_input_codec`] where the features are to be `VariantContext`s: the refusal of a file
+/// that another codec claims.
+pub(crate) fn variant_type_refusal(input: &str) -> Result<(), Thrown> {
+    feature_file_refusal(input)?;
+    let features = match feature_input_codec(input) {
+        Ok(gatk_tools::feature_codec::Codec::Vcf) => return Ok(()),
+        Ok(gatk_tools::feature_codec::Codec::Bed) => "BEDFeature",
+        Err(refused) => feature_queries::other_features(input).ok_or(refused)?,
+    };
+    Err(Thrown {
+        failure: Failure::User,
+        exception: "org.broadinstitute.hellbender.exceptions.UserException$WrongFeatureType",
+        message: Some(format!(
+            "File {} is of the wrong type. It should contain Features of type VariantContext, but \
+             instead contains Features of type(s): [{features}]",
+            java_path_uri(input)
+        )),
     })
 }
 
@@ -2167,6 +2186,7 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
 
 /// A feature input that is a VCF, read whole: its text and its records.
 fn feature_vcf(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
+    variant_type_refusal(path)?;
     let (_, text) = open_feature_input(path)?;
     let file = parsed_vcf(path, &text)?;
     Ok((text, file))
@@ -2223,15 +2243,17 @@ fn read_driving_vcf(
 
 /// `new SimpleInterval(variant)`, which a walker by variant makes of each record it reaches.
 fn check_variant_interval(record: &htsjdk_vcf::variant::VariantContext) -> Result<(), Thrown> {
-    if record.start >= 1 && record.stop >= record.start {
+    check_interval(&record.contig, record.start, record.stop)
+}
+
+/// `new SimpleInterval(contig, start, stop)`.
+fn check_interval(contig: &str, start: i64, stop: i64) -> Result<(), Thrown> {
+    if start >= 1 && stop >= start {
         return Ok(());
     }
     Err(Thrown::non_user(
         "java.lang.IllegalArgumentException",
-        format!(
-            "Invalid interval. Contig:{} start:{} end:{}",
-            record.contig, record.start, record.stop
-        ),
+        format!("Invalid interval. Contig:{contig} start:{start} end:{stop}"),
     ))
 }
 
@@ -2351,13 +2373,14 @@ fn variant_walker_startup_streamed(
         return Ok((variant_walker_startup_over(parser, input)?, None));
     }
     crate::bcf::note_vcf(&input);
+    variant_type_refusal(&input)?;
     driving_variant_index_refusal(&input)?;
-    let (codec, mut reader) = open_feature_stream(&input)?;
+    let (_, mut reader) = open_feature_stream(&input)?;
     let (header, lines) = reader
         .read_header()
         .map_err(|_| not_block_compressed(&input))?;
     let dictionary = vcf_dictionary(&header);
-    let start = variant_walker_validation(parser, input, header, codec, dictionary)?;
+    let start = variant_walker_validation(parser, input, header, dictionary)?;
     Ok((start, Some((reader, lines))))
 }
 
@@ -2406,7 +2429,6 @@ fn variant_walker_validation(
     parser: &Parser,
     input: String,
     text: String,
-    codec: gatk_tools::feature_codec::Codec,
     header: SamHeader,
 ) -> Result<VariantWalkerStart, Thrown> {
     // `VariantWalkerBase.getBestAvailableSequenceDictionary`: the driving variants' own dictionary
@@ -2434,7 +2456,6 @@ fn variant_walker_validation(
     Ok(VariantWalkerStart {
         input,
         text,
-        codec,
         intervals,
     })
 }
@@ -2446,31 +2467,17 @@ pub fn count_variants(parser: &Parser) -> Outcome {
     let VariantWalkerStart {
         input,
         text,
-        codec,
         intervals,
-        ..
     } = variant_walker_startup(parser, "CountVariants")?;
-
-    let features: Vec<Locus> = gatk_tools::feature_codec::features(&text, codec)
-        .into_iter()
-        .map(|(feature, _)| Locus {
-            contig: feature.contig,
-            start: feature.start,
-            stop: feature.end,
-        })
-        .collect();
-
-    let count = gatk_tools::count_variants::count(
-        &features,
-        intervals.as_deref(),
-        has_feature_index(&input),
-        &input,
-    )
-    .map_err(|error| Thrown {
-        failure: Failure::User,
-        exception: error.class(),
-        message: Some(error.message()),
-    })?;
+    let intervals = intervals.as_deref();
+    let file = feature_reader::read_vcf_with(&text, feature_reader::GenotypeParsing::Deferred)
+        .map_err(
+            |failure| match read_driving_vcf(&input, &text, intervals.is_some()) {
+                Err(BadRecord::Line(thrown)) => thrown,
+                _ => refused_vcf(&input, &text, failure),
+            },
+        )?;
+    let count = traversal_indices(&file.records, intervals, &input)?.len() as i64;
 
     let output = argument(parser, "output");
     gatk_tools::count_variants::write_output(output.as_deref().map(std::path::Path::new), count)
@@ -2483,32 +2490,20 @@ pub fn count_variants(parser: &Parser) -> Outcome {
     Ok(Some(count.to_string()))
 }
 
-/// [`count_variants`] for a VCF, whose count is every line `features` would find, or every record
-/// `-L` reaches, counted as the lines are read. `None` on any refusal, with nothing written, so the whole run
-/// refuses in its own words.
+/// [`count_variants`] with the records counted as their lines are read, and decoded only where the
+/// line does not tell that GATK takes it. `None` on any refusal, with nothing written, so the whole
+/// run refuses in its own words.
 fn count_variants_streamed(parser: &Parser) -> Option<i64> {
     let (start, stream) = variant_walker_startup_streamed(parser, "CountVariants").ok()?;
-    let (mut lines, _) = stream?;
-    let codec = gatk_tools::feature_codec::Codec::Vcf;
-    if start.codec != codec || !start.text.lines().any(|line| line.starts_with("#CHROM")) {
-        return None;
-    }
+    stream?;
+    let file = feature_reader::read_vcf(&start.text).ok()?;
+    let records = driving_records(&start.input, &file, start.intervals.as_deref()).ok()?;
+    let mut records = records.sites();
+    let told = records.told_unread();
     let mut count = 0i64;
-    let intervals = start.intervals.as_deref();
-    if gatk_engine::variant_source::intervals_for_traversal(intervals).is_some() {
-        let file = gatk_engine::feature_reader::read_vcf(&start.text).ok()?;
-        let mut records = driving_records(&start.input, &file, intervals).ok()?;
-        while let Some(record) = records.next_with(&mut |_| Some(())) {
-            record.ok()?;
-            count += 1;
-        }
-    } else {
-        let mut line = String::new();
-        while lines.next_line(&mut line).ok()? {
-            if gatk_tools::feature_codec::feature_of_line(&line, codec).is_some() {
-                count += 1;
-            }
-        }
+    while let Some(record) = records.next_with(&mut |line| told(line).then_some(())) {
+        record.ok()?;
+        count += 1;
     }
     let output = argument(parser, "output");
     gatk_tools::count_variants::write_output(output.as_deref().map(std::path::Path::new), count)
@@ -5564,6 +5559,7 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
                     .is_some_and(|first| eval.alleles[1..].contains(first))
         },
         |truth, eval, state| {
+            (truth.as_ref().or(eval.as_ref())).map_or(Ok(()), check_variant_interval)?;
             let (Some(truth), Some(eval)) = (truth, eval) else {
                 return Ok(());
             };
@@ -6875,7 +6871,6 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
     let VariantWalkerStart {
         input,
         text,
-        codec: _,
         intervals,
     } = variant_walker_startup(parser, "LeftAlignAndTrimVariants")?;
 
@@ -6906,35 +6901,13 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
     let header = left_align_header(parser, &file.header, &arguments, keep_original_counts)?;
     let sites_only = flag(parser, "sites-only-vcf-output");
 
-    let located: Vec<LocatedRecord> = file
-        .records
-        .iter()
-        .enumerate()
-        .map(|(index, record)| LocatedRecord {
-            index,
-            contig: record.contig.clone(),
-            start: record.start as i32,
-            stop: record.stop as i32,
-        })
-        .collect();
-    if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-        && !has_feature_index(&input)
-    {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException",
-            message: Some(format!(
-                "Input {input} must support random access to enable traversal by intervals. \
-                 If it's a file, please index it using the bundled tool IndexFeatureFile"
-            )),
-        });
-    }
+    let records = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
 
     let mut aligner = LeftAligner::new(&arguments, keep_original_counts, &file.header);
     let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for located in gatk_engine::variant_source::traverse(&located, intervals.as_deref()) {
+    for record in records {
         aligner.align(
-            &file.records[located.index],
+            record,
             &file.header.samples,
             &mut reference,
             &mut |record| {
@@ -7774,9 +7747,9 @@ type Driven<'a> = Box<
         + 'a,
 >;
 
-/// A pass over the driving file at `path` read again from its start, whose header is `file`'s, or
-/// from where its index puts the first of `intervals`.
-fn driving_records<'a>(
+/// A pass over the file at `path` read again from its start, whose header is `file`'s, or from
+/// where its index puts the first of `intervals`.
+fn records_again<'a>(
     path: &str,
     file: &'a htsjdk_vcf::reader::VcfFile,
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
@@ -7785,6 +7758,15 @@ fn driving_records<'a>(
     let (_, lines) = reader.read_header().map_err(|_| streamed_run_restart())?;
     multi_variant::reached_records(path, (reader, lines), file, intervals)
         .ok_or_else(streamed_run_restart)
+}
+
+/// [`records_again`] over the driving file of a walker by variant.
+fn driving_records<'a>(
+    path: &str,
+    file: &'a htsjdk_vcf::reader::VcfFile,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Result<crate::vcf_stream::Records<'a>, Thrown> {
+    records_again(path, file, intervals).map(crate::vcf_stream::Records::walked)
 }
 
 /// What a tool does with the genotypes of the records it streams. The reference parses them where
@@ -7909,13 +7891,19 @@ impl VcfInput {
             return Ok(self.records(calls));
         }
         if self.rest.take().is_some() {
-            let records = driven(&self.path, &self.file, intervals, calls)?;
+            let records = calls.of(
+                records_again(&self.path, &self.file, intervals)?,
+                &self.file,
+            );
             return Ok(Box::new(
-                records.map(|record| record.map(std::borrow::Cow::into_owned)),
+                records.map(|record| record.map_err(|_| streamed_run_restart())),
             ));
         }
-        let records = variants_in_traversal(&self.file.records, intervals, &self.path)?;
-        Ok(Box::new(records.into_iter().cloned().map(Ok)))
+        let records = &self.file.records;
+        let reached = reached_indices(records, intervals, &self.path)?;
+        Ok(Box::new(
+            reached.into_iter().map(|at| Ok(records[at].clone())),
+        ))
     }
 
     /// The records `ReferenceBlockConcordance` walks: both its filters keep a first genotype that
@@ -7941,7 +7929,7 @@ impl VcfInput {
         };
         let mut records =
             if gatk_engine::variant_source::intervals_for_traversal(intervals).is_some() {
-                driving_records(&self.path, &self.file, intervals)?
+                records_again(&self.path, &self.file, intervals)?
             } else {
                 let body = crate::vcf_stream::Body::Stream(reader);
                 crate::vcf_stream::Records::new(body, &self.file, lines)
@@ -8288,6 +8276,7 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
             let Some(representative) = truth.as_ref().or(eval.as_ref()) else {
                 return Ok(());
             };
+            check_variant_interval(representative)?;
             let is_snp = gatk_tools::remove_nearby_indels::variant_type(representative)
                 == gatk_tools::remove_nearby_indels::VariantType::Snp;
             summary.add(state, is_snp);
@@ -9226,7 +9215,6 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     let VariantWalkerStart {
         input,
         text,
-        codec: _,
         intervals,
     } = if stream {
         variant_walker_startup_streamed(parser, "CalculateGenotypePosteriors")?.0
@@ -9753,24 +9741,12 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
     }
 
     let file = parsed_vcf(&input, &text)?;
-    let located: Vec<LocatedRecord> = file
-        .records
-        .iter()
-        .enumerate()
-        .map(|(index, record)| LocatedRecord {
-            index,
-            contig: record.contig.clone(),
-            start: record.start as i32,
-            stop: record.stop as i32,
-        })
-        .collect();
 
     let mut table: Vec<gatk_engine::basic_somatic_short_mutation_validator::BasicValidationResult> =
         Vec::new();
     let mut summary = gatk_tools::concordance::Summary::default();
     let mut annotated: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for located in gatk_engine::variant_source::traverse(&located, intervals.as_deref()) {
-        let record = &file.records[located.index];
+    for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
         let Some(genotype) = record
             .genotypes
             .iter()
@@ -10785,41 +10761,13 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
     let VariantWalkerStart {
         input,
         text,
-        codec: _,
         intervals,
     } = variant_walker_startup(parser, "ValidateVariants")?;
 
     let file = parsed_vcf(&input, &text)?;
-    let source = (&input[..], &text[..]);
-    validate_variant_records(parser, source, intervals.as_deref(), || {
-        let located: Vec<LocatedRecord> = file
-            .records
-            .iter()
-            .enumerate()
-            .map(|(index, record)| LocatedRecord {
-                index,
-                contig: record.contig.clone(),
-                start: record.start as i32,
-                stop: record.stop as i32,
-            })
-            .collect();
-        if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-            && !has_feature_index(&input)
-        {
-            return Err(Thrown {
-                failure: Failure::User,
-                exception: "org.broadinstitute.hellbender.exceptions.UserException",
-                message: Some(format!(
-                    "Input {input} must support random access to enable traversal by intervals. \
-                     If it's a file, please index it using the bundled tool IndexFeatureFile"
-                )),
-            });
-        }
-        let traversed: Vec<&htsjdk_vcf::variant::VariantContext> =
-            gatk_engine::variant_source::traverse(&located, intervals.as_deref())
-                .into_iter()
-                .map(|located| &file.records[located.index])
-                .collect();
+    let source = (&input[..], &text[..], &file.header);
+    validate_variant_records(parser, source, intervals.as_deref(), false, || {
+        let traversed = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
         Ok(traversed.into_iter().map(Ok))
     })
 }
@@ -19299,6 +19247,17 @@ fn traversal_indices(
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
     input: &str,
 ) -> Result<Vec<usize>, Thrown> {
+    let reached = reached_indices(records, intervals, input)?;
+    (reached.iter()).try_for_each(|&at| check_variant_interval(&records[at]))?;
+    Ok(reached)
+}
+
+/// [`traversal_indices`] for a walker that does not make an interval of each record.
+fn reached_indices(
+    records: &[htsjdk_vcf::variant::VariantContext],
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    input: &str,
+) -> Result<Vec<usize>, Thrown> {
     let spans: Vec<Locus> = records
         .iter()
         .map(|record| Locus {
@@ -19498,7 +19457,6 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
         parser,
         first.path.clone(),
         first.text.clone(),
-        first.codec,
         driving.dictionary(),
     )?;
     // `--dbsnp` is a feature input like any other: opened at startup, and refused there when it
@@ -19801,7 +19759,6 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
         parser,
         first.path.clone(),
         first.text.clone(),
-        first.codec,
         driving.dictionary(),
     )?;
     let dbsnp = argument(parser, "dbsnp");
@@ -20270,8 +20227,10 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
     let records: Vec<htsjdk_vcf::variant::VariantContext> = if streamed.is_some() {
         Vec::new()
     } else {
-        let kept = variants_in_traversal(&file.records, traversal.as_deref(), &input)?;
-        kept.into_iter().cloned().collect()
+        let kept = reached_indices(&file.records, traversal.as_deref(), &input)?;
+        kept.into_iter()
+            .map(|at| file.records[at].clone())
+            .collect()
     };
 
     // `setupVCFWriter`.
@@ -20731,7 +20690,6 @@ fn variant_eval_report_run(
         parser,
         first.path.clone(),
         first.text.clone(),
-        first.codec,
         opened.dictionary(),
     )?;
     output_filter_has_intervals(parser)?;
@@ -21915,8 +21873,11 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     if by_locus && intervals.is_none() && !has_feature_index(&input) {
         return Err(feature_queries::unindexed(&input));
     }
-    let kept = variants_in_traversal(&file.records, traversal.as_deref(), &input)?;
-    let records: Vec<htsjdk_vcf::variant::VariantContext> = kept.into_iter().cloned().collect();
+    let kept = reached_indices(&file.records, traversal.as_deref(), &input)?;
+    let records: Vec<htsjdk_vcf::variant::VariantContext> = kept
+        .into_iter()
+        .map(|at| file.records[at].clone())
+        .collect();
 
     // `setupVCFWriter`.
     let input_header = VcfHeader {
@@ -23045,7 +23006,6 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     let VariantWalkerStart {
         input,
         text,
-        codec: _,
         intervals,
     } = start;
 
@@ -23349,6 +23309,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             ) {
                 return Ok(());
             }
+            check_variant_interval(original)?;
             if !copied {
                 crate::variant_bridge::add_genotypes(&mut bridged, original, &reads_sample);
             }
@@ -23472,7 +23433,10 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         // The whole file in file order, which needs no record but the one being selected.
         None => {
             for record in records {
-                select(std::borrow::Cow::Owned(record?))?;
+                let record = record?;
+                if iterated(&input, record.stop) {
+                    select(std::borrow::Cow::Owned(record))?;
+                }
             }
         }
         Some(_) if stream_intervals => {
@@ -23484,18 +23448,8 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         Some(_) => {
             let all: Vec<htsjdk_vcf::variant::VariantContext> =
                 records.by_ref().collect::<Result<_, _>>()?;
-            let located: Vec<LocatedRecord> = all
-                .iter()
-                .enumerate()
-                .map(|(index, record)| LocatedRecord {
-                    index,
-                    contig: record.contig.clone(),
-                    start: record.start as i32,
-                    stop: record.stop as i32,
-                })
-                .collect();
-            for located in gatk_engine::variant_source::traverse(&located, intervals.as_deref()) {
-                select(std::borrow::Cow::Borrowed(&all[located.index]))?;
+            for at in reached_indices(&all, intervals.as_deref(), &input)? {
+                select(std::borrow::Cow::Borrowed(&all[at]))?;
             }
         }
     }
@@ -23755,26 +23709,6 @@ fn rebuild_contig_lines(
             });
     }
     Ok(header)
-}
-
-/// A decoded record's position, which is all the traversal needs to select it.
-struct LocatedRecord {
-    index: usize,
-    contig: String,
-    start: i32,
-    stop: i32,
-}
-
-impl gatk_engine::variant_source::Located for LocatedRecord {
-    fn contig(&self) -> &str {
-        &self.contig
-    }
-    fn start(&self) -> i32 {
-        self.start
-    }
-    fn stop(&self) -> i32 {
-        self.stop
-    }
 }
 
 /// The gates `applyFirstRoundOfFiltering` runs between `--exclude-filtered` and the allele
@@ -31626,6 +31560,9 @@ fn reference_block_concordance_run(parser: &Parser, stream: bool) -> Outcome {
         &dictionary,
         |_, _| true,
         |truth, eval, _| {
+            if let Some(step) = truth.as_ref().or(eval.as_ref()) {
+                check_interval(&step.contig, step.start.into(), step.end.into())?;
+            }
             histograms.apply(truth, eval).map_err(|error| {
                 Thrown::non_user("java.lang.IllegalStateException", error.message())
             })

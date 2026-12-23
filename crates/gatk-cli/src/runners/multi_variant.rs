@@ -17,7 +17,6 @@ pub struct Driving {
     pub input: FeatureInput,
     /// The path as given on the command line.
     pub path: String,
-    pub codec: gatk_tools::feature_codec::Codec,
     /// The file's text, decompressed if it was block compressed.
     pub text: String,
     pub file: htsjdk_vcf::reader::VcfFile,
@@ -98,8 +97,9 @@ pub fn open_unchecked(
     let mut opened = Vec::with_capacity(inputs.len());
     for input in inputs {
         let path = input.raw.clone();
+        super::variant_type_refusal(&path)?;
         super::feature_index_refusal(&input.display(), &path)?;
-        let (codec, text) = super::open_feature_input(&path)?;
+        let (_, text) = super::open_feature_input(&path)?;
         let file = super::read_driving_vcf(&path, &text, queried).map_err(|bad| match bad {
             super::BadRecord::Line(thrown) => thrown,
             super::BadRecord::Genotypes(record, _) => apply_failure(&input, &record),
@@ -107,7 +107,6 @@ pub fn open_unchecked(
         opened.push(Driving {
             input,
             path,
-            codec,
             text,
             file,
         });
@@ -137,7 +136,6 @@ pub fn open_streamed(
         opened.push(Driving {
             input,
             path,
-            codec,
             text,
             file,
         });
@@ -302,7 +300,6 @@ impl DrivingVariants {
             parser,
             first.path.clone(),
             first.text.clone(),
-            first.codec,
             self.dictionary(),
         )
     }
@@ -448,7 +445,8 @@ impl DrivingVariants {
             .zip(&self.inputs)
             .map(|(lines, driving)| {
                 let contigs = contigs.clone();
-                let records = reached_records(&driving.path, lines, &driving.file, intervals)?;
+                let records =
+                    reached_records(&driving.path, lines, &driving.file, intervals)?.walked();
                 let records = if copied {
                     records.deferring(&driving.file)
                 } else {
@@ -456,9 +454,6 @@ impl DrivingVariants {
                 };
                 Some(records.map(move |record| {
                     let record = record?;
-                    super::check_variant_interval(&record).map_err(|_| {
-                        crate::vcf_stream::Failure::Read(std::io::Error::other("no interval"))
-                    })?;
                     Ok((
                         engine::key_of(&contigs, &record.contig, record.start),
                         record,

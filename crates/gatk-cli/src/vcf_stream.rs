@@ -144,6 +144,7 @@ pub struct Records<'a> {
     deferred: Option<(Arc<VcfGenotypeSource>, Arc<str>)>,
     traversal: Option<Traversal>,
     unplaced: Option<Unplaced<'a>>,
+    walked: bool,
 }
 
 impl<'a> Records<'a> {
@@ -168,6 +169,7 @@ impl<'a> Records<'a> {
             deferred: None,
             traversal: None,
             unplaced: None,
+            walked: false,
         }
     }
 
@@ -224,6 +226,24 @@ impl<'a> Records<'a> {
     pub fn skipping(mut self, skip: impl FnMut(&str) -> bool + 'a) -> Self {
         self.skip = Some(Box::new(skip));
         self
+    }
+
+    /// The same records as a walker by variant takes them, which makes a `SimpleInterval` of each:
+    /// one that is none ends them as a [`Failure::Read`], for the whole run to say what that does.
+    pub fn walked(mut self) -> Self {
+        self.walked = true;
+        self
+    }
+
+    /// Whether a record line is one the codec takes and a walker makes an interval of, whatever its
+    /// genotypes; `false` only means that decoding it will tell.
+    pub fn told_unread(&self) -> impl Fn(&str) -> bool {
+        let (sorted, genotypes) = (self.samples_were_already_sorted, !self.samples.is_empty());
+        move |line| {
+            sorted
+                && line_span(line).is_some_and(|(_, start, stop)| start > 0 && stop.is_some())
+                && ordinary(line, genotypes)
+        }
     }
 
     /// The line read last.
@@ -309,6 +329,12 @@ impl Records<'_> {
                     }
                     if let Some(taken) = take(&self.line) {
                         return Some(Ok(Taken::Line(taken)));
+                    }
+                }
+                if let (true, Ok(record)) = (self.walked, &decoded) {
+                    if record.start < 1 || record.stop < record.start {
+                        let error = std::io::Error::other("a record without an interval");
+                        return Some(Err(Failure::Read(error)));
                     }
                 }
                 return Some(decoded.map(Taken::Record));

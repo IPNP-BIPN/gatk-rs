@@ -180,13 +180,7 @@ impl FeatureQueries {
         feature_file_refusal(path)?;
         let open = || File::open(path).map_err(|_| refused());
         let compressed = has_block_compressed_extension(path);
-        let file = BufReader::new(open()?);
-        let mut lines = if compressed {
-            let text = htsjdk_bgzf::read::BgzfReader::new(file);
-            LineReader::new(Box::new(BufReader::new(text)), true)
-        } else {
-            LineReader::new(Box::new(file), false)
-        };
+        let mut lines = lines_of(path).map_err(|_| refused())?;
         let mut magic = [0; 4];
         if open()?.read_exact(&mut magic).is_ok() && &magic == b"BCF\x02" {
             return Self::bcf(path);
@@ -220,9 +214,9 @@ impl FeatureQueries {
                 return Err(refused());
             }
             Codec::Gff3
-        } else if has_unread_format(path) && !has_feature_index(path) {
+        } else if unread_features(path).is_some() && !has_feature_index(path) {
             Codec::Unindexed
-        } else if has_unread_format(path) {
+        } else if unread_features(path).is_some() {
             return Err(Thrown::non_user(
                 PORT_LIMITATION,
                 format!(
@@ -457,35 +451,21 @@ pub(super) struct VariantInput {
 
 impl VariantInput {
     pub(super) fn open(path: &str) -> Result<Self, Thrown> {
+        variant_type_refusal(path)?;
         let FeatureQueries {
-            codec,
+            codec: Codec::Vcf(file),
             lines,
             index,
             ..
-        } = FeatureQueries::open(path)?;
-        let features = match codec {
-            Codec::Vcf(file) => {
-                return Ok(VariantInput {
-                    path: path.to_string(),
-                    file,
-                    lines,
-                    index,
-                })
-            }
-            Codec::Bed => "BEDFeature",
-            Codec::IntervalList(_) => "Interval",
-            Codec::Table => "TableFeature",
-            Codec::Gff3 => "Gff3Feature",
-            Codec::Unindexed => "Feature",
+        } = FeatureQueries::open(path)?
+        else {
+            unreachable!("a VCF's codec claims it");
         };
-        Err(Thrown {
-            failure: gatk_tools::main_entry::Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException$WrongFeatureType",
-            message: Some(format!(
-                "File {} is of the wrong type. It should contain Features of type VariantContext, \
-                 but instead contains Features of type(s): [{features}]",
-                java_path_uri(path)
-            )),
+        Ok(VariantInput {
+            path: path.to_string(),
+            file,
+            lines,
+            index,
         })
     }
 
@@ -823,6 +803,16 @@ fn table_locus(line: &str) -> Result<Option<(String, i32, i32)>, Unread> {
     Ok(Some((contig, start, end)))
 }
 
+/// The lines of a feature file, inflated when its name says that it is block compressed.
+fn lines_of(path: &str) -> std::io::Result<LineReader> {
+    let file = BufReader::new(File::open(path)?);
+    if !has_block_compressed_extension(path) {
+        return Ok(LineReader::new(Box::new(file), false));
+    }
+    let text = htsjdk_bgzf::read::BgzfReader::new(file);
+    Ok(LineReader::new(Box::new(BufReader::new(text)), true))
+}
+
 /// `Gff3Codec.canDecode`: by the name, the version directive and the shape of the first feature.
 fn is_gff3(path: &str, lines: &mut LineReader) -> bool {
     let mut line = String::new();
@@ -855,27 +845,56 @@ fn is_gff3(path: &str, lines: &mut LineReader) -> bool {
         && ["+", "-", ".", "?"].contains(&fields[6])
 }
 
-/// Whether the name is one another of GATK's codecs may claim.
-fn has_unread_format(path: &str) -> bool {
+/// The features of another of GATK's codecs, which may claim the file by its name.
+fn unread_features(path: &str) -> Option<&'static str> {
     let lower = path.to_lowercase();
     let plain = match lower.rfind('.') {
         Some(dot) if has_block_compressed_extension(path) => &lower[..dot],
         _ => &lower,
     };
-    gatk_tools::sv_feature_codecs::find(path).is_some()
-        || [".pileup", ".mpileup", ".counts.tsv"]
+    if let Some(evidence) = gatk_tools::sv_feature_codecs::find(path) {
+        return Some(evidence.feature_type);
+    }
+    let named = |name: &str, known: &[(&str, &'static str)]| {
+        let found = known
             .iter()
-            .any(|extension| plain.ends_with(extension))
-        || [
-            ".refseq",
-            ".seg",
-            ".maf",
-            ".maf.annotated",
-            ".gtf",
-            ".config",
-        ]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+            .find(|(extension, _)| name.ends_with(extension));
+        found.map(|(_, features)| *features)
+    };
+    named(
+        plain,
+        &[
+            (".pileup", "SAMPileupFeature"),
+            (".mpileup", "SAMPileupFeature"),
+            (".counts.tsv", "SimpleCount"),
+        ],
+    )
+    .or_else(|| {
+        named(
+            path,
+            &[
+                (".refseq", "RefSeqFeature"),
+                (".seg", "AnnotatedInterval"),
+                (".maf", "AnnotatedInterval"),
+                (".maf.annotated", "AnnotatedInterval"),
+                (".gtf", "GencodeGtfFeature"),
+                (".config", "XsvTableFeature"),
+            ],
+        )
+    })
+}
+
+/// The features of the codec that claims the file at `path`, which is no VCF's and no BED's.
+pub(super) fn other_features(path: &str) -> Option<&'static str> {
+    if interval_list::can_decode(path) {
+        Some("Interval")
+    } else if path.to_lowercase().ends_with(".table") {
+        Some("TableFeature")
+    } else if lines_of(path).is_ok_and(|mut lines| is_gff3(path, &mut lines)) {
+        Some("Gff3Feature")
+    } else {
+        unread_features(path)
+    }
 }
 
 #[cfg(test)]

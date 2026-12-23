@@ -373,13 +373,7 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
         workspace_open(parser, tool, &input, "drivingVariantFile:")?;
     let bcf = flag(parser, "genomicsdb-use-bcf-codec").then(|| header.clone());
     let dictionary = vcf_dictionary(&header);
-    let start = variant_walker_validation(
-        parser,
-        input,
-        header,
-        gatk_tools::feature_codec::Codec::Vcf,
-        dictionary,
-    )?;
+    let start = variant_walker_validation(parser, input, header, dictionary)?;
 
     // `transformTraversalIntervals`: `--merge-input-intervals` spans each contig's intervals.
     let traversal: Option<Vec<gatk_engine::interval::SimpleInterval>> =

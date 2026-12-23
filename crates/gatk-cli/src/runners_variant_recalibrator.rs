@@ -720,7 +720,6 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         parser,
         first.path.clone(),
         first.text.clone(),
-        first.codec,
         dictionary.clone(),
     )?;
     let contigs: Vec<(String, i32)> = dictionary
