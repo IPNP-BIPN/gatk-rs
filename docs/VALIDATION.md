@@ -187,7 +187,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GeneExpressionEvaluation | gatk-rs | oracle-backed | 21 suite | 0 suite | 20/20 (100.0%) | 2 | 2925 probes (+10), 0/14 diverge | 72/72 | 6 | 0 | none | yes |
 | GenomicsDBImport | gatk-rs | oracle-backed | 3620 | 3341 | 22/22 (100.0%) | 2 | 2202 probes (+38), 0/9 diverge | 131/154 (10 inapplicable) | 9 | 6 | none; limit [genomicsdb-names-and-clock](#genomicsdb-names-and-clock) | tests, held-out |
 | GenotypeConcordance | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| GenotypeGVCFs | gatk-rs | oracle-backed | 19 suite | 0 suite | 54/54 (100.0%); t=3: 284/284 (100.0%) | 3 | 5650 probes (+0), 0/21 diverge | 64/72 (1 inapplicable) | 11 | 0 | none | tests |
+| GenotypeGVCFs | gatk-rs | oracle-backed | 39 suite | 0 suite | 54/54 (100.0%); t=3: 284/284 (100.0%) | 3 | 5650 probes (+0), 0/21 diverge | 64/72 (1 inapplicable) | 11 | 0 | none | tests |
 | GermlineCNVCaller | gatk-rs | oracle-backed | 297 suite | 150 suite | 19/19 (100.0%) | 2 | 1066 probes (+0), 0/4 diverge | 9/9 | 5 | 0 | none | yes |
 | GetNormalArtifactData | gatk-rs | oracle-backed | 7 suite | 0 suite | 19/19 (100.0%) | 2 | 2730 probes (+0), 0/6 diverge | 0/0 (1 unextracted) | 2 | 0 | none | tests |
 | GetPileupSummaries | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 3054 probes (+2), 0/10 diverge | 2/2 | 6 | 0 | none | yes |

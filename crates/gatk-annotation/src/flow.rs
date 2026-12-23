@@ -179,6 +179,10 @@ fn allele_length(allele: &Allele) -> usize {
 }
 
 /// What the annotations throw rather than answer. None of it is caught: the run ends.
+///
+/// Each variant holds what its message is made of, so that a user who searches for the text of the
+/// reference's exception finds the same one here. An `enum` with fields is a small closed family of
+/// classes: `match` has to name each of them, and the compiler refuses a forgotten one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// `Utils.validIndex` in `getReferenceNucleotide`: the index, and how many bases the window has.
@@ -193,6 +197,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// The exception's class, which decides the exit code: none of the three is a `UserException`.
     pub fn java_class(&self) -> &'static str {
         match self {
             Refusal::OutsideWindow { .. } => "java.lang.IllegalArgumentException",
@@ -250,7 +255,8 @@ impl Window<'_> {
     /// `IllegalArgumentException`, which the reference lets escape.
     fn nucleotide(&self, position: i64) -> Result<u8, Refusal> {
         let (index, length) = (position - self.start, self.bases.len());
-        // A negative index fails the conversion, one past the end finds nothing.
+        // `try_from` refuses a negative index and `get` one past the end, where indexing would stop
+        // the program; `and_then` is `Optional.flatMap`.
         let base = usize::try_from(index)
             .ok()
             .and_then(|at| self.bases.get(at));
@@ -574,6 +580,7 @@ fn right_motif(
         // annotation is absent while `cycleSkip` still sees a list, with nulls in it.
         return Ok(None);
     }
+    // `ok_or` turns "nothing" into the refusal, and `?` returns it. This is
     // `localContext.rightMotif.size()`, on the null `isHmerIndel` leaves where it returned early. The
     // motif is there all the same when the record's end is not its reference allele's: a `<DEL>`.
     let hmer = hmer.ok_or(Refusal::NullList {
@@ -638,6 +645,8 @@ fn cycle_skip(
         let index = css.len();
         // `localContext.leftMotif.get(i)`, then `localContext.rightMotif.get(i)`: a list that is
         // there has an entry for every alternate.
+        // `null` names the list whose `get` throws; the left one is asked first, so where both are
+        // missing the message is about the left motif.
         let null = |list| Refusal::NullList {
             list,
             call: "get(int)",
@@ -685,18 +694,24 @@ pub fn annotate(vc: &VariantContext, window: &Window, flow_order: &str) -> FlowA
     let (indel, indel_length) = indel_classify(vc);
     let hmer = is_hmer_indel(vc, window, flow_order);
     let left_motif = left_motif(vc, window);
-    // The member's steps up to the one that throws: `&hmer` lends the answer, and `clone` copies the
-    // refusal, as each member that runs the step throws its own.
+    // The steps a member runs after `isHmerIndel` see one of three things: its exception, which ends
+    // the member there; the null lists of its early return; or the lists. `after_hmer` lends them:
+    // `and_then` and `map` below run the next step only where there was no exception, and `clone`
+    // copies the exception, as each member throws its own.
     let after_hmer = || hmer.as_ref().map_err(Refusal::clone).map(Option::as_ref);
     let right_motif = after_hmer().and_then(|hmer| right_motif(vc, window, hmer));
     let cycle_skip = after_hmer().and_then(|hmer| {
-        // The local context's list survives where `getRightMotif` did not write the attribute.
+        // The local context's list survives where `getRightMotif` did not write the attribute: it
+        // then still has a null for every alternate that is not an hmer indel. `or` takes the first
+        // of the two that is there.
         let unfilled = hmer.map(|hmer| &hmer.right_motif[..]);
         let right = right_motif.as_ref().map_err(Refusal::clone)?;
         let right = right.as_deref().or(unfilled);
         cycle_skip(vc, flow_order, left_motif.as_deref(), right)
     });
     let variant_type = after_hmer().map(|hmer| {
+        // The null list reads as an empty one: `variantType` tests it for null first, and calls the
+        // site a non-hmer indel either way.
         let lengths = hmer.map_or(&[][..], |hmer| &hmer.length[..]);
         variant_type(vc, &indel, lengths)
     });
