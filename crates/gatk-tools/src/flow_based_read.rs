@@ -486,13 +486,12 @@ impl FlowRead {
                 format!("{clip_left} > {end}"),
             ));
         }
+        // `getKeyToBase` sets the first element of an array as long as the key that is left.
+        if clip_left == end {
+            return Err(FlowReadError::out_of_bounds(0, 0));
+        }
         // An edge that has moved on is at a flow that keeps all its bases.
         let (first_kept, last_kept) = (clip_left == left_edge, end - 1 == right_edge);
-        // `shiftColumnUp` on the first column or the last of a read left without any.
-        if clip_left == end && (first_kept || last_kept) {
-            let column = if first_kept { 0 } else { -1 };
-            return Err(FlowReadError::out_of_bounds(column, 0));
-        }
         Ok(Clipping {
             flows: clip_left as usize..end as usize,
             first_loses: if first_kept { left_hmer_clip } else { 0 },
@@ -928,4 +927,30 @@ fn find_kth_largest(nums: &[f64], k: usize) -> f64 {
     sorted.sort_by(|a, b| b.total_cmp(a));
     let at = k.min(sorted.len()).saturating_sub(1);
     sorted[at]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A clipping that leaves no flow is refused by `getKeyToBase`, before `shiftColumnUp` looks for
+    /// a last column, whichever end it is that keeps its edge.
+    #[test]
+    fn a_clipping_that_leaves_no_flow_is_refused_at_the_first() {
+        let read = |key: &[i32]| FlowRead {
+            key: key.to_vec(),
+            flow_order: cycled("TGCA", key.len()),
+            max_hmer: 12,
+            matrix: vec![0.0; 13 * key.len()],
+            per_hmer_min_error_prob: 0.0,
+            valid: true,
+        };
+        let refused = Err(FlowReadError::out_of_bounds(0, 0));
+        // The second flow loses two bases to the left clip, and its other three to the right one.
+        assert_eq!(read(&[4, 5]).clipping((1, 2), (0, 3)), refused);
+        // The second flow loses both its bases to the left clip, and one more to the right one.
+        assert_eq!(read(&[4, 2, 3]).clipping((1, 2), (1, 1)), refused);
+        let left = read(&[4, 5]).clipping((1, 2), (0, 2)).unwrap();
+        assert_eq!(left.flows, 1..2);
+    }
 }
