@@ -7062,6 +7062,39 @@ impl<'a> LeftAligner<'a> {
             // A split's recomputed AF is a Double, which the writer formats: 0.25 is `0.250`. A
             // biallelic record comes back as it was, its AF the text the file carried.
             let split = bridged.variant.alleles.len() > 2;
+            // `make()` validates the stop, which a split record keeps from the original while it
+            // loses the `END`: it is the reference allele's unless the alternate is symbolic.
+            let (size, length) = (
+                original.stop - original.start + 1,
+                original.reference().len(),
+            );
+            let bases = original.alleles[1..].iter().position(|a| !a.is_symbolic());
+            if let Some(at) = bases.filter(|_| split && size != length as i64) {
+                let mut alone = pieces.swap_remove(at);
+                alone.stop = original.stop as i32;
+                alone.alleles = vec![
+                    bridged.variant.alleles[0].clone(),
+                    bridged.variant.alleles[at + 1].clone(),
+                ];
+                let alone = crate::variant_bridge::from_engine(
+                    original,
+                    &gatk_tools::select_variants::Record {
+                        variant: alone,
+                        samples: samples.to_vec(),
+                    },
+                );
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalStateException",
+                    format!(
+                        "BUG: GenomeLoc {}:{}-{} has a size == {size} but the variation reference \
+                         allele has length {length} this = {}",
+                        original.contig,
+                        original.start,
+                        original.stop,
+                        java_variant_context_string_decoded(&alone, "Unknown")
+                    ),
+                ));
+            }
             for (key, value) in pieces
                 .iter_mut()
                 .filter(|_| split)
@@ -7155,7 +7188,7 @@ impl<'a> LeftAligner<'a> {
                 window,
                 !arguments.dont_trim_alleles,
             )
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(|error| Thrown::non_user(error.class(), error.message()))?;
             emit(crate::variant_bridge::from_engine(
                 &owner,
                 &gatk_tools::select_variants::Record {
@@ -7169,10 +7202,6 @@ impl<'a> LeftAligner<'a> {
     }
 }
 
-/// What the biallelic splitter refuses: the trimming underneath, or the genotype combinatorics.
-///
-/// Both are `GATKException`s in the reference rather than user errors, which is what makes them
-/// status three.
 /// `GATKVariantContextUtils.splitSomaticVariantContextToBiallelics`, untrimmed: what
 /// LeftAlignAndTrimVariants splits a record into when a genotype carries FORMAT AF.
 ///
@@ -7399,11 +7428,13 @@ fn split_somatic(
     Ok(pieces)
 }
 
+/// What the biallelic splitter refuses: the trimming underneath, or the genotype combinatorics.
 fn split_refusal(error: gatk_engine::variant_context_utils::SplitError) -> Thrown {
-    let exception = match error {
+    let exception = match &error {
         gatk_engine::variant_context_utils::SplitError::OriginalCounts(_) => {
             "java.lang.IndexOutOfBoundsException"
         }
+        gatk_engine::variant_context_utils::SplitError::Alignment(error) => error.class(),
         _ => "org.broadinstitute.hellbender.exceptions.GATKException",
     };
     Thrown::non_user(exception, error.message())
@@ -7595,22 +7626,28 @@ fn unread_genotypes(
 }
 
 /// A record of a supporting callset as the posteriors read it: `addAlleleCounts` reads the
-/// genotypes only where no count of the record answers.
+/// genotypes only where the record lacks a count.
 fn supporting_record(
     site: &htsjdk_vcf::variant::VariantContext,
     use_mleac: bool,
 ) -> Result<gatk_tools::calculate_genotype_posteriors::Record, Thrown> {
-    let counted = site.attributes.iter().any(|(key, value)| {
-        (key == "AC" || (use_mleac && key == "MLEAC")) && value.format().is_some()
-    });
+    let has = |wanted: &str| site.attributes.iter().any(|(key, _)| key == wanted);
+    let counted = (has("AC") || (use_mleac && has("MLEAC"))) && has("AN");
     let genotypes: &[htsjdk_vcf::variant::Genotype] = if counted {
         &[]
     } else {
         (site.genotypes.try_get()).map_err(|error| unread_genotypes(site, error))?
     };
-    Ok(gatk_tools::calculate_genotype_posteriors::record_with(
-        site, genotypes,
-    ))
+    gatk_tools::calculate_genotype_posteriors::record_with(site, genotypes)
+        .map_err(|refusal| unread_priors(site, &refusal))
+}
+
+/// What the priors of a genotype refuse of `record`.
+fn unread_priors(
+    record: &htsjdk_vcf::variant::VariantContext,
+    refusal: &gatk_tools::calculate_genotype_posteriors::Refused,
+) -> Thrown {
+    by_class(refusal.class(), refusal.message(&record.contig))
 }
 
 /// The driving records of a variant walker, once each in the traversal's order.
@@ -9311,7 +9348,7 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
         let original = if !skip_family_priors && driving.alleles.len() == 2 {
             family =
                 gatk_tools::family_priors::calculate_posterior_gls(driving, &trios, de_novo_prior)
-                    .map_err(Thrown::user)?;
+                    .map_err(|refusal| unread_priors(driving, &refusal))?;
             &family
         } else {
             driving
@@ -9325,81 +9362,21 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
             continue;
         }
 
-        let record = gatk_tools::calculate_genotype_posteriors::record_from_vc(&vc);
         let mut matching: Vec<posteriors::Record> = Vec::new();
         for site in (callsets.iter()).flat_map(|callset| callset.starting_at(driving)) {
             matching.push(supporting_record(site, options.use_mleac)?);
         }
-        let answer = posteriors::calculate_posterior_probs(
-            &record,
-            &matching,
-            if matching.is_empty() {
-                missing_reference_samples
-            } else {
-                0
-            },
-            &options,
-        )
-        .map_err(|refusal| match refusal {
-            posteriors::Refused::Counts { .. } => Thrown::user(refusal.message(&vc.contig)),
-            posteriors::Refused::References { .. } => Thrown::non_user(
-                "java.lang.IllegalStateException",
-                refusal.message(&vc.contig),
-            ),
-        })?;
-
-        if let Some(prior) = &answer.prior {
-            vc.attributes.retain(|(key, _)| key != "PG");
-            vc.attributes.push((
-                "PG".to_string(),
-                htsjdk_vcf::variant::Value::Str(
-                    prior
-                        .iter()
-                        .map(|value| value.to_string())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-            ));
-        }
-        for called in &answer.genotypes {
-            let Some(genotype) = vc
-                .genotypes
-                .iter_mut()
-                .find(|genotype| genotype.sample_name == called.sample)
-            else {
-                continue;
-            };
-            // A genotype with neither PP nor real PLs is copied through as it is, so a `./.`
-            // keeps its no-call alleles instead of losing them to the index lookup below.
-            let Some(values) = &called.posteriors else {
-                continue;
-            };
-            genotype.alleles = posteriors::called_alleles(called, &original.alleles);
-            if let Some(gq) = called.gq {
-                genotype.gq = Some(gq);
-            }
-            if called.stripped {
-                genotype.ad = None;
-                genotype.dp = None;
-                genotype.pl = None;
-                genotype.extended.clear();
-            }
-            genotype.extended.retain(|(key, _)| key != "PP");
-            genotype.extended.push((
-                "PP".to_string(),
-                htsjdk_vcf::variant::Value::Str(
-                    values
-                        .iter()
-                        .map(|value| value.to_string())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-            ));
-        }
-        // `calculateChromosomeCounts(builder, true)` again, over the recalled genotypes.
-        if answer.prior.is_some() {
-            gatk_tools::population_priors::chromosome_counts(&mut vc);
-        }
+        let missing = if matching.is_empty() {
+            missing_reference_samples
+        } else {
+            0
+        };
+        posteriors::record_from_vc(&vc)
+            .and_then(|record| {
+                posteriors::calculate_posterior_probs(&record, &matching, missing, &options)
+            })
+            .map_err(|refusal| unread_priors(&vc, &refusal))?
+            .write_into(&mut vc);
         write(vc)?;
     }
     writer.finish(parser)?;
@@ -10626,8 +10603,8 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
     } = variant_walker_startup(parser, "ValidateVariants")?;
 
     let file = parsed_vcf(&input, &text)?;
-    let source = (&input[..], &text[..], &file.header);
-    validate_variant_records(parser, source, intervals.as_deref(), false, || {
+    let source = (&input[..], &text[..]);
+    validate_variant_records(parser, source, intervals.as_deref(), || {
         let traversed = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
         Ok(traversed.into_iter().map(Ok))
     })
@@ -25721,7 +25698,7 @@ pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
 /// The text of a table a Mutect reader opens. The `IOException` of one it cannot open is caught
 /// and replaced, and the message names the file as the command line gave it.
 fn table_text(path: &str) -> Result<String, Thrown> {
-    gatk_engine::tsv_table::read_text(path).map_err(|_| Thrown {
+    gatk_tools::model_segments_tool::read_maybe_gzipped(path).map_err(|_| Thrown {
         failure: Failure::User,
         exception: "org.broadinstitute.hellbender.exceptions.UserException",
         message: Some(format!(
@@ -29812,7 +29789,7 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
 fn read_clustering_config(
     path: &str,
 ) -> Result<Vec<gatk_tools::grouped_sv_cluster::StratumParameters>, Thrown> {
-    let text = gatk_engine::tsv_table::read_text(path).map_err(|_| {
+    let text = gatk_tools::model_segments_tool::read_maybe_gzipped(path).map_err(|_| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "IO error while reading config table",
@@ -30399,7 +30376,7 @@ type PloidyTable = Vec<(String, Vec<(String, i32)>)>;
 
 /// `PloidyTable`: the first column names the sample, every other one a contig.
 fn read_ploidy_table(path: &str) -> Result<PloidyTable, Thrown> {
-    let text = gatk_engine::tsv_table::read_text(path).map_err(|_| {
+    let text = gatk_tools::model_segments_tool::read_maybe_gzipped(path).map_err(|_| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "IO error while reading ploidy table",
@@ -30651,7 +30628,7 @@ fn load_stratification_engine(
             .map_err(|error| bad_input(error.message()));
     };
 
-    let table_text = gatk_engine::tsv_table::read_text(config)
+    let table_text = gatk_tools::model_segments_tool::read_maybe_gzipped(config)
         .map_err(|_| gatk("IO error while reading config table".to_string()))?;
     let table = gatk_engine::tsv_table::Table::parse(&table_text, config)?;
     // The header line's number, which a format error names: the first line that is no comment.

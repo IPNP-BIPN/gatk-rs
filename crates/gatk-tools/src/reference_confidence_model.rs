@@ -227,7 +227,7 @@ pub fn calculate_ref_confidence_records(
         let overlapping = overlapping_variant_context(&span.contig, position, variant_calls);
         if let Some(site) = overlapping.filter(|site| site.start == i64::from(position)) {
             results.push(RefRecord::Call(match population {
-                Some(priors) => priors.apply(site).map_err(runtime)?,
+                Some(priors) => priors.apply(site)?,
                 None => site.clone(),
             }));
             continue;
@@ -271,11 +271,7 @@ pub fn calculate_ref_confidence_records(
             &mut memo,
         )?;
         results.push(match population {
-            Some(priors) => RefRecord::Call(
-                priors
-                    .apply(&site.into_variant_context())
-                    .map_err(runtime)?,
-            ),
+            Some(priors) => RefRecord::Call(priors.apply(&site.into_variant_context())?),
             None => RefRecord::Site(site),
         });
     }

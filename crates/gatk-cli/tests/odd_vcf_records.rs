@@ -343,3 +343,69 @@ fn filter_mutect_calls_writes_the_genotypes_it_read() {
     // AF is missing, so it leaves the FORMAT column.
     assert!(text.ends_with("\tGT:AD:DP\t0/1:25,6:31\n"), "{text}");
 }
+
+/// GATK 4.7.0.0's words on a haploid genotype. A split record that keeps the stop of a deletion
+/// without its `END` is no record: by reading, and so is the text of the whole one.
+#[test]
+fn a_record_the_tool_has_no_answer_for_is_refused() {
+    let haploid = vcf(
+        "haploid",
+        &["chr1\t10\t.\tA\tC\t50\t.\tDP=5\tGT:PL\t0:0,10\n"],
+    );
+    let output = format!("{haploid}.out.vcf");
+    let (status, stderr) = run(&["CalculateGenotypePosteriors", "-V", &haploid, "-O", &output]);
+    assert_eq!(status, 3, "{stderr}");
+    assert!(
+        stderr.contains(
+            "java.lang.IllegalStateException: Genotype posteriors not yet implemented for ploidy \
+             != 2"
+        ),
+        "{stderr}"
+    );
+    let fasta = haploid.replace(".vcf", ".fasta");
+    let bases = "ACGT".repeat(10);
+    for (path, text) in [
+        (fasta.clone(), format!(">chr1\n{bases}\n")),
+        (format!("{fasta}.fai"), "chr1\t40\t6\t40\t41\n".to_string()),
+        (
+            fasta.replace(".fasta", ".dict"),
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:40\n".to_string(),
+        ),
+    ] {
+        std::fs::write(path, text).expect("the reference");
+    }
+    let split = |case: &str, alternates: &str| {
+        let record = format!("chr1\t9\t.\tA\t{alternates}\t50\t.\tEND=30\tGT:DP\t0/1:3\n");
+        let input = vcf(case, &[&record]);
+        let output = format!("{input}.out.vcf");
+        let (status, stderr) = run(&[
+            "LeftAlignAndTrimVariants",
+            "-R",
+            &fasta,
+            "-V",
+            &input,
+            "-O",
+            &output,
+            "--split-multi-allelics",
+            "--disable-sequence-dictionary-validation",
+        ]);
+        (
+            status,
+            stderr,
+            std::fs::read_to_string(output).unwrap_or_default(),
+        )
+    };
+    let (status, stderr, written) = split("deletion", "<DEL>");
+    assert_eq!(status, 0, "{stderr}");
+    assert!(written.contains("\tA\t<DEL>\t50\t.\tEND=30\t"), "{written}");
+    let (status, stderr, _) = split("deletion-or", "<DEL>,C");
+    assert_eq!(status, 3, "{stderr}");
+    assert!(
+        stderr.contains(
+            "java.lang.IllegalStateException: BUG: GenomeLoc chr1:9-30 has a size == 22 but the \
+             variation reference allele has length 1 this = [VC Unknown @ chr1:9-30 Q50.00 of \
+             type=SNP alleles=[A*, C]"
+        ),
+        "{stderr}"
+    );
+}

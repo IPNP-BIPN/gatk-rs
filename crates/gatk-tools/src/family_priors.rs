@@ -479,6 +479,7 @@ fn phred_scale_joint(value: f64) -> i32 {
 // The record-level step `CalculateGenotypePosteriors.apply` runs before the population priors
 // ---------------------------------------------------------------------------------------------
 
+use crate::calculate_genotype_posteriors::Refused;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotype_type::GenotypeType as HtsjdkType;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
@@ -572,12 +573,12 @@ fn ploidy_refusal(genotype: &Genotype) -> Option<String> {
 
 /// `calculatePosteriorGLs`: every trio read from the record as it came in and written into the
 /// copy, so a sample in two trios (a parent who is also a child) keeps the LAST trio's answer.
-/// The error is the `UserException` message a member that is not diploid raises.
+/// A member that is not diploid raises a `UserException`.
 pub fn calculate_posterior_gls(
     vc: &VariantContext,
     trios: &[TrioIds],
     de_novo_prior: f64,
-) -> Result<VariantContext, String> {
+) -> Result<VariantContext, Refused> {
     let mut out = vc.clone();
     let find = |id: &str| vc.genotypes.iter().find(|g| g.sample_name == id);
     let ploidy = vc.genotypes.iter().map(Genotype::ploidy).max().unwrap_or(2);
@@ -588,7 +589,7 @@ pub fn calculate_posterior_gls(
         }
         for genotype in [mother, father, child].into_iter().flatten() {
             if let Some(message) = ploidy_refusal(genotype) {
-                return Err(message);
+                return Err(Refused::Java(crate::main_entry::USER_EXCEPTION, message));
             }
         }
         let members = [
@@ -614,6 +615,13 @@ pub fn calculate_posterior_gls(
             let (Some(original), Some(log10)) = (original, update.log10_posteriors.as_ref()) else {
                 continue;
             };
+            // `GenotypesCache.get(1, 2)` calls a third allele.
+            if argmax(log10) > ploidy {
+                return Err(Refused::Java(
+                    "java.lang.IndexOutOfBoundsException",
+                    format!("Index 2 out of bounds for length {}", vc.alleles.len()),
+                ));
+            }
             let rebuilt = updated_genotype(vc, original, ploidy, log10, &update);
             if let Some(slot) = out
                 .genotypes

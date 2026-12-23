@@ -302,20 +302,6 @@ pub fn check_names(columns: &[String]) -> Result<(), TableError> {
     }
 }
 
-/// `IOUtils.makeReaderMaybeGzipped`: the text of the file `path`, gunzipped when the name ends in
-/// `.gz`.
-pub fn read_text(path: &str) -> std::io::Result<String> {
-    let mut bytes = std::fs::read(path)?;
-    if path.ends_with(".gz") {
-        let mut text = Vec::new();
-        let mut reader = flate2::read::MultiGzDecoder::new(&bytes[..]);
-        std::io::Read::read_to_end(&mut reader, &mut text)?;
-        bytes = text;
-    }
-    Ok(String::from_utf8(bytes)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
-}
-
 /// `TableWriter`: the metadata, the header and the rows.
 ///
 /// The header is written whether or not any record follows, which is what an empty table with a
