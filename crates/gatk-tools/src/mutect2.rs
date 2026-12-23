@@ -174,21 +174,23 @@ pub struct Resources {
     pub panel_of_normals: Resource,
 }
 
-/// The [`Resources`]' records overlapping a region, for its calls.
+/// The [`Resources`]' records overlapping a region, for its calls. They are looked up in the order
+/// of the regions, before it is known whether the region has a call: GATK asks at a call only, so a
+/// refusal is one where the records are used and nowhere else.
 struct RegionRecords {
-    germline: Vec<VariantContext>,
-    panel_of_normals: Vec<VariantContext>,
+    germline: Result<Vec<VariantContext>, Mutect2Error>,
+    panel_of_normals: Result<Vec<VariantContext>, Mutect2Error>,
 }
 
 impl Resources {
-    fn of(&self, span: &SimpleInterval) -> Result<RegionRecords, Mutect2Error> {
+    fn of(&self, span: &SimpleInterval) -> RegionRecords {
         let records = |resource: &Resource| {
             resource.overlapping(Asker::Genotyping, &span.contig, span.start, span.end)
         };
-        Ok(RegionRecords {
-            germline: records(&self.germline)?,
-            panel_of_normals: records(&self.panel_of_normals)?,
-        })
+        RegionRecords {
+            germline: records(&self.germline),
+            panel_of_normals: records(&self.panel_of_normals),
+        }
     }
 }
 
@@ -579,10 +581,7 @@ fn call_variants_with(
                         let rows =
                             region_out.map(|_| crate::hc_region::assembly_region_rows(region));
                         handed_out += 1;
-                        let records = match resources.of(region.span()) {
-                            Ok(records) => records,
-                            Err(error) => return Some(Err(Stopped::Failed(error))),
-                        };
+                        let records = resources.of(region.span());
                         Some(Ok((
                             traversed,
                             region_loci,
@@ -2114,7 +2113,8 @@ fn call_mutations(
             |values: Vec<f64>| Value::List(values.into_iter().map(Value::Double).collect());
         // `getNegativeLogPopulationAFAnnotation`, from `featureContext.getValues(germline, loc)`:
         // the region's records that START at the call, not every one overlapping it.
-        let germline: Vec<&VariantContext> = (records.germline.iter())
+        let found = records.germline.as_ref().map_err(Clone::clone)?;
+        let germline: Vec<&VariantContext> = (found.iter())
             .filter(|vc| vc.start == i64::from(merged.start))
             .collect();
         let frequencies =
@@ -2158,7 +2158,8 @@ fn call_mutations(
             ));
         }
         // `featureContext.getValues(pon, mergedVC.getStart())`: a panel record STARTING there.
-        if (records.panel_of_normals.iter()).any(|vc| vc.start == i64::from(merged.start)) {
+        let panel = records.panel_of_normals.as_ref().map_err(Clone::clone)?;
+        if panel.iter().any(|vc| vc.start == i64::from(merged.start)) {
             vc.attributes.push(("PON".to_string(), Value::Bool(true)));
         }
         vc.genotypes = GenotypesContext::new(genotypes(

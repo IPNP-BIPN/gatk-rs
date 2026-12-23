@@ -74,6 +74,17 @@ fn write_bam(dir: &std::path::Path, sam: &str) -> String {
     dir.join("input.bam").to_string_lossy().to_string()
 }
 
+/// A run in its own process: the callers draw from one generator per process, and the golden test
+/// beside this one counts its draws.
+fn apart(args: &[&str]) -> (i32, String) {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(args)
+        .output()
+        .expect("the binary");
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    (run.status.code().expect("an exit code"), stderr)
+}
+
 /// The loci before 150 read the given alleles as far as 1001 and one record past that, so the one
 /// after is not refused.
 #[test]
@@ -86,18 +97,14 @@ fn a_record_past_every_query_is_not_refused() {
     let bam = write_bam(&dir, &section(&text, "sam", "e2e"));
     let path = dir.join("given.vcf").to_string_lossy().to_string();
     let output = dir.join("out.vcf").to_string_lossy().to_string();
-    let run =
-        |args: &[&str]| gatk_cli::run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
-    let last = "chr1\t1215\t.\tT\tA\t";
-    let good = section(&text, "vcf", "e2e");
-    let good = good
-        .replace(last, &format!("{last}.\t.\t.\n{last}51\t.\t.\n"))
-        .replace(".\n\t.\t.\n", ".\n");
+    let next = "chr2\t120\t";
+    let good = section(&text, "vcf", "e2e")
+        .replace(next, &format!("chr1\t1215\t.\tT\tA\t51\t.\t.\n{next}"));
     std::fs::write(&path, &good).expect("the given alleles");
-    let outcome = run(&["IndexFeatureFile", "-I", &path]);
-    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+    let (status, stderr) = apart(&["IndexFeatureFile", "-I", &path]);
+    assert_eq!(status, 0, "{stderr}");
     std::fs::write(&path, good.replace("\t51\t", "\t5x\t")).expect("the given alleles");
-    for (interval, status) in [("chr1:1-150", 0), ("chr1:1100-1300", 3)] {
+    for (interval, expected) in [("chr1:1-150", 0), ("chr1:1100-1300", 3)] {
         let args = [
             "HaplotypeCaller",
             "-I",
@@ -107,8 +114,8 @@ fn a_record_past_every_query_is_not_refused() {
             "-O",
             &output,
         ];
-        let outcome = run(&[&args[..], &["--alleles", &path, "-L", interval]].concat());
-        assert_eq!(outcome.status, status, "{}", outcome.stderr);
+        let (status, stderr) = apart(&[&args[..], &["--alleles", &path, "-L", interval]].concat());
+        assert_eq!(status, expected, "{stderr}");
     }
 }
 

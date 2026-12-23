@@ -81,8 +81,19 @@ fn index(path: &str) {
     assert_eq!(outcome.status, 0, "{}", outcome.stderr);
 }
 
+/// A run in its own process: the callers draw from one generator per process, and the golden test
+/// beside this one counts its draws.
+fn apart(args: &[&str]) -> (i32, String) {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(args)
+        .output()
+        .expect("the binary");
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    (run.status.code().expect("an exit code"), stderr)
+}
+
 /// The loci before 100 read the resource as far as 1001 and one record past that, so the one after
-/// is not refused.
+/// is not refused; nor is it from 820 to 1000, where no locus varies and none asks.
 #[test]
 fn a_record_past_every_query_is_not_refused() {
     let text = golden();
@@ -97,24 +108,16 @@ fn a_record_past_every_query_is_not_refused() {
     let output = dir.join("out.vcf").to_string_lossy().to_string();
     let run = |interval: &str| {
         let args = ["Mutect2", "-I", &bam, "-R", &reference, "-O", &output];
-        let more = ["--germline-resource", &path, "-L", interval];
-        gatk_cli::run(
-            &[&args[..], &more]
-                .concat()
-                .iter()
-                .map(|arg| arg.to_string())
-                .collect::<Vec<_>>(),
-        )
+        apart(&[&args[..], &["--germline-resource", &path, "-L", interval]].concat())
     };
-    let outcome = run("chr1:1-100");
-    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
-    let outcome = run("chr1:1100-1250");
-    assert_eq!(outcome.status, 3, "{}", outcome.stderr);
-    assert!(
-        outcome.stderr.contains("For input string"),
-        "{}",
-        outcome.stderr
-    );
+    for interval in ["chr1:1-100", "chr1:820-1000"] {
+        let (status, stderr) = run(interval);
+        assert_eq!(status, 0, "{interval}: {stderr}");
+    }
+    let (status, stderr) = run("chr1:1100-1250");
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing";
+    assert!(stderr.contains(refusal), "{stderr}");
 }
 
 #[test]

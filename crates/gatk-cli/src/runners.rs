@@ -22546,8 +22546,12 @@ fn java_class_name(class: &str) -> &'static str {
         "java.lang.NumberFormatException" => "java.lang.NumberFormatException",
         "java.lang.NullPointerException" => "java.lang.NullPointerException",
         "java.util.NoSuchElementException" => "java.util.NoSuchElementException",
+        "htsjdk.tribble.TribbleException" => "htsjdk.tribble.TribbleException",
         "htsjdk.tribble.TribbleException$InternalCodecException" => {
             "htsjdk.tribble.TribbleException$InternalCodecException"
+        }
+        "htsjdk.tribble.TribbleException$MalformedFeatureFile" => {
+            "htsjdk.tribble.TribbleException$MalformedFeatureFile"
         }
         "org.broadinstitute.hellbender.exceptions.GATKException" => {
             "org.broadinstitute.hellbender.exceptions.GATKException"
