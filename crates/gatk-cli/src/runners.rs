@@ -1396,7 +1396,9 @@ fn transcode_reads(
         let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&start);
         read_index_at(parser, inputs, at, false, compressed)?;
     }
-    let text = reads_input::sam_source(path, stringency, at.is_none())?;
+    let disq = at.is_none();
+    let to_text = disq && argument(parser, "output").is_some_and(|output| output.ends_with(".sam"));
+    let text = reads_input::sam_source(path, stringency, disq, to_text)?;
     text.map(transcoded).transpose()
 }
 

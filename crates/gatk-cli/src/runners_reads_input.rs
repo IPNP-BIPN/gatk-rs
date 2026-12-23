@@ -89,7 +89,7 @@ fn open(
     if !is_sam_text(path) {
         return as_bam();
     }
-    sam_source(path, stringency, false)?.map_or_else(as_bam, Ok)
+    sam_source(path, stringency, false, false)?.map_or_else(as_bam, Ok)
 }
 
 /// The first four bytes of the file at `path`, or as many as it has.
@@ -182,11 +182,13 @@ fn refused_by(disq: bool, thrown: Thrown) -> Thrown {
 
 /// The SAM text at `path` as a source, `None` when its header is not text or its first line is
 /// neither one of a header nor a record. Only those are read here. `disq` reads it for a Spark tool:
-/// any line that starts with `@` is of the header, and the lines have lost their numbers.
+/// any line that starts with `@` is of the header, and the lines have lost their numbers; `to_text`
+/// is one that writes SAM text.
 pub(crate) fn sam_source(
     path: &Path,
     stringency: ValidationStringency,
     disq: bool,
+    to_text: bool,
 ) -> Result<Option<ReadsDataSource>, Thrown> {
     let mut text = SamText::open(path, stringency)?;
     report(&text.header_errors, None, stringency).map_err(reads_traversal_error)?;
@@ -201,7 +203,11 @@ pub(crate) fn sam_source(
         None,
         move |_, _, _| {
             let text = SamText::open(&at, stringency)?;
-            let text = SamText { disq, ..text };
+            let text = SamText {
+                disq,
+                to_text,
+                ..text
+            };
             Ok(text.map(move |record| record.map_err(|thrown| refused_by(disq, thrown))))
         },
     )))
@@ -882,6 +888,8 @@ struct SamText {
     validation: Option<std::sync::Arc<Validation>>,
     /// Whether it is read as [`sam_source`] says of Disq.
     disq: bool,
+    /// Whether Disq writes the reads as text again.
+    to_text: bool,
     /// The next line, empty at the end, and its number from one.
     line: Vec<u8>,
     number: usize,
@@ -907,6 +915,7 @@ impl SamText {
             contigs,
             stringency,
             disq: false,
+            to_text: false,
             line,
             number: text.lines().count() + 1,
         })
@@ -938,8 +947,9 @@ impl SamText {
             };
             Thrown::non_user(refusal.exception(), refusal.message())
         };
-        // GATK writes it as UTF-8. The BAM that a Spark tool reads here has a byte for a character.
-        if self.disq && line.chars().any(|each| each > '\u{ff}') {
+        // Disq writes it as UTF-8, where the BAM that the reads pass through here has a byte for a
+        // character, as a BAM that GATK writes has.
+        if self.to_text && line.chars().any(|each| each > '\u{ff}') {
             let reason = "a character past U+00FF, or a byte that is not UTF-8, in a read";
             return Err(refused((ILLEGAL_ARGUMENT, format!("{reason}: {line}"))));
         }
@@ -1486,7 +1496,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.sam", std::process::id()));
         std::fs::write(&path, text).unwrap();
-        let strict = || sam_source(&path, ValidationStringency::Strict, false).unwrap();
+        let strict = || sam_source(&path, ValidationStringency::Strict, false, false).unwrap();
         let source = strict().expect("SAM text");
         let (expected_header, expected) =
             htsjdk_bam::sam_file::read_sam(&text.replace('\r', "")).unwrap();
@@ -1504,7 +1514,9 @@ mod tests {
         assert!(strict().expect("SAM text").iter_all().is_err());
         assert!(take_decode_refusal().is_some());
         let silent = ValidationStringency::Silent;
-        let source = sam_source(&path, silent, false).unwrap().expect("SAM text");
+        let source = sam_source(&path, silent, false, false)
+            .unwrap()
+            .expect("SAM text");
         let expected = htsjdk_bam::sam_file::read_sam_with(&format!("{lax}\u{fffd}"), silent);
         assert_eq!(source.iter_all().unwrap(), expected.unwrap().1);
 
@@ -1687,7 +1699,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.vcf", std::process::id()));
         std::fs::write(&path, "##fileformat=VCFv4.2\n#CHROM\tPOS\n").unwrap();
-        let source = sam_source(&path, ValidationStringency::Silent, false).unwrap();
+        let source = sam_source(&path, ValidationStringency::Silent, false, false).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(source.is_none());
     }
