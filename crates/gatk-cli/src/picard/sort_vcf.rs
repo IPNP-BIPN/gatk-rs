@@ -286,7 +286,7 @@ fn own(text: &str) -> Vec<Sequence> {
 }
 
 /// The given dictionary, as `SAMSequenceRecord`s print.
-fn given(sequences: &[htsjdk_bam::header::SequenceRecord]) -> Vec<Sequence> {
+pub(crate) fn given(sequences: &[htsjdk_bam::header::SequenceRecord]) -> Vec<Sequence> {
     sequences
         .iter()
         .enumerate()

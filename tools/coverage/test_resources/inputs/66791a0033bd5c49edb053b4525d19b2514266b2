@@ -1,0 +1,64 @@
+#:GATKReport.v1.1:8
+#:GATKTable:2:3:%s:%.16E:;
+#:GATKTable:AnnotationMeans:Mean for each annotation, used to normalize data
+Annotation      Mean                  
+QD              1.6581117072647192E+01
+HRun            5.9459169438780990E-01
+HaplotypeScore  2.7489963515398660E-01
+
+#:GATKTable:2:3:%s:%.16E:;
+#:GATKTable:AnnotationStdevs:Standard deviation for each annotation, used to normalize data
+Annotation      StandardDeviation     
+QD              5.4166605913349050E+00
+HRun            9.7155418049413200E-01
+HaplotypeScore  2.2922769892060760E-01
+
+#:GATKTable:2:2:%s:%.16E:;
+#:GATKTable:BadGaussianPMix:Pmixture log 10 used to evaluate model
+Gaussian  pMixLog10              
+       0  -4.2568565265609415E-01
+       1  -2.0428991903543947E-01
+
+#:GATKTable:2:3:%s:%.16E:;
+#:GATKTable:GoodGaussianPMix:Pmixture log 10 used to evaluate model
+Gaussian  pMixLog10              
+       0  -5.0089177378116170E-01
+       1  -1.0323216741368775E+00
+       2  -2.2797693829178430E-01
+
+#:GATKTable:5:6:%s:%s:%.16E:%.16E:%.16E:;
+#:GATKTable:NegativeModelCovariances:Matrix to describe the (normalized) covariance for each Gaussian in the negative model; covariance matrices are joined by row
+Gaussian  Annotation      QD                       HRun                     HaplotypeScore         
+       0  QD               1.0790144389894030E+00   3.7810688638782547E-01  -3.0645973277371504E-03
+       0  HRun             3.7810688638782547E-01   7.5468915904629250E+00  -5.8278284964530480E+00
+       0  HaplotypeScore  -3.0645973277371460E-03  -5.8278284964530500E+00   1.0557390755471600E+01
+       1  QD               1.1143947933173264E+00   4.5737038706834716E-02   5.6192154854953550E-01
+       1  HRun             4.5737038706834710E-02   1.7048451618601007E-01  -1.6253768381803767E-02
+       1  HaplotypeScore   5.6192154854953550E-01  -1.6253768381803774E-02   2.3474416704475030E+00
+
+#:GATKTable:4:2:%s:%.16E:%.16E:%.16E:;
+#:GATKTable:NegativeModelMeans:Vector of annotation values to describe the (normalized) mean for each Gaussian in the negative model
+Gaussian  QD                       HRun                     HaplotypeScore        
+       0  -1.6512102112043388E+00   5.6738944154650760E+00  3.0108163212644920E+00
+       1  -1.8547006039740115E+00  -4.0498247297235220E-01  7.2283561982903810E+00
+
+#:GATKTable:5:9:%s:%s:%.16E:%.16E:%.16E:;
+#:GATKTable:PositiveModelCovariances:Matrix to describe the (normalized) covariance for each Gaussian in the positive model; covariance matrices are joined by row
+Gaussian  Annotation      QD                       HRun                     HaplotypeScore         
+       0  QD               1.0285399785934002E+00   1.4587871942852302E-02  -8.3151896563276070E-02
+       0  HRun             1.4587871942852302E-02   1.9578584240397826E-01   5.1613858094525200E-03
+       0  HaplotypeScore  -8.3151896563276070E-02   5.1613858094525190E-03   7.9168649020334920E-02
+       1  QD               9.8393625703583720E-01  -2.2807764940421396E-03   5.1701640333480420E-02
+       1  HRun            -2.2807764940421366E-03   2.9859213730132770E+00  -1.6338328019532367E+00
+       1  HaplotypeScore   5.1701640333480420E-02  -1.6338328019532367E+00   3.0464374540559090E+00
+       2  QD               9.8150413241027530E-01  -1.7056947484141437E-31  -1.1819885504664773E-01
+       2  HRun            -1.7056947484141437E-31   1.6903511690003381E-06  -3.0288623657501160E-32
+       2  HaplotypeScore  -1.1819885504664770E-01  -3.0288623657501160E-32   1.2902473571714770E-01
+
+#:GATKTable:4:3:%s:%.16E:%.16E:%.16E:;
+#:GATKTable:PositiveModelMeans:Vector of annotation values to describe the (normalized) mean for each Gaussian in the positive model
+Gaussian  QD                       HRun                     HaplotypeScore         
+       0   6.2553075262526960E-02   6.6315911683097330E-01  -1.5952523293402618E-01
+       1  -9.0741412200803120E-02   1.5927778274960505E+00   1.1415202091919712E+00
+       2  -1.8014943189922385E-02  -6.1200055161658780E-01  -1.3184390478576447E-01
+

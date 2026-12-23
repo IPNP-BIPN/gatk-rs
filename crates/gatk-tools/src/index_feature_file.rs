@@ -67,6 +67,9 @@ use htsjdk_tribble::index_write::{
 };
 use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndex, TabixIndexCreator};
 
+use crate::convert_counts_to_depth_file as counts;
+use crate::sv_evidence_text::{self as evidence, Kind};
+
 /// `OPTIMAL_GVCF_INDEX_BIN_SIZE`.
 pub const OPTIMAL_GVCF_INDEX_BIN_SIZE: i32 = 128_000;
 /// `GVCF_FILE_EXTENSION`.
@@ -97,8 +100,9 @@ pub enum Refusal {
     /// The bytes handed to [`build_tabix`] are not a BGZF stream, which a name ending `.gz` had
     /// promised they were.
     NotBlockCompressed { path: String, detail: String },
-    /// What a codec throws at a line that is no `TribbleException`: the tool wraps no other.
-    Thrown {
+    /// The codec does not read the file's header or a line of it, and throws no `TribbleException`,
+    /// which is all the tool wraps.
+    Unread {
         class: &'static str,
         message: String,
     },
@@ -121,7 +125,7 @@ impl Refusal {
             }
             // htsjdk's own words for a stream whose first block is not one: GATK does not wrap it.
             Refusal::NotBlockCompressed { .. } => "htsjdk.samtools.SAMFormatException",
-            Refusal::Thrown { class, .. } => class,
+            Refusal::Unread { class, .. } => class,
         }
     }
 
@@ -151,7 +155,7 @@ impl Refusal {
             Refusal::NotBlockCompressed { path, detail } => {
                 format!("{path} is not a block compressed file: {detail}")
             }
-            Refusal::Thrown { message, .. } => message.clone(),
+            Refusal::Unread { message, .. } => message.clone(),
         }
     }
 }
@@ -182,8 +186,7 @@ impl Source {
     }
 }
 
-/// The codec a file is indexed with: the walkers' own, or one of two that only this tool reads
-/// here, both known by the file's name.
+/// The codec a file is indexed with: the walkers' own, or one known by the file's name alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndexCodec {
     Walker(Codec),
@@ -192,6 +195,10 @@ enum IndexCodec {
     /// `SAMPileupCodec`: one feature a line, of one base. Its `decodeLoc` reads the locus alone, so
     /// bases and qualities that disagree are indexed, and refused by whoever reads the line.
     Pileup,
+    /// The codecs of structural variant evidence as text.
+    Evidence(Kind),
+    /// `SimpleCountCodec`.
+    Counts,
 }
 
 impl IndexCodec {
@@ -207,8 +214,69 @@ impl IndexCodec {
             Some(IndexCodec::Gtf)
         } else if plain.ends_with(".pileup") || plain.ends_with(".mpileup") {
             Some(IndexCodec::Pileup)
+        } else if counts::can_decode(file_name) {
+            Some(IndexCodec::Counts)
         } else {
-            None
+            let codec = crate::sv_feature_codecs::find(file_name)?;
+            match codec.encoding {
+                crate::sv_feature_codecs::Encoding::Text { .. } => {
+                    Kind::of(codec.feature_type).map(IndexCodec::Evidence)
+                }
+                crate::sv_feature_codecs::Encoding::Bci => None,
+            }
+        }
+    }
+
+    /// The feature on a line of a codec that refuses one it cannot read.
+    fn checked(self, line: &str) -> Result<Option<Feature>, Refusal> {
+        let place = |contig, start, end| Feature { contig, start, end };
+        match self {
+            IndexCodec::Evidence(kind) => evidence::decode(kind, line)
+                .map(|record| record.map(|one| place(one.contig, one.start, one.end)))
+                .map_err(|(class, message)| Refusal::Unread { class, message }),
+            IndexCodec::Counts => counts::decode_line(line)
+                .map(|count| count.map(|one| place(one.contig, one.start, one.end)))
+                .map_err(|refused| Refusal::Unread {
+                    class: refused.java_class,
+                    message: refused.message,
+                }),
+            _ => unreachable!("[`LineFeatures::feature`] reads the others itself"),
+        }
+    }
+
+    /// What `readActualHeader` refuses of the file's text.
+    fn header_refusal(self, text: &str) -> Option<Refusal> {
+        let mut lines = text.lines();
+        match self {
+            IndexCodec::Evidence(Kind::Depth) => {
+                let (class, message) = match lines.next().map(|line| line.split('\t').count()) {
+                    None => (
+                        "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                        "Bad input: Depth evidence file did not have a header line".to_string(),
+                    ),
+                    Some(columns @ 0..3) => (
+                        "java.lang.IllegalArgumentException",
+                        format!("fromIndex(3) > toIndex({columns})"),
+                    ),
+                    Some(_) => return None,
+                };
+                Some(Refusal::Unread { class, message })
+            }
+            IndexCodec::Counts => {
+                let next = |line: &mut String| {
+                    let read = lines.next();
+                    line.clear();
+                    line.push_str(read.unwrap_or_default());
+                    Ok(read.is_some())
+                };
+                counts::read_counts(next)
+                    .err()
+                    .map(|error| Refusal::Unread {
+                        class: error.java_class(),
+                        message: error.message(),
+                    })
+            }
+            _ => None,
         }
     }
 
@@ -218,6 +286,8 @@ impl IndexCodec {
             IndexCodec::Walker(Codec::Vcf) => TabixFormat::VCF,
             IndexCodec::Walker(Codec::Bed) => TabixFormat::BED,
             IndexCodec::Gtf | IndexCodec::Pileup => TabixFormat::new(0, 1, 2, 0, b'#', 0),
+            IndexCodec::Evidence(kind) => kind.tabix(),
+            IndexCodec::Counts => TabixFormat::new(0, 1, 2, 3, b'@', 0),
         }
     }
 }
@@ -289,6 +359,26 @@ impl<'a> LineFeatures<'a> {
                 let end = start;
                 Some(Feature { contig, start, end })
             }
+            IndexCodec::Evidence(_) | IndexCodec::Counts => {
+                if let Some(header) = &mut self.header {
+                    header.push_str(line);
+                    header.push('\n');
+                    // A counts file's goes on to the first line that is none of a SAM header.
+                    if line.starts_with('@') {
+                        return Ok(None);
+                    }
+                    self.finish()?;
+                    self.header = None;
+                    // The codecs of the other kinds read none.
+                    if matches!(
+                        self.codec,
+                        IndexCodec::Evidence(Kind::Depth) | IndexCodec::Counts
+                    ) {
+                        return Ok(None);
+                    }
+                }
+                self.codec.checked(line)?
+            }
         };
         let position = *self.position.get_or_insert(offset);
         Ok(found.map(|feature| {
@@ -306,13 +396,15 @@ impl<'a> LineFeatures<'a> {
         self.finish()
     }
 
-    /// After the last line: a VCF may have ended in its header.
-    fn finish(self) -> Result<(), Refusal> {
-        let vcf = self.codec == IndexCodec::Walker(Codec::Vcf);
-        if vcf && self.header.is_some() {
-            self.vcf_header()?;
+    /// What the codec refuses of the header read, which may end the file.
+    fn finish(&self) -> Result<(), Refusal> {
+        let Some(header) = &self.header else {
+            return Ok(());
+        };
+        match self.codec {
+            IndexCodec::Walker(Codec::Vcf) => self.vcf_header().map(drop),
+            codec => codec.header_refusal(header).map_or(Ok(()), Err),
         }
-        Ok(())
     }
 
     fn vcf_header(&self) -> Result<Sites, Refusal> {
@@ -328,7 +420,7 @@ impl<'a> LineFeatures<'a> {
                 detail: format!("{}: {message}", class.replace('$', ".")),
             }
         } else {
-            Refusal::Thrown { class, message }
+            Refusal::Unread { class, message }
         }
     }
 }
@@ -373,7 +465,7 @@ fn read_features(
 ) -> Result<Vec<(Feature, i64)>, Refusal> {
     let mut found = Vec::new();
     let read = match codec {
-        IndexCodec::Gtf => genes(text, path, &mut found).map_err(|refused| Refusal::Thrown {
+        IndexCodec::Gtf => genes(text, path, &mut found).map_err(|refused| Refusal::Unread {
             class: refused.exception,
             message: refused.message.unwrap_or_default(),
         }),

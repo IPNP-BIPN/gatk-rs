@@ -30,8 +30,11 @@ pub fn decode_header(text: &str) -> Result<(SamHeader, Vec<HeaderError>), ReadsE
     let refused = |class, message| Err(ReadsError::Thrown { class, message });
     const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
     let mut errors = Vec::new();
-    let mut kept = String::new();
+    // A new `SAMFileHeader` has its version, which an `@HD` line then replaces.
+    let mut kept = "@HD\tVN:1.6\n".to_string();
     let (mut sequences, mut programs) = (HashSet::new(), HashSet::new());
+    // `BufferedLineReader` ends a line at a lone `\r` too.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let lines = text.lines().take_while(|line| line.starts_with('@'));
     for (line, number) in lines.zip(1..) {
         // `reportErrorParsingLine`.
@@ -47,7 +50,9 @@ pub fn decode_header(text: &str) -> Result<(SamHeader, Vec<HeaderError>), ReadsE
         let record = &fields[0][1..];
         let required: &[&str] = match record {
             "CO" => {
-                kept.extend([line, "\n"]);
+                // `addComment` puts its own `@CO` before what does not begin with one and a tab.
+                let prefix = if line == "@CO" { "@CO\t" } else { "" };
+                kept.extend([prefix, line, "\n"]);
                 continue;
             }
             "HD" => &["VN"],
@@ -117,10 +122,7 @@ pub fn decode_header(text: &str) -> Result<(SamHeader, Vec<HeaderError>), ReadsE
                     let message = format!("For input string: \"{length}\"");
                     return refused("java.lang.NumberFormatException", message);
                 }
-                // `truncateSequenceName`.
-                let blank = [' ', '\x0b', '\x0c', '\r'];
-                let name = value("SN").unwrap_or_default();
-                let name = name.split(blank).next().unwrap_or_default();
+                let name = sequence_name(value("SN").unwrap_or_default());
                 if !is_sequence_name(name) {
                     let message =
                         format!("Sequence name '{name}' doesn't match regex: '{SEQUENCE_NAME}' ");
@@ -175,6 +177,12 @@ pub fn decode_header(text: &str) -> Result<(SamHeader, Vec<HeaderError>), ReadsE
         kept.push('\n');
     }
     Ok((htsjdk_bam::reader::parse_header_text(&kept), errors))
+}
+
+/// `SAMSequenceRecord.truncateSequenceName`: up to the first whitespace.
+pub fn sequence_name(name: &str) -> &str {
+    let blank = [' ', '\t', '\n', '\x0b', '\x0c', '\r'];
+    name.split(blank).next().unwrap_or_default()
 }
 
 /// What `stringency` makes of the `errors` of the header of `file`, if it has a name: STRICT refuses

@@ -53,7 +53,6 @@ import htsjdk.samtools.util.BlockCompressedOutputStream;
 import htsjdk.samtools.util.zip.DeflaterFactory;
 import org.broadinstitute.hellbender.tools.walkers.qc.CheckPileup;
 
-import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -161,7 +160,7 @@ public class CheckPileupDump {
         final Path bam = dir.resolve(label + ".bam");
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             for (final String[] spec : reads) {
                 writer.addAlignment(read(header, spec));
             }

@@ -185,14 +185,6 @@ struct AlignmentHit {
     mates: i32,
 }
 
-/// `SAMSequenceRecord.truncateSequenceName`: up to the first whitespace.
-fn truncated(name: &str) -> &str {
-    let end = name
-        .find([' ', '\t', '\n', '\r', '\u{c}'])
-        .unwrap_or(name.len());
-    &name[..end]
-}
-
 /// `TextCigarCodec.decode`.
 pub fn text_cigar(text: &str) -> Result<Vec<CigarElement>, ScoreError> {
     let invalid = || ScoreError::Other {
@@ -286,7 +278,10 @@ fn alternate_hits(
         let elements = text_cigar(&values[cigar])?;
         let matches = matches_less_deletions_of(&elements, count);
         if f64::from(matches) >= min_identity_bases {
-            hits.push((matches, truncated(&values[contig]).to_string()));
+            hits.push((
+                matches,
+                gatk_engine::read_validation::sequence_name(&values[contig]).to_string(),
+            ));
         }
     }
     Ok(())
@@ -317,7 +312,10 @@ fn valid_hits(
             .ok()
             .and_then(|index| contigs.get(index))
             .map_or("", String::as_str);
-        hits.push((matches, truncated(contig).to_string()));
+        hits.push((
+            matches,
+            gatk_engine::read_validation::sequence_name(contig).to_string(),
+        ));
     }
     alternate_hits(record, b"XA", (0, 2, 3), min_identity_bases, &mut hits)?;
     alternate_hits(record, b"SA", (0, 3, 5), min_identity_bases, &mut hits)?;

@@ -121,7 +121,7 @@ public class DepthOfCoverageDump {
 
         final Path bam = dir.resolve("reads.bam");
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             for (final SAMRecord record : records) {
                 writer.addAlignment(record);
             }

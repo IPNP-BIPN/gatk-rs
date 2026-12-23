@@ -138,7 +138,7 @@ public class StructuralVariantDiscovererDump {
         // presorted=false, so htsjdk puts the records in queryname order itself: the fixture is
         // written in the order the behaviours read best, which is not alphabetical.
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(queryname, false, bam.toFile())) {
+                .makeBAMWriter(queryname, false, bam)) {
             for (final SAMRecord record : records) {
                 writer.addAlignment(record);
             }
@@ -151,7 +151,7 @@ public class StructuralVariantDiscovererDump {
         final SAMFileHeader coordinate = header(SAMFileHeader.SortOrder.coordinate);
         final Path sorted = dir.resolve("coordinate.bam");
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(coordinate, false, sorted.toFile())) {
+                .makeBAMWriter(coordinate, false, sorted)) {
             for (final SAMRecord record : records) {
                 final SAMRecord copy = record.deepCopy();
                 copy.setHeader(coordinate);

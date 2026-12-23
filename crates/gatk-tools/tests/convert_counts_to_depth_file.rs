@@ -81,7 +81,9 @@ fn written(
     let mut sink = Sink::new(
         Kind::Depth,
         &mut data,
-        levels.is_some(),
+        Encoding::Text {
+            block_compressed: levels.is_some(),
+        },
         &[sample.to_string()],
         sequences,
         level,

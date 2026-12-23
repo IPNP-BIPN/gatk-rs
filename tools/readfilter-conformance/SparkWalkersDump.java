@@ -1054,7 +1054,7 @@ public class SparkWalkersDump {
         }
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(order == SAMFileHeader.SortOrder.coordinate)
-                .makeBAMWriter(header, presorted, bam.toFile())) {
+                .makeBAMWriter(header, presorted, bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -1126,7 +1126,7 @@ public class SparkWalkersDump {
             records.add(record);
         }
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(header, false, bam.toFile())) {
+                .makeBAMWriter(header, false, bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -1222,7 +1222,7 @@ public class SparkWalkersDump {
                 .thenComparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(
                 order == SAMFileHeader.SortOrder.coordinate)
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -1262,7 +1262,7 @@ public class SparkWalkersDump {
                 {"u1", -1, 0, 0x4, "*"},
         };
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, false, bam.toFile())) {
+                .makeBAMWriter(header, false, bam)) {
             for (final Object[] read : reads) {
                 final String name = (String) read[0];
                 if (edits.contains("drop=" + name)) {
@@ -1925,7 +1925,7 @@ public class SparkWalkersDump {
             final htsjdk.samtools.SAMFileWriterFactory factory = new htsjdk.samtools.SAMFileWriterFactory()
                     .setCreateIndex(one[1].equals("coordinate"));
             try (final htsjdk.samtools.SAMFileWriter writer =
-                         factory.makeBAMWriter(own, false, DIR.resolve(one[0]).toFile())) {
+                         factory.makeBAMWriter(own, false, DIR.resolve(one[0]))) {
                 records.forEach(writer::addAlignment);
             }
         }
@@ -1952,20 +1952,20 @@ public class SparkWalkersDump {
         dupHeader.getReadGroup("rg1").setPlatform("ILLUMINA");
         dupHeader.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         try (final htsjdk.samtools.SAMFileWriter writer = new htsjdk.samtools.SAMFileWriterFactory()
-                .setCreateIndex(true).makeBAMWriter(dupHeader, false, DIR.resolve("caller-dups.bam").toFile())) {
+                .setCreateIndex(true).makeBAMWriter(dupHeader, false, DIR.resolve("caller-dups.bam"))) {
             withDuplicates.forEach(writer::addAlignment);
         }
         final SAMFileHeader dupNames = dupHeader.clone();
         dupNames.setSortOrder(SAMFileHeader.SortOrder.queryname);
         try (final htsjdk.samtools.SAMFileWriter writer = new htsjdk.samtools.SAMFileWriterFactory()
-                .makeBAMWriter(dupNames, false, DIR.resolve("caller-dups-names.bam").toFile())) {
+                .makeBAMWriter(dupNames, false, DIR.resolve("caller-dups-names.bam"))) {
             withDuplicates.forEach(writer::addAlignment);
         }
         final SAMFileHeader noGroups = header.clone();
         noGroups.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         noGroups.setReadGroups(new ArrayList<>());
         try (final htsjdk.samtools.SAMFileWriter writer = new htsjdk.samtools.SAMFileWriterFactory()
-                .makeBAMWriter(noGroups, false, DIR.resolve("caller-no-groups.bam").toFile())) {
+                .makeBAMWriter(noGroups, false, DIR.resolve("caller-no-groups.bam"))) {
             for (final SAMRecord record : records) {
                 final SAMRecord copy = record.deepCopy();
                 copy.setAttribute("RG", null);
@@ -2213,7 +2213,7 @@ public class SparkWalkersDump {
 
     static void writeFilterBam(final SAMFileHeader header, final List<SAMRecord> reads, final String name) {
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(header, true, DIR.resolve(name).toFile())) {
+                .makeBAMWriter(header, true, DIR.resolve(name))) {
             reads.forEach(writer::addAlignment);
         }
     }
@@ -2764,7 +2764,7 @@ public class SparkWalkersDump {
         header.addReadGroup(group);
         header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, true, dir.resolve("sv_quality_missing.bam").toFile())) {
+                .makeBAMWriter(header, true, dir.resolve("sv_quality_missing.bam"))) {
             for (int at = 0; at < 2; at++) {
                 final htsjdk.samtools.SAMRecord read = new htsjdk.samtools.SAMRecord(header);
                 read.setReadName("read" + at);
@@ -2885,7 +2885,7 @@ public class SparkWalkersDump {
         }
         header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         final java.util.Random random = new java.util.Random(seed);
-        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam.toFile())) {
+        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam)) {
             final java.util.List<htsjdk.samtools.SAMRecord> reads = new java.util.ArrayList<>();
             for (final Object[] contig : contigs) {
                 for (int at = 1; at < contig.length; at += 5) {
@@ -3058,7 +3058,7 @@ public class SparkWalkersDump {
                 record.setMateAlignmentStart(record.getAlignmentStart());
             }
         }
-        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam.toFile())) {
+        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam)) {
             reads.forEach(writer::addAlignment);
         }
     }

@@ -48,42 +48,11 @@ fn refusal(text: &str, label: &str) -> String {
 }
 
 fn run(text: &str, label: &str, arguments: &Arguments) -> String {
-    let depths = read(&value(text, "input", label), "x").expect("a header");
-    assert_eq!(depths.refused, None, "{label} is well formed");
+    let (samples, records) = read(&value(text, "input", label)).expect("a well-formed input");
     write(
-        &depths.samples,
-        &condense(&depths.records, arguments).expect("adjacent bins of one width"),
+        &samples,
+        &condense(&records, arguments).expect("adjacent bins of one width"),
     )
-}
-
-/// Read, not measured: what `DepthEvidenceCodec` and Tribble's iterator throw at each line.
-#[test]
-fn a_line_the_codec_refuses_ends_the_records() {
-    let malformed = "htsjdk.tribble.TribbleException$MalformedFeatureFile";
-    let error = "Error parsing LineIteratorImpl(SynchronousLineReader)";
-    for (line, class, message) in [
-        (
-            "c\t20\t3x\t7",
-            malformed,
-            format!("{error} just after record at: c:11-20, for input source: x"),
-        ),
-        (
-            "c\t20\t30\t",
-            malformed,
-            format!("{error} just after record at: c:11-20, for input source: x"),
-        ),
-        (
-            "c\t20",
-            "java.lang.IllegalArgumentException",
-            "Expected at least 3 columns but found 2".to_string(),
-        ),
-    ] {
-        let text = format!("#Chr\tStart\tEnd\ts\nc\t0\t10\t5\nc\t10\t20\t6\n{line}\n");
-        let depths = read(&text, "x").expect("a header");
-        assert_eq!(depths.records.len(), 1, "the reader is one record ahead");
-        assert_eq!(depths.refused, Some((class, message)), "{line:?}");
-    }
-    assert_eq!(read("#Chr\tStart\n", "x"), None);
 }
 
 #[test]

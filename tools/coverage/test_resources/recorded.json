@@ -201,7 +201,7 @@
     "mkdir": [],
     "copy": [
      [
-      "/work/inputs/342d0e81164356c84ad74043941b963add6c8ee4",
+      "/work/inputs/a2d101d334ed79160cba00ddd00731fb597866e3",
       "/work/out/walktest.tmp_param.2.tmp"
      ]
     ],
@@ -231,7 +231,7 @@
     "mkdir": [],
     "copy": [
      [
-      "/work/inputs/4a21a68d22d0b2fd9bbcaee89f0f92055884d65d",
+      "/work/inputs/a2d101d334ed79160cba00ddd00731fb597866e3",
       "/work/out/walktest.tmp_param.3.tmp"
      ]
     ],
@@ -283,7 +283,7 @@
     "mkdir": [],
     "copy": [
      [
-      "/work/inputs/5d292503b68d7581239cfac23931ef33455e98ec",
+      "/work/inputs/80313e611dbc620d37b25abbfff23000125596af",
       "/work/out/pileups1.table"
      ]
     ]
@@ -309,7 +309,7 @@
     "mkdir": [],
     "copy": [
      [
-      "/work/inputs/0247e0d8e26ef872a152c20569d12ee39e6f4553",
+      "/work/inputs/52cbd7b224be1b26c4478ff38f8f80c80db73051",
       "/work/out/pileups1.table"
      ]
     ]
@@ -6282,39 +6282,39 @@
     ],
     "copy": [
      [
-      "/work/inputs/57d84858cadcda98d941b3d9005cba0dcafe248d",
+      "/work/inputs/3c09c92ceced1d8ad8404fd2015d134a57689a17",
       "/work/out/GPS-test2/pileupSummary10.tsv"
      ],
      [
-      "/work/inputs/91c61b373be89675ca345ff16444f0fba2925563",
+      "/work/inputs/7e1cec5d1c2be0516044616d60f401bd7db1af3d",
       "/work/out/GPS-test2/pileupSummary4.tsv"
      ],
      [
-      "/work/inputs/6c2c5149817d3bbb616a28b9e6a9d2882b0d4bed",
+      "/work/inputs/6a964d876347938dfef85b86cb99899aa58b7cae",
       "/work/out/GPS-test2/pileupSummary6.tsv"
      ],
      [
-      "/work/inputs/54d982e24bc8574122657a0438a2e19c459c6fa0",
+      "/work/inputs/120313e4aa7575ecb48d7d64c908eacc52a016ef",
       "/work/out/GPS-test2/pileupSummary8.tsv"
      ],
      [
-      "/work/inputs/1c5462695d99220fb4635e61e646df02c77b6279",
+      "/work/inputs/58c2f73c4eb057267049cec204949043a4cb3e12",
       "/work/out/GPS-test2/pileupSummary5.tsv"
      ],
      [
-      "/work/inputs/59155ca13644d99b266790bbfe01d2d86d4b4215",
+      "/work/inputs/77b81d3c3a22eee3ae700b0eb09eeb942e9b1327",
       "/work/out/GPS-test2/pileupSummary7.tsv"
      ],
      [
-      "/work/inputs/d8f78b77f2cf47855d97c609de3f2ce81eae8f43",
+      "/work/inputs/f88c5acce1b0f3dafd8e9fc63e72c4c948b9358c",
       "/work/out/GPS-test2/pileupSummary11.tsv"
      ],
      [
-      "/work/inputs/434eb99085b3bd04b857657ee373063bdb75929b",
+      "/work/inputs/ed899f09fbdec6ca558408212afe952d3f50039d",
       "/work/out/GPS-test2/pileupSummary3.tsv"
      ],
      [
-      "/work/inputs/fac3ff838653a6af8502bf662dae005b255f9f5a",
+      "/work/inputs/c274cbac913b887b53810632234efbadef16efd9",
       "/work/out/GPS-test2/pileupSummary9.tsv"
      ]
     ]
@@ -12381,7 +12381,7 @@
     "mkdir": [],
     "copy": [
      [
-      "/work/inputs/81acfd5fba80a849b14a275eb19aa44263434dc4",
+      "/work/inputs/a7143b46871c8dddc9c6e3a86465561ba89353f4",
       "/work/out/test-input-santize-and-deduplicate-records1.sam"
      ]
     ]
@@ -14247,7 +14247,7 @@
       "/work/out/split_reads.cram.13/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/54e3d5a1b775df030b51c955cccb8ce4df580f27",
+      "/work/inputs/d482f6a8e52b61c8ec85c1bb5fe49eeb63a695f9",
       "/work/out/split_reads.sam.14/split_reads.sam"
      ]
     ]
@@ -14493,7 +14493,7 @@
       "/work/out/split_reads.SM.cram.11/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/f1abd79dc53731d07ef4dc98d4e594671e6d8f18",
+      "/work/inputs/8d2a46ca0bf087bf38c21ba60e21e277cad6952b",
       "/work/out/split_reads.SM.sam.12/split_reads.Momma.sam"
      ],
      [
@@ -14517,7 +14517,7 @@
       "/work/out/split_reads.cram.14/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/1e132724b0530de3d05d8e358e0be7dd7a542030",
+      "/work/inputs/e7ca395c45773d21ab7df0eb01d559f219cadf1c",
       "/work/out/split_reads.sam.15/split_reads.sam"
      ]
     ]
@@ -14604,7 +14604,7 @@
       "/work/out/split_reads.RG.cram.5/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/921a67feac9fa2679e5bc4133b0ab86b0913e1e2",
+      "/work/inputs/e42aa559b1a6e07f863cb9a2c7df36a4246f2feb",
       "/work/out/split_reads.RG.sam.6/split_reads.0.sam"
      ],
      [
@@ -14772,7 +14772,7 @@
       "/work/out/split_reads.SM.cram.12/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/7f2449c06e5074c3a01629df30e10c50d7db1849",
+      "/work/inputs/31c1e635550ba68456fac084f50bcc8dc0e2a5f9",
       "/work/out/split_reads.SM.sam.13/split_reads.Momma.sam"
      ],
      [
@@ -14796,7 +14796,7 @@
       "/work/out/split_reads.cram.15/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/ba6411061963c0883f7d2711597a0c6e0dfc9c30",
+      "/work/inputs/eb4ac7a9716cae25aa9896e2141bf2523a765853",
       "/work/out/split_reads.sam.16/split_reads.sam"
      ]
     ]
@@ -14853,7 +14853,7 @@
       "/work/out/split_reads.LB.cram.3/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/b090f35448e776400d153cb39ae1cb47cdddfc90",
+      "/work/inputs/453060410c28d23b403f8d23387e332590ec9300",
       "/work/out/split_reads.LB.sam.4/split_reads.whatever.sam"
      ],
      [
@@ -14889,7 +14889,7 @@
       "/work/out/split_reads.RG.cram.6/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/5a8291867ce37b8f2bc42f02803890626109d59e",
+      "/work/inputs/b9207fe8d7dfd45e10dff12eb2455820c8d9b284",
       "/work/out/split_reads.RG.sam.7/split_reads.0.sam"
      ],
      [
@@ -15057,7 +15057,7 @@
       "/work/out/split_reads.SM.cram.13/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/1eec92ff75df220cd34f27de8e08155007f17f84",
+      "/work/inputs/d567051181f79e40a6688a41a795a2d2e4557324",
       "/work/out/split_reads.SM.sam.14/split_reads.Momma.sam"
      ],
      [
@@ -15081,7 +15081,7 @@
       "/work/out/split_reads.cram.16/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/4f301941cee981ba9854d7b6ea7a6d5cb9daf119",
+      "/work/inputs/757996b3732b42728db6c0569361714133fd8422",
       "/work/out/split_reads.sam.17/split_reads.sam"
      ]
     ]
@@ -15140,7 +15140,7 @@
       "/work/out/split_reads.LB.cram.3/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/cbc91ddbc0e52ae0d6e8e29fb53bb05f7e5de04b",
+      "/work/inputs/453060410c28d23b403f8d23387e332590ec9300",
       "/work/out/split_reads.LB.sam.4/split_reads.whatever.sam"
      ],
      [
@@ -15176,7 +15176,7 @@
       "/work/out/split_reads.RG.cram.6/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/1d543f5bf7ba194fdd654e6bab17f3f88af9327f",
+      "/work/inputs/b9207fe8d7dfd45e10dff12eb2455820c8d9b284",
       "/work/out/split_reads.RG.sam.7/split_reads.0.sam"
      ],
      [
@@ -15312,7 +15312,7 @@
       "/work/out/split_reads.SM.RG.cram.11/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/006eb45cc2aa5c4309b0fafd4ab78f2ce7b182f9",
+      "/work/inputs/0232c7c4cab9880e3e31cda871e776fab62b6e20",
       "/work/out/split_reads.SM.RG.sam.12/split_reads.Momma.0.sam"
      ],
      [
@@ -15360,7 +15360,7 @@
       "/work/out/split_reads.SM.cram.14/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/e63af186b1b04ec8d8055b24f52fe7c39947c657",
+      "/work/inputs/fc97b48c5db2fb3ff39b042d2ddec7c49b24df32",
       "/work/out/split_reads.SM.sam.15/split_reads.Momma.sam"
      ],
      [
@@ -15384,7 +15384,7 @@
       "/work/out/split_reads.cram.17/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/e5078fc42a0f31a845776e8f79e814f8a403b0f2",
+      "/work/inputs/7447282f0fc03118982433fe09a33e64cf264b0d",
       "/work/out/split_reads.sam.18/split_reads.sam"
      ]
     ]
@@ -15542,7 +15542,7 @@
       "/work/out/split_reads.LB.cram.3/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/acad772544c4d9db03ebd48a067817b33a00a5fd",
+      "/work/inputs/453060410c28d23b403f8d23387e332590ec9300",
       "/work/out/split_reads.LB.sam.4/split_reads.whatever.sam"
      ],
      [
@@ -15578,7 +15578,7 @@
       "/work/out/split_reads.RG.cram.6/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/563db877237aa371d03c4e49ca7bbf6044a3b3ec",
+      "/work/inputs/b9207fe8d7dfd45e10dff12eb2455820c8d9b284",
       "/work/out/split_reads.RG.sam.7/split_reads.0.sam"
      ],
      [
@@ -15650,7 +15650,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.9/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/fa9f361c09a243ff554487b38514c1386cc6c023",
+      "/work/inputs/d1db07ac8f61d53c632ca210bc0bc3fee3c70bac",
       "/work/out/split_reads.SM.RG.LB.sam.10/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -15730,7 +15730,7 @@
       "/work/out/split_reads.SM.RG.cram.12/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/3563756a57a9e153288e195c358c94330ac6ac77",
+      "/work/inputs/0eb3d0331605f006ad17dfac1558b3772c4a47d5",
       "/work/out/split_reads.SM.RG.sam.13/split_reads.Momma.0.sam"
      ],
      [
@@ -15778,7 +15778,7 @@
       "/work/out/split_reads.SM.cram.15/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/c3122c27872712567c1d5d83a73ef1e9e69b17cf",
+      "/work/inputs/552c6d406f2488eea31861ff42146a7af0929448",
       "/work/out/split_reads.SM.sam.16/split_reads.Momma.sam"
      ],
      [
@@ -15802,7 +15802,7 @@
       "/work/out/split_reads.cram.18/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/a695f64c8d90c0008fc798ef6aabb4698098dabe",
+      "/work/inputs/6ff5d33b9f1b5d923a65eff0e774359391df865c",
       "/work/out/split_reads.sam.19/split_reads.sam"
      ]
     ]
@@ -15861,7 +15861,7 @@
       "/work/out/split_reads.LB.cram.3/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/543251ae729e565a97c28491d9c77e1e7e77ca1b",
+      "/work/inputs/453060410c28d23b403f8d23387e332590ec9300",
       "/work/out/split_reads.LB.sam.4/split_reads.whatever.sam"
      ],
      [
@@ -15897,7 +15897,7 @@
       "/work/out/split_reads.RG.cram.6/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/d75f4e466f1b3e80d8ee22076231a8c010bc8578",
+      "/work/inputs/b9207fe8d7dfd45e10dff12eb2455820c8d9b284",
       "/work/out/split_reads.RG.sam.7/split_reads.0.sam"
      ],
      [
@@ -15969,7 +15969,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.9/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/b8468794269262e4d56e5ebfbf59069fbdd18a7c",
+      "/work/inputs/d1db07ac8f61d53c632ca210bc0bc3fee3c70bac",
       "/work/out/split_reads.SM.RG.LB.sam.10/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -16049,7 +16049,7 @@
       "/work/out/split_reads.SM.RG.cram.12/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/c558ffd875e9ed68dc2e8046ce976399b75c7f3e",
+      "/work/inputs/0eb3d0331605f006ad17dfac1558b3772c4a47d5",
       "/work/out/split_reads.SM.RG.sam.13/split_reads.Momma.0.sam"
      ],
      [
@@ -16097,7 +16097,7 @@
       "/work/out/split_reads.SM.cram.15/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/39ec51a70fa5771df5a8763ff7394e9ddf4854ec",
+      "/work/inputs/552c6d406f2488eea31861ff42146a7af0929448",
       "/work/out/split_reads.SM.sam.16/split_reads.Momma.sam"
      ],
      [
@@ -16129,7 +16129,7 @@
       "/work/out/split_reads.cram.19/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/f261b2c461f4f8348e26c8f4558b7c80db2303f3",
+      "/work/inputs/af919250149a8f2ca23bf7b714381ca384d5d916",
       "/work/out/split_reads.sam.20/split_reads.sam"
      ]
     ]
@@ -16189,7 +16189,7 @@
       "/work/out/split_reads.LB.cram.3/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/cccec72ba0576c1dcede662961cd46d39f6a85fa",
+      "/work/inputs/453060410c28d23b403f8d23387e332590ec9300",
       "/work/out/split_reads.LB.sam.4/split_reads.whatever.sam"
      ],
      [
@@ -16225,7 +16225,7 @@
       "/work/out/split_reads.RG.cram.6/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/e65b3251b0be28ea7f125481a56a8f564bfae730",
+      "/work/inputs/b9207fe8d7dfd45e10dff12eb2455820c8d9b284",
       "/work/out/split_reads.RG.sam.7/split_reads.0.sam"
      ],
      [
@@ -16297,7 +16297,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.9/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/2ba1fe2af5f88b2cd5f9f596bea85bab65813a9d",
+      "/work/inputs/d1db07ac8f61d53c632ca210bc0bc3fee3c70bac",
       "/work/out/split_reads.SM.RG.LB.sam.10/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -16377,7 +16377,7 @@
       "/work/out/split_reads.SM.RG.cram.12/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/269233d82a15e5f33c8a7027be5af0b286ad634d",
+      "/work/inputs/0eb3d0331605f006ad17dfac1558b3772c4a47d5",
       "/work/out/split_reads.SM.RG.sam.13/split_reads.Momma.0.sam"
      ],
      [
@@ -16441,7 +16441,7 @@
       "/work/out/split_reads.SM.cram.16/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/1b2be80e181ea12adbb5d17659cb3e44689ae97a",
+      "/work/inputs/8aeb039d2900392499c748b747c6406f53b3095d",
       "/work/out/split_reads.SM.sam.17/split_reads.Momma.sam"
      ],
      [
@@ -16473,7 +16473,7 @@
       "/work/out/split_reads.cram.20/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/df7cd0fe81802ee96743ad86b1608343b758c67d",
+      "/work/inputs/2ae9334803b4a59047624c43b4eaec8aa0c5aad7",
       "/work/out/split_reads.sam.21/split_reads.sam"
      ]
     ]
@@ -16534,7 +16534,7 @@
       "/work/out/split_reads.LB.cram.3/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/46cc09c569c5d055fec77af6e0bdb5c5245914e1",
+      "/work/inputs/453060410c28d23b403f8d23387e332590ec9300",
       "/work/out/split_reads.LB.sam.4/split_reads.whatever.sam"
      ],
      [
@@ -16586,7 +16586,7 @@
       "/work/out/split_reads.RG.cram.7/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/274040522d2809a093a36c9cab21679416faeb77",
+      "/work/inputs/d7c4653c557d88f91004bcc436dbe4660aa09732",
       "/work/out/split_reads.RG.sam.8/split_reads.0.sam"
      ],
      [
@@ -16658,7 +16658,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.10/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/fdf2fb5827e2606e274e9c210ad6a8bd8c82505e",
+      "/work/inputs/374e25db80c80952e009810e74f53ba158e822df",
       "/work/out/split_reads.SM.RG.LB.sam.11/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -16738,7 +16738,7 @@
       "/work/out/split_reads.SM.RG.cram.13/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/34474ac738063e560352abe7776c995e6e60770a",
+      "/work/inputs/30505f4feb43191a90802747b7eb0c539ad34e7c",
       "/work/out/split_reads.SM.RG.sam.14/split_reads.Momma.0.sam"
      ],
      [
@@ -16802,7 +16802,7 @@
       "/work/out/split_reads.SM.cram.17/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/ec1244b9846f302d26414c943baceab67f223cb6",
+      "/work/inputs/313c90d79f4f7a6167bcf40a8a2fc903caea792f",
       "/work/out/split_reads.SM.sam.18/split_reads.Momma.sam"
      ],
      [
@@ -16834,7 +16834,7 @@
       "/work/out/split_reads.cram.21/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/4b320382a6b7506ee0b76e43588747feb2643dc2",
+      "/work/inputs/1b73018762967e2d9fa52418a53e50900ec203f2",
       "/work/out/split_reads.sam.22/split_reads.sam"
      ]
     ]
@@ -16905,7 +16905,7 @@
       "/work/out/split_reads.LB.cram.4/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/d605bfcc6cc82c4f673868e2f73f0894a3b16d7b",
+      "/work/inputs/731d5166fefff37f763f1ba52da784d16620a4ff",
       "/work/out/split_reads.LB.sam.5/split_reads.whatever.sam"
      ],
      [
@@ -16957,7 +16957,7 @@
       "/work/out/split_reads.RG.cram.8/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/ca36300eccd147595eb77a8cd1d7d413cb106d56",
+      "/work/inputs/166804668fb006cbd44fa07c7f21163b9187f204",
       "/work/out/split_reads.RG.sam.9/split_reads.0.sam"
      ],
      [
@@ -17029,7 +17029,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.11/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/e4ce5a0174012a5816d11faa25e1a1c95d124e25",
+      "/work/inputs/2938b8671342a2613807631f59581d2a4512ff5e",
       "/work/out/split_reads.SM.RG.LB.sam.12/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -17109,7 +17109,7 @@
       "/work/out/split_reads.SM.RG.cram.14/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/a6f933a215e97c8272d95f8360bd2cf7040ff6e3",
+      "/work/inputs/0bc2c3addc16122eb7e4609366c99403ec37b22e",
       "/work/out/split_reads.SM.RG.sam.15/split_reads.Momma.0.sam"
      ],
      [
@@ -17173,7 +17173,7 @@
       "/work/out/split_reads.SM.cram.18/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/1abaeb9ea61aec2614d47275e50ee5a4e88b40ad",
+      "/work/inputs/4686a3d855e33050745c7b9bc4b97aa0c8a66548",
       "/work/out/split_reads.SM.sam.19/split_reads.Momma.sam"
      ],
      [
@@ -17205,7 +17205,7 @@
       "/work/out/split_reads.cram.22/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/c3d49e7bf213d6ef58942175791b9b99579c8eaa",
+      "/work/inputs/ecd56a87893b2b4bfc42d821378b30987156b6d4",
       "/work/out/split_reads.sam.23/split_reads.sam"
      ]
     ]
@@ -17278,7 +17278,7 @@
       "/work/out/split_reads.LB.cram.4/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/28989c70679efa306af9dd0859bc3f43969fdb2e",
+      "/work/inputs/731d5166fefff37f763f1ba52da784d16620a4ff",
       "/work/out/split_reads.LB.sam.5/split_reads.whatever.sam"
      ],
      [
@@ -17330,7 +17330,7 @@
       "/work/out/split_reads.RG.cram.8/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/8c73785de97e2d4b745c61bc8637dd41e97cf22f",
+      "/work/inputs/166804668fb006cbd44fa07c7f21163b9187f204",
       "/work/out/split_reads.RG.sam.9/split_reads.0.sam"
      ],
      [
@@ -17402,7 +17402,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.11/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/3ccfead854d1997782d07a0e638a7cf8f7b0a896",
+      "/work/inputs/2938b8671342a2613807631f59581d2a4512ff5e",
       "/work/out/split_reads.SM.RG.LB.sam.12/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -17514,7 +17514,7 @@
       "/work/out/split_reads.SM.RG.cram.15/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/613e876c5c9d6be6eee5bf3f7a7b6e7c98d5439f",
+      "/work/inputs/7878b73c035e1b9e3acf65b5ed5515739b897c98",
       "/work/out/split_reads.SM.RG.sam.16/split_reads.Momma.0.sam"
      ],
      [
@@ -17578,7 +17578,7 @@
       "/work/out/split_reads.SM.cram.19/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/a19fc9dc20731aef2771d963e863f5210489cb45",
+      "/work/inputs/73262f6d2c753cb54ee79eeac1a44f8f6329ee5d",
       "/work/out/split_reads.SM.sam.20/split_reads.Momma.sam"
      ],
      [
@@ -17610,7 +17610,7 @@
       "/work/out/split_reads.cram.23/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/a91779ab10b55541dbf06208fcb9f349f031030d",
+      "/work/inputs/f1f9cc4e70d9da890ecd0b7a268461efc0c8967f",
       "/work/out/split_reads.sam.24/split_reads.sam"
      ]
     ]
@@ -17689,7 +17689,7 @@
       "/work/out/split_reads_missing_lib.LB.sam.4/split_reads_missing_lib.null.sam"
      ],
      [
-      "/work/inputs/a6cb2eda330797209ac6fe7ce7bcca6458e3319b",
+      "/work/inputs/c91d90e39da97787c798ec06e4182711d3a9c767",
       "/work/out/split_reads_missing_lib.LB.sam.4/split_reads_missing_lib.unknown.sam"
      ],
      [
@@ -17764,7 +17764,7 @@
       "/work/out/split_reads.LB.cram.4/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/e656310fef1e3c2d68b6b8f9c74312b969cdf346",
+      "/work/inputs/731d5166fefff37f763f1ba52da784d16620a4ff",
       "/work/out/split_reads.LB.sam.5/split_reads.whatever.sam"
      ],
      [
@@ -17816,7 +17816,7 @@
       "/work/out/split_reads.RG.cram.8/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/a96b8a8b46a916a4e85d6d09c2a2ef91e34b2b46",
+      "/work/inputs/166804668fb006cbd44fa07c7f21163b9187f204",
       "/work/out/split_reads.RG.sam.9/split_reads.0.sam"
      ],
      [
@@ -17920,7 +17920,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.12/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/3e75fd57d5934952dac8c1309d9cbf77d3af8771",
+      "/work/inputs/a7613677c11b211100a38d1bcc2f1d5826c29879",
       "/work/out/split_reads.SM.RG.LB.sam.13/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -18032,7 +18032,7 @@
       "/work/out/split_reads.SM.RG.cram.16/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/56c5c25a8f29d9e5e25e4195b0a1b4834eb7d646",
+      "/work/inputs/f9e615e79880d48f07e711c48604879764eded9f",
       "/work/out/split_reads.SM.RG.sam.17/split_reads.Momma.0.sam"
      ],
      [
@@ -18096,7 +18096,7 @@
       "/work/out/split_reads.SM.cram.20/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/ce34074096c1a032d94147171692ca222201cbb2",
+      "/work/inputs/8c4e40635b792835c724d952d3807b59209ebc2e",
       "/work/out/split_reads.SM.sam.21/split_reads.Momma.sam"
      ],
      [
@@ -18128,7 +18128,7 @@
       "/work/out/split_reads.cram.24/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/511313382909674977038ed84e4a43dafefbef0c",
+      "/work/inputs/809684ee2248e3725fddf5f908c10c4ad3803275",
       "/work/out/split_reads.sam.25/split_reads.sam"
      ]
     ]
@@ -18201,7 +18201,7 @@
       "/work/out/split_reads.LB.cram.4/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/2b2d50e873e0a793c507427c6e18c1e0239c01b6",
+      "/work/inputs/731d5166fefff37f763f1ba52da784d16620a4ff",
       "/work/out/split_reads.LB.sam.5/split_reads.whatever.sam"
      ],
      [
@@ -18253,7 +18253,7 @@
       "/work/out/split_reads.RG.cram.8/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/321709f86d92851d42e08ff57184badf887b4f7d",
+      "/work/inputs/166804668fb006cbd44fa07c7f21163b9187f204",
       "/work/out/split_reads.RG.sam.9/split_reads.0.sam"
      ],
      [
@@ -18357,7 +18357,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.12/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/c9928c645affdf8f732513f42985f15d5d59f4df",
+      "/work/inputs/a7613677c11b211100a38d1bcc2f1d5826c29879",
       "/work/out/split_reads.SM.RG.LB.sam.13/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -18469,7 +18469,7 @@
       "/work/out/split_reads.SM.RG.cram.16/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/eb84d896e2d471d069d926443a832ad7d79a1691",
+      "/work/inputs/f9e615e79880d48f07e711c48604879764eded9f",
       "/work/out/split_reads.SM.RG.sam.17/split_reads.Momma.0.sam"
      ],
      [
@@ -18533,7 +18533,7 @@
       "/work/out/split_reads.SM.cram.20/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/8dd3858ccd78432391a9fc6407c3733cc5f9a82d",
+      "/work/inputs/8c4e40635b792835c724d952d3807b59209ebc2e",
       "/work/out/split_reads.SM.sam.21/split_reads.Momma.sam"
      ],
      [
@@ -18573,7 +18573,7 @@
       "/work/out/split_reads.cram.25/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/e3342de3c0f24c3faed78b91ab389d60d1ac387f",
+      "/work/inputs/8816bd1f265341a692ee5f80c673a98196d00738",
       "/work/out/split_reads.sam.26/split_reads.sam"
      ]
     ]
@@ -18695,7 +18695,7 @@
       "/work/out/split_reads.LB.cram.4/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/502805002c3f78ffcca3f956626e0669347d3237",
+      "/work/inputs/731d5166fefff37f763f1ba52da784d16620a4ff",
       "/work/out/split_reads.LB.sam.5/split_reads.whatever.sam"
      ],
      [
@@ -18747,7 +18747,7 @@
       "/work/out/split_reads.RG.cram.8/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/a2bccb0dd72f0ad910e4c18a6d620e277ccfddc4",
+      "/work/inputs/166804668fb006cbd44fa07c7f21163b9187f204",
       "/work/out/split_reads.RG.sam.9/split_reads.0.sam"
      ],
      [
@@ -18851,7 +18851,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.12/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/4f8a53c8d6338ecc9c0755202cdf926777a94d9d",
+      "/work/inputs/a7613677c11b211100a38d1bcc2f1d5826c29879",
       "/work/out/split_reads.SM.RG.LB.sam.13/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -18963,7 +18963,7 @@
       "/work/out/split_reads.SM.RG.cram.16/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/efa52f9bbe69fe2a4bcf541ffd39f40e90900ca2",
+      "/work/inputs/f9e615e79880d48f07e711c48604879764eded9f",
       "/work/out/split_reads.SM.RG.sam.17/split_reads.Momma.0.sam"
      ],
      [
@@ -19043,7 +19043,7 @@
       "/work/out/split_reads.SM.cram.21/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/9fff0337dfd163f8a4ba2892e760af72cff08d60",
+      "/work/inputs/e1f4a09e0c6275b2f252f2a36867bb7fe25fd50e",
       "/work/out/split_reads.SM.sam.22/split_reads.Momma.sam"
      ],
      [
@@ -19083,7 +19083,7 @@
       "/work/out/split_reads.cram.26/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/5826c41fbbb453669042b805808b6753e9f4f094",
+      "/work/inputs/1c8a13f8a9c9681e011b4c804d125647b30a59b4",
       "/work/out/split_reads.sam.27/split_reads.sam"
      ]
     ]
@@ -19158,7 +19158,7 @@
       "/work/out/split_reads.LB.cram.4/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/f3c6b691d9c933693091d487a42906c3ea3791a4",
+      "/work/inputs/731d5166fefff37f763f1ba52da784d16620a4ff",
       "/work/out/split_reads.LB.sam.5/split_reads.whatever.sam"
      ],
      [
@@ -19226,7 +19226,7 @@
       "/work/out/split_reads.RG.cram.9/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/9396745043b8d0f8e5a6e1b8e8dcc7eb3a1136ea",
+      "/work/inputs/d6b898d9177e88c94502eef30ed5bbf3c22ed053",
       "/work/out/split_reads.RG.sam.10/split_reads.0.sam"
      ],
      [
@@ -19330,7 +19330,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.13/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/a4073dfd1e2b223e6f1a1ac60da419a27c40a72c",
+      "/work/inputs/1851088ab95dfb121abfc3eb87520703721918d9",
       "/work/out/split_reads.SM.RG.LB.sam.14/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -19442,7 +19442,7 @@
       "/work/out/split_reads.SM.RG.cram.17/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/1855ab5caa099216f8d8a66c9434c0879fbc7161",
+      "/work/inputs/819e741093ad438981e58f1c4d7f7faa64481c7b",
       "/work/out/split_reads.SM.RG.sam.18/split_reads.Momma.0.sam"
      ],
      [
@@ -19522,7 +19522,7 @@
       "/work/out/split_reads.SM.cram.22/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/a089aaf57097904ead171d1333a77643323b203e",
+      "/work/inputs/cadf05b0bf60d28ca4f96ffb0b4c18f5e046d514",
       "/work/out/split_reads.SM.sam.23/split_reads.Momma.sam"
      ],
      [
@@ -19562,7 +19562,7 @@
       "/work/out/split_reads.cram.27/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/4960efbcc5dc1a8d5bc0ac9131947189b8aabf84",
+      "/work/inputs/80978b77ab863682d6f0ee3bf2ebf882d4532233",
       "/work/out/split_reads.sam.28/split_reads.sam"
      ]
     ]
@@ -19647,7 +19647,7 @@
       "/work/out/split_reads.LB.cram.5/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/afd9e27b217b7ffbd94191ccbccea8bd8ab7a334",
+      "/work/inputs/3d8aac70e432778a846eb4dabb203a7083b4b2d3",
       "/work/out/split_reads.LB.sam.6/split_reads.whatever.sam"
      ],
      [
@@ -19715,7 +19715,7 @@
       "/work/out/split_reads.RG.cram.10/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/cc630e2ce006f90d4332df6c01a81c13535243b2",
+      "/work/inputs/5f33a95d77e45c1ba77de73b41666a7fe0571e7d",
       "/work/out/split_reads.RG.sam.11/split_reads.0.sam"
      ],
      [
@@ -19819,7 +19819,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.14/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/883ae4662e9ec88aeb027681bf204ddb9bebd9ec",
+      "/work/inputs/8ea2fe33f105296416490884d4dcf432e3333ad0",
       "/work/out/split_reads.SM.RG.LB.sam.15/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -19931,7 +19931,7 @@
       "/work/out/split_reads.SM.RG.cram.18/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/8210c44a73b1cfc7ea0293dbfc1740f4aea1488a",
+      "/work/inputs/ca50e7e12bde38d1dc6d0746ed556370532f06df",
       "/work/out/split_reads.SM.RG.sam.19/split_reads.Momma.0.sam"
      ],
      [
@@ -20011,7 +20011,7 @@
       "/work/out/split_reads.SM.cram.23/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/33710c6c909762b4221e0b7ccbe3ea927f6f8fad",
+      "/work/inputs/7842afd46cae09c2b658a06057994886056d9e2f",
       "/work/out/split_reads.SM.sam.24/split_reads.Momma.sam"
      ],
      [
@@ -20051,7 +20051,7 @@
       "/work/out/split_reads.cram.28/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/a86e66309dd30108f20ff8cee7bb59f03850d04f",
+      "/work/inputs/fed1d54d9823472e03ed0a946e1bf3d2c26d6ef7",
       "/work/out/split_reads.sam.29/split_reads.sam"
      ]
     ]
@@ -20138,7 +20138,7 @@
       "/work/out/split_reads.LB.cram.5/split_reads.whatever.cram.bai"
      ],
      [
-      "/work/inputs/953ef0d71f441b5bb526d2acee88b37b553b82b7",
+      "/work/inputs/3d8aac70e432778a846eb4dabb203a7083b4b2d3",
       "/work/out/split_reads.LB.sam.6/split_reads.whatever.sam"
      ],
      [
@@ -20206,7 +20206,7 @@
       "/work/out/split_reads.RG.cram.10/split_reads.1.cram.bai"
      ],
      [
-      "/work/inputs/b2ebd5ff4fab6d759d60b92cad42dbd2ee164e27",
+      "/work/inputs/5f33a95d77e45c1ba77de73b41666a7fe0571e7d",
       "/work/out/split_reads.RG.sam.11/split_reads.0.sam"
      ],
      [
@@ -20310,7 +20310,7 @@
       "/work/out/split_reads.SM.RG.LB.cram.14/split_reads.Poppa.1.whatever.cram.bai"
      ],
      [
-      "/work/inputs/8fae24376df8efb76149b387f87e15b5c3022505",
+      "/work/inputs/8ea2fe33f105296416490884d4dcf432e3333ad0",
       "/work/out/split_reads.SM.RG.LB.sam.15/split_reads.Momma.0.whatever.sam"
      ],
      [
@@ -20454,7 +20454,7 @@
       "/work/out/split_reads.SM.RG.cram.19/split_reads.Poppa.1.cram.bai"
      ],
      [
-      "/work/inputs/44084c53e598a5b028e1e938079ac4d63a69dee5",
+      "/work/inputs/d793927407de9987839db17344cc1a9157381392",
       "/work/out/split_reads.SM.RG.sam.20/split_reads.Momma.0.sam"
      ],
      [
@@ -20534,7 +20534,7 @@
       "/work/out/split_reads.SM.cram.24/split_reads.Poppa.cram.bai"
      ],
      [
-      "/work/inputs/d4a8d1af9cc432f720821559b0946c026aa7c13a",
+      "/work/inputs/5b1088d7c9b1645406bf19d65ef4222adf39e0b0",
       "/work/out/split_reads.SM.sam.25/split_reads.Momma.sam"
      ],
      [
@@ -20574,7 +20574,7 @@
       "/work/out/split_reads.cram.29/split_reads.cram.bai"
      ],
      [
-      "/work/inputs/3131bec82f0f61521fe5e693e6d929f68a28679a",
+      "/work/inputs/b5c4c20904418e39ea128d521b20762d116d0dd2",
       "/work/out/split_reads.sam.30/split_reads.sam"
      ]
     ]
@@ -20678,7 +20678,7 @@
       "/work/out/split_reads_missing_lib.LB.sam.5/split_reads_missing_lib.null.sam"
      ],
      [
-      "/work/inputs/bbd6e13832204b70441091479aaa9032c979eadc",
+      "/work/inputs/bf93d630ee38a337a985efaba2ca044c6ffd0545",
       "/work/out/split_reads_missing_lib.LB.sam.5/split_reads_missing_lib.unknown.sam"
      ],
      [
@@ -22184,7 +22184,7 @@
     "mkdir": [],
     "copy": [
      [
-      "/work/inputs/37151301ce96f12990f7efc9605808e9b1bd93d3",
+      "/work/inputs/a2d101d334ed79160cba00ddd00731fb597866e3",
       "/work/out/walktest.tmp_param.4.tmp"
      ]
     ]
@@ -22224,7 +22224,7 @@
       "/work/out/walktest.tmp_param.39.tmp"
      ],
      [
-      "/work/inputs/6e38aea80abc6724dcfdb824d2aae77ae16bf3e1",
+      "/work/inputs/a2d101d334ed79160cba00ddd00731fb597866e3",
       "/work/out/walktest.tmp_param.5.tmp"
      ]
     ]
@@ -22279,7 +22279,7 @@
     ],
     "copy": [
      [
-      "/work/inputs/71c2fda7ed1284f6213c6badc7fce05234887cc5",
+      "/work/inputs/66791a0033bd5c49edb053b4525d19b2514266b2",
       "/work/out/VariantRecalibrator3/snpSampledModel.report"
      ],
      [
@@ -22299,7 +22299,7 @@
       "/work/out/walktest.tmp_param.8.tmp"
      ],
      [
-      "/work/inputs/59222053ae1556fe4ef6112394309dafe94324a5",
+      "/work/inputs/a2d101d334ed79160cba00ddd00731fb597866e3",
       "/work/out/walktest.tmp_param.9.tmp"
      ],
      [
@@ -22366,7 +22366,7 @@
       "/work/out/walktest.tmp_param.7.tmp"
      ],
      [
-      "/work/inputs/71f2d541ede29f4fddaf42112d2e4d0492f21ca7",
+      "/work/inputs/a2d101d334ed79160cba00ddd00731fb597866e3",
       "/work/out/walktest.tmp_param.8.tmp"
      ]
     ]

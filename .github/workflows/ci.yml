@@ -716,8 +716,8 @@ jobs:
             suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest read-inputs"
           - group: oracle-backed
             index: "75/75"
-            slug: "port-limitations-gcnv-ploidy-paths-jexl-variants"
-            suites: "port-limitations gcnv-ploidy-paths jexl-variants"
+            slug: "evidence-files-port-limitations-gcnv-ploidy-paths-jexl-variants"
+            suites: "evidence-files port-limitations gcnv-ploidy-paths jexl-variants"
     steps:
       - uses: actions/checkout@v7
 
