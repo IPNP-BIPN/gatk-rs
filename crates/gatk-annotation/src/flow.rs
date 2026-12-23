@@ -48,19 +48,24 @@
 //! motifs of a mixed site are taken from different windows. A motif that would run off the contig
 //! is not truncated: the annotation is **dropped entirely**, and the reference logs it once.
 //!
-//! # Where the port differs
+//! # What a window that ends too soon does
 //!
-//! Each of these is noted again at the line it concerns:
+//! The window is the caller's: a whole assembly region for HaplotypeCaller, ten bases on either side
+//! of the site for GenotypeGVCFs, less where the contig ends. What a step does where the window has
+//! no base for it depends on the step:
 //!
-//! - `isHmerIndel` throws where the port skips the allele: a `before` base outside the window
-//!   (`Utils.validIndex` in `getReferenceNucleotide`) and a flow key whose period guard trips.
-//! - When `getReferenceHmerPlus` answers empty, `isHmerIndel` returns before it puts
-//!   `HMER_INDEL_LENGTH` and `HMER_INDEL_NUC` and before it sets the local context's lists. The
-//!   port returns the lists built so far.
-//! - The reference tests `Allele.length()`, which is zero for a symbolic allele, in the left motif,
-//!   the right motif and `cycleSkip`. The port tests the length of the allele's text there, which
-//!   differs only for a symbolic allele that is not `*` or `<NON_REF>`, or for `<NON_REF>` beside
-//!   a nine-base reference in the left motif.
+//! - the base before the variant is asked for without a guard, so a variant at the first base of its
+//!   contig stops the run with an `IllegalArgumentException`;
+//! - without a base after the variant `isHmerIndel` returns before it puts its two attributes and
+//!   before it sets the local context's lists. An eleven-base deletion walked by locus is that:
+//!   neither `X_HIL` nor `X_HIN` is written, and `VARIANT_TYPE` takes the missing list for "not an
+//!   hmer". The steps that follow meet a null list, and dereference it unless they decline first;
+//! - a motif is left out.
+//!
+//! # A symbolic allele has no bases
+//!
+//! `Allele.length()` is zero and `Allele.getBases()` empty for `<DEL>`, so it goes through the hmer
+//! test as the deletion of the whole reference allele. Only `*` and `<NON_REF>` are skipped.
 //!
 //! # Reading this file without reading Rust
 //!
@@ -69,6 +74,8 @@
 //! - `Option<T>` is "a `T` or nothing". Here it stands for three Java things: a `null` list entry
 //!   (`Option<String>` inside a `Vec`), an attribute the reference never puts (an `Option<Vec<..>>`
 //!   field that is `None`), and an exception (`base_array_to_key`'s `None`).
+//! - `Result<T, Refusal>` is "a `T` or the exception thrown instead", and `?` after one hands the
+//!   exception on to the caller, as an uncaught one goes up the Java stack.
 //! - `let Some(x) = expr else { continue; };` unwraps an `Option` or takes the exit in the block.
 //! - `usize` is an unsigned index type, so a position that may be negative is kept in an `i64` and
 //!   tested before `as usize` converts it, because a negative value would wrap to a huge index.
@@ -154,17 +161,74 @@ fn is_special(allele: &Allele) -> bool {
     bases == "*" || bases == "<NON_REF>"
 }
 
-/// `Allele.length()`, which is **zero** for a symbolic allele rather than the length of its text.
+/// `Allele.getBaseString()`, which is **empty** for a symbolic allele and not its text.
 ///
 /// So `<NON_REF>` is shorter than any reference and classifies as a deletion, even though it is
 /// skipped everywhere the classification is then read. The golden's `non-ref` row is that.
-fn allele_length(allele: &Allele) -> usize {
-    let bases = allele.display_string();
-    if bases.starts_with('<') && bases.ends_with('>') {
-        0
+fn allele_bases(allele: &Allele) -> String {
+    if allele.is_symbolic() {
+        String::new()
     } else {
-        bases.len()
+        allele.display_string()
     }
+}
+
+/// `Allele.length()`: the number of those bases.
+fn allele_length(allele: &Allele) -> usize {
+    allele_bases(allele).len()
+}
+
+/// What the annotations throw rather than answer. None of it is caught: the run ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// `Utils.validIndex` in `getReferenceNucleotide`: the index, and how many bases the window has.
+    OutsideWindow { index: i64, length: usize },
+    /// `baseArrayToKey`'s period guard, over these bases and this flow order.
+    PeriodGuard { bases: String, flow_order: String },
+    /// A list of the local context that no step has set, by its name, and the method called on it.
+    NullList {
+        list: &'static str,
+        call: &'static str,
+    },
+}
+
+impl Refusal {
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            Refusal::OutsideWindow { .. } => "java.lang.IllegalArgumentException",
+            Refusal::PeriodGuard { .. } => "org.broadinstitute.hellbender.exceptions.GATKException",
+            Refusal::NullList { .. } => "java.lang.NullPointerException",
+        }
+    }
+
+    /// The text of the reference's exception; a null list's is the one Java 17 makes up.
+    pub fn message(&self) -> String {
+        match self {
+            Refusal::OutsideWindow { index, .. } if *index < 0 => {
+                format!("the index cannot be negative: {index}")
+            }
+            Refusal::OutsideWindow { index, length } => format!(
+                "the index points past the last element of the collection or array: {index} > {}",
+                *length as i64 - 1
+            ),
+            Refusal::PeriodGuard { bases, flow_order } => format!(
+                "baseArrayToKey periodGuard tripped, on {bases}, flowOrder: {flow_order} This \
+                 probably indicates the presence of a base (value) in the sequence that is not \
+                 included in the provided flow order"
+            ),
+            Refusal::NullList { list, call } => format!(
+                "Cannot invoke \"java.util.List.{call}\" because \"localContext.{list}\" is null"
+            ),
+        }
+    }
+}
+
+/// [`base_array_to_key`], with the exception where it is `None`.
+fn flow_key(bases: &[u8], flow_order: &str) -> Result<Vec<i32>, Refusal> {
+    base_array_to_key(bases, flow_order).ok_or_else(|| Refusal::PeriodGuard {
+        bases: String::from_utf8_lossy(bases).into_owned(),
+        flow_order: flow_order.to_string(),
+    })
 }
 
 /// The reference window a flow annotation reads from: `ref.getBases()` and
@@ -176,7 +240,7 @@ pub struct Window<'a> {
 
 impl Window<'_> {
     /// `getReferenceNucleotide`, which does **not** catch: an index outside the window is a
-    /// programming error to the reference and a `None` here.
+    /// programming error to the reference.
     ///
     /// ```java
     /// Utils.validIndex(index, bases.length);
@@ -184,12 +248,14 @@ impl Window<'_> {
     ///
     /// The Java comment on that line begins `do not catch`. `Utils.validIndex` throws
     /// `IllegalArgumentException`, which the reference lets escape.
-    fn nucleotide(&self, position: i64) -> Option<u8> {
-        let index = position - self.start;
-        if index < 0 || index as usize >= self.bases.len() {
-            return None;
-        }
-        Some(self.bases[index as usize])
+    fn nucleotide(&self, position: i64) -> Result<u8, Refusal> {
+        let (index, length) = (position - self.start, self.bases.len());
+        // A negative index fails the conversion, one past the end finds nothing.
+        let base = usize::try_from(index)
+            .ok()
+            .and_then(|at| self.bases.get(at));
+        base.copied()
+            .ok_or(Refusal::OutsideWindow { index, length })
     }
 
     /// `getReferenceHmerPlus`: the homopolymer run starting at `position`, plus `additional` more
@@ -235,32 +301,44 @@ impl Window<'_> {
     }
 }
 
+/// What `isHmerIndel` sets in the local context, one entry per alternate in each list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HmerIndels {
+    /// `FLOW_HMER_INDEL_LENGTH`: 0 for an alternate that is not an hmer indel.
+    pub length: Vec<i32>,
+    /// `FLOW_HMER_INDEL_NUC`.
+    pub nuc: Vec<Option<String>>,
+    /// The right motif of an hmer indel whose alleles differ in length; [`right_motif`] fills in the
+    /// others.
+    right_motif: Vec<Option<String>>,
+}
+
 /// Everything the eight annotations compute, in one pass, exactly as the base class does.
 ///
 /// The reference computes these per annotation, each member calling the base class steps it
 /// needs into a fresh `LocalContext`. The steps are deterministic and read only the variant, the
 /// window and the flow order, so computing all of them once gives each member the values it would
-/// compute itself; the caller picks the fields a member writes.
+/// compute itself; the caller picks the fields a member writes. A step that throws does so for the
+/// members that run it alone, which is why each field holds its own refusal: `IndelClassify` answers
+/// where `HmerIndelLength` stops the run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlowAnnotations {
     /// `FLOW_INDEL_CLASSIFY`: `ins`, `del` or `NA`, one per alternate.
     pub indel: Vec<String>,
     /// `FLOW_INDEL_LENGTH`, `None` where the reference puts a null.
     pub indel_length: Vec<Option<i32>>,
-    /// `FLOW_HMER_INDEL_LENGTH`.
-    pub hmer_indel_length: Vec<i32>,
-    /// `FLOW_HMER_INDEL_NUC`.
-    pub hmer_indel_nuc: Vec<Option<String>>,
+    /// The two hmer attributes, `None` where neither is put.
+    pub hmer: Result<Option<HmerIndels>, Refusal>,
     /// `FLOW_LEFT_MOTIF`, absent when the window could not supply five bases.
     pub left_motif: Option<Vec<String>>,
     /// `FLOW_RIGHT_MOTIF`.
-    pub right_motif: Option<Vec<Option<String>>>,
+    pub right_motif: Result<Option<Vec<Option<String>>>, Refusal>,
     /// `FLOW_GC_CONTENT`, a **float** rather than a double.
     pub gc_content: Option<f32>,
-    /// `FLOW_CYCLESKIP_STATUS`, or the refusal a missing motif produces.
-    pub cycle_skip: Result<Vec<String>, CycleSkipError>,
+    /// `FLOW_CYCLESKIP_STATUS`.
+    pub cycle_skip: Result<Vec<String>, Refusal>,
     /// `FLOW_VARIANT_TYPE`.
-    pub variant_type: Option<String>,
+    pub variant_type: Result<String, Refusal>,
 }
 
 /// `indelClassify`: `ins`, `del` or `NA` per alternate, and the length difference.
@@ -316,42 +394,32 @@ fn indel_classify(vc: &VariantContext) -> (Vec<String>, Vec<Option<i32>>) {
 /// its end, convert both to flow keys, and accept only keys of equal length that differ in exactly
 /// one flow, where that flow is not zero on both sides.
 ///
-/// The returned tuple is the reference's three `LinkedList`s, `hmerIndelLength`, `hmerIndelNuc`
-/// and `rightMotif`, which it fills by appending a default and then replacing the last element.
-#[allow(clippy::type_complexity)]
+/// The answer holds the reference's three `LinkedList`s, which it fills by appending a default and
+/// then replacing the last element. `None` is its early `return;`, before any of them is set.
 fn is_hmer_indel(
     vc: &VariantContext,
     window: &Window,
     flow_order: &str,
-) -> (Vec<i32>, Vec<Option<String>>, Vec<Option<String>>) {
-    let mut hmer_length = Vec::new();
-    let mut hmer_nuc = Vec::new();
-    let mut right_motif = Vec::new();
+) -> Result<Option<HmerIndels>, Refusal> {
+    let mut found = HmerIndels::default();
     let Some(reference) = vc.alleles.iter().find(|a| a.is_reference()) else {
-        return (hmer_length, hmer_nuc, right_motif);
+        return Ok(Some(found));
     };
 
     for allele in vc.alleles.iter().filter(|a| !a.is_reference()) {
-        hmer_length.push(0);
-        hmer_nuc.push(None);
-        right_motif.push(None);
+        found.length.push(0);
+        found.nuc.push(None);
+        found.right_motif.push(None);
         if is_special(allele) {
             continue;
         }
 
-        // The reference throws here (`Utils.validIndex`); the port skips the allele, leaving its
-        // defaults.
-        let Some(before) = window.nucleotide(vc.start - 1) else {
-            continue;
-        };
+        let before = window.nucleotide(vc.start - 1)?;
         let after = window.hmer_plus(vc.stop + 1, MOTIF_SIZE);
         if after.is_empty() {
-            // "probably because the variant is very close to the end of the chromosome". The
-            // reference's `return;` comes before it puts `FLOW_HMER_INDEL_LENGTH` and
-            // `FLOW_HMER_INDEL_NUC` and before it sets `localContext.rightMotif`, so it writes
-            // neither attribute and `cycleSkip` later finds a null list. The port returns the lists
-            // built so far, which the caller writes. The golden has no row for this case.
-            return (hmer_length, hmer_nuc, right_motif);
+            // "probably because the variant is very close to the end of the chromosome": what the
+            // alleles before this one were given is lost with it.
+            return Ok(None);
         }
 
         // `buildHaplotype(before, bases, after)` as a closure: `|bases: &[u8]| { .. }` is a Java
@@ -363,18 +431,12 @@ fn is_hmer_indel(
             hap.extend_from_slice(&after);
             hap
         };
-        let ref_hap = build(reference.display_string().as_bytes());
-        let alt_hap = build(allele.display_string().as_bytes());
+        let ref_hap = build(allele_bases(reference).as_bytes());
+        let alt_hap = build(allele_bases(allele).as_bytes());
 
-        // A tripped period guard is a `GATKException` thrown out of `baseArrayToKey` in the
-        // reference (the `refKey == null` test after it can never fire); the port skips the
-        // allele instead.
-        let (Some(ref_key), Some(alt_key)) = (
-            base_array_to_key(&ref_hap, flow_order),
-            base_array_to_key(&alt_hap, flow_order),
-        ) else {
-            continue;
-        };
+        // The `refKey == null` test that follows in the reference can never fire.
+        let ref_key = flow_key(&ref_hap, flow_order)?;
+        let alt_key = flow_key(&alt_hap, flow_order)?;
         if ref_key.len() != alt_key.len() {
             continue;
         }
@@ -410,19 +472,18 @@ fn is_hmer_indel(
         let length = ref_key[index].max(alt_key[index]);
         let nuc = flow_order.as_bytes()[index % flow_order.len()];
         // "replace last element of list": the slot this allele appended above.
-        let last = hmer_length.len() - 1;
-        hmer_length[last] = length;
-        hmer_nuc[last] = Some((nuc as char).to_string());
+        let last = found.length.len() - 1;
+        found.length[last] = length;
+        found.nuc[last] = Some((nuc as char).to_string());
 
-        // `a.length() != ref.length()`, measured here on the alleles' text. Special alleles were
-        // skipped above, and any other symbolic allele has already failed at its flow key.
-        if allele.display_string().len() != reference.display_string().len() {
+        if allele_length(allele) != allele_length(reference) {
             let from = ref_bases_up_incl_hmer as usize;
             let to = (from + MOTIF_SIZE).min(ref_hap.len());
-            right_motif[last] = Some(String::from_utf8_lossy(&ref_hap[from..to]).into_owned());
+            found.right_motif[last] =
+                Some(String::from_utf8_lossy(&ref_hap[from..to]).into_owned());
         }
     }
-    (hmer_length, hmer_nuc, right_motif)
+    Ok(Some(found))
 }
 
 /// `variantType`, which asks three questions in order.
@@ -482,10 +543,9 @@ fn left_motif(vc: &VariantContext, window: &Window) -> Option<Vec<String>> {
             // Dropped entirely rather than truncated.
             return None;
         }
-        // The reference tests `a.length()`, zero for a symbolic allele; the text length differs
-        // from it only for a symbolic allele. `&motif[1..]` is `substring(1)` and `&ref_bases[..1]`
+        // `&motif[1..]` is `substring(1)` and `&ref_bases[..1]`
         // `substring(0, 1)`; `format!` concatenates.
-        if allele.display_string().len() != ref_length {
+        if allele_length(allele) != ref_length {
             motif = format!("{}{}", &motif[1..], &ref_bases[..1]);
         }
         motifs.push(motif);
@@ -501,25 +561,32 @@ fn left_motif(vc: &VariantContext, window: &Window) -> Option<Vec<String>> {
 fn right_motif(
     vc: &VariantContext,
     window: &Window,
-    from_hmer: &[Option<String>],
-) -> Option<Vec<Option<String>>> {
-    let reference = vc.alleles.iter().find(|a| a.is_reference())?;
+    hmer: Option<&HmerIndels>,
+) -> Result<Option<Vec<Option<String>>>, Refusal> {
+    let Some(reference) = vc.alleles.iter().find(|a| a.is_reference()) else {
+        return Ok(None);
+    };
     let ref_length = reference.display_string().len() as i64;
     let motif = window.motif(vc.start + ref_length, MOTIF_SIZE);
     if motif.len() != MOTIF_SIZE {
         // The reference returns before putting RIGHT_MOTIF into the attribute map, but the list
         // itself was already built by `isHmerIndel` and stays in the local context. So the
         // annotation is absent while `cycleSkip` still sees a list, with nulls in it.
-        return None;
+        return Ok(None);
     }
-    Some(
-        from_hmer
-            .iter()
+    // `localContext.rightMotif.size()`, on the null `isHmerIndel` leaves where it returned early. The
+    // motif is there all the same when the record's end is not its reference allele's: a `<DEL>`.
+    let hmer = hmer.ok_or(Refusal::NullList {
+        list: "rightMotif",
+        call: "size()",
+    })?;
+    Ok(Some(
+        (hmer.right_motif.iter())
             // `if (rightMotif.get(i) == null) rightMotif.set(i, motif)`: `or_else` keeps a present
             // value and supplies the motif for a missing one.
             .map(|existing| existing.clone().or_else(|| Some(motif.clone())))
             .collect(),
-    )
+    ))
 }
 
 /// `gcContent`, which is a `float` and is dropped near a contig edge.
@@ -537,16 +604,6 @@ fn gc_content(vc: &VariantContext, window: &Window) -> Option<f32> {
     Some(gc as f32 / seq.len() as f32)
 }
 
-/// What `cycleSkip` raises rather than answering, and they are two different exceptions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CycleSkipError {
-    /// The motif **list** is null, which the reference dereferences: `NullPointerException`.
-    MissingMotifList,
-    /// A motif **entry** is null, which Java concatenates as the four characters `null`. Those are
-    /// not bases, so the flow key's period guard trips: `GATKException`.
-    KeyFromNullMotif,
-}
-
 /// `cycleSkip`.
 ///
 /// **What**: per alternate, `NA` for a special allele or an indel; otherwise whether replacing the
@@ -562,9 +619,9 @@ pub enum CycleSkipError {
 fn cycle_skip(
     vc: &VariantContext,
     flow_order: &str,
-    left: &Option<Vec<String>>,
-    right: &Option<Vec<Option<String>>>,
-) -> Result<Vec<String>, CycleSkipError> {
+    left: Option<&[String]>,
+    right: Option<&[Option<String>]>,
+) -> Result<Vec<String>, Refusal> {
     let mut css = Vec::new();
     let Some(reference) = vc.alleles.iter().find(|a| a.is_reference()) else {
         return Ok(css);
@@ -573,38 +630,30 @@ fn cycle_skip(
     let ref_length = ref_bases.len();
 
     for allele in vc.alleles.iter().filter(|a| !a.is_reference()) {
-        if is_special(allele) || allele.display_string().len() != ref_length {
+        if is_special(allele) || allele_length(allele) != ref_length {
             css.push(C_NA.to_string());
             continue;
         }
         // `final int i = css.size();   // always working on the last`.
         let index = css.len();
-        // `localContext.leftMotif.get(i)` with a null list: the reference throws here.
-        let (Some(left), Some(right)) = (left.as_ref(), right.as_ref()) else {
-            return Err(CycleSkipError::MissingMotifList);
+        // `localContext.leftMotif.get(i)`, then `localContext.rightMotif.get(i)`: a list that is
+        // there has an entry for every alternate.
+        let null = |list| Refusal::NullList {
+            list,
+            call: "get(int)",
         };
-        // An index past the end of either list is an `IndexOutOfBoundsException` in the
-        // reference; it is reported as the same refusal as a null list.
-        let (Some(left_motif), Some(right_entry)) = (left.get(index), right.get(index)) else {
-            return Err(CycleSkipError::MissingMotifList);
-        };
+        let left_motif = &left.ok_or(null("leftMotif"))?[index];
         // `left + ref + right` with a null right motif is the string "null" in Java, not an empty
         // string, and those four characters are not bases.
-        let right_motif = match right_entry {
-            Some(motif) => motif.clone(),
-            None => "null".to_string(),
+        let right_motif = right.ok_or(null("rightMotif"))?[index]
+            .as_deref()
+            .unwrap_or("null");
+        let key = |bases: &str| {
+            let hap = format!("{left_motif}{bases}{right_motif}");
+            flow_key(hap.as_bytes(), flow_order)
         };
-        let ref_key = base_array_to_key(
-            format!("{left_motif}{ref_bases}{right_motif}").as_bytes(),
-            flow_order,
-        );
-        let alt_key = base_array_to_key(
-            format!("{left_motif}{}{right_motif}", allele.display_string()).as_bytes(),
-            flow_order,
-        );
-        let (Some(ref_key), Some(alt_key)) = (ref_key, alt_key) else {
-            return Err(CycleSkipError::KeyFromNullMotif);
-        };
+        let ref_key = key(&ref_bases)?;
+        let alt_key = key(&allele_bases(allele))?;
         // The reference compares `cssValue == C_CSS_NS` by reference identity, which holds because
         // both are the same constant; comparing text here gives the same answer.
         let mut value = if ref_key.len() != alt_key.len() {
@@ -634,27 +683,33 @@ fn cycle_skip(
 /// (`CycleSkipStatus`) is written at all.
 pub fn annotate(vc: &VariantContext, window: &Window, flow_order: &str) -> FlowAnnotations {
     let (indel, indel_length) = indel_classify(vc);
-    let (hmer_indel_length, hmer_indel_nuc, hmer_right) = is_hmer_indel(vc, window, flow_order);
-    let left = left_motif(vc, window);
-    let right = right_motif(vc, window, &hmer_right);
-    // What `cycleSkip` sees is the local context's list, which survives even when the attribute
-    // was not written. That holds when `getRightMotif` returned early; when `isHmerIndel` did,
-    // the reference's list is null and `cycleSkip` would throw `NullPointerException`.
-    let right_for_cycle_skip = right.clone().or(Some(hmer_right.clone()));
-    let gc = gc_content(vc, window);
-    let css = cycle_skip(vc, flow_order, &left, &right_for_cycle_skip);
-    let variant = variant_type(vc, &indel, &hmer_indel_length);
+    let hmer = is_hmer_indel(vc, window, flow_order);
+    let left_motif = left_motif(vc, window);
+    // The member's steps up to the one that throws: `&hmer` lends the answer, and `clone` copies the
+    // refusal, as each member that runs the step throws its own.
+    let after_hmer = || hmer.as_ref().map_err(Refusal::clone).map(Option::as_ref);
+    let right_motif = after_hmer().and_then(|hmer| right_motif(vc, window, hmer));
+    let cycle_skip = after_hmer().and_then(|hmer| {
+        // The local context's list survives where `getRightMotif` did not write the attribute.
+        let unfilled = hmer.map(|hmer| &hmer.right_motif[..]);
+        let right = right_motif.as_ref().map_err(Refusal::clone)?;
+        let right = right.as_deref().or(unfilled);
+        cycle_skip(vc, flow_order, left_motif.as_deref(), right)
+    });
+    let variant_type = after_hmer().map(|hmer| {
+        let lengths = hmer.map_or(&[][..], |hmer| &hmer.length[..]);
+        variant_type(vc, &indel, lengths)
+    });
 
     FlowAnnotations {
+        gc_content: gc_content(vc, window),
+        variant_type,
+        cycle_skip,
+        right_motif,
+        left_motif,
+        hmer,
         indel,
         indel_length,
-        hmer_indel_length,
-        hmer_indel_nuc,
-        left_motif: left,
-        right_motif: right,
-        gc_content: gc,
-        cycle_skip: css,
-        variant_type: Some(variant),
     }
 }
 

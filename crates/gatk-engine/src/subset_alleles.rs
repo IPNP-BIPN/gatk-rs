@@ -99,7 +99,8 @@ pub fn subset_sac(
     original_allele_count: usize,
     kept: &[usize],
 ) -> Result<Vec<i32>, GenotypeIndexError> {
-    let counts = (sac.split(',').map(|count| {
+    // `String.split` drops the empty values that end the text.
+    let counts = (sac.trim_end_matches(',').split(',').map(|count| {
         let refused = |_| GenotypeIndexError::NotAnInteger(count.to_string());
         count.parse().map_err(refused)
     }))

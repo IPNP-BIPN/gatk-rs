@@ -47,6 +47,12 @@
 //! `Collections.sort(sampleNamesInOrder);`. Row `name-order` stores `b`, `A`, `a`, `B` (the last
 //! hom-ref) and writes `Samples=A,a,b`.
 //!
+//! That method looks each sorted name up again (`getGenotype(name)`), so where two genotypes bear
+//! one name it is the last of them that answers, once for each: `kid` stored as `0/1` then as `0/0`
+//! is not listed, and stored the other way round it is listed twice. GenotypeGVCFs, where
+//! it walks by locus (`--force-output-intervals`), annotates such a record: two records of one
+//! sample that overlap are merged there.
+//!
 //! And the value is a single **String** with commas in it, under a header line declared
 //! `UNBOUNDED` and `String`. It looks like a list and is not one, so a consumer splitting on the
 //! comma is doing something the annotation never promised.
@@ -55,6 +61,7 @@
 //!
 //! - `String::new()`, `push` and `push_str` are a `StringBuilder` and its `append`; the
 //!   `String` grows in place.
+//! - a `HashMap` collected from pairs keeps the last value given for a key, as `put` does.
 //! - `&genotype.sample_name` lends the name to `push_str` without copying or giving it away.
 
 use htsjdk_vcf::genotype_type::{genotypes_ordered_by_name, is_monomorphic_in_samples};

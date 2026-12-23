@@ -514,25 +514,9 @@ impl AnnotationEngine {
         random: &mut JavaRandom,
     ) -> Result<Vec<(String, Value)>, EngineError> {
         use gatk_annotation as a;
-        let founder_ids = &self.pedigree.founder_ids;
         let runtime = |class: &str, message: &str| EngineError::Runtime {
             class: class.to_string(),
             message: message.to_string(),
-        };
-        // `PedigreeAnnotation.getFounderGenotypes`: every genotype, or only the founders' when any.
-        let founders = || {
-            if founder_ids.is_empty() {
-                return std::borrow::Cow::Borrowed(vc);
-            }
-            let mut subset = vc.clone();
-            subset.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::new(
-                vc.genotypes
-                    .iter()
-                    .filter(|g| founder_ids.contains(&g.sample_name))
-                    .cloned()
-                    .collect(),
-            );
-            std::borrow::Cow::Owned(subset)
         };
         let from_trait = |annotation: &dyn InfoFieldAnnotation| -> Vec<(String, Value)> {
             annotation
@@ -550,10 +534,10 @@ impl AnnotationEngine {
             "BaseQualityRankSumTest" => from_trait(&a::rank_sum::BaseQualityRankSumTest),
             "MappingQualityRankSumTest" => from_trait(&a::rank_sum::MappingQualityRankSumTest),
             "ReadPosRankSumTest" => from_trait(&a::rank_sum::ReadPosRankSumTest),
-            "ExcessHet" => a::heterozygosity::excess_het(&founders())
+            "ExcessHet" => a::heterozygosity::excess_het(&self.pedigree.founders(vc))
                 .map(|value| vec![("ExcessHet".to_string(), Value::Str(value))])
                 .unwrap_or_default(),
-            "InbreedingCoeff" => a::heterozygosity::inbreeding_coeff(&founders())
+            "InbreedingCoeff" => a::heterozygosity::inbreeding_coeff(&self.pedigree.founders(vc))
                 .map(|value| vec![("InbreedingCoeff".to_string(), Value::Str(value))])
                 .unwrap_or_default(),
             "AS_QualByDepth" => finalize_as_qual_by_depth(vc, vc, random)?
