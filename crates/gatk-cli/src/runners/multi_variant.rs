@@ -156,7 +156,7 @@ pub(super) fn reached_lines(
     mut lines: LineReader,
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Option<(LineReader, Option<Traversal>)> {
-    let mut blocks = Vec::new();
+    let mut traversal = Traversal::of(intervals)?;
     if let Some(spans) = gatk_engine::variant_source::intervals_for_traversal(intervals) {
         if !super::follows(path, spans.iter().map(|span| span.contig.as_str())) {
             return None;
@@ -167,9 +167,13 @@ pub(super) fn reached_lines(
         {
             lines = seeked;
         }
-        blocks = queried_blocks(path, spans);
+        let (asked, blocks) = (path.to_string(), queried_blocks(path, spans));
+        let spans = spans.to_vec();
+        let unplaced = move |from: usize, contig: &str, start| {
+            super::feature_queries::read_unplaced(&asked, &spans[from..], (contig, start))
+        };
+        traversal = traversal.map(|traversal| traversal.queried(blocks, unplaced));
     }
-    let traversal = Traversal::of(intervals)?.map(|traversal| traversal.queried(blocks));
     Some((lines, traversal))
 }
 
@@ -539,13 +543,9 @@ mod tests {
     use gatk_engine::interval::SimpleInterval;
     use std::io::Write;
 
-    /// A tabix-indexed file is streamed, and never short of an interval's records.
-    #[test]
-    fn an_indexed_file_is_streamed_over_intervals() {
-        let directory = std::env::temp_dir().join(format!("gatk-reached-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("two.vcf.gz").to_string_lossy().into_owned();
-        // The file's contigs are not in the order of their names, nor of its header.
+    /// A hundred records, 1000 bases apart, on each of two contigs, which are not in the order of
+    /// their names nor of the header.
+    fn two_contigs() -> String {
         let mut text =
             "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n".to_string();
         for contig in ["b", "a"] {
@@ -553,31 +553,78 @@ mod tests {
                 text += &format!("{contig}\t{}\t.\tA\tC\t.\t.\t.\n", site * 1000);
             }
         }
-        let mut writer = htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(&path).unwrap());
+        text
+    }
+
+    fn write(path: &str, text: &str) {
+        if !path.ends_with(".gz") {
+            return std::fs::write(path, text).unwrap();
+        }
+        let mut writer = htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(path).unwrap());
         writer.write_all(text.as_bytes()).unwrap();
         writer.finish().unwrap();
-        let indexed = crate::run(&["IndexFeatureFile".into(), "-I".into(), path.clone()]);
-        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+    }
 
-        let reached = |spans: &[(&str, i32, i32)]| -> Option<Vec<(String, i64)>> {
-            let intervals: Vec<SimpleInterval> = spans
-                .iter()
-                .map(|&(contig, start, end)| SimpleInterval {
-                    contig: contig.to_string(),
-                    start,
-                    end,
-                })
-                .collect();
-            let (_, mut reader) = crate::runners::open_feature_stream(&path).ok().unwrap();
-            let (header, lines) = reader.read_header().ok().unwrap();
-            let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
-            let mut records =
-                super::reached_records(&path, (reader, lines), &file, Some(&intervals))?;
-            records
-                .by_ref()
-                .map(|record| record.ok().map(|record| (record.contig, record.start)))
-                .collect()
-        };
+    fn index(path: &str) {
+        let indexed = crate::run(&["IndexFeatureFile".into(), "-I".into(), path.into()]);
+        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+    }
+
+    /// Where the records of the file at `path` are that `spans` reach, `None` for a file left to the
+    /// whole read.
+    fn reached(path: &str, spans: &[(&str, i32, i32)]) -> Option<Vec<(String, i64)>> {
+        let intervals: Vec<SimpleInterval> = spans
+            .iter()
+            .map(|&(contig, start, end)| SimpleInterval {
+                contig: contig.to_string(),
+                start,
+                end,
+            })
+            .collect();
+        let (_, mut reader) = crate::runners::open_feature_stream(path).ok().unwrap();
+        let (header, lines) = reader.read_header().ok().unwrap();
+        let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
+        let mut records = super::reached_records(path, (reader, lines), &file, Some(&intervals))?;
+        records
+            .by_ref()
+            .map(|record| record.ok().map(|record| (record.contig, record.start)))
+            .collect()
+    }
+
+    /// A line that does not say where it is ends a traversal whose queries read it, and is passed
+    /// over by one whose queries do not.
+    #[test]
+    fn a_line_without_a_position_is_refused_where_a_query_reads_it() {
+        let directory = std::env::temp_dir().join(format!("gatk-unplaced-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for name in ["two.vcf", "two.vcf.gz"] {
+            let path = directory.join(name).to_string_lossy().into_owned();
+            write(&path, &two_contigs());
+            index(&path);
+            let spans = [("b", 50_000, 51_000), ("a", 50_000, 51_000)];
+            let good = reached(&path, &spans).expect("a sorted file");
+            assert_eq!(good.len(), 4);
+            for site in [50, 51, 52, 53, 100] {
+                // As long as it was, so that the index still holds.
+                let spoilt =
+                    two_contigs().replace(&format!("b\t{site}000\t"), &format!("b\t{site}00x\t"));
+                write(&path, &spoilt);
+                let expected = (site > 52).then_some(&good);
+                assert_eq!(reached(&path, &spans).as_ref(), expected, "{name} {site}");
+            }
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A tabix-indexed file is streamed, and never short of an interval's records.
+    #[test]
+    fn an_indexed_file_is_streamed_over_intervals() {
+        let directory = std::env::temp_dir().join(format!("gatk-reached-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("two.vcf.gz").to_string_lossy().into_owned();
+        write(&path, &two_contigs());
+        index(&path);
+        let reached = |spans: &[(&str, i32, i32)]| reached(&path, spans);
         let site = |contig: &str, start| (contig.to_string(), start);
         assert_eq!(
             reached(&[("a", 50_000, 51_000)]),

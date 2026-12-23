@@ -545,7 +545,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         super::haplotype_caller::dragstr_params(parser)?
     };
     let arguments = Mutect2Arguments {
-        given_alleles: super::given_alleles(parser)?,
+        given_alleles: super::given_alleles(parser, "Mutect2", &traversal)?,
         assembly_region_out: argument(parser, "assembly-region-out").map(std::path::PathBuf::from),
         bamout: argument(parser, "bam-output").map(|path| {
             let (level, deflater) = super::output_compression(parser);
@@ -669,7 +669,8 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         default_af,
         max_population_af: double_or(parser, "max-population-af", 0.01),
         genotype_pon_sites: flag(parser, "genotype-pon-sites"),
-        permutect: permutect_datasets(parser, &header, &normal_samples)?.map(std::sync::Mutex::new),
+        permutect: permutect_datasets(parser, &header, &normal_samples, &traversal)?
+            .map(std::sync::Mutex::new),
         f1r2: argument(parser, "f1r2-tar-gz").map(|_| gatk_tools::collect_f1r2_counts::Args {
             min_median_map_qual: number_or(parser, "f1r2-median-mq", 50),
             min_base_quality: number_or(parser, "f1r2-min-bq", 20),
@@ -706,7 +707,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             gatk_tools::reference_confidence_model::SomaticRefConfidence::from_min_af(min_af),
     };
     let feature_input = |name: &str| match argument(parser, name) {
-        Some(path) => resource(&path, &traversal, stream),
+        Some(path) => resource(parser, &path, &traversal, stream),
         None => Ok(Default::default()),
     };
     let resources = m2::Resources {
@@ -956,14 +957,11 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         Err(error) if error.class == m2::RESOURCE_UNREAD => return Err(streamed_run_restart()),
         Err(error) => (
             0,
-            // A `UserException` is reported as a user error, by its message alone.
-            Some(if let Some(thrown) = refused.take() {
-                thrown
-            } else if error.class.contains("UserException") {
-                Thrown::user(error.message)
-            } else {
-                Thrown::non_user(java_class_name(&error.class), error.message)
-            }),
+            Some(super::walk_failure(
+                refused.take(),
+                &error.class,
+                error.message,
+            )),
         ),
     };
 
@@ -1150,6 +1148,7 @@ fn reaches(spans: &[(i32, i32)], start: i32, end: i32) -> bool {
 /// only the ones its index finds near a query: with `near` and a tabix index, so does this. Else the
 /// records that can overlap the traversal are held.
 fn resource(
+    parser: &Parser,
     path: &str,
     traversal: &[gatk_engine::interval::SimpleInterval],
     near: bool,
@@ -1159,10 +1158,15 @@ fn resource(
     if let (Some(first), Some(second)) = (indexed(), indexed()) {
         return Ok(m2::Resource::near([Box::new(first), Box::new(second)]));
     }
-    Ok(m2::Resource::held(match resource_near(path, traversal) {
-        Some(records) => records,
-        None => resource_records(path)?,
-    }))
+    if !super::has_feature_index(path) {
+        super::SideVariants::open(parser, "Mutect2", path)?;
+        let refusal = super::feature_queries::unindexed(path).message;
+        return Ok(m2::Resource::Unindexed(refusal.unwrap_or_default()));
+    }
+    let records = super::records_near(parser, "Mutect2", path, traversal, |record| {
+        Ok(m2::slim(record.clone()))
+    })?;
+    Ok(m2::Resource::held(records))
 }
 
 /// A tabix-indexed VCF read from wherever Mutect2's loci are.
@@ -1210,11 +1214,7 @@ impl m2::IndexedRecords for IndexedResource {
                     .ok_or_else(|| {
                     format!("{} cannot be read at {contig}:{start}", self.path)
                 })?;
-                Some(Records::new(
-                    Body::Stream(reader),
-                    self.file,
-                    self.header_lines,
-                ))
+                Some(Records::new(Body::Stream(reader), self.file, self.header_lines).sites())
             }
         };
         Ok(())
@@ -1243,61 +1243,6 @@ impl m2::IndexedRecords for IndexedResource {
     }
 }
 
-/// How far from an interval a resource record is still decoded. The queries are all inside the
-/// traversal (`isActive` at each locus, genotyping at each call), so this is slack, not a window.
-const RESOURCE_MARGIN: i32 = 1000;
-
-/// The resource's records that can overlap the traversal, streamed and slimmed one at a time.
-/// `None` for a file this does not read this way, or one with a line that would refuse:
-/// [`resource_records`] then reads it whole and refuses in its words.
-fn resource_near(
-    path: &str,
-    traversal: &[gatk_engine::interval::SimpleInterval],
-) -> Option<Vec<htsjdk_vcf::variant::VariantContext>> {
-    use crate::vcf_stream::{Body, Records};
-    let (codec, mut reader) = super::open_feature_stream(path).ok()?;
-    if codec != gatk_tools::feature_codec::Codec::Vcf {
-        return None;
-    }
-    let (header, header_lines) = reader.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&header).ok()?;
-    let spans = traversal_spans(traversal);
-    Records::new(Body::Stream(reader), &file, header_lines)
-        .skipping(|line| !near_traversal(line.as_bytes(), &spans))
-        .map(|record| record.map(m2::slim).ok())
-        .collect()
-}
-
-/// Each contig's traversal, widened by [`RESOURCE_MARGIN`], as [`merged_spans`]: a line is then
-/// one binary search however many intervals `-L` gives.
-type Spans = std::collections::HashMap<Vec<u8>, Vec<(i32, i32)>>;
-
-fn traversal_spans(traversal: &[gatk_engine::interval::SimpleInterval]) -> Spans {
-    let mut spans = Spans::new();
-    for interval in traversal {
-        spans
-            .entry(interval.contig.as_bytes().to_vec())
-            .or_default()
-            .push((
-                interval.start.saturating_sub(RESOURCE_MARGIN),
-                interval.end.saturating_add(RESOURCE_MARGIN),
-            ));
-    }
-    for contig in spans.values_mut() {
-        *contig = merged_spans(std::mem::take(contig));
-    }
-    spans
-}
-
-/// Whether a VCF data line can overlap the traversal, from its text.
-fn near_traversal(line: &[u8], spans: &Spans) -> bool {
-    line_span(line).is_none_or(|(contig, start, end)| {
-        spans
-            .get(contig)
-            .is_some_and(|contig| reaches(contig, start, end))
-    })
-}
-
 /// A VCF data line's contig, start and end, from its text: the end is the start plus the reference
 /// length, unless an `END` or a symbolic allele says otherwise, which leaves it open.
 fn line_span(line: &[u8]) -> Option<(&[u8], i32, i32)> {
@@ -1314,17 +1259,13 @@ fn line_span(line: &[u8]) -> Option<(&[u8], i32, i32)> {
     Some((contig, start, end))
 }
 
-/// A feature input the engine queries, read whole.
-fn resource_records(path: &str) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
-    Ok(feature_variants(path)?.0)
-}
-
 /// `--permutect-training-dataset` and `--permutect-test-dataset`, each with its truth, as
 /// `SomaticGenotypingEngine` builds their engines.
 fn permutect_datasets(
     parser: &Parser,
     header: &htsjdk_bam::header::SamHeader,
     normal_samples: &[String],
+    traversal: &[gatk_engine::interval::SimpleInterval],
 ) -> Result<Option<gatk_tools::permutect_dataset::Datasets>, Thrown> {
     use gatk_tools::permutect_dataset as permutect;
     let mut engines = Vec::new();
@@ -1340,7 +1281,13 @@ fn permutect_datasets(
             continue;
         }
         let truth = match argument(parser, truth) {
-            Some(path) => Some(resource_records(&path)?),
+            Some(path) => Some(super::records_near(
+                parser,
+                "Mutect2",
+                &path,
+                traversal,
+                |record| Ok(record.clone()),
+            )?),
             None => None,
         };
         engines.push(permutect::DatasetEngine::new(training, truth));
@@ -1405,28 +1352,5 @@ mod tests {
         // An unmapped read's start and end are 0, before every span.
         assert!(!super::reaches(&spans, 0, 0));
         assert!(!super::reaches(&[], 1, 10));
-    }
-
-    #[test]
-    fn a_resource_line_is_kept_when_it_can_reach_the_traversal() {
-        // Two intervals 1500 apart merge, with the margin, into 9000..=26500.
-        let spans = super::traversal_spans(&[
-            gatk_engine::interval::SimpleInterval::new("chr20", 21_500, 25_500).unwrap(),
-            gatk_engine::interval::SimpleInterval::new("chr20", 10_000, 20_000).unwrap(),
-        ]);
-        assert_eq!(spans[b"chr20".as_slice()], [(9_000, 26_500)]);
-        let near = |line: &str| super::near_traversal(line.as_bytes(), &spans);
-        assert!(near("chr20\t21001\t.\tA\tC\t.\t.\tAF=0.1"));
-        assert!(!near("chr20\t26501\t.\tA\tC\t.\t.\tAF=0.1"));
-        assert!(near("chr20\t15000\t.\tA\tC\t.\t.\tAF=0.1"));
-        assert!(near("chr20\t9000\t.\tA\tC\t.\t.\tAF=0.1"));
-        assert!(near("chr20\t8990\t.\tACGTACGTACGT\tA\t.\t.\tAF=0.1"));
-        assert!(!near("chr20\t8990\t.\tA\tC\t.\t.\tAF=0.1"));
-        assert!(!near("chr21\t15000\t.\tA\tC\t.\t.\tAF=0.1"));
-        // Its end is not its reference's: kept wherever it starts before the traversal.
-        assert!(near("chr20\t100\t.\tA\t<DEL>\t.\t.\t."));
-        assert!(near("chr20\t100\t.\tA\tC\t.\t.\tEND=50000"));
-        // A line this cannot read is left to the decoder, which refuses it.
-        assert!(near("chr20\tnot-a-position\t.\tA\tC\t.\t.\t."));
     }
 }

@@ -1077,6 +1077,8 @@ pub enum Resource {
     /// The records near the last locus each asker asked about, from a file each reads as its loci
     /// advance.
     Near(Box<[std::cell::RefCell<Near>; 2]>),
+    /// A file without an index, and what the first query of it throws.
+    Unindexed(String),
 }
 
 /// Who asks a [`Resource`]: `isActive` runs ahead of genotyping.
@@ -1224,6 +1226,9 @@ impl Resource {
     ) -> Result<Vec<VariantContext>, Mutect2Error> {
         match self {
             Resource::Held(held) => Ok(held.overlapping(contig, start, end)),
+            Resource::Unindexed(message) => {
+                Err(failure(crate::main_entry::USER_EXCEPTION, message.clone()))
+            }
             Resource::Near(near) => near[asker as usize]
                 .borrow_mut()
                 .overlapping(contig, start, end)

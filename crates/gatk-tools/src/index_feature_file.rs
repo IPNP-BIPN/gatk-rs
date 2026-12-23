@@ -192,9 +192,8 @@ enum IndexCodec {
     // shortcut: the lines under a gene are not checked, so a malformed one is indexed over where
     // GATK refuses the file, upgrade when a replay meets one.
     Gtf,
-    /// `SAMPileupCodec`: one feature a line, of one base.
-    // shortcut: only the locus is read, so bases and qualities that disagree are indexed over
-    // where GATK refuses the file, upgrade when a replay meets one.
+    /// `SAMPileupCodec`: one feature a line, of one base. Its `decodeLoc` reads the locus alone, so
+    /// bases and qualities that disagree are indexed, and refused by whoever reads the line.
     Pileup,
     /// The codecs of structural variant evidence as text.
     Evidence(Kind),
@@ -348,7 +347,7 @@ impl IndexCodec {
 
 /// `createAppropriateIndexInMemory`'s choice, made from the name alone.
 pub fn index_kind(file_name: &str) -> IndexKind {
-    if file_name.ends_with(".gz") || file_name.ends_with(".bgz") {
+    if crate::sv_feature_codecs::has_block_compressed_extension(file_name) {
         IndexKind::Tabix
     } else if file_name.ends_with(GVCF_FILE_EXTENSION) {
         IndexKind::Linear

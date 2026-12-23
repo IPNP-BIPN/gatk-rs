@@ -55,10 +55,11 @@ through its codecs' rules, with these gaps, of which the last is silent:
   The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
   `PortLimitation`. Pileup `--metadata` reads the same and prints a VCF's records: a feature of
   another format over a locus is a `PortLimitation`.
-- A line its codec refuses ends the run wherever it is in the VCFs that HaplotypeCaller and Mutect2
-  take beside the reads. GATK reads by the index and never meets a line its queries stay short of:
-  HaplotypeCaller `--dbsnp` with a `GT` of `0/7` beside one `ALT` and samples out of order is exit 0
-  there and exit 3 in the port.
+- A line its codec refuses ends the run wherever it is in the side files still read whole: `--variant`
+  of GetPileupSummaries, ASEReadCounter and FastaAlternateReferenceMaker, `--snp-mask`, Pileup
+  `--metadata`, ApplyVQSR `--recal-file`, the resources of VariantRecalibrator and of the
+  VariantAnnotations tools. GATK reads them by the index too and never meets a line its queries stay
+  short of.
 - An unreadable line is refused in GATK's words, but for two details of a run with `-L`: over a plain
   VCF the port names the record before the line in the file ("just after record at: c1:598-598")
   where GATK names the last one of the interval ("at the first queried after c1:1200"), and a `POS`
@@ -72,6 +73,9 @@ through its codecs' rules, with these gaps, of which the last is silent:
 the port because it is in GATK 4.7.0.0: the tool casts the writer of that format to the one of the
 text formats. Upstream `master` still does on 2026-12-23. The `.rd.txt` and `.rd.txt.gz` outputs are
 written, and PrintSVEvidence with `--sequence-dictionary` turns either into a `.rd.bci`.
+
+**Spark tools.** What they answer otherwise than GATK is at the end of
+[spark-parallel.md](spark-parallel.md).
 
 **VCF fields htsjdk 5.0.0 reads and the port refuses.** `QUAL` goes through Java's
 `Double.parseDouble`, which takes `50f` and ` 50 `, and an `ALT` of `C,` loses its empty last allele.
@@ -161,6 +165,18 @@ have moved the pin (gatk-rs #1527) was closed. Moving it is an open decision, li
 Already htsjdk 6.0.0's behaviour rather than 5.0.0's in htsjdk-rs main (not checked against
 gatk-rs's pin): an interior empty BGZF block does not end the file; ReferenceSource is keyed by contig name; `@RG DT` is copied as written. An empty interior SAM
 field is refused at every validation stringency (5.0.0 goes by stringency).
+
+**A defect of 5.0.0 that the port copies in its own code: the index of a Spark caller's `.vcf.gz`.**
+`AllRefsTabixIndexCreator` takes a record on the contig of the last one or on the header's next
+contig, and refuses any other. So `HaplotypeCallerSpark`, `ReadsPipelineSpark` and
+`PrintVariantsSpark` do all the work, end 3 ("Sequence … added out of order") and leave no VCF when
+a contig without a variant lies between two that have one. Contigs before the first variant or after
+the last may be empty. GATK 4.7.0.0 does so for the three tools (measured), and the port does the
+same (`DisqTabix` in `index_feature_file.rs`).
+
+- **To avoid it.** `--create-output-variant-index false`, then `IndexFeatureFile` on the file.
+- **Upstream.** Fixed in htsjdk 6.0.0: samtools/htsjdk#1806 rewrites the class without the refusal,
+  and samtools/htsjdk#1807 builds on it. The refusal goes from the port when the pin moves.
 
 ## 5. Deliberate divergences from GATK 4.7.0.0
 

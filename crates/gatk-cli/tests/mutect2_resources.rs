@@ -75,6 +75,12 @@ fn write_bam(dir: &std::path::Path, sam: &str, name: &str) -> String {
         .to_string()
 }
 
+/// The index the dump gave the file, without which GATK refuses to query it.
+fn index(path: &str) {
+    let outcome = gatk_cli::run(&["IndexFeatureFile", "-I", path].map(str::to_string));
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+}
+
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
@@ -86,7 +92,9 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     let vcf = |name: &str| {
         let path = dir.join(format!("{name}.vcf"));
         std::fs::write(&path, section(&text, "vcf", name)).expect("a resource");
-        path.to_string_lossy().to_string()
+        let path = path.to_string_lossy().to_string();
+        index(&path);
+        path
     };
     let germline = vcf("germline");
     let pon = vcf("pon");
@@ -168,8 +176,7 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
         let mut writer = gatk_engine::bgzf::writer(Vec::new(), 5);
         std::io::Write::write_all(&mut writer, &resource).expect("the resource");
         std::fs::write(&path, writer.finish().expect("the resource")).expect("the resource");
-        let outcome = gatk_cli::run(&["IndexFeatureFile", "-I", &path].map(str::to_string));
-        assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+        index(&path);
         path
     };
     let twice = [false, true].into_iter().flat_map(|near| {

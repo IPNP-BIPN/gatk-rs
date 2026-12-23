@@ -35,6 +35,12 @@ fn run(dir: &std::path::Path, supporting_at: &str) -> Vec<String> {
         ),
     )
     .unwrap();
+    let index = [
+        "IndexFeatureFile".into(),
+        "-I".into(),
+        support.display().to_string(),
+    ];
+    assert_eq!(gatk_cli::run(&index).status, 0);
     let output = dir.join("out.vcf");
     let ran = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
         .args(["CalculateGenotypePosteriors", "-V"])

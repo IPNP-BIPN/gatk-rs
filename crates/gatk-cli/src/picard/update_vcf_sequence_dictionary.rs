@@ -9,7 +9,10 @@ use gatk_barclay::Parser;
 use gatk_tools::main_entry::Thrown;
 use gatk_tools::picard_update_vcf_dictionary::{read_dictionary, update, updated_header, Sequence};
 
-use super::{assert_readable, assert_writable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream};
+use super::{
+    assert_readable, assert_writable, index_needs_dictionary, output_type, thrown, vcf_lines,
+    vcf_text, write_vcf, VcfStream,
+};
 use crate::runners::{argument, flag};
 use crate::vcf_stream::{Body, Records};
 
@@ -28,8 +31,8 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         }
     }
     let text = vcf_text(&input)?;
-    let compressed = output.ends_with(".gz") || output.ends_with(".bgz");
-    if flag(parser, "CREATE_INDEX") && dictionary.is_none() && !compressed {
+    let format = output_type(&output)?;
+    if flag(parser, "CREATE_INDEX") && dictionary.is_none() && index_needs_dictionary(format) {
         return Err(thrown(
             "java.lang.IllegalArgumentException",
             "A reference dictionary is required for creating Tribble indices on the fly"

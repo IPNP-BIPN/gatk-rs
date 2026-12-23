@@ -10,7 +10,9 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::sv_feature_codecs::has_block_compressed_extension;
 
 thread_local! {
     static FILLED: Cell<usize> = const { Cell::new(0) };
@@ -25,23 +27,69 @@ pub fn filled() -> usize {
 /// Whether `output` is not a file of its own: a pipe, a device, or this process's own standard
 /// output, which stays `/dev/stdout` when the shell sent it to a regular file.
 pub fn special(output: &Path) -> bool {
-    ["/dev/stdout", "/dev/stderr"]
-        .map(Path::new)
-        .contains(&output)
-        || output.starts_with("/dev/fd")
-        || output.starts_with("/proc")
-        || std::fs::metadata(output).is_ok_and(|meta| !meta.is_file())
+    names(output).any(|name| {
+        ["/dev/stdout", "/dev/stderr", "/dev/fd", "/proc"]
+            .iter()
+            .any(|own| name.starts_with(own))
+    }) || std::fs::metadata(output).is_ok_and(|meta| !meta.is_file())
+}
+
+/// The name of `output`, then that of each file it leads to through its links.
+fn names(output: &Path) -> impl Iterator<Item = PathBuf> {
+    std::iter::successors(Some(output.to_path_buf()), |name| {
+        Some(name.parent()?.join(name.read_link().ok()?))
+    })
+    // Linux gives up there on links that lead back to themselves.
+    .take(40)
+}
+
+/// `VariantContextWriterBuilder.OutputType`: what a writer of variants puts in a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VariantFormat {
+    Bcf,
+    /// Its index is a `.tbi`.
+    BlockCompressed,
+    Vcf,
+    /// Text to a pipe or a device that no name says it is, whose path the index is not given.
+    Stream,
+}
+
+/// `VariantContextWriterBuilder.determineOutputTypeFromFile`: by the name of `output`, else by that
+/// of the file it leads to. `None` where nothing says, which GATK's tools take for [`Vcf`] and
+/// Picard's refuse. To be asked before the output is made: a link says nothing until then of a file
+/// that is not there.
+///
+/// [`Vcf`]: VariantFormat::Vcf
+pub fn variant_format(output: &str) -> Option<VariantFormat> {
+    let named = |path: &Path| {
+        let name = path.file_name()?.to_string_lossy();
+        if name.ends_with(".bcf") {
+            Some(VariantFormat::Bcf)
+        } else if has_block_compressed_extension(&name) {
+            Some(VariantFormat::BlockCompressed)
+        } else {
+            name.ends_with(".vcf").then_some(VariantFormat::Vcf)
+        }
+    };
+    let output = Path::new(output);
+    named(output)
+        .or_else(|| named(&output.canonicalize().ok()?))
+        .or_else(|| {
+            let meta = output.metadata().ok()?;
+            (!meta.is_file() && !meta.is_dir()).then_some(VariantFormat::Stream)
+        })
 }
 
 /// `output` opened as the reference opens it: made when it is not there, emptied when it is.
 pub fn open(output: &Path) -> io::Result<Box<dyn Write + Send>> {
     let special = special(output);
-    let opened: Box<dyn Write + Send> = if output == Path::new("/dev/stdout") {
-        // Not opened again: on Linux that would start over what is already in the file.
-        Box::new(io::stdout())
-    } else {
-        Box::new(File::create(output)?)
-    };
+    let opened: Box<dyn Write + Send> =
+        if names(output).any(|name| name == Path::new("/dev/stdout")) {
+            // Not opened again: on Linux that would start over what is already in the file.
+            Box::new(io::stdout())
+        } else {
+            Box::new(File::create(output)?)
+        };
     if special {
         FILLED.set(FILLED.get() + 1);
     }
@@ -165,6 +213,37 @@ mod tests {
             assert_eq!(std::fs::read_to_string(taken(n)).unwrap(), "another run's");
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 101);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_name_says_the_format_or_that_of_the_file_it_leads_to() {
+        let dir = std::env::temp_dir().join(format!("gatk-output-type-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let format = |name: &str| variant_format(dir.join(name).to_str().unwrap());
+        for name in ["a.vcf.gz", "a.VCF.GZ", "a.vcf.bgzf", "a.gzip", "a.bcf.gz"] {
+            assert_eq!(format(name), Some(VariantFormat::BlockCompressed), "{name}");
+        }
+        assert_eq!(format("a.bcf"), Some(VariantFormat::Bcf));
+        assert_eq!(format("a.vcf"), Some(VariantFormat::Vcf));
+        for name in ["a.txt", "a.VCF", "a.BCF"] {
+            assert_eq!(format(name), None, "{name}");
+        }
+        for (link, target, expected) in [
+            ("one", "there.vcf.gz", VariantFormat::BlockCompressed),
+            ("two", "there.bcf", VariantFormat::Bcf),
+            ("three.vcf", "there.bcf", VariantFormat::Vcf),
+            ("four", "/dev/null", VariantFormat::Stream),
+        ] {
+            symlink(target, dir.join(link)).unwrap();
+            if !target.starts_with('/') {
+                std::fs::write(dir.join(target), "").unwrap();
+            }
+            assert_eq!(format(link), Some(expected), "{link}");
+        }
+        symlink("not there.vcf.gz", dir.join("five")).unwrap();
+        assert_eq!(format("five"), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
