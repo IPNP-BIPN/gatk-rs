@@ -93,6 +93,32 @@ pub fn subset_alleles(
     Ok(out)
 }
 
+/// `subsetSACAlleles`: two strand counts for each allele kept, in the original list's order.
+pub fn subset_sac(
+    sac: &str,
+    original_allele_count: usize,
+    kept: &[usize],
+) -> Result<Vec<i32>, GenotypeIndexError> {
+    // `String.split` drops the empty values that end the text.
+    let counts = (sac.trim_end_matches(',').split(',').map(|count| {
+        let refused = |_| GenotypeIndexError::NotAnInteger(count.to_string());
+        count.parse().map_err(refused)
+    }))
+    .collect::<Result<Vec<i32>, _>>()?;
+    if kept.len() == original_allele_count {
+        return Ok(counts);
+    }
+    let length = counts.len();
+    (0..original_allele_count)
+        .filter(|allele| kept.contains(allele))
+        .flat_map(|allele| [2 * allele, 2 * allele + 1])
+        .map(|index| {
+            let past = GenotypeIndexError::PastTheCounts { index, length };
+            counts.get(index).copied().ok_or(past)
+        })
+        .collect()
+}
+
 fn subset_one(
     genotype: &Genotype,
     default_ploidy: usize,
@@ -177,23 +203,8 @@ fn subset_one(
     // `subsetSACAlleles`, read off the ORIGINAL genotype, so even the no-data branch that
     // cleared the attributes gets it back: two strands per allele, in the record's allele order.
     if let Some((_, sac)) = genotype.attributes.iter().find(|(key, _)| key == "SAC") {
-        let value = if kept.len() == original_allele_count {
-            sac.clone()
-        } else {
-            // shortcut: a SAC that is not two integers per allele is left as written where GATK
-            // throws; upgrade if a replay meets one.
-            let old: Vec<i32> = sac.split(',').filter_map(|v| v.parse().ok()).collect();
-            if old.len() < 2 * original_allele_count {
-                sac.clone()
-            } else {
-                (0..original_allele_count)
-                    .filter(|allele| kept.contains(allele))
-                    .flat_map(|allele| [old[2 * allele], old[2 * allele + 1]])
-                    .map(|count| count.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            }
-        };
+        let counts = subset_sac(sac, original_allele_count, kept)?;
+        let value = (counts.iter().map(i32::to_string).collect::<Vec<_>>()).join(",");
         match result.attributes.iter_mut().find(|(key, _)| key == "SAC") {
             Some((_, slot)) => *slot = value,
             None => result.attributes.push(("SAC".to_string(), value)),

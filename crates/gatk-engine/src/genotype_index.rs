@@ -94,7 +94,9 @@
 //!   Java's `IntStream.range(..).map(..).sum()`;
 //! - a function's last expression is its return value; `return` is only written for early exits.
 
-/// What the combinatorics refuses, as the reference's `IllegalArgumentException`s.
+/// What the combinatorics refuses, as the reference's `IllegalArgumentException`s, and what
+/// `AlleleSubsettingUtils.subsetSACAlleles` meets in a genotype's strand counts, which it does not
+/// check: the exceptions of the Java it is written with, which stop the run as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenotypeIndexError {
     /// `Utils.validateArg((alleleCountArray.length & 1) == 0, ...)`. Of the reference's checks in
@@ -103,6 +105,15 @@ pub enum GenotypeIndexError {
     OddLengthCounts,
     /// A binomial too large for the reference's `int`, which it refuses rather than wraps.
     TooManyGenotypes { ploidy: usize, alleles: usize },
+    /// `Integer.parseInt` over one strand count of a genotype's `SAC`. The attribute is a `String`
+    /// when the genotype was read from a file, and `getSACs` splits it at its commas; a missing value
+    /// among the counts (`3,.,0,1`) is no integer.
+    NotAnInteger(String),
+    /// A `SAC` that holds fewer than two counts for each allele. `makeNewSACs` reads the forward
+    /// count of the original allele `i` at `2 * i` and the reverse one at `2 * i + 1`, without looking
+    /// at the array's length, and only for the alleles that are kept: too short an array is refused
+    /// when an allele past its end is kept, and passes otherwise.
+    PastTheCounts { index: usize, length: usize },
 }
 
 impl GenotypeIndexError {
@@ -118,12 +129,23 @@ impl GenotypeIndexError {
             GenotypeIndexError::TooManyGenotypes { ploidy, alleles } => format!(
                 "the number of genotypes is too large for ploidy {ploidy} and {alleles} alleles"
             ),
+            GenotypeIndexError::NotAnInteger(text) => format!("For input string: \"{text}\""),
+            GenotypeIndexError::PastTheCounts { index, length } => {
+                format!("Index {index} out of bounds for length {length}")
+            }
         }
     }
 
-    /// Both refusals are `Utils.validateArg`, which throws `IllegalArgumentException`.
+    /// The refusals of the index are `Utils.validateArg`, which throws `IllegalArgumentException`;
+    /// those of the strand counts are thrown by the Java library itself.
     pub fn java_class(&self) -> &'static str {
-        "java.lang.IllegalArgumentException"
+        match self {
+            GenotypeIndexError::OddLengthCounts | GenotypeIndexError::TooManyGenotypes { .. } => {
+                "java.lang.IllegalArgumentException"
+            }
+            GenotypeIndexError::NotAnInteger(_) => "java.lang.NumberFormatException",
+            GenotypeIndexError::PastTheCounts { .. } => "java.lang.ArrayIndexOutOfBoundsException",
+        }
     }
 }
 

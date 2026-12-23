@@ -106,28 +106,63 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
         ("ploidy-one", &["--sample-ploidy", "1"]),
     ];
     for (case, extra) in runs {
-        let output = dir.join(format!("out-{case}.vcf"));
-        let mut args: Vec<String> = [
-            "GenotypeGVCFs",
-            "-V",
-            &input.to_string_lossy(),
-            "-O",
-            &output.to_string_lossy(),
-            "-R",
-            &reference,
-        ]
-        .iter()
+        let outcome = genotype(&dir, &input, &reference, case, extra);
+        assert_eq!(outcome, Ok(section(&text, "out", case)), "{case}");
+    }
+
+    // `-A` with no reads, over a trio.
+    let trio = dir.join("trio.g.vcf");
+    std::fs::write(&trio, section(&text, "vcf", "trio")).expect("the trio");
+    std::fs::write(dir.join("trio.ped"), section(&text, "ped", "trio")).expect("the pedigree");
+    let index = ["IndexFeatureFile", "-I", &trio.to_string_lossy()].map(String::from);
+    assert_eq!(gatk_cli::run(&index).status, 0, "the trio's index");
+    let mut annotated = 0;
+    for line in text.lines() {
+        let Some((case, extra)) = line
+            .strip_prefix("args\t")
+            .and_then(|run| run.split_once('='))
+        else {
+            continue;
+        };
+        let extra = extra.replace("<dir>", &dir.to_string_lossy());
+        let extra: Vec<&str> = extra.split(' ').collect();
+        let outcome = genotype(&dir, &trio, &reference, case, &extra);
+        let refused = (text.lines()).find_map(|l| l.strip_prefix(&format!("error\t{case}\t")));
+        match (outcome, refused) {
+            (Err(said), Some(refused)) => {
+                let (class, message) = refused.split_once(':').expect("a class and a message");
+                let expected = format!("{class}: {message}");
+                assert!(said.contains(&expected), "{case}: {said}, not {expected}");
+            }
+            (outcome, _) => assert_eq!(outcome, Ok(section(&text, "out", case)), "{case}"),
+        }
+        annotated += 1;
+    }
+    assert_eq!(annotated, 9);
+}
+
+/// One run's records and column line, or what it said when it failed.
+fn genotype(
+    dir: &std::path::Path,
+    input: &std::path::Path,
+    reference: &str,
+    case: &str,
+    extra: &[&str],
+) -> Result<String, String> {
+    let output = dir.join(format!("out-{case}.vcf"));
+    let (input, out) = (input.to_string_lossy(), output.to_string_lossy());
+    let args = ["GenotypeGVCFs", "-V", &input, "-O", &out, "-R", reference];
+    let args: Vec<String> = (args.iter().chain(extra))
         .map(|arg| arg.to_string())
         .collect();
-        args.extend(extra.iter().map(|arg| arg.to_string()));
-        let outcome = gatk_cli::run(&args);
-        assert_eq!(outcome.status, 0, "{case}: {}", outcome.stderr);
-        let written = std::fs::read_to_string(&output).expect("the output");
-        let body: String = written
-            .lines()
-            .filter(|line| !line.starts_with("##") && !line.is_empty())
-            .map(|line| format!("{line}\n"))
-            .collect();
-        assert_eq!(body, section(&text, "out", case), "{case}");
+    let outcome = gatk_cli::run(&args);
+    if outcome.status != 0 {
+        return Err(outcome.stderr);
     }
+    let written = std::fs::read_to_string(&output).expect("the output");
+    Ok(written
+        .lines()
+        .filter(|line| !line.starts_with("##") && !line.is_empty())
+        .map(|line| format!("{line}\n"))
+        .collect())
 }

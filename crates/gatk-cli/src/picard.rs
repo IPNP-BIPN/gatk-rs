@@ -15,6 +15,7 @@
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
+use gatk_tools::output_file::{variant_format, VariantFormat};
 
 use crate::runners::{flag, scalar};
 
@@ -500,6 +501,25 @@ pub(crate) struct VcfStream<'a> {
     encoder: htsjdk_vcf::encoder::VcfEncoder<'a>,
 }
 
+/// What `VariantContextWriterBuilder.build()` writes to `output`, or its refusal of one whose
+/// format nothing says.
+pub(crate) fn output_type(output: &str) -> Result<VariantFormat, Thrown> {
+    variant_format(output).ok_or_else(|| {
+        thrown(
+            "java.lang.IllegalArgumentException",
+            "Output format type is not set, or could not be inferred from the output path. If a \
+             path was used, does it have a valid VCF extension (.vcf, .vcf.gz, .vcf.bgz, .bcf)?"
+                .to_string(),
+        )
+    })
+}
+
+/// Whether `build()` wants a dictionary for the index: a tabix one does without, and it does not
+/// look for a pipe's.
+fn index_needs_dictionary(format: VariantFormat) -> bool {
+    matches!(format, VariantFormat::Vcf | VariantFormat::Bcf)
+}
+
 /// The writer of a [`VcfStream`], after the header's text.
 pub(crate) fn line_writer(
     parser: &Parser,
@@ -508,13 +528,12 @@ pub(crate) fn line_writer(
     index: bool,
     dictionary: Option<Vec<(String, i32)>>,
 ) -> Option<crate::runners::VariantStreamWriter> {
-    vcf_format_converter::output_type(output).ok()?;
-    let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+    let format = output_type(output).ok()?;
     let has_dictionary = header
         .lines()
         .take_while(|line| line.starts_with("##"))
         .any(|line| line.starts_with("##contig="));
-    if index && !block_compressed && !has_dictionary {
+    if index && index_needs_dictionary(format) && !has_dictionary {
         return None;
     }
     // shortcut: a caller answers a refused index by writing the whole text again, which a pipe
@@ -605,21 +624,18 @@ pub(crate) fn write_vcf_with_dictionary(
     index: bool,
     dictionary: Option<&[htsjdk_bam::header::SequenceRecord]>,
 ) -> Result<(), Thrown> {
-    vcf_format_converter::output_type(output)?;
-    let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+    let format = output_type(output)?;
     let has_dictionary = text
         .lines()
         .take_while(|line| line.starts_with("##"))
         .any(|line| line.starts_with("##contig="));
-    // `VariantContextWriterBuilder.build()`: a Tribble index needs a dictionary, a tabix one does
-    // not.
-    if index && !block_compressed && !has_dictionary {
+    if index && index_needs_dictionary(format) && !has_dictionary {
         return Err(Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "A reference dictionary is required for creating Tribble indices on the fly",
         ));
     }
-    if index && block_compressed {
+    if index && format == VariantFormat::BlockCompressed {
         let (level, _) = crate::runners::output_compression(parser);
         let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())

@@ -27,14 +27,12 @@ pub(super) type Metadata = Vec<extract::Extracted>;
 
 /// A `--resource`, opened, and the labels it gives.
 pub(super) struct OpenedResource {
-    input: VcfInput,
+    input: SideVariants,
     labels: BTreeSet<String>,
 }
 
 /// An [`OpenedResource`] as a traversal looks its records up.
 pub(super) struct Resource<'a> {
-    /// The path as given, where no index stands beside it to answer a query.
-    unindexed: Option<String>,
     labels: &'a BTreeSet<String>,
     records: FeatureLookup<'a>,
 }
@@ -116,17 +114,19 @@ fn matching_labels(
 ) -> Result<BTreeSet<String>, Thrown> {
     let mut labels = BTreeSet::new();
     for resource in resources {
-        // `FeatureContext.getValues`, which is the first this run asks of the resource.
-        if let Some(path) = &resource.unindexed {
-            return Err(Thrown::user(format!(
-                "Input {path} must support random access to enable queries by interval. If it's a \
-                 file, please index it using the bundled tool IndexFeatureFile"
-            )));
-        }
+        // `FeatureContext.getValues`.
         resource.records.reach(variant)?;
-        let matched = (resource.records.starting_at(variant).into_iter()).any(|candidate| {
-            let (has_genotypes, polymorphic) = genotype_facts(candidate);
-            extract::is_matching_variant(
+        let mut matched = false;
+        for candidate in resource.records.starting_at(variant) {
+            // Only `isPolymorphicInSamples` looks at a resource's genotypes.
+            let (has_genotypes, polymorphic) = if arguments.trust_all_polymorphic {
+                (false, false)
+            } else {
+                (candidate.genotypes.try_get())
+                    .map_err(|error| unread_genotypes(candidate, error))?;
+                genotype_facts(candidate)
+            };
+            matched = extract::is_matching_variant(
                 record,
                 &site(candidate),
                 alternate,
@@ -134,8 +134,11 @@ fn matching_labels(
                 polymorphic,
                 has_genotypes,
                 arguments.strategy,
-            )
-        });
+            );
+            if matched {
+                break;
+            }
+        }
         if matched {
             labels.extend(resource.labels.iter().cloned());
         }
@@ -331,9 +334,8 @@ pub(super) struct LabelledStart {
     pub(super) sorted_labels: Vec<String>,
 }
 
-/// The `--resource`s, feature inputs opened at startup: their records left to read when `stream`,
-/// for a callset read a record at a time.
-pub(super) fn open_resources(parser: &Parser, stream: bool) -> Result<Vec<OpenedResource>, Thrown> {
+/// The `--resource`s, feature inputs opened at startup.
+pub(super) fn open_resources(parser: &Parser, tool: &str) -> Result<Vec<OpenedResource>, Thrown> {
     let resource_values: Vec<(String, Vec<(String, String)>)> = parser
         .definitions()
         .iter()
@@ -354,11 +356,7 @@ pub(super) fn open_resources(parser: &Parser, stream: bool) -> Result<Vec<Opened
         .unwrap_or_default();
     (resource_values.into_iter())
         .map(|(path, attributes)| {
-            let input = VcfInput::open(&path, stream, |path| {
-                let (_, text) = open_feature_input(path)?;
-                let file = parsed_vcf(path, &text)?;
-                Ok((text, file))
-            })?;
+            let input = SideVariants::open(parser, tool, &path)?;
             let labels = attributes.into_iter().filter(|(_, value)| value == "true");
             Ok(OpenedResource {
                 input,
@@ -371,29 +369,19 @@ pub(super) fn open_resources(parser: &Parser, stream: bool) -> Result<Vec<Opened
 /// The resources as the traversal of the callset under `driving` looks them up.
 pub(super) fn looked_up<'a>(
     resources: &'a mut [OpenedResource],
-    driving: &'a htsjdk_vcf::VcfHeader,
     arguments: &extract::Arguments,
-) -> Result<Vec<Resource<'a>>, Thrown> {
-    // Only `isPolymorphicInSamples` looks at a resource's genotypes.
+) -> Vec<Resource<'a>> {
     let calls = if arguments.trust_all_polymorphic {
         Calls::Skipped
     } else {
-        Calls::Read
+        Calls::Copied
     };
     (resources.iter_mut())
-        .map(|OpenedResource { input, labels }| {
-            Ok(Resource {
-                unindexed: (!has_feature_index(&input.path)).then(|| input.path.clone()),
-                labels,
-                records: FeatureLookup::new(input, driving, calls)?,
-            })
+        .map(|OpenedResource { input, labels }| Resource {
+            labels,
+            records: input.lookup(calls),
         })
         .collect()
-}
-
-/// [`FeatureLookup::finish`] of each resource, once the traversal is over.
-pub(super) fn looked_through(resources: Vec<Resource>) -> Result<(), Thrown> {
-    (resources.into_iter()).try_for_each(|resource| resource.records.finish())
 }
 
 /// `LabeledVariantAnnotationsWalker.onTraversalStart`, up to the VCF's header.
@@ -521,11 +509,11 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     let file = parsed_vcf(&input, &text)?;
-    let mut opened = open_resources(parser, false)?;
+    let mut opened = open_resources(parser, "ExtractVariantAnnotations")?;
     let start = labelled_walker_start(parser, &prefix, &file.header.lines, &opened)?;
     let header = labels_header(parser, &start, vcf_dictionary(&text))?;
     let vcf_path = start.vcf_path.clone();
-    let mut resources = looked_up(&mut opened, &file.header, &start.arguments)?;
+    let mut resources = looked_up(&mut opened, &start.arguments);
     let mut extraction = Extraction::new(parser, start);
     let mut written = Vec::new();
     for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
@@ -541,17 +529,16 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
 fn extract_streamed(parser: &Parser) -> Option<Outcome> {
     let prefix = argument(parser, "output")?;
     let input = StreamedVariants::open(parser, "ExtractVariantAnnotations", Calls::Skipped)?;
-    let mut opened = open_resources(parser, true).ok()?;
+    let mut opened = open_resources(parser, "ExtractVariantAnnotations").ok()?;
     let file = &input.file;
     let start = labelled_walker_start(parser, &prefix, &file.header.lines, &opened).ok()?;
     let header = labels_header(parser, &start, vcf_dictionary(&input.walker.text)).ok()?;
     let vcf_path = start.vcf_path.clone();
-    let mut resources = looked_up(&mut opened, &file.header, &start.arguments).ok()?;
+    let mut resources = looked_up(&mut opened, &start.arguments);
     let mut extraction = Extraction::new(parser, start);
     let writer = write_streamed(parser, &input, &vcf_path, false, header, |record| {
         extraction.of(&record, &mut resources).ok()
     })?;
-    looked_through(resources).ok()?;
     let written = put_in_place(parser, writer)?;
     Some(extraction.finish(&prefix, || written))
 }

@@ -11,17 +11,22 @@ mod stream;
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+use gatk_tools::output_file::{variant_format, VariantFormat};
 use gatk_tools::split_vcfs::{split_stream, RecordType, Split, SplitError};
 use htsjdk_vcf::reader::read_vcf;
 
-use super::vcf_format_converter::output_type;
 use super::{
-    assert_readable, record_features, thrown, vcf_text, virtual_offsets, write_vcf, TabixChecks,
+    assert_readable, output_type, record_features, thrown, vcf_text, virtual_offsets, write_vcf,
+    TabixChecks,
 };
 use crate::runners::{argument, dictionary_from_any, flag, output_compression, write_variant_file};
 
-fn block(path: &str) -> bool {
-    path.ends_with(".vcf.gz") || path.ends_with(".vcf.bgz")
+fn block(output: &str) -> bool {
+    variant_format(output) == Some(VariantFormat::BlockCompressed)
+}
+
+fn bcf(output: &str) -> bool {
+    variant_format(output) == Some(VariantFormat::Bcf)
 }
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -30,9 +35,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let indel_output = argument(parser, "INDEL_OUTPUT").unwrap_or_default();
     assert_readable(&input)?;
     // The streaming path writes text only; a BCF on either side takes the exact path.
-    let any_bcf = [&input, &snp_output, &indel_output]
-        .iter()
-        .any(|path| crate::bcf::is_bcf(path));
+    let any_bcf = crate::bcf::is_bcf(&input) || bcf(&snp_output) || bcf(&indel_output);
     if !any_bcf && stream::split(parser, &input, &snp_output, &indel_output) {
         return Ok(0);
     }
@@ -75,7 +78,7 @@ fn exact(
     // `writeHeader` on both writers comes before the first record is read, and a BCF one refuses
     // a header with no contig line there.
     for output in [&snp_output, &indel_output] {
-        if crate::bcf::is_bcf(output) {
+        if bcf(output) {
             let header = read_vcf(&written.snps)
                 .map_err(|failure| thrown(failure.error.class(), failure.error.message()))?
                 .header;
@@ -169,7 +172,7 @@ type Positions = (Box<dyn Fn(usize) -> i64>, i64);
 /// BGZF virtual offset, which at close is the start of the empty block that ends it, because the
 /// index is finalised before that block counts.
 fn file_positions(parser: &Parser, text: &str, output: &str) -> Result<Positions, Thrown> {
-    if crate::bcf::is_bcf(output) {
+    if bcf(output) {
         let (starts, end) = crate::bcf::positions(text)?;
         let at: std::collections::HashMap<usize, i64> = record_features(text)
             .map(|(offset, ..)| offset)
