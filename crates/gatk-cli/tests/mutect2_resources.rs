@@ -30,8 +30,8 @@ fn section(text: &str, kind: &str, name: &str) -> String {
     )
 }
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-mutect2-resources");
+fn scratch(case: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-mutect2-resources-{case}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -81,10 +81,46 @@ fn index(path: &str) {
     assert_eq!(outcome.status, 0, "{}", outcome.stderr);
 }
 
+/// The loci before 100 read the resource as far as 1001 and one record past that, so the one after
+/// is not refused.
+#[test]
+fn a_record_past_every_query_is_not_refused() {
+    let text = golden();
+    let dir = scratch("past");
+    let reference = write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]);
+    let bam = write_bam(&dir, &section(&text, "sam", "input"), "input");
+    let path = dir.join("germline.vcf").to_string_lossy().to_string();
+    let good = section(&text, "vcf", "germline").replace("TT\tAT\t.\t", "TT\tAT\t51\t");
+    std::fs::write(&path, &good).expect("a resource");
+    index(&path);
+    std::fs::write(&path, good.replace("\t51\t", "\t5x\t")).expect("a resource");
+    let output = dir.join("out.vcf").to_string_lossy().to_string();
+    let run = |interval: &str| {
+        let args = ["Mutect2", "-I", &bam, "-R", &reference, "-O", &output];
+        let more = ["--germline-resource", &path, "-L", interval];
+        gatk_cli::run(
+            &[&args[..], &more]
+                .concat()
+                .iter()
+                .map(|arg| arg.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let outcome = run("chr1:1-100");
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+    let outcome = run("chr1:1100-1250");
+    assert_eq!(outcome.status, 3, "{}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("For input string"),
+        "{}",
+        outcome.stderr
+    );
+}
+
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
-    let dir = scratch();
+    let dir = scratch("golden");
     let contigs = vec![("chr1", section(&text, "fasta", "chr1"))];
     let reference = write_reference(&dir, &contigs);
     let one = write_bam(&dir, &section(&text, "sam", "input"), "input");

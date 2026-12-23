@@ -1077,9 +1077,13 @@ pub enum Resource {
     /// The records near the last locus each asker asked about, from a file each reads as its loci
     /// advance.
     Near(Box<[std::cell::RefCell<Near>; 2]>),
-    /// A file without an index, and what the first query of it throws.
-    Unindexed(String),
+    /// The records of another file, each asker's own queries of it.
+    Queried([std::cell::RefCell<Box<Query>>; 2]),
 }
+
+/// `FeatureContext.getValues`: the records over a locus or a span, or the class and the message of
+/// what the query throws.
+pub type Query = dyn FnMut(&str, i32, i32) -> Result<Vec<VariantContext>, (&'static str, String)>;
 
 /// Who asks a [`Resource`]: `isActive` runs ahead of genotyping.
 #[derive(Clone, Copy)]
@@ -1226,8 +1230,9 @@ impl Resource {
     ) -> Result<Vec<VariantContext>, Mutect2Error> {
         match self {
             Resource::Held(held) => Ok(held.overlapping(contig, start, end)),
-            Resource::Unindexed(message) => {
-                Err(failure(crate::main_entry::USER_EXCEPTION, message.clone()))
+            Resource::Queried(queries) => {
+                (queries[asker as usize].borrow_mut())(contig, start, end)
+                    .map_err(|(class, message)| failure(class, message))
             }
             Resource::Near(near) => near[asker as usize]
                 .borrow_mut()
