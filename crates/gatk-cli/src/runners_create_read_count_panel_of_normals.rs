@@ -14,8 +14,8 @@ pub(crate) fn read_gc_content(
 ) -> Result<Vec<f64>, Thrown> {
     use gatk_tools::create_read_count_panel_of_normals as pon;
     can_read_file(path)?;
-    let text =
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+    let text = gatk_tools::text_input::read_text(path)
+        .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
     let mut rows = text
         .lines()
         .filter(|line| !line.starts_with('@') && !line.trim().is_empty());

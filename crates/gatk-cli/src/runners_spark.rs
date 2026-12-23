@@ -2235,7 +2235,7 @@ pub fn structural_variation_discovery_pipeline_spark(parser: &Parser) -> Outcome
 fn cross_contigs_to_ignore(parser: &Parser, header: &SamHeader) -> Result<Vec<i32>, Thrown> {
     let mut ignored_contigs = Vec::new();
     if let Some(path) = argument(parser, "cross-contigs-to-ignore") {
-        let text = std::fs::read_to_string(&path).map_err(|error| {
+        let text = gatk_tools::text_input::open_file(&path).map_err(|error| {
             Thrown::user(format!(
                 "Couldn't read file {path}. Error was: {path} ({})",
                 java_io_reason(&error)
@@ -5218,7 +5218,7 @@ pub fn extract_original_alignment_records_by_name_spark(parser: &Parser) -> Outc
         )
     })?;
     // `parseReadNames`: `^@`, then `/1$`, then `/2$`, each off the line once.
-    let text = std::fs::read_to_string(&names_file).map_err(|_| {
+    let text = gatk_tools::text_input::open_file(&names_file).map_err(|_| {
         Thrown::user(format!(
             "Couldn't read file {names_file}. Error was: {names_file} (No such file or directory)"
         ))

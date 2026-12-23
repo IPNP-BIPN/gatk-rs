@@ -2291,7 +2291,7 @@ pub(crate) fn dragstr_params(
     };
     // `CouldNotReadInputFile(message, e)` around the `NoSuchFileException`, whose message is the
     // path as given.
-    let text = std::fs::read_to_string(&path).map_err(|_| {
+    let text = gatk_tools::text_input::open_file(&path).map_err(|_| {
         Thrown::user(format!(
             "Couldn't read file. Error was: {path} with exception: {path}"
         ))

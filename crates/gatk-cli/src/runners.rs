@@ -4961,7 +4961,7 @@ fn annotate_vcf_with_expected_allele_fraction_run(parser: &Parser, stream: bool)
     // naming the column -- status three, not a user error. Measured on the row that hands this
     // tool `GetPileupSummaries`' table, where the port read two of its columns as a sample and a
     // fraction and refused for a reason of its own.
-    let table_text = std::fs::read_to_string(&fractions_path)
+    let table_text = gatk_tools::text_input::read_text(&fractions_path)
         .map_err(|error| Thrown::user(format!("{fractions_path}: {error}")))?;
     let mut rows = table_text
         .lines()
@@ -5512,7 +5512,7 @@ pub fn call_copy_ratio_segments(parser: &Parser) -> Outcome {
     let outlier = bound("outlier-neutral-segment-copy-ratio-z-score-threshold", 2.0);
     let calling_threshold = bound("calling-copy-ratio-z-score-threshold", 2.0);
 
-    let text = std::fs::read_to_string(&input)
+    let text = gatk_tools::text_input::read_text(&input)
         .map_err(|error| Thrown::user(format!("{input}: {error}")))?;
     // The file is a SAM header, a column line and the rows. Only the header's sample name and
     // dictionary travel into the output, rebuilt as `metadata.toHeader()`.
@@ -6458,7 +6458,7 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
         let text = if counts {
             gatk_tools::collect_read_counts::read_text(path)?
         } else {
-            std::fs::read_to_string(path)
+            gatk_tools::text_input::read_text(path)
                 .map_err(|error| Thrown::user(format!("{path}: {error}")))?
         };
         // A table with no line past its `@` header has no column line. The annotated intervals
@@ -12451,7 +12451,7 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
     // `new File(statsTable == null ? drivingVariantFile + ".stats" : statsTable)`, looked for
     // after the header is written.
     let stats_path = argument(parser, "stats").unwrap_or_else(|| format!("{input}.stats"));
-    let Ok(stats) = std::fs::read_to_string(&stats_path) else {
+    let Ok(stats) = gatk_tools::text_input::read_text(&stats_path) else {
         write_records(Vec::new())?;
         let missing = fmc::MissingStatsTable { path: stats_path };
         return Err(Thrown {
@@ -12827,7 +12827,8 @@ fn fmc_models(parser: &Parser, germline_dropped: bool) -> Result<FmcModels, Thro
     use gatk_engine::contamination_tables as tables;
     use gatk_engine::tsv_table::java_double_to_string;
     let read = |path: &str| -> Result<String, Thrown> {
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))
+        gatk_tools::text_input::read_text(path)
+            .map_err(|error| Thrown::user(format!("{path}: {error}")))
     };
     let table_error = |error: tables::ContaminationTableError| Thrown {
         failure: Failure::User,
@@ -12907,7 +12908,7 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
     } else if spec.eq_ignore_ascii_case("DEFAULT") {
         str_table::DecimationTable::default_table()
     } else {
-        let text = std::fs::read_to_string(&spec)
+        let text = gatk_tools::text_input::read_text(&spec)
             .map_err(|_| Thrown::user(format!("Couldn't read file {spec}. Error was: {spec}")))?;
         str_table::DecimationTable::parse(&text, &spec).map_err(|error| match error {
             str_table::DecimationError::BadInput(message) => bad_input(message),
@@ -16357,12 +16358,13 @@ pub fn ground_truth_scorer(parser: &Parser) -> Outcome {
     }
     let prior = match argument(parser, "genome-prior") {
         Some(path) => {
-            let text = std::fs::read_to_string(&path).map_err(|_| {
+            let bytes = std::fs::read(&path).map_err(|_| {
                 Thrown::non_user(
                     "org.broadinstitute.hellbender.exceptions.GATKException",
                     format!("failed to open genome-prior file: {path}"),
                 )
             })?;
+            let text = String::from_utf8_lossy(&bytes);
             Some(gts::GenomePrior::parse(&text).map_err(|error| {
                 if error.class.is_empty() {
                     Thrown::non_user(
@@ -18503,8 +18505,8 @@ fn read_pileup_table(
     ),
     Thrown,
 > {
-    let text =
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+    let text = gatk_tools::text_input::read_text(path)
+        .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
     // A `BadInput` says so in front of its message, as `UserException.BadInput` does.
     gatk_engine::pileup_summary::read_from_file(&text, path).map_err(|error| {
         match error.java_class() {
@@ -25819,7 +25821,7 @@ fn catalog_text(path: &str) -> Result<String, Thrown> {
     gunzip(&bytes).map_err(|_| Thrown::user("Error reading from catalog file".to_string()))
 }
 
-/// A `--bqsr-recal-file`, which `BucketUtils.openFile` inflates by its name, not by its bytes.
+/// A recalibration table, which `BucketUtils.openFile` inflates by its name, not by its bytes.
 pub(crate) fn read_recalibration_table(path: &str) -> Result<String, Thrown> {
     let refused = |reason: &str| {
         Thrown::user(format!(
@@ -27109,7 +27111,7 @@ pub fn merge_mutect_stats(parser: &Parser) -> Outcome {
     }
     let mut shards = Vec::new();
     for path in &paths {
-        let text = std::fs::read_to_string(path).map_err(|_| table_unreadable(path))?;
+        let text = gatk_tools::text_input::read_text(path).map_err(|_| table_unreadable(path))?;
         // `MutectStats.readFromFile` is a `TableReader`, which refuses a file with no column line.
         if let Err(error) = gatk_engine::tsv_table::Table::parse(&text, path) {
             if matches!(error, gatk_engine::tsv_table::TableError::NoHeader { .. }) {
@@ -27179,7 +27181,7 @@ pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
     let mut shards = Vec::new();
     for path in &inputs {
         shards.push((
-            std::fs::read_to_string(path).map_err(|_| table_unreadable(path))?,
+            gatk_tools::text_input::read_text(path).map_err(|_| table_unreadable(path))?,
             path.clone(),
         ));
     }
@@ -27216,7 +27218,7 @@ pub fn gather_normal_artifact_data(parser: &Parser) -> Outcome {
     let inputs = arguments(parser, "input");
     let mut shards = Vec::new();
     for path in &inputs {
-        match std::fs::read_to_string(path) {
+        match gatk_tools::text_input::read_text(path) {
             Ok(text) => shards.push(text),
             Err(_) => {
                 let texts: Vec<&str> = shards.iter().map(String::as_str).collect();
@@ -27515,7 +27517,7 @@ pub fn gather_tranches(parser: &Parser) -> Outcome {
     write_file(&output, b"")?;
     let mut all = Vec::new();
     for input in &inputs {
-        let text = std::fs::read_to_string(input)
+        let text = gatk_tools::text_input::read_text(input)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{input}: {error}")))?;
         let shard = tranches::read_vqslod_tranches(&text).map_err(|mut error| {
             // The reader was given text, so a malformed-file refusal is named here, by the path
@@ -29177,7 +29179,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                     "Cannot invoke \"org.broadinstitute.hellbender.engine.GATKPath.toPath()\" because \"f\" is null",
                 ));
             };
-            let text = std::fs::read_to_string(&path).map_err(|_| {
+            let text = gatk_tools::text_input::read_text(&path).map_err(|_| {
                 Thrown::user(format!(
                     "Couldn't read file {path}. Error was: Can't read tranches file with exception: {path}"
                 ))
@@ -30948,7 +30950,7 @@ fn grouped_sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
 fn read_clustering_config(
     path: &str,
 ) -> Result<Vec<gatk_tools::grouped_sv_cluster::StratumParameters>, Thrown> {
-    let text = std::fs::read_to_string(path).map_err(|_| {
+    let text = gatk_tools::text_input::read_text(path).map_err(|_| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "IO error while reading config table",
@@ -31641,7 +31643,7 @@ type PloidyTable = Vec<(String, Vec<(String, i32)>)>;
 
 /// `PloidyTable`: the first column names the sample, every other one a contig.
 fn read_ploidy_table(path: &str) -> Result<PloidyTable, Thrown> {
-    let text = std::fs::read_to_string(path).map_err(|_| {
+    let text = gatk_tools::text_input::read_text(path).map_err(|_| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "IO error while reading ploidy table",
@@ -31905,7 +31907,7 @@ fn load_stratification_engine(
             .map_err(|error| bad_input(error.message()));
     };
 
-    let table_text = std::fs::read_to_string(config)
+    let table_text = gatk_tools::text_input::read_text(config)
         .map_err(|_| gatk("IO error while reading config table".to_string()))?;
     let table =
         gatk_engine::tsv_table::Table::parse(&table_text, config).map_err(|error| Thrown {
@@ -33164,8 +33166,7 @@ pub fn analyze_covariates(parser: &Parser) -> Outcome {
         Vec::new();
     for (role, value) in [("BQSR", &bqsr), ("Before", &before), ("After", &after)] {
         let Some(path) = value else { continue };
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+        let text = read_recalibration_table(path)?;
         let report = gatk_engine::recalibration_report::RecalibrationReport::parse(&text)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
         parsed_reports.push((role, report));

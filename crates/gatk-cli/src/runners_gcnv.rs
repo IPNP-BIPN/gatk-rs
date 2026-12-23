@@ -534,7 +534,8 @@ fn annotated_subset(
 ) -> Result<String, Thrown> {
     tables::can_read_file(path)?;
     let spans = tables::read_interval_spans(path)?.1;
-    let text = std::fs::read_to_string(path).map_err(|error| Thrown::user(error.to_string()))?;
+    let text =
+        gatk_tools::text_input::read_text(path).map_err(|error| Thrown::user(error.to_string()))?;
     let mut lines = text.lines().filter(|line| !line.starts_with('@'));
     let columns: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
     // `CopyNumberAnnotations.ANNOTATIONS`, in that order, each read as a double.
