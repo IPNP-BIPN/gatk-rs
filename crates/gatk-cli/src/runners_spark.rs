@@ -4360,8 +4360,8 @@ pub fn sort_sam_spark(parser: &Parser) -> Outcome {
     let records = records.map(|read| {
         let read = read?;
         let record: &BamRecord = read.borrow();
-        match too_long_to_shuffle(&record.read_name) {
-            Some(refusal) => Err(Thrown::non_user("org.apache.spark.SparkException", refusal)),
+        match not_shuffled(record) {
+            Some(refusal) => Err(evidence_task_failure(&refusal)),
             None => Ok(read),
         }
     });
@@ -5668,7 +5668,8 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     })?;
     let second_source = spark_reads_header(parser, &input2)?;
     let second_header = second_source.header().clone();
-    let second_source = spark_traversal_source(parser, &input2, second_source, false)?;
+    let mut second_source = spark_traversal_source(parser, &input2, second_source, false)?;
+    second_source.set_traverse_unmapped(source.traverses_unmapped());
 
     let filter = read_filter(parser, &filters, &header)?;
     let keep_all: Filter = Box::new(|_| true);
@@ -6530,10 +6531,18 @@ type Reads<'a, T = BamRecord> = Box<dyn Iterator<Item = Result<T, Thrown>> + 'a>
 type Glance<'r, 'a> = &'r dyn Fn(usize, Fields) -> Result<Glances<'a, Thrown>, Thrown>;
 type Traverse<'r, 'a> = &'r dyn Fn(usize) -> Result<Reads<'a>, Thrown>;
 
-/// `SAMRecordSparkCodec.encode`, which every read that is shuffled goes through: what it says of a
-/// name longer than a BAM record's.
-fn too_long_to_shuffle(name: &str) -> Option<String> {
-    let length = name.len() + 1;
+/// `SAMRecordSparkCodec.encode`, which every read that is shuffled goes through: what it says of
+/// qualities that are not one a base, and of a name longer than a BAM record's.
+fn not_shuffled(read: &BamRecord) -> Option<String> {
+    let (bases, quals) = (read.read_bases.len(), read.base_qualities.len());
+    if quals != 0 && quals != bases {
+        return Some(format!(
+            "java.lang.RuntimeException: Mismatch between read length and quals length writing \
+             read {}; read length: {bases}; quals length: {quals}",
+            read.read_name
+        ));
+    }
+    let length = read.read_name.len() + 1;
     (length > 255).then(|| {
         format!(
             "java.lang.IllegalArgumentException: Value ({length}) to large to be written as ubyte."
@@ -6559,7 +6568,7 @@ fn mark_verdicts<'a>(
     let mut summaries = md::Summaries::new(grouped, tmp_dir(parser));
     let mut hit_indices = false;
     let (mut place, mut in_place, mut count) = (0, true, 0);
-    let mut too_long = None;
+    let mut unshuffled = None;
     let fields = Fields {
         bases: settings.as_ref().is_ok_and(md::MarkArguments::reads_bases),
         tags: match &settings {
@@ -6572,7 +6581,7 @@ fn mark_verdicts<'a>(
         for record in glance(at, fields)? {
             let record = record?;
             hit_indices |= md::hit_index(&record).is_some();
-            too_long = too_long.or_else(|| too_long_to_shuffle(&record.read_name));
+            unshuffled = unshuffled.or_else(|| not_shuffled(&record));
             let before = std::mem::replace(
                 &mut place,
                 file_order(record.reference_index, record.alignment_start),
@@ -6599,7 +6608,7 @@ fn mark_verdicts<'a>(
     // `constructLibraryIndex`, there too.
     library_index_refusal(libraries.len())?;
     // `querynameSortReadsIfNecessary`, the first of the tasks.
-    if let Some(message) = too_long.filter(|_| !grouped) {
+    if let Some(message) = unshuffled.filter(|_| !grouped) {
         let late = false;
         return Err(failure(md::TaskFailure { message, late }));
     }

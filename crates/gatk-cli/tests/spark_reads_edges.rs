@@ -1322,8 +1322,52 @@ fn a_name_too_long_for_a_record_is_not_shuffled() {
         let sam = format!("{HEADER}{}\t0\t{READ}\n", "n".repeat(length));
         let (status, stderr, _) = run("long", &sam, &[tool, "-I", "{in}", "-O", "{sam}"]);
         assert_eq!(status, expected, "{tool} {length}: {stderr}");
-        assert_eq!(stderr.contains(refusal), expected == 3, "{tool}: {stderr}");
+        let refused = stderr.contains(refusal) || stderr.contains(WRITING);
+        assert_eq!(refused, expected == 3, "{tool}: {stderr}");
     }
+}
+
+/// Nor is a read whose qualities are not one a base, which `PrintReadsSpark` writes as SAM text.
+#[test]
+fn a_read_short_of_a_quality_is_not_shuffled() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1").replace("??????????", "?????????");
+    let refusal = "java.lang.RuntimeException: Mismatch between read length and quals length \
+                   writing read a; read length: 10; quals length: 9";
+    for (tool, expected, words) in [
+        ("PrintReadsSpark", 0, ""),
+        ("SortSamSpark", 3, WRITING),
+        ("MarkDuplicatesSpark", 3, refusal),
+    ] {
+        let args = [
+            tool,
+            "-I",
+            "{in}",
+            "-O",
+            "{sam}",
+            "--read-validation-stringency",
+            "SILENT",
+        ];
+        let (status, stderr, _) = run("short", &sam, &args);
+        assert_eq!(status, expected, "{tool}: {stderr}");
+        assert!(stderr.contains(words), "{tool}: {stderr}");
+    }
+}
+
+/// The second BAM is traversed under the first's intervals, `unmapped` among them.
+#[test]
+fn both_bams_are_compared_over_the_unmapped_interval() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let args = [
+        "CompareDuplicatesSpark",
+        "-I",
+        "{in}",
+        "-I2",
+        "{in}",
+        "-L",
+        "unmapped",
+    ];
+    let (status, stderr, _) = run("unmapped-only", &sam, &args);
+    assert_eq!(status, 0, "{stderr}");
 }
 
 /// `-L unmapped` is the reads without a place, alone or after those of the other intervals.

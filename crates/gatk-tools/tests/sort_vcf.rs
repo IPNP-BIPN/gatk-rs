@@ -112,3 +112,24 @@ fn the_three_refusals_are_the_dictionary_twice_and_the_undeclared_contig() {
         }
     }
 }
+
+/// `isSameSequence` looks at a contig's name and length, so an input that was given the dictionary
+/// of `SEQUENCE_DICTIONARY`, assembly and all, goes with one whose contig line has no assembly.
+#[test]
+fn an_assembly_does_not_part_two_dictionaries() {
+    let input = |contig: &str, position: u32| {
+        format!(
+            "##fileformat=VCFv4.2\n##contig=<{contig}>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\t\
+             INFO\nchr1\t{position}\t.\tA\tC\t.\t.\t.\n"
+        )
+    };
+    let bare = input("ID=chr1,length=6000", 20);
+    let named = input("ID=chr1,length=6000,assembly=38", 10);
+    let sorted = sort(&[bare.clone(), named], false).expect("one dictionary");
+    let places: Vec<_> = (sorted.lines().filter(|line| line.starts_with("chr1")))
+        .map(|line| line.split('\t').nth(1).unwrap())
+        .collect();
+    assert_eq!(places, ["10", "20"]);
+    let longer = input("ID=chr1,length=6001,assembly=38", 10);
+    assert!(sort(&[bare, longer], false).is_err());
+}

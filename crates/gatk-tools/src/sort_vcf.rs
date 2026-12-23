@@ -38,6 +38,8 @@ use htsjdk_vcf::reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
 
+use crate::picard_gather_vcfs::{assert_same_dictionary, dictionary, Sequence};
+
 /// What the tool refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SortError {
@@ -85,16 +87,6 @@ impl SortError {
     }
 }
 
-/// The contig lines of a header, as the dictionary check compares them.
-fn contig_lines(header: &VcfHeader) -> Vec<String> {
-    header
-        .lines
-        .iter()
-        .filter(|line| matches!(line, HeaderLine::Contig { .. }))
-        .map(|line| line.render())
-        .collect()
-}
-
 /// `getSampleNamesInOrder()`, which is sorted.
 fn sample_names_in_order(header: &VcfHeader) -> Vec<String> {
     let mut names = header.samples.clone();
@@ -109,7 +101,7 @@ pub struct Checks {
     given_dictionary: bool,
     headers: Vec<VcfHeader>,
     samples: Option<Vec<String>>,
-    dictionary: Option<Vec<String>>,
+    dictionary: Option<Vec<Sequence>>,
 }
 
 impl Checks {
@@ -124,14 +116,14 @@ impl Checks {
 
     /// The next input's header: its dictionary and its sorted samples against the first's.
     pub fn add(&mut self, header: VcfHeader) -> Result<(), SortError> {
-        let contigs = contig_lines(&header);
+        let contigs = dictionary(&header).unwrap_or_default();
         if contigs.is_empty() && !self.given_dictionary {
             return Err(SortError::MissingDictionary);
         }
         match &self.dictionary {
             None => self.dictionary = Some(contigs),
-            Some(first) if *first != contigs => return Err(SortError::DifferentDictionaries),
-            Some(_) => {}
+            Some(first) => assert_same_dictionary(first, &contigs)
+                .map_err(|_| SortError::DifferentDictionaries)?,
         }
         let names = sample_names_in_order(&header);
         match &self.samples {
