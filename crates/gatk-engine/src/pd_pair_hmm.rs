@@ -34,7 +34,7 @@
 //! last base and the base after it: a running value and one cell per deletion hold those.
 
 use crate::haplotype::pd_bytes;
-use crate::pair_hmm::{initial_condition, initial_condition_log10, Cell, HmmRead, TABLES};
+use crate::pair_hmm::{initial_condition, initial_condition_log10, Cell, HmmRead, Kernel, TABLES};
 
 /// `HMMState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,12 +63,6 @@ fn is_base_pd_matching(read_base: u8, pd: u8) -> Result<bool, String> {
     };
     Ok(pd & flag != 0)
 }
-
-/// How many reads are scored side by side, in the target's baseline vectors.
-// shortcut: no AVX2 or AVX-512 body as `pair_hmm` has; add them the same way if the DRAGEN mode is
-// still held up by this on x86-64.
-const LANES: usize = 4;
-type Lane = [f64; LANES];
 
 /// Consecutive columns (`from..to`, zero-based) in one state. The base after a deletion, and a
 /// deletion's last base, are each a run of their own.
@@ -108,8 +102,9 @@ fn runs(haplotype_pd: &[u8], mut state: HmmState) -> (Vec<Run>, HmmState) {
 }
 
 /// The larger of the two paths at a deletion's end, value by value.
-fn larger(branch: &Cell<LANES>, walked: &Cell<LANES>) -> Cell<LANES> {
-    let max = |a: &Lane, b: &Lane| std::array::from_fn(|lane| a[lane].max(b[lane]));
+#[inline(always)]
+fn larger<const N: usize>(branch: &Cell<N>, walked: &Cell<N>) -> Cell<N> {
+    let max = |a: &[f64; N], b: &[f64; N]| std::array::from_fn(|lane| a[lane].max(b[lane]));
     Cell {
         m: max(&branch.m, &walked.m),
         x: max(&branch.x, &walked.x),
@@ -118,25 +113,19 @@ fn larger(branch: &Cell<LANES>, walked: &Cell<LANES>) -> Cell<LANES> {
 }
 
 /// One read row of a chunk. A lane whose read has ended holds zeros.
-struct Row {
-    match_to_match: Lane,
-    indel_to_match: Lane,
-    match_to_insertion: Lane,
-    insertion_to_insertion: Lane,
-    match_to_deletion: Lane,
+struct Row<const N: usize> {
+    match_to_match: [f64; N],
+    indel_to_match: [f64; N],
+    match_to_insertion: [f64; N],
+    insertion_to_insertion: [f64; N],
+    match_to_deletion: [f64; N],
 }
 
-impl Row {
+impl<const N: usize> Row<N> {
     /// One cell: its match value from the diagonal, its insertion from above and its deletion from
     /// the left.
     #[inline(always)]
-    fn cell(
-        &self,
-        prior: &Lane,
-        diagonal: &Cell<LANES>,
-        up: &Cell<LANES>,
-        left: &Cell<LANES>,
-    ) -> Cell<LANES> {
+    fn cell(&self, prior: &[f64; N], diagonal: &Cell<N>, up: &Cell<N>, left: &Cell<N>) -> Cell<N> {
         use std::array::from_fn;
         Cell {
             m: from_fn(|lane| {
@@ -165,6 +154,60 @@ pub fn pd_reads_likelihoods_given_haplotype_log10(
     haplotype_pd: &[u8],
     reads: &[HmmRead<'_>],
 ) -> Vec<Result<f64, String>> {
+    with(Kernel::best(), haplotype, haplotype_pd, reads)
+}
+
+/// The same on a kernel the host has.
+fn with(
+    kernel: Kernel,
+    haplotype: &[u8],
+    haplotype_pd: &[u8],
+    reads: &[HmmRead<'_>],
+) -> Vec<Result<f64, String>> {
+    assert!(Kernel::available().contains(&kernel), "{kernel:?}");
+    match kernel {
+        Kernel::Portable => lanes::<4>(haplotype, haplotype_pd, reads),
+        Kernel::Portable8 => lanes::<8>(haplotype, haplotype_pd, reads),
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `available` detected the feature on this host.
+        Kernel::Avx2 => unsafe { avx2(haplotype, haplotype_pd, reads) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: as above.
+        Kernel::Avx512 => unsafe { avx512(haplotype, haplotype_pd, reads) },
+        #[cfg(not(target_arch = "x86_64"))]
+        Kernel::Avx2 | Kernel::Avx512 => unreachable!("refused by the assertion"),
+    }
+}
+
+/// [`lanes`] in 256-bit registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2(
+    haplotype: &[u8],
+    haplotype_pd: &[u8],
+    reads: &[HmmRead<'_>],
+) -> Vec<Result<f64, String>> {
+    lanes::<4>(haplotype, haplotype_pd, reads)
+}
+
+/// [`lanes`] in 512-bit registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn avx512(
+    haplotype: &[u8],
+    haplotype_pd: &[u8],
+    reads: &[HmmRead<'_>],
+) -> Vec<Result<f64, String>> {
+    lanes::<8>(haplotype, haplotype_pd, reads)
+}
+
+/// The reads by length, `N` side by side.
+#[inline(always)]
+fn lanes<const N: usize>(
+    haplotype: &[u8],
+    haplotype_pd: &[u8],
+    reads: &[HmmRead<'_>],
+) -> Vec<Result<f64, String>> {
     let tables = &*TABLES;
     let (first, end_state) = runs(haplotype_pd, HmmState::Normal);
     let (later, _) = runs(haplotype_pd, end_state);
@@ -185,12 +228,12 @@ pub fn pd_reads_likelihoods_given_haplotype_log10(
     order.sort_by_key(|&r| reads[r].bases.len());
     let mut answers = vec![Ok(0.0); reads.len()];
     let mut cells = vec![Cell::ZERO; haplotype.len() + 1];
-    let mut priors: Vec<Lane> = vec![[0.0; LANES]; distinct.len()];
+    let mut priors: Vec<[f64; N]> = vec![[0.0; N]; distinct.len()];
     // The branch matrices' row above, at each deletion's last base.
     let mut ends = vec![Cell::ZERO; first.iter().filter(|run| run.del_end).count()];
-    for chunk in order.chunks(LANES) {
+    for chunk in order.chunks(N) {
         cells.fill(Cell {
-            y: [initial; LANES],
+            y: [initial; N],
             ..Cell::ZERO
         });
         ends.fill(Cell::ZERO);
@@ -210,13 +253,13 @@ pub fn pd_reads_likelihoods_given_haplotype_log10(
                 break;
             }
             let mut row = Row {
-                match_to_match: [0.0; LANES],
-                indel_to_match: [0.0; LANES],
-                match_to_insertion: [0.0; LANES],
-                insertion_to_insertion: [0.0; LANES],
-                match_to_deletion: [0.0; LANES],
+                match_to_match: [0.0; N],
+                indel_to_match: [0.0; N],
+                match_to_insertion: [0.0; N],
+                insertion_to_insertion: [0.0; N],
+                match_to_deletion: [0.0; N],
             };
-            priors.fill([0.0; LANES]);
+            priors.fill([0.0; N]);
             for (lane, &r) in chunk.iter().enumerate() {
                 let read = &reads[r];
                 if i >= read.bases.len() {
@@ -510,15 +553,15 @@ mod tests {
                     gap_continuation: gap,
                 })
                 .collect();
-            let answers = pd_reads_likelihoods_given_haplotype_log10(&haplotype, &pd, &lanes);
-            for ([bases, q, i, d, g], answer) in reads.iter().zip(answers) {
-                let expected = transcription(&haplotype, &pd, bases, q, i, d, g);
-                refused += usize::from(expected.is_err());
-                assert_eq!(
-                    answer.map(f64::to_bits),
-                    expected.map(f64::to_bits),
-                    "round {round}"
-                );
+            let expected: Vec<_> = (reads.iter())
+                .map(|[bases, q, i, d, g]| transcription(&haplotype, &pd, bases, q, i, d, g))
+                .map(|answer| answer.map(f64::to_bits))
+                .collect();
+            refused += expected.iter().filter(|answer| answer.is_err()).count();
+            for &kernel in Kernel::available() {
+                let answers = with(kernel, &haplotype, &pd, &lanes).into_iter();
+                let answers: Vec<_> = answers.map(|answer| answer.map(f64::to_bits)).collect();
+                assert_eq!(answers, expected, "{kernel:?}, round {round}");
             }
         }
         assert!(refused > 10, "{refused}");
