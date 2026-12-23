@@ -96,9 +96,11 @@ fn display_one(value: &Value) -> String {
 /// `FeatureInput.makeIntoAbsolutePath`.
 fn feature_path(raw: &str) -> String {
     use crate::runners::java_absolute_path;
+    if let Some(path) = gatk_tools::gatk_path::of_file_uri(raw) {
+        return path;
+    }
     match raw.split_once("://") {
         None => java_absolute_path(raw),
-        Some(("file", path)) => path.to_string(),
         Some(("gendb", path)) => format!("gendb://{}", java_absolute_path(path)),
         Some(_) => raw.to_string(),
     }

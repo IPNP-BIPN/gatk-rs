@@ -767,3 +767,27 @@ fn picard_does_not_write_the_header_of_a_vcf_4_3() {
     let (status, stderr) = run(&["SortVcf", "-I", &input, "-O", &output]);
     assert_eq!(status, 0, "{stderr}");
 }
+
+/// A `GATKPath` and a `FeatureInput` take a `file:` URI; the header keeps the text typed.
+#[test]
+fn a_file_uri_is_the_path_it_names() {
+    let input = vcf("a file uri", &[GOOD, LATER]);
+    let output = format!("{input}.out.vcf");
+    let uri = |path: &str| format!("file://{}", path.replace(' ', "%20"));
+    let mask = ["--mask", &uri(&input), "--mask-name", "M", "-O"].map(str::to_string);
+    let mut args = vec![
+        "VariantFiltration".to_string(),
+        "-V".to_string(),
+        uri(&input),
+    ];
+    args.extend(mask);
+    args.push(uri(&output));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (status, stderr) = run(&args);
+    assert_eq!(status, 0, "{stderr}");
+    let written = std::fs::read_to_string(&output).expect("the output");
+    assert_eq!(written.matches("\tM\t").count(), 2, "{written}");
+    let typed = format!("--output {}", uri(&output));
+    assert!(written.contains(&typed), "{written}");
+    assert!(std::path::Path::new(&format!("{output}.idx")).exists());
+}

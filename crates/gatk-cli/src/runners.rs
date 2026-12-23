@@ -68,6 +68,20 @@ mod joint_germline_cnv;
 pub mod multi_variant;
 pub use joint_germline_cnv::joint_germline_cnv_segmentation;
 
+/// The value of an argument, a `file:` URI as the path it names where the argument's class is an
+/// `HtsPath`; a `File` or a `String` takes it as a relative name.
+fn on_disk(definition: &gatk_barclay::Definition, value: &str) -> String {
+    let uri = matches!(
+        definition.class,
+        gatk_barclay::ValueClass::Constructed {
+            simple_name: "GATKPath" | "FeatureInput" | "HtsPath" | "PicardHtsPath",
+            ..
+        }
+    );
+    let path = uri.then(|| gatk_tools::gatk_path::of_file_uri(value));
+    path.flatten().unwrap_or_else(|| value.to_string())
+}
+
 /// The value of one named argument, as the parser left it.
 ///
 /// A path argument holds a `Tagged` value, whose tag is `None` when nobody wrote one; a plain
@@ -79,8 +93,8 @@ pub fn argument(parser: &Parser, long_name: &str) -> Option<String> {
         .iter()
         .find(|definition| definition.long_name() == long_name)
         .and_then(|definition| match &definition.value {
-            Value::Tagged { value, .. } => Some(value.clone()),
-            Value::Str(text) => Some(text.clone()),
+            Value::Tagged { value, .. } => Some(on_disk(definition, value)),
+            Value::Str(text) => Some(on_disk(definition, text)),
             // An enum's constant is its name; without this, `--restrict-alleles-to` and
             // `--read-validation-stringency` read as never given.
             Value::Enum(name) => Some(name.clone()),
@@ -309,8 +323,8 @@ pub fn arguments(parser: &Parser, long_name: &str) -> Vec<String> {
             Value::List(values) => values
                 .iter()
                 .map(|value| match value {
-                    Value::Tagged { value, .. } => value.clone(),
-                    other => other.to_java_string(),
+                    Value::Tagged { value, .. } => on_disk(definition, value),
+                    other => on_disk(definition, &other.to_java_string()),
                 })
                 .collect(),
             _ => Vec::new(),
@@ -331,7 +345,7 @@ pub fn scalar(parser: &Parser, long_name: &str) -> Option<String> {
         .find(|definition| definition.long_name() == long_name)
         .and_then(|definition| match &definition.value {
             Value::Null => None,
-            Value::Tagged { value, .. } => Some(value.clone()),
+            Value::Tagged { value, .. } => Some(on_disk(definition, value)),
             other => Some(other.to_java_string()),
         })
 }
@@ -2298,8 +2312,8 @@ fn feature_arguments(parser: &Parser) -> Vec<(String, Option<String>)> {
         };
         for value in values {
             let input = match value {
-                Value::Tagged { value, tag, .. } => (value.clone(), tag.clone()),
-                Value::Str(text) => (text.clone(), None),
+                Value::Tagged { value, tag, .. } => (on_disk(definition, value), tag.clone()),
+                Value::Str(text) => (on_disk(definition, text), None),
                 _ => continue,
             };
             if !inputs.contains(&input) {
@@ -20622,10 +20636,10 @@ fn tagged_values(parser: &Parser, long_name: &str) -> Vec<(String, Option<String
         .find(|definition| definition.long_name() == long_name)
         .map(|definition| {
             let one = |value: &Value| match value {
-                Value::Tagged { value, tag, .. } => Some((value.clone(), tag.clone())),
-                Value::Str(text) => Some((text.clone(), None)),
+                Value::Tagged { value, tag, .. } => Some((on_disk(definition, value), tag.clone())),
+                Value::Str(text) => Some((on_disk(definition, text), None)),
                 Value::Null => None,
-                other => Some((other.to_java_string(), None)),
+                other => Some((on_disk(definition, &other.to_java_string()), None)),
             };
             match &definition.value {
                 Value::List(values) => values.iter().filter_map(one).collect(),

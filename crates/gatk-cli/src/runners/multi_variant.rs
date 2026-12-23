@@ -56,10 +56,10 @@ pub fn thrown(refusal: Refusal) -> Thrown {
 
 /// `--variant`'s values as `FeatureInput`s, tags included.
 pub fn feature_inputs(parser: &Parser) -> Vec<FeatureInput> {
-    let one = |value: &Value| -> Option<FeatureInput> {
+    let one = |definition: &gatk_barclay::Definition, value: &Value| -> Option<FeatureInput> {
         let (raw, tag) = match value {
-            Value::Tagged { value, tag, .. } => (value.clone(), tag.clone()),
-            Value::Str(text) => (text.clone(), None),
+            Value::Tagged { value, tag, .. } => (super::on_disk(definition, value), tag.clone()),
+            Value::Str(text) => (super::on_disk(definition, text), None),
             _ => return None,
         };
         Some(FeatureInput {
@@ -73,8 +73,10 @@ pub fn feature_inputs(parser: &Parser) -> Vec<FeatureInput> {
         .iter()
         .find(|definition| definition.long_name() == "variant")
         .map(|definition| match &definition.value {
-            Value::List(values) => values.iter().filter_map(one).collect(),
-            other => one(other).into_iter().collect(),
+            Value::List(values) => (values.iter())
+                .filter_map(|value| one(definition, value))
+                .collect(),
+            other => one(definition, other).into_iter().collect(),
         })
         .unwrap_or_default()
 }

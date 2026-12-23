@@ -518,8 +518,8 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
             let one = |value: &gatk_barclay::Value| match value {
                 gatk_barclay::Value::Tagged {
                     value, attributes, ..
-                } => Some((value.clone(), attributes.clone())),
-                gatk_barclay::Value::Str(text) => Some((text.clone(), Vec::new())),
+                } => Some((on_disk(definition, value), attributes.clone())),
+                gatk_barclay::Value::Str(text) => Some((on_disk(definition, text), Vec::new())),
                 _ => None,
             };
             match &definition.value {
