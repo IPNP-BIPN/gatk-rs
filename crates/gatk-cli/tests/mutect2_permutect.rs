@@ -337,3 +337,35 @@ fn a_datum_counts_contigs_in_the_reference_and_labels_by_natural_log_odds() {
     assert!((3.0..6.0).contains(&odds), "{odds}");
     assert!(written.starts_with("ARTIFACT\n1:1180,T->A\n"), "{written}");
 }
+
+/// `SomaticGenotypingEngine` draws a site for `--genotype-germline-sites-fraction` without a seed,
+/// but only a call with a normal looks at the draw.
+#[test]
+fn a_fraction_of_germline_sites_is_refused_only_with_a_normal() {
+    let text = golden();
+    let dir = scratch("fraction");
+    let reference = write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]);
+    let bam = write_bam(&dir, &section(&text, "sam", "paired-both"), "both");
+    let run = |fraction: &str, normal: &[&str]| {
+        let output = dir.join("out.vcf").display().to_string();
+        let args = [
+            &["Mutect2", "-I", &bam, "-R", &reference, "-O", &output][..],
+            &["--genotype-germline-sites"],
+            &["--genotype-germline-sites-fraction", fraction],
+            normal,
+        ];
+        let args: Vec<String> = args.concat().iter().map(|arg| arg.to_string()).collect();
+        let outcome = gatk_cli::run(&args);
+        let written = std::fs::read_to_string(&output).unwrap_or_default();
+        let _ = std::fs::remove_file(&output);
+        let calls = written.lines().filter(|line| !line.starts_with('#'));
+        (
+            outcome.status,
+            calls.map(str::to_string).collect::<Vec<_>>(),
+        )
+    };
+    let whole = run("1.0", &[]);
+    assert!(whole.0 == 0 && !whole.1.is_empty());
+    assert_eq!(run("0.5", &[]), whole);
+    assert_eq!(run("0.5", &["--normal-sample", "s2"]), (3, Vec::new()));
+}

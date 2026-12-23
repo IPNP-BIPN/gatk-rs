@@ -584,15 +584,15 @@
       "tools": "GroundTruthReadsBuilder",
       "arguments": "--subsampling-ratio strictly between 0 and 1",
       "reason": "no-stable-bytes",
-      "why": "new Random() is seeded from the clock."
+      "why": "new Random() is seeded from the clock. GATK 4.7.0.0 run twice on GroundTruthReadsBuilderIntegrationTest#testBasic with a ratio of 0.5 wrote 11,682 and 11,702 lines."
     },
     {
       "file": "crates/gatk-cli/src/runners/mutect2.rs",
       "match": "draws from an unseeded generator",
       "tools": "Mutect2",
-      "arguments": "--genotype-germline-sites-fraction strictly between 0 and 1",
+      "arguments": "--genotype-germline-sites-fraction strictly between 0 and 1, with a normal sample",
       "reason": "no-stable-bytes",
-      "why": "The germline sites are sampled by an unseeded generator."
+      "why": "The germline sites are sampled by an unseeded generator. GATK 4.7.0.0 run twice with 0.5 on DREAM tumor_2 and normal_2, chromosome 20, wrote 174 and 162 records; with 1.0, twice the same 244. Without a normal the draw decides nothing, and the port answers."
     },
     {
       "file": "crates/gatk-tools/src/sv_breakpoints.rs",

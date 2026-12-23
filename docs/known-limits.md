@@ -34,7 +34,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 | second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT` |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
 | JavaScript | Nashorn JavaScript in FilterVcf (R is optional and draws every plot: docs/plots.md) |
-| unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1; GroundTruthReadsBuilder `--subsampling-ratio` (an unseeded `java.util.Random` has no byte to match) |
+| unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1 with a normal sample; GroundTruthReadsBuilder `--subsampling-ratio`: two runs of GATK differ (174 and 162 records, 11,682 and 11,702 lines) |
 | unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
 | JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
 | remote storage | HDFS, remote GenomicsDB workspaces (`gendb.gs://`) and Funcotator's remote data sources (its bundle's gnomAD, which is a `gs://` name in a config). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |

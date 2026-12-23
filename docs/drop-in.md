@@ -133,7 +133,7 @@ The first two are bugs, reported for fixing; they are listed here until they are
   `FlowBased` are refused.
 - More than one `-I` is refused, so Mutect2 tumor-normal mode is not available. Tumor-only is not
   refused.
-- Mutect2: `--genotype-germline-sites-fraction` below 1, which draws from an unseeded generator.
+- Mutect2: `--genotype-germline-sites-fraction` below 1 with a normal sample, which draws from an unseeded generator.
 
 **Read walkers (PrintReads, ApplyBQSR, and others that share their start-up).** More than one
 `--input` is refused.

@@ -269,8 +269,13 @@ fn refuse_unported(parser: &Parser) -> Result<(), Thrown> {
             )));
         }
     }
+    // Without a normal no allele is taken for germline, and the draw decides nothing.
     let fraction = double_or(parser, "genotype-germline-sites-fraction", 1.0);
-    if flag(parser, "genotype-germline-sites") && fraction > 0.0 && fraction < 1.0 {
+    if flag(parser, "genotype-germline-sites")
+        && !arguments(parser, "normal-sample").is_empty()
+        && fraction > 0.0
+        && fraction < 1.0
+    {
         return Err(limitation(
             "--genotype-germline-sites-fraction below one draws from an unseeded generator.",
         ));
