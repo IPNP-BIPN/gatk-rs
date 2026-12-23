@@ -548,23 +548,47 @@ fn is_gff3(path: &str, lines: &mut LineReader) -> bool {
 
 /// Whether the name is one another of GATK's codecs may claim.
 fn has_unread_format(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    let plain = match lower.rfind('.') {
-        Some(dot) if has_block_compressed_extension(path) => &lower[..dot],
-        _ => &lower,
-    };
-    gatk_tools::sv_feature_codecs::find(path).is_some()
-        || [".pileup", ".mpileup", ".counts.tsv"]
-            .iter()
-            .any(|extension| plain.ends_with(extension))
-        || [
-            ".refseq",
-            ".seg",
-            ".maf",
-            ".maf.annotated",
-            ".gtf",
-            ".config",
-        ]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+    type_by_name(path).is_some() || path.ends_with(".config")
+}
+
+/// The feature class, by its simple name, of a codec that asks for no more than a name and is not
+/// read here.
+fn type_by_name(path: &str) -> Option<&'static str> {
+    if let Some(codec) = gatk_tools::sv_feature_codecs::find(path) {
+        return Some(codec.feature_type);
+    }
+    let ends = |extensions: &[&str]| extensions.iter().any(|end| path.ends_with(end));
+    if gatk_engine::sam_pileup::can_decode(path) {
+        Some("SAMPileupFeature")
+    } else if gatk_tools::convert_counts_to_depth_file::can_decode(path) {
+        Some("SimpleCount")
+    } else if ends(&[".seg", ".maf", ".maf.annotated"]) {
+        Some("AnnotatedInterval")
+    } else if ends(&[".refseq"]) {
+        Some("RefSeqFeature")
+    } else if ends(&[".gtf"]) {
+        Some("GencodeGtfFeature")
+    } else {
+        None
+    }
+}
+
+/// The simple name of the feature class of the codec that claims the file, as `FeatureManager` finds
+/// it.
+// shortcut: a `.config` that describes a table is nobody's here, upgrade if a tool's refusal of one
+// has to be GATK's.
+pub(super) fn feature_type(path: &str) -> Option<&'static str> {
+    use gatk_tools::feature_codec::{codec_for, Codec};
+    match codec_for(path) {
+        Some(Codec::Vcf) => Some("VariantContext"),
+        Some(Codec::Bed) => Some("BEDFeature"),
+        None if interval_list::can_decode(path) => Some("Interval"),
+        None if path.to_lowercase().ends_with(".table") => Some("TableFeature"),
+        None if crate::picard::vcf_lines(path)
+            .is_some_and(|mut lines| is_gff3(path, &mut lines)) =>
+        {
+            Some("Gff3Feature")
+        }
+        None => type_by_name(path),
+    }
 }

@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::Write;
 
+use gatk_engine::interval::SimpleInterval;
 use gatk_engine::multi_feature_walker::Placed;
 use htsjdk_bam::header::SequenceRecord;
 use htsjdk_tribble::tabix::{TabixFormat, ZERO_BASED};
@@ -19,6 +20,8 @@ use crate::condense_depth_evidence::DepthEvidence;
 use crate::feature_output_stream::BlockCompressedFeatures;
 use crate::print_sv_evidence::{self as print, PrintError};
 use crate::site_depth_to_baf::format_baf;
+use crate::sv_bci;
+use crate::sv_feature_codecs::Encoding;
 
 /// Which of the five codecs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,16 +34,22 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The feature class's `getSimpleName()`.
+    pub fn class(self) -> &'static str {
+        match self {
+            Kind::Pair => "DiscordantPairEvidence",
+            Kind::Split => "SplitReadEvidence",
+            Kind::Site => "SiteDepth",
+            Kind::Baf => "BafEvidence",
+            Kind::Depth => "DepthEvidence",
+        }
+    }
+
     /// The codec whose `getFeatureType()` has this simple name.
     pub fn of(feature_type: &str) -> Option<Kind> {
-        Some(match feature_type {
-            "DiscordantPairEvidence" => Kind::Pair,
-            "SplitReadEvidence" => Kind::Split,
-            "SiteDepth" => Kind::Site,
-            "BafEvidence" => Kind::Baf,
-            "DepthEvidence" => Kind::Depth,
-            _ => return None,
-        })
+        [Kind::Pair, Kind::Split, Kind::Site, Kind::Baf, Kind::Depth]
+            .into_iter()
+            .find(|kind| kind.class() == feature_type)
     }
 
     fn tabix(self) -> TabixFormat {
@@ -104,83 +113,138 @@ impl From<DepthEvidence> for Record {
     }
 }
 
+/// What a codec throws for a line: the exception's class and its message.
+pub type Refusal = (&'static str, String);
+
+fn illegal(message: String) -> Refusal {
+    ("java.lang.IllegalArgumentException", message)
+}
+
 /// `Integer.parseUnsignedInt`.
-fn unsigned(field: &str) -> Result<i32, String> {
-    field
-        .parse::<u32>()
-        .map(|value| value as i32)
-        .map_err(|_| format!("For input string: \"{field}\""))
+fn unsigned(field: &str) -> Result<i32, Refusal> {
+    let value = field.parse::<u32>().map_err(|_| not_a_number(field))?;
+    Ok(value as i32)
+}
+
+fn not_a_number(field: &str) -> Refusal {
+    let message = format!("For input string: \"{field}\"");
+    ("java.lang.NumberFormatException", message)
+}
+
+/// The columns of a line that has to have `N`: they are counted before any of them is read.
+fn columns<const N: usize>(line: &str) -> Result<[&str; N], Refusal> {
+    let mut columns = [""; N];
+    let mut count = 0;
+    for column in line.split('\t') {
+        if let Some(place) = columns.get_mut(count) {
+            *place = column;
+        }
+        count += 1;
+    }
+    if count != N {
+        return Err(illegal(format!("Invalid number of columns: {count}")));
+    }
+    Ok(columns)
 }
 
 /// The codec's `decode`; `None` for a line it skips.
-pub fn decode(kind: Kind, line: &str) -> Result<Option<Record>, String> {
-    if kind == Kind::Depth && line.starts_with("#Chr") {
-        return Ok(None);
-    }
-    let mut columns = line.split('\t');
-    let miscounted = || format!("Invalid number of columns: {}", line.split('\t').count());
-    let mut next = || columns.next().ok_or_else(miscounted);
-    let contig = next()?.to_string();
-    let start = unsigned(next()?)?.wrapping_add(1);
-    let mut end = start;
-    let (sample, detail) = match kind {
+pub fn decode(kind: Kind, line: &str) -> Result<Option<Record>, Refusal> {
+    // One-based, where the file is zero-based.
+    let position = |column| unsigned(column).map(|start| start.wrapping_add(1));
+    let (contig, start, end, sample, detail);
+    match kind {
         Kind::Pair => {
-            let strand = next()? == "+";
-            let mate_contig = next()?.to_string();
-            let mate_start = unsigned(next()?)?.wrapping_add(1);
-            let mate_strand = next()? == "+";
-            (
-                next()?.to_string(),
-                Detail::Pair {
-                    strand,
-                    mate_contig,
-                    mate_start,
-                    mate_strand,
-                },
-            )
+            let [own, at, strand, mate, mate_at, mate_strand, name] = columns(line)?;
+            start = position(at)?;
+            detail = Detail::Pair {
+                strand: strand == "+",
+                mate_contig: mate.to_string(),
+                mate_start: position(mate_at)?,
+                mate_strand: mate_strand == "+",
+            };
+            (contig, end, sample) = (own, start, name);
         }
         Kind::Split => {
-            let right = match next()? {
+            let [own, at, direction, count, name] = columns(line)?;
+            start = position(at)?;
+            let right = match direction {
                 "right" => true,
                 "left" => false,
-                other => return Err(format!("Invalid direction: {other}")),
+                other => return Err(illegal(format!("Invalid direction: {other}"))),
             };
-            let count = unsigned(next()?)?;
-            (next()?.to_string(), Detail::Split { right, count })
+            let count = unsigned(count)?;
+            detail = Detail::Split { right, count };
+            (contig, end, sample) = (own, start, name);
         }
         Kind::Site => {
-            let sample = next()?.to_string();
-            let mut counts = [0; 4];
-            for count in &mut counts {
-                *count = unsigned(next()?)?;
-            }
-            (sample, Detail::Site(counts))
+            let [own, at, name, a, c, g, t] = columns(line)?;
+            start = position(at)?;
+            detail = Detail::Site([unsigned(a)?, unsigned(c)?, unsigned(g)?, unsigned(t)?]);
+            (contig, end, sample) = (own, start, name);
         }
         Kind::Baf => {
-            let field = next()?;
-            let value = crate::variant_recalibrator_model::java_parse_double(field)
-                .ok_or_else(|| format!("{field:?} is not a double"))?;
-            (next()?.to_string(), Detail::Baf(value))
+            let [own, at, value, name] = columns(line)?;
+            start = position(at)?;
+            let value = crate::variant_recalibrator_model::java_parse_double(value)
+                .ok_or_else(|| not_a_number(value))?;
+            detail = Detail::Baf(value);
+            (contig, end, sample) = (own, start, name);
         }
+        Kind::Depth if line.starts_with("#Chr") => return Ok(None),
         Kind::Depth => {
-            end = unsigned(next()?)?;
-            let counts = columns.by_ref().map(unsigned).collect::<Result<_, _>>()?;
-            (String::new(), Detail::Depth(counts))
+            let mut columns = line.split('\t');
+            let (Some(own), Some(at), Some(stop)) =
+                (columns.next(), columns.next(), columns.next())
+            else {
+                let count = line.split('\t').count();
+                return Err(illegal(format!(
+                    "Expected at least 3 columns but found {count}"
+                )));
+            };
+            start = position(at)?;
+            end = unsigned(stop)?;
+            detail = Detail::Depth(columns.map(unsigned).collect::<Result<_, _>>()?);
+            (contig, sample) = (own, "");
         }
-    };
-    if columns.next().is_some() {
-        return Err(miscounted());
     }
-    Ok(Some(Record {
-        contig,
+    let record = Record {
+        contig: contig.to_string(),
         start,
         end,
-        sample,
+        sample: sample.to_string(),
         detail,
-    }))
+    };
+    match record.unconstructible() {
+        Some(message) => Err(illegal(message.to_string())),
+        None => Ok(Some(record)),
+    }
 }
 
 impl Record {
+    /// What the feature class's constructor refuses it for, as an `IllegalArgumentException`; the
+    /// other three look at nothing.
+    pub fn unconstructible(&self) -> Option<&'static str> {
+        match self.detail {
+            Detail::Site(_) | Detail::Baf(_) if self.start <= 0 => {
+                Some("starting position must be positive")
+            }
+            Detail::Site(depths) if depths.iter().any(|depth| *depth < 0) => {
+                Some("depth must be non-negative")
+            }
+            _ => None,
+        }
+    }
+
+    /// What `new SimpleInterval(feature)` refuses it for.
+    pub fn invalid_interval(&self) -> Option<String> {
+        (!SimpleInterval::is_valid(self.start, self.end)).then(|| {
+            format!(
+                "Invalid interval. Contig:{} start:{} end:{}",
+                self.contig, self.start, self.end
+            )
+        })
+    }
+
     /// `None` for a record of another class.
     pub fn into_depth(self) -> Option<DepthEvidence> {
         let Detail::Depth(counts) = self.detail else {
@@ -261,23 +325,30 @@ impl fmt::Display for Record {
     }
 }
 
-/// `FeatureOutputStream` over one codec: plain text, or block-compressed text and its tabix index.
+/// What one codec writes through: `FeatureOutputStream`'s plain text, or block-compressed text and
+/// its tabix index, or `BlockCompressedIntervalStream`'s binary records.
 pub enum Sink<W: Write> {
     Text(W),
     BlockCompressed(Box<BlockCompressedFeatures<W>>),
+    Bci(Box<sv_bci::Writer<W>>),
 }
 
 impl<W: Write> Sink<W> {
-    /// The codec's `makeSink`, `samples` being the depth codec's column line.
+    /// The codec's `makeSink`, `samples` being the depth codec's column line, or the names a binary
+    /// record gives the place of.
     pub fn new(
         kind: Kind,
         mut out: W,
-        block_compressed: bool,
+        encoding: Encoding,
         samples: &[String],
         dictionary: &[SequenceRecord],
         level: u32,
         deflater: htsjdk_bgzf::Deflater,
     ) -> std::io::Result<Self> {
+        let Encoding::Text { block_compressed } = encoding else {
+            let out = sv_bci::Writer::new(out, kind, samples, dictionary, level, deflater)?;
+            return Ok(Sink::Bci(Box::new(out)));
+        };
         let header = (kind == Kind::Depth).then(|| {
             samples
                 .iter()
@@ -302,15 +373,18 @@ impl<W: Write> Sink<W> {
     /// `line` is a buffer kept from one record to the next.
     pub fn write(&mut self, record: &Record, line: &mut String) -> Result<(), SinkError> {
         line.clear();
-        record.encode(line);
         match self {
             Sink::Text(out) => {
+                record.encode(line);
                 line.push('\n');
                 Ok(out.write_all(line.as_bytes())?)
             }
-            Sink::BlockCompressed(out) => out
-                .write(&record.contig, record.start, record.end, line)
-                .map_err(SinkError::Block),
+            Sink::BlockCompressed(out) => {
+                record.encode(line);
+                out.write(&record.contig, record.start, record.end, line)
+                    .map_err(SinkError::Block)
+            }
+            Sink::Bci(out) => out.write(record),
         }
     }
 
@@ -331,6 +405,10 @@ impl<W: Write> Sink<W> {
                     .map_err(SinkError::Block)?;
                 out.flush()?;
                 Ok(Some(index))
+            }
+            Sink::Bci(out) => {
+                out.finish()?.flush()?;
+                Ok(None)
             }
         }
     }
@@ -409,12 +487,12 @@ impl<'a> SortMerger<'a> {
         while let Some(record) = held.next() {
             if let Some(next) = held.peek() {
                 if (&record.sample, right(&record)) == (&next.sample, right(next)) {
-                    let (class, side) = match next.detail {
-                        Detail::Split { right: true, .. } => ("SplitReadEvidence", " right"),
-                        Detail::Split { right: false, .. } => ("SplitReadEvidence", " left"),
-                        Detail::Site(_) => ("SiteDepth", ""),
-                        _ => ("BafEvidence", ""),
+                    let side = match next.detail {
+                        Detail::Split { right: true, .. } => " right",
+                        Detail::Split { right: false, .. } => " left",
+                        _ => "",
                     };
+                    let class = self.kind.class();
                     return Err(MergeError::User(format!(
                         "Two instances of {class} for sample {} at {}:{}{side}",
                         next.sample, next.contig, next.start
@@ -467,16 +545,36 @@ mod tests {
         }
     }
 
+    /// The classes and words are GATK 4.7.0.0's: it names the first of two faults in a line.
     #[test]
-    fn a_wrong_column_count_and_a_bad_direction_are_refused() {
-        assert_eq!(
-            decode(Kind::Split, "chr22\t1\tleft\t3"),
-            Err("Invalid number of columns: 4".to_string())
-        );
-        assert_eq!(
-            decode(Kind::Split, "chr22\t1\tup\t3\tNA1"),
-            Err("Invalid direction: up".to_string())
-        );
+    fn a_line_is_refused_as_its_codec_refuses_it() {
+        for (kind, line, message) in [
+            (
+                Kind::Split,
+                "chr22\tx\tleft\t3",
+                "Invalid number of columns: 4",
+            ),
+            (Kind::Split, "chr22\t1\tup\tx\tNA1", "Invalid direction: up"),
+            (
+                Kind::Depth,
+                "chr22\t1",
+                "Expected at least 3 columns but found 2",
+            ),
+            (
+                Kind::Site,
+                "chr22\t2147483647\tNA1\t1\t2\t3\t4",
+                "starting position must be positive",
+            ),
+            (
+                Kind::Site,
+                "chr22\t1\tNA1\t1\t2\t3\t4294967295",
+                "depth must be non-negative",
+            ),
+        ] {
+            assert_eq!(decode(kind, line), Err(illegal(message.to_string())));
+        }
+        let (class, _) = decode(Kind::Baf, "chr22\t1\thalf\tNA1").unwrap_err();
+        assert_eq!(class, "java.lang.NumberFormatException");
     }
 
     #[test]
