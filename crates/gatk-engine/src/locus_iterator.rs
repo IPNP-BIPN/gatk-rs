@@ -158,22 +158,7 @@ pub fn contexts<'a>(
     options: LocusIteratorOptions,
     states: ReadStateManager<'a>,
 ) -> Result<Vec<AlignmentContext<'a>>, ReadStateError> {
-    contexts_filtered(reads, samples, header, options, states, &|_| true)
-}
-
-/// The same, with the walker's read filter applied first.
-///
-/// The filter runs before the iterator sees anything, so a filtered read is *absent* from the
-/// pileup rather than present and ignored: it changes the depth, not only the reported set.
-pub fn contexts_filtered<'a>(
-    reads: impl IntoIterator<Item = &'a BamRecord>,
-    samples: Vec<Option<String>>,
-    header: &SamHeader,
-    options: LocusIteratorOptions,
-    states: ReadStateManager<'a>,
-    filter: &dyn Fn(&BamRecord) -> bool,
-) -> Result<Vec<AlignmentContext<'a>>, ReadStateError> {
-    Contexts::new(reads, samples, header, options, states, filter).collect()
+    Contexts::new(reads, samples, header, options, states, &|_| true).collect()
 }
 
 /// `LocusIteratorByState` as the iterator it is upstream: one context at a time, so a traversal

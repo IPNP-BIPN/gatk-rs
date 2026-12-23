@@ -617,20 +617,37 @@ fn a_record_beyond_the_dictionary_is_an_illegal_argument() {
     }
 }
 
-/// Nor an unmapped read that has a place, which no filter dropped: the walk ends there.
+/// Nor an unmapped read that has a place, which no filter dropped: a walk by locus ends there, once
+/// the reads before it have been walked. That a walk which is over by then does not is from the
+/// source.
 #[test]
-fn an_unmapped_read_ends_the_regions() {
-    let sam = matching(100, "10M", 10, "RG:Z:g1")
-        + "u\t4\tchr1\t300\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
-    for tool in ["HaplotypeCaller", "Mutect2"] {
-        let args = [tool, "-I", "{in}", "-R", "{ref}", "-O", "{vcf}"];
-        let (status, stderr, _) = run_bam("unmapped", &sam, |_| {}, &args);
+fn an_unmapped_read_ends_a_walk_by_locus() {
+    let unmapped = |place: i32| {
+        let read = format!("u\t4\tchr1\t{place}\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n");
+        matching(100, "10M", 10, "RG:Z:g1") + &read
+    };
+    let said = "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\"";
+    for tool in [
+        "HaplotypeCaller -O {vcf}",
+        "Mutect2 -O {vcf}",
+        "Pileup -O {out}",
+        "CollectAllelicCounts -O {out} -L chr1",
+        "DepthOfCoverage -O {out} -L chr1",
+    ] {
+        let args = format!("{tool} -I {{in}} -R {{ref}}");
+        let args: Vec<_> = args.split_whitespace().collect();
+        let (status, stderr, _) = run_bam("unmapped", &unmapped(300), |_| {}, &args);
         assert_eq!(status, 0, "{tool}: {stderr}");
         let args = [&args[..], &["--disable-tool-default-read-filters", "true"]].concat();
-        let (status, stderr, _) = run_bam("unmapped", &sam, |_| {}, &args);
+        let (status, stderr, _) = run_bam("unmapped", &unmapped(300), |_| {}, &args);
         assert_eq!(status, 3, "{tool}: {stderr}");
-        let said = "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\"";
         assert!(stderr.contains(said), "{tool}: {stderr}");
+    }
+    let within = "Pileup -I {in} -R {ref} -O {out} --disable-tool-default-read-filters true";
+    for (interval, expected) in [("chr1:100-105", 0), ("chr1:100-109", 3)] {
+        let args: Vec<_> = within.split(' ').chain(["-L", interval]).collect();
+        let (status, stderr, _) = run_bam("unmapped", &unmapped(104), |_| {}, &args);
+        assert_eq!(status, expected, "{interval}: {stderr}");
     }
 }
 

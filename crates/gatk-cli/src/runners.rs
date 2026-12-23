@@ -576,18 +576,11 @@ fn walk_queried<O>(
             records
                 .map(move |read| prepare(read.map_err(reads_traversal_error)?))
                 .filter_map(Result::transpose)
-                .map(|read| match read {
-                    // It has no contig, whatever its record says, and `ReadStateManager` asks.
-                    Ok(read) if gatk_engine::read::is_unmapped(&read) => Err(Thrown::non_user(
-                        "java.lang.NullPointerException",
-                        "Cannot invoke \"String.equals(Object)\" because the return value of \
-                         \"org.broadinstitute.hellbender.utils.read.GATKRead.getContig()\" is null",
-                    )),
-                    read => read,
-                })
                 .filter(move |read| {
-                    read.as_ref()
-                        .map_or(true, |read| overlaps_shard(read, &shard, header))
+                    // The query hands over an unmapped read by its record's place.
+                    read.as_ref().map_or(true, |read| {
+                        gatk_engine::read::is_unmapped(read) || overlaps_shard(read, &shard, header)
+                    })
                 }),
         )
     };
@@ -3832,7 +3825,8 @@ pub(crate) fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalker
         }
         // A read of a group the header does not declare, which `WellformedReadFilter` lets through.
         gatk_tools::locus_walker::LocusWalkerError::States(
-            error @ gatk_engine::read_states::ReadStateError::UndeclaredSample(_),
+            error @ (gatk_engine::read_states::ReadStateError::UndeclaredSample(_)
+            | gatk_engine::read_states::ReadStateError::NoContig),
         ) => {
             let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
             Thrown::non_user(error.class(), error.message())

@@ -177,9 +177,19 @@ pub fn traverse<'a>(
     let states = ReadStateManager::new(samples.clone(), options.downsampling_info()?)
         .map_err(LocusWalkerError::States)?;
 
+    // The last locus, past which no read is asked for: a read refused there refuses nothing.
+    let index = |name: &str| header.sequences.iter().position(|s| s.name == name);
+    let last = match (&route, intervals.and_then(<[_]>::last)) {
+        (_, Some(last)) => Some((index(&last.contig).unwrap_or(usize::MAX), last.end)),
+        (Route::EmptyLoci, None) => {
+            (header.sequences.last()).map(|last| (header.sequences.len() - 1, last.length))
+        }
+        _ => None,
+    };
     // The filter runs before the locus iterator sees anything, so a filtered read is absent from
     // the pileup rather than present and ignored: it changes the depth, not only the reported set.
-    let covered = locus_iterator::contexts_filtered(
+    let mut covered = Vec::new();
+    for context in locus_iterator::Contexts::new(
         reads,
         samples,
         header,
@@ -189,8 +199,19 @@ pub fn traverse<'a>(
         },
         states,
         filter,
-    )
-    .map_err(LocusWalkerError::States)?;
+    ) {
+        let context = context.map_err(LocusWalkerError::States)?;
+        // `IntervalOverlappingIterator` takes one more to see that it is over.
+        let over = last.is_some_and(|last| {
+            let contig = index(&context.contig).unwrap_or(usize::MAX);
+            let at = (contig, context.position);
+            at > last || (at == last && route == Route::EmptyLoci)
+        });
+        covered.push(context);
+        if over {
+            break;
+        }
+    }
 
     let contexts = match route {
         Route::Unbounded => covered,
@@ -210,7 +231,7 @@ pub fn traverse<'a>(
             let requested = intervals.unwrap_or(&whole);
             // The constructor takes the first locus, then the first covered context or an empty one
             // at that locus, which is null when there is none: `-L unmapped` alone leaves no loci,
-            // and only unplaced reads, which the locus iterator drops.
+            // and only unplaced reads, which the default filters drop.
             if requested.is_empty() && covered.is_empty() {
                 return Err(LocusWalkerError::NoLoci);
             }
@@ -611,6 +632,11 @@ pub fn for_each_locus<E>(
         let read = read.map_err(Stopped::Read)?;
         if !filter(&read) {
             continue;
+        }
+        if gatk_engine::read::is_unmapped(&read) {
+            return Err(Stopped::Locus(LocusWalkerError::States(
+                ReadStateError::NoContig,
+            )));
         }
         let key = (read.reference_index, read.alignment_start);
         if last.is_some_and(|last| key < last) {

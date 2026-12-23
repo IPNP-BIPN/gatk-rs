@@ -126,6 +126,7 @@ impl WalkerError {
                 "java.lang.IllegalStateException"
             }
             WalkerError::ReadState(ReadStateError::Malformed(_)) => MALFORMED_READ,
+            WalkerError::ReadState(ReadStateError::NoContig) => "java.lang.NullPointerException",
             WalkerError::Region(error) => error.class(),
             WalkerError::Reads(_) => "UserException",
             _ => "java.lang.IllegalStateException",
@@ -141,6 +142,11 @@ impl WalkerError {
             ),
             WalkerError::Region(error) => error.message(),
             WalkerError::ReadState(ReadStateError::Malformed(message)) => message.clone(),
+            WalkerError::ReadState(ReadStateError::NoContig) => {
+                "Cannot invoke \"String.equals(Object)\" because the return value of \
+                 \"org.broadinstitute.hellbender.utils.read.GATKRead.getContig()\" is null"
+                    .to_string()
+            }
             WalkerError::ReadState(other) => format!("{other:?}"),
             WalkerError::Reads(message) => message.clone(),
             WalkerError::Unsorted => "reads out of coordinate order under a window".to_string(),
@@ -383,8 +389,8 @@ impl Window {
     /// The reads in the order a pileup holds them, one of the samples after the other: at each
     /// locus it has what [`locus_iterator::elements_of`] gives of each.
     ///
-    /// `None` if they are not in the order of their starts, or one is of none of the samples or lacks
-    /// its bases or qualities: only [`Self::walk`] tells what becomes of these.
+    /// `None` if they are not in the order of their starts, or one is unmapped, of none of the samples
+    /// or lacks its bases or qualities: only [`Self::walk`] tells what becomes of these.
     pub fn reads_as_piled_up(
         &self,
         samples: &[Option<String>],
@@ -396,7 +402,10 @@ impl Window {
         }
         let mut by_sample = vec![Vec::new(); samples.len()];
         for read in &self.reads {
-            if read.read_bases.is_empty() || read.base_qualities.len() != read.read_bases.len() {
+            if crate::read::is_unmapped(read)
+                || read.read_bases.is_empty()
+                || read.base_qualities.len() != read.read_bases.len()
+            {
                 return None;
             }
             let sample = crate::read_group::attribute(read, header, "SM");
@@ -841,7 +850,8 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         }
         let next = self.windows.front().map_or(i32::MAX, |window| window.1 .0);
         let shared: Vec<BamRecord> = (self.gathered.iter())
-            .filter(|read| read_utils::end(read) >= next)
+            // An unmapped read is before every place, and waits for the reads ahead of it to end.
+            .filter(|read| read_utils::end(read) >= next || crate::read::is_unmapped(read))
             .cloned()
             .collect();
         self.out += 1;
@@ -884,7 +894,8 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         if let Some(error) = walked.failure {
             return Err(error);
         }
-        (self.regions).add_reads(walked.window.reads.into_iter().skip(walked.window.carried));
+        let reads = walked.window.reads.into_iter().skip(walked.window.carried);
+        (self.regions).add_reads(reads.filter(|read| !crate::read::is_unmapped(read)));
         if self.read && self.out == 0 {
             let cutter = self.cutter.take().expect("just used");
             self.regions.add_regions(cutter.finish()?);
