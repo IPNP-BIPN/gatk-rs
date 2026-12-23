@@ -541,6 +541,26 @@
         "which is the port's, and the two Java runs differ on no other line of the matrix's 104.",
         "The reference does not reproduce itself across CPUs, so no port can match both."
       ]
+    },
+    {
+      "id": "calls-log10-cpu",
+      "title": "A few of GATK's calls depend on the CPU's Math.log10",
+      "decision": true,
+      "tools": [
+        "HaplotypeCaller",
+        "Mutect2"
+      ],
+      "verdict": "a decision: on every CPU the port writes what GATK writes on arm64, and on x86-64 with HotSpot's log10 intrinsic off; GATK's default on x86-64 differs from both on isolated lines, which nothing masks",
+      "proof": [
+        "The Java specification lets Math.log10 be off by one ulp; HotSpot's x86-64 intrinsic uses that",
+        "and fdlibm's, on arm64, gives StrictMath's value. Where two haplotypes or events tie, that ulp",
+        "decides. HaplotypeCaller, chr20-22 of HG002, HG003 and HG004 (run 50142457040): 12 sites, 11 of",
+        "them in PL, GQ, QUAL or a count and one with its two alternate alleles in the other order.",
+        "Mutect2, chr20 at 30x (run 51103554407): one line of 98,399, chr20:29328067, whose ECNTH is 6",
+        "in GATK on x86-64 and 1 on arm64. GATK 4.7.0.0 on x86-64 run with",
+        "`-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10` writes the port's line at",
+        "each of them. Upstream declined StrictMath for its cost (broadinstitute/gatk#8338)."
+      ]
     }
   ],
   "$comment": "The PORT_LIMITATION sites that stay, and why. A site stays only if GATK 4.7.0.0 gives no stable bytes for that run (an unseeded generator, an identity hash, a clock, a host name, memory the reference does not own), or if the run needs a service outside the machine (a Spark cluster, Google Cloud Storage, HDFS, a remote GenomicsDB workspace). Each entry names the file and a phrase of the port's message, which outlive line numbers. Every other site is a feature to port: see the inventory in the body of IPNP-BIPN/gatk-rs#1579.",

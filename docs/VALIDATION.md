@@ -199,7 +199,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GtcToVcf | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | GtfToBed | gatk-rs | oracle-backed | 9 suite | 0 suite | 20/20 on an older array | 2 | 2362 probes (+23), 0/9 diverge | 9/9 | 5 | 0 | none | t=2 |
 | HaplotypeBasedVariantRecaller | gatk-rs | oracle-backed | 7 suite | 0 suite | 46/46 (100.0%) | 2 | 4145 probes (+0), 0/16 diverge | 0/1 | 9 | 0 | none; limit [pairhmm-log10-cpu](#pairhmm-log10-cpu) | tests |
-| HaplotypeCaller | gatk-rs | oracle-backed | 631 suite | 50 suite | 56/56 on an older array; t=3: 315/315 on an older array | 3 | 15597 probes (+2), 0/36 diverge | 56/65 (39 excluded, 5 inapplicable) | 14 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | tests, t=2, t=3 |
+| HaplotypeCaller | gatk-rs | oracle-backed | 631 suite | 50 suite | 56/56 on an older array; t=3: 315/315 on an older array | 3 | 15597 probes (+2), 0/36 diverge | 56/65 (39 excluded, 5 inapplicable) | 14 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate), [calls-log10-cpu](#calls-log10-cpu) | tests, t=2, t=3 |
 | HaplotypeCallerSpark | gatk-rs | oracle-backed | 64 | 15 | 57/57 on an older array | 2 | 13135 probes (+1), 0/27 diverge | 3/4 (2 excluded, 2 inapplicable) | 14 | 8 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests, t=2, held-out |
 | HtsgetReader | gatk-rs | oracle-backed | 865 | 41 | 12/12 (100.0%) | 2 | 1090 probes (+5), 0/8 diverge | 3/3 (2 inapplicable) | 0 | 0 | none | yes |
 | IdentifyContaminant | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -235,7 +235,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | MergeVcfs | gatk-rs | oracle-backed | 38 suite | 0 suite | 27/27 (100.0%) | 2 | 912 probes (+13), 0/9 diverge | not measured | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | MethylationTypeCaller | gatk-rs | oracle-backed | 74 suite | 0 suite | 21/21 on an older array | 2 | 2712 probes (+42), 0/12 diverge | 0/1 | 6 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests, t=2 |
 | ModelSegments | gatk-rs | oracle-backed | 21 suite | 0 suite | 19/19 (100.0%) | 2 | 3526 probes (+1), 0/15 diverge | 36/36 | 6 | 0 | none | yes |
-| Mutect2 | gatk-rs | oracle-backed | 621 suite | 76 suite | 39/39 on an older array; t=3: 170/170 on an older array | 3 | 13843 probes (+12), 0/29 diverge | 15/25 (1 excluded) | 13 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [array-identity-hash-order](#array-identity-hash-order), [as-mq-missing-element](#as-mq-missing-element), [bgzf-deflate](#bgzf-deflate) | tests, t=2, t=3 |
+| Mutect2 | gatk-rs | oracle-backed | 621 suite | 76 suite | 39/39 on an older array; t=3: 170/170 on an older array | 3 | 13843 probes (+12), 0/29 diverge | 15/25 (1 excluded) | 13 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [array-identity-hash-order](#array-identity-hash-order), [as-mq-missing-element](#as-mq-missing-element), [bgzf-deflate](#bgzf-deflate), [calls-log10-cpu](#calls-log10-cpu) | tests, t=2, t=3 |
 | NVScoreVariants | gatk-rs | oracle-backed | 1373 suite | 0 suite | 10/10 (100.0%) | 2 | 966 probes (+2), 0/4 diverge | 3/3 | 4 | 0 | none; limit [nvscorevariants-bits](#nvscorevariants-bits) | yes |
 | NonNFastaSize | picard-rs | oracle-backed | not vendored | not vendored | 7/7 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | NormalizeFasta | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -468,6 +468,14 @@ GATK hands these plots to R scripts and keeps their exit status. #807 decided th
 Verdict: bio-identical: the likelihood matrix agrees to 12 decimals; the calls and every other output are compared as written.
 
 LoglessPairHMM returns Math.log10(sum) - Math.log10(2^1020). HotSpot's Math.log10 is a correctly rounded stub on x86-64 and fdlibm on arm64; the port takes fdlibm's on every target (82cd2c09), so its output does not depend on the machine. Near 10^290 one ulp of the first log10 is 5.7e-14. Measured 2026-12-16 on fuzz case `--pcr-indel-model=HOSTILE` (hbvr_reads.bam, LOGLESS_CACHING): gatk-rs-oracle:4.7.0.0 (x86-64, Temurin 17.0.19) writes -16.521042908945788 for read V:10; the same jar on arm64 (eclipse-temurin:17-jre, 17.0.21.1, native) writes -16.521042908945844, which is the port's, and the two Java runs differ on no other line of the matrix's 104. The reference does not reproduce itself across CPUs, so no port can match both.
+
+### calls-log10-cpu
+
+**A few of GATK's calls depend on the CPU's Math.log10.** Tools: HaplotypeCaller, Mutect2.
+
+Verdict: a decision: on every CPU the port writes what GATK writes on arm64, and on x86-64 with HotSpot's log10 intrinsic off; GATK's default on x86-64 differs from both on isolated lines, which nothing masks.
+
+The Java specification lets Math.log10 be off by one ulp; HotSpot's x86-64 intrinsic uses that and fdlibm's, on arm64, gives StrictMath's value. Where two haplotypes or events tie, that ulp decides. HaplotypeCaller, chr20-22 of HG002, HG003 and HG004 (run 50142457040): 12 sites, 11 of them in PL, GQ, QUAL or a count and one with its two alternate alleles in the other order. Mutect2, chr20 at 30x (run 51103554407): one line of 98,399, chr20:29328067, whose ECNTH is 6 in GATK on x86-64 and 1 on arm64. GATK 4.7.0.0 on x86-64 run with `-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10` writes the port's line at each of them. Upstream declined StrictMath for its cost (broadinstitute/gatk#8338).
 
 
 ## What each array draws on and leaves out
