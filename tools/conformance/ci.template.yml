@@ -204,7 +204,7 @@ jobs:
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --release ${{ needs.changes.outputs.packages }}
+      - run: cargo test --release --no-fail-fast ${{ needs.changes.outputs.packages }}
 
       - name: Which PairHMM kernels this runner held to the single pair, and what each costs
         if: contains(needs.changes.outputs.packages, 'gatk-engine') || needs.changes.outputs.packages == '--workspace'
