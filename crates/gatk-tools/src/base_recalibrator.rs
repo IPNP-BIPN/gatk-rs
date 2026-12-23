@@ -55,8 +55,6 @@ pub type ContigBases<'a> =
 pub enum BaseRecalibratorError {
     Engine(EngineError),
     Reads(ReadsError),
-    /// A known-sites file with no index, which the first read's query refuses.
-    UnindexedSites(String),
 }
 
 impl BaseRecalibratorError {
@@ -64,7 +62,7 @@ impl BaseRecalibratorError {
     pub fn java_class(&self) -> &'static str {
         match self {
             BaseRecalibratorError::Engine(error) => error.java_class(),
-            BaseRecalibratorError::Reads(_) | BaseRecalibratorError::UnindexedSites(_) => {
+            BaseRecalibratorError::Reads(_) => {
                 "org.broadinstitute.hellbender.exceptions.UserException"
             }
         }
@@ -74,10 +72,6 @@ impl BaseRecalibratorError {
         match self {
             BaseRecalibratorError::Engine(error) => error.message(),
             BaseRecalibratorError::Reads(error) => format!("{error:?}"),
-            BaseRecalibratorError::UnindexedSites(path) => format!(
-                "Input {path} must support random access to enable queries by interval. If it's a \
-                 file, please index it using the bundled tool IndexFeatureFile"
-            ),
         }
     }
 }

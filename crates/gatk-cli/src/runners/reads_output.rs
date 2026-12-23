@@ -28,7 +28,8 @@
 use super::*;
 
 /// `MISSING_REFERENCE_FOR_CRAM`: `MissingReference(message, true)` appends where `-R` goes.
-const MISSING_REFERENCE_FOR_CRAM: &str = "A reference file is required when using CRAM files.  \
+pub(super) const MISSING_REFERENCE_FOR_CRAM: &str =
+    "A reference file is required when using CRAM files.  \
      A reference is specified with the -R command line argument.";
 
 /// The CRAM minor version `ReadUtils.getCRAMVersion` returns for `--output-cram-version`, or its
@@ -90,9 +91,7 @@ pub(crate) fn write_cram(
 ) -> Result<Vec<u8>, Thrown> {
     let index_path = format!("{output}.bai");
     let mut source: Box<dyn htsjdk_cram::reader::ReferenceSource> = match reference {
-        Some(path) => Box::new(htsjdk_cram::reader::FastaReference::open(
-            std::path::Path::new(path),
-        )),
+        Some(path) => cram_reference(path),
         None => Box::new(htsjdk_cram::reader::LazyReference),
     };
     let written = htsjdk_cram::writer::write_cram_with(
@@ -129,11 +128,11 @@ fn write_cram_stream(
     minor_version: u8,
 ) -> Result<(), Thrown> {
     let index_path = format!("{output}.bai");
-    let mut fasta = htsjdk_cram::reader::FastaReference::open(std::path::Path::new(reference));
+    let mut fasta = cram_reference(reference);
     let mut writer = htsjdk_cram::writer::CramWriter::with_options(
         source.header(),
         &file_id(output),
-        &mut fasta,
+        fasta.as_mut(),
         cram_options(minor_version),
     );
     if index {

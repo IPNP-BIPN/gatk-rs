@@ -21,19 +21,24 @@
 //! concatenation in one call would produce the same bytes; writing a newline between them would
 //! not, and this records which of those the reference does.
 
-use htsjdk_bam::fasta_writer::{FastaOutputs, FastaReferenceWriter, FastaWriterError};
+use std::io::Write;
 
-use gatk_engine::reference::{ReferenceError, ReferenceFileSource};
+use htsjdk_bam::fasta_writer::FastaOutputs;
+
+use gatk_engine::interval::SimpleInterval;
+use gatk_engine::reference::ReferenceFileSource;
+
+use crate::fasta_reference_maker::{unread, MakerError};
+use crate::fasta_writer::FastaWriter;
+use crate::reference_walker::for_each_run;
 
 /// What the tool refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShiftError {
     /// `UserException.BadInput`: an offset list that is not one per contig.
     BadOffsetList { given: usize, contigs: usize },
-    /// The reference could not answer.
-    Reference(ReferenceError),
-    /// The writer refused.
-    Writer(FastaWriterError),
+    /// The reference could not answer, or the writer refused.
+    Maker(MakerError),
 }
 
 impl ShiftError {
@@ -43,8 +48,8 @@ impl ShiftError {
             ShiftError::BadOffsetList { .. } => {
                 "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
             }
-            ShiftError::Reference(_) => "org.broadinstitute.hellbender.exceptions.UserException",
-            ShiftError::Writer(error) => error.java_class(),
+            ShiftError::Maker(MakerError::Writer(error)) => error.java_class(),
+            ShiftError::Maker(_) => "org.broadinstitute.hellbender.exceptions.UserException",
         }
     }
 
@@ -55,8 +60,8 @@ impl ShiftError {
                 "Bad input: Shift offset list size {given} must equal number of contigs in the \
                  reference {contigs}"
             ),
-            ShiftError::Reference(error) => format!("{error:?}"),
-            ShiftError::Writer(error) => error.message(),
+            ShiftError::Maker(MakerError::Writer(error)) => error.message(),
+            ShiftError::Maker(error) => format!("{error:?}"),
         }
     }
 }
@@ -82,6 +87,19 @@ pub fn run(
     offsets: &[i32],
     bases_per_line: usize,
 ) -> Result<ShiftOutputs, ShiftError> {
+    let mut fasta = Vec::new();
+    let mut outputs = run_to(reference, offsets, bases_per_line, &mut fasta)?;
+    outputs.reference.fasta = fasta;
+    Ok(outputs)
+}
+
+/// The same run, the FASTA going to `out`.
+pub fn run_to(
+    reference: &mut ReferenceFileSource,
+    offsets: &[i32],
+    bases_per_line: usize,
+    out: impl Write,
+) -> Result<ShiftOutputs, ShiftError> {
     let contigs: Vec<(String, usize)> = reference.sequences().to_vec();
     if !offsets.is_empty() && offsets.len() != contigs.len() {
         return Err(ShiftError::BadOffsetList {
@@ -90,7 +108,7 @@ pub fn run(
         });
     }
 
-    let mut writer = FastaReferenceWriter::new(bases_per_line, true).map_err(ShiftError::Writer)?;
+    let mut writer = FastaWriter::new(out, bases_per_line).map_err(ShiftError::Maker)?;
     let mut outputs = ShiftOutputs {
         reference: FastaOutputs::default(),
         chain: String::new(),
@@ -113,18 +131,17 @@ pub fn run(
             continue;
         }
 
-        let bases = reference
-            .query(name, 1, contig_length)
-            .map_err(ShiftError::Reference)?;
-        let (start, end) = bases.split_at(offset as usize);
-        let shift_back_offset = bases.len() as i32 - offset;
+        let shift_back_offset = contig_length - offset;
 
-        // `addToShiftedReference`: the tail, then the head, as two appends.
-        writer
-            .start_sequence_with(name, "", bases_per_line)
-            .map_err(ShiftError::Writer)?;
-        writer.append_bases(end).map_err(ShiftError::Writer)?;
-        writer.append_bases(start).map_err(ShiftError::Writer)?;
+        // `addToShiftedReference`: the tail, then the head.
+        writer.start(name, "").map_err(ShiftError::Maker)?;
+        let halves = [(offset + 1, contig_length), (1, offset)].map(|(start, end)| {
+            SimpleInterval::new(name, start, end).expect("both halves hold a base")
+        });
+        for_each_run(reference, &halves, unread, |_, _, bases| {
+            writer.append(bases)
+        })
+        .map_err(ShiftError::Maker)?;
 
         // `addToChainFile`: two records, each followed by its own length and a blank line.
         outputs.chain.push_str(&chain_string(
@@ -132,7 +149,7 @@ pub fn run(
             shift_back_offset,
             contig_length,
             offset,
-            bases.len() as i32,
+            contig_length,
             0,
             shift_back_offset,
             chain_id,
@@ -148,7 +165,7 @@ pub fn run(
             0,
             offset,
             shift_back_offset,
-            bases.len() as i32,
+            contig_length,
             chain_id,
         ));
         chain_id += 1;
@@ -166,7 +183,7 @@ pub fn run(
         ));
     }
 
-    outputs.reference = writer.close().map_err(ShiftError::Writer)?;
+    outputs.reference = writer.close().map_err(ShiftError::Maker)?;
     Ok(outputs)
 }
 

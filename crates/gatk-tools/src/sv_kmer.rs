@@ -40,24 +40,11 @@ fn mask(k: i32) -> i64 {
     1i64.wrapping_shl(k as u32).wrapping_sub(1)
 }
 
-/// `SVKmer.reverseComplementByteValueAsLong`.
-fn reverse_complement_byte(value: i64) -> i64 {
-    let value = value as i32;
-    (!(((value & 3) << 6)
-        | (((value >> 2) & 3) << 4)
-        | (((value >> 4) & 3) << 2)
-        | ((value >> 6) & 3)) as i64)
-        & 0xff
-}
-
-/// `SVKmer.reverseComplement(long)`, a byte at a time.
-fn reverse_complement_long(mut value: i64) -> i64 {
-    let mut result = reverse_complement_byte(value & 0xff);
-    for _ in 0..7 {
-        value >>= 8;
-        result = (result << 8) | reverse_complement_byte(value & 0xff);
-    }
-    result
+/// `SVKmer.reverseComplement(long)`: the 32 bases backwards, each complemented.
+fn reverse_complement_long(value: i64) -> i64 {
+    const LOW: u64 = 0x5555_5555_5555_5555;
+    let backwards = (!value as u64).reverse_bits();
+    ((backwards >> 1 & LOW) | (backwards & LOW) << 1) as i64
 }
 
 impl SvKmerLong {
@@ -189,6 +176,63 @@ impl Iterator for Kmerizer<'_> {
     }
 }
 
+/// [`Kmerizer`] with a `kSpace` of 1, each k-mer canonical, for an odd K that a k-mer's halves hold: the
+/// other strand is rolled on beside this one.
+pub struct CanonicalKmers<'a> {
+    bases: std::slice::Iter<'a, u8>,
+    k: u32,
+    valid: u32,
+    forward: SvKmerLong,
+    reverse: SvKmerLong,
+}
+
+impl<'a> CanonicalKmers<'a> {
+    pub fn holds(k: i32) -> bool {
+        k & 1 == 1 && (3..=63).contains(&k)
+    }
+
+    pub fn new(seq: &'a [u8], k: i32) -> CanonicalKmers<'a> {
+        assert!(Self::holds(k), "a K of {k}");
+        CanonicalKmers {
+            bases: seq.iter(),
+            k: k as u32,
+            valid: 0,
+            forward: SvKmerLong::default(),
+            reverse: SvKmerLong::default(),
+        }
+    }
+}
+
+impl Iterator for CanonicalKmers<'_> {
+    type Item = SvKmerLong;
+
+    #[inline]
+    fn next(&mut self) -> Option<SvKmerLong> {
+        let k = self.k;
+        for base in self.bases.by_ref() {
+            if !matches!(base, b'a' | b'A' | b'c' | b'C' | b'g' | b'G' | b't' | b'T') {
+                self.valid = 0;
+                continue;
+            }
+            let code = i64::from(two_bits(*base));
+            self.forward = self.forward.successor(code, k as i32);
+            let SvKmerLong { high, low } = self.reverse;
+            self.reverse = SvKmerLong {
+                high: high >> 2 | (3 - code) << (k - 2),
+                low: low >> 2 | (high & 3) << (k - 2),
+            };
+            self.valid += 1;
+            if self.valid >= k {
+                return Some(match self.forward.high & 1 {
+                    0 => self.forward,
+                    _ => self.reverse,
+                });
+            }
+        }
+        None
+    }
+}
+
 /// `SVKmerShort`, for the K of 31 `FermiLiteAssemblyHandler` looks for shadowed contigs with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SvKmerShort(pub i64);
@@ -301,6 +345,95 @@ impl<'a> DustFilteredKmerizer<'a> {
     }
 }
 
+impl DustFilteredKmerizer<'_> {
+    /// The next k-mer, with where in the sequence it starts.
+    pub fn next_at(&mut self) -> Option<(SvKmerLong, usize)> {
+        let start = self.index.wrapping_sub(self.k as usize);
+        self.next().map(|kmer| (kmer, start))
+    }
+}
+
+/// What a [`DustFilteredKmerizer`] gives of a window of K bases that it did not refuse.
+pub fn kmer_of(window: &[u8], k: i32) -> SvKmerLong {
+    // A K-mer keeps two halves of K bits each and no more than 63.
+    let mask = mask(k);
+    if k > 63 {
+        let kept = &window[window.len() - 64..];
+        return (kept.iter()).fold(SvKmerLong::default(), |kmer, base| {
+            kmer.successor(i64::from(two_bits(*base)), k)
+        });
+    }
+    let mut bits = 0u128;
+    let (eights, rest) = window.as_chunks::<8>();
+    for eight in eights {
+        let eight = u64::from_be_bytes(*eight);
+        let codes = (eight >> 1) & 0x0303_0303_0303_0303;
+        let codes = codes ^ ((codes >> 1) & 0x0101_0101_0101_0101);
+        let codes = (codes | (codes >> 6)) & 0x000f_000f_000f_000f;
+        let codes = (codes | (codes >> 12)) & 0x0000_00ff_0000_00ff;
+        bits = bits << 16 | u128::from((codes | (codes >> 24)) & 0xffff);
+    }
+    for base in rest {
+        bits = bits << 2 | u128::from(two_bits(*base));
+    }
+    SvKmerLong {
+        high: (bits >> k) as i64 & mask,
+        low: bits as i64 & mask,
+    }
+}
+
+/// Sequences with two bits to a base, for the k-mers that are in them. What is not a base is an A.
+#[derive(Default)]
+pub struct PackedBases(Vec<u8>);
+
+impl PackedBases {
+    /// What a k-mer may have after the byte its last base is in.
+    const ROOM: usize = 16;
+
+    /// Adds a sequence, and gives the place of its first base.
+    pub fn push(&mut self, sequence: &[u8]) -> usize {
+        let start = self.0.len().saturating_sub(Self::ROOM);
+        self.0.truncate(start);
+        let code = |base: &u8| match base {
+            b'a' | b'A' | b'c' | b'C' | b'g' | b'G' | b't' | b'T' => two_bits(*base),
+            _ => 0,
+        };
+        self.0.extend((sequence.chunks(4)).map(|four| {
+            let byte = four.iter().fold(0, |byte, base| byte << 2 | code(base));
+            byte << (2 * (4 - four.len()))
+        }));
+        self.0.resize(self.0.len() + Self::ROOM, 0);
+        start * 4
+    }
+
+    /// What a [`DustFilteredKmerizer`] gives of the K bases from a place on.
+    #[inline]
+    pub fn kmer(&self, place: usize, k: i32) -> SvKmerLong {
+        if k > 63 {
+            let end = place + k as usize;
+            return (end - 64..end).fold(SvKmerLong::default(), |kmer, at| {
+                let code = self.0[at / 4] >> (6 - 2 * (at % 4)) & 3;
+                kmer.successor(i64::from(code), k)
+            });
+        }
+        let bytes = &self.0[place / 4..place / 4 + 17];
+        let shift = 2 * (place % 4);
+        let window = u128::from_be_bytes(bytes[..16].try_into().expect("sixteen bytes"));
+        let bits = window << shift | u128::from(bytes[16]) >> (8 - shift);
+        let bits = bits >> (128 - 2 * k);
+        SvKmerLong {
+            high: (bits >> k) as i64 & mask(k),
+            low: bits as i64 & mask(k),
+        }
+    }
+}
+
+/// A, C, G and T, in either case, as 0 to 3.
+fn two_bits(base: u8) -> u8 {
+    let code = (base >> 1) & 3;
+    code ^ (code >> 1)
+}
+
 impl Iterator for DustFilteredKmerizer<'_> {
     type Item = SvKmerLong;
 
@@ -337,6 +470,63 @@ mod tests {
         let polya = vec![b'A'; 20];
         assert_eq!(DustFilteredKmerizer::new(&polya, 7, 5).count(), 0);
         assert_eq!(DustFilteredKmerizer::new(&polya, 7, 10).count(), 14);
+    }
+
+    #[test]
+    fn a_window_gives_the_kmer_the_walk_gave() {
+        let bases: Vec<u8> = (0..400u32)
+            .map(|at| {
+                b"ACGTacgtN"[(at * at / 3 + at / 7) as usize % if at % 90 == 0 { 9 } else { 8 }]
+            })
+            .collect();
+        for k in [4, 7, 21, 31, 32, 33, 51, 62, 63, 64, 65, 95, 127, 128, 131] {
+            let mut kmers = DustFilteredKmerizer::new(&bases, k, i32::MAX);
+            let mut seen = 0;
+            while let Some((kmer, start)) = kmers.next_at() {
+                assert_eq!(kmer, kmer_of(&bases[start..start + k as usize], k), "{k}");
+                seen += 1;
+            }
+            assert!(seen > 50, "{k}: {seen}");
+        }
+    }
+
+    #[test]
+    fn a_packed_sequence_has_the_kmers_of_its_places() {
+        let bases: Vec<u8> = (0..300u32)
+            .map(|at| b"acgTACGt"[(at * at / 5 + at / 3) as usize % 8])
+            .collect();
+        for k in [5, 31, 51, 62, 63, 65, 71] {
+            let mut packed = PackedBases::default();
+            packed.push(b"ACGTN");
+            let start = packed.push(&bases);
+            packed.push(b"TT");
+            let mut kmers = DustFilteredKmerizer::new(&bases, k, i32::MAX);
+            let mut found = 0;
+            while let Some((kmer, at)) = kmers.next_at() {
+                assert_eq!(packed.kmer(start + at, k), kmer, "K {k} at {at}");
+                found += 1;
+            }
+            assert_eq!(found, 301 - k);
+        }
+    }
+
+    #[test]
+    fn both_strands_rolled_on_give_the_canonical_kmers() {
+        let bases: Vec<u8> = (0..500u32)
+            .map(|at| {
+                b"ACGTacgtN"[(at * at / 3 + at / 7) as usize % if at % 90 == 0 { 9 } else { 8 }]
+            })
+            .collect();
+        for k in [3, 5, 31, 33, 51, 61, 63] {
+            let one_by_one: Vec<SvKmerLong> = Kmerizer::new(&bases, k, 1)
+                .map(|kmer| kmer.canonical(k))
+                .collect();
+            assert!(one_by_one.len() > 50);
+            assert_eq!(
+                CanonicalKmers::new(&bases, k).collect::<Vec<_>>(),
+                one_by_one
+            );
+        }
     }
 
     #[test]

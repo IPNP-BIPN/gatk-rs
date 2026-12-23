@@ -39,9 +39,11 @@
 //! gcnvkernel GATK's own scripts (`src/python/`, verbatim), as the reference does, and the
 //! segmenter's native port (`gatk_tools::gcnv_segments`) stays a library for now.
 use super::extract_variant_annotations_runner::{
-    labelled_walker_start, matrix, metadata, reduced, validate_output_files, LabelledStart,
+    labelled_walker_start, looked_through, looked_up, metadata, open_resources, reduced,
+    validate_output_files, write_annotations, Columns, LabelledStart, Resource,
 };
 use super::*;
+use gatk_tools::create_read_count_panel_of_normals::MAXIMUM_CHUNK_SIZE;
 use gatk_tools::empirical_distribution::EmpiricalDistribution;
 use gatk_tools::extract_variant_annotations as extract;
 use gatk_tools::h5py_scores;
@@ -110,19 +112,25 @@ fn check_isolation_forest_packages() -> Result<(), Thrown> {
 }
 
 /// `PythonScriptExecutor.checkPythonEnvironmentForPackage`, package by package: the reference's
-/// answer on a machine without `python` or without the package, which the port gives too.
+/// answer on a machine without `python` or without the package, which the port gives too. One
+/// interpreter that imports them all, as a sound environment does, has answered for each.
 fn check_python_packages(packages: &[&str]) -> Result<(), Thrown> {
+    let imports = |script: String| {
+        std::process::Command::new("python")
+            .args(["-c", &script])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if on_the_path("python") && imports(format!("import {}\n", packages.join(", "))) {
+        return Ok(());
+    }
     for package in packages {
         if !on_the_path("python") {
             return Err(import_stop(package));
         }
-        let imported = std::process::Command::new("python")
-            .args(["-c", &format!("import {package}\n")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !imported {
+        if !imports(format!("import {package}\n")) {
             return Err(Thrown::non_user(
                 "java.lang.RuntimeException",
                 format!(
@@ -569,18 +577,12 @@ fn java_tmp_dir(parser: &Parser) -> String {
 }
 
 /// `LabeledVariantAnnotationsData.subsetAnnotationsToTemporaryFile`'s file, once `subset` has
-/// made its checks: the names and the rows as one chunk.
+/// made its checks.
 fn subset_file(tmp_dir: &str, names: &[String], rows: &[&Vec<f64>]) -> Result<TempFile, Thrown> {
     let temp = TempFile::new(tmp_dir, "subset.annot", ".hdf5")?;
     let mut file = Hdf5File::new();
-    file.string_array("/annotations/names", names);
-    file.double_array("/annotations/num_rows", &[rows.len() as f64]);
-    file.double_array("/annotations/num_columns", &[names.len() as f64]);
-    file.double_array("/annotations/num_chunks", &[1.0]);
-    file.double_matrix(
-        "/annotations/chunk_0",
-        &rows.iter().map(|row| (*row).clone()).collect::<Vec<_>>(),
-    );
+    let values = rows.iter().flat_map(|row| row.iter().copied()).collect();
+    write_annotations(&mut file, names, values, MAXIMUM_CHUNK_SIZE);
     write_file(&temp.0, &file.to_bytes())?;
     Ok(temp)
 }
@@ -1604,45 +1606,233 @@ impl ScoreKeys {
     }
 }
 
+/// What a record's scores are written from, and how far through them the pass is.
+#[derive(Clone)]
+struct Rescorer<'a> {
+    start: &'a LabelledStart,
+    keys: &'a ScoreKeys,
+    double_format: &'a str,
+    /// Per datum, in the first pass's order: its score, and whether it is a SNP.
+    scores: &'a [f64],
+    is_snp: &'a [bool],
+    labels: &'a [(String, Vec<bool>)],
+    /// The first datum not yet written.
+    next: usize,
+    /// The sensitivity a score converts to and the threshold on it, of SNPs and of indels.
+    snp: (&'a Option<EmpiricalDistribution>, Option<f64>),
+    indel: (&'a Option<EmpiricalDistribution>, Option<f64>),
+}
+
+/// The first pass over one record: the rows of its alleles that are extracted.
+fn extract_rows(
+    variant: &htsjdk_vcf::variant::VariantContext,
+    start: &LabelledStart,
+    resources: &mut [Resource],
+    rows: &mut Columns,
+) -> Result<(), Thrown> {
+    let record = reduced(variant);
+    for found in metadata(variant, &record, resources, &start.arguments, true)? {
+        rows.push(extract::row(
+            &record,
+            &found,
+            &start.names,
+            start.allele_specific,
+        ));
+    }
+    Ok(())
+}
+
 /// `ScoreVariantAnnotations`.
 pub fn score_variant_annotations(parser: &Parser) -> Outcome {
-    let VariantWalkerStart {
-        input,
-        text,
-        intervals,
-        ..
-    } = variant_walker_startup(parser, "ScoreVariantAnnotations")?;
-    let keep = crate::runners::variant_output_filter(parser, intervals.as_deref())?;
+    let tool = "ScoreVariantAnnotations";
     let prefix = require(parser, "output");
-    let mut file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(failure.error.message()),
-    })?;
-    // The records are not held while the resources load: each pass reads them again from the
-    // text, which this read has already refused if it is malformed.
-    let records_read = std::mem::take(&mut file.records).len();
-    let read_records = || -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
-        let records = htsjdk_vcf::reader::read_vcf(&text)
-            .map_err(|failure| Thrown::user(failure.error.message()))?
-            .records;
-        debug_assert_eq!(records.len(), records_read);
-        Ok(records)
+    // Each pass is a reading of the file. A refusal in the first leaves nothing behind, and the
+    // tool then reads the whole file and refuses in its own order.
+    let columns = |start: &LabelledStart| {
+        let omit = flag(parser, "omit-alleles-in-hdf5");
+        Columns::new(&start.sorted_labels, start.allele_specific, omit)
     };
+    let first_pass = || {
+        let input = StreamedVariants::open(parser, tool)?;
+        drop(variant_output_filter(parser, input.walker.intervals.as_deref()).ok()?);
+        let mut opened = open_resources(parser, true).ok()?;
+        let header = &input.file.header;
+        let start = labelled_walker_start(parser, &prefix, &header.lines, &opened).ok()?;
+        let mut resources = looked_up(&mut opened, header, &start.arguments).ok()?;
+        let mut extracted = columns(&start);
+        input.each(|record| extract_rows(&record, &start, &mut resources, &mut extracted).ok())?;
+        looked_through(resources).ok()?;
+        Some((input.file.header, start, extracted))
+    };
+    if let Some((header, start, extracted)) = first_pass() {
+        return score_annotations(
+            parser,
+            &header,
+            &start,
+            || Ok(extracted),
+            |header, rescorer| {
+                let streamed = StreamedVariants::open(parser, tool).and_then(|input| {
+                    let mut rescorer = rescorer.clone();
+                    let (output, header) = (&start.vcf_path, header.clone());
+                    let of = |record| rescorer.of(record).ok().map(Some);
+                    let writer = write_streamed(parser, &input, output, false, header, of)?;
+                    put_in_place(parser, writer)
+                });
+                if let Some(written) = streamed {
+                    return written;
+                }
+                let whole = WholeVariants::read(parser, tool)?;
+                whole.write_rescored(parser, &start.vcf_path, header, rescorer)
+            },
+        );
+    }
+    let whole = WholeVariants::read(parser, tool)?;
+    let mut opened = open_resources(parser, false)?;
+    let start = labelled_walker_start(parser, &prefix, &whole.file.header.lines, &opened)?;
+    score_annotations(
+        parser,
+        &whole.file.header,
+        &start,
+        || {
+            let mut resources = looked_up(&mut opened, &whole.file.header, &start.arguments)?;
+            let mut extracted = columns(&start);
+            for record in whole.traversed()? {
+                extract_rows(record, &start, &mut resources, &mut extracted)?;
+            }
+            Ok(extracted)
+        },
+        |header, rescorer| whole.write_rescored(parser, &start.vcf_path, header, rescorer),
+    )
+}
+
+/// The callset held whole, for an input or intervals that cannot be read one record at a time.
+struct WholeVariants {
+    walker: VariantWalkerStart,
+    file: htsjdk_vcf::reader::VcfFile,
+}
+
+impl WholeVariants {
+    fn read(parser: &Parser, tool: &str) -> Result<WholeVariants, Thrown> {
+        let walker = variant_walker_startup(parser, tool)?;
+        drop(variant_output_filter(parser, walker.intervals.as_deref())?);
+        let file = parsed_vcf(&walker.input, &walker.text)?;
+        Ok(WholeVariants { walker, file })
+    }
+
+    fn traversed(&self) -> Result<Vec<&htsjdk_vcf::variant::VariantContext>, Thrown> {
+        let intervals = self.walker.intervals.as_deref();
+        variants_in_traversal(&self.file.records, intervals, &self.walker.input)
+    }
+
+    fn write_rescored(
+        &self,
+        parser: &Parser,
+        output: &str,
+        mut header: htsjdk_vcf::VcfHeader,
+        mut rescorer: Rescorer,
+    ) -> Result<(), Thrown> {
+        let intervals = self.walker.intervals.as_deref();
+        let keep = variant_output_filter(parser, intervals)?;
+        let mut written = Vec::new();
+        for record in self.traversed()? {
+            // `IntervalFilteringVcfWriter` drops a record at the writer; the scores file holds it.
+            written.extend(Some(rescorer.of(record.clone())?).filter(&keep));
+        }
+        apply_sites_only(parser, &mut header, &mut written);
+        let text = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        write_variant_output(parser, output, &text)
+    }
+}
+
+impl Rescorer<'_> {
+    /// The second pass over one record: `writeExtractedVariantToVCF`, and a record nothing was
+    /// extracted from as it was read.
+    fn of(
+        &mut self,
+        mut out: htsjdk_vcf::variant::VariantContext,
+    ) -> Result<htsjdk_vcf::variant::VariantContext, Thrown> {
+        use htsjdk_vcf::variant::Value;
+        // What is extracted does not depend on the resources, and what they said is in the labels.
+        let arguments = &self.start.arguments;
+        let found = metadata(&out, &reduced(&out), &mut [], arguments, true)?;
+        if found.is_empty() {
+            return Ok(out);
+        }
+        let own = self.next..(self.next + found.len()).min(self.scores.len());
+        self.next = own.end;
+        for (label, rows) in self.labels {
+            if rows[own.clone()].contains(&true) {
+                set_attribute(&mut out, label, Value::Bool(true));
+            }
+        }
+        let (own_scores, own_snp) = (&self.scores[own.clone()], &self.is_snp[own]);
+        // `Collections.max` and `indexOf` over boxed doubles, where `NaN` is the greatest.
+        let score = own_scores
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, |best, x| {
+                if x.is_nan() || (!best.is_nan() && x > best) {
+                    x
+                } else {
+                    best
+                }
+            });
+        let index = own_scores
+            .iter()
+            .position(|x| x.to_bits() == score.to_bits())
+            .unwrap_or(0);
+        let snp_max = own_snp.get(index).copied().unwrap_or(false);
+        set_attribute(
+            &mut out,
+            &self.keys.score,
+            Value::Str(format_score(self.double_format, score)?),
+        );
+        if let Some(key) = &self.keys.snp {
+            set_attribute(&mut out, key, Value::Bool(snp_max));
+        }
+        let (converter, threshold) = if snp_max { self.snp } else { self.indel };
+        if let Some(converter) = converter {
+            let sensitivity = 1.0 - converter.cumulative_probability(score);
+            set_attribute(
+                &mut out,
+                &self.keys.calibration,
+                Value::Str(format_score(self.double_format, sensitivity)?),
+            );
+            if threshold.is_some_and(|threshold| sensitivity >= threshold) {
+                let filters = out.filters.get_or_insert_with(Vec::new);
+                if !filters.contains(&self.keys.filter) {
+                    filters.push(self.keys.filter.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The tool around its two passes: `first` gives the rows of every extracted record, and `second`
+/// writes the callset.
+fn score_annotations(
+    parser: &Parser,
+    input_header: &htsjdk_vcf::VcfHeader,
+    start: &LabelledStart,
+    first: impl FnOnce() -> Result<Columns, Thrown>,
+    second: impl FnOnce(htsjdk_vcf::VcfHeader, Rescorer) -> Result<(), Thrown>,
+) -> Outcome {
     let LabelledStart {
         annotations_path,
         vcf_path,
-        resources,
         arguments: walker_arguments,
-        allele_specific,
         names,
         sorted_labels,
-    } = labelled_walker_start(parser, &prefix, &file.header.lines)?;
+        ..
+    } = start;
+    let prefix = require(parser, "output");
 
     // `createVCFWriter` opens the file, and `writeHeader` leaves its bytes in the writer's buffer.
-    write_file(&vcf_path, b"")?;
+    write_file(vcf_path, b"")?;
     let keys = ScoreKeys::of(parser)?;
-    let mut header = scored_header(parser, &file.header, &sorted_labels, &keys);
+    let header = scored_header(parser, input_header, sorted_labels, &keys);
 
     // `afterOnTraversalStart`, whose other three `Utils.nonNull` the header has answered.
     if argument(parser, "double-format").is_none() {
@@ -1732,61 +1922,23 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     validate_output_files(&[&scores_path])?;
 
     // The first pass. The annotations file is written before anything scores it.
-    let records = read_records()?;
-    let traversed = traversal_indices(&records, intervals.as_deref(), &input)?;
-    let mut uses = vec![0usize; records.len()];
-    for &index in &traversed {
-        uses[index] += 1;
-    }
-    let mut slots: Vec<Option<htsjdk_vcf::variant::VariantContext>> =
-        records.into_iter().map(Some).collect();
-    let mut extracted: Vec<Vec<extract::Row>> = Vec::new();
-    for &index in &traversed {
-        // Freed on its last use: the second pass reads the records again.
-        uses[index] -= 1;
-        let record = if uses[index] == 0 {
-            slots[index].take()
-        } else {
-            slots[index].clone()
-        }
-        .expect("a record not yet moved out");
-        let reduced_record = reduced(&record);
-        let found = metadata(&reduced_record, &resources, &walker_arguments, true)?;
-        if !found.is_empty() {
-            extracted.push(
-                found
-                    .iter()
-                    .map(|e| extract::row(&reduced_record, e, &names, allele_specific))
-                    .collect(),
-            );
-        }
-    }
-    drop(slots);
+    let extracted = first()?;
+    let labels = extracted.labels.clone();
     let any_extracted = !extracted.is_empty();
     if any_extracted {
-        write_file(
-            &annotations_path,
-            &matrix(
-                &extracted,
-                &names,
-                &sorted_labels,
-                allele_specific,
-                flag(parser, "omit-alleles-in-hdf5"),
-            ),
-        )?;
+        write_file(annotations_path, &extracted.into_hdf5(names))?;
     }
-    drop(extracted);
 
     // `readAnnotationsAndWriteScoresToHDF5`, from the file the pass just wrote.
     let tmp_dir = java_tmp_dir(parser);
     let python = (backend == "PYTHON_SCRIPT")
         .then(|| (script.as_deref().unwrap_or_default(), tmp_dir.as_str()));
-    let mut scores = Vec::new().into_iter();
-    let mut is_snp = Vec::new().into_iter();
+    let mut scores = Vec::new();
+    let mut is_snp = Vec::new();
     if any_extracted {
-        let names = read_annotation_names(&annotations_path)?;
-        let rows = read_annotation_rows(&annotations_path)?;
-        let snp = read_label(&annotations_path, extract::SNP_LABEL)?;
+        let names = read_annotation_names(annotations_path)?;
+        let rows = read_annotation_rows(annotations_path)?;
+        let snp = read_label(annotations_path, extract::SNP_LABEL)?;
         let mut all = vec![f64::NAN; rows.len()];
         if wants(extract::VariantType::Snp) {
             score_variant_type(&model_prefix, "snp", &names, &rows, &snp, &mut all, python)?;
@@ -1806,8 +1958,8 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         let mut file = Hdf5File::new();
         file.double_array("/data/scores", &all);
         write_file(&scores_path, &file.to_bytes())?;
-        scores = all.into_iter();
-        is_snp = snp.into_iter();
+        scores = all;
+        is_snp = snp;
     }
     let distribution = |calibration: &Option<Vec<f64>>| -> Result<_, Thrown> {
         match calibration {
@@ -1820,101 +1972,19 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     let indel_converter = distribution(&indel_calibration)?;
     let double_format = argument(parser, "double-format").unwrap_or_default();
 
-    // The second pass: `writeExtractedVariantToVCF`, and an unextracted record as it was read.
-    use htsjdk_vcf::variant::Value;
-    // Each record is moved out of the file on its last use rather than cloned, so the input and the
-    // output are not both held whole.
-    let records = read_records()?;
-    let mut uses = vec![0usize; records.len()];
-    for &index in &traversed {
-        uses[index] += 1;
-    }
-    let mut slots: Vec<Option<htsjdk_vcf::variant::VariantContext>> =
-        records.into_iter().map(Some).collect();
-    // `write_vcf`, a record at a time, so a scored record is dropped once it is text. The first
-    // encoding failure is kept and returned after the loop, where `write_vcf` would have met it.
-    let sites_only = flag(parser, "sites-only-vcf-output");
-    apply_sites_only(parser, &mut header, &mut []);
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
-    let mut vcf = header.write();
-    let mut encoded = Ok(());
-    for index in traversed {
-        uses[index] -= 1;
-        let mut out = if uses[index] == 0 {
-            slots[index].take()
-        } else {
-            slots[index].clone()
-        }
-        .expect("a record not yet moved out");
-        let reduced_record = reduced(&out);
-        let found = metadata(&reduced_record, &resources, &walker_arguments, true)?;
-        if !found.is_empty() {
-            let labels: std::collections::BTreeSet<&String> =
-                found.iter().flat_map(|e| &e.labels).collect();
-            for label in labels {
-                set_attribute(&mut out, label, Value::Bool(true));
-            }
-            let count = if allele_specific {
-                found.iter().map(|e| e.alternates.len()).sum()
-            } else {
-                1
-            };
-            let own_scores: Vec<f64> = scores.by_ref().take(count).collect();
-            let own_snp: Vec<bool> = is_snp.by_ref().take(count).collect();
-            // `Collections.max` and `indexOf` over boxed doubles, where `NaN` is the greatest.
-            let score = own_scores
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, |best, x| {
-                    if x.is_nan() || (!best.is_nan() && x > best) {
-                        x
-                    } else {
-                        best
-                    }
-                });
-            let index = own_scores
-                .iter()
-                .position(|x| x.to_bits() == score.to_bits())
-                .unwrap_or(0);
-            let snp_max = own_snp.get(index).copied().unwrap_or(false);
-            set_attribute(
-                &mut out,
-                &keys.score,
-                Value::Str(format_score(&double_format, score)?),
-            );
-            if let Some(key) = &keys.snp {
-                set_attribute(&mut out, key, Value::Bool(snp_max));
-            }
-            let (converter, threshold) = if snp_max {
-                (&snp_converter, snp_threshold)
-            } else {
-                (&indel_converter, indel_threshold)
-            };
-            if let Some(converter) = converter {
-                let sensitivity = 1.0 - converter.cumulative_probability(score);
-                set_attribute(
-                    &mut out,
-                    &keys.calibration,
-                    Value::Str(format_score(&double_format, sensitivity)?),
-                );
-                if threshold.is_some_and(|threshold| sensitivity >= threshold) {
-                    let filters = out.filters.get_or_insert_with(Vec::new);
-                    if !filters.contains(&keys.filter) {
-                        filters.push(keys.filter.clone());
-                    }
-                }
-            }
-        }
-        if sites_only {
-            out.genotypes = Vec::new().into();
-        }
-        // `IntervalFilteringVcfWriter` drops a record at the writer; the scores file holds it still.
-        if encoded.is_ok() && keep(&out) {
-            encoded = encoder.encode_into(&out, &mut vcf);
-            vcf.push('\n');
-        }
-    }
-    encoded.map_err(|error| Thrown::user(format!("{error:?}")))?;
-    write_variant_output(parser, &vcf_path, &vcf)?;
+    second(
+        header,
+        Rescorer {
+            start,
+            keys: &keys,
+            double_format: &double_format,
+            scores: &scores,
+            is_snp: &is_snp,
+            labels: &labels,
+            next: 0,
+            snp: (&snp_converter, snp_threshold),
+            indel: (&indel_converter, indel_threshold),
+        },
+    )?;
     Ok(None)
 }

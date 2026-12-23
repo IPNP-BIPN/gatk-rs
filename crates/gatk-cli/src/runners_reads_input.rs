@@ -370,7 +370,7 @@ fn cram_records(
     needs_end: bool,
     counted: bool,
 ) -> impl Iterator<Item = Result<htsjdk_bam::record::BamRecord, Thrown>> {
-    let (path, reference) = (path.to_path_buf(), reference.map(std::path::PathBuf::from));
+    let (path, reference) = (path.to_path_buf(), reference.map(str::to_string));
     let (sender, containers) = std::sync::mpsc::sync_channel(1);
     let decode = move || -> Result<(), Thrown> {
         let _pool = rayon::ThreadPoolBuilder::new()
@@ -381,7 +381,7 @@ fn cram_records(
         let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
         let mut containers = Containers::open(&path, query)?;
         let mut fasta: Box<dyn htsjdk_cram::reader::ReferenceSource> = match &reference {
-            Some(reference) => Box::new(htsjdk_cram::reader::FastaReference::open(reference)),
+            Some(reference) => cram_reference(reference),
             // `CRAMLazyReferenceSource`, which throws for the first sequence a slice needs.
             None => Box::new(htsjdk_cram::reader::LazyReference),
         };
@@ -392,7 +392,8 @@ fn cram_records(
             let header = htsjdk_cram::reader::CramReader::from_read(&preamble[..])
                 .map_err(cram_refusal)?
                 .header;
-            let decoder = || super::cram_decode::Decoder::new(&header, reference, counted);
+            let decoder =
+                || super::cram_decode::Decoder::new(&header, Path::new(reference), counted);
             decoders = decoder().zip(decoder());
         }
         let (mut certain, mut uncertain) = (0, 0);

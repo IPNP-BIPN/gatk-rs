@@ -175,11 +175,9 @@ pub fn methylation_type_caller(
         let done = crate::locus_walker::for_each_streamed(
             reads,
             &header,
-            None,
             intervals,
             options,
             filter,
-            crate::locus_walker::SEGMENT_READS,
             |one| {
                 // The context `traverse` builds for a locus: the locus itself, backed by the FASTA.
                 let locus = SimpleInterval {

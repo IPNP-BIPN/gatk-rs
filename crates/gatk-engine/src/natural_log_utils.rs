@@ -241,15 +241,24 @@ pub fn normalize_from_log_to_linear_space_host_exp(
 /// `DimensionMismatchException` otherwise, and this returns `None` rather than modelling an
 /// exception nothing in G1.9 can produce.
 pub fn posteriors(log_priors: &[f64], log_likelihoods: &[f64]) -> Option<Vec<f64>> {
+    let mut posteriors = log_likelihoods.to_vec();
+    posteriors_in_place(log_priors, &mut posteriors)?;
+    Some(posteriors)
+}
+
+/// [`posteriors`], written over the log likelihoods.
+pub fn posteriors_in_place(log_priors: &[f64], log_likelihoods: &mut [f64]) -> Option<()> {
     if log_priors.len() != log_likelihoods.len() {
         return None;
     }
-    let summed: Vec<f64> = log_priors
-        .iter()
-        .zip(log_likelihoods)
-        .map(|(prior, likelihood)| prior + likelihood)
-        .collect();
-    normalize_from_log_to_linear_space(&summed).ok()
+    for (value, prior) in log_likelihoods.iter_mut().zip(log_priors) {
+        *value += prior;
+    }
+    let log_sum = log_sum_exp(log_likelihoods).ok()?;
+    for value in log_likelihoods {
+        *value = exp(*value - log_sum);
+    }
+    Some(())
 }
 
 /// `log1mexp(a)`: `log(1 - exp(a))` without losing precision.

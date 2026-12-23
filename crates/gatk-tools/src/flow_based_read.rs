@@ -206,6 +206,16 @@ pub(crate) fn malformed_ultima(group: &htsjdk_bam::header::ReadGroup) -> FlowRea
     )
 }
 
+/// `FlowBasedReadUtils.isFlowPlatform`: flow tags, and a read group of a flow platform. The Ultima
+/// group with no flow order, which GATK refuses here, is [`read_group_info`]'s refusal.
+pub fn is_flow_platform(read: &BamRecord, header: &SamHeader) -> bool {
+    has_flow_tags(read)
+        && gatk_engine::read_group::resolve(read, header)
+            .and_then(|group| group.attributes.get("PL"))
+            .and_then(platform)
+            .is_some()
+}
+
 /// `FlowBasedReadUtils.hasFlowTags`.
 pub fn has_flow_tags(read: &BamRecord) -> bool {
     [FLOW_MATRIX_TAG, OLD_TAG_KR, OLD_TAG_TI]
@@ -217,12 +227,12 @@ pub fn has_flow_tags(read: &BamRecord) -> bool {
 pub fn base_array_to_key(bases: &[u8], flow_order: &str) -> Option<Vec<i32>> {
     let flow = flow_order.as_bytes();
     let period = flow.len();
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(2 * bases.len());
     let mut loc = 0usize;
     let mut flow_number = 0usize;
     let mut period_guard = 0usize;
     while loc < bases.len() {
-        let flow_base = flow[flow_number % period];
+        let flow_base = flow[flow_number];
         if bases[loc] != flow_base && bases[loc] != b'N' {
             result.push(0);
             period_guard += 1;
@@ -239,6 +249,9 @@ pub fn base_array_to_key(bases: &[u8], flow_order: &str) -> Option<Vec<i32>> {
             period_guard = 0;
         }
         flow_number += 1;
+        if flow_number == period {
+            flow_number = 0;
+        }
     }
     Some(result)
 }
@@ -595,6 +608,14 @@ fn phred_to_prob(q: f64) -> f64 {
     gatk_engine::math_utils::java_math_pow(std::hint::black_box(10.0f64), -q / 10.0)
 }
 
+/// [`phred_to_prob`] of a quality, which is a signed byte.
+fn quality_to_prob(quality: u8) -> f64 {
+    static PROBS: std::sync::LazyLock<[f64; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|quality| phred_to_prob(f64::from(quality as u8 as i8)))
+    });
+    PROBS[usize::from(quality)]
+}
+
 /// `readFlowMatrix`, the production path, then `applyFilteringFlowMatrix`.
 fn read_flow_matrix(
     read: &BamRecord,
@@ -673,14 +694,14 @@ fn read_flow_matrix(
     let mut probs = vec![0.0; quals.len()];
     let mut t0_probs = vec![0.0; quals.len()];
     for i in 0..quals.len() {
-        probs[i] = phred_to_prob(f64::from(quals[i] as i8));
+        probs[i] = quality_to_prob(quals[i]);
         if special_zero {
             let t0 = t0.as_ref().expect("checked above");
             let value = *t0
                 .get(i)
                 .ok_or_else(|| FlowReadError::out_of_bounds(i as i64, t0.len()))?;
             // SAMUtils.fastqToPhred narrows to a byte.
-            t0_probs[i] = phred_to_prob(f64::from(value as i8));
+            t0_probs[i] = quality_to_prob(value as u8);
         }
     }
 
@@ -716,19 +737,26 @@ fn read_flow_matrix(
                 matrix[1][i] = matrix[1][i].max(prob0);
             }
         }
-        let mut total_error_prob = 0.0;
-        for row in matrix.iter().take(max_hmer as usize) {
-            total_error_prob += row[i];
-        }
-        let call_prob = MINIMAL_CALL_PROB.max(1.0 - total_error_prob);
-        matrix[run.min(max_hmer) as usize][i] = call_prob;
         qual_ofs += run as usize;
+    }
+    // Each flow's sum over the hmers, added up in their order, a row of the matrix at a time.
+    let mut total_error_probs = vec![0.0; key.len()];
+    for row in matrix.iter().take(max_hmer as usize) {
+        for (total, prob) in total_error_probs.iter_mut().zip(row) {
+            *total += prob;
+        }
+    }
+    for (i, total) in total_error_probs.iter().enumerate() {
+        matrix[key[i].min(max_hmer) as usize][i] = MINIMAL_CALL_PROB.max(1.0 - total);
     }
 
     let flow_order_bytes = flow_order.as_bytes();
     let mut flow_read = FlowRead {
-        flow_order: (0..key.len())
-            .map(|i| flow_order_bytes[i % flow_order_bytes.len()])
+        flow_order: flow_order_bytes
+            .iter()
+            .copied()
+            .cycle()
+            .take(key.len())
             .collect(),
         key,
         max_hmer,
@@ -813,11 +841,10 @@ impl FlowRead {
         }
         // clipProbs
         let threshold = min * 3.0;
-        for i in 0..self.max_hmer as usize {
-            for j in 0..flows {
-                if self.matrix[i][j] <= threshold && self.key[j] != i as i32 {
-                    self.matrix[i][j] = min;
-                }
+        for (i, row) in self.matrix[..self.max_hmer as usize].iter_mut().enumerate() {
+            for (cell, key) in row.iter_mut().zip(&self.key) {
+                let clipped = (*cell <= threshold) & (*key != i as i32);
+                *cell = if clipped { min } else { *cell };
             }
         }
         if args.symmetric_indels {

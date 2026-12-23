@@ -57,13 +57,13 @@
 // `VCFCodec.decodeLoc` and `BEDCodec.decodeLoc` are the codec's rather than this tool's, and two
 // tools reach them now, so they live in [`crate::feature_codec`]. They are re-exported here
 // because a caller that indexes a file names this module, not the codec.
-pub use crate::feature_codec::{codec_for, feature_of_line, features, Codec};
+pub use crate::feature_codec::{codec_for, feature_of_line, features, features_by, Codec};
 
 use htsjdk_tribble::index::{IntervalChrIndex, TribbleIndex, INTERVAL_TREE, LINEAR, VERSION};
 use htsjdk_tribble::index_write::{
     BalanceApproach, BuiltIndex, DynamicIndexCreator, Feature, LinearIndexCreator,
 };
-use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator};
+use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndex, TabixIndexCreator};
 
 /// `OPTIMAL_GVCF_INDEX_BIN_SIZE`.
 pub const OPTIMAL_GVCF_INDEX_BIN_SIZE: i32 = 128_000;
@@ -172,6 +172,76 @@ impl Source {
     }
 }
 
+/// The codec a file is indexed with: the walkers' own, or one of two that only this tool reads
+/// here, both known by the file's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexCodec {
+    Walker(Codec),
+    /// `GencodeGtfCodec` and `EnsemblGtfCodec`, which takes any `.gtf` the first does not: one
+    /// feature a gene, whose transcripts, exons and the rest are read into it.
+    // shortcut: the lines under a gene are not checked, so a malformed one is indexed over where
+    // GATK refuses the file, upgrade when a replay meets one.
+    Gtf,
+    /// `SAMPileupCodec`: one feature a line, of one base.
+    // shortcut: only the locus is read, so bases and qualities that disagree are indexed over
+    // where GATK refuses the file, upgrade when a replay meets one.
+    Pileup,
+}
+
+impl IndexCodec {
+    fn for_file(file_name: &str) -> Option<IndexCodec> {
+        let lower = file_name.to_lowercase();
+        let plain = [".gz", ".gzip", ".bgz", ".bgzf"]
+            .iter()
+            .find_map(|extension| lower.strip_suffix(extension))
+            .unwrap_or(&lower);
+        if let Some(codec) = codec_for(file_name) {
+            Some(IndexCodec::Walker(codec))
+        } else if lower.ends_with(".gtf") {
+            Some(IndexCodec::Gtf)
+        } else if plain.ends_with(".pileup") || plain.ends_with(".mpileup") {
+            Some(IndexCodec::Pileup)
+        } else {
+            None
+        }
+    }
+
+    fn feature(self, line: &str) -> Option<Feature> {
+        match self {
+            IndexCodec::Walker(codec) => feature_of_line(line, codec),
+            IndexCodec::Gtf => {
+                let columns: Vec<&str> = line.split('\t').take(5).collect();
+                if line.starts_with('#') || columns.get(2) != Some(&"gene") {
+                    return None;
+                }
+                Some(Feature {
+                    contig: columns[0].to_string(),
+                    start: columns.get(3)?.parse().ok()?,
+                    end: columns.get(4)?.parse().ok()?,
+                })
+            }
+            IndexCodec::Pileup => {
+                let columns = htsjdk_tribble::bed::split_bed_line(line.trim());
+                let start: i32 = columns.get(1)?.parse().ok()?;
+                Some(Feature {
+                    contig: columns[0].to_string(),
+                    start,
+                    end: start,
+                })
+            }
+        }
+    }
+
+    /// `getTabixFormat`. A `.gtf` name is never block compressed, so its codec is never asked.
+    fn tabix_format(self) -> TabixFormat {
+        match self {
+            IndexCodec::Walker(Codec::Vcf) => TabixFormat::VCF,
+            IndexCodec::Walker(Codec::Bed) => TabixFormat::BED,
+            IndexCodec::Gtf | IndexCodec::Pileup => TabixFormat::new(0, 1, 2, 0, b'#', 0),
+        }
+    }
+}
+
 /// `createAppropriateIndexInMemory`'s choice, made from the name alone.
 pub fn index_kind(file_name: &str) -> IndexKind {
     if file_name.ends_with(".gz") || file_name.ends_with(".bgz") {
@@ -271,12 +341,27 @@ pub fn build_tabix(
     file_name: &str,
     level: u32,
 ) -> Result<Vec<u8>, Refusal> {
-    let codec = codec_for(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
+    let codec = IndexCodec::for_file(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
         path: source.path.clone(),
     })?;
+    tabix_by(codec, compressed, source, level)
+}
+
+/// [`build_tabix`] of a VCF this run wrote, which is not read to see what it is: a pipe has nothing
+/// to read.
+pub fn build_vcf_tabix(compressed: &[u8], source: &Source, level: u32) -> Result<Vec<u8>, Refusal> {
+    tabix_by(IndexCodec::Walker(Codec::Vcf), compressed, source, level)
+}
+
+fn tabix_by(
+    codec: IndexCodec,
+    compressed: &[u8],
+    source: &Source,
+    level: u32,
+) -> Result<Vec<u8>, Refusal> {
     let (text, map) = block_map(compressed, &source.path)?;
-    let mut tabix = TabixStream::new(codec, &source.path);
-    for (feature, offset) in features(&text, codec) {
+    let mut tabix = TabixStream::with_format(codec.tabix_format(), &source.path);
+    for (feature, offset) in features_by(&text, |line| codec.feature(line)) {
         tabix.add(feature, map.virtual_offset(offset as usize));
     }
     tabix.finish(map.virtual_offset(map.text_length), level)
@@ -299,12 +384,13 @@ pub struct TabixStream {
 
 impl TabixStream {
     pub fn new(codec: Codec, path: &str) -> TabixStream {
+        TabixStream::with_format(IndexCodec::Walker(codec).tabix_format(), path)
+    }
+
+    fn with_format(format: TabixFormat, path: &str) -> TabixStream {
         TabixStream {
             path: path.to_string(),
-            creator: TabixIndexCreator::new(match codec {
-                Codec::Vcf => TabixFormat::VCF,
-                Codec::Bed => TabixFormat::BED,
-            }),
+            creator: TabixIndexCreator::new(format),
             last: None,
             visited: Vec::new(),
             ordering: None,
@@ -323,9 +409,15 @@ impl TabixStream {
             });
             return;
         }
+        let same_contig =
+            (self.last.as_ref()).is_some_and(|previous| previous.contig == feature.contig);
         if self.creating.is_none() {
-            // `featToString`, which is what the reference's own refusal quotes.
-            let description = format!("{}:{}-{}", feature.contig, feature.start, feature.end);
+            // `featToString`, which is what the reference's own refusal quotes: that of a contig
+            // met before, so never of a feature on the last one's.
+            let description = match same_contig {
+                true => String::new(),
+                false => format!("{}:{}-{}", feature.contig, feature.start, feature.end),
+            };
             let entry = FeatureRef {
                 contig: &feature.contig,
                 start: feature.start,
@@ -343,7 +435,7 @@ impl TabixStream {
                 });
             }
         }
-        if self.last.as_ref().map(|last| &last.contig) != Some(&feature.contig) {
+        if !same_contig {
             self.visited.push(feature.clone());
         }
         self.last = Some(feature);
@@ -352,6 +444,9 @@ impl TabixStream {
     /// `check_ordering`'s verdict on this feature after the ones before it.
     fn out_of_order(&self, feature: &Feature) -> Option<htsjdk_tribble::index_write::CreateError> {
         let previous = self.last.as_ref()?;
+        if previous.contig == feature.contig && previous.start <= feature.start {
+            return None;
+        }
         let mut witness: Vec<Feature> = Vec::new();
         if previous.contig == feature.contig {
             witness.push(previous.clone());
@@ -375,15 +470,122 @@ impl TabixStream {
                 path: self.path.clone(),
                 detail: format!("{}: {}", error.java_class(), error.message()),
             })?;
-        // `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`;
-        // the framing is done here rather than through `write_with` because the level is the
-        // RUN's and not htsjdk's, and htsjdk's own writer answers for htsjdk's default.
-        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-        std::io::Write::write_all(&mut writer, &index.write_body())
-            .expect("a vector never fails to be written to");
-        Ok(writer
-            .finish()
-            .expect("a vector never fails to be written to"))
+        Ok(written(&index, level))
+    }
+}
+
+/// `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`; the
+/// framing is done here rather than through `write_with` because the level is the RUN's and not
+/// htsjdk's, and htsjdk's own writer answers for htsjdk's default.
+fn written(index: &TabixIndex, level: u32) -> Vec<u8> {
+    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
+    std::io::Write::write_all(&mut writer, &index.write_body())
+        .expect("a vector never fails to be written to");
+    writer
+        .finish()
+        .expect("a vector never fails to be written to")
+}
+
+/// The index that Disq gives a VCF. `AllRefsTabixIndexCreator` makes it of the records alone, over
+/// the contigs of the header, and `TabixIndexMerger` moves it behind the header.
+/// shortcut: one part; of several, the first that has a window gives its pointer.
+pub struct DisqTabix {
+    contigs: Vec<String>,
+    creator: TabixIndexCreator,
+    /// The first contig that has a record, by its place.
+    first: usize,
+    /// The last record: its contig's place, its start, its end and its offset.
+    last: Option<(usize, i32, i32, i64)>,
+    refusal: Option<String>,
+}
+
+impl DisqTabix {
+    pub fn new(contigs: Vec<String>) -> DisqTabix {
+        DisqTabix {
+            refusal: (contigs.is_empty()).then(|| "object cannot be null.".to_string()),
+            contigs,
+            creator: TabixIndexCreator::new(TabixFormat::VCF),
+            first: 0,
+            last: None,
+        }
+    }
+
+    /// `offset` is counted from where the records start.
+    pub fn add(&mut self, feature: &Feature, offset: i64) {
+        if self.refusal.is_some() {
+            return;
+        }
+        let Feature {
+            contig, start, end, ..
+        } = feature;
+        let last = self.last.map(|(place, ..)| place);
+        let place = (last.filter(|&place| self.contigs[place] == *contig))
+            .or_else(|| self.contigs.iter().position(|name| name == contig));
+        let next = place.filter(|&place| last.is_none_or(|last| [last, last + 1].contains(&place)));
+        let Some(next) = next else {
+            let number = |place: Option<usize>| place.map_or(-1, |place| place as i64);
+            // shortcut: GATK names the whole `VariantContext`.
+            self.refusal = Some(format!(
+                "Sequence {contig}:{start}-{end} added out of order currentReferenceIndex: {}, \
+                 referenceIndex:{}",
+                number(last),
+                number(place),
+            ));
+            return;
+        };
+        let this = (next, *start, *end, offset);
+        if let Some(last) = self.last.filter(|last| (last.0, last.1) > (next, *start)) {
+            let [previous, next] = [last, this].map(|(place, start, end, offset)| {
+                format!(
+                    "TabixFeature{{referenceIndex={place}, start={start}, end={end}, \
+                     featureStartFilePosition={offset}, featureEndFilePosition=-1}}"
+                )
+            });
+            self.refusal = Some(format!(
+                "Features added out of order: previous ({previous}) > next ({next})"
+            ));
+            return;
+        }
+        let entry = FeatureRef {
+            contig,
+            start: *start,
+            end: *end,
+            description: contig,
+            sequence_length: 0,
+        };
+        self.refusal = (self.creator.add_feature(entry, offset).err()).map(|error| error.message());
+        self.first = last.map_or(next, |_| self.first);
+        self.last = Some(this);
+    }
+
+    /// Why a task cannot make this index.
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    /// The index of records that start at `records` and take up `length`.
+    pub fn finish(self, records: u64, length: i64, level: u32) -> Result<Vec<u8>, String> {
+        if let Some(refusal) = self.refusal {
+            return Err(refusal);
+        }
+        let made = self.creator.finish(length);
+        let mut index = made.map_err(|error| error.message())?;
+        // An empty window before the first record is moved with the others.
+        index.resolve_pointers(|pointer| records + pointer);
+        let mut contents = index.indices.into_iter().flatten();
+        index.indices = (0..self.contigs.len())
+            .map(|place| {
+                let empty = htsjdk_bam::index::IndexContent {
+                    reference_sequence: place as i32,
+                    bins: Vec::new(),
+                    linear_index: Vec::new(),
+                };
+                let content = (place >= self.first).then(|| contents.next()).flatten();
+                Some(content.unwrap_or(empty))
+            })
+            .collect();
+        index.sequence_names = self.contigs;
+        Ok(written(&index, level))
     }
 }
 
@@ -401,17 +603,14 @@ pub fn build_tabix_streamed(
     file_name: &str,
     level: u32,
 ) -> Option<Vec<u8>> {
-    let codec = codec_for(file_name)?;
-    let mut creator = TabixIndexCreator::new(match codec {
-        Codec::Vcf => TabixFormat::VCF,
-        Codec::Bed => TabixFormat::BED,
-    });
+    let codec = IndexCodec::for_file(file_name)?;
+    let mut creator = TabixIndexCreator::new(codec.tabix_format());
     // `check_ordering`'s state: each contig met, and the last feature.
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut last: Option<Feature> = None;
     let mut add = |line: &[u8], pointer: i64| -> Option<()> {
         let line = std::str::from_utf8(line).ok()?;
-        let Some(feature) = feature_of_line(line, codec) else {
+        let Some(feature) = codec.feature(line) else {
             return Some(());
         };
         let same_contig = last
@@ -498,10 +697,15 @@ pub fn write_tabix(
 
 /// `IndexFactory.createIndex` for the two branches that write a `.idx`, then `index.write(path)`.
 pub fn build(text: &str, source: &Source, file_name: &str) -> Result<Vec<u8>, Refusal> {
-    let codec = codec_for(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
+    let codec = IndexCodec::for_file(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
         path: source.path.clone(),
     })?;
-    build_from(&features(text, codec), text.len() as i64, source, file_name)
+    build_from(
+        &features_by(text, |line| codec.feature(line)),
+        text.len() as i64,
+        source,
+        file_name,
+    )
 }
 
 /// [`build`] over features already placed, each at the file offset its record starts at, in a

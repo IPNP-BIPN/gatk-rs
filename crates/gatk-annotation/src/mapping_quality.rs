@@ -117,6 +117,11 @@ pub fn raw_mapping_quality_data(likelihoods: &AlleleLikelihoods<BamRecord>) -> (
 ///
 /// The division is `long / (double)` and the square root is `Math.sqrt`, which IEEE-754 requires
 /// to be correctly rounded, so it is the one function in this file that needs no oracle.
+/// `RMSMappingQuality.finalizeRawMQ`'s deprecated branch: `sqrt(RAW_MQ / MQ_DP)`, formatted.
+pub fn rms_from_deprecated(square_sum: f64, num_of_reads: i32) -> String {
+    format_decimals(jmath::math::sqrt(square_sum / f64::from(num_of_reads)), 2)
+}
+
 pub fn rms_from_tuple(sum_of_squares: i64, num_of_reads: i64) -> String {
     format_decimals(
         jmath::math::sqrt(sum_of_squares as f64 / num_of_reads as f64),

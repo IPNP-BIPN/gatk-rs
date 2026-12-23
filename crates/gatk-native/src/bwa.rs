@@ -339,7 +339,7 @@ impl MemOptT {
     }
 }
 
-/// An opened image: the reference it holds, indexed for bwa-mem3 ([`ImageIndex`]).
+/// An opened image: the reference it holds, loaded into bwa-mem3 ([`ImageIndex`]).
 pub struct Index {
     image: PathBuf,
     names: Vec<String>,

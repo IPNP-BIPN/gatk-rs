@@ -126,8 +126,9 @@ The first two are bugs, reported for fixing; they are listed here until they are
 **Read and variant callers (HaplotypeCaller, HaplotypeCallerSpark, RampedHaplotypeCaller, Mutect2).**
 - An argument outside the set the port carries is refused by name ("`--x` is a HaplotypeCaller
   argument this port does not carry yet").
-- `--pair-hmm-implementation` takes only `LOGLESS_CACHING` and `FASTEST_AVAILABLE`, which resolve
-  to the same Java kernel. `AVX_LOGLESS_CACHING` and the others are refused.
+- `--pair-hmm-implementation` takes `FASTEST_AVAILABLE` (the default) and `LOGLESS_CACHING`, which give
+  the Java kernel's calls (docs/fgkl-and-lorikeet.md), and `AVX_LOGLESS_CACHING` (a port of GKL's
+  kernel, GATK's own default on an AVX host). The others are refused.
 - `--dragen-pd-pair-hmm-implementation` and `--likelihood-calculation-engine` beyond `PairHMM` and
   `FlowBased` are refused.
 - More than one `-I` is refused, so Mutect2 tumor-normal mode is not available. Tumor-only is not
@@ -138,7 +139,7 @@ The first two are bugs, reported for fixing; they are listed here until they are
 `--input` is refused.
 
 **Joint calling.**
-- GenomicsDBImport refuses 19 options, among them `--bypass-feature-reader` and
+- GenomicsDBImport refuses 18 options, among them
   `--merge-contigs-into-num-partitions`, `--consolidate` over an update, and remote workspaces.
   `--genomicsdb-update-workspace-path` adds samples to a workspace this port or GATK wrote.
 - GenotypeGVCFs refuses annotations it does not finalize yet, by name, and the deprecated `RAW_MQ`

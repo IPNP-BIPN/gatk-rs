@@ -444,7 +444,7 @@ fn add_streamed_sites(path: &str, sites: &mut Sites) -> Option<()> {
 /// A feature input streamed, keeping its header and the records that start at a driving site.
 ///
 /// A record elsewhere is never queried, so it is never decoded, as with Java's indexed query.
-/// Anything the stream cannot read goes through [`read_feature_vcf`], whose refusal is the
+/// Anything the stream cannot read goes through [`super::feature_vcf`], whose refusal is the
 /// reference's.
 ///
 /// A resource's INFO is never read (its labels come from its alleles, filters and genotypes, and
@@ -457,6 +457,7 @@ fn read_feature_vcf_at(
     keep: &mut dyn FnMut(VariantContext),
 ) -> Result<(), Thrown> {
     use std::io::{BufRead, BufReader};
+    super::feature_file_refusal(path)?;
     let filtered = (|| -> Option<String> {
         gatk_tools::feature_codec::codec_for(path)?;
         let mut file = BufReader::new(std::fs::File::open(path).ok()?);
@@ -495,15 +496,15 @@ fn read_feature_vcf_at(
         Some(text)
     })();
     let Some(text) = filtered else {
-        read_feature_vcf(path)?.records.into_iter().for_each(keep);
+        super::feature_vcf(path)?
+            .1
+            .records
+            .into_iter()
+            .for_each(keep);
         return Ok(());
     };
-    let refused = |text: &str| match htsjdk_vcf::reader::read_vcf(text) {
-        Err(failure) => Thrown {
-            failure: Failure::User,
-            exception: "htsjdk.tribble.TribbleException",
-            message: Some(failure.error.message()),
-        },
+    let refused = |text: &str| match parsed_vcf(path, text) {
+        Err(refusal) => refusal,
         Ok(_) => Thrown::non_user(PORT_FAILURE, "a record the whole read accepts was refused"),
     };
     // The records one at a time, as `read_vcf` decodes them; any refusal is the whole read's.
@@ -518,15 +519,6 @@ fn read_feature_vcf_at(
         keep(record);
     }
     Ok(())
-}
-
-fn read_feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-    let (_, text) = open_feature_input(path)?;
-    htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(failure.error.message()),
-    })
 }
 
 /// The run's arguments, read once.
@@ -717,7 +709,10 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         .flatten()
     {
         Some((driving, readers)) => (driving, Some(readers)),
-        None => (multi_variant::open(inputs, cross_validate)?, None),
+        None => (
+            multi_variant::open(inputs, cross_validate, intervals_specified(parser))?,
+            None,
+        ),
     };
     let dictionary = driving.dictionary();
     let first = &driving.inputs[0];
@@ -801,15 +796,15 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     let mut ignored: Vec<String> = arguments(parser, "ignore-filter");
     ignored.sort();
     ignored.dedup();
-    std::fs::write(&tranches_path, b"").map_err(|_| {
+    std::fs::write(&tranches_path, b"").map_err(|error| {
         if stream {
             // The whole run reads every input before it gets here.
             return restart();
         }
         Thrown::user(format!(
-            "Couldn't write file {} because exception {}",
+            "Couldn't write file {} because exception {tranches_path} ({})",
             java_absolute_path(&tranches_path),
-            tranches_path
+            spark_runners::java_io_reason(&error)
         ))
     })?;
     let mut resources = Vec::new();
@@ -911,7 +906,7 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     let records: Box<dyn Iterator<Item = Traversed<'_>>> = match readers.take() {
         Some(readers) => Box::new(
             driving
-                .stream(readers, intervals.as_deref())
+                .stream_copied(readers, intervals.as_deref())
                 .ok_or_else(restart)?
                 .map(|item| {
                     item.map(|(input, record)| (input, Cow::Owned(record)))

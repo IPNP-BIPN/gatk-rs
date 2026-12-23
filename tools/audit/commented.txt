@@ -60,6 +60,8 @@ crates/gatk-engine/src/well19937c.rs 1.115
 crates/gatk-tools/src/allele_likelihood_writer.rs 0.850
 crates/gatk-tools/src/gcnv_ploidy_io.rs 0.673
 crates/gatk-tools/src/gvcf_blocks.rs 0.547
+crates/gatk-tools/src/gvcf_blocks/fold.rs 0.614
+crates/gatk-tools/src/gvcf_blocks/lines.rs 1.037
 crates/gatk-tools/src/multi_pass.rs 1.085
 crates/gatk-tools/src/nv_score_variants/vcf.rs 0.485
 crates/gatk-tools/src/pathseq_kryo.rs 2.013
