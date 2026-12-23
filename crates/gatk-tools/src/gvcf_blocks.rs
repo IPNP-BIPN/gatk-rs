@@ -311,13 +311,17 @@ pub fn parse_partitions(bands: &[i32]) -> Result<Vec<(i32, i32)>, String> {
 /// htsjdk keeps only one line per key.
 ///
 /// htsjdk's `VCFHeader.addMetaDataLine` keeps the FIRST line for an INFO or FORMAT ID (or for
-/// any other line's key) and drops a later one. The test here is whole-line equality, which
-/// agrees whenever an existing `END` or `MIN_DP` line is the standard one; a header that already
-/// declares either with other text would keep both here.
+/// any other line's key) and drops a later one, so an input that declares `END` or `MIN_DP` in
+/// other words keeps its own.
 pub fn add_ranges_to_header(header: &mut VcfHeader, partitions: &[(i32, i32)]) {
     // A closure that captures `header` mutably, so the lines below each go through one check.
     let mut add = |line: HeaderLine| {
-        if !header.lines.contains(&line) {
+        let named = |line: &HeaderLine| match line {
+            HeaderLine::Compound { key, id, .. } => Some((key.clone(), Some(id.clone()))),
+            HeaderLine::Unstructured { key, .. } => Some((key.clone(), None)),
+            _ => None,
+        };
+        if !(header.lines.iter()).any(|existing| named(existing) == named(&line)) {
             header.lines.push(line);
         }
     };
@@ -1482,6 +1486,23 @@ mod tests {
         assert_eq!(parse_partitions(&[60]).unwrap(), vec![(0, 60), (60, 100)]);
         assert!(parse_partitions(&[20, 20]).is_err());
         assert!(parse_partitions(&[101]).is_err());
+    }
+
+    /// `addMetaDataLine` keeps what an input declares itself.
+    #[test]
+    fn an_inputs_own_band_fields_are_declared_once() {
+        let text = "##fileformat=VCFv4.2\n\
+                    ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"own\">\n\
+                    ##INFO=<ID=END,Number=1,Type=Integer,Description=\"own\">\n\
+                    #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let mut header = gatk_engine::feature_reader::read_vcf(text)
+            .expect("a header")
+            .header;
+        let own = header.lines.clone();
+        add_ranges_to_header(&mut header, &[(0, 20)]);
+        add_ranges_to_header(&mut header, &[(0, 20)]);
+        assert_eq!(header.lines[..own.len()], own);
+        assert_eq!(header.lines.len(), own.len() + 1, "{:?}", header.lines);
     }
 
     #[test]
