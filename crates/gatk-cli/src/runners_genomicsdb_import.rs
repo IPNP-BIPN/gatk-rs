@@ -269,20 +269,16 @@ impl Drop for Workspace {
     }
 }
 
-/// `GenomicsDBUtils.listGenomicsDBArrays`.
-///
-/// shortcut: sorted by name, where the native listing is the file system's order; the order
-/// only decides which array is written first, not what any array holds.
+/// `GenomicsDBUtils.listGenomicsDBArrays`, in the file system's own order, which is the order
+/// `--output-interval-list-to-file` prints them in.
 fn workspace_arrays(workspace: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(workspace)
+    std::fs::read_dir(workspace)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|entry| is_tiledb_directory(&entry.path(), "__array_schema.tdb"))
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect();
-    names.sort();
-    names
+        .collect()
 }
 
 /// `generateIntervalListFromWorkspace`: the interval of each array named `contig$start$end`, any
@@ -602,19 +598,25 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                  specified intervals.The tool will use the intervals specified by the initial import"
             );
         }
-        let arrays = workspace_arrays(path);
+        let mut arrays = workspace_arrays(path);
         let mut intervals = workspace_intervals(&arrays);
         if intervals.is_empty() && !arrays.is_empty() {
             // `generateIntervalListFromVidMap` and `generatePartitionListFromWorkspace`.
             let workspace = gatk_tools::genomicsdb_query::Workspace::open(path)
                 .map_err(|reason| limitation(&reason))?;
-            intervals = (workspace.arrays().iter())
+            let place = |held: &&gatk_tools::genomicsdb_query::ArrayDir| {
+                (arrays.iter()).position(|name| held.path().ends_with(name))
+            };
+            let mut held: Vec<_> = workspace.arrays().iter().collect();
+            held.sort_by_key(place);
+            intervals = (held.into_iter())
                 .map(|held| gatk_engine::interval::SimpleInterval {
                     contig: held.contig.clone(),
                     start: held.start as i32,
                     end: held.end as i32,
                 })
                 .collect();
+            arrays.sort();
             merged_arrays = (arrays.iter())
                 .map(|name| gatk_tools::genomicsdb_query::column_bounds(&path.join(name)))
                 .collect();
