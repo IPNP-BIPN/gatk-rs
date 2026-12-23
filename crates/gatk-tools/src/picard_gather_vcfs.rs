@@ -423,9 +423,12 @@ fn gather_conventionally(shards: &[Shard], args: &Arguments) -> Result<String, F
         }
     }
 
-    write_vcf(&header, &records).map_err(|error| Failure::Exit {
-        class: "java.lang.IllegalStateException".to_string(),
-        message: format!("{error:?}"),
+    write_vcf(&header, &records).map_err(|error| {
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        Failure::Exit {
+            class: class.to_string(),
+            message,
+        }
     })
 }
 

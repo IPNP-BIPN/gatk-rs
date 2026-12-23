@@ -171,10 +171,8 @@ pub fn merge(inputs: &[String], comments: &[String]) -> Result<String, MergeErro
     })?;
 
     write_vcf(&header, &records).map_err(|error| {
-        MergeError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{error:?}"),
-        )
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        MergeError::Vcf(class.to_string(), message)
     })
 }
 

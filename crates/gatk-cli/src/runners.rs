@@ -5127,7 +5127,7 @@ fn annotate_vcf_with_expected_allele_fraction_run(parser: &Parser, stream: bool)
     apply_sites_only(parser, &mut header, &mut []);
     let sites_only = flag(parser, "sites-only-vcf-output");
     let records = walk(stream, &input, &file, intervals.as_deref(), Calls::Read)?;
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
     for record in records {
         let mut record = record?.into_owned();
@@ -5294,7 +5294,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     apply_sites_only(parser, &mut header, &mut []);
     let sites_only = flag(parser, "sites-only-vcf-output");
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
     let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
     let mut write = |read: htsjdk_vcf::variant::VariantContext, count: i32| -> Result<(), Thrown> {
@@ -6767,11 +6767,7 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
         }
     }
 
-    let text = htsjdk_vcf::vcf_file::write_vcf(&header, &written).map_err(|error| Thrown {
-        failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException",
-        message: Some(format!("{error:?}")),
-    })?;
+    let text = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output_indexed_by(
         parser,
         &output,
@@ -6814,7 +6810,7 @@ fn left_align_and_trim_streamed(parser: &Parser) -> Option<Result<(), Thrown>> {
     let sites_only = flag(parser, "sites-only-vcf-output");
     let keep = variant_output_filter(parser, start.intervals.as_deref()).ok()?;
 
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
     let mut writer = VariantStreamWriter::create(
         parser,
         &output,
@@ -8231,12 +8227,7 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
 
     for (_, path, header, records) in &annotated {
         if !stream {
-            let text =
-                htsjdk_vcf::vcf_file::write_vcf(header, records).map_err(|error| Thrown {
-                    failure: Failure::User,
-                    exception: "org.broadinstitute.hellbender.exceptions.UserException",
-                    message: Some(format!("{error:?}")),
-                })?;
+            let text = write_vcf_honouring_lenient(parser, header, records)?;
             write_variant_output(parser, path, &text)?;
         }
     }
@@ -9223,7 +9214,7 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     let mut callsets: Vec<FeatureLookup> = (supporting.iter_mut())
         .map(|callset| callset.lookup(Calls::Copied))
         .collect();
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
     let mut write = |mut record: htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
         if !keep(&record) {
@@ -9627,11 +9618,7 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
                 record.genotypes.clear();
             }
         }
-        let text = htsjdk_vcf::vcf_file::write_vcf(&header, &records).map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException",
-            message: Some(format!("{error:?}")),
-        })?;
+        let text = write_vcf_honouring_lenient(parser, &header, &records)?;
         write_variant_output(parser, &path, &text)?;
     }
     // What `doWork` returns, which `handleResult` prints after `Tool returned:`.
@@ -11237,27 +11224,6 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         write_variant_output(parser, &output, &out)
     };
 
-    // The first record of the resource that overlaps.
-    let germline_frequency = |first: &htsjdk_vcf::variant::VariantContext| -> f64 {
-        // `getAttributeAsDoubleList(vc, AF, 0.0)`: a missing value reads as the default.
-        let text_of = |value: &Value| value.format().unwrap_or_default();
-        let values: Vec<String> = match first.attributes.iter().find(|(key, _)| key == "AF") {
-            None => Vec::new(),
-            Some((_, Value::List(items))) => items.iter().map(text_of).collect(),
-            Some((_, value)) => text_of(value).split(',').map(str::to_string).collect(),
-        };
-        values
-            .iter()
-            .map(|value| {
-                if value == "." {
-                    0.0
-                } else {
-                    value.parse::<f64>().unwrap_or(0.0)
-                }
-            })
-            .sum()
-    };
-
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
     for record in kept {
@@ -11272,8 +11238,19 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
                     finish(&written)?;
                     return Err(refusal);
                 }
-                let found = resource.overlapping(record);
-                found.first().map_or(0.0, |first| germline_frequency(first))
+                // The first record of the resource that overlaps.
+                match resource.overlapping(record).first() {
+                    None => 0.0,
+                    Some(first) => {
+                        match gatk_tools::mutect2::attribute_as_double_list(first, "AF", 0.0) {
+                            Ok(frequencies) => frequencies.iter().sum(),
+                            Err(error) => {
+                                finish(&written)?;
+                                return Err(attribute_refused(error));
+                            }
+                        }
+                    }
+                }
             }
             _ => 0.0,
         };
@@ -19013,14 +18990,8 @@ struct RecordSink<'h> {
 impl<'h> RecordSink<'h> {
     /// `header` as [`apply_sites_only`] left it.
     fn open(parser: &Parser, output: &str, header: &'h htsjdk_vcf::header::VcfHeader) -> Self {
-        use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
-        let missing = if flag(parser, "lenient") {
-            MissingFields::Allow
-        } else {
-            MissingFields::Refuse
-        };
         RecordSink {
-            encoder: VcfEncoder::new(header).with_missing_fields(missing),
+            encoder: lenient_encoder(flag(parser, "lenient"), header),
             out: Some(vcf_stream::VcfStream::open(parser, output, &header.write())),
             line: String::new(),
             sites_only: flag(parser, "sites-only-vcf-output"),
@@ -21696,12 +21667,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         if sites_only {
             header.samples.clear();
         }
-        let missing = if flag(parser, "lenient") {
-            htsjdk_vcf::encoder::MissingFields::Allow
-        } else {
-            htsjdk_vcf::encoder::MissingFields::Refuse
-        };
-        let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header).with_missing_fields(missing);
+        let encoder = lenient_encoder(flag(parser, "lenient"), &header);
         let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
         // A plain reference block line is an inert block, which calls nothing: it is not decoded,
         // and a workspace query does not write it at all.
@@ -21957,7 +21923,7 @@ fn remove_nearby_indels_run(parser: &Parser, stream: bool) -> Outcome {
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     apply_sites_only(parser, &mut header, &mut []);
     let sites_only = flag(parser, "sites-only-vcf-output");
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
 
     let mut buffer = gatk_tools::remove_nearby_indels::IndelSpacing::new(spacing);
@@ -22235,7 +22201,7 @@ fn update_vcf_sequence_dictionary_run(parser: &Parser, stream: bool) -> Outcome 
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     apply_sites_only(parser, &mut header, &mut []);
     let sites_only = flag(parser, "sites-only-vcf-output");
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
     for record in records {
         let mut record = record?.into_owned();
@@ -22574,14 +22540,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             htsjdk_vcf::bcf2::writer::Origin,
         )>,
     );
-    // `--lenient` is `ALLOW_MISSING_FIELDS_IN_HEADER` on the writer.
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header).with_missing_fields(
-        if flag(parser, "lenient") {
-            htsjdk_vcf::encoder::MissingFields::Allow
-        } else {
-            htsjdk_vcf::encoder::MissingFields::Refuse
-        },
-    );
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
     // A BCF is encoded from the whole text at the end, so nothing streams to it.
     let mut writer = (!to_bcf)
         .then(|| VariantStreamWriter::create(parser, &output, &header.write(), driving.clone()))
@@ -26082,8 +26041,7 @@ pub fn numt_filter_tool(parser: &Parser) -> Outcome {
                 // `closeTool` runs in a `finally`, so the writer is closed over the header and the
                 // records it was already given.
                 apply_sites_only(parser, &mut header, &mut written);
-                let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                let out = write_vcf_honouring_lenient(parser, &header, &written)?;
                 write_variant_output(parser, &output, &out)?;
                 return Err(illegal(error.message()));
             }
@@ -26098,8 +26056,7 @@ pub fn numt_filter_tool(parser: &Parser) -> Outcome {
         }
     }
     apply_sites_only(parser, &mut header, &mut written);
-    let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &out)?;
     Ok(None)
 }
@@ -26182,8 +26139,7 @@ pub fn mt_low_heteroplasmy_filter_tool(parser: &Parser) -> Outcome {
         Err(error) => {
             let mut none: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
             apply_sites_only(parser, &mut header, &mut none);
-            let out = htsjdk_vcf::vcf_file::write_vcf(&header, &none)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            let out = write_vcf_honouring_lenient(parser, &header, &none)?;
             write_variant_output(parser, &output, &out)?;
             let class = match &error {
                 low_het::LowHetError::NoAlleleFraction => "java.lang.NullPointerException",
@@ -26213,8 +26169,7 @@ pub fn mt_low_heteroplasmy_filter_tool(parser: &Parser) -> Outcome {
         }
     }
     apply_sites_only(parser, &mut header, &mut written);
-    let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &out)?;
     Ok(None)
 }
@@ -26521,8 +26476,7 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
         }
     }
     apply_sites_only(parser, &mut header, &mut written);
-    let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &out)?;
     match failure {
         Some(thrown) => Err(thrown),
@@ -26889,8 +26843,7 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
             if key == "INFO" && *id == info_key)
     });
     let header_only = |header: &htsjdk_vcf::header::VcfHeader| -> Result<(), Thrown> {
-        let out = htsjdk_vcf::vcf_file::write_vcf(header, &[])
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let out = write_vcf_honouring_lenient(parser, header, &[])?;
         write_variant_output(parser, &output, &out)
     };
     if !has_info_key {
@@ -27023,7 +26976,7 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
     // The second pass.
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     apply_sites_only(parser, &mut header, &mut []);
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
     let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
     // Held for the whole traversal's refusals, which come before the encoder's.
@@ -27979,8 +27932,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     let finish = |mut written: Vec<htsjdk_vcf::variant::VariantContext>| -> Result<(), Thrown> {
         let mut header = header.clone();
         apply_sites_only(parser, &mut header, &mut written);
-        let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let out = write_vcf_honouring_lenient(parser, &header, &written)?;
         write_variant_output(parser, &output, &out)
     };
     // One record's `apply`: what it writes, if anything, or what it throws.
@@ -28148,7 +28100,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     let mut stream_header = header.clone();
     apply_sites_only(parser, &mut stream_header, &mut []);
     let sites_only = flag(parser, "sites-only-vcf-output");
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&stream_header);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &stream_header);
     type Reached<'a> = Result<
         (
             usize,
@@ -28368,8 +28320,7 @@ pub fn sv_stratify(parser: &Parser) -> Outcome {
             let mut header = header.clone();
             let mut records = records.clone();
             apply_sites_only(parser, &mut header, &mut records);
-            let out = htsjdk_vcf::vcf_file::write_vcf(&header, &records)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            let out = write_vcf_honouring_lenient(parser, &header, &records)?;
             write_variant_output(parser, path, &out)?;
         }
         Ok::<(), Thrown>(())
@@ -28736,8 +28687,7 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         let mut header = header.clone();
         let mut records = written.to_vec();
         apply_sites_only(parser, &mut header, &mut records);
-        let out = htsjdk_vcf::vcf_file::write_vcf(&header, &records)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let out = write_vcf_honouring_lenient(parser, &header, &records)?;
         write_variant_output(parser, &output, &out)
     };
     let refuse = |error: Thrown| -> Outcome {
@@ -30074,13 +30024,7 @@ impl<'p> SvClusterWalker<'p> {
 
     /// The pending records encoded, each to its own line, in the order they were built.
     fn encode_pending(&mut self) {
-        use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
-        let missing = if flag(self.parser, "lenient") {
-            MissingFields::Allow
-        } else {
-            MissingFields::Refuse
-        };
-        let encoder = VcfEncoder::new(&self.written).with_missing_fields(missing);
+        let encoder = lenient_encoder(flag(self.parser, "lenient"), &self.written);
         let mut pending = std::mem::take(&mut self.pending);
         apply_sites_only(self.parser, &mut self.written.clone(), &mut pending);
         for record in pending {
@@ -30249,6 +30193,7 @@ pub(crate) fn encode_vcf_until_refused(
     (out, None)
 }
 
+/// The encoder of a `GATKTool.createVCFWriter`, `--lenient` being `ALLOW_MISSING_FIELDS_IN_HEADER`.
 fn lenient_encoder(
     lenient: bool,
     header: &htsjdk_vcf::header::VcfHeader,
@@ -30263,26 +30208,8 @@ fn lenient_encoder(
 
 /// What the strict VCF writer throws for a record it cannot encode.
 pub(crate) fn encode_refusal(error: htsjdk_vcf::encoder::EncodeError) -> Thrown {
-    match error {
-        htsjdk_vcf::encoder::EncodeError::MissingFromHeader {
-            key,
-            field,
-            contig,
-            start,
-        } => Thrown::non_user(
-            "java.lang.IllegalStateException",
-            format!(
-                "Key {key} found in VariantContext field {field} at {contig}:{start} but this \
-                 key isn't defined in the VCFHeader.  We require all VCFs to have complete VCF \
-                 headers by default."
-            ),
-        ),
-        htsjdk_vcf::encoder::EncodeError::UnavailableGenotype(_) => Thrown::non_user(
-            "java.lang.IllegalStateException",
-            "GTs cannot be missing for some samples if they are available for others in the record",
-        ),
-        other => Thrown::user(format!("{other:?}")),
-    }
+    let (class, message) = gatk_tools::main_entry::encode_refusal(error);
+    Thrown::non_user(class, message)
 }
 
 /// [`java_variant_context_string`] once the genotypes have been decoded, which is

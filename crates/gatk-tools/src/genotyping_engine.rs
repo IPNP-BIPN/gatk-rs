@@ -130,6 +130,7 @@ thrown_as_they_are!(
     gatk_engine::variant_getters::NonNumericValue,
     gatk_annotation::mapping_quality::RawMqError,
     gatk_annotation::allele_specific_rank_sum::AsRankSumError,
+    gatk_annotation::strand_bias::StrandBiasError,
     gatk_annotation::allele_specific_strand_bias::AsStrandBiasError,
     gatk_annotation::allele_specific_site_statistics::AsSiteStatisticError,
 );

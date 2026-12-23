@@ -209,7 +209,7 @@ fn a_malformed_gtf_is_refused_where_it_is_read() {
     let gtf = at("genes.gtf");
     let index = format!("IndexFeatureFile -I {gtf}");
     let bed = format!(
-        "GtfToBed --gtf-path {gtf} --sequence-dictionary {} -O {}",
+        "GtfToBed --gtf-path {gtf} --sequence-dictionary {} --output {}",
         at("genes.dict"),
         at("out.bed")
     );

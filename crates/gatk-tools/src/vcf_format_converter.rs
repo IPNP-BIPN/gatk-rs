@@ -108,9 +108,7 @@ pub fn convert(input: &Input, arguments: &Arguments) -> Result<String, ConvertEr
         return Err(ConvertError::NoSequenceDictionary);
     }
     write_vcf(&file.header, &file.records).map_err(|error| {
-        ConvertError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{error:?}"),
-        )
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        ConvertError::Vcf(class.to_string(), message)
     })
 }

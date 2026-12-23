@@ -150,9 +150,11 @@ fn a_het_is_balanced_by_its_first_two_alleles() {
             "##fileformat=VCFv4.2\n\
              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
              ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Depths\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n\
              ##contig=<ID=chr1,length=1000>\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\n\
-             chr1\t10\t.\tA\tG,<X>,<Y>\t.\t.\t{info}\tGT:AD\t{genotype}\n"
+             chr1\t10\t.\tA\tG,<X>,<Y>\t.\t.\t{info}\tGT:AD:DP:GQ\t{genotype}:10:50\n"
         );
         let thresholds = Thresholds {
             min_ab: 0.4,

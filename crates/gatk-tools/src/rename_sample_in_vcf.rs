@@ -41,7 +41,6 @@
 //! accepted, and go into the column header as they are.
 
 use gatk_engine::feature_reader::read_vcf;
-use htsjdk_vcf::encoder::EncodeError;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
@@ -133,25 +132,8 @@ pub fn rename(input: &str, new_name: &str, old_name: Option<&str>) -> Result<Str
     for record in &mut records {
         rename_record(record, &renamed);
     }
-    write_vcf(&header, &records).map_err(|error| match error {
-        // The writer's own refusal, which a record using an undeclared INFO key reaches. The
-        // reference's message names the key, the field, and the record it was on.
-        EncodeError::MissingFromHeader {
-            key,
-            field,
-            contig,
-            start,
-        } => RenameError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!(
-                "Key {key} found in VariantContext field {field} at {contig}:{start} but this key \
-                 isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers \
-                 by default."
-            ),
-        ),
-        other => RenameError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{other:?}"),
-        ),
+    write_vcf(&header, &records).map_err(|error| {
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        RenameError::Vcf(class.to_string(), message)
     })
 }

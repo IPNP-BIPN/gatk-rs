@@ -737,7 +737,7 @@ fn is_active(
                 .overlapping(&context.contig, context.position, context.position)?
         {
             let frequencies = attribute_as_double_list(&germline, "AF", 0.0)
-                .map_err(|message| failure("java.lang.NumberFormatException", message))?;
+                .map_err(|error| failure(error.class(), error.message()))?;
             let germline_ref = &germline.alleles[0];
             for (index, frequency) in frequencies.iter().enumerate() {
                 if *frequency < arguments.max_population_af {
@@ -959,11 +959,11 @@ impl Held {
 
 /// `Mutect2Engine.getAttributeAsDoubleList(vc, key, default)`: each value of the attribute, `.`
 /// as the default; nothing when the attribute is absent.
-fn attribute_as_double_list(
+pub fn attribute_as_double_list(
     vc: &VariantContext,
     key: &str,
     default: f64,
-) -> Result<Vec<f64>, String> {
+) -> Result<Vec<f64>, htsjdk_vcf::attributes::AttributeError> {
     let Some(text) = vc
         .attributes
         .iter()
@@ -977,8 +977,7 @@ fn attribute_as_double_list(
             if value == "." {
                 Ok(default)
             } else {
-                crate::variant_recalibrator_model::java_parse_double(value)
-                    .ok_or_else(|| format!("For input string: \"{value}\""))
+                gatk_engine::variant_getters::java_double(value)
             }
         })
         .collect()
@@ -1068,7 +1067,7 @@ fn germline_alt_allele_frequencies(
     for vc in germline {
         let indices = allele_indices(all_alleles, &vc.alleles)?;
         let alt_frequencies = attribute_as_double_list(vc, "AF", default)
-            .map_err(|message| failure("java.lang.NumberFormatException", message))?;
+            .map_err(|error| failure(error.class(), error.message()))?;
         if alt_frequencies.len() != vc.alleles.len() - 1 {
             continue;
         }

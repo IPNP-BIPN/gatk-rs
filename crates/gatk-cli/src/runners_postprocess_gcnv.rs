@@ -598,7 +598,8 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
         record.genotypes = vec![genotype].into();
         record.log10_p_error = qs / -10.0;
         if let Some(cohort) = &cohort {
-            let frequencies = match_cohort(cohort, &segment, &start.sample, &mut record);
+            let frequencies = match_cohort(cohort, &segment, &start.sample, &mut record)
+                .map_err(|error| Thrown::non_user(error.class(), error.message()))?;
             record.filters = Some(info_filters(&segment, &frequencies, &thresholds));
         }
         records.push(record);
@@ -652,12 +653,12 @@ fn match_cohort(
     segment: &Segment,
     sample: &str,
     record: &mut VariantContext,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, htsjdk_vcf::attributes::AttributeError> {
     let Some(cohort_vc) = cohort.iter().find(|vc| {
         vc.contig == segment.contig && vc.start == segment.start && vc.stop == segment.end
     }) else {
         // `logger.warn("No matching cohort VC at ...")`, which `--verbosity ERROR` hides.
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let attribute = |key: &str| {
         cohort_vc
@@ -676,13 +677,13 @@ fn match_cohort(
     ] {
         if let Some(value) = attribute(from) {
             if from == "AF" {
-                frequencies = af_as_doubles(&value);
+                frequencies = htsjdk_vcf::attributes::as_double_list(Some(&value), 0.0)?;
             }
             record.attributes.push((to.to_string(), value));
         }
     }
     let Some(genotype) = cohort_vc.genotype(sample) else {
-        return frequencies;
+        return Ok(frequencies);
     };
     // `uniquifiedAlleles` is a HashSet: the ref is swapped for the cohort's if it is not there
     // already, and a called genotype's alleles are added.
@@ -704,25 +705,7 @@ fn match_cohort(
     if let Some(ours) = record.genotypes.iter_mut().next() {
         ours.alleles = genotype.alleles.clone();
     }
-    frequencies
-}
-
-/// `getAttributeAsDoubleList(AF, 0.0)`: each value as a double, an unparseable one as zero.
-fn af_as_doubles(value: &Value) -> Vec<f64> {
-    let one = |value: &Value| match value {
-        Value::Double(number) => *number,
-        Value::Int(number) => *number as f64,
-        Value::Str(text) => text.parse().unwrap_or(0.0),
-        _ => 0.0,
-    };
-    match value {
-        Value::List(values) => values.iter().map(one).collect(),
-        Value::Str(text) => text
-            .split(',')
-            .map(|part| part.parse().unwrap_or(0.0))
-            .collect(),
-        other => vec![one(other)],
-    }
+    Ok(frequencies)
 }
 
 /// A `HashSet<Allele>` of a few alleles as `VariantContext.makeAlleles` lists it: the reference

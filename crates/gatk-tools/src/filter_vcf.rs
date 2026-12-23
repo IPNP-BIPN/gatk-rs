@@ -450,25 +450,8 @@ fn output_header(read: &VcfHeader, script: Option<&ScriptFilter>) -> VcfHeader {
 }
 
 fn encode_error(error: EncodeError) -> FilterError {
-    match error {
-        EncodeError::MissingFromHeader {
-            key,
-            field,
-            contig,
-            start,
-        } => FilterError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!(
-                "Key {key} found in VariantContext field {field} at {contig}:{start} but this key \
-                 isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers \
-                 by default."
-            ),
-        ),
-        other => FilterError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{other:?}"),
-        ),
-    }
+    let (class, message) = crate::main_entry::encode_refusal(error);
+    FilterError::Vcf(class.to_string(), message)
 }
 
 /// The whole-file run, for a text with no column line or a run with a script.

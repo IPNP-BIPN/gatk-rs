@@ -224,9 +224,7 @@ pub fn sort(inputs: &[String]) -> Result<String, SortError> {
     });
 
     write_vcf(&header, &records).map_err(|error| {
-        SortError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{error:?}"),
-        )
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        SortError::Vcf(class.to_string(), message)
     })
 }

@@ -239,26 +239,36 @@ fn a_file_of_other_features_is_no_variant_file() {
 }
 
 #[test]
-fn an_undeclared_key_is_an_illegal_state() {
-    let input = vcf(
-        "undeclared",
-        &["chr1\t10\t.\tA\tC\t50\t.\tYY=5\tGT:DP\t0/1:3\n"],
-    );
-    let (status, stderr) = run(&[
-        "SelectVariants",
-        "-V",
-        &input,
-        "-O",
-        &format!("{input}.out.vcf"),
-    ]);
-    assert_eq!(status, 3);
-    assert!(
-        stderr.contains(
-            "java.lang.IllegalStateException: Key YY found in VariantContext field INFO at \
-             chr1:10 but this key isn't defined in the VCFHeader."
-        ),
-        "{stderr}"
-    );
+fn an_undeclared_key_is_an_illegal_state_unless_lenient() {
+    let record = "chr1\t10\t.\tA\tC\t50\t.\tYY=5\tGT:DP\t0/1:3\n";
+    let input = vcf("undeclared", &[record]);
+    let output = format!("{input}.out.vcf");
+    for tool in [
+        &["SelectVariants"][..],
+        &["RemoveNearbyIndels", "--min-indel-spacing", "10"],
+        &["CalculateGenotypePosteriors", "--skip-population-priors"],
+        &[
+            "UpdateVCFSequenceDictionary",
+            "--source-dictionary",
+            &input,
+            "--replace",
+        ],
+    ] {
+        let args = [tool, &["-V", &input, "-O", &output]].concat();
+        let (status, stderr) = run(&args);
+        let expected = "java.lang.IllegalStateException: Key YY found in VariantContext field \
+                        INFO at chr1:10 but this key isn't defined in the VCFHeader.";
+        assert!(
+            status == 3 && stderr.contains(expected),
+            "{args:?} {status}: {stderr}"
+        );
+        let (status, stderr) = run(&[&args[..], &["--lenient"]].concat());
+        let written = std::fs::read_to_string(&output).expect("the output");
+        assert!(
+            status == 0 && written.contains("YY=5"),
+            "{args:?} {status}: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -388,9 +398,12 @@ fn a_record_the_tool_has_no_answer_for_is_refused() {
     ] {
         std::fs::write(path, text).expect("the reference");
     }
-    let split = |case: &str, alternates: &str| {
+    let split = |case: &str, alternates: &str, declared: &str| {
         let record = format!("chr1\t9\t.\tA\t{alternates}\t50\t.\tEND=30\tGT:DP\t0/1:3\n");
         let input = vcf(case, &[&record]);
+        let text = std::fs::read_to_string(&input).expect("the input");
+        let text = text.replacen("##contig", &format!("{declared}##contig"), 1);
+        std::fs::write(&input, text).expect("the input");
         let output = format!("{input}.out.vcf");
         let (status, stderr) = run(&[
             "LeftAlignAndTrimVariants",
@@ -409,10 +422,20 @@ fn a_record_the_tool_has_no_answer_for_is_refused() {
             std::fs::read_to_string(output).unwrap_or_default(),
         )
     };
-    let (status, stderr, written) = split("deletion", "<DEL>");
+    let (status, stderr, _) = split("undeclared", "<DEL>", "");
+    assert_eq!(status, 3, "{stderr}");
+    assert!(
+        stderr.contains(
+            "java.lang.IllegalStateException: Key END found in VariantContext field INFO at \
+             chr1:9 but this key isn't defined in the VCFHeader."
+        ),
+        "{stderr}"
+    );
+    let end = "##INFO=<ID=END,Number=1,Type=Integer,Description=\"x\">\n";
+    let (status, stderr, written) = split("deletion", "<DEL>", end);
     assert_eq!(status, 0, "{stderr}");
     assert!(written.contains("\tA\t<DEL>\t50\t.\tEND=30\t"), "{written}");
-    let (status, stderr, _) = split("deletion-or", "<DEL>,C");
+    let (status, stderr, _) = split("deletion-or", "<DEL>,C", end);
     assert_eq!(status, 3, "{stderr}");
     assert!(
         stderr.contains(

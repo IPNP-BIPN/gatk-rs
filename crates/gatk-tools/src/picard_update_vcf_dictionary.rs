@@ -107,9 +107,7 @@ pub fn update(input: &str, dictionary: &[Sequence]) -> Result<String, UpdateErro
     })?;
     let header = updated_header(&file.header, dictionary);
     write_vcf(&header, &file.records).map_err(|error| {
-        UpdateError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{error:?}"),
-        )
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        UpdateError::Vcf(class.to_string(), message)
     })
 }

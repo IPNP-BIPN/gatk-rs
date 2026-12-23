@@ -499,7 +499,7 @@ fn java_length(allele: &Allele) -> usize {
     }
 }
 
-fn to_values(pairs: Vec<(String, AnnotationValue)>) -> Vec<(String, Value)> {
+pub(crate) fn to_values(pairs: Vec<(String, AnnotationValue)>) -> Vec<(String, Value)> {
     pairs
         .into_iter()
         .map(|(key, value)| (key, value_of(value)))
@@ -647,7 +647,7 @@ fn annotate_info(
             }
             string("ExcessHet", a::heterozygosity::excess_het(&founders)?)
         }
-        "FisherStrand" => from_trait(&a::strand_bias::FisherStrand),
+        "FisherStrand" => to_values(a::strand_bias::FisherStrand.annotate(vc, likelihoods)?),
         "FragmentLength" => per_allele(&a::per_allele::FragmentLength, vc, site)?,
         "GenotypeSummaries" => from_trait(&a::site_statistics::GenotypeSummaries),
         "InbreedingCoeff" => {
@@ -708,7 +708,7 @@ fn annotate_info(
             )),
         )],
         "SampleList" => from_trait(&a::sample_list::SampleList),
-        "StrandOddsRatio" => from_trait(&a::strand_bias::StrandOddsRatio),
+        "StrandOddsRatio" => to_values(a::strand_bias::StrandOddsRatio.annotate(vc, likelihoods)?),
         "TandemRepeat" => {
             let (start, bases) = site.window;
             // `Arrays.copyOfRange(refBases, startIndex, refBases.length)`, which refuses a start

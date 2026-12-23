@@ -657,8 +657,7 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
         )?;
     }
     let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
-        let text = htsjdk_vcf::vcf_file::write_vcf(&header, written)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let text = write_vcf_honouring_lenient(parser, &header, written)?;
         write_variant_output(parser, &vcf_path, &text)
     };
     if maximum > 0 {

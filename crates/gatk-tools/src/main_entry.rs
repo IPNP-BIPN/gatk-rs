@@ -31,6 +31,36 @@ pub const BANNER: &str = "******************************************************
 /// The prefix `handleUserException` hands the decorator.
 pub const USER_ERROR_PREFIX: &str = "A USER ERROR has occurred: ";
 
+/// What htsjdk's `VCFEncoder` throws at a record it cannot write: the class and the message.
+pub fn encode_refusal(error: htsjdk_vcf::encoder::EncodeError) -> (&'static str, String) {
+    use htsjdk_vcf::encoder::EncodeError;
+    match error {
+        EncodeError::MissingFromHeader {
+            key,
+            field,
+            contig,
+            start,
+        } => (
+            "java.lang.IllegalStateException",
+            format!(
+                "Key {key} found in VariantContext field {field} at {contig}:{start} but this key \
+                 isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers \
+                 by default."
+            ),
+        ),
+        EncodeError::UnavailableGenotype(_) => (
+            "java.lang.IllegalStateException",
+            "GTs cannot be missing for some samples if they are available for others in the record"
+                .to_string(),
+        ),
+        EncodeError::AlleleNotInVariant(allele) => (
+            "java.lang.RuntimeException",
+            format!("Allele {allele} is not an allele in the variant context"),
+        ),
+        EncodeError::Genotypes(error) => (error.class, error.message),
+    }
+}
+
 /// Which stream a path writes its usage to, which is the difference between asking for help and
 /// being refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

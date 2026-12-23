@@ -155,7 +155,7 @@ fn trim_as_annotation(vc: &VariantContext, targets: &[Allele], key: &str) -> Val
     Value::Str(trimmed.join(","))
 }
 
-/// `getSBFieldAsIntArray`.
+/// `getSBFieldAsIntArray`, whose `split` drops the empty counts at the end.
 fn sb_counts(genotype: &Genotype) -> Result<Vec<i32>, EngineError> {
     let Some((_, value)) = genotype.extended.iter().find(|(key, _)| key == "SB") else {
         return Ok(Vec::new());
@@ -168,7 +168,8 @@ fn sb_counts(genotype: &Genotype) -> Result<Vec<i32>, EngineError> {
             .join(","),
         other => value_to_string(other),
     };
-    text.split(',')
+    text.trim_end_matches(',')
+        .split(',')
         .map(|count| count.trim().parse::<i32>())
         .collect::<Result<_, _>>()
         .map_err(|_| EngineError::Runtime {
@@ -330,9 +331,11 @@ impl GnarlyEngine {
         } else {
             let table = attribute(variant, "SB_TABLE");
             if let Some(table) = attribute_value_to_int_array(table, "SB_TABLE", 0)? {
-                for (slot, value) in sb_sum.iter_mut().zip(table) {
-                    *slot = value;
-                }
+                // `decodeSBBS` answers null for another length, which `FisherStrand` reads.
+                sb_sum = table.try_into().map_err(|_| EngineError::Runtime {
+                    class: "java.lang.NullPointerException".to_string(),
+                    message: "Cannot load from object array because \"table\" is null".to_string(),
+                })?;
             }
             if let Some(database) = database.as_mut() {
                 for key in ["AC", "AF", "AN"] {
@@ -393,7 +396,7 @@ impl GnarlyEngine {
             }
         }
 
-        let table = gatk_annotation::strand_bias::decode_sbbs(&sb_sum);
+        let table = gatk_annotation::strand_bias::decode_sbbs(sb_sum);
         put(
             &mut builder,
             "FS",
@@ -549,6 +552,13 @@ impl GnarlyEngine {
             }
             if g.extended.iter().any(|(key, _)| key == "SB") {
                 let sb = sb_counts(g)?;
+                // `MathUtils.addToArrayInPlace`.
+                if sb.len() != sb_sum.len() {
+                    return Err(EngineError::Runtime {
+                        class: "java.lang.IllegalArgumentException".to_string(),
+                        message: "Arrays must have same length".to_string(),
+                    });
+                }
                 for (slot, value) in sb_sum.iter_mut().zip(sb) {
                     *slot += value;
                 }

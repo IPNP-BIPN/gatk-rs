@@ -41,6 +41,7 @@ use crate::genotyping_engine::{
     NUMBER_OF_DISCOVERED_ALLELES_KEY,
 };
 use crate::reference_confidence_merger::{MergeNotes, Merger};
+use crate::variant_annotator_engine::to_values;
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_annotation::info_annotation::{AnnotationValue, InfoFieldAnnotation};
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
@@ -491,18 +492,13 @@ fn annotate(
         );
         std::borrow::Cow::Owned(subset)
     };
-    let from_trait = |annotation: &dyn InfoFieldAnnotation| -> Vec<(String, Value)> {
-        annotation
-            .annotate(None, vc, None)
-            .into_iter()
-            .map(|(key, value)| (key, value_of(value)))
-            .collect()
-    };
+    let from_trait =
+        |annotation: &dyn InfoFieldAnnotation| to_values(annotation.annotate(None, vc, None));
     Ok(match entry.name {
         "ChromosomeCounts" => from_trait(&a::chromosome_counts::ChromosomeCounts),
         "Coverage" => from_trait(&a::coverage::Coverage),
-        "FisherStrand" => from_trait(&a::strand_bias::FisherStrand),
-        "StrandOddsRatio" => from_trait(&a::strand_bias::StrandOddsRatio),
+        "FisherStrand" => to_values(a::strand_bias::FisherStrand.annotate(vc, None)?),
+        "StrandOddsRatio" => to_values(a::strand_bias::StrandOddsRatio.annotate(vc, None)?),
         "RMSMappingQuality" => from_trait(&a::mapping_quality::RmsMappingQuality),
         "BaseQualityRankSumTest" => from_trait(&a::rank_sum::BaseQualityRankSumTest),
         "MappingQualityRankSumTest" => from_trait(&a::rank_sum::MappingQualityRankSumTest),
@@ -520,22 +516,16 @@ fn annotate(
         "AS_InbreedingCoeff" => a::allele_specific_site_statistics::as_inbreeding_coefficient(vc)?
             .map(|value| vec![("AS_InbreedingCoeff".to_string(), Value::Str(value))])
             .unwrap_or_default(),
-        "AS_FisherStrand" => a::allele_specific_strand_bias::annotate_direct(
+        "AS_FisherStrand" => to_values(a::allele_specific_strand_bias::annotate_direct(
             a::allele_specific_strand_bias::AsStrandBias::Fisher,
             vc,
             None,
-        )
-        .into_iter()
-        .map(|(key, value)| (key, value_of(value)))
-        .collect(),
-        "AS_StrandOddsRatio" => a::allele_specific_strand_bias::annotate_direct(
+        )),
+        "AS_StrandOddsRatio" => to_values(a::allele_specific_strand_bias::annotate_direct(
             a::allele_specific_strand_bias::AsStrandBias::OddsRatio,
             vc,
             None,
-        )
-        .into_iter()
-        .map(|(key, value)| (key, value_of(value)))
-        .collect(),
+        )),
         // With no reads, these write nothing: `RankSumTest.annotate` has no element to rank, and
         // `RawGtCount.annotate` is null with or without them.
         "ClippingRankSumTest"

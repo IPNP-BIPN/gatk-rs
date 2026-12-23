@@ -188,10 +188,8 @@ pub fn split_stream(input: &str, strict: bool, create_index: bool) -> Result<Spl
 
     let encode = |records: &[VariantContext]| {
         write_vcf(&file.header, records).map_err(|error| {
-            SplitError::Vcf(
-                "java.lang.IllegalStateException".to_string(),
-                format!("{error:?}"),
-            )
+            let (class, message) = crate::main_entry::encode_refusal(error);
+            SplitError::Vcf(class.to_string(), message)
         })
     };
     Ok(Split {

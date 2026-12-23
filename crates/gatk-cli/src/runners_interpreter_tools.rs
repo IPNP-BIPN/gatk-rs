@@ -1801,7 +1801,7 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     // encoding failure is kept and returned after the loop, where `write_vcf` would have met it.
     let sites_only = flag(parser, "sites-only-vcf-output");
     apply_sites_only(parser, &mut header, &mut []);
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &header);
     let mut vcf = header.write();
     let mut encoded = Ok(());
     for index in traversed {

@@ -125,9 +125,8 @@ fn a_bcf_has_the_order_of_the_tools_maps() {
     assert_eq!(filters, ["LowQ", "q"]);
     assert_eq!(keys, ["AC", "QD", "AF", "DP", "AN", "DB"]);
 
-    let sorted = "SortSam -I @in.sam -O @in.bam -SO coordinate --CREATE_INDEX true";
-    let sorted = sorted.replace('@', &path(""));
-    let (status, stderr) = run(&sorted.split(' ').collect::<Vec<_>>());
+    let indexed = "PrintReads -I @in.sam -O @in.bam".replace('@', &path(""));
+    let (status, stderr) = run(&indexed.split(' ').collect::<Vec<_>>());
     assert_eq!(status, 0, "{stderr}");
     let (filters, keys) = bcf("AnnotateVcfWithBamDepth -I @in.bam -V @in.vcf -O @out.bcf");
     assert_eq!(filters, ["LowQ"]);
@@ -386,8 +385,12 @@ fn a_mask_that_does_not_read_is_refused() {
     write("none.bed", features("bed").as_bytes());
     write("mask.txt", features("bed").as_bytes());
     let level = gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL;
-    let bytes = gatk_engine::bgzf::compress(features("vcf").as_bytes(), level);
-    let bytes = bytes.expect("the BGZF stream");
+    let compressed = |text: String| {
+        gatk_engine::bgzf::compress(text.as_bytes(), level).expect("the BGZF stream")
+    };
+    let bytes = compressed(features("vcf"));
+    let unplaced = features("vcf").replace("chr1\t20\t", "chr1\t2x\t");
+    write("number.vcf.gz", &compressed(unplaced));
     write("cut.vcf.gz", &bytes);
     assert_eq!(run(&["IndexFeatureFile", "-I", &path("cut.vcf.gz")]).0, 0);
     write("cut.vcf.gz", &bytes[..bytes.len() / 2]);
@@ -407,6 +410,8 @@ fn a_mask_that_does_not_read_is_refused() {
         let index = std::fs::read(path(whole)).expect("an index");
         write(half, &index[..index.len() / 2]);
     }
+    let sound = std::fs::read(path("cut.vcf.gz.tbi")).expect("an index");
+    write("number.vcf.gz.tbi", &sound);
     write("none.pileup", b"chr1\t20\tA\t1\t.\tI\n");
     for (name, status, refusal) in [
         (
@@ -443,6 +448,11 @@ fn a_mask_that_does_not_read_is_refused() {
             "htsjdk.samtools.FileTruncatedException: Premature end of file: /",
         ),
         ("none.pileup", 2, "must support random access"),
+        (
+            "number.vcf.gz",
+            3,
+            "java.lang.NumberFormatException: For input string: \"2x\"",
+        ),
     ] {
         let (ran, stderr, _) = masked(&path, name);
         assert_eq!(ran, status, "{name}: {stderr}");

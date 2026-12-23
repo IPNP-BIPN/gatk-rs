@@ -112,7 +112,13 @@ impl Index {
             }
             Index::BlockCompressed(reader) => {
                 for line in reader.query_name(contig, start - 1, end) {
-                    let line = line.map_err(|error| unread(error.message()))?;
+                    let line = line.map_err(|error| match error {
+                        // Of the reader itself, before the codec has the line: nothing catches it.
+                        TabixReadError::NumberFormat(_) => {
+                            Thrown::non_user("java.lang.NumberFormatException", error.message())
+                        }
+                        _ => unread(error.message()),
+                    })?;
                     if !take(0, &String::from_utf8_lossy(&line))? {
                         break;
                     }
