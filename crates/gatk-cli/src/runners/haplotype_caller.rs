@@ -2346,12 +2346,18 @@ pub(crate) fn dragstr_params(
     let Some(path) = argument(parser, "dragstr-params-path") else {
         return Ok(None);
     };
-    // `CouldNotReadInputFile(message, e)` around the `NoSuchFileException`, whose message is the
-    // path as given.
-    let text = gatk_tools::text_input::open_file(&path).map_err(|_| {
-        Thrown::user(format!(
-            "Couldn't read file. Error was: {path} with exception: {path}"
-        ))
+    // `Files.newBufferedReader`: strict UTF-8, inflated under no name. `CouldNotReadInputFile`
+    // carries the exception's message: the path of a `NoSuchFileException`, the length of a
+    // `MalformedInputException`.
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        let reason = match error.kind() {
+            std::io::ErrorKind::InvalidData => "Input length = 1",
+            _ => path.as_str(),
+        };
+        Thrown::of_class(
+            "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
+            format!("Couldn't read file. Error was: {path} with exception: {reason}"),
+        )
     })?;
     Ok(Some(
         gatk_engine::dragstr::parse(&text, &path)
@@ -2374,5 +2380,34 @@ pub(crate) fn pair_hmm_implementation(parser: &Parser) -> PairHmmImplementation 
         },
         Some("LOGLESS_CACHING") => PairHmmImplementation::Logless,
         _ => PairHmmImplementation::Fastest,
+    }
+}
+
+#[cfg(test)]
+mod dragstr_params_tests {
+    /// The class GATK 4.7.0.0 throws, in a run of its own; `replay_refusals` holds the exit code
+    /// and the message.
+    #[test]
+    fn a_gzipped_file_is_a_file_that_could_not_be_read() {
+        let name = format!("dragstr-class-{}.txt.gz", std::process::id());
+        let path = std::env::temp_dir().join(name).display().to_string();
+        std::fs::write(&path, b"\x1f\x8b\x08\0\0\0\0\0").unwrap();
+        let command = [
+            "-I",
+            "i",
+            "-O",
+            "o",
+            "-R",
+            "r",
+            "--dragstr-params-path",
+            &path,
+        ];
+        let parser = crate::parse_for("HaplotypeCaller", &command.map(String::from)).unwrap();
+        let thrown = super::dragstr_params(&parser).unwrap_err();
+        assert_eq!(
+            thrown.exception,
+            "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile"
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 }

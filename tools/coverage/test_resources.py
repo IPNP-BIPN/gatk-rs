@@ -1856,6 +1856,9 @@ def prepared(sources, info, method, values, test_id):
 
 def evaluator_check():
     """Nothing a test runs may go missing: what the evaluator cannot follow is unread, not cut."""
+    kept = in_paths(lambda path: RANDOM.sub("1", path), f"1.0790144389894030E+00 {OUT}/a123456789012345.vcf")
+    assert kept == f"1.0790144389894030E+00 {OUT}/a1.vcf", kept
+    assert without_paths(kept) != without_paths(kept.replace("0790144389894030", "1")), "a cut decimal passes"
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "SortSamIntegrationTest.java").write_text("""
             class SortSamIntegrationTest extends CommandLineProgramTest {
@@ -1926,6 +1929,17 @@ def extract(options):
     return 0
 
 
+def in_paths(plain, text):
+    """Only in a path: a long decimal of the data is no temporary name."""
+    return re.sub(rf"{OUT}/[^\s,;:=]+", lambda m: plain(m.group()), absolute(text))
+
+
+def without_paths(text):
+    """The text with the numbers of temporary paths, and the checkout's place, taken out."""
+    text = re.sub(rf"{OUT}/[^\s,;:=]+", lambda m: re.sub(r"\d+", "#", m.group()), text)
+    return text.replace(f"{ROOT}/src/", "src/")
+
+
 def recorded_commands(test, files):
     """A recorded test's commands as invocations. What the test itself put at the paths they name is
     made, or copied from inputs/, before they run; what its earlier commands put there, `reads`,
@@ -1938,7 +1952,10 @@ def recorded_commands(test, files):
     def kept(digest):
         content = (files / digest).read_bytes()
         if b"\0" not in content:
-            text = plain(content.decode("latin-1"))
+            recorded = content.decode("latin-1")
+            text = in_paths(plain, recorded)
+            if without_paths(text) != without_paths(recorded):
+                sys.exit(f"{test['test']}: {digest} would be kept with more than its paths changed")
             content = text.encode("latin-1")
             # A map of outputs names files in a directory that the test made and no argument names.
             for folder in re.findall(rf"({OUT}/[^\s,;:=]+)/[^/\s,;:=]+", text):
