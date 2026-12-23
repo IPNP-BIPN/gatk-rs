@@ -265,43 +265,36 @@ pub fn open_from(parser: &Parser, tool_cross_validates: bool) -> Result<DrivingV
     open(inputs, cross_validate, super::intervals_specified(parser))
 }
 
+fn sam_header(contigs: &[engine::Contig]) -> SamHeader {
+    SamHeader {
+        sequences: engine::as_records(contigs),
+        ..SamHeader::default()
+    }
+}
+
 impl DrivingVariants {
-    /// The merged dictionary as a SAM header, for the validation every variant walker runs
-    /// against the reference and the reads. Empty when no input carries a `##contig` line, which
-    /// is what that validation reads as "derive one from the index".
-    pub fn dictionary(&self) -> SamHeader {
-        let any_own = self.inputs.iter().any(|driving| {
-            driving
-                .file
-                .header
-                .lines
-                .iter()
-                .any(|line| matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }))
-        });
-        let mut header = SamHeader::default();
-        if any_own {
-            for contig in self.merged.dictionary.iter().flatten() {
-                header
-                    .sequences
-                    .push(htsjdk_bam::header::SequenceRecord::new(
-                        &contig.name,
-                        contig.length as i32,
-                    ));
-            }
-        }
-        header
+    /// `getSequenceDictionaryForDrivingVariants`: the merged header's, which holds the contigs of
+    /// an input's index where its own header has none.
+    pub(super) fn merged_dictionary(&self) -> Option<SamHeader> {
+        self.merged.dictionary.as_deref().map(sam_header)
     }
 
-    /// A variant walker's startup validation over the merged inputs: the first input stands for
-    /// the driving file and the merged dictionary for its dictionary.
+    /// A variant walker's startup validation, over the dictionary of each input and the merged one.
     pub(super) fn startup(&self, parser: &Parser) -> Result<super::VariantWalkerStart, Thrown> {
+        let each = |driving: &Driving| match &engine::dictionary_of(&driving.file.header.lines)[..]
+        {
+            [] => super::index_dictionary(&driving.path),
+            contigs => Some(sam_header(contigs)),
+        };
+        let features: Vec<SamHeader> = self.inputs.iter().filter_map(each).collect();
+        let intervals =
+            super::variant_walker_intervals(parser, &features, self.merged_dictionary())?;
         let first = &self.inputs[0];
-        super::variant_walker_validation(
-            parser,
-            first.path.clone(),
-            first.text.clone(),
-            self.dictionary(),
-        )
+        Ok(super::VariantWalkerStart {
+            input: first.path.clone(),
+            text: first.text.clone(),
+            intervals,
+        })
     }
 
     /// The merged header, samples included, as a writer starts from it.

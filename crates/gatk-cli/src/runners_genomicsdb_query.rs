@@ -345,6 +345,15 @@ fn workspace_open(
     Ok((workspace, header, options, source))
 }
 
+/// The header of the workspace `input` names, when it opens.
+pub(super) fn genomicsdb_header(input: &str) -> Option<String> {
+    let directory = java_absolute_path(&genomicsdb_path(input)?);
+    Workspace::open(std::path::Path::new(&directory))
+        .ok()?
+        .header()
+        .ok()
+}
+
 /// A workspace given to an auxiliary `FeatureInput` (`--concordance gendb://...`): its header and
 /// every record, which is what the overlap queries of the traversal pick from.
 pub(super) fn genomicsdb_feature_text(

@@ -714,19 +714,12 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
             None,
         ),
     };
-    let dictionary = driving.dictionary();
-    let first = &driving.inputs[0];
-    let VariantWalkerStart { intervals, .. } = variant_walker_validation(
+    let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
+    // `getBestAvailableSequenceDictionary`, by which the table is sorted and its header made.
+    let contigs = sequence_dictionary_of(&update_header_contig_lines_best_available(
         parser,
-        first.path.clone(),
-        first.text.clone(),
-        dictionary.clone(),
-    )?;
-    let contigs: Vec<(String, i32)> = dictionary
-        .sequences
-        .iter()
-        .map(|sequence| (sequence.name.clone(), sequence.length))
-        .collect();
+        driving.header(),
+    )?);
 
     // The resources and the aggregate inputs are feature inputs too, opened at startup.
     let resource_values: Vec<(String, Vec<(String, String)>)> = parser

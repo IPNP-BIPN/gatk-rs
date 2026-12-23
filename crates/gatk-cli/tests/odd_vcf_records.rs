@@ -57,6 +57,11 @@ fn a_malformed_record_of_a_track_is_refused_between_the_driving_records() {
     );
 }
 
+/// The command line `tool` `flag` `input` `more`.
+fn line<'a>(tool: &'a str, flag: &'a str, input: &'a str, more: &[&'a str]) -> Vec<&'a str> {
+    [&[tool, flag, input][..], more].concat()
+}
+
 /// The samples are not in order, so the genotypes are parsed at the read. Every tool adds to its
 /// codec's words the file as it opened it: GATK's as it is given, Picard's as a URI.
 #[test]
@@ -100,52 +105,61 @@ fn every_tool_words_a_refused_record_as_its_reader_does() {
         std::fs::write(&input, text).expect("the input");
         let output = format!("{input}.out.vcf");
         let list = format!("{input}.interval_list");
-        let walker =
-            |tool: &'static str, more: &[&str]| (tool, [&[tool, "-V", &input][..], more].concat());
-        let picard =
-            |tool: &'static str, more: &[&str]| (tool, [&[tool, "-I", &input][..], more].concat());
         let source = ["--source-dictionary", &whole, "--replace", "-O", &output];
         let walkers = [
-            walker("CountVariants", &[]),
-            walker("ValidateVariants", &[]),
-            walker("VariantsToTable", &["-F", "POS", "-O", &output]),
-            walker("SelectVariants", &["-O", &output]),
-            walker("VariantFiltration", &["-O", &output]),
-            walker(
+            line("CountVariants", "-V", &input, &[]),
+            line("ValidateVariants", "-V", &input, &[]),
+            line(
+                "VariantsToTable",
+                "-V",
+                &input,
+                &["-F", "POS", "-O", &output],
+            ),
+            line("SelectVariants", "-V", &input, &["-O", &output]),
+            line("VariantFiltration", "-V", &input, &["-O", &output]),
+            line(
                 "RemoveNearbyIndels",
+                "-V",
+                &input,
                 &["--min-indel-spacing", "5", "-O", &output],
             ),
-            walker("UpdateVCFSequenceDictionary", &source),
-            ("-L", vec!["CountVariants", "-V", &whole, "-L", &input]),
+            line("UpdateVCFSequenceDictionary", "-V", &input, &source),
+            line("CountVariants", "-V", &whole, &["-L", &input]),
         ];
         let tools = [
-            picard("SortVcf", &["-O", &output]),
-            picard("MergeVcfs", &["-O", &output]),
-            picard("FixVcfHeader", &["-O", &output]),
-            picard("FilterVcf", &["-O", &output]),
-            picard("MakeSitesOnlyVcf", &["-O", &output]),
-            picard("VcfToIntervalList", &["-O", &list]),
-            picard(
+            line("SortVcf", "-I", &input, &["-O", &output]),
+            line("MergeVcfs", "-I", &input, &["-O", &output]),
+            line("FixVcfHeader", "-I", &input, &["-O", &output]),
+            line("FilterVcf", "-I", &input, &["-O", &output]),
+            line("MakeSitesOnlyVcf", "-I", &input, &["-O", &output]),
+            line("VcfToIntervalList", "-I", &input, &["-O", &list]),
+            line(
                 "VcfFormatConverter",
+                "-I",
+                &input,
                 &["--REQUIRE_INDEX", "false", "-O", &output],
             ),
-            picard(
+            line(
                 "SplitVcfs",
+                "-I",
+                &input,
                 &["--SNP_OUTPUT", &output, "--INDEL_OUTPUT", &list],
             ),
-            picard(
+            line(
                 "UpdateVcfSequenceDictionary",
+                "-I",
+                &input,
                 &["-SD", &whole, "-O", &output],
             ),
         ];
         let sources = [input.clone(), format!("file://{input}")];
         for (tools, source) in [&walkers[..], &tools[..]].into_iter().zip(sources) {
-            for (tool, args) in tools {
+            for args in tools {
                 let (status, stderr) = run(args);
                 let expected = format!("{what}, for input source: {source}");
                 assert!(
                     status == 3 && stderr.contains(&expected),
-                    "{tool} {status}: {stderr}"
+                    "{args:?} {status}: {stderr}"
                 );
             }
         }

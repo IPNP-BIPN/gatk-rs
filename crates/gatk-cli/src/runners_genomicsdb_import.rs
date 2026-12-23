@@ -572,8 +572,8 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     validate_dictionaries(
         parser,
         [master.as_ref(), reference.as_ref(), reads.as_ref()],
-        &[],
-        None,
+        &argument_dictionaries(parser),
+        Some(&dictionary).filter(|merged| !merged.sequences.is_empty()),
     )?;
 
     if !incremental && number(parser, "merge-contigs-into-num-partitions") != 0 {

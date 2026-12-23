@@ -296,18 +296,6 @@ impl FeatureQueries {
         Ok(Self::new(path, Codec::Vcf(Box::new(file)), index, found))
     }
 
-    /// `FeatureDataSource.getSequenceDictionary`, none or one: the contigs of a VCF's header, else
-    /// those of the index.
-    pub(super) fn dictionary(&self) -> Vec<Vec<htsjdk_bam::header::SequenceRecord>> {
-        let lines = match &self.codec {
-            Codec::Vcf(file) => &file.header.lines[..],
-            _ => &[],
-        };
-        let mut dictionary = Vec::new();
-        push_supporting_dictionary(&mut dictionary, lines, &self.path);
-        dictionary
-    }
-
     /// `queryAndPrefetch(contig:start-end)`: whatever overlaps it is in the next [`Self::mask`].
     pub(super) fn query(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
         if let Some((cached, from, to)) = &mut self.cached {

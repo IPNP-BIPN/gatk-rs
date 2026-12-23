@@ -205,6 +205,17 @@ Note that this codes is only valid for single-sample pileups",
     })
 }
 
+/// `decodeLoc`, by which a pileup is indexed: the contig and the position of the line as it is,
+/// neither trimmed nor read any further.
+pub fn decode_loc(line: &str) -> Result<(String, i32), PileupCodecError> {
+    let tokens = htsjdk_tribble::bed::split_bed_line(line);
+    let position = tokens.get(1).ok_or(PileupCodecError::IndexOutOfBounds {
+        index: 1,
+        length: tokens.len(),
+    })?;
+    Ok((tokens[0].to_string(), parse_integer(position, "position")?))
+}
+
 /// `parseBasesAndQuals(bases, qualities, ref)`.
 ///
 /// **What**: the elements of one locus, one per base that consumes a quality.

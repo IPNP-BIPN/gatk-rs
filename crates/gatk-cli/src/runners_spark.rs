@@ -6056,7 +6056,7 @@ fn write_spark_indexed<'a>(
                 out.write_all(line.as_bytes()).map_err(io)?;
                 out.write_all(b"\n").map_err(io)?;
             }
-            Ok(())
+            Ok::<(), Thrown>(())
         })?;
         return written.map_err(|error| failed(output, error.to_string()));
     }

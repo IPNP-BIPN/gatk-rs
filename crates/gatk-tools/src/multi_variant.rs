@@ -177,7 +177,7 @@ pub fn dictionary_of(lines: &[HeaderLine]) -> Vec<Contig> {
         .collect()
 }
 
-fn as_records(dictionary: &[Contig]) -> Vec<htsjdk_bam::header::SequenceRecord> {
+pub fn as_records(dictionary: &[Contig]) -> Vec<htsjdk_bam::header::SequenceRecord> {
     dictionary
         .iter()
         .map(|contig| htsjdk_bam::header::SequenceRecord::new(&contig.name, contig.length as i32))

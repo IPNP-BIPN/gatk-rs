@@ -389,6 +389,99 @@ fn a_bam_that_shares_no_contig_with_the_vcf_is_refused_before_the_traversal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `name.fasta` of these contigs, whose lengths are hundreds, with its index and its dictionary.
+fn reference(dir: &std::path::Path, name: &str, contigs: &[(&str, i32)]) {
+    let (mut fasta, mut index) = (String::new(), String::new());
+    let mut dictionary = "@HD\tVN:1.6\n".to_string();
+    for (contig, length) in contigs {
+        fasta += &format!(">{contig}\n");
+        index += &format!("{contig}\t{length}\t{}\t100\t101\n", fasta.len());
+        fasta += &format!("{}\n", "ACGT".repeat(25)).repeat(*length as usize / 100);
+        dictionary += &format!("@SQ\tSN:{contig}\tLN:{length}\n");
+    }
+    for (extension, text) in [("fasta", fasta), ("fasta.fai", index), ("dict", dictionary)] {
+        std::fs::write(dir.join(format!("{name}.{extension}")), text).expect("the fixture");
+    }
+}
+
+/// The dictionary of every feature input is compared with the reference's, the reads' and the best
+/// available one, whatever argument names it, and that of each driving file on its own. One whose
+/// contigs have no length is no better than the reference's.
+#[test]
+fn every_feature_input_is_compared_with_the_other_dictionaries() {
+    let dir = scratch("feature-dictionaries");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let contigs = [("chr1", 1000), ("chr2", 500)];
+    for (name, contigs) in [("one", &contigs[..1]), ("two", &contigs[1..])] {
+        reference(&dir, name, contigs);
+        empty_bam(&dir.join(format!("{name}.bam")), contigs);
+    }
+    for (name, contigs) in [
+        ("one", "<ID=chr1,length=1000>"),
+        ("two", "<ID=chr2,length=500>"),
+        (
+            "both",
+            "<ID=chr1,length=1000>\n##contig=<ID=chr2,length=500>",
+        ),
+        ("bare", "<ID=chr1>"),
+    ] {
+        let contig = &contigs[4..8];
+        let text = format!(
+            "##fileformat=VCFv4.2\n##contig={contigs}\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             {contig}\t10\t.\tC\tT\t50\t.\t.\n"
+        );
+        let vcf = path(&format!("{name}.vcf"));
+        std::fs::write(&vcf, text).expect("a VCF");
+        let indexed = gatk_cli::run(&args(&["IndexFeatureFile", "-I", &vcf]));
+        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+    }
+    let incompatible = |own: &str| {
+        format!(
+            "Input files {own} and features have incompatible contigs: No overlapping contigs \
+             found."
+        )
+    };
+    let concordance = "SelectVariants -V @one.vcf -O @o.vcf --concordance";
+    for (line, refusal) in [
+        (
+            format!("{concordance} @two.vcf"),
+            incompatible("best available"),
+        ),
+        (
+            format!("{concordance} @two.vcf -R @one.fasta"),
+            incompatible("reference"),
+        ),
+        (
+            format!("{concordance} @two.vcf --disable-sequence-dictionary-validation"),
+            String::new(),
+        ),
+        (
+            format!("{concordance} @one.vcf -R @one.fasta"),
+            String::new(),
+        ),
+        (
+            "Pileup -I @one.bam --metadata @two.vcf -O @o.txt".to_string(),
+            incompatible("reads"),
+        ),
+        (
+            "CombineGVCFs -R @two.fasta -V @both.vcf -V @one.vcf -O @o.vcf".to_string(),
+            incompatible("reference"),
+        ),
+        (
+            "CountVariants -V @bare.vcf -R @one.fasta -L chr1:1-5000".to_string(),
+            "exceed the contig size (1000)".to_string(),
+        ),
+    ] {
+        let line = line.replace('@', &path(""));
+        let run = gatk_cli::run(&args(&line.split_whitespace().collect::<Vec<_>>()));
+        let status = if refusal.is_empty() { 0 } else { 2 };
+        assert_eq!(run.status, status, "{line}: {}", run.stderr);
+        assert!(run.stderr.contains(&refusal), "{line}: {}", run.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A CRAM's contigs must all be in the master dictionary and in the reference, and a CRAM is what
 /// is named so (`hasCramInput`): these reads are a BAM. The two refusals are GATK 4.7.0.0's own over
 /// a CRAM of such contigs; of the same reads in a file of another name it refuses nothing.
@@ -397,19 +490,8 @@ fn every_contig_of_a_cram_input_is_asked_of_the_master_and_of_the_reference() {
     let dir = scratch("cram-dictionaries");
     let input = fixture(&golden(), &dir, "plain", true);
     let reads = [("chr1", 1000), ("chrX", 100)];
-    for (name, contigs) in [("both", &reads[..]), ("one", &reads[..1])] {
-        let (mut fasta, mut index) = (String::new(), String::new());
-        let mut dictionary = "@HD\tVN:1.6\n".to_string();
-        for (contig, length) in contigs {
-            fasta += &format!(">{contig}\n");
-            index += &format!("{contig}\t{length}\t{}\t100\t101\n", fasta.len());
-            fasta += &format!("{}\n", "ACGT".repeat(25)).repeat(*length as usize / 100);
-            dictionary += &format!("@SQ\tSN:{contig}\tLN:{length}\n");
-        }
-        for (extension, text) in [("fasta", fasta), ("fasta.fai", index), ("dict", dictionary)] {
-            std::fs::write(dir.join(format!("{name}.{extension}")), text).expect("the fixture");
-        }
-    }
+    reference(&dir, "both", &reads);
+    reference(&dir, "one", &reads[..1]);
     let path = |name: &str| dir.join(name).to_string_lossy().to_string();
     let vcf = input.to_string_lossy().to_string();
     for bam in ["reads.bam", "reads.cram"] {

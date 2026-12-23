@@ -79,7 +79,7 @@ fn feature_path(raw: &str) -> String {
     }
 }
 
-fn is_feature_input(definition: &gatk_barclay::Definition) -> bool {
+pub(crate) fn is_feature_input(definition: &gatk_barclay::Definition) -> bool {
     matches!(
         definition.class,
         gatk_barclay::ValueClass::Constructed {

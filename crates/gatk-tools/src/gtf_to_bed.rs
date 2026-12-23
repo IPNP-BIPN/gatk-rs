@@ -79,10 +79,11 @@ impl Rows {
     ) -> Result<(), Thrown> {
         let mut genes = genes.peekable();
         while let Some(gene) = genes.next() {
+            let gene = gene?;
             if let Some(Err(refused)) = genes.next_if(Result::is_err) {
                 return Err(refused);
             }
-            self.apply(&gene?, use_basic)?;
+            self.apply(&gene, use_basic)?;
         }
         Ok(())
     }

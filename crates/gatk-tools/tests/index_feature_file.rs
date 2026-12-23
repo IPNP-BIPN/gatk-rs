@@ -263,7 +263,8 @@ fn a_gtf_is_indexed_by_gene_and_a_pileup_by_line() {
         gene("300\t310"),
         gene("337\t2799")
     );
-    let pileup = "chr1\t10\tA\t1\t.\tI\nchr1 12 C 2 .. II\n";
+    // The second line's bases and qualities disagree, which an index does not look at.
+    let pileup = "chr1\t10\tA\t1\t.\tI\nchr1 12 C 2 .. I\n";
     for (name, text, features) in [
         (
             "genes.gtf",
@@ -336,6 +337,16 @@ fn a_line_the_codec_refuses_is_refused() {
         ),
         ("a.vcf", vcf(&["10\t.\tA\tC\t50x"]), number("50x")),
         ("a.bed", "chr1\t1x\t9\n".to_string(), number("1x")),
+        (
+            "a.pileup",
+            "chr1 1 A 0\n chr1 2 A 0\n".to_string(),
+            Err("The SAM pileup line had unexpected position: chr1".to_string()),
+        ),
+        (
+            "a.pileup",
+            "chr1 1 A 0\n\n".to_string(),
+            Err("Index 1 out of bounds for length 1".to_string()),
+        ),
         (
             "a.vcf",
             vcf(&[first, back, next, bad]),

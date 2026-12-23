@@ -222,17 +222,6 @@ impl IndexCodec {
     }
 }
 
-/// The feature of a [`IndexCodec::Pileup`] line.
-fn locus(line: &str) -> Option<Feature> {
-    let columns = bed::split_bed_line(line.trim());
-    let start: i32 = columns.get(1)?.parse().ok()?;
-    Some(Feature {
-        contig: columns[0].to_string(),
-        start,
-        end: start,
-    })
-}
-
 /// `IndexFactory.FeatureIterator`: the codec's header, then where the feature of each line is, the
 /// lines handed over in the file's order.
 struct LineFeatures<'a> {
@@ -294,7 +283,12 @@ impl<'a> LineFeatures<'a> {
                     })
             }
             IndexCodec::Gtf => unreachable!("[`genes`] reads a `.gtf`, which is never compressed"),
-            IndexCodec::Pileup => return Ok(locus(line).map(|feature| (feature, offset))),
+            IndexCodec::Pileup => {
+                let (contig, start) = gatk_engine::sam_pileup::decode_loc(line)
+                    .map_err(|error| self.refused(error.java_class(), error.message()))?;
+                let end = start;
+                Some(Feature { contig, start, end })
+            }
         };
         let position = *self.position.get_or_insert(offset);
         Ok(found.map(|feature| {
