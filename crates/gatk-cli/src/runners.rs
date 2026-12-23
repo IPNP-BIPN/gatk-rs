@@ -2084,11 +2084,15 @@ pub(crate) fn feature_manager_refusal(parser: &Parser) -> Option<Thrown> {
                 }
             )
         })
-        .flat_map(|definition| match &definition.value {
-            Value::List(values) => values.clone(),
-            other => vec![other.clone()],
+        .flat_map(|definition| {
+            let values = match &definition.value {
+                Value::List(values) => values.clone(),
+                other => vec![other.clone()],
+            };
+            let name = definition.long_name();
+            values.into_iter().map(move |value| (name, value))
         })
-        .find_map(|value| {
+        .find_map(|(name, value)| {
             let (raw, tag) = match value {
                 Value::Tagged { value, tag, .. } => (value, tag),
                 Value::Str(text) => (text, None),
@@ -2099,7 +2103,15 @@ pub(crate) fn feature_manager_refusal(parser: &Parser) -> Option<Thrown> {
                 Some(tag) => format!("{tag}:{absolute}"),
                 None => absolute,
             };
-            feature_index_refusal(&display, &raw).err()
+            // The codec is found before the file is opened.
+            // shortcut: the evidence tools' inputs alone, each other tool's type when its refusal of
+            // an unindexed file of another type has to be GATK's.
+            let typed = match name {
+                "evidence-file" => evidence_codec("SVFeature", &raw).err(),
+                "site-depth" => evidence_codec("SiteDepth", &raw).err(),
+                _ => None,
+            };
+            typed.or_else(|| feature_index_refusal(&display, &raw).err())
         })
 }
 
@@ -10117,67 +10129,34 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// One read as the four SV evidence writers read it.
-fn sv_read(
-    record: &htsjdk_bam::record::BamRecord,
-    header: &SamHeader,
-    contig_index: &std::collections::HashMap<&str, usize>,
-) -> gatk_tools::collect_sv_evidence::Read {
-    let contig_of = |index: i32| -> Option<String> {
-        header
-            .sequences
-            .get(usize::try_from(index).ok()?)
-            .map(|sequence| sequence.name.clone())
-    };
-    gatk_tools::collect_sv_evidence::Read {
-        name: record.read_name.clone(),
-        // `getReportableDiscordantReadPair` compares `getSequenceIndex`, which is -1 for a contig
-        // the tool's dictionary lacks: shifted by one, so that -1 is 0 and still sorts first.
-        contig_index: contig_of(record.reference_index)
-            .and_then(|name| contig_index.get(name.as_str()).map(|index| index + 1))
-            .unwrap_or(0),
-        contig: contig_of(record.reference_index).unwrap_or_default(),
-        start: record.alignment_start,
-        mapping_quality: i32::from(record.mapping_quality),
-        cigar: record
-            .cigar
-            .elements
-            .iter()
-            .map(|element| (element.op.to_char() as char, element.length as i32))
-            .collect(),
-        paired: record.flags & 0x1 != 0,
-        properly_paired: record.flags & 0x2 != 0,
-        mate_unmapped: record.flags & 0x8 != 0,
-        mate_contig_index: contig_of(record.mate_reference_index)
-            .map(|name| contig_index.get(name.as_str()).map_or(0, |index| index + 1)),
-        mate_contig: contig_of(record.mate_reference_index),
-        mate_start: Some(record.mate_alignment_start),
-        reverse_strand: record.flags & 0x10 != 0,
-        mate_reverse_strand: record.flags & 0x20 != 0,
-        supplementary: record.flags & 0x800 != 0,
-        secondary: record.flags & 0x100 != 0,
-        duplicate: record.flags & 0x400 != 0,
-        unmapped: record.flags & 0x4 != 0,
-        bases: record.read_bases.clone(),
-        base_qualities: record
-            .base_qualities
-            .iter()
-            .map(|quality| i32::from(*quality))
-            .collect(),
-        adaptor_boundary: gatk_engine::read_utils::adaptor_boundary(record).filter(|_| {
-            record.inferred_insert_size <= gatk_engine::locus_iterator::DEFAULT_ADAPTOR_SIZE
-        }),
+/// `CollectSVEvidence`: one BAM walked once for four kinds of evidence.
+///
+/// What a read contributes is [`gatk_tools::collect_sv_evidence`], where a golden measures it. The
+/// runner is what the reference does around it: `onTraversalStart` makes the four writers in turn,
+/// each with its own refusals, and a writer made before another was refused has its file. The pairs
+/// and the split reads are closed by `closeTool`, which comes after a failure too, so theirs are the
+/// only `.gz` files a run that fails leaves complete.
+pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
+    let start = read_walker_startup(parser, "CollectSVEvidence")?;
+    let sample = argument(parser, "sample-name").ok_or_else(|| {
+        Thrown::command_line("Argument sample-name was missing: Argument 'sample-name' is required")
+    })?;
+    let (mut pairs, mut splits) = (None, None);
+    let outcome = collected_sv_evidence(parser, start, &sample, &mut pairs, &mut splits);
+    for out in [pairs, splits].into_iter().flatten() {
+        out.finish()?;
     }
+    outcome
 }
 
-/// `CollectSVEvidence.apply`: one BAM walked once for four kinds of evidence.
-///
-/// Every tool with a runner here so far wrote one kind of thing; this one writes up to four, and
-/// each has its own rule for which read it will look at. What a read contributes is
-/// [`gatk_tools::collect_sv_evidence`], where a golden measures it; the runner opens the BAM, the
-/// sites and the intervals, and checks the file NAMES, which the reference does before it reads a
-/// record: a writer refuses a name it could not read back.
-pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
+fn collected_sv_evidence(
+    parser: &Parser,
+    start: ReadWalkerStart,
+    sample: &str,
+    pair_out: &mut Option<EvidenceOutput>,
+    split_out: &mut Option<EvidenceOutput>,
+) -> Outcome {
+    use evidence_text::Kind;
     use gatk_tools::collect_sv_evidence as evidence;
 
     let ReadWalkerStart {
@@ -10185,212 +10164,247 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
         header,
         intervals,
         filters,
-    } = read_walker_startup(parser, "CollectSVEvidence")?;
-    let _ = argument(parser, "sample-name").ok_or_else(|| {
-        Thrown::command_line("Argument sample-name was missing: Argument 'sample-name' is required")
-    })?;
-
-    let pair_file = argument(parser, "pe-file");
-    let split_file = argument(parser, "sr-file");
-    let site_file = argument(parser, "sd-file");
-    let depth_file = argument(parser, "depth-evidence-file");
-    // `onTraversalStart` builds the four writers in order, and each tests the name it was given
-    // BEFORE the traversal, refusing one it could not read back (the codecs' own `canDecode`). The
-    // two counters each take an input and an output, and refuse one without the other before they
-    // look at the name. A run that asks for no output at all is refused last.
-    let pairs = [
-        (
-            "sd",
-            &site_file,
-            argument(parser, "site-depth-locs-vcf"),
-            "Having specified a site-depth-locs-vcf input, you must also supply an sd-file for output.",
-            "Having specified an sd-file for output, you must also supply a site-depth-locs-vcf as input.",
-        ),
-        (
-            "rd",
-            &depth_file,
-            argument(parser, "depth-evidence-intervals"),
-            "Having specified an depth-evidence-intervals input, you must also supply a depth-evidence-file for output.",
-            "Having specified a depth-evidence-file for output, you must also supply depth-evidence-intervals as input.",
-        ),
-    ];
-    let name_check = |kind: &str, path: &Option<String>| match path {
-        Some(name) if evidence::encoding(kind, name).is_none() => {
-            Err(Thrown::user(evidence::bad_name_message(kind, name)))
-        }
-        _ => Ok(()),
-    };
-    name_check("pe", &pair_file)?;
-    name_check("sr", &split_file)?;
-    for (kind, output, input, no_output, no_input) in &pairs {
-        match (input, output) {
-            (Some(_), None) => return Err(Thrown::user(*no_output)),
-            (None, Some(_)) => return Err(Thrown::user(*no_input)),
-            _ => name_check(kind, output)?,
-        }
-    }
-    if pair_file.is_none() && split_file.is_none() && site_file.is_none() && depth_file.is_none() {
-        return Err(Thrown::user(evidence::NO_OUTPUT_MESSAGE));
-    }
-    // `onTraversalStart` builds the two counters from their inputs before the first read.
-    let sample = argument(parser, "sample-name").unwrap_or_default();
-    let mut sites = match (&site_file, argument(parser, "site-depth-locs-vcf")) {
-        (Some(_), Some(vcf)) => Some(evidence::SiteCounter::new(
-            &sv_sites(&vcf)?,
-            number_or(
-                parser,
-                "site-depth-min-mapq",
-                evidence::DEFAULT_SITE_DEPTH_MIN_MAPQ,
-            ),
-            number_or(
-                parser,
-                "site-depth-min-baseq",
-                evidence::DEFAULT_SITE_DEPTH_MIN_BASEQ,
-            ),
-        )),
-        _ => None,
-    };
-    let mut depths = match (&depth_file, argument(parser, "depth-evidence-intervals")) {
-        (Some(_), Some(list)) => Some(evidence::DepthCounter::new(
-            &sv_depth_intervals(&list)?,
-            number_or(
-                parser,
-                "depth-evidence-min-mapq",
-                evidence::DEFAULT_DEPTH_EVIDENCE_MIN_MAPQ,
-            ),
-        )),
-        _ => None,
-    };
-    // The pairs are compared by the tool's dictionary, the best available one, not the reads': a
-    // mate on a contig it does not hold is never reported.
+    } = start;
     let dictionary = match master_dictionary(parser)? {
         Some(master) => master,
         None => reference_dictionary(parser)?.unwrap_or_else(|| header.clone()),
     };
-    let contig_index: std::collections::HashMap<&str, usize> = dictionary
-        .sequences
-        .iter()
-        .enumerate()
-        .map(|(index, sequence)| (sequence.name.as_str(), index))
-        .collect();
-    // Every writer takes the tool's level, plain text ignoring it; the `.tbi` takes the static one.
-    let level = number_or(parser, "compression-level", 4) as u32;
-    let (index_level, deflater) = output_compression(parser);
-    let open = |kind: &str, path: &Option<String>| -> Result<Option<Sink>, Thrown> {
-        let Some(path) = path else { return Ok(None) };
-        let out = evidence_writer(path)?;
-        let encoding = evidence::encoding(kind, path).expect("every name was tested above");
-        let sequences = &dictionary.sequences;
-        match kind {
-            "pe" => Sink::new::<evidence::DiscordantPair>(
-                out, encoding, &sample, sequences, level, deflater,
-            ),
-            "sr" => {
-                Sink::new::<evidence::SplitRead>(out, encoding, &sample, sequences, level, deflater)
-            }
-            "sd" => {
-                Sink::new::<evidence::SiteDepth>(out, encoding, &sample, sequences, level, deflater)
-            }
-            _ => Sink::new::<evidence::DepthEvidence>(
-                out, encoding, &sample, sequences, level, deflater,
-            ),
+    let contigs = evidence::Contigs::new(&header.sequences, &dictionary.sequences);
+    let samples = [sample.to_string()];
+    let create = |kind: Kind, path: &str| {
+        let codec = gatk_tools::sv_feature_codecs::find(path);
+        if codec.is_none_or(|codec| codec.feature_type != kind.class()) {
+            return Err(Thrown::user(evidence::bad_name_message(kind, path)));
         }
-        .map(Some)
-        .map_err(|error| evidence_failure(&Some(path.clone()), error))
-    };
-    let mut pair_out = open("pe", &pair_file)?;
-    let mut split_out = open("sr", &split_file)?;
-    let site_out = open("sd", &site_file)?;
-    let depth_out = open("rd", &depth_file)?;
-    let mut pairs = evidence::PairCollector::default();
-    let mut splits = evidence::SplitCollector::default();
-    // One locus of pairs, written sorted when the traversal leaves it.
-    let mut locus: Vec<evidence::DiscordantPair> = Vec::new();
-    let mut failed: Option<evidence::SinkError> = None;
-    let write_locus = |locus: &mut Vec<evidence::DiscordantPair>,
-                       out: &mut Sink|
-     -> Result<(), evidence::SinkError> {
-        locus.sort_by(|a, b| evidence::pair_order(a, b, &|name| contig_index.get(name).copied()));
-        for pair in locus.drain(..) {
-            out.write(&pair)?;
-        }
-        Ok(())
-    };
-    let mut write_split = |split: evidence::SplitRead| {
-        if let (Some(out), None) = (split_out.as_mut(), &failed) {
-            if let Err(error) = out.write(&split) {
-                failed = Some(error);
-            }
-        }
+        EvidenceOutput::create(parser, path, &samples, &dictionary)
     };
 
+    if let Some(path) = argument(parser, "pe-file") {
+        *pair_out = Some(create(Kind::Pair, &path)?);
+    }
+    if let Some(path) = argument(parser, "sr-file") {
+        *split_out = Some(create(Kind::Split, &path)?);
+    }
+    let sites_file;
+    let mut sites = match (
+        argument(parser, "site-depth-locs-vcf"),
+        argument(parser, "sd-file"),
+    ) {
+        (Some(input), Some(output)) => {
+            let out = create(Kind::Site, &output)?;
+            sites_file = open_sites(&input, true)?;
+            let records = every_site(&sites_file)?;
+            same_dictionary(&dictionary, &sites_file)?;
+            let floor = |name, default| number_or(parser, name, default);
+            let counter = evidence::Sites::new(
+                sample,
+                records,
+                &contigs,
+                floor("site-depth-min-mapq", evidence::DEFAULT_SITE_DEPTH_MIN_MAPQ),
+                floor(
+                    "site-depth-min-baseq",
+                    evidence::DEFAULT_SITE_DEPTH_MIN_BASEQ,
+                ),
+            )?;
+            Some((counter, out))
+        }
+        (Some(_), None) => return Err(Thrown::user(
+            "Having specified a site-depth-locs-vcf input, you must also supply an sd-file for \
+                 output.",
+        )),
+        (None, Some(_)) => {
+            return Err(Thrown::user(
+                "Having specified an sd-file for output, you must also supply a \
+                 site-depth-locs-vcf as input.",
+            ))
+        }
+        (None, None) => None,
+    };
+    let intervals_file;
+    let mut depths = match (
+        argument(parser, "depth-evidence-intervals"),
+        argument(parser, "depth-evidence-file"),
+    ) {
+        (Some(input), Some(output)) => {
+            let out = create(Kind::Depth, &output)?;
+            intervals_file = open_loci(&input)?;
+            let counter = evidence::Depths::new(
+                intervals_file.every()?,
+                &contigs,
+                number_or(
+                    parser,
+                    "depth-evidence-min-mapq",
+                    evidence::DEFAULT_DEPTH_EVIDENCE_MIN_MAPQ,
+                ),
+            )?
+            .ok_or_else(|| Thrown::user(evidence::empty_intervals_message(&input)))?;
+            Some((counter, out))
+        }
+        (Some(_), None) => {
+            return Err(Thrown::user(
+                "Having specified an depth-evidence-intervals input, you must also supply a \
+                 depth-evidence-file for output.",
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(Thrown::user(
+                "Having specified a depth-evidence-file for output, you must also supply \
+                 depth-evidence-intervals as input.",
+            ))
+        }
+        (None, None) => None,
+    };
+    if pair_out.is_none() && split_out.is_none() && sites.is_none() && depths.is_none() {
+        return Err(Thrown::user(evidence::NO_OUTPUT_MESSAGE));
+    }
+
+    let mut pairs = evidence::Pairs::new(sample);
+    let mut splits = evidence::Splits::new(sample);
     let filter = read_filter(parser, &filters, &header)?;
     let records =
         gatk_tools::read_walker::traverse_iter(&source, &intervals, false, |record: &BamRecord| {
             filter(record)
         })
         .map_err(reads_traversal_error)?;
-    for record in records {
-        let record = record.map_err(reads_traversal_error)?;
-        let read = sv_read(&record, &header, &contig_index);
-        if let Some(out) = pair_out.as_mut() {
-            if let Some(pair) = pairs.apply(&read) {
-                // `reportDiscordantReadPair` flushes when the START changes, whatever the contig.
-                if locus
-                    .last()
-                    .is_some_and(|last| last.position != pair.position)
-                {
-                    write_locus(&mut locus, out)
-                        .map_err(|error| sink_failure(&pair_file, error))?;
-                }
-                locus.push(pair);
-            }
+    for read in records {
+        let read = read.map_err(reads_traversal_error)?;
+        if let Some(out) = split_out {
+            splits.apply(&read, &contigs, &mut |record| out.write(&record))?;
         }
-        if split_file.is_some() {
-            splits.apply(&read, &mut write_split);
+        if let Some(out) = pair_out {
+            pairs.apply(&read, &contigs, &mut |record| out.write(&record))?;
         }
-        if let Some(sites) = sites.as_mut() {
-            sites.apply(&read);
+        if let Some((counter, out)) = &mut sites {
+            counter.apply(&read, &contigs, &mut |record| out.write(&record))?;
         }
-        if let Some(depths) = depths.as_mut() {
-            depths.apply(&read);
+        if let Some((counter, out)) = &mut depths {
+            counter.apply(&read, &contigs, &mut |record| out.write(&record))?;
         }
     }
-    splits.finish(&mut write_split);
-    if let Some(error) = failed {
-        return Err(sink_failure(&split_file, error));
-    }
-    let close = |out: Sink, path: &Option<String>| -> Result<(), Thrown> {
-        let (_, index) = out
-            .finish(index_level, deflater)
-            .map_err(|error| sink_failure(path, error))?;
-        match (index, path) {
-            (Some(index), Some(path)) => write_file(&format!("{path}.tbi"), &index),
-            _ => Ok(()),
-        }
-    };
-    if let Some(mut out) = pair_out {
-        write_locus(&mut locus, &mut out).map_err(|error| sink_failure(&pair_file, error))?;
-        close(out, &pair_file)?;
-    }
+
     if let Some(out) = split_out {
-        close(out, &split_file)?;
+        splits.finish(&mut |record| out.write(&record))?;
     }
-    if let (Some(mut out), Some(sites)) = (site_out, sites) {
-        for depth in sites.finish() {
-            out.write(&depth)
-                .map_err(|error| sink_failure(&site_file, error))?;
-        }
-        close(out, &site_file)?;
+    if let Some(out) = pair_out {
+        pairs.finish(&contigs, &mut |record| out.write(&record))?;
     }
-    if let (Some(mut out), Some(depths)) = (depth_out, depths) {
-        for depth in depths.finish() {
-            out.write(&depth)
-                .map_err(|error| sink_failure(&depth_file, error))?;
+    if let Some((mut counter, mut out)) = sites {
+        counter.finish(&contigs, &mut |record| out.write(&record))?;
+        out.finish()?;
+    }
+    if let Some((mut counter, mut out)) = depths {
+        counter.finish(&mut |record| out.write(&record))?;
+        out.finish()?;
+        if let Some(path) = argument(parser, "depth-summary-file") {
+            let summary = counter.summary(sample);
+            std::fs::write(&path, summary).map_err(|_| no_output_stream(&path))?;
         }
-        close(out, &depth_file)?;
     }
     Ok(None)
+}
+
+/// `new FeatureDataSource<>(path)`, whose input is named by its path: the class of its features,
+/// which has to be the one `wanted`.
+fn data_source_type(path: &str, wanted: Option<&str>) -> Result<&'static str, Thrown> {
+    feature_file_refusal(path)?;
+    let found = feature_type(path).ok_or_else(|| no_suitable_codec(path))?;
+    if let Some(wanted) = wanted.filter(|wanted| *wanted != found) {
+        return Err(wrong_feature_type(path, wanted, found));
+    }
+    feature_index_refusal(&format!("{path}:{}", absolute_path(path)), path)?;
+    Ok(found)
+}
+
+/// `new FeatureDataSource<Feature>(path)`: any feature file will do for a place.
+fn open_loci(path: &str) -> Result<Loci, Thrown> {
+    data_source_type(path, None)?;
+    Ok(if gatk_tools::sv_feature_codecs::find(path).is_some() {
+        Loci::Evidence(path.to_string())
+    } else {
+        Loci::Features(Box::new(feature_queries::FeatureQueries::open(path)?))
+    })
+}
+
+/// The file of [`open_loci`], its features not read yet.
+enum Loci {
+    Evidence(String),
+    Features(Box<feature_queries::FeatureQueries>),
+}
+
+/// The contig, start and end of each feature.
+type EveryLocus<'a> = Box<dyn Iterator<Item = Result<(String, i32, i32), Thrown>> + 'a>;
+
+impl Loci {
+    fn every(&self) -> Result<EveryLocus<'_>, Thrown> {
+        Ok(match self {
+            Loci::Evidence(path) => {
+                let records = evidence_within(open_evidence("Feature", path)?.records, path, None)?;
+                Box::new(records.map(|record| record.map(|one| (one.contig, one.start, one.end))))
+            }
+            Loci::Features(file) => {
+                let features = file.every()?;
+                Box::new(
+                    features.map(|one| one.map(|(contig, start, end, _)| (contig, start, end))),
+                )
+            }
+        })
+    }
+}
+
+/// `new FeatureDataSource<VariantContext>(path)` for the sites of `CollectSVEvidence`, which names
+/// the class it wants, and of `SiteDepthtoBAF`, which finds another out at the first feature.
+fn open_sites(path: &str, typed: bool) -> Result<feature_queries::FeatureQueries, Thrown> {
+    let class = match data_source_type(path, typed.then_some("VariantContext"))? {
+        "VariantContext" => return feature_queries::FeatureQueries::open(path),
+        "BEDFeature" => "htsjdk.tribble.bed.FullBEDFeature".to_string(),
+        "TableFeature" => {
+            "org.broadinstitute.hellbender.utils.codecs.table.TableFeature".to_string()
+        }
+        found if gatk_tools::sv_feature_codecs::find(path).is_some() => {
+            format!("org.broadinstitute.hellbender.tools.sv.{found}")
+        }
+        found => return Err(wrong_feature_type(path, "VariantContext", found)),
+    };
+    let wanted = "htsjdk.variant.variantcontext.VariantContext";
+    Err(Thrown::non_user(
+        "java.lang.ClassCastException",
+        format!(
+            "class {class} cannot be cast to class {wanted} ({class} and {wanted} are in unnamed \
+             module of loader 'app')"
+        ),
+    ))
+}
+
+/// The records of the file [`open_sites`] opened, one at a time and without their genotypes.
+fn every_site(
+    sites: &feature_queries::FeatureQueries,
+) -> Result<impl Iterator<Item = Result<htsjdk_vcf::variant::VariantContext, Thrown>> + '_, Thrown>
+{
+    let features = sites.every()?;
+    Ok(features.map(|one| one.map(|(_, _, _, site)| site.expect("a VCF's record"))))
+}
+
+/// `SAMSequenceDictionary.assertSameDictionary` of the tool's dictionary and that of `sites`: its
+/// header's, or else its index's.
+fn same_dictionary(
+    dictionary: &SamHeader,
+    sites: &feature_queries::FeatureQueries,
+) -> Result<(), Thrown> {
+    use crate::picard::sort_vcf::given;
+    use gatk_tools::picard_gather_vcfs::{assert_same_dictionary, dictionary as declared};
+
+    let header = &sites.vcf().expect("a VCF").header;
+    let own = match declared(header) {
+        Some(own) => own,
+        None => given(sites.dictionary().first().ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.NullPointerException",
+                "Cannot read field \"mSequences\" because \"that\" is null",
+            )
+        })?),
+    };
+    assert_same_dictionary(&given(&dictionary.sequences), &own)
+        .map_err(|message| Thrown::non_user("java.lang.AssertionError", message))
 }
 
 /// An evidence file, created before the first read as the writers are.
@@ -10404,23 +10418,23 @@ fn evidence_writer(path: &str) -> Result<std::io::BufWriter<std::fs::File>, Thro
                     format!("Error opening: {path}"),
                 );
             }
-            Thrown::non_user(
-                "java.lang.RuntimeException",
-                format!(
-                    "Could not open output stream for {path} (as URI file://{})",
-                    java_absolute_path(path)
-                ),
-            )
+            no_output_stream(path)
         })
 }
 
-type Sink = gatk_tools::collect_sv_evidence::EvidenceSink<std::io::BufWriter<std::fs::File>>;
+/// `BucketUtils.createFile` of a path that cannot be.
+fn no_output_stream(path: &str) -> Thrown {
+    Thrown::non_user(
+        "java.lang.RuntimeException",
+        format!(
+            "Could not open output stream for {path} (as URI file://{})",
+            java_absolute_path(path)
+        ),
+    )
+}
 
-fn sink_failure(
-    path: &Option<String>,
-    error: gatk_tools::collect_sv_evidence::SinkError,
-) -> Thrown {
-    use gatk_tools::collect_sv_evidence::SinkError;
+fn sink_failure(path: &Option<String>, error: evidence_text::SinkError) -> Thrown {
+    use evidence_text::SinkError;
     use gatk_tools::feature_output_stream::BlockError;
     match error {
         SinkError::Block(BlockError::Tabix(error)) => {
@@ -10436,77 +10450,6 @@ fn evidence_failure(path: &Option<String>, error: std::io::Error) -> Thrown {
         PORT_FAILURE,
         format!("{}: {error}", path.as_deref().unwrap_or_default()),
     )
-}
-
-/// `--site-depth-locs-vcf`, block-compressed or not.
-fn sv_sites(vcf: &str) -> Result<Vec<gatk_tools::collect_sv_evidence::Site>, Thrown> {
-    let unreadable = || {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: vcf.to_string(),
-            }
-            .message(),
-        )
-    };
-    let bytes = std::fs::read(vcf).map_err(|_| unreadable())?;
-    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        htsjdk_bgzf::read::decompress_all(&bytes).map_err(|_| unreadable())?
-    } else {
-        bytes
-    };
-    let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
-    let file = parsed_vcf(vcf, &text)?;
-    Ok(file
-        .records
-        .iter()
-        .map(|record| gatk_tools::collect_sv_evidence::Site {
-            contig: record.contig.clone(),
-            position: record.start as i32,
-            reference: record.alleles[0].display_string(),
-            alternates: record.alleles[1..]
-                .iter()
-                .map(|allele| allele.display_string())
-                .collect(),
-        })
-        .collect())
-}
-
-/// `--depth-evidence-intervals`, as (contig, BED start, end).
-///
-/// Both codecs give one-based and closed features, and GATK writes and counts their starts as BED's
-/// (measured on chr20 bins: an `.interval_list`'s `60001` is written `60000`).
-// shortcut: BED and Picard interval lists only; a `.list`/`.intervals` file is read as BED.
-fn sv_depth_intervals(list: &str) -> Result<Vec<(String, i32, i32)>, Thrown> {
-    let text = std::fs::read_to_string(list).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: list.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    let mut parsed: Vec<(String, i32, i32)> = Vec::new();
-    if htsjdk_tribble::interval_list::can_decode(list) {
-        let dictionary = htsjdk_bam::reader::parse_header_text(&text);
-        for line in text.lines() {
-            let interval = htsjdk_tribble::interval_list::decode(line, Some(&dictionary)).map_err(
-                |error| {
-                    let place = place_after(None);
-                    unread_line(Some(list), line, error.class(), &error.message(), &place)
-                },
-            )?;
-            parsed.extend(interval.map(|one| (one.contig, one.start - 1, one.end)));
-        }
-    } else {
-        let features = bed_features(list, &text)?.into_iter();
-        parsed.extend(features.map(|one| (one.contig, one.start - 1, one.end)));
-    }
-    if parsed.is_empty() {
-        return Err(Thrown::user(
-            gatk_tools::collect_sv_evidence::empty_intervals_message(list),
-        ));
-    }
-    Ok(parsed)
 }
 
 /// `VCFComparator`: two VCFs walked together, and the first difference no argument tolerates.
@@ -26113,9 +26056,10 @@ pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
     let _ = resolve_read_filters(parser, "CondenseDepthEvidence")?;
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
-    check_driving_feature(&input)?;
     match feature_type(&input) {
         Some("DepthEvidence") => {}
+        // Refused as missing, below.
+        _ if std::fs::File::open(&input).is_err() => {}
         Some(_) => {
             return Err(Thrown::user(format!(
                 "File {input} contains features of the wrong type."
@@ -26123,6 +26067,7 @@ pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
         }
         None => return Err(no_suitable_codec(&input)),
     }
+    check_driving_feature(&input)?;
     let file = open_evidence("DepthEvidence", &input)?;
     let mut features = evidence_dictionaries(std::slice::from_ref(&input));
     features.extend(file.dictionary.clone());
@@ -26202,25 +26147,33 @@ type EvidenceRecords = Box<dyn Iterator<Item = Result<evidence_text::Record, Thr
 type EvidenceMerge<'a> =
     gatk_engine::multi_feature_walker::Merge<'a, evidence_text::Record, EvidenceRecords, Thrown>;
 
-/// `FeatureManager`'s opening of a `FeatureInput` of the class `wanted`, which is `SVFeature` or
-/// `Feature` where any of the five will do.
-fn open_evidence(wanted: &str, input: &str) -> Result<EvidenceInput, Thrown> {
-    use evidence_text::Kind;
-    use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
+/// `FeatureManager.getCodecForFile`: the codec of an evidence file whose class is `wanted`.
+fn evidence_codec(
+    wanted: &str,
+    input: &str,
+) -> Result<gatk_tools::sv_feature_codecs::Codec, Thrown> {
+    use gatk_tools::sv_feature_codecs as codecs;
 
     // `getCodecForFile` tests that the path is readable before it asks a codec anything.
     feature_file_refusal(input)?;
     let found = feature_type(input).ok_or_else(|| no_suitable_codec(input))?;
-    let codec = match codecs::find(input) {
-        Some(codec) if ["Feature", "SVFeature", found].contains(&wanted) => codec,
-        None if wanted == "Feature" => {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!("the port does not walk over {input}, whose features are {found}"),
-            ))
-        }
-        _ => return Err(wrong_feature_type(input, wanted, found)),
-    };
+    match codecs::find(input) {
+        Some(codec) if ["Feature", "SVFeature", found].contains(&wanted) => Ok(codec),
+        None if wanted == "Feature" => Err(Thrown::non_user(
+            PORT_LIMITATION,
+            format!("the port does not walk over {input}, whose features are {found}"),
+        )),
+        _ => Err(wrong_feature_type(input, wanted, found)),
+    }
+}
+
+/// `FeatureManager`'s opening of a `FeatureInput` of the class `wanted`, which is `SVFeature` or
+/// `Feature` where any of the five will do.
+fn open_evidence(wanted: &str, input: &str) -> Result<EvidenceInput, Thrown> {
+    use evidence_text::Kind;
+    use gatk_tools::sv_feature_codecs::Encoding;
+
+    let codec = evidence_codec(wanted, input)?;
     let kind = Kind::of(codec.feature_type).expect("an SV evidence codec's feature type");
     if codec.encoding == Encoding::Bci {
         let file = std::fs::File::open(input).map_err(|_| missing_feature_input(input))?;
@@ -26237,8 +26190,10 @@ fn open_evidence(wanted: &str, input: &str) -> Result<EvidenceInput, Thrown> {
     let mut lines = crate::picard::vcf_lines(input).ok_or_else(|| missing_feature_input(input))?;
     let mut line = String::new();
     let mut samples = Vec::new();
-    if kind == Kind::Depth {
-        // `readActualHeader`: the first line, whatever it says.
+    // The header of depth evidence is its first line, whatever it says, and the codec does not say
+    // where it ends: the features are read from the start of the file, that line first.
+    let mut unread = kind == Kind::Depth;
+    if unread {
         let read = lines.next_line(&mut line);
         let has_line = read.map_err(|error| broken_input(input, error))?;
         let columns: Vec<String> = line.split('\t').map(str::to_string).collect();
@@ -26253,10 +26208,12 @@ fn open_evidence(wanted: &str, input: &str) -> Result<EvidenceInput, Thrown> {
     // The last record read, by its place.
     let mut last: Option<(String, i32, i32)> = None;
     let records = read_ahead(std::iter::from_fn(move || loop {
-        match lines.next_line(&mut line) {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(error) => return Some(Err(broken_input(&path, error))),
+        if !std::mem::take(&mut unread) {
+            match lines.next_line(&mut line) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => return Some(Err(broken_input(&path, error))),
+            }
         }
         match evidence_text::decode(kind, &line) {
             Ok(None) => {}
@@ -26290,9 +26247,9 @@ fn open_evidence(wanted: &str, input: &str) -> Result<EvidenceInput, Thrown> {
 
 /// The records as Tribble's iterators hand them over, and as `FeatureIntervalIterator` does: each once
 /// the one after it is read, so that the last before a refused one never is.
-fn read_ahead(
-    mut records: impl Iterator<Item = Result<evidence_text::Record, Thrown>>,
-) -> impl Iterator<Item = Result<evidence_text::Record, Thrown>> {
+fn read_ahead<T>(
+    mut records: impl Iterator<Item = Result<T, Thrown>>,
+) -> impl Iterator<Item = Result<T, Thrown>> {
     let mut ahead = records.next();
     std::iter::from_fn(move || {
         let record = ahead.take()?;
@@ -26967,12 +26924,10 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
 ///   there is none or when it names another feature type;
 /// * **the sink writes no header**: a `.baf.txt` is records and nothing else.
 ///
-/// Refusals of the port's own: a sites VCF whose dictionary differs from the walk's, since the
-/// reference raises an `AssertionError` whose message prints `SAMSequenceRecord.toString`; a sites
-/// VCF with no contig lines, whose missing dictionary the reference dereferences. A run refused
-/// mid-walk leaves what it had written, as the reference does, which closes its sink at the end of
-/// the walk and nowhere else.
+/// A run refused mid-walk leaves what it had written, as the reference does, which closes its sink at
+/// the end of the walk and nowhere else.
 pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
+    use gatk_tools::collect_sv_evidence::BafSites;
     use gatk_tools::site_depth_to_baf as baf;
     use gatk_tools::sv_feature_codecs as codecs;
 
@@ -27003,58 +26958,11 @@ pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
         exception: "org.broadinstitute.hellbender.exceptions.UserException",
         message: Some(message),
     };
-    let limitation = |message: String| Thrown::non_user(PORT_LIMITATION, message);
-    let unreadable = |path: &str| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: java_absolute_path(path),
-            }
-            .message(),
-        )
-    };
-
     let walk = evidence_walk(parser, "SiteDepthtoBAF", "SiteDepth", &inputs)?;
-    let chosen: Vec<(String, i64)> = walk
-        .header
-        .sequences
-        .iter()
-        .map(|record| (record.name.clone(), record.length as i64))
-        .collect();
 
-    // `onTraversalStart`: the sites VCF, then its dictionary against the walk's.
-    let mut lines = crate::picard::vcf_lines(&sites_path).ok_or_else(|| unreadable(&sites_path))?;
-    let (text, _) = lines
-        .read_header()
-        .map_err(|_| limitation(format!("{sites_path} could not be inflated")))?;
-    let contigs: Vec<(String, i64)> = text
-        .lines()
-        .take_while(|line| line.starts_with("##"))
-        .filter_map(|line| line.strip_prefix("##contig=<"))
-        .filter_map(|fields| {
-            let fields = fields.trim_end_matches('>');
-            let mut id = None;
-            let mut length = 0i64;
-            for field in fields.split(',') {
-                match field.split_once('=') {
-                    Some(("ID", value)) => id = Some(value.to_string()),
-                    Some(("length", value)) => length = value.parse().unwrap_or(0),
-                    _ => {}
-                }
-            }
-            id.map(|id| (id, length))
-        })
-        .collect();
-    if contigs.is_empty() {
-        return Err(limitation(format!(
-            "{sites_path} declares no contigs, and the reference dereferences its null dictionary"
-        )));
-    }
-    if contigs != chosen {
-        return Err(limitation(format!(
-            "{sites_path}'s dictionary differs from the walk's, which the reference refuses with \
-             an AssertionError the port does not reproduce"
-        )));
-    }
+    let sites = open_sites(&sites_path, false)?;
+    let records = every_site(&sites)?;
+    same_dictionary(&walk.header, &sites)?;
     match codecs::find(&output) {
         None => return Err(user(codecs::no_output_codec(&output))),
         Some(codec) if codec.feature_type != "BafEvidence" => {
@@ -27068,14 +26976,19 @@ pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
     }
     let mut out = EvidenceOutput::create(parser, &output, &samples, &walk.header)?;
 
-    // A line that cannot be read ends the sites, as the last one does.
-    let mut line = String::new();
-    let sites = std::iter::from_fn(move || loop {
-        if !lines.next_line(&mut line).unwrap_or(false) {
-            return None;
-        }
-        if let Some(site) = baf::site(&line) {
-            return Some(site);
+    // What the walk takes for the end of the sites when it is a refusal of theirs.
+    let refused = std::cell::Cell::new(None);
+    let stopped = |error: baf::BafError| (refused.take()).unwrap_or_else(|| user(error.message()));
+    let sites = BafSites::new(records).map_while(|site| match site {
+        Ok(site) => Some(baf::Site {
+            position: site.start as i32,
+            reference: site.alleles[0].display_string().into_bytes(),
+            alternate: site.alleles[1].display_string().into_bytes(),
+            contig: site.contig,
+        }),
+        Err(error) => {
+            refused.set(Some(error));
+            None
         }
     });
     let mut write = |written: Vec<baf::BafEvidence>| {
@@ -27102,9 +27015,9 @@ pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
             sample: record.sample,
             counts,
         };
-        write(loci.apply(depth).map_err(|error| user(error.message()))?)?;
+        write(loci.apply(depth).map_err(&stopped)?)?;
     }
-    write(loci.finish().map_err(|error| user(error.message()))?)?;
+    write(loci.finish().map_err(&stopped)?)?;
     out.finish()?;
     Ok(None)
 }

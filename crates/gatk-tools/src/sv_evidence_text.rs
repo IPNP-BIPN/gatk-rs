@@ -15,9 +15,8 @@ use gatk_engine::multi_feature_walker::Placed;
 use htsjdk_bam::header::SequenceRecord;
 use htsjdk_tribble::tabix::{TabixFormat, ZERO_BASED};
 
-use crate::collect_sv_evidence::SinkError;
 use crate::condense_depth_evidence::DepthEvidence;
-use crate::feature_output_stream::BlockCompressedFeatures;
+use crate::feature_output_stream::{BlockCompressedFeatures, BlockError};
 use crate::print_sv_evidence::{self as print, PrintError};
 use crate::site_depth_to_baf::format_baf;
 use crate::sv_bci;
@@ -322,6 +321,21 @@ impl fmt::Display for Record {
                 counts.iter().try_for_each(|count| write!(f, "\t{count}"))
             }
         }
+    }
+}
+
+/// Why an evidence writer stopped.
+#[derive(Debug)]
+pub enum SinkError {
+    /// The block-compressed text's deflater or index.
+    Block(BlockError),
+    /// The BCI writer's `UserException`, e.g. a contig the dictionary lacks.
+    User(String),
+}
+
+impl From<std::io::Error> for SinkError {
+    fn from(error: std::io::Error) -> Self {
+        SinkError::Block(BlockError::Deflate(error))
     }
 }
 
@@ -679,5 +693,36 @@ mod tests {
             Err(MergeError::User(message))
                 if message == "Two instances of SplitReadEvidence for sample B at chr20:61 left"
         ));
+    }
+
+    #[test]
+    fn a_block_compressed_depth_sink_writes_its_header_unindexed() {
+        let mut data = Vec::new();
+        let mut sink = Sink::new(
+            Kind::Depth,
+            &mut data,
+            Encoding::Text {
+                block_compressed: true,
+            },
+            &["s".to_string()],
+            &[SequenceRecord::new("b", 1000)],
+            4,
+            htsjdk_bgzf::Deflater::Jdk,
+        )
+        .unwrap();
+        let depth = Record {
+            contig: "b".to_string(),
+            start: 101,
+            end: 200,
+            sample: String::new(),
+            detail: Detail::Depth(vec![7]),
+        };
+        sink.write(&depth, &mut String::new()).unwrap();
+        let index = sink.finish(5, htsjdk_bgzf::Deflater::Jdk).unwrap();
+        assert!(index.is_some());
+        assert_eq!(
+            htsjdk_bgzf::read::decompress_all(&data).unwrap(),
+            b"#Chr\tStart\tEnd\ts\nb\t100\t200\t7\n"
+        );
     }
 }

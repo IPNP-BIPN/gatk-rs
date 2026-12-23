@@ -1,0 +1,359 @@
+# One command line per case, its name first, split on tabs. A later case may read what an
+# earlier one left in out/. `in` holds evidence files, `reads` what CollectSVEvidence reads.
+small.pe.write	PrintSVEvidence	-F	in/small.pe.txt	--sequence-dictionary	in/sv.dict	--sample-names	zulu	--sample-names	alpha	--sample-names	bravo	-O	out/small.pe.bci	--QUIET	--verbosity	ERROR
+small.sr.write	PrintSVEvidence	-F	in/small.sr.txt	--sequence-dictionary	in/sv.dict	--sample-names	zulu	--sample-names	alpha	--sample-names	bravo	-O	out/small.sr.bci	--QUIET	--verbosity	ERROR
+small.sd.write	PrintSVEvidence	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--sample-names	zulu	--sample-names	alpha	--sample-names	bravo	-O	out/small.sd.bci	--QUIET	--verbosity	ERROR
+small.baf.write	PrintSVEvidence	-F	in/small.baf.txt	--sequence-dictionary	in/sv.dict	--sample-names	zulu	--sample-names	alpha	--sample-names	bravo	-O	out/small.baf.bci	--QUIET	--verbosity	ERROR
+small.rd.write	PrintSVEvidence	-F	in/small.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/small.rd.bci	--QUIET	--verbosity	ERROR
+small.baf.write0	PrintSVEvidence	-F	in/small.baf.txt	--sequence-dictionary	in/sv.dict	--sample-names	zulu	--sample-names	alpha	--sample-names	bravo	--compression-level	0	-O	out/small.l0.baf.bci	--QUIET	--verbosity	ERROR
+small.baf.write9	PrintSVEvidence	-F	in/small.baf.txt	--sequence-dictionary	in/sv.dict	--sample-names	zulu	--sample-names	alpha	--sample-names	bravo	--compression-level	9	-O	out/small.l9.baf.bci	--QUIET	--verbosity	ERROR
+small.condense	CondenseDepthEvidence	-F	in/small.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/small.condensed.rd.bci	--QUIET	--verbosity	ERROR
+small.baf.make	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--sample-names	zulu	--sample-names	alpha	--sample-names	bravo	--max-std	0.5	--min-het-probability	0.0	-O	out/small.made.baf.bci	--QUIET	--verbosity	ERROR
+small.baf.maketext	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	-O	out/small.made.baf.txt	--QUIET	--verbosity	ERROR
+small.pe.back	PrintSVEvidence	-F	out/small.pe.bci	-O	out/small.back.pe.txt	--QUIET	--verbosity	ERROR
+small.pe.show	ExampleMultiFeatureWalker	-F	out/small.pe.bci	--QUIET	--verbosity	ERROR
+small.pe.again	PrintSVEvidence	-F	out/small.pe.bci	--sample-names	bravo	-O	out/small.bravo.pe.bci	--QUIET	--verbosity	ERROR
+small.sr.back	PrintSVEvidence	-F	out/small.sr.bci	-O	out/small.back.sr.txt	--QUIET	--verbosity	ERROR
+small.sr.show	ExampleMultiFeatureWalker	-F	out/small.sr.bci	--QUIET	--verbosity	ERROR
+small.sr.again	PrintSVEvidence	-F	out/small.sr.bci	--sample-names	bravo	-O	out/small.bravo.sr.bci	--QUIET	--verbosity	ERROR
+small.sd.back	PrintSVEvidence	-F	out/small.sd.bci	-O	out/small.back.sd.txt	--QUIET	--verbosity	ERROR
+small.sd.show	ExampleMultiFeatureWalker	-F	out/small.sd.bci	--QUIET	--verbosity	ERROR
+small.sd.again	PrintSVEvidence	-F	out/small.sd.bci	--sample-names	bravo	-O	out/small.bravo.sd.bci	--QUIET	--verbosity	ERROR
+small.baf.back	PrintSVEvidence	-F	out/small.baf.bci	-O	out/small.back.baf.txt	--QUIET	--verbosity	ERROR
+small.baf.show	ExampleMultiFeatureWalker	-F	out/small.baf.bci	--QUIET	--verbosity	ERROR
+small.baf.again	PrintSVEvidence	-F	out/small.baf.bci	--sample-names	bravo	-O	out/small.bravo.baf.bci	--QUIET	--verbosity	ERROR
+small.rd.back	PrintSVEvidence	-F	out/small.rd.bci	-O	out/small.back.rd.txt	--QUIET	--verbosity	ERROR
+small.rd.show	ExampleMultiFeatureWalker	-F	out/small.rd.bci	--QUIET	--verbosity	ERROR
+small.rd.again	PrintSVEvidence	-F	out/small.rd.bci	--sample-names	bravo	-O	out/small.bravo.rd.bci	--QUIET	--verbosity	ERROR
+nosamples	PrintSVEvidence	-F	in/small.baf.txt	--sequence-dictionary	in/sv.dict	-O	out/x1.baf.bci	--QUIET	--verbosity	ERROR
+nosamples.sd2baf	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	-O	out/x2.baf.bci	--QUIET	--verbosity	ERROR
+missingsample	PrintSVEvidence	-F	in/small.baf.txt	--sequence-dictionary	in/sv.dict	--sample-names	alpha	-O	out/x3.baf.bci	--QUIET	--verbosity	ERROR
+missingsample.sd2baf	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	--sample-names	alpha	-O	out/x4.baf.bci	--QUIET	--verbosity	ERROR
+nodict.condense	CondenseDepthEvidence	-F	in/small.rd.txt	-O	out/x8.rd.bci	--QUIET	--verbosity	ERROR
+nodict.condense.text	CondenseDepthEvidence	-F	in/small.rd.txt	-O	out/x8.rd.txt	--QUIET	--verbosity	ERROR
+nodict.condense.bci	CondenseDepthEvidence	-F	out/small.rd.bci	-O	out/x9.rd.bci	--QUIET	--verbosity	ERROR
+bigdict.condense.bci	CondenseDepthEvidence	-F	out/small.rd.bci	--sequence-dictionary	in/big.dict	-O	out/x10.rd.bci	--QUIET	--verbosity	ERROR
+bigdict.print.bci	PrintSVEvidence	-F	out/small.rd.bci	--sequence-dictionary	in/big.dict	-O	out/x11.rd.bci	--QUIET	--verbosity	ERROR
+nodir	PrintSVEvidence	-F	out/small.rd.bci	-O	out/nodir/x.rd.bci	--QUIET	--verbosity	ERROR
+upper	PrintSVEvidence	-F	out/small.rd.bci	-O	out/X12.RD.BCI	--QUIET	--verbosity	ERROR
+wrongtype.condense	CondenseDepthEvidence	-F	out/small.baf.bci	-O	out/x13.rd.bci	--QUIET	--verbosity	ERROR
+wrongtype.condense.text	CondenseDepthEvidence	-F	in/small.baf.txt	-O	out/x13.rd.bci	--QUIET	--verbosity	ERROR
+wrongtype.out	CondenseDepthEvidence	-F	out/small.rd.bci	-O	out/x13.baf.bci	--QUIET	--verbosity	ERROR
+wrongtype.print	PrintSVEvidence	-F	out/small.rd.bci	-O	out/x13.baf.bci	--QUIET	--verbosity	ERROR
+wrongtype.sd2baf	SiteDepthtoBAF	-F	out/small.rd.bci	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	-O	out/x14.baf.txt	--QUIET	--verbosity	ERROR
+wrongtype.sd2baf.text	SiteDepthtoBAF	-F	in/small.sr.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	-O	out/x14.baf.txt	--QUIET	--verbosity	ERROR
+wrongtype.sd2baf.second	SiteDepthtoBAF	-F	in/nothere.sd.txt	-F	in/small.sr.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	-O	out/x14.baf.txt	--QUIET	--verbosity	ERROR
+print.vcf	PrintSVEvidence	-F	in/small.sites.vcf	--sequence-dictionary	in/sv.dict	-O	out/x15.baf.txt	--QUIET	--verbosity	ERROR
+print.dict	PrintSVEvidence	-F	in/sv.dict	--sequence-dictionary	in/sv.dict	-O	out/x15.baf.txt	--QUIET	--verbosity	ERROR
+mixed	PrintSVEvidence	-F	out/small.rd.bci	-F	out/small.baf.bci	-O	out/x16.rd.bci	--QUIET	--verbosity	ERROR
+missing	PrintSVEvidence	-F	out/nothere.rd.bci	-O	out/x16.rd.bci	--QUIET	--verbosity	ERROR
+missing.condense	CondenseDepthEvidence	-F	out/nothere.rd.bci	-O	out/x16.rd.bci	--QUIET	--verbosity	ERROR
+broken.empty.rd	PrintSVEvidence	-F	in/empty.rd.bci	-O	out/broken.empty.rd.txt	--QUIET	--verbosity	ERROR
+broken.condense.empty.rd	CondenseDepthEvidence	-F	in/empty.rd.bci	-O	out/broken.condense.empty.rd.txt	--QUIET	--verbosity	ERROR
+broken.within.empty.rd	PrintSVEvidence	-F	in/empty.rd.bci	-L	chr1	-O	out/broken.within.empty.rd.txt	--QUIET	--verbosity	ERROR
+broken.short.rd	PrintSVEvidence	-F	in/short.rd.bci	-O	out/broken.short.rd.txt	--QUIET	--verbosity	ERROR
+broken.condense.short.rd	CondenseDepthEvidence	-F	in/short.rd.bci	-O	out/broken.condense.short.rd.txt	--QUIET	--verbosity	ERROR
+broken.within.short.rd	PrintSVEvidence	-F	in/short.rd.bci	-L	chr1	-O	out/broken.within.short.rd.txt	--QUIET	--verbosity	ERROR
+broken.notail.rd	PrintSVEvidence	-F	in/notail.rd.bci	-O	out/broken.notail.rd.txt	--QUIET	--verbosity	ERROR
+broken.condense.notail.rd	CondenseDepthEvidence	-F	in/notail.rd.bci	-O	out/broken.condense.notail.rd.txt	--QUIET	--verbosity	ERROR
+broken.within.notail.rd	PrintSVEvidence	-F	in/notail.rd.bci	-L	chr1	-O	out/broken.within.notail.rd.txt	--QUIET	--verbosity	ERROR
+broken.text.rd	PrintSVEvidence	-F	in/text.rd.bci	-O	out/broken.text.rd.txt	--QUIET	--verbosity	ERROR
+broken.condense.text.rd	CondenseDepthEvidence	-F	in/text.rd.bci	-O	out/broken.condense.text.rd.txt	--QUIET	--verbosity	ERROR
+broken.within.text.rd	PrintSVEvidence	-F	in/text.rd.bci	-L	chr1	-O	out/broken.within.text.rd.txt	--QUIET	--verbosity	ERROR
+broken.version.rd	PrintSVEvidence	-F	in/version.rd.bci	-O	out/broken.version.rd.txt	--QUIET	--verbosity	ERROR
+broken.condense.version.rd	CondenseDepthEvidence	-F	in/version.rd.bci	-O	out/broken.condense.version.rd.txt	--QUIET	--verbosity	ERROR
+broken.within.version.rd	PrintSVEvidence	-F	in/version.rd.bci	-L	chr1	-O	out/broken.within.version.rd.txt	--QUIET	--verbosity	ERROR
+broken.version.none.rd	PrintSVEvidence	-F	in/version.none.rd.bci	-O	out/broken.version.none.rd.txt	--QUIET	--verbosity	ERROR
+broken.condense.version.none.rd	CondenseDepthEvidence	-F	in/version.none.rd.bci	-O	out/broken.condense.version.none.rd.txt	--QUIET	--verbosity	ERROR
+broken.within.version.none.rd	PrintSVEvidence	-F	in/version.none.rd.bci	-L	chr1	-O	out/broken.within.version.none.rd.txt	--QUIET	--verbosity	ERROR
+broken.norecords.rd	PrintSVEvidence	-F	in/norecords.rd.bci	-O	out/broken.norecords.rd.txt	--QUIET	--verbosity	ERROR
+broken.condense.norecords.rd	CondenseDepthEvidence	-F	in/norecords.rd.bci	-O	out/broken.condense.norecords.rd.txt	--QUIET	--verbosity	ERROR
+broken.within.norecords.rd	PrintSVEvidence	-F	in/norecords.rd.bci	-L	chr1	-O	out/broken.within.norecords.rd.txt	--QUIET	--verbosity	ERROR
+broken.cut.rd	PrintSVEvidence	-F	in/cut.rd.bci	-O	out/broken.cut.rd.txt	--QUIET	--verbosity	ERROR
+broken.condense.cut.rd	CondenseDepthEvidence	-F	in/cut.rd.bci	-O	out/broken.condense.cut.rd.txt	--QUIET	--verbosity	ERROR
+broken.within.cut.rd	PrintSVEvidence	-F	in/cut.rd.bci	-L	chr1	-O	out/broken.within.cut.rd.txt	--QUIET	--verbosity	ERROR
+broken.badcontig.rd	PrintSVEvidence	-F	in/badcontig.rd.bci	-O	out/broken.badcontig.rd.txt	--QUIET	--verbosity	ERROR
+broken.condense.badcontig.rd	CondenseDepthEvidence	-F	in/badcontig.rd.bci	-O	out/broken.condense.badcontig.rd.txt	--QUIET	--verbosity	ERROR
+broken.within.badcontig.rd	PrintSVEvidence	-F	in/badcontig.rd.bci	-L	chr1	-O	out/broken.within.badcontig.rd.txt	--QUIET	--verbosity	ERROR
+broken.version.sd	PrintSVEvidence	-F	in/version.sd.bci	-O	out/broken.version.sd.txt	--QUIET	--verbosity	ERROR
+broken.badsample.sd	PrintSVEvidence	-F	in/badsample.sd.bci	-O	out/broken.badsample.sd.txt	--QUIET	--verbosity	ERROR
+broken.wrongname	PrintSVEvidence	-F	in/wrongname.baf.bci	-O	out/x17.baf.txt	--QUIET	--verbosity	ERROR
+broken.wrongname.condense	CondenseDepthEvidence	-F	in/wrongname.baf.bci	-O	out/x17.rd.txt	--QUIET	--verbosity	ERROR
+prc.wrongname	PrintReadCounts	-F	in/wrongname.baf.bci	--output-prefix	out/prc1.	--QUIET	--verbosity	ERROR
+prc.version	PrintReadCounts	-F	in/version.rd.bci	--output-prefix	out/prc2.	--QUIET	--verbosity	ERROR
+prc.good	PrintReadCounts	-F	out/small.rd.bci	--output-prefix	out/prc3.	--QUIET	--verbosity	ERROR
+prc.upper	PrintReadCounts	-F	out/X12.RD.BCI	--output-prefix	out/prc4.	--QUIET	--verbosity	ERROR
+odd.zero.rd	PrintSVEvidence	-F	in/zero.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/odd.zero.rd.txt	--QUIET	--verbosity	ERROR
+odd.show.zero.rd	ExampleMultiFeatureWalker	-F	in/zero.rd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+odd.back.rd	PrintSVEvidence	-F	in/back.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/odd.back.rd.txt	--QUIET	--verbosity	ERROR
+odd.show.back.rd	ExampleMultiFeatureWalker	-F	in/back.rd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+odd.huge.sr	PrintSVEvidence	-F	in/huge.sr.txt	--sequence-dictionary	in/sv.dict	-O	out/odd.huge.sr.txt	--QUIET	--verbosity	ERROR
+odd.show.huge.sr	ExampleMultiFeatureWalker	-F	in/huge.sr.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+odd.huge2.sr	PrintSVEvidence	-F	in/huge2.sr.txt	--sequence-dictionary	in/sv.dict	-O	out/odd.huge2.sr.txt	--QUIET	--verbosity	ERROR
+odd.show.huge2.sr	ExampleMultiFeatureWalker	-F	in/huge2.sr.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+odd.huge.sd	PrintSVEvidence	-F	in/huge.sd.txt	--sequence-dictionary	in/sv.dict	-O	out/odd.huge.sd.txt	--QUIET	--verbosity	ERROR
+odd.show.huge.sd	ExampleMultiFeatureWalker	-F	in/huge.sd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+odd.neg.sd	PrintSVEvidence	-F	in/neg.sd.txt	--sequence-dictionary	in/sv.dict	-O	out/odd.neg.sd.txt	--QUIET	--verbosity	ERROR
+odd.show.neg.sd	ExampleMultiFeatureWalker	-F	in/neg.sd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+odd.condense.zero.rd	CondenseDepthEvidence	-F	in/zero.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/odd.condense.zero.rd.txt	--QUIET	--verbosity	ERROR
+odd.condense.back.rd	CondenseDepthEvidence	-F	in/back.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/odd.condense.back.rd.txt	--QUIET	--verbosity	ERROR
+odd.prc.zero.rd	PrintReadCounts	-F	in/zero.rd.txt	--sequence-dictionary	in/sv.dict	--output-prefix	out/odd.prc.zero.rd.	--QUIET	--verbosity	ERROR
+odd.prc.back.rd	PrintReadCounts	-F	in/back.rd.txt	--sequence-dictionary	in/sv.dict	--output-prefix	out/odd.prc.back.rd.	--QUIET	--verbosity	ERROR
+nodir.gz	PrintSVEvidence	-F	out/small.rd.bci	-O	out/nodir/x.rd.txt.gz	--QUIET	--verbosity	ERROR
+nodir.txt	PrintSVEvidence	-F	out/small.rd.bci	-O	out/nodir/x.rd.txt	--QUIET	--verbosity	ERROR
+nodict.gz	CondenseDepthEvidence	-F	in/small.rd.txt	-O	out/nodict.rd.txt.gz	--QUIET	--verbosity	ERROR
+nodict.reads	CondenseDepthEvidence	-F	in/small.rd.txt	-I	reads/reads.sam	-O	out/nodict.reads.rd.bci	--QUIET	--verbosity	ERROR
+nodict.reads.text	CondenseDepthEvidence	-F	in/small.rd.txt	-I	reads/reads.sam	-O	out/nodict.reads.rd.txt	--QUIET	--verbosity	ERROR
+line.cols.sr	PrintSVEvidence	-F	in/cols.sr.txt	--sequence-dictionary	in/sv.dict	-O	out/line.cols.sr.txt	--QUIET	--verbosity	ERROR
+line.show.cols.sr	ExampleMultiFeatureWalker	-F	in/cols.sr.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.dir.sr	PrintSVEvidence	-F	in/dir.sr.txt	--sequence-dictionary	in/sv.dict	-O	out/line.dir.sr.txt	--QUIET	--verbosity	ERROR
+line.show.dir.sr	ExampleMultiFeatureWalker	-F	in/dir.sr.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.num.sr	PrintSVEvidence	-F	in/num.sr.txt	--sequence-dictionary	in/sv.dict	-O	out/line.num.sr.txt	--QUIET	--verbosity	ERROR
+line.show.num.sr	ExampleMultiFeatureWalker	-F	in/num.sr.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.strand.pe	PrintSVEvidence	-F	in/strand.pe.txt	--sequence-dictionary	in/sv.dict	-O	out/line.strand.pe.txt	--QUIET	--verbosity	ERROR
+line.show.strand.pe	ExampleMultiFeatureWalker	-F	in/strand.pe.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.cols.pe	PrintSVEvidence	-F	in/cols.pe.txt	--sequence-dictionary	in/sv.dict	-O	out/line.cols.pe.txt	--QUIET	--verbosity	ERROR
+line.show.cols.pe	ExampleMultiFeatureWalker	-F	in/cols.pe.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.cols.sd	PrintSVEvidence	-F	in/cols.sd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.cols.sd.txt	--QUIET	--verbosity	ERROR
+line.show.cols.sd	ExampleMultiFeatureWalker	-F	in/cols.sd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.num.sd	PrintSVEvidence	-F	in/num.sd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.num.sd.txt	--QUIET	--verbosity	ERROR
+line.show.num.sd	ExampleMultiFeatureWalker	-F	in/num.sd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.cols.baf	PrintSVEvidence	-F	in/cols.baf.txt	--sequence-dictionary	in/sv.dict	-O	out/line.cols.baf.txt	--QUIET	--verbosity	ERROR
+line.show.cols.baf	ExampleMultiFeatureWalker	-F	in/cols.baf.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.num.baf	PrintSVEvidence	-F	in/num.baf.txt	--sequence-dictionary	in/sv.dict	-O	out/line.num.baf.txt	--QUIET	--verbosity	ERROR
+line.show.num.baf	ExampleMultiFeatureWalker	-F	in/num.baf.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.cols.rd	PrintSVEvidence	-F	in/cols.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.cols.rd.txt	--QUIET	--verbosity	ERROR
+line.show.cols.rd	ExampleMultiFeatureWalker	-F	in/cols.rd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.condense.cols.rd	CondenseDepthEvidence	-F	in/cols.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.condense.cols.rd.txt	--QUIET	--verbosity	ERROR
+line.prc.cols.rd	PrintReadCounts	-F	in/cols.rd.txt	--sequence-dictionary	in/sv.dict	--output-prefix	out/line.prc.cols.rd.	--QUIET	--verbosity	ERROR
+line.names.cols.rd	PrintSVEvidence	-F	in/cols.rd.txt	--sequence-dictionary	in/sv.dict	--sample-names	s2	-O	out/line.names.cols.rd.txt	--QUIET	--verbosity	ERROR
+line.num.rd	PrintSVEvidence	-F	in/num.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.num.rd.txt	--QUIET	--verbosity	ERROR
+line.show.num.rd	ExampleMultiFeatureWalker	-F	in/num.rd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.condense.num.rd	CondenseDepthEvidence	-F	in/num.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.condense.num.rd.txt	--QUIET	--verbosity	ERROR
+line.prc.num.rd	PrintReadCounts	-F	in/num.rd.txt	--sequence-dictionary	in/sv.dict	--output-prefix	out/line.prc.num.rd.	--QUIET	--verbosity	ERROR
+line.names.num.rd	PrintSVEvidence	-F	in/num.rd.txt	--sequence-dictionary	in/sv.dict	--sample-names	s2	-O	out/line.names.num.rd.txt	--QUIET	--verbosity	ERROR
+line.fewer.rd	PrintSVEvidence	-F	in/fewer.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.fewer.rd.txt	--QUIET	--verbosity	ERROR
+line.show.fewer.rd	ExampleMultiFeatureWalker	-F	in/fewer.rd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.condense.fewer.rd	CondenseDepthEvidence	-F	in/fewer.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.condense.fewer.rd.txt	--QUIET	--verbosity	ERROR
+line.prc.fewer.rd	PrintReadCounts	-F	in/fewer.rd.txt	--sequence-dictionary	in/sv.dict	--output-prefix	out/line.prc.fewer.rd.	--QUIET	--verbosity	ERROR
+line.names.fewer.rd	PrintSVEvidence	-F	in/fewer.rd.txt	--sequence-dictionary	in/sv.dict	--sample-names	s2	-O	out/line.names.fewer.rd.txt	--QUIET	--verbosity	ERROR
+line.more.rd	PrintSVEvidence	-F	in/more.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.more.rd.txt	--QUIET	--verbosity	ERROR
+line.show.more.rd	ExampleMultiFeatureWalker	-F	in/more.rd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.condense.more.rd	CondenseDepthEvidence	-F	in/more.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.condense.more.rd.txt	--QUIET	--verbosity	ERROR
+line.prc.more.rd	PrintReadCounts	-F	in/more.rd.txt	--sequence-dictionary	in/sv.dict	--output-prefix	out/line.prc.more.rd.	--QUIET	--verbosity	ERROR
+line.names.more.rd	PrintSVEvidence	-F	in/more.rd.txt	--sequence-dictionary	in/sv.dict	--sample-names	s2	-O	out/line.names.more.rd.txt	--QUIET	--verbosity	ERROR
+line.head.rd	PrintSVEvidence	-F	in/head.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.head.rd.txt	--QUIET	--verbosity	ERROR
+line.show.head.rd	ExampleMultiFeatureWalker	-F	in/head.rd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.condense.head.rd	CondenseDepthEvidence	-F	in/head.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.condense.head.rd.txt	--QUIET	--verbosity	ERROR
+line.prc.head.rd	PrintReadCounts	-F	in/head.rd.txt	--sequence-dictionary	in/sv.dict	--output-prefix	out/line.prc.head.rd.	--QUIET	--verbosity	ERROR
+line.names.head.rd	PrintSVEvidence	-F	in/head.rd.txt	--sequence-dictionary	in/sv.dict	--sample-names	s2	-O	out/line.names.head.rd.txt	--QUIET	--verbosity	ERROR
+line.nohead.rd	PrintSVEvidence	-F	in/nohead.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.nohead.rd.txt	--QUIET	--verbosity	ERROR
+line.show.nohead.rd	ExampleMultiFeatureWalker	-F	in/nohead.rd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.condense.nohead.rd	CondenseDepthEvidence	-F	in/nohead.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.condense.nohead.rd.txt	--QUIET	--verbosity	ERROR
+line.prc.nohead.rd	PrintReadCounts	-F	in/nohead.rd.txt	--sequence-dictionary	in/sv.dict	--output-prefix	out/line.prc.nohead.rd.	--QUIET	--verbosity	ERROR
+line.names.nohead.rd	PrintSVEvidence	-F	in/nohead.rd.txt	--sequence-dictionary	in/sv.dict	--sample-names	s2	-O	out/line.names.nohead.rd.txt	--QUIET	--verbosity	ERROR
+line.empty.rd	PrintSVEvidence	-F	in/empty.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.empty.rd.txt	--QUIET	--verbosity	ERROR
+line.show.empty.rd	ExampleMultiFeatureWalker	-F	in/empty.rd.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.condense.empty.rd	CondenseDepthEvidence	-F	in/empty.rd.txt	--sequence-dictionary	in/sv.dict	-O	out/line.condense.empty.rd.txt	--QUIET	--verbosity	ERROR
+line.prc.empty.rd	PrintReadCounts	-F	in/empty.rd.txt	--sequence-dictionary	in/sv.dict	--output-prefix	out/line.prc.empty.rd.	--QUIET	--verbosity	ERROR
+line.names.empty.rd	PrintSVEvidence	-F	in/empty.rd.txt	--sequence-dictionary	in/sv.dict	--sample-names	s2	-O	out/line.names.empty.rd.txt	--QUIET	--verbosity	ERROR
+line.empty.sr	PrintSVEvidence	-F	in/empty.sr.txt	--sequence-dictionary	in/sv.dict	-O	out/line.empty.sr.txt	--QUIET	--verbosity	ERROR
+line.show.empty.sr	ExampleMultiFeatureWalker	-F	in/empty.sr.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.blank.sr	PrintSVEvidence	-F	in/blank.sr.txt	--sequence-dictionary	in/sv.dict	-O	out/line.blank.sr.txt	--QUIET	--verbosity	ERROR
+line.show.blank.sr	ExampleMultiFeatureWalker	-F	in/blank.sr.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+line.comment.sr	PrintSVEvidence	-F	in/comment.sr.txt	--sequence-dictionary	in/sv.dict	-O	out/line.comment.sr.txt	--QUIET	--verbosity	ERROR
+line.show.comment.sr	ExampleMultiFeatureWalker	-F	in/comment.sr.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+type.x.tsv	CondenseDepthEvidence	-F	in/names/x.tsv	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.tsv	PrintSVEvidence	-F	in/names/x.tsv	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.txt	CondenseDepthEvidence	-F	in/names/x.txt	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.txt	PrintSVEvidence	-F	in/names/x.txt	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.csv	CondenseDepthEvidence	-F	in/names/x.csv	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.csv	PrintSVEvidence	-F	in/names/x.csv	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.bam	CondenseDepthEvidence	-F	in/names/x.bam	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.bam	PrintSVEvidence	-F	in/names/x.bam	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.fasta	CondenseDepthEvidence	-F	in/names/x.fasta	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.fasta	PrintSVEvidence	-F	in/names/x.fasta	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.dict	CondenseDepthEvidence	-F	in/names/x.dict	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.dict	PrintSVEvidence	-F	in/names/x.dict	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.interval_list	CondenseDepthEvidence	-F	in/names/x.interval_list	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.interval_list	PrintSVEvidence	-F	in/names/x.interval_list	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.list	CondenseDepthEvidence	-F	in/names/x.list	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.list	PrintSVEvidence	-F	in/names/x.list	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.seg	CondenseDepthEvidence	-F	in/names/x.seg	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.seg	PrintSVEvidence	-F	in/names/x.seg	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.maf	CondenseDepthEvidence	-F	in/names/x.maf	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.maf	PrintSVEvidence	-F	in/names/x.maf	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.config	CondenseDepthEvidence	-F	in/names/x.config	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.config	PrintSVEvidence	-F	in/names/x.config	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.gtf	CondenseDepthEvidence	-F	in/names/x.gtf	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.gtf	PrintSVEvidence	-F	in/names/x.gtf	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.gff	CondenseDepthEvidence	-F	in/names/x.gff	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.gff	PrintSVEvidence	-F	in/names/x.gff	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.gff3	CondenseDepthEvidence	-F	in/names/x.gff3	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.gff3	PrintSVEvidence	-F	in/names/x.gff3	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.pileup	CondenseDepthEvidence	-F	in/names/x.pileup	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.pileup	PrintSVEvidence	-F	in/names/x.pileup	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.table	CondenseDepthEvidence	-F	in/names/x.table	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.table	PrintSVEvidence	-F	in/names/x.table	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.refseq	CondenseDepthEvidence	-F	in/names/x.refseq	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.refseq	PrintSVEvidence	-F	in/names/x.refseq	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.bed	CondenseDepthEvidence	-F	in/names/x.bed	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.bed	PrintSVEvidence	-F	in/names/x.bed	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.bedgraph	CondenseDepthEvidence	-F	in/names/x.bedgraph	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.bedgraph	PrintSVEvidence	-F	in/names/x.bedgraph	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.vcf	CondenseDepthEvidence	-F	in/names/x.vcf	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.vcf	PrintSVEvidence	-F	in/names/x.vcf	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.bcf	CondenseDepthEvidence	-F	in/names/x.bcf	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.bcf	PrintSVEvidence	-F	in/names/x.bcf	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.wig	CondenseDepthEvidence	-F	in/names/x.wig	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.wig	PrintSVEvidence	-F	in/names/x.wig	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.rod	CondenseDepthEvidence	-F	in/names/x.rod	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.rod	PrintSVEvidence	-F	in/names/x.rod	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.hapmap	CondenseDepthEvidence	-F	in/names/x.hapmap	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.hapmap	PrintSVEvidence	-F	in/names/x.hapmap	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.beagle	CondenseDepthEvidence	-F	in/names/x.beagle	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.beagle	PrintSVEvidence	-F	in/names/x.beagle	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.sam	CondenseDepthEvidence	-F	in/names/x.sam	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.sam	PrintSVEvidence	-F	in/names/x.sam	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x	CondenseDepthEvidence	-F	in/names/x	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x	PrintSVEvidence	-F	in/names/x	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.counts.tsv	CondenseDepthEvidence	-F	in/names/x.counts.tsv	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.counts.tsv	PrintSVEvidence	-F	in/names/x.counts.tsv	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.rd.txt.bci	CondenseDepthEvidence	-F	in/names/x.rd.txt.bci	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.rd.txt.bci	PrintSVEvidence	-F	in/names/x.rd.txt.bci	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.rd.bci.gz	CondenseDepthEvidence	-F	in/names/x.rd.bci.gz	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.rd.bci.gz	PrintSVEvidence	-F	in/names/x.rd.bci.gz	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.bci	CondenseDepthEvidence	-F	in/names/x.bci	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.bci	PrintSVEvidence	-F	in/names/x.bci	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.snp	CondenseDepthEvidence	-F	in/names/x.snp	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.snp	PrintSVEvidence	-F	in/names/x.snp	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.simple	CondenseDepthEvidence	-F	in/names/x.simple	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.simple	PrintSVEvidence	-F	in/names/x.simple	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.annotated.tsv	CondenseDepthEvidence	-F	in/names/x.annotated.tsv	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.annotated.tsv	PrintSVEvidence	-F	in/names/x.annotated.tsv	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.table.gz	CondenseDepthEvidence	-F	in/names/x.table.gz	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.table.gz	PrintSVEvidence	-F	in/names/x.table.gz	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.bed.gz	CondenseDepthEvidence	-F	in/names/x.bed.gz	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.bed.gz	PrintSVEvidence	-F	in/names/x.bed.gz	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.txt.gz	CondenseDepthEvidence	-F	in/names/x.txt.gz	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.txt.gz	PrintSVEvidence	-F	in/names/x.txt.gz	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.gtf.gz	CondenseDepthEvidence	-F	in/names/x.gtf.gz	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.gtf.gz	PrintSVEvidence	-F	in/names/x.gtf.gz	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.pileup.gz	CondenseDepthEvidence	-F	in/names/x.pileup.gz	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.pileup.gz	PrintSVEvidence	-F	in/names/x.pileup.gz	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.sai	CondenseDepthEvidence	-F	in/names/x.sai	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.sai	PrintSVEvidence	-F	in/names/x.sai	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+type.x.tbi	CondenseDepthEvidence	-F	in/names/x.tbi	--sequence-dictionary	in/sv.dict	-O	out/type.rd.txt	--QUIET	--verbosity	ERROR
+multi.x.tbi	PrintSVEvidence	-F	in/names/x.tbi	--sequence-dictionary	in/sv.dict	-O	out/multi.rd.txt	--QUIET	--verbosity	ERROR
+dup.0	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	--sample-names	zulu	--sample-names	alpha	--sample-names	bravo	--sample-names	zulu	-O	out/dup.0.baf.bci	--QUIET	--verbosity	ERROR
+dup.1	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	--sample-names	alpha	--sample-names	alpha	--sample-names	bravo	--sample-names	zulu	-O	out/dup.1.baf.bci	--QUIET	--verbosity	ERROR
+dup.2	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	--sample-names	zulu	--sample-names	alpha	--sample-names	bravo	-O	out/dup.2.baf.bci	--QUIET	--verbosity	ERROR
+dup.3	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	--sample-names	bravo	--sample-names	zulu	--sample-names	alpha	--sample-names	nobody	-O	out/dup.3.baf.bci	--QUIET	--verbosity	ERROR
+list	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	--sample-names	in/samples.list	-O	out/list.baf.bci	--QUIET	--verbosity	ERROR
+text.names	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	--sample-names	nobody	-O	out/text.names.baf.txt	--QUIET	--verbosity	ERROR
+two.sd	SiteDepthtoBAF	-F	out/small.sd.bci	-F	in/small.sd.txt	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	-O	out/two.baf.txt	--QUIET	--verbosity	ERROR
+convert.bci	ConvertCountsToDepthFile	--counts-filename	in/x.counts.tsv	-O	out/convert.rd.bci	--QUIET	--verbosity	ERROR
+convert.named	ConvertCountsToDepthFile	--counts-filename	in/x.counts.tsv	--sample-name	other	-O	out/convert.named.rd.bci	--compression-level	9	--QUIET	--verbosity	ERROR
+convert.gz	ConvertCountsToDepthFile	--counts-filename	in/x.counts.tsv	-O	out/convert.rd.txt.gz	--QUIET	--verbosity	ERROR
+values.text	PrintSVEvidence	-F	in/values.baf.txt	--sequence-dictionary	in/sv.dict	-O	out/values.baf.txt	--QUIET	--verbosity	ERROR
+values.show	ExampleMultiFeatureWalker	-F	in/values.baf.txt	--sequence-dictionary	in/sv.dict	--QUIET	--verbosity	ERROR
+collect.rd.tiles	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.bed	-RD	out/collect.tiles.rd.txt	-DS	out/collect.tiles.ds	--QUIET	--verbosity	ERROR
+collect.rd.gaps	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/gaps.bed	-RD	out/collect.gaps.rd.txt	-DS	out/collect.gaps.ds	--QUIET	--verbosity	ERROR
+collect.rd.one	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/one.bed	-RD	out/collect.one.rd.txt	-DS	out/collect.one.ds	--QUIET	--verbosity	ERROR
+collect.rd.end	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/end.bed	-RD	out/collect.end.rd.txt	-DS	out/collect.end.ds	--QUIET	--verbosity	ERROR
+collect.rd.overlap	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/overlap.bed	-RD	out/collect.overlap.rd.txt	-DS	out/collect.overlap.ds	--QUIET	--verbosity	ERROR
+collect.rd.nested	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/nested.bed	-RD	out/collect.nested.rd.txt	-DS	out/collect.nested.ds	--QUIET	--verbosity	ERROR
+collect.rd.shuffled	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/shuffled.bed	-RD	out/collect.shuffled.rd.txt	-DS	out/collect.shuffled.ds	--QUIET	--verbosity	ERROR
+collect.rd.back	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/back.bed	-RD	out/collect.back.rd.txt	-DS	out/collect.back.ds	--QUIET	--verbosity	ERROR
+collect.rd.contigs	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/contigs.bed	-RD	out/collect.contigs.rd.txt	-DS	out/collect.contigs.ds	--QUIET	--verbosity	ERROR
+collect.rd.unknown	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/unknown.bed	-RD	out/collect.unknown.rd.txt	-DS	out/collect.unknown.ds	--QUIET	--verbosity	ERROR
+collect.rd.unknown_first	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/unknown_first.bed	-RD	out/collect.unknown_first.rd.txt	-DS	out/collect.unknown_first.ds	--QUIET	--verbosity	ERROR
+collect.rd.unknown_last	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/unknown_last.bed	-RD	out/collect.unknown_last.rd.txt	-DS	out/collect.unknown_last.ds	--QUIET	--verbosity	ERROR
+collect.rd.empty_one	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/empty_one.bed	-RD	out/collect.empty_one.rd.txt	-DS	out/collect.empty_one.ds	--QUIET	--verbosity	ERROR
+collect.rd.past	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/past.bed	-RD	out/collect.past.rd.txt	-DS	out/collect.past.ds	--QUIET	--verbosity	ERROR
+collect.rd.none	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/none.bed	-RD	out/collect.none.rd.txt	-DS	out/collect.none.ds	--QUIET	--verbosity	ERROR
+collect.rd.tiles.interval_list	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.interval_list	-RD	out/collect.tiles.interval_list.rd.txt	-DS	out/collect.tiles.interval_list.ds	--QUIET	--verbosity	ERROR
+collect.rd.tiles.list	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.list	-RD	out/collect.tiles.list.rd.txt	-DS	out/collect.tiles.list.ds	--QUIET	--verbosity	ERROR
+collect.rd.tiles.intervals	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.intervals	-RD	out/collect.tiles.intervals.rd.txt	-DS	out/collect.tiles.intervals.ds	--QUIET	--verbosity	ERROR
+collect.rd.tiles.rd.txt	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.rd.txt	-RD	out/collect.tiles.rd.txt.rd.txt	-DS	out/collect.tiles.rd.txt.ds	--QUIET	--verbosity	ERROR
+collect.rd.sites.vcf	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/sites.vcf	-RD	out/collect.sites.vcf.rd.txt	-DS	out/collect.sites.vcf.ds	--QUIET	--verbosity	ERROR
+collect.rd.missing.bed	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/missing.bed	-RD	out/collect.missing.bed.rd.txt	-DS	out/collect.missing.bed.ds	--QUIET	--verbosity	ERROR
+collect.rd.mq	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.bed	-RD	out/collect.mq.rd.txt	-DS	out/collect.mq.ds	--depth-evidence-min-mapq	30	--QUIET	--verbosity	ERROR
+collect.rd.reads0	CollectSVEvidence	--sample-name	s1	-I	reads/none.sam	-DI	reads/tiles.bed	-RD	out/collect.reads0.rd.txt	-DS	out/collect.reads0.ds	--QUIET	--verbosity	ERROR
+collect.rd.nodefault	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.bed	-RD	out/collect.nodefault.rd.txt	-DS	out/collect.nodefault.ds	--disable-tool-default-read-filters	true	--QUIET	--verbosity	ERROR
+collect.rd.nodup	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.bed	-RD	out/collect.nodup.rd.txt	-DS	out/collect.nodup.ds	--disable-read-filter	NotDuplicateReadFilter	--QUIET	--verbosity	ERROR
+collect.rd.bci	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.bed	-RD	out/collect.b.rd.bci	-DS	out/collect.b.ds	--QUIET	--verbosity	ERROR
+collect.rd.badds	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.bed	-RD	out/collect.badds.rd.txt	-DS	nodir/x.ds	--QUIET	--verbosity	ERROR
+collect.ds.alone	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DS	out/collect.alone.ds	--QUIET	--verbosity	ERROR
+collect.ds.withpe	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-PE	out/collect.withpe.pe.txt	-DS	out/collect.withpe.ds	--QUIET	--verbosity	ERROR
+collect.ds.sample	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.bed	-RD	out/collect.sample.rd.txt	-DS	out/collect.sample.ds	--QUIET	--verbosity	ERROR
+collect.sd.sites	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/sites.vcf	-SD	out/collect.sites.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.nohead	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/nohead.vcf	-SD	out/collect.nohead.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.fewer	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/fewer.vcf	-SD	out/collect.fewer.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.more	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/more.vcf	-SD	out/collect.more.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.longer	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/longer.vcf	-SD	out/collect.longer.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.turned	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/turned.vcf	-SD	out/collect.turned.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.nosites	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/nosites.vcf	-SD	out/collect.nosites.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.few	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/few.vcf	-SD	out/collect.few.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.lower	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/lower.vcf	-SD	out/collect.lower.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.mq	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/sites.vcf	-SD	out/collect.mq.sd.txt	--site-depth-min-mapq	0	--site-depth-min-baseq	0	--QUIET	--verbosity	ERROR
+collect.sd.nodup	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/sites.vcf	-SD	out/collect.nodup.sd.txt	--disable-read-filter	NotDuplicateReadFilter	--site-depth-min-mapq	0	--QUIET	--verbosity	ERROR
+collect.sd.nodefault	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/sites.vcf	-SD	out/collect.nodefault.sd.txt	--disable-tool-default-read-filters	true	--site-depth-min-mapq	0	--QUIET	--verbosity	ERROR
+collect.sd.mapped	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/sites.vcf	-SD	out/collect.mapped.sd.txt	--disable-read-filter	MappedReadFilter	--site-depth-min-mapq	0	--QUIET	--verbosity	ERROR
+collect.sd.dict	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/sites.vcf	-SD	out/collect.dict.sd.txt	--sequence-dictionary	reads/big.dict	--QUIET	--verbosity	ERROR
+collect.sd.dictmore	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/more.vcf	-SD	out/collect.dictmore.sd.txt	--sequence-dictionary	reads/big.dict	--QUIET	--verbosity	ERROR
+collect.sd.missing	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/missing.vcf	-SD	out/collect.missing.sd.txt	--QUIET	--verbosity	ERROR
+collect.sd.bed	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/tiles.bed	-SD	out/collect.bed.sd.txt	--QUIET	--verbosity	ERROR
+collect.pesr	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-PE	out/collect.p.pe.txt	-SR	out/collect.p.sr.txt	--QUIET	--verbosity	ERROR
+collect.pesr.nodup	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-PE	out/collect.nodup.pe.txt	-SR	out/collect.nodup.sr.txt	--disable-read-filter	NotDuplicateReadFilter	--QUIET	--verbosity	ERROR
+collect.pesr.nodefault	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-PE	out/collect.nodefault.pe.txt	-SR	out/collect.nodefault.sr.txt	--disable-tool-default-read-filters	true	--QUIET	--verbosity	ERROR
+collect.sr.nodup	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-SR	out/collect.srnodup.sr.txt	--disable-read-filter	NotDuplicateReadFilter	--QUIET	--verbosity	ERROR
+collect.sr.nodefault	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-SR	out/collect.srnodefault.sr.txt	--disable-tool-default-read-filters	true	--QUIET	--verbosity	ERROR
+collect.sr.mapped	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-SR	out/collect.srmapped.sr.txt	--disable-read-filter	MappedReadFilter	--QUIET	--verbosity	ERROR
+collect.nothing	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	--QUIET	--verbosity	ERROR
+collect.pairs.pesr	CollectSVEvidence	--sample-name	s1	-I	reads/pairs.sam	-PE	out/collect.p1.pe.txt	-SR	out/collect.p1.sr.txt	--QUIET	--verbosity	ERROR
+collect.pairs.nodup	CollectSVEvidence	--sample-name	s1	-I	reads/pairs.sam	-PE	out/collect.p2.pe.txt	-SR	out/collect.p2.sr.txt	--disable-read-filter	NotDuplicateReadFilter	--QUIET	--verbosity	ERROR
+collect.pairs.nodefault	CollectSVEvidence	--sample-name	s1	-I	reads/pairs.sam	-PE	out/collect.p3.pe.txt	--disable-tool-default-read-filters	true	--QUIET	--verbosity	ERROR
+collect.pairs.mapped	CollectSVEvidence	--sample-name	s1	-I	reads/pairs.sam	-PE	out/collect.p4.pe.txt	--disable-read-filter	MappedReadFilter	--QUIET	--verbosity	ERROR
+collect.pairs.more	CollectSVEvidence	--sample-name	s1	-I	reads/pairs.sam	-PE	out/collect.p5.pe.txt	-SR	out/collect.p5.sr.txt	--read-filter	PairedReadFilter	--read-filter	PassesVendorQualityCheckReadFilter	--QUIET	--verbosity	ERROR
+collect.pairs.dict	CollectSVEvidence	--sample-name	s1	-I	reads/pairs.sam	-PE	out/collect.p6.pe.txt	-SR	out/collect.p6.sr.txt	--sequence-dictionary	reads/big.dict	--QUIET	--verbosity	ERROR
+collect.pairs.bci	CollectSVEvidence	--sample-name	s1	-I	reads/pairs.sam	-PE	out/collect.p7.pe.bci	-SR	out/collect.p7.sr.bci	-F	reads/sites.vcf	-SD	out/collect.p7.sd.bci	-DI	reads/tiles.bed	-RD	out/collect.p7.rd.bci	-DS	out/collect.p7.ds	--QUIET	--verbosity	ERROR
+collect.pairs.gz	CollectSVEvidence	--sample-name	s1	-I	reads/pairs.sam	-PE	out/collect.p8.pe.txt.gz	-SR	out/collect.p8.sr.txt.gz	-F	reads/sites.vcf	-SD	out/collect.p8.sd.txt.gz	-DI	reads/tiles.bed	-RD	out/collect.p8.rd.txt.gz	-DS	out/collect.p8.ds	--QUIET	--verbosity	ERROR
+collect.pairs.ds	CollectSVEvidence	--sample-name	s1	-I	reads/pairs.sam	-PE	out/collect.p9.pe.txt	-DS	out/collect.p9.ds	--QUIET	--verbosity	ERROR
+collect.nodir.pe	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-PE	nodir/x.pe.txt	--QUIET	--verbosity	ERROR
+collect.nodir.pegz	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-PE	nodir/x.pe.txt.gz	--QUIET	--verbosity	ERROR
+collect.nodir.pebci	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-PE	nodir/x.pe.bci	--QUIET	--verbosity	ERROR
+collect.nodir.rd	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.bed	-RD	nodir/x.rd.txt	--QUIET	--verbosity	ERROR
+collect.nodir.sd	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/sites.vcf	-SD	nodir/x.sd.txt	--QUIET	--verbosity	ERROR
+collect.all	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-PE	out/collect.all.pe.txt.gz	-SR	out/collect.all.sr.txt.gz	-F	reads/sites.vcf	-SD	out/collect.all.sd.txt.gz	-DI	reads/tiles.bed	-RD	out/collect.all.rd.txt.gz	-DS	out/collect.all.ds	--QUIET	--verbosity	ERROR
+index.held.vcf.gz	IndexFeatureFile	-I	reads/held.vcf.gz	--QUIET	--verbosity	ERROR
+index.held.bed.gz	IndexFeatureFile	-I	reads/held.bed.gz	--QUIET	--verbosity	ERROR
+sites.unindexed.vcf	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/unindexed.vcf	-SD	out/sites.unindexed.vcf.sd.txt	--QUIET	--verbosity	ERROR
+sites.bad0.vcf	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/bad0.vcf	-SD	out/sites.bad0.vcf.sd.txt	--QUIET	--verbosity	ERROR
+sites.bad9.vcf	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/bad9.vcf	-SD	out/sites.bad9.vcf.sd.txt	--QUIET	--verbosity	ERROR
+sites.badref.vcf	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/badref.vcf	-SD	out/sites.badref.vcf.sd.txt	--QUIET	--verbosity	ERROR
+sites.loose.vcf.gz	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/loose.vcf.gz	-SD	out/sites.loose.vcf.gz.sd.txt	--QUIET	--verbosity	ERROR
+sites.held.vcf.gz	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/held.vcf.gz	-SD	out/sites.held.vcf.gz.sd.txt	--QUIET	--verbosity	ERROR
+sites.tiles.table	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/tiles.table	-SD	out/sites.tiles.table.sd.txt	--QUIET	--verbosity	ERROR
+sites.tiles.rd.txt	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/tiles.rd.txt	-SD	out/sites.tiles.rd.txt.sd.txt	--QUIET	--verbosity	ERROR
+sites.tiles.list	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-F	reads/tiles.list	-SD	out/sites.tiles.list.sd.txt	--QUIET	--verbosity	ERROR
+intervals.unindexed.vcf	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/unindexed.vcf	-RD	out/intervals.unindexed.vcf.rd.txt	--QUIET	--verbosity	ERROR
+intervals.bad0.bed	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/bad0.bed	-RD	out/intervals.bad0.bed.rd.txt	--QUIET	--verbosity	ERROR
+intervals.bad9.bed	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/bad9.bed	-RD	out/intervals.bad9.bed.rd.txt	--QUIET	--verbosity	ERROR
+intervals.narrow.bed	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/narrow.bed	-RD	out/intervals.narrow.bed.rd.txt	--QUIET	--verbosity	ERROR
+intervals.bad0.vcf	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/bad0.vcf	-RD	out/intervals.bad0.vcf.rd.txt	--QUIET	--verbosity	ERROR
+intervals.bad9.vcf	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/bad9.vcf	-RD	out/intervals.bad9.vcf.rd.txt	--QUIET	--verbosity	ERROR
+intervals.loose.bed.gz	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/loose.bed.gz	-RD	out/intervals.loose.bed.gz.rd.txt	--QUIET	--verbosity	ERROR
+intervals.held.bed.gz	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/held.bed.gz	-RD	out/intervals.held.bed.gz.rd.txt	--QUIET	--verbosity	ERROR
+intervals.tiles.table	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.table	-RD	out/intervals.tiles.table.rd.txt	--QUIET	--verbosity	ERROR
+intervals.tiles.gff3	CollectSVEvidence	--sample-name	s1	-I	reads/reads.sam	-DI	reads/tiles.gff3	-RD	out/intervals.tiles.gff3.rd.txt	--QUIET	--verbosity	ERROR
+baf.small	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.sites.vcf	--max-std	0.5	--min-het-probability	0.0	-O	out/baf.small.baf.txt	--QUIET	--verbosity	ERROR
+baf.fewer	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/fewer.sites.vcf	--max-std	0.5	--min-het-probability	0.0	-O	out/baf.fewer.baf.txt	--QUIET	--verbosity	ERROR
+baf.none	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/none.sites.vcf	--max-std	0.5	--min-het-probability	0.0	-O	out/baf.none.baf.txt	--QUIET	--verbosity	ERROR
+baf.bad0	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/bad0.sites.vcf	--max-std	0.5	--min-het-probability	0.0	-O	out/baf.bad0.baf.txt	--QUIET	--verbosity	ERROR
+baf.bad3	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/bad3.sites.vcf	--max-std	0.5	--min-het-probability	0.0	-O	out/baf.bad3.baf.txt	--QUIET	--verbosity	ERROR
+baf.in.small.baf.txt	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/small.baf.txt	-O	out/baf.small.baf.txt.baf.txt	--QUIET	--verbosity	ERROR
+baf.reads.tiles.bed	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	reads/tiles.bed	-O	out/baf.tiles.bed.baf.txt	--QUIET	--verbosity	ERROR
+baf.in.nothere.vcf	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	in/nothere.vcf	-O	out/baf.nothere.vcf.baf.txt	--QUIET	--verbosity	ERROR
+baf.reads.tiles.list	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	reads/tiles.list	-O	out/baf.tiles.list.baf.txt	--QUIET	--verbosity	ERROR
+baf.reads.sites.vcf	SiteDepthtoBAF	-F	in/small.sd.txt	--sequence-dictionary	in/sv.dict	--baf-sites-vcf	reads/sites.vcf	-O	out/baf.sites.vcf.baf.txt	--QUIET	--verbosity	ERROR

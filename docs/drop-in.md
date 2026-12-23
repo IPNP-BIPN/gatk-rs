@@ -157,7 +157,6 @@ The first two are bugs, reported for fixing; they are listed here until they are
 - BCF in VcfFormatConverter, FilterVcf and SplitVcfs.
 - CRAM in Picard-origin and Spark tools.
 - HDF5 read counts and panels of normals.
-- Block-compressed and `.bci` SV evidence (PrintSVEvidence, SiteDepthtoBAF).
 
 **Plots, scripts and Python.**
 - `--chart`, `--produce-plot` and AnalyzeCovariates `--plots-report-file` draw with R, ggplot2 and

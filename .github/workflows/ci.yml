@@ -716,8 +716,8 @@ jobs:
             suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest read-inputs"
           - group: oracle-backed
             index: "75/75"
-            slug: "port-limitations-gcnv-ploidy-paths"
-            suites: "port-limitations gcnv-ploidy-paths"
+            slug: "evidence-files-port-limitations-gcnv-ploidy-paths"
+            suites: "evidence-files port-limitations gcnv-ploidy-paths"
     steps:
       - uses: actions/checkout@v7
 

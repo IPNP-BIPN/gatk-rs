@@ -30,8 +30,7 @@ use crate::block_compressed_interval_stream::{
     is_new_block, IntervalStreamWriter, SvFeaturesHeader, EMPTY_GZIP_BLOCK_WITH_INDEX_POINTER,
     FILE_POINTER_OFFSET,
 };
-use crate::collect_sv_evidence::SinkError;
-use crate::sv_evidence_text::{Detail, Kind, Record};
+use crate::sv_evidence_text::{Detail, Kind, Record, SinkError};
 
 /// `BCI_VERSION`, the same for the five feature classes.
 const VERSION: &str = "1.0";
@@ -805,5 +804,52 @@ mod tests {
             "can't find contig name chr3.  Please check your dictionaries for completeness and \
              consistency."
         );
+    }
+
+    /// The bytes of a record, its place one-based: the sample first, but for a depth, which has
+    /// none, and a site depth, whose sample comes after its place.
+    #[test]
+    fn each_kind_of_record_has_its_own_bytes() {
+        let contigs = ["a", "b"].map(|name| SequenceRecord::new(name, 1000));
+        let encoded = |kind: Kind, contig: &str, start: i32, end: i32, detail: Detail| {
+            let samples = ["s".to_string()];
+            let level = htsjdk_bgzf::Deflater::Jdk;
+            let mut writer = Writer::new(Vec::new(), kind, &samples, &contigs, 4, level).unwrap();
+            let record = Record {
+                contig: contig.to_string(),
+                start,
+                end,
+                sample: "s".to_string(),
+                detail,
+            };
+            writer.write(&record).map(|()| writer.record)
+        };
+        let pair = Detail::Pair {
+            strand: true,
+            mate_contig: "b".to_string(),
+            mate_start: 20,
+            mate_strand: false,
+        };
+        assert_eq!(
+            encoded(Kind::Pair, "a", 10, 10, pair).unwrap(),
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 1, 0, 0, 0, 1, 0, 0, 0, 20, 0]
+        );
+        let split = Detail::Split {
+            right: true,
+            count: 3,
+        };
+        assert_eq!(
+            encoded(Kind::Split, "b", 5, 5, split.clone()).unwrap(),
+            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 3, 1]
+        );
+        let ints = |bytes: Vec<u8>| -> Vec<i32> {
+            let words = bytes.chunks(4).map(|word| word.try_into().unwrap());
+            words.map(i32::from_be_bytes).collect()
+        };
+        let site = encoded(Kind::Site, "a", 1, 1, Detail::Site([1, 2, 3, 4]));
+        assert_eq!(ints(site.unwrap()), [0, 1, 0, 1, 2, 3, 4]);
+        let depth = encoded(Kind::Depth, "b", 101, 200, Detail::Depth(vec![7]));
+        assert_eq!(ints(depth.unwrap()), [1, 101, 200, 1, 7]);
+        assert!(encoded(Kind::Split, "z", 5, 5, split).is_err());
     }
 }

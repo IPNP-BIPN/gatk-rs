@@ -94,7 +94,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CollectReadCounts | gatk-rs | oracle-backed | 6 suite | 0 suite | 21/21 (100.0%) | 2 | 2596 probes (+8), 0/11 diverge | 6/6 | 6 | 0 | none | yes |
 | CollectRnaSeqMetrics | picard-rs | oracle-backed | not vendored | not vendored | 27/27 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectRrbsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| CollectSVEvidence | gatk-rs | oracle-backed | 19 suite | 0 suite | 21/21 (100.0%) | 2 | 2753 probes (+5), 0/10 diverge | 4/4 | 5 | 0 | none | yes |
+| CollectSVEvidence | gatk-rs | oracle-backed | 323 suite | 0 suite | 21/21 (100.0%) | 2 | 2753 probes (+5), 0/10 diverge | 4/4 | 5 | 0 | none | yes |
 | CollectSamErrorMetrics | picard-rs | oracle-backed | not vendored | not vendored | 28/28 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectSequencingArtifactMetrics | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectTargetedPcrMetrics | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -114,8 +114,8 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CompareSAMs | picard-rs | oracle-backed | not vendored | not vendored | 11/11 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ComposeSTRTableFile | gatk-rs | oracle-backed | 12 suite | 0 suite | 23/23 (100.0%) | 2 | 2371 probes (+23), 0/15 diverge | 3/3 | 7 | 0 | none | yes |
 | Concordance | gatk-rs | oracle-backed | 84 suite | 0 suite | 16/16 (100.0%) | 2 | 2517 probes (+17), 0/7 diverge | 6/24 | 4 | 0 | none | tests |
-| CondenseDepthEvidence | gatk-rs | oracle-backed | 18 suite | 0 suite | 29/29 (100.0%) | 2 | 2201 probes (+3), 0/9 diverge | 2/2 | 5 | 0 | none | yes |
-| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 75 suite | 5 suite | 22/22 (100.0%) | 2 | 2383 probes (+7), 0/11 diverge | 2/2 | 5 | 0 | none | yes |
+| CondenseDepthEvidence | gatk-rs | oracle-backed | 234 suite | 0 suite | 29/29 (100.0%) | 2 | 2201 probes (+3), 0/9 diverge | 2/2 | 5 | 0 | none | yes |
+| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 86 suite | 5 suite | 22/22 (100.0%) | 2 | 2383 probes (+7), 0/11 diverge | 2/2 | 5 | 0 | none | yes |
 | ConvertHaplotypeDatabaseToVcf | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ConvertHeaderlessHadoopBamShardToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 15/15 (100.0%) | 2 | 985 probes (+2), 0/6 diverge | 1/1 | 6 | 0 | none | yes |
 | ConvertSequencingArtifactToOxoG | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -146,7 +146,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | DumpTabixIndex | gatk-rs | oracle-backed | 11 suite | 0 suite | 7/7 (100.0%) | 2 | 1015 probes (+2), 0/5 diverge | 1/1 | 3 | 0 | none | yes |
 | EstimateLibraryComplexity | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | EvaluateInfoFieldConcordance | gatk-rs | oracle-backed | 13 suite | 0 suite | 20/20 (100.0%) | 2 | 2311 probes (+12), 0/10 diverge | 2/2 | 6 | 0 | none | yes |
-| ExampleMultiFeatureWalker | gatk-rs | oracle-backed | 36 suite | 0 suite | 28/28 (100.0%) | 2 | 2041 probes (+1), 0/7 diverge | 8/8 | 8 | 0 | none | yes |
+| ExampleMultiFeatureWalker | gatk-rs | oracle-backed | 117 suite | 0 suite | 28/28 (100.0%) | 2 | 2041 probes (+1), 0/7 diverge | 8/8 | 8 | 0 | none | yes |
 | ExtractFingerprint | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ExtractIlluminaBarcodes | picard-rs | oracle-backed | not vendored | not vendored | 30/30 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ExtractOriginalAlignmentRecordsByNameSpark | gatk-rs | oracle-backed | 13 | 6 | 25/25 (100.0%) | 2 | 1995 probes (+2), 0/13 diverge | 0/0 (1 unextracted) | 6 | 0 | none | tests |
@@ -258,11 +258,11 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintBGZFBlockInformation | gatk-rs | oracle-backed | 18 suite | 8 suite | 6/6 (100.0%) | 2 | 1005 probes (+4), 0/6 diverge | 8/8 | 0 | 0 | none | yes |
 | PrintDistantMates | gatk-rs | oracle-backed | 87 suite | 0 suite | 19/19 (100.0%) | 2 | 2227 probes (+0), 0/9 diverge | no invocation | 4 | 0 | run_array:md5-of-compressed | quarantine |
 | PrintFileDiagnostics | gatk-rs | oracle-backed | 81 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 1/3 | 5 | 0 | none | tests |
-| PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 18/18 (100.0%) | 2 | 2351 probes (+1), 0/9 diverge | 2/3 | 5 | 0 | none | tests |
+| PrintReadCounts | gatk-rs | oracle-backed | 98 suite | 0 suite | 18/18 (100.0%) | 2 | 2351 probes (+1), 0/9 diverge | 2/3 | 5 | 0 | none | tests |
 | PrintReads | gatk-rs | oracle-backed | 36899 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 144/147 (4 inapplicable) | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 1/1 | 4 | 0 | none | yes |
 | PrintReadsSpark | gatk-rs | oracle-backed | 27 | 11 | 25/25 (100.0%) | 2 | 2332 probes (+4), 0/11 diverge | 69/69 (1 unextracted, 2 inapplicable) | 6 | 0 | none | tests |
-| PrintSVEvidence | gatk-rs | oracle-backed | 27 suite | 0 suite | 17/17 (100.0%) | 2 | 2287 probes (+0), 0/9 diverge | 8/8 | 8 | 0 | none | yes |
+| PrintSVEvidence | gatk-rs | oracle-backed | 395 suite | 0 suite | 17/17 (100.0%) | 2 | 2287 probes (+0), 0/9 diverge | 8/8 | 8 | 0 | none | yes |
 | PrintVariantsSpark | gatk-rs | oracle-backed | 19 | 5 | 27/27 (100.0%) | 2 | 2245 probes (+2), 0/9 diverge | 0/0 (1 inapplicable) | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | yes |
 | QualityScoreDistribution | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | QualityScoreDistributionSpark | gatk-rs | oracle-backed | 6 | 2 | 23/23 (100.0%) | 2 | 2138 probes (+4), 0/14 diverge | 1/8 | 4 | 1 | none; limit [array-wall-clock](#array-wall-clock) | tests, held-out |
@@ -293,7 +293,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | SetNmMdAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 888 probes (+13), 0/6 diverge | not measured | 7 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | ShiftFasta | gatk-rs | oracle-backed | 37 suite | 0 suite | 20/20 (100.0%) | 2 | 1948 probes (+3), 0/10 diverge | 3/3 | 2 | 0 | none | yes |
 | SimpleMarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 35/35 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| SiteDepthtoBAF | gatk-rs | oracle-backed | 30 suite | 0 suite | 19/19 (100.0%) | 2 | 2338 probes (+0), 0/7 diverge | 4/4 | 9 | 0 | none | yes |
+| SiteDepthtoBAF | gatk-rs | oracle-backed | 95 suite | 0 suite | 19/19 (100.0%) | 2 | 2338 probes (+0), 0/7 diverge | 4/4 | 9 | 0 | none | yes |
 | SortGff | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | SortSam | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | SortSamSpark | gatk-rs | oracle-backed | 35 | 18 | 26/26 (100.0%) | 2 | 2166 probes (+2), 0/12 diverge | 13/13 (1 inapplicable) | 5 | 0 | none | yes |
@@ -880,13 +880,13 @@ Held out: none.
 
 ### CollectSVEvidence
 
-Suites: `collect-sv-evidence`.
+Suites: `collect-sv-evidence`, `evidence-files`.
 
 Inputs: `indexed.vcf`, `matching.dict`, `pairs.bai`, `pairs.bam`, `regions.bed`.
 
 Held out: none.
 
-pairs.bam, whose reads are PAIRED: the discordant-pair and split-read evidence both need a mate, and the corpus's plain reads.bam has none. Every output name carries the extension its writer tests for, and ONE of them carries a name that does not: each of the four writers refuses a file it could not read back, before the traversal, and `--sd-file` is where that refusal is measured. Giving every argument a bad value would have refused every row; giving none would have measured none. Every accepted name is plain `.txt`, so the claim excludes block-compressed (`.txt.gz`) and `.bci` outputs. The port writes both (BGZF with a `.tbi`, and the BCI container), and they were measured content-equal to GATK on chr20 outside this array, but no row here measures them: adding those values would reshape the array and its measurement. --site-depth-locs-vcf carries the corpus's indexed VCF, whose records are biallelic SNVs: the site-depth walk keeps those and steps past everything else. --depth-evidence-intervals carries the corpus's BED, because the depth counts are per interval and an interval file with no intervals is its own refusal. --site-depth-min-mapq and --depth-evidence-min-mapq carry their two different defaults and a value above them: the three floors are what let one read be counted for depth and not for site depth. --sequence-dictionary is pinned to the one that AGREES with the reads. The site-depth writer asserts that the dictionary it was given and the BAM's are the same object, and the corpus's other dictionary makes that an AssertionError rather than a user error. --intervals is unset or chr1:1-3000, which keeps four of pairs.bam's six reads, and --exclude-intervals unset or chr1:900-1100, which drops the read at 1000.
+pairs.bam, whose reads are PAIRED: the discordant-pair and split-read evidence both need a mate, and the corpus's plain reads.bam has none. Every output name carries the extension its writer tests for, and ONE of them carries a name that does not: each of the four writers refuses a file it could not read back, before the traversal, and `--sd-file` is where that refusal is measured. Giving every argument a bad value would have refused every row; giving none would have measured none. Every accepted name is plain `.txt`, so the claim excludes block-compressed (`.txt.gz`) and `.bci` outputs. The port writes both (BGZF with a `.tbi`, and the BCI container), and the evidence-files suite holds both to GATK's own files, but no row here measures them: adding those values would reshape the array and its measurement. --site-depth-locs-vcf carries the corpus's indexed VCF, whose records are biallelic SNVs: the site-depth walk keeps those and steps past everything else. --depth-evidence-intervals carries the corpus's BED, because the depth counts are per interval and an interval file with no intervals is its own refusal. --site-depth-min-mapq and --depth-evidence-min-mapq carry their two different defaults and a value above them: the three floors are what let one read be counted for depth and not for site depth. --sequence-dictionary is pinned to the one that AGREES with the reads. The site-depth writer asserts that the dictionary it was given and the BAM's are the same object, and the corpus's other dictionary makes that an AssertionError rather than a user error. --intervals is unset or chr1:1-3000, which keeps four of pairs.bam's six reads, and --exclude-intervals unset or chr1:900-1100, which drops the read at 1000.
 
 ### CombineGVCFs
 
@@ -968,17 +968,17 @@ truth.vcf and calls.vcf, a pair built so that every one of the five concordance 
 
 ### CondenseDepthEvidence
 
-Suites: `condense-depth-evidence`.
+Suites: `condense-depth-evidence`, `evidence-files`.
 
 Inputs: `depth.rd.txt`, `depth2.rd.txt`, `depth_idx.rd.txt`, `reads.bai`, `reads.bam`.
 
 Held out: none.
 
-depth.rd.txt is ten adjacent hundred-base bins, a one-base gap, two more and a contig change; depth2.rd.txt has three samples, fifty-base bins and a count above 2^31, which Integer.parseUnsignedInt reads and the merge sums as a wrapped int. Two files of different widths and bin sizes, so each maximum and minimum cuts them somewhere different. --max-interval-size is the default 1000 and 250; --min-interval-size is 0 and 300. The pair 300 over 250 is the minimum-above-maximum refusal, and 300 under 1000 drops the short runs. --output carries a lower-case name and one in mixed case: the codec lower-cases before it tests the suffix, so Condensed.RD.TXT is depth evidence too. --compression-level is 4 and 0, which a TEXT output never reads: the pair measures that it changes nothing. A block-compressed or .bci output is a refusal of the port's own, so the claim is narrower by those two formats. --input and --read-index are held out, as for PrintReadCounts: this tool reads a feature file and no reads. --intervals and --exclude-intervals are held out because a bounded feature traversal needs an index and measures the random-access path rather than the merge. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags. Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam, whose chr1 matches reference.fasta and matching.dict, so the reads-against-reference check passes and the merge runs on reads it never reads (forbidden beside other.fasta and other.dict, which share no contig with it); --read-index is unset or reads.bai, inert without reads. depth_idx.rd.txt is depth.rd.txt indexed under a name its codec claims, because an index gives a text evidence file a dictionary (its contigs, at unknown length) and changes the rows that read the bare one. --intervals is unset or chr1:1-600 and --exclude-intervals unset or chr1:200-300, over that copy alone.
+depth.rd.txt is ten adjacent hundred-base bins, a one-base gap, two more and a contig change; depth2.rd.txt has three samples, fifty-base bins and a count above 2^31, which Integer.parseUnsignedInt reads and the merge sums as a wrapped int. Two files of different widths and bin sizes, so each maximum and minimum cuts them somewhere different. --max-interval-size is the default 1000 and 250; --min-interval-size is 0 and 300. The pair 300 over 250 is the minimum-above-maximum refusal, and 300 under 1000 drops the short runs. --output carries a lower-case name and one in mixed case: the codec lower-cases before it tests the suffix, so Condensed.RD.TXT is depth evidence too. --compression-level is 4 and 0, which a TEXT output never reads: the pair measures that it changes nothing. No row has a block-compressed or .bci output: the evidence-files suite measures those two formats. --input and --read-index are held out, as for PrintReadCounts: this tool reads a feature file and no reads. --intervals and --exclude-intervals are held out because a bounded feature traversal needs an index and measures the random-access path rather than the merge. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags. Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam, whose chr1 matches reference.fasta and matching.dict, so the reads-against-reference check passes and the merge runs on reads it never reads (forbidden beside other.fasta and other.dict, which share no contig with it); --read-index is unset or reads.bai, inert without reads. depth_idx.rd.txt is depth.rd.txt indexed under a name its codec claims, because an index gives a text evidence file a dictionary (its contigs, at unknown length) and changes the rows that read the bare one. --intervals is unset or chr1:1-600 and --exclude-intervals unset or chr1:200-300, over that copy alone.
 
 ### ConvertCountsToDepthFile
 
-Suites: `convert-counts-to-depth-file`, `port-limitations`.
+Suites: `convert-counts-to-depth-file`, `evidence-files`, `port-limitations`.
 
 Inputs: `counts.tsv`, `reads.bai`, `reads.bam`, `sv.counts.tsv`, `sv_idx.counts.tsv`.
 
@@ -1174,7 +1174,7 @@ shifted.vcf against population.vcf, and indexed.vcf against itself. shifted.vcf 
 
 ### ExampleMultiFeatureWalker
 
-Suites: `multi-feature-walker`.
+Suites: `multi-feature-walker`, `evidence-files`.
 
 Inputs: `depth.rd.txt`, `evidence.list`, `evidence_idx.list`, `evidence_twice.list`, `reads.bai`, `reads.bam`, `reference.fasta`, `sv.dict`.
 
@@ -1976,7 +1976,7 @@ The analyzer is chosen by the EXTENSION and nothing else: reads.bai, diagnostics
 
 ### PrintReadCounts
 
-Suites: `print-read-counts`.
+Suites: `print-read-counts`, `evidence-files`.
 
 Inputs: `counts.tsv`, `reads.bai`, `reads.bam`, `sv.counts.tsv`, `sv_idx.counts.tsv`.
 
@@ -2012,13 +2012,13 @@ Held out: none.
 
 ### PrintSVEvidence
 
-Suites: `print-sv-evidence`.
+Suites: `print-sv-evidence`, `evidence-files`.
 
 Inputs: `depth.rd.txt`, `evidence.list`, `evidence_idx.list`, `reads.bai`, `reads.bam`, `reference.fasta`, `samples.list`, `sv.dict`.
 
 Held out: none.
 
---evidence-file is depth.rd.txt alone and evidence.list, which Barclay expands into depth2 and depth3: the second pair shares three bins, so the sort merger WIDENS them with bravo's counts, and every other bin carries -1 for the samples its file does not have. --sample-names is `null`, absent, so the union of the headers alphabetically, and samples.list: zulu twice, bravo, and nobody, which no file carries. The set keeps zulu once, first; nobody is a column of -1 rather than a refusal. --sequence-dictionary is sv.dict, which names both contigs the depth files use, or absent; --reference is reference.fasta, whose dictionary names chr1 alone, or absent. With both, the master is the larger and wins; with the reference alone, chr2 is in no dictionary and the sort merger's compareLocatables refuses it; with neither, the walker has no dictionary at all. --output carries a mixed-case name, which the codec lower-cases, and --compression-level is 4 and 0, which a text output never reads. A block-compressed or .bci output, and any evidence type but depth, are refusals of the port's own, so the claim is narrower by those. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives. Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam: MultiFeatureWalker folds the reads' dictionary into its choice, and beside sv.dict or reference.fasta the larger one wins, so the pair measures that it changes nothing; with neither, the reads' dictionary is the walk's. --read-index is unset or reads.bai, inert without reads. evidence_idx.list names copies of the same two files, indexed under names their codec claims, because an index gives a text evidence file a dictionary (its contigs, at unknown length) and changes the rows that read the bare one. --intervals is unset or chr1:1-600 and --exclude-intervals unset or chr1:200-300, over that list alone.
+--evidence-file is depth.rd.txt alone and evidence.list, which Barclay expands into depth2 and depth3: the second pair shares three bins, so the sort merger WIDENS them with bravo's counts, and every other bin carries -1 for the samples its file does not have. --sample-names is `null`, absent, so the union of the headers alphabetically, and samples.list: zulu twice, bravo, and nobody, which no file carries. The set keeps zulu once, first; nobody is a column of -1 rather than a refusal. --sequence-dictionary is sv.dict, which names both contigs the depth files use, or absent; --reference is reference.fasta, whose dictionary names chr1 alone, or absent. With both, the master is the larger and wins; with the reference alone, chr2 is in no dictionary and the sort merger's compareLocatables refuses it; with neither, the walker has no dictionary at all. --output carries a mixed-case name, which the codec lower-cases, and --compression-level is 4 and 0, which a text output never reads. No row has a block-compressed or .bci output, or any evidence type but depth: the evidence-files suite measures those. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives. Returned to the array (#1454 criteria, 2026-12-16): --input is unset or reads.bam: MultiFeatureWalker folds the reads' dictionary into its choice, and beside sv.dict or reference.fasta the larger one wins, so the pair measures that it changes nothing; with neither, the reads' dictionary is the walk's. --read-index is unset or reads.bai, inert without reads. evidence_idx.list names copies of the same two files, indexed under names their codec claims, because an index gives a text evidence file a dictionary (its contigs, at unknown length) and changes the rows that read the bare one. --intervals is unset or chr1:1-600 and --exclude-intervals unset or chr1:200-300, over that list alone.
 
 ### PrintVariantsSpark
 
@@ -2222,13 +2222,13 @@ The tool overrides traverse() and loops over the reference's own dictionary, so 
 
 ### SiteDepthtoBAF
 
-Suites: `site-depth-to-baf`.
+Suites: `site-depth-to-baf`, `evidence-files`.
 
 Inputs: `baf_sites.vcf`, `baf_sites2.vcf`, `depth.sd.txt`, `reads.bai`, `reads.bam`, `samples.list`, `sd.list`, `sv.dict`, `sv_reference.fasta`.
 
 Held out: none.
 
---site-depth is depth.sd.txt alone, one sample, or sd.list, which Barclay expands into both files: two samples per locus, so the median shift and the deviation test have something to act on, and a locus with one surviving sample is written as .50 whatever it measured. --baf-sites-vcf is baf_sites.vcf and baf_sites2.vcf, the same loci with ref and alt swapped, so the same depths give each sample the other fraction. Both hold an indel BAFSiteIterator skips. --min-total-depth 10 and 30, --max-std 0.2 and 0.05, --min-het-probability 0.5 and 0.9: each keeps a different set of the sites, since the depths are chosen to straddle each threshold. --baf-evidence-output carries a mixed-case name, which the codec lower-cases. --sequence-dictionary is held at sv.dict and --reference out: the tool asserts the sites VCF's dictionary IS the walk's, and a mismatch is an AssertionError whose message the port does not reproduce, so a row that varied either would measure that gap. --sample-names is held out: it reaches only a .bci output, and a .bci or block-compressed output is a refusal of the port's own. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives. Returned to the array (#1454 criteria, 2026-12-16): --reference is unset or sv_reference.fasta, whose contigs are sv.dict's and the sites VCFs', so the dictionary assertion passes and the tool runs; a mismatching reference is not listed (its AssertionError is port work). --sample-names is unset or samples.list: the text BAF sink ignores it, which the pair measures; the .bci output it is for is the port's refusal. --input is unset or reads.bam, chr1 at 100 kb, consistent with sv.dict, so MultiFeatureWalker keeps sv.dict; --read-index is unset or reads.bai, inert without reads. --intervals is unset or chr1:1-500 and --exclude-intervals unset or chr1:90-110, over the site-depth files' indexes.
+--site-depth is depth.sd.txt alone, one sample, or sd.list, which Barclay expands into both files: two samples per locus, so the median shift and the deviation test have something to act on, and a locus with one surviving sample is written as .50 whatever it measured. --baf-sites-vcf is baf_sites.vcf and baf_sites2.vcf, the same loci with ref and alt swapped, so the same depths give each sample the other fraction. Both hold an indel BAFSiteIterator skips. --min-total-depth 10 and 30, --max-std 0.2 and 0.05, --min-het-probability 0.5 and 0.9: each keeps a different set of the sites, since the depths are chosen to straddle each threshold. --baf-evidence-output carries a mixed-case name, which the codec lower-cases. --sequence-dictionary is held at sv.dict and --reference out: the tool asserts the sites VCF's dictionary IS the walk's, and a mismatch is an AssertionError, which the evidence-files suite measures. --sample-names is held out: it reaches only a .bci output, which the evidence-files suite measures. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives. Returned to the array (#1454 criteria, 2026-12-16): --reference is unset or sv_reference.fasta, whose contigs are sv.dict's and the sites VCFs', so the dictionary assertion passes and the tool runs; a mismatching reference is not listed (its AssertionError is measured by the evidence-files suite). --sample-names is unset or samples.list: the text BAF sink ignores it, which the pair measures; the .bci output it is for is measured by the evidence-files suite. --input is unset or reads.bam, chr1 at 100 kb, consistent with sv.dict, so MultiFeatureWalker keeps sv.dict; --read-index is unset or reads.bai, inert without reads. --intervals is unset or chr1:1-500 and --exclude-intervals unset or chr1:90-110, over the site-depth files' indexes.
 
 ### SortSamSpark
 

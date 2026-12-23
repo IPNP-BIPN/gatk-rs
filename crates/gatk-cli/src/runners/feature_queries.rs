@@ -32,9 +32,25 @@ enum Codec {
 struct Unread(&'static str, String, String);
 
 /// Where a feature is, with the record a VCF's is.
-type Place = (String, i32, i32, Option<VariantContext>);
+pub(super) type Place = (String, i32, i32, Option<VariantContext>);
 /// Where a feature is, or why its line does not say.
 type Found = Result<Place, Unread>;
+
+fn place_of(site: VariantContext) -> Place {
+    let (contig, start, stop) = (site.contig.clone(), site.start as i32, site.stop as i32);
+    (contig, start, stop, Some(site))
+}
+
+/// A file one of GATK's other codecs claims.
+fn unread_format(path: &str) -> Thrown {
+    Thrown::non_user(
+        PORT_LIMITATION,
+        format!(
+            "{path} is in a format GATK reads and this port does not read here: only VCF, BCF, \
+             BED, interval_list, table and GFF3. This message is the port's own and not GATK's."
+        ),
+    )
+}
 
 enum Index {
     Text(TribbleIndex, File),
@@ -120,14 +136,7 @@ impl FeatureQueries {
         } else if has_unread_format(path) && !has_feature_index(path) {
             Codec::Unindexed
         } else if has_unread_format(path) {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "{path} is in a format GATK reads and this port does not read here: only VCF, \
-                     BCF, BED, interval_list, table and GFF3. This message is the port's own and \
-                     not GATK's."
-                ),
-            ));
+            return Err(unread_format(path));
         } else {
             let path = java_absolute_path(path);
             return Err(Thrown::user(
@@ -207,6 +216,83 @@ impl FeatureQueries {
             }
         }
         Ok((file, sites))
+    }
+
+    /// `FeatureDataSource.iterator()`: every feature of the file in its order, read as it is asked
+    /// for. No genotype is parsed.
+    pub(super) fn every(
+        &self,
+    ) -> Result<Box<dyn Iterator<Item = Result<Place, Thrown>> + '_>, Thrown> {
+        let path = &self.path[..];
+        let broken = move |error| broken_input(path, error);
+        let mut lines =
+            crate::picard::vcf_lines(path).ok_or_else(|| missing_feature_input(path))?;
+        let mut features: Box<dyn Iterator<Item = Result<Found, std::io::Error>> + '_> =
+            match &self.codec {
+                Codec::Vcf(_) if crate::bcf::is_bcf(path) => {
+                    let sites = Self::bcf_sites(path)?.1.into_iter();
+                    Box::new(sites.map(|site| Ok(Ok(place_of(site)))))
+                }
+                Codec::Vcf(file) => {
+                    let (_, read) = lines.read_header().map_err(broken)?;
+                    let mut records = Records::new(Body::Stream(lines), file, read).sites();
+                    Box::new(std::iter::from_fn(move || {
+                        Some(match records.next()? {
+                            Ok(site) => Ok(Ok(place_of(site))),
+                            Err(Failure::Record(error)) => Ok(Err(Unread(
+                                error.class(),
+                                error.message().to_string(),
+                                records.line().to_string(),
+                            ))),
+                            Err(Failure::Read(error)) => Err(error),
+                        })
+                    }))
+                }
+                Codec::Bed | Codec::IntervalList(_) | Codec::Table => {
+                    let mut line = String::new();
+                    Box::new(std::iter::from_fn(move || loop {
+                        match lines.next_line(&mut line) {
+                            Ok(true) => {}
+                            Ok(false) => return None,
+                            Err(error) => return Some(Err(error)),
+                        }
+                        if let Some(found) = self.codec.locus(&line).transpose() {
+                            return Some(Ok(found));
+                        }
+                    }))
+                }
+                // shortcut: a GFF3 is read whole; read it block by block when one is too large.
+                Codec::Gff3 => {
+                    let text = crate::picard::vcf_text(path)?;
+                    let found: Vec<Found> = self.codec.features(&text, 0).collect();
+                    Box::new(found.into_iter().map(Ok))
+                }
+                Codec::Unindexed => return Err(unread_format(path)),
+            };
+        let mut last: Option<(String, i32, i32)> = None;
+        let features = std::iter::from_fn(move || {
+            Some(match features.next()? {
+                Ok(Ok(place)) => {
+                    let (contig, start, end) = last.get_or_insert_default();
+                    contig.clone_from(&place.0);
+                    (*start, *end) = (place.1, place.2);
+                    Ok(place)
+                }
+                Ok(Err(Unread(class, message, line))) => {
+                    let last = (last.as_ref())
+                        .map(|(contig, start, end)| (&contig[..], (*start).into(), (*end).into()));
+                    let place = place_after(last);
+                    Err(unread_line(Some(path), &line, class, &message, &place))
+                }
+                Err(error) => Err(broken_input(path, error)),
+            })
+        });
+        // The first feature is read as the iterator is made.
+        let mut features = read_ahead(features).peekable();
+        match features.next_if(Result::is_err) {
+            Some(Err(refused)) => Err(refused),
+            _ => Ok(Box::new(features)),
+        }
     }
 
     /// A VCF's header.
@@ -366,6 +452,20 @@ impl FeatureQueries {
 }
 
 impl Codec {
+    /// The feature on `line`, for a codec whose features are a line each.
+    fn locus(&self, line: &str) -> Result<Option<Place>, Unread> {
+        match self {
+            Codec::Bed => bed::decode(line, bed::StartOffset::One)
+                .map(|feature| feature.map(|one| (one.contig, one.start, one.end, None)))
+                .map_err(|error| Unread(error.class(), error.message(), line.to_string())),
+            Codec::IntervalList(dictionary) => interval_list::decode(line, Some(dictionary))
+                .map(|interval| interval.map(|one| (one.contig, one.start, one.end, None)))
+                .map_err(|error| Unread(error.class(), error.message(), line.to_string())),
+            Codec::Table => table_locus(line),
+            Codec::Vcf(_) | Codec::Gff3 | Codec::Unindexed => unreachable!("no line codec"),
+        }
+    }
+
     /// The features of `text`, in the order the codec gives them, which has read `lines` before.
     fn features<'t>(&'t self, text: &'t str, lines: usize) -> Box<dyn Iterator<Item = Found> + 't> {
         match self {
@@ -373,12 +473,7 @@ impl Codec {
                 let mut records = Records::new(Body::Text(text.lines()), file, lines).sites();
                 Box::new(std::iter::from_fn(move || {
                     Some(match records.next()? {
-                        Ok(site) => Ok((
-                            site.contig.clone(),
-                            site.start as i32,
-                            site.stop as i32,
-                            Some(site),
-                        )),
+                        Ok(site) => Ok(place_of(site)),
                         Err(Failure::Record(error)) => Err(Unread(
                             error.class(),
                             error.message().to_string(),
@@ -388,22 +483,9 @@ impl Codec {
                     })
                 }))
             }
-            Codec::Bed => Box::new(text.lines().filter_map(|line| {
-                bed::decode(line, bed::StartOffset::One)
-                    .map(|feature| feature.map(|one| (one.contig, one.start, one.end, None)))
-                    .map_err(|error| Unread(error.class(), error.message(), line.to_string()))
-                    .transpose()
-            })),
-            Codec::IntervalList(dictionary) => Box::new(text.lines().filter_map(|line| {
-                interval_list::decode(line, Some(dictionary))
-                    .map(|interval| interval.map(|one| (one.contig, one.start, one.end, None)))
-                    .map_err(|error| Unread(error.class(), error.message(), line.to_string()))
-                    .transpose()
-            })),
-            Codec::Table => Box::new(
-                text.lines()
-                    .filter_map(|line| table_locus(line).transpose()),
-            ),
+            Codec::Bed | Codec::IntervalList(_) | Codec::Table => {
+                Box::new(text.lines().filter_map(|line| self.locus(line).transpose()))
+            }
             // `Gff3Codec` holds its features until a `###` or the end, so it has read every line of
             // the block by then.
             // shortcut: a `###` before the malformed line would let the query end first; read up to
