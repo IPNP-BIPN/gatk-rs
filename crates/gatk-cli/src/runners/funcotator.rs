@@ -267,7 +267,7 @@ use gatk_tools::funcotator_engine as fe;
 /// `Properties.load(InputStream)`: Latin-1 lines of a key and a value parted by the first unescaped
 /// `=`, `:` or blank, `#` and `!` comments, and a line ending in a lone backslash that the next one
 /// goes on. `None` for a malformed `\u`, which it throws at.
-fn java_properties(bytes: &[u8]) -> Option<std::collections::BTreeMap<String, String>> {
+pub(super) fn java_properties(bytes: &[u8]) -> Option<std::collections::BTreeMap<String, String>> {
     const BLANK: [char; 3] = [' ', '\t', '\u{c}'];
     let unescaped = |text: &str| {
         let (mut out, mut rest) = (String::new(), text.chars());

@@ -845,7 +845,7 @@ fn a_file_of_no_intervals_is_refused_in_gatks_words() {
     let input = vcf("no-intervals", &[GOOD]);
     let text = format!("{input}.txt");
     std::fs::write(&text, "chr1:1-10\n").expect("a file");
-    let missing = format!("{input}.list");
+    let missing = format!("{input}.intervals");
     let neither = format!(
         "Couldn't read file {text}. Error was: The file {text} exists, but does not contain \
          Features (ie., is not in a supported Feature file format such as vcf, bcf, bed, or \

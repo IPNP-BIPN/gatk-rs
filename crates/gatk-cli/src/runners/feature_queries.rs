@@ -1250,8 +1250,6 @@ fn is_gff3(path: &str, lines: &mut LineReader) -> bool {
 
 /// The features, by their class's simple name, of a codec that asks for no more than a name and is
 /// not read here.
-// shortcut: a `.config` is taken for a table's without a look at what it says, upgrade if one that
-// describes none has to be refused as GATK does.
 fn unread_features(path: &str) -> Option<&'static str> {
     if let Some(codec) = gatk_tools::sv_feature_codecs::find(path) {
         return Some(codec.feature_type);
@@ -1267,10 +1265,34 @@ fn unread_features(path: &str) -> Option<&'static str> {
         Some("RefSeqFeature")
     } else if ends(&[".gtf"]) {
         Some("GencodeGtfFeature")
-    } else if ends(&[".config"]) {
+    } else if ends(&[".config"]) && describes_a_table(path) {
         Some("XsvTableFeature")
     } else {
         None
+    }
+}
+
+/// `XsvLocatableTableCodec.canDecode` of a `.config`: it has the nine properties of a table and the
+/// file it names, beside it unless the path is absolute, can be read.
+// shortcut: one `Properties.load` throws at (a malformed `\u`) describes none here, upgrade if a run
+// has to say what GATK says of it.
+fn describes_a_table(path: &str) -> bool {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let properties = super::funcotator::java_properties(&bytes).unwrap_or_default();
+    let keys = [
+        "src_file",
+        "version",
+        "origin_location",
+        "preprocessing_script",
+        "contig_column",
+        "start_column",
+        "end_column",
+        "xsv_delimiter",
+        "name",
+    ];
+    keys.iter().all(|key| properties.contains_key(*key)) && {
+        let table = std::path::Path::new(path).with_file_name(&properties["src_file"]);
+        table.is_file() && File::open(table).is_ok()
     }
 }
 

@@ -39,7 +39,8 @@ fn a_malformed_table_is_refused_by_its_reader() {
     );
     let print =
         format!("PrintReadCounts -F @IN --output-prefix {out} --sequence-dictionary {dictionary}");
-    let condense = format!("CondenseDepthEvidence -F @IN -O {out}.rd.txt");
+    let condense =
+        format!("CondenseDepthEvidence -F @IN -O {out}.rd.txt --sequence-dictionary {dictionary}");
     let merge = format!("MergeAnnotatedRegions --segments @IN -R {reference} -O {out}");
 
     let table = |line: usize, what: &str| {
