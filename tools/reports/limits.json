@@ -499,6 +499,14 @@
       "arguments": "an MI tag that is a numeric array",
       "reason": "no-stable-bytes",
       "why": "getAttributeAsString falls through to Object.toString, whose identity hash is the JVM's."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners.rs",
+      "match": "is read in no set order when they are not all coordinate",
+      "tools": "the walkers over loci, assembly regions and variants, and the read walkers that look at more than one read",
+      "arguments": "several --input that are neither all coordinate nor all queryname sorted",
+      "reason": "no-stable-bytes",
+      "why": "MergingSamRecordIterator orders the records of such inputs by System.identityHashCode, so what a pileup or a region holds is the JVM's choice."
     }
   ]
 }

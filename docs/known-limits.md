@@ -30,7 +30,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 | kind | what is refused |
 |---|---|
 | formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; an indexless `--features-file` |
-| engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
+| engine features | some GATK read filters; `-L unmapped`; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
 | second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT`; FilterAlignmentArtifacts realignment |
 | PairHMM | `-pairHMM ORIGINAL` and `EXACT` |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
@@ -127,6 +127,7 @@ order of its own instead of the oracle's.
 | `Math.exp` (FilterMutectCalls, ActivityProfile) | HotSpot's intrinsic differs by host; aarch64 Java has no exp stub and runs fdlibm | `java_math_exp`: 0 of 2,000,000 differ against arm64 `Math.exp` (glibc: 192,457); aarch64 Java itself differs from the x86-64 goldens on 3 ActivityProfile lines and 1 Mutect line | #1475, #1499, [numeric-functions-a-ported-call-site-reaches.md](numeric-functions-a-ported-call-site-reaches.md) |
 | NVScoreVariants after the dense layers | MKL SGEMM sums in an order set by thread count and batch size (4 threads vs 1: 2,047 of 2,840 values, up to 5 ulp) | the VCF text and its `%.3f` scores are identical; intermediate floats are not claimed | [nvscorevariants.md](nvscorevariants.md), #1510 |
 | CreateReadCountPanelOfNormals rank | the eigensample count is decided on rounding noise in Spark fold order (8, 6 and 7 on one fixture) | the rank is not claimed; see the doc | [a-rank-is-not-a-byte.md](a-rank-is-not-a-byte.md), #1270 |
+| several `--input`, neither all coordinate nor all queryname sorted | `MergingSamRecordIterator` orders the records by `System.identityHashCode`: PrintReads over the same two BAMs gave six orders in ten runs that differed in `--verbosity`, `--QUIET`, the deflater and the collector alone | the same records, one input after the other; the walkers over loci, regions and variants, whose answer depends on the order, refuse | suite `multi-input-reads` |
 | HaplotypeCaller, RampedHaplotypeCaller, Mutect2 debug outputs | print `System.identityHashCode` | compared with those masked | #1477 |
 | TrainVariantAnnotationsModel, ScoreVariantAnnotations HDF5 | Java HDF5 stamps the clock (12 bytes) | compared with the stamp masked | #1477 |
 | AnalyzeSaturationMutagenesis `--write-rejected-reads` | races the async BAM writer (4 of 18 reference runs differ) | held at `false` | #1477 |

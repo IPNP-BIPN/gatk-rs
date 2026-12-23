@@ -29,7 +29,7 @@ use gatk_barclay::{Parser, Value};
 use gatk_engine::bgzf::WriterExt as _;
 use gatk_engine::interval::MergingRule;
 use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
-use gatk_engine::reads::ReadsDataSource;
+use gatk_engine::reads::{MergeOrder, ReadsDataSource};
 use gatk_tools::hc_genotyping::OverlapInput;
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
@@ -1270,6 +1270,34 @@ fn sets_traversal_bounds(tool: &str) -> bool {
     )
 }
 
+/// Whether the tool answers for each read without a look at the others, so that several inputs in no
+/// common order give one answer but for the order of the reads written. A walker over loci or
+/// regions does not: GATK piles up, or refuses, what the order of the day gives it.
+fn treats_each_read_alone(tool: &str) -> bool {
+    matches!(
+        tool,
+        "CountReads"
+            | "CountBases"
+            | "FlagStat"
+            | "CollectReadCounts"
+            | "BaseRecalibrator"
+            | "PrintReads"
+            | "PrintReadsHeader"
+            | "GetSampleName"
+            | "ApplyBQSR"
+            | "UnmarkDuplicates"
+            | "RevertBaseQualityScores"
+            | "AddOriginalAlignmentTags"
+            | "LeftAlignIndels"
+            | "ReadAnonymizer"
+            | "SplitReads"
+            | "ClipReads"
+            | "PrintDistantMates"
+            | "AddFlowBaseQuality"
+            | "AddFlowSNVQuality"
+    )
+}
+
 /// The reference a CRAM is decoded or written against: htsjdk-rs's own reader, or the engine's for
 /// a block-compressed FASTA, which that one does not open.
 // shortcut: a whole contig of a `.fasta.gz` is held at a time (250 MB at most for a human one),
@@ -1502,6 +1530,7 @@ fn open_walker_reads(
 /// when `ReadsPathDataSource.indicesAvailable` is true.
 fn merged_reads(
     parser: &Parser,
+    tool: &str,
     inputs: &[String],
     intervals_given: bool,
     master_is_none: bool,
@@ -1534,26 +1563,24 @@ fn merged_reads(
         .collect();
     let merged = gatk_tools::sam_file_header_merger::merge_for_walker(&headers)
         .map_err(|message| Thrown::non_user("htsjdk.samtools.SAMException", message))?;
-    let order = merged
-        .merged
-        .header
-        .attributes
-        .get("SO")
-        .unwrap_or("unsorted");
-    let limitation = |what: &str| {
-        Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "More than one --input {what} is a GATK feature that this port does not carry \
-                 yet. This message is the port's own and not GATK's."
-            ),
-        )
+    let order = match merged.merged.header.attributes.get("SO") {
+        Some("coordinate") => Some(MergeOrder::Coordinate),
+        Some("queryname") => Some(MergeOrder::Queryname),
+        // The order of the records is then the Java machine's business (`MergeOrder::Unsorted`), and
+        // so is the answer of every tool but those.
+        Some("unsorted") => {
+            // Those ask for reads by interval alone, which an input without an index refuses.
+            let refuses = !all_indexed
+                && matches!(
+                    tool,
+                    "VariantAnnotator" | "HaplotypeCaller" | "RampedHaplotypeCaller" | "Mutect2"
+                );
+            (refuses || treats_each_read_alone(tool)).then_some(MergeOrder::Unsorted)
+        }
+        Some("duplicate") => None,
+        _ => Some(MergeOrder::Unknown),
     };
-    if merged.merged.merged_dictionaries {
-        return Err(limitation("with different sequence dictionaries"));
-    }
-    // An `unsorted` merge orders records by `System.identityHashCode`, which no run repeats.
-    if order != "coordinate" && order != "queryname" {
+    let Some(order) = order else {
         // What GATK refuses before it reads a record comes first.
         reads_input::validate_reads_dictionaries(
             parser,
@@ -1562,10 +1589,13 @@ fn merged_reads(
             &merged.merged.header,
             cram_input(parser),
         )?;
-        return Err(limitation(
-            "that are not all coordinate or all queryname sorted",
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            "More than one --input is read in no set order when they are not all coordinate or all \
+             queryname sorted, and this tool's answer depends on it. This message is the port's own \
+             and not GATK's.",
         ));
-    }
+    };
     let tables = gatk_engine::reads::MergeTables {
         read_group_collisions: merged.read_group_collisions,
         program_collisions: merged.program_collisions,
@@ -1580,7 +1610,8 @@ fn merged_reads(
                 },
             )
             .collect(),
-        queryname: order == "queryname",
+        contigs: merged.contigs,
+        order,
     };
     let mut sources = sources.into_iter();
     let first = sources.next().expect("more than one input");
@@ -1626,7 +1657,7 @@ fn read_walker_startup_with(
     let (source, index, deferred_parse_refusal) = if inputs.len() == 1 {
         open_walker_reads(parser, &inputs[0], 0, 1, intervals_given, master.is_none())?
     } else {
-        merged_reads(parser, &inputs, intervals_given, master.is_none())?
+        merged_reads(parser, tool, &inputs, intervals_given, master.is_none())?
     };
     let header = source
         .as_ref()
@@ -17814,7 +17845,9 @@ pub(crate) fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Th
             thrown
         }
         ReadsError::Io(reason) => Thrown::user(reason),
-        ReadsError::ContigNotInDictionary(_) => Thrown::user(format!("{error:?}")),
+        ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
+            "Contig {contig} not present in reads sequence dictionary"
+        )),
     }
 }
 
@@ -21545,8 +21578,7 @@ pub(crate) fn overlap_map(
 /// * **a feature input with no index is refused at its first query**, which is the first record
 ///   annotated: the expressions' resources first, then `--dbsnp`, then every `--comparison`.
 ///
-/// More than one `--input`, a pedigree and the flow annotations' arguments are the port's
-/// limitations, and so is any annotation the engine does not carry.
+/// An annotation the engine does not carry is the port's limitation.
 ///
 /// The records, the feature inputs and the reads are read beside one another, unless one of them or
 /// the traversal is not in order: then the variants and the feature inputs are held.
@@ -21592,12 +21624,6 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
     // `validateAndResolvePlugins`, at parse time, before the tool starts.
     let annotation_flow_order = flow_order_for_annotations(parser, &resolved)?;
     let reads_paths = arguments(parser, "input");
-    if reads_paths.len() > 1 {
-        return Err(limitation(
-            "more than one --input is merged by coordinate, which is not ported for \
-             VariantAnnotator.",
-        ));
-    }
 
     let VariantWalkerStart {
         input,
@@ -21647,6 +21673,19 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
         None => None,
     };
     let reads = match reads_paths.first() {
+        Some(_) if reads_paths.len() > 1 => {
+            let (source, index, refusal) = merged_reads(
+                parser,
+                "VariantAnnotator",
+                &reads_paths,
+                intervals.is_some(),
+                false,
+            )?;
+            if let Some(refusal) = refusal {
+                return Err(Thrown::non_user(refusal.exception(), refusal.message()));
+            }
+            source.map(|source| (source, index.is_some()))
+        }
         Some(path) => {
             let path = std::path::Path::new(path);
             let text = reads_input::is_sam_text(path);

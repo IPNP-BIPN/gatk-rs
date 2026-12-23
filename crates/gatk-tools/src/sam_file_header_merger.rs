@@ -150,6 +150,9 @@ pub struct WalkerMerged {
     /// Each input's ids, old to new, every id of the input included.
     pub read_groups: Vec<HashMap<String, String>>,
     pub programs: Vec<HashMap<String, String>>,
+    /// `createSequenceMapping`, where the dictionaries were merged: for each input, the place of each
+    /// of its contigs in the merged dictionary. Empty where every input has the same dictionary.
+    pub contigs: Vec<Vec<i32>>,
 }
 
 /// `ReadsPathDataSource.createHeaderMerger`: the sort order every input shares, `unsorted` when
@@ -178,8 +181,23 @@ pub fn merge_for_walker(headers: &[SamHeader]) -> Result<WalkerMerged, String> {
         "unsorted".to_string()
     };
     let (merged, tables) = merge_in_order(headers, &order)?;
+    let contigs = if merged.merged_dictionaries {
+        let places: HashMap<&str, i32> = (merged.header.sequences.iter().zip(0..))
+            .map(|(contig, place)| (contig.name.as_str(), place))
+            .collect();
+        // Every contig of an input is in the merged dictionary under its own name.
+        let mapped = |header: &SamHeader| {
+            (header.sequences.iter())
+                .map(|contig| places[contig.name.as_str()])
+                .collect()
+        };
+        headers.iter().map(mapped).collect()
+    } else {
+        Vec::new()
+    };
     Ok(WalkerMerged {
         merged,
+        contigs,
         read_group_collisions: tables.read_groups.1,
         program_collisions: tables.programs.1,
         read_groups: tables.read_groups.0,
@@ -313,9 +331,9 @@ fn is_same_sequence(a: &SequenceRecord, b: &SequenceRecord) -> bool {
 
 /// `mergeSequenceDictionaries`, from an empty dictionary.
 ///
-/// The Java then builds `createSequenceMapping`, old index to merged index per input. Nothing
-/// here needs it: a read names its contig, and the caller resolves the name in the merged
-/// dictionary (`Merged::merged_dictionaries`).
+/// The Java then builds `createSequenceMapping`, old index to merged index per input, which is
+/// [`WalkerMerged::contigs`]. A Spark tool needs none: a read names its contig, and the caller resolves
+/// the name in the merged dictionary (`Merged::merged_dictionaries`).
 fn merged_dictionary(headers: &[SamHeader]) -> Result<Vec<SequenceRecord>, String> {
     let mut merged = Vec::new();
     for header in headers {

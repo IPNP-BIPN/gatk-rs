@@ -131,12 +131,14 @@ The first two are bugs, reported for fixing; they are listed here until they are
   kernel, GATK's own default on an AVX host). The others are refused.
 - `--dragen-pd-pair-hmm-implementation` and `--likelihood-calculation-engine` beyond `PairHMM` and
   `FlowBased` are refused.
-- More than one `-I` is refused, so Mutect2 tumor-normal mode is not available. Tumor-only is not
-  refused.
+- More than one `-I` is refused where the files have no common order (see the read walkers below).
 - Mutect2: `--genotype-germline-sites-fraction` below 1, which draws from an unseeded generator.
 
-**Read walkers (PrintReads, ApplyBQSR, and others that share their start-up).** More than one
-`--input` is refused.
+**Read walkers (PrintReads, ApplyBQSR, and others that share their start-up).** Several `--input` are
+merged as GATK merges them, whether or not their dictionaries are the same. Where they are not all
+coordinate or all queryname sorted, GATK reads them in an order the Java machine draws. A tool that
+looks at each read by itself then reads one file after the other, and a tool that piles reads up
+refuses them.
 
 **Joint calling.**
 - GenomicsDBImport refuses 18 options, among them
@@ -149,7 +151,7 @@ The first two are bugs, reported for fixing; they are listed here until they are
 - CalculateGenotypePosteriors refuses `--pedigree` family priors.
 
 **Annotation and evaluation.**
-- VariantAnnotator refuses pedigree and flow annotations, and more than one `--input`.
+- VariantAnnotator refuses more than one `--input` in no common order.
 - VariantEval refuses `--pedigree` and `--list`.
 - VariantEval refuses a JEXL construct (`--select`) the port does not evaluate, by name.
 

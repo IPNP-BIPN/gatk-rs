@@ -1007,18 +1007,52 @@ pub struct MergeTables {
     pub program_collisions: bool,
     /// One per input, in the order the inputs were given.
     pub inputs: Vec<InputTranslation>,
-    /// `true` for `SO:queryname`, `false` for `SO:coordinate`: the only two orders merged here.
-    pub queryname: bool,
+    /// Where the inputs' dictionaries differ, one per input: the place in the merged dictionary of
+    /// each of its contigs. Empty where they are the same.
+    pub contigs: Vec<Vec<i32>>,
+    pub order: MergeOrder,
+}
+
+/// `MergingSamRecordIterator.getComparator`, by the merged header's sort order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeOrder {
+    Coordinate,
+    Queryname,
+    /// The reference orders records by `System.identityHashCode`, a number the Java machine draws
+    /// for each object: any input may be next, and what else the machine did decides. Here the
+    /// inputs follow each other, one of the orders the reference may give.
+    Unsorted,
+    /// `SO:unknown`, or a value htsjdk does not know, has no comparator: the first comparison of
+    /// two inputs throws.
+    Unknown,
 }
 
 struct Merge {
     others: Vec<ReadsDataSource>,
+    /// The first input's own header, in whose dictionary its records and index count.
+    header: SamHeader,
     tables: MergeTables,
 }
 
 struct ReferenceIndex {
     bins: Vec<(usize, Vec<Chunk>)>,
     linear: Vec<u64>,
+}
+
+/// `SAMFileHeader.setAttribute`, which the header's parsing calls: an `SO` that names no order becomes
+/// `unknown`, and is written so.
+fn with_known_order(mut header: SamHeader) -> SamHeader {
+    let orders = [
+        "unsorted",
+        "queryname",
+        "coordinate",
+        "duplicate",
+        "unknown",
+    ];
+    if (header.attributes.get("SO")).is_some_and(|order| !orders.contains(&order)) {
+        header.attributes.set("SO", "unknown");
+    }
+    header
 }
 
 impl ReadsDataSource {
@@ -1034,7 +1068,7 @@ impl ReadsDataSource {
         ReadsDataSource {
             bam: bam.into(),
             decoded: None,
-            header,
+            header: with_known_order(header),
             path: named_path(path),
             split_start: 0u64.into(),
             traverse_unmapped: false,
@@ -1063,7 +1097,7 @@ impl ReadsDataSource {
                 scanned: false,
                 counted: false,
             }),
-            header,
+            header: with_known_order(header),
             path: named_path(path),
             split_start: 0u64.into(),
             traverse_unmapped: false,
@@ -1237,7 +1271,7 @@ impl ReadsDataSource {
     /// The header the tool sees, in place of the one the BAM bytes carry: a source transcoded
     /// from SAM text or CRAM keeps its file's header rather than the one a BAM writer stamps.
     pub fn with_header(mut self, header: SamHeader) -> Self {
-        self.header = header;
+        self.header = with_known_order(header);
         self
     }
 
@@ -1280,6 +1314,11 @@ impl ReadsDataSource {
         &self.header
     }
 
+    /// The header of this source's own file, where [`Self::header`] is the merged one's.
+    fn own_header(&self) -> &SamHeader {
+        (self.merge.as_ref()).map_or(&self.header, |merge| &merge.header)
+    }
+
     /// A record read, its references resolved against the header as `new BAMRecord` resolves
     /// them; or its refusal, with the file a `RuntimeEOFException` names, which the cursor cannot
     /// know.
@@ -1300,7 +1339,7 @@ impl ReadsDataSource {
             read => read?,
         };
         if let Some(record) = record.as_ref().map(T::borrow) {
-            let known = -1..self.header.sequences.len() as i32;
+            let known = -1..self.own_header().sequences.len() as i32;
             for index in [record.reference_index, record.mate_reference_index] {
                 if !known.contains(&index) {
                     return Err(ReadsError::Thrown {
@@ -1371,7 +1410,35 @@ impl ReadsDataSource {
         from: u64,
         to: u64,
     ) -> Result<Records<'_>, ReadsError> {
-        self.merged_or(|source| source.query_within_one(intervals, from, to))
+        if self.merge.is_none() {
+            return self.merged_or(|source| source.query_within_one(intervals, from, to));
+        }
+        // `getIntervalsOverlappingReader`, for more than one input: each is asked for the intervals that
+        // end within its own contig of that name, where a single one refuses a contig it lacks.
+        self.merged_or(|source| {
+            let contigs = &source.own_header().sequences;
+            let known = |at: &&SimpleInterval| {
+                (contigs.iter()).any(|contig| contig.name == at.contig && at.end <= contig.length)
+            };
+            let intervals: Vec<_> = intervals.iter().filter(known).cloned().collect();
+            source.query_within_one(&intervals, from, to)
+        })
+    }
+
+    /// How far on a contig a query may ask for more than is wanted and leave no read out. Several
+    /// inputs are asked only for what ends within their contig, whose length is one where they have the
+    /// same dictionary; where they have not, no query is wider than what is wanted.
+    fn widest(&self, contig: &str) -> i32 {
+        match &self.merge {
+            None => i32::MAX,
+            Some(merge) if merge.tables.contigs.is_empty() => {
+                let mut contigs = self.header.sequences.iter();
+                contigs
+                    .find(|one| one.name == contig)
+                    .map_or(0, |one| one.length)
+            }
+            Some(_) => 0,
+        }
     }
 
     fn query_within_one(
@@ -1382,7 +1449,7 @@ impl ReadsDataSource {
     ) -> Result<Records<'_>, ReadsError> {
         let converted = intervals
             .iter()
-            .map(|i| convert_simple_interval_to_query_interval(i, &self.header));
+            .map(|i| convert_simple_interval_to_query_interval(i, self.own_header()));
         if self.scans() {
             let records = match (from, to) {
                 (0, u64::MAX) => self.records_all_one()?,
@@ -1582,8 +1649,6 @@ impl ReadsDataSource {
 
     /// `ReadsPathDataSource` over several inputs: `first` and `others` in the order they were
     /// given, `header` the one `SamFileHeaderMerger` made of theirs, and `tables` its translations.
-    /// The dictionaries must be the same, which the caller has checked: an interval is converted
-    /// against the merged header for every input.
     pub fn merged(
         first: ReadsDataSource,
         others: Vec<ReadsDataSource>,
@@ -1591,8 +1656,12 @@ impl ReadsDataSource {
         tables: MergeTables,
     ) -> ReadsDataSource {
         ReadsDataSource {
+            merge: Some(Box::new(Merge {
+                others,
+                header: first.header,
+                tables,
+            })),
             header,
-            merge: Some(Box::new(Merge { others, tables })),
             ..first
         }
     }
@@ -1633,20 +1702,45 @@ struct Merging<'a> {
 
 impl Merging<'_> {
     fn compare(&self, a: usize, b: usize) -> std::cmp::Ordering {
-        let (a, b) = (
+        let (left, right) = (
             self.heads[a].as_ref().expect("queued"),
             self.heads[b].as_ref().expect("queued"),
         );
-        if self.tables.queryname {
-            htsjdk_bam::query_name::compare(a, b)
-        } else {
-            htsjdk_bam::coordinate::compare(a, b)
+        match self.tables.order {
+            MergeOrder::Queryname => htsjdk_bam::query_name::compare(left, right),
+            MergeOrder::Coordinate if self.tables.contigs.is_empty() => {
+                htsjdk_bam::coordinate::compare(left, right)
+            }
+            MergeOrder::Coordinate => (self.place(a, left).cmp(&self.place(b, right)))
+                .then_with(|| compare_at_one_place(left, right)),
+            MergeOrder::Unsorted | MergeOrder::Unknown => a.cmp(&b),
+        }
+    }
+
+    /// `MergedSequenceDictionaryCoordinateOrderComparator.fileOrderCompare`: the contig's place in the
+    /// merged dictionary, then the start. A read without a contig is placed on its mate's, which the
+    /// comparator for one dictionary does not do, and one without either is last, whatever its start.
+    fn place(&self, input: usize, record: &BamRecord) -> (bool, i32, i32) {
+        let contigs = [record.reference_index, record.mate_reference_index];
+        match contigs.into_iter().find(|contig| *contig != -1) {
+            Some(contig) => {
+                let merged = self.tables.contigs[input][contig as usize];
+                (false, merged, record.alignment_start)
+            }
+            None => (true, 0, 0),
         }
     }
 
     /// `PriorityQueue.offer`: `siftUp`, which stops at a parent no greater.
-    fn offer(&mut self, input: usize) {
+    fn offer(&mut self, input: usize) -> Result<(), ReadsError> {
         let mut k = self.queue.len();
+        if k > 0 && self.tables.order == MergeOrder::Unknown {
+            return Err(ReadsError::Thrown {
+                class: "java.lang.NullPointerException",
+                message: "Cannot invoke \"Object.getClass()\" because \"this.comparator\" is null"
+                    .to_string(),
+            });
+        }
         self.queue.push(input);
         while k > 0 {
             let parent = (k - 1) >> 1;
@@ -1657,6 +1751,7 @@ impl Merging<'_> {
             k = parent;
         }
         self.queue[k] = input;
+        Ok(())
     }
 
     /// `PriorityQueue.poll`: the head, then the last moved to the root and `siftDown`.
@@ -1688,7 +1783,7 @@ impl Merging<'_> {
     fn add_if_not_empty(&mut self, input: usize) -> Result<(), ReadsError> {
         if let Some(record) = self.inputs[input].next().transpose()? {
             self.heads[input] = Some(record);
-            self.offer(input);
+            self.offer(input)?;
         }
         Ok(())
     }
@@ -1708,6 +1803,17 @@ impl Merging<'_> {
         };
         let mut record = self.heads[input].take().expect("queued");
         self.add_if_not_empty(input)?;
+        // `record.setHeader(merged)`, which looks both contigs up by their names.
+        if let Some(contigs) = self.tables.contigs.get(input) {
+            for contig in [
+                &mut record.reference_index,
+                &mut record.mate_reference_index,
+            ] {
+                if *contig != -1 {
+                    *contig = contigs[*contig as usize];
+                }
+            }
+        }
         let translation = &self.tables.inputs[input];
         if self.tables.read_group_collisions {
             translate(&mut record, b"RG", &translation.read_groups);
@@ -1717,6 +1823,25 @@ impl Merging<'_> {
         }
         Ok(Some(record))
     }
+}
+
+/// `SAMRecordCoordinateComparator.compare` for two records of one place. The mates' contigs are compared
+/// by each input's own index, as the reference compares them: the merged dictionary is not asked.
+fn compare_at_one_place(a: &BamRecord, b: &BamRecord) -> std::cmp::Ordering {
+    let key = |read: &BamRecord| {
+        (
+            read.flags,
+            read.mapping_quality,
+            read.mate_reference_index,
+            read.mate_alignment_start,
+            read.inferred_insert_size,
+        )
+    };
+    // Forward before reverse, which is `false` before `true`.
+    let reverse = |read: &BamRecord| read.flags & 0x10 != 0;
+    (reverse(a).cmp(&reverse(b)))
+        .then_with(|| a.read_name.cmp(&b.read_name))
+        .then_with(|| key(a).cmp(&key(b)))
 }
 
 /// `record.setAttribute(tag, translation.get(old))`, on every record carrying the tag, the ones
@@ -1751,6 +1876,8 @@ pub struct ReadWindow<'a, K> {
     /// The least start the reads held answer for, and the last position `records` reads to.
     from: i32,
     to: i32,
+    /// [`ReadsDataSource::widest`] on the contig.
+    widest: i32,
     /// Where the last read read starts.
     at: i32,
     held: Vec<BamRecord>,
@@ -1772,6 +1899,7 @@ impl<'a, K: Fn(&BamRecord) -> bool> ReadWindow<'a, K> {
             contig: String::new(),
             from: 0,
             to: 0,
+            widest: 0,
             at: 0,
             held: Vec::new(),
         }
@@ -1779,7 +1907,12 @@ impl<'a, K: Fn(&BamRecord) -> bool> ReadWindow<'a, K> {
 
     /// The kept reads of `source.query(&[interval])`, in its order.
     pub fn query(&mut self, interval: &SimpleInterval) -> Result<&[BamRecord], ReadsError> {
-        if interval.end < interval.start {
+        // Asked again only where the contig changes: a window's end is never past it.
+        let widest = match self.contig == interval.contig {
+            true => self.widest,
+            false => self.source.widest(&interval.contig),
+        };
+        if interval.end < interval.start || interval.end > widest {
             // Not an interval a window has an answer to: the index's.
             self.contig.clear();
             self.held = self.source.query(std::slice::from_ref(interval))?;
@@ -1794,7 +1927,10 @@ impl<'a, K: Fn(&BamRecord) -> bool> ReadWindow<'a, K> {
         {
             self.held.clear();
             self.contig.clone_from(&interval.contig);
-            self.to = interval.end.max(interval.start.saturating_add(WINDOW_SPAN));
+            self.widest = widest;
+            self.to = (interval.end)
+                .max(interval.start.saturating_add(WINDOW_SPAN))
+                .min(widest);
             self.at = interval.start;
             self.records = Some(self.source.query_iter(&[SimpleInterval {
                 contig: interval.contig.clone(),
@@ -2075,7 +2211,7 @@ impl<'a> Kind<'a> {
                     continue;
                 }
                 let wanted = filter.as_ref().and_then(IntervalFilter::wanted);
-                let contigs = source.header.sequences.len() as i32;
+                let contigs = source.own_header().sequences.len() as i32;
                 if wanted.is_some_and(|wanted| reading.pass_before(wanted, contigs)) {
                     continue;
                 }
