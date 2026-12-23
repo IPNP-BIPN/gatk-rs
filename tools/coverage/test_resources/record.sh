@@ -23,8 +23,8 @@ mkdir -p "$build/src" "$build/classes" "$build/jars"
 # The versions GATK 4.7.0.0's build.gradle resolves for its testUtils and test source sets.
 for library in org.testng/testng/7.7.0 org.jcommander/jcommander/1.83 com.google.jimfs/jimfs/1.1 \
   org.mockito/mockito-core/2.28.2 net.bytebuddy/byte-buddy/1.9.10 net.bytebuddy/byte-buddy-agent/1.9.10 \
-  org.objenesis/objenesis/2.6 com.google.guava/guava/32.1.3-jre 'org.apache.hadoop/*/3.3.6'; do
-  # shellcheck disable=SC2086 # the hadoop entry is a pattern
+  org.objenesis/objenesis/2.6 com.google.guava/guava/32.1.3-jre 'org.apache.hadoop/*/3.3.6' 'org.eclipse.jetty/*/9.4.56.v20240826'; do
+  # shellcheck disable=SC2086 # the hadoop and jetty entries are patterns
   find "$cache"/$library -name '*.jar' ! -name '*-sources.jar' -exec cp {} "$build/jars/" \;
 done
 

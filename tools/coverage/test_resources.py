@@ -1728,6 +1728,8 @@ def test_methods(sources, info):
     for owner in sources.chain(info):
         if class_test is None and "Test" in owner.annotations:
             class_test = owner.annotations["Test"]
+        # TestNG looks for a class's own @Test on the class that declares the method and those above it.
+        whole = any("Test" in c.annotations for c in sources.chain(owner))
         for name, methods in owner.methods.items():
             for method in methods:
                 key = (name, len(kids(method.child_by_field_name("parameters"))))
@@ -1737,7 +1739,7 @@ def test_methods(sources, info):
                 marks = annotations(method)
                 if "Test" in marks:
                     found.append((owner, method, marks["Test"]))
-                elif class_test is not None and has_modifier(method, "public") and not has_modifier(method, "static") \
+                elif whole and has_modifier(method, "public") and not has_modifier(method, "static") \
                         and not any(m.startswith(("Before", "After", "DataProvider")) for m in marks) \
                         and method.child_by_field_name("type").type == "void_type":
                     found.append((owner, method, {}))
@@ -1936,7 +1938,11 @@ def recorded_commands(test, files):
     def kept(digest):
         content = (files / digest).read_bytes()
         if b"\0" not in content:
-            content = plain(content.decode("latin-1")).encode("latin-1")
+            text = plain(content.decode("latin-1"))
+            content = text.encode("latin-1")
+            # A map of outputs names files in a directory that the test made and no argument names.
+            for folder in re.findall(rf"({OUT}/[^\s,;:=]+)/[^/\s,;:=]+", text):
+                standing.setdefault(folder, "dir")
         name = hashlib.sha1(content).hexdigest()
         INPUTS.mkdir(exist_ok=True)
         (INPUTS / name).write_bytes(content)
@@ -1946,7 +1952,7 @@ def recorded_commands(test, files):
         args = [plain(a) for a in step["args"][1:]]  # first: numbered in the command's order, not the names'
         found = {plain(path): kind for path, kind in step["files"].items()}
         reads = [path for path, kind in found.items() if kind == "step"]
-        for path, kind in found.items():
+        for path, kind in list(found.items()):
             # A directory first seen with an earlier command's files in it is that command's too.
             if kind != "step" and path not in standing and not (kind == "dir" and any(r.startswith(f"{path}/") for r in reads)):
                 standing[path] = kind if kind in ("dir", "empty") else kept(kind)
