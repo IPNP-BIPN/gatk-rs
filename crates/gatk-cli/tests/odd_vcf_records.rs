@@ -819,3 +819,22 @@ fn a_table_reads_the_genotypes_of_its_rows() {
         "TribbleException$InternalCodecException: The allele with index 7 is not defined";
     assert!(stderr.contains(expected), "{stderr}");
 }
+
+/// `SelectVariants.apply` makes its no-calls before the expressions that follow the subset, which
+/// see the counts they leave.
+#[test]
+fn an_expression_sees_the_no_calls_of_filtered_genotypes() {
+    let filtered = "chr1\t10\t.\tA\tC\t50\t.\tDP=5;AC=1;AN=2\tGT:FT:DP\t0/1:low:3\n";
+    let called = LATER.replace("DP=5\t", "DP=5;AC=1;AN=2\t");
+    let input = vcf("no-calls-first", &[filtered, &called]);
+    let output = format!("{input}.out.vcf");
+    let more = ["-select", "AN == 2", "--lenient", "-O", &output];
+    for (no_calls, expected) in [(&[][..], 2), (&["--set-filtered-gt-to-nocall"], 1)] {
+        let args = [&line("SelectVariants", "-V", &input, &more)[..], no_calls].concat();
+        let (status, stderr) = run(&args);
+        assert_eq!(status, 0, "{stderr}");
+        let written = std::fs::read_to_string(&output).expect("the output");
+        let records = written.lines().filter(|line| !line.starts_with('#'));
+        assert_eq!(records.count(), expected, "{no_calls:?}: {written}");
+    }
+}

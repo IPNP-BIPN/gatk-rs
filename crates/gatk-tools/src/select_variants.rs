@@ -1231,7 +1231,7 @@ pub struct OutputArguments {
 /// replaced: `calculateChromosomeCounts` is called with `removeStaleValues`, so a whole-cohort run
 /// that rewrites nothing else still rewrites this record's AC and AN, and adds the AF an input
 /// without one never had.
-pub fn set_filtered_genotypes_to_no_call(record: &mut Record) {
+pub fn set_filtered_genotypes_to_no_call(record: &mut Record) -> bool {
     let mut replaced = false;
     for genotype in &mut record.variant.genotypes {
         let called = !genotype.alleles.is_empty() && genotype.alleles.iter().any(Option::is_some);
@@ -1256,6 +1256,7 @@ pub fn set_filtered_genotypes_to_no_call(record: &mut Record) {
                 .retain(|(key, _)| key != "AN" && key != "AC" && key != "AF");
         }
     }
+    replaced
 }
 
 /// `dropAnnotations`, which is a no-op when nothing is named.

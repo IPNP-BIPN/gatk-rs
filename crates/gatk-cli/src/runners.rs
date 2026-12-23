@@ -23511,9 +23511,14 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
 
             // Only a BCF asks whether the subset changed the record, so only a BCF keeps the one read.
             let read = to_bcf.then(|| bridged.clone());
-            let subset =
+            let mut subset =
                 gatk_tools::select_variants::into_subset(bridged, &selection, &subset_arguments)
                     .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+            let subset_happened = read.is_some_and(|read| read != subset);
+            // The no-calls come before what is asked of the subset, their counts with them.
+            let set_no_calls = output_arguments.set_filtered_genotypes_to_no_call;
+            let no_called = set_no_calls
+                && gatk_tools::select_variants::set_filtered_genotypes_to_no_call(&mut subset);
             // The second round of JEXL sees the record the subset produced, not the one that was read.
             // With no expression to evaluate nothing reads it, so it is not built; one copied through is
             // the record that was read.
@@ -23523,12 +23528,20 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
                     return bridge::site_from_engine(original, &subset);
                 }
                 let mut after = bridge::from_engine(original, &subset);
-                bridge::recount(&mut after, original, &selection, &subset_arguments);
+                bridge::recount(
+                    &mut after,
+                    original,
+                    &selection,
+                    &subset_arguments,
+                    no_called,
+                );
                 after
             });
-            // Where neither the samples nor the alleles are fewer, GATK goes on with the record read.
+            // Where neither the samples nor the alleles are fewer and no genotype was asked for its
+            // filters, GATK goes on with the record read.
             let subset_names = after.as_ref().map(|after| {
-                let fewer = after.genotypes.len() < original.genotypes.len()
+                let fewer = set_no_calls
+                    || after.genotypes.len() < original.genotypes.len()
                     || after.alleles.len() < original.alleles.len();
                 match fewer {
                     true => Names::of_subset(after),
@@ -23553,14 +23566,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
                 return Ok(());
             }
 
-            let subset_happened = read.is_some_and(|read| read != subset);
             let mut record = subset;
-            let mut no_called = false;
-            if output_arguments.set_filtered_genotypes_to_no_call {
-                let before = to_bcf.then(|| record.clone());
-                gatk_tools::select_variants::set_filtered_genotypes_to_no_call(&mut record);
-                no_called = before.is_some_and(|before| before != record);
-            }
             gatk_tools::select_variants::drop_annotations(&mut record, &output_arguments);
             // The file's own record is built HERE and carried through the queue: the queue reorders,
             // and nothing downstream could pair a reordered record with the one it was decoded from.
