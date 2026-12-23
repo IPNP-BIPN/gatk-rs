@@ -91,7 +91,7 @@ pub(super) fn plain_site_span(line: &str, genotypes: bool) -> Option<(&str, i64,
     if qual != "." && qual.parse::<f64>().is_err() {
         return None;
     }
-    if filter == "0" || info.contains(' ') {
+    if !gatk_engine::feature_reader::ordinary_filter(filter) || info.contains(' ') {
         return None;
     }
     if info

@@ -273,11 +273,7 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut header, &mut written);
-    let rendered = htsjdk_vcf::vcf_file::write_vcf(&header, &written).map_err(|error| Thrown {
-        failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException",
-        message: Some(format!("{error:?}")),
-    })?;
+    let rendered = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output_indexed_by(parser, &output, &rendered, driving.index_contigs())?;
     traversal?;
     // `onTraversalSuccess` returns "SUCCESS", which `Main` prints.

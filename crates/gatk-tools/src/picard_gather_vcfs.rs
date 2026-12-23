@@ -35,9 +35,9 @@
 //! `VCFHeader.addMetaDataLine` keys an unstructured line by its key alone, so a second `CO=`
 //! replaces nothing and is dropped without a word.
 
+use gatk_engine::feature_reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::comparator::VariantContextComparator;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
-use htsjdk_vcf::reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
 
@@ -423,9 +423,12 @@ fn gather_conventionally(shards: &[Shard], args: &Arguments) -> Result<String, F
         }
     }
 
-    write_vcf(&header, &records).map_err(|error| Failure::Exit {
-        class: "java.lang.IllegalStateException".to_string(),
-        message: format!("{error:?}"),
+    write_vcf(&header, &records).map_err(|error| {
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        Failure::Exit {
+            class: class.to_string(),
+            message,
+        }
     })
 }
 

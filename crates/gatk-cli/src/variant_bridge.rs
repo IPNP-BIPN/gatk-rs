@@ -267,17 +267,19 @@ pub fn site_from_engine(original: &VariantContext, record: &Record) -> VariantCo
     }
 }
 
-/// The counts `addAnnotations` puts in a subset record as the numbers they are there: the reduced
-/// record holds their text, and `AF > 0` compares with a `Double` but fails on a `String`.
+/// The counts `addAnnotations` puts in a subset record, and those a no-call leaves, as the numbers
+/// they are there: the reduced record holds their text, and `AF > 0` compares with a `Double` but fails on a `String`.
 pub fn recount(
     subset: &mut VariantContext,
     original: &VariantContext,
     selection: &SampleSelection,
     arguments: &SubsetArguments,
+    no_called: bool,
 ) {
     let untouched = subset.genotypes.len() == original.genotypes.len()
         && subset.alleles.len() == original.alleles.len();
-    if untouched || (arguments.concordance_track && !arguments.remove_unused_alternates) {
+    let kept = arguments.concordance_track && !arguments.remove_unused_alternates;
+    if !no_called && (untouched || kept) {
         return;
     }
     let counts =

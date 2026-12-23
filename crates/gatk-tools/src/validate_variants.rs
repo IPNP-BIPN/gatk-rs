@@ -79,6 +79,13 @@ pub struct Arguments {
     pub has_reference: bool,
 }
 
+/// One sample's call: its alleles by index, and whether its own `FT` filters it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub alleles: Vec<Option<usize>>,
+    pub filtered: bool,
+}
+
 /// As much of a record as the validator reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
@@ -90,18 +97,17 @@ pub struct Record {
     pub ids: Vec<String>,
     /// Empty for `.` or `PASS`.
     pub filters: Vec<String>,
-    /// The `AC` entries as the record declares them, one per alternate.
-    pub allele_counts: Vec<i32>,
+    /// The `AC` entries as the record writes them, one per alternate.
+    pub allele_counts: Vec<String>,
     /// The `AN` entry, where the record has one.
-    pub allele_number: Option<i32>,
-    /// How many values `AC` and `AF` carry, zero where the record has none.
-    pub allele_count_values: usize,
+    pub allele_number: Option<String>,
+    /// How many values `AF` carries, zero where the record has none.
     pub allele_frequency_values: usize,
-    /// One call per sample, as allele indices.
+    /// One call per sample.
     ///
     /// Or what the reader says of a sample column it cannot parse, which the first check that
     /// reads the calls fails with: `apply` catches the `TribbleException` of either.
-    pub genotypes: Result<Vec<Vec<Option<usize>>>, String>,
+    pub genotypes: Result<Vec<Call>, String>,
     /// The QUAL column, which the GVCF messages print as `%.2f`.
     pub qual: Option<f64>,
     /// The type name the messages carry, which `determineType` decides.
@@ -127,6 +133,8 @@ pub enum ValidationError {
     OutOfOrder { record: String },
     /// The gaps a GVCF leaves, counted at the end of the traversal.
     NotCovering { loci: i64, first_gap: String },
+    /// An `AN` or `AC` that is no integer, whose exception the tool neither words nor warns about.
+    NotAnInteger { value: String },
 }
 
 impl ValidationError {
@@ -159,6 +167,7 @@ impl ValidationError {
                 "A GVCF must cover the entire region. Found {loci} loci with no VariantContext \
                  covering it. The first uncovered segment is:{first_gap}"
             ),
+            ValidationError::NotAnInteger { value } => format!("For input string: \"{value}\""),
         }
     }
 
@@ -173,6 +182,7 @@ impl ValidationError {
             ValidationError::NotCovering { .. } => {
                 "org.broadinstitute.hellbender.exceptions.UserException$ValidationFailure"
             }
+            ValidationError::NotAnInteger { .. } => "java.lang.NumberFormatException",
             _ => "org.broadinstitute.hellbender.exceptions.UserException",
         }
     }
@@ -256,10 +266,32 @@ pub fn validate_record(
             _ => std::slice::from_ref(kind),
         };
         for check in checks {
-            check_one(record, *check, reference_base, rs_ids).map_err(strict)?;
+            check_one(record, *check, reference_base, rs_ids).map_err(|refused| match refused {
+                Refused::Tribble(detail) => strict(detail),
+                Refused::NotAnInteger(value) => ValidationError::NotAnInteger { value },
+            })?;
         }
     }
     Ok(())
+}
+
+/// What a check ends with: the message of the `TribbleException` the tool reports, or the text
+/// `Integer.parseInt` threw on.
+enum Refused {
+    Tribble(String),
+    NotAnInteger(String),
+}
+
+impl From<String> for Refused {
+    fn from(message: String) -> Refused {
+        Refused::Tribble(message)
+    }
+}
+
+/// `Integer.parseInt` of a declared count.
+fn declared_count(text: &str) -> Result<i32, Refused> {
+    let refused = |_| Refused::NotAnInteger(text.to_string());
+    text.parse().map_err(refused)
 }
 
 /// One concrete check, as the `VariantContext.validate*` method of that type, failing with its
@@ -269,7 +301,7 @@ fn check_one(
     kind: ValidationType,
     reference_base: Option<&str>,
     rs_ids: &[String],
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     match kind {
         ValidationType::Ref => {
             if let Some(observed) = reference_base {
@@ -278,7 +310,8 @@ fn check_one(
                         "the REF allele is incorrect for the record at position {}:{}, fasta \
                              says {observed} vs. VCF says {}",
                         record.contig, record.start, record.reference
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -287,12 +320,16 @@ fn check_one(
             // sample calls is the failure. SYMBOLIC alleles are excluded from both sides,
             // because a GVCF's `<NON_REF>` is expected never to be called, so the check is
             // about the plain alternates alone.
-            let symbolic =
-                |index: usize| index > 0 && record.alternates[index - 1].starts_with('<');
+            let symbolic = |index: usize| {
+                index > 0
+                    && crate::extract_variant_annotations::is_symbolic(
+                        &record.alternates[index - 1],
+                    )
+            };
             let genotypes = record.genotypes.as_ref().map_err(String::clone)?;
             let observed: Vec<usize> = genotypes
                 .iter()
-                .flatten()
+                .flat_map(|call| &call.alleles)
                 .flatten()
                 .copied()
                 .filter(|index| !symbolic(*index))
@@ -305,7 +342,8 @@ fn check_one(
                     "one or more of the ALT allele(s) for the record at position {}:{} are not \
                          observed at all in the sample genotypes",
                     record.contig, record.start
-                ));
+                )
+                .into());
             }
         }
         ValidationType::ChrCounts => {
@@ -313,7 +351,7 @@ fn check_one(
             // about: one value per alternate, or one where there is none.
             let expected = record.alternates.len().max(1);
             for (key, size) in [
-                ("AC", record.allele_count_values),
+                ("AC", record.allele_counts.len()),
                 ("AF", record.allele_frequency_values),
             ] {
                 if size != 0 && size != expected {
@@ -321,32 +359,42 @@ fn check_one(
                         "the {key} tag has the incorrect number of records at position {}:{}, \
                          {size} vs. {expected}",
                         record.contig, record.start
-                    ));
+                    )
+                    .into());
                 }
             }
             let genotypes = record.genotypes.as_ref().map_err(String::clone)?;
             if genotypes.is_empty() {
                 return Ok(());
             }
-            let called: Vec<usize> = genotypes.iter().flatten().flatten().copied().collect();
-            if let Some(declared) = record.allele_number {
+            // `getCalledChrCount`, which passes over a filtered genotype.
+            let counted = genotypes.iter().filter(|call| !call.filtered);
+            let called: Vec<usize> = (counted.flat_map(|call| &call.alleles))
+                .flatten()
+                .copied()
+                .collect();
+            if let Some(declared) = &record.allele_number {
+                let declared = declared_count(declared)?;
                 let counted = called.len() as i32;
                 if declared != counted {
                     return Err(format!(
                         "the Allele Number (AN) tag is incorrect for the record at position \
                              {}:{}, {declared} vs. {counted}",
                         record.contig, record.start
-                    ));
+                    )
+                    .into());
                 }
             }
             for (index, declared) in record.allele_counts.iter().enumerate() {
+                let declared = declared_count(declared)?;
                 let counted = called.iter().filter(|allele| **allele == index + 1).count() as i32;
-                if *declared != counted {
+                if declared != counted {
                     return Err(format!(
                         "the Allele Count (AC) tag is incorrect for the record at position \
                              {}:{}, {declared} vs. {counted}",
                         record.contig, record.start
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -360,7 +408,8 @@ fn check_one(
                 return Err(format!(
                     "the rsID {id} for the record at position {}:{} is not in dbSNP",
                     record.contig, record.start
-                ));
+                )
+                .into());
             }
         }
         ValidationType::All => {}
@@ -452,12 +501,17 @@ fn rendered(record: &Record) -> String {
 mod tests {
     use super::*;
 
-    fn refusal(
+    /// What a record of two calls, `0/1` and the `0/1` its own `FT` filters, is refused with.
+    fn refused(
         alternates: &[&str],
-        ac: &[i32],
-        an: Option<i32>,
+        ac: &[&str],
+        an: Option<&str>,
         excluded: &[ValidationType],
-    ) -> String {
+    ) -> Option<ValidationError> {
+        let call = |filtered| Call {
+            alleles: vec![Some(0), Some(1)],
+            filtered,
+        };
         let record = Record {
             contig: "chr20".to_string(),
             start: 100,
@@ -465,11 +519,10 @@ mod tests {
             alternates: alternates.iter().map(|alt| alt.to_string()).collect(),
             ids: Vec::new(),
             filters: Vec::new(),
-            allele_counts: ac.to_vec(),
-            allele_number: an,
-            allele_count_values: ac.len(),
+            allele_counts: ac.iter().map(|count| count.to_string()).collect(),
+            allele_number: an.map(str::to_string),
             allele_frequency_values: 0,
-            genotypes: Ok(vec![vec![Some(0), Some(1)]]),
+            genotypes: Ok(vec![call(false), call(true)]),
             qual: None,
             variant_type: String::new(),
             attributes: Vec::new(),
@@ -480,9 +533,16 @@ mod tests {
             ..Arguments::default()
         };
         let types = types_to_apply(&arguments).unwrap();
-        validate_record(&record, "in.vcf", &types, None, &[], &arguments)
-            .unwrap_err()
-            .message()
+        validate_record(&record, "in.vcf", &types, None, &[], &arguments).err()
+    }
+
+    fn refusal(
+        alternates: &[&str],
+        ac: &[&str],
+        an: Option<&str>,
+        excluded: &[ValidationType],
+    ) -> String {
+        refused(alternates, ac, an, excluded).unwrap().message()
     }
 
     /// GATK 4.7.0.0's words for each: how many values AC has, then AN, then each AC.
@@ -490,19 +550,40 @@ mod tests {
     fn chromosome_counts_are_checked_in_htsjdks_order() {
         let concrete = &[ValidationType::Alleles];
         assert_eq!(
-            refusal(&["T", "<NON_REF>"], &[5], Some(9), concrete),
+            refusal(&["T", "<NON_REF>"], &["5"], Some("9"), concrete),
             "Input in.vcf fails strict validation of type CHR_COUNTS: the AC tag has the incorrect \
              number of records at position chr20:100, 1 vs. 2"
         );
         assert_eq!(
-            refusal(&["T"], &[5], Some(9), &[]),
+            refusal(&["T"], &["5"], Some("9"), &[]),
             "Input in.vcf fails strict validation of type ALL: the Allele Number (AN) tag is \
              incorrect for the record at position chr20:100, 9 vs. 2"
         );
         assert_eq!(
-            refusal(&["T"], &[5], Some(2), concrete),
+            refusal(&["T"], &["5"], Some("2"), concrete),
             "Input in.vcf fails strict validation of type CHR_COUNTS: the Allele Count (AC) tag is \
              incorrect for the record at position chr20:100, 5 vs. 1"
         );
+    }
+
+    /// htsjdk 5.0.0's `getCalledChrCount` leaves out a genotype its `FT` filters.
+    #[test]
+    fn a_filtered_call_is_not_counted() {
+        assert_eq!(refused(&["T"], &["1"], Some("2"), &[]), None);
+        assert_eq!(
+            refusal(&["T"], &["2"], Some("4"), &[]),
+            "Input in.vcf fails strict validation of type ALL: the Allele Number (AN) tag is \
+             incorrect for the record at position chr20:100, 4 vs. 2"
+        );
+    }
+
+    /// `Integer.parseInt`, which nothing in the tool catches: `AN` first, then each `AC`.
+    #[test]
+    fn a_count_that_is_no_integer_is_not_a_failed_validation() {
+        for (ac, an, value) in [("1", ".", "."), ("x", "2", "x"), ("5", "2.0", "2.0")] {
+            let error = refused(&["T"], &[ac], Some(an), &[]).unwrap();
+            assert_eq!(error.java_class(), "java.lang.NumberFormatException");
+            assert_eq!(error.message(), format!("For input string: \"{value}\""));
+        }
     }
 }

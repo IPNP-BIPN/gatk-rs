@@ -18,10 +18,12 @@ pub struct Driving {
     pub input: FeatureInput,
     /// The path as given on the command line.
     pub path: String,
-    pub codec: gatk_tools::feature_codec::Codec,
     /// The file's text, decompressed if it was block compressed.
     pub text: String,
+    /// The file, without its records when `queried` is to have them.
     pub file: htsjdk_vcf::reader::VcfFile,
+    /// The records [`DrivingVariants::reached`] asks for of a file that holds one the codec refuses.
+    queried: Option<std::sync::OnceLock<Vec<VariantContext>>>,
 }
 
 /// `MultiVariantDataSource` once constructed.
@@ -54,10 +56,10 @@ pub fn thrown(refusal: Refusal) -> Thrown {
 
 /// `--variant`'s values as `FeatureInput`s, tags included.
 pub fn feature_inputs(parser: &Parser) -> Vec<FeatureInput> {
-    let one = |value: &Value| -> Option<FeatureInput> {
+    let one = |definition: &gatk_barclay::Definition, value: &Value| -> Option<FeatureInput> {
         let (raw, tag) = match value {
-            Value::Tagged { value, tag, .. } => (value.clone(), tag.clone()),
-            Value::Str(text) => (text.clone(), None),
+            Value::Tagged { value, tag, .. } => (super::on_disk(definition, value), tag.clone()),
+            Value::Str(text) => (super::on_disk(definition, text), None),
             _ => return None,
         };
         Some(FeatureInput {
@@ -71,8 +73,10 @@ pub fn feature_inputs(parser: &Parser) -> Vec<FeatureInput> {
         .iter()
         .find(|definition| definition.long_name() == "variant")
         .map(|definition| match &definition.value {
-            Value::List(values) => values.iter().filter_map(one).collect(),
-            other => one(other).into_iter().collect(),
+            Value::List(values) => (values.iter())
+                .filter_map(|value| one(definition, value))
+                .collect(),
+            other => one(definition, other).into_iter().collect(),
         })
         .unwrap_or_default()
 }
@@ -99,18 +103,27 @@ pub fn open_unchecked(
     let mut opened = Vec::with_capacity(inputs.len());
     for input in inputs {
         let path = input.raw.clone();
+        super::variant_type_refusal(&path)?;
         super::feature_index_refusal(&input.display(), &path)?;
-        let (codec, text) = super::open_feature_input(&path)?;
-        let file = super::read_driving_vcf(&path, &text, queried).map_err(|bad| match bad {
-            super::BadRecord::Line(thrown) => thrown,
-            super::BadRecord::Genotypes(record, _) => apply_failure(&input, &record),
-        })?;
+        let (_, text) = super::open_feature_input(&path)?;
+        let (file, queried) = match super::read_driving_vcf(&path, &text, None) {
+            Ok(file) => (file, None),
+            // The queries tell whether they meet the record.
+            Err(_) if queried => {
+                let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
+                (
+                    super::parsed_vcf(&path, &text[..end])?,
+                    Some(<_>::default()),
+                )
+            }
+            Err(bad) => return Err(bad_record(&input, bad)),
+        };
         opened.push(Driving {
             input,
             path,
-            codec,
             text,
             file,
+            queried,
         });
     }
     assemble(opened, cross_validate)
@@ -134,13 +147,13 @@ pub fn open_streamed(
             return None;
         }
         let (text, lines) = reader.read_header().ok()?;
-        let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+        let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
         opened.push(Driving {
             input,
             path,
-            codec,
             text,
             file,
+            queried: None,
         });
         readers.push((reader, lines));
     }
@@ -275,31 +288,18 @@ pub fn open_from(parser: &Parser, tool_cross_validates: bool) -> Result<DrivingV
     open(inputs, cross_validate, super::intervals_specified(parser))
 }
 
+fn sam_header(contigs: &[engine::Contig]) -> SamHeader {
+    SamHeader {
+        sequences: engine::as_records(contigs),
+        ..SamHeader::default()
+    }
+}
+
 impl DrivingVariants {
-    /// The merged dictionary as a SAM header, for the validation every variant walker runs
-    /// against the reference and the reads. Empty when no input carries a `##contig` line, which
-    /// is what that validation reads as "derive one from the index".
-    pub fn dictionary(&self) -> SamHeader {
-        let any_own = self.inputs.iter().any(|driving| {
-            driving
-                .file
-                .header
-                .lines
-                .iter()
-                .any(|line| matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }))
-        });
-        let mut header = SamHeader::default();
-        if any_own {
-            for contig in self.merged.dictionary.iter().flatten() {
-                header
-                    .sequences
-                    .push(htsjdk_bam::header::SequenceRecord::new(
-                        &contig.name,
-                        contig.length as i32,
-                    ));
-            }
-        }
-        header
+    /// `getSequenceDictionaryForDrivingVariants`: the merged header's, which holds the contigs of
+    /// an input's index where its own header has none.
+    pub(super) fn merged_dictionary(&self) -> Option<SamHeader> {
+        self.merged.dictionary.as_deref().map(sam_header)
     }
 
     /// The dictionary an output's `.idx` lists, unless it was made from an index and has no length:
@@ -315,17 +315,22 @@ impl DrivingVariants {
             .then_some(contigs)
     }
 
-    /// A variant walker's startup validation over the merged inputs: the first input stands for
-    /// the driving file and the merged dictionary for its dictionary.
+    /// A variant walker's startup validation, over the dictionary of each input and the merged one.
     pub(super) fn startup(&self, parser: &Parser) -> Result<super::VariantWalkerStart, Thrown> {
+        let each = |driving: &Driving| match &engine::dictionary_of(&driving.file.header.lines)[..]
+        {
+            [] => super::index_dictionary(&driving.path),
+            contigs => Some(sam_header(contigs)),
+        };
+        let features: Vec<SamHeader> = self.inputs.iter().filter_map(each).collect();
+        let intervals =
+            super::variant_walker_intervals(parser, &features, self.merged_dictionary())?;
         let first = &self.inputs[0];
-        super::variant_walker_validation(
-            parser,
-            first.path.clone(),
-            first.text.clone(),
-            first.codec,
-            self.dictionary(),
-        )
+        Ok(super::VariantWalkerStart {
+            input: first.path.clone(),
+            text: first.text.clone(),
+            intervals,
+        })
     }
 
     /// The merged header, samples included, as a writer starts from it.
@@ -363,20 +368,29 @@ impl DrivingVariants {
                 ));
             }
         }
-        Ok(self
-            .inputs
-            .iter()
+        (self.inputs.iter())
             .map(|driving| {
-                let loci: Vec<Spanned> = (driving.file.records.iter())
+                let records = match &driving.queried {
+                    None => &driving.file.records,
+                    Some(queried) => match queried.get() {
+                        Some(records) => records,
+                        None => {
+                            let read = super::read_driving_vcf(&driving.path, &driving.text, spans)
+                                .map_err(|bad| bad_record(&driving.input, bad))?;
+                            queried.get_or_init(|| read.records)
+                        }
+                    },
+                };
+                let loci: Vec<Spanned> = (records.iter())
                     .filter(|record| super::iterated(&driving.path, record.stop))
                     .map(Spanned)
                     .collect();
-                gatk_engine::variant_source::traverse(&loci, spans)
+                Ok(gatk_engine::variant_source::traverse(&loci, spans)
                     .into_iter()
                     .map(|spanned| spanned.0)
-                    .collect()
+                    .collect())
             })
-            .collect())
+            .collect()
     }
 
     /// Every record the traversal reaches, as `(input, record)`, in the merge's order: the
@@ -524,6 +538,14 @@ impl DrivingVariants {
     }
 }
 
+/// What the walk over `input` throws at a record it does not get past.
+fn bad_record(input: &FeatureInput, bad: super::BadRecord) -> Thrown {
+    match bad {
+        super::BadRecord::Line(thrown) => thrown,
+        super::BadRecord::Genotypes(record, _) => apply_failure(input, &record),
+    }
+}
+
 /// `MultiVariantWalker.traverse`'s wrapper around a failure inside `apply`.
 fn apply_failure(input: &FeatureInput, record: &VariantContext) -> Thrown {
     Thrown::non_user(
@@ -596,7 +618,7 @@ mod tests {
             .collect();
         let (_, mut reader) = crate::runners::open_feature_stream(path).ok().unwrap();
         let (header, lines) = reader.read_header().ok().unwrap();
-        let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(&header).unwrap();
         let mut records = super::reached_records(path, (reader, lines), &file, Some(&intervals))?;
         records
             .by_ref()

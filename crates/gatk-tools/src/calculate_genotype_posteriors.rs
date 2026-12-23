@@ -71,8 +71,9 @@ pub struct Allele {
 }
 
 impl Allele {
+    /// `isSymbolic()`, which `*` is not.
     pub fn is_symbolic(&self) -> bool {
-        self.bases.starts_with('<') || self.bases.starts_with('*')
+        htsjdk_vcf::allele::would_be_symbolic(self.bases.as_bytes())
     }
 
     pub fn is_non_ref(&self) -> bool {
@@ -84,13 +85,16 @@ impl Allele {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Genotype {
     pub sample: String,
-    /// Allele indices into the record's allele list.
+    /// Allele indices into the record's allele list, [`NO_CALL`] for each no-call: the ploidy is
+    /// their number.
     pub alleles: Vec<usize>,
+    /// `isFiltered()`, whose alleles no count sees.
+    pub filtered: bool,
     pub depth: Option<i32>,
     pub gq: Option<i32>,
     pub likelihoods: Option<Vec<i32>>,
     /// `PP`, which a second pass would read in preference to `PL`.
-    pub posteriors: Option<Vec<i32>>,
+    pub posteriors: Option<Vec<f64>>,
 }
 
 /// One record, reduced the same way.
@@ -120,7 +124,8 @@ impl Record {
     /// Getting this wrong makes `--use-flat-priors-for-indels` flatten a triallelic SNP, which is
     /// what the first version of this port did and what the golden caught.
     pub fn is_snp(&self) -> bool {
-        self.reference().bases.len() == 1
+        self.alleles.len() > 1
+            && self.reference().bases.len() == 1
             && self
                 .alternates()
                 .iter()
@@ -147,20 +152,12 @@ impl Record {
         }
     }
 
-    /// `getCalledChrCount(allele)` over the genotypes.
-    fn called_chr_count(&self, allele: usize) -> i32 {
-        self.genotypes
-            .iter()
-            .flat_map(|genotype| genotype.alleles.iter())
-            .filter(|index| **index == allele)
-            .count() as i32
-    }
-
-    fn called_chr_count_total(&self) -> i32 {
-        self.genotypes
-            .iter()
-            .map(|genotype| genotype.alleles.len() as i32)
-            .sum()
+    /// The alleles `getCalledChrCount` counts.
+    fn called(&self) -> impl Iterator<Item = usize> + '_ {
+        (self.genotypes.iter())
+            .filter(|genotype| !genotype.filtered)
+            .flat_map(|genotype| genotype.alleles.iter().copied())
+            .filter(|index| *index != NO_CALL)
     }
 }
 
@@ -278,12 +275,7 @@ pub fn has_real_likelihoods(genotype: &Genotype) -> bool {
 /// `parsePosteriorsIntoProbSpace`: the `PP` if there is one, otherwise the `PL`.
 pub fn parse_posteriors_into_prob_space(genotype: &Genotype) -> Option<Vec<f64>> {
     if let Some(posteriors) = &genotype.posteriors {
-        return Some(
-            posteriors
-                .iter()
-                .map(|value| f64::from(*value) / -10.0)
-                .collect(),
-        );
+        return Some(posteriors.iter().map(|value| value / -10.0).collect());
     }
     if !has_real_likelihoods(genotype) {
         return None;
@@ -330,7 +322,7 @@ fn remap_alleles(record: &Record, common_ref: &Allele) -> Vec<Allele> {
     let extra = &common_ref.bases[record.reference().bases.len()..];
     std::iter::once(common_ref.clone())
         .chain(record.alternates().into_iter().map(|allele| {
-            if allele.is_symbolic() || allele.bases == "." {
+            if allele.is_symbolic() || matches!(allele.bases.as_str(), "*" | ".") {
                 allele.clone()
             } else {
                 Allele {
@@ -360,6 +352,16 @@ pub enum Refused {
         first: String,
         second: String,
     },
+    /// Any other: its class and its message.
+    Java(&'static str, String),
+}
+
+/// What `Integer.parseInt` and `Double.parseDouble` throw for a text that is no number.
+fn number_format(text: &str) -> Refused {
+    Refused::Java(
+        "java.lang.NumberFormatException",
+        format!("For input string: \"{text}\""),
+    )
 }
 
 impl Refused {
@@ -371,6 +373,7 @@ impl Refused {
             Refused::NotAnInteger(_) => "java.lang.NumberFormatException",
             Refused::NotAString(_) => "java.lang.ClassCastException",
             Refused::References { .. } => "java.lang.IllegalStateException",
+            Refused::Java(class, _) => class,
         }
     }
 
@@ -395,6 +398,7 @@ impl Refused {
                 "The provided variant file(s) have inconsistent references for the same \
                  position(s) at {contig}:{start}, {first}* vs. {second}*"
             ),
+            Refused::Java(_, message) => message.clone(),
         }
     }
 }
@@ -413,7 +417,7 @@ pub fn add_allele_counts(
     let allele_counts: Vec<i32> = match mleac.or(record.attributes.get("AC")) {
         Some(text) => record.allele_counts(text)?,
         None => (1..record.alleles.len())
-            .map(|index| record.called_chr_count(index))
+            .map(|index| record.called().filter(|called| *called == index).count() as i32)
             .collect(),
     };
     let alternate_sum: i32 = allele_counts.iter().sum();
@@ -424,7 +428,7 @@ pub fn add_allele_counts(
             // floored at zero because an MLEAC can exceed the AN.
             let total = match record.attributes.get("AN") {
                 Some(text) => Record::allele_number(text)?,
-                None => record.called_chr_count_total(),
+                None => record.called().count() as i32,
             };
             (total - alternate_sum).max(0)
         } else {
@@ -456,6 +460,54 @@ pub struct CalledGenotype {
     pub posteriors: Option<Vec<i32>>,
     /// The genotype loses its AD, DP, PL and other FORMAT attributes before PP is added.
     pub stripped: bool,
+    /// The best genotype holds `<NON_REF>`: the PL written are zeros.
+    pub non_ref: bool,
+}
+
+impl Posteriors {
+    /// What `calculatePosteriorProbs` builds of `vc`: the genotypes that have posteriors called
+    /// from them, and but for a hom-ref block the `PG` and the counts of those calls.
+    pub fn write_into(&self, vc: &mut htsjdk_vcf::variant::VariantContext) {
+        let joined = |values: &[i32]| {
+            let texts: Vec<String> = values.iter().map(i32::to_string).collect();
+            htsjdk_vcf::variant::Value::Str(texts.join(","))
+        };
+        for called in &self.genotypes {
+            // A genotype with neither PP nor real PLs is copied through as it is.
+            let Some(values) = &called.posteriors else {
+                continue;
+            };
+            let Some(genotype) =
+                (vc.genotypes.iter_mut()).find(|genotype| genotype.sample_name == called.sample)
+            else {
+                continue;
+            };
+            genotype.alleles = (called.alleles.iter())
+                // `NO_CALL` is past every record's alleles.
+                .map(|index| match vc.alleles.get(*index) {
+                    Some(allele) => allele.clone(),
+                    None => htsjdk_vcf::allele::Allele::no_call(),
+                })
+                .collect();
+            genotype.gq = called.gq.or(genotype.gq);
+            if called.stripped {
+                genotype.ad = None;
+                genotype.dp = None;
+                genotype.pl = None;
+                genotype.extended.clear();
+            }
+            if called.non_ref {
+                genotype.pl = Some(vec![0; values.len()]);
+            }
+            genotype.extended.retain(|(key, _)| key != "PP");
+            genotype.extended.push(("PP".to_string(), joined(values)));
+        }
+        if let Some(prior) = &self.prior {
+            vc.attributes.retain(|(key, _)| key != "PG");
+            vc.attributes.push(("PG".to_string(), joined(prior)));
+            crate::population_priors::chromosome_counts(vc);
+        }
+    }
 }
 
 /// `calculatePosteriorProbs`, over one record and the resources that start where it does.
@@ -540,6 +592,20 @@ pub fn calculate_posterior_probs(
             && !use_discovered_ac_for_missing
             && num_ref_samples_from_missing_resources == 0);
 
+    let illegal_state = |message: String| Refused::Java("java.lang.IllegalStateException", message);
+    // `getMaxPloidy(DEFAULT_PLOIDY)`: the default where no genotype has an allele.
+    let ploidy = (record
+        .genotypes
+        .iter()
+        .map(|genotype| genotype.alleles.len())
+        .max())
+    .filter(|ploidy| *ploidy > 0)
+    .unwrap_or(DEFAULT_PLOIDY);
+    if ploidy != DEFAULT_PLOIDY {
+        return Err(illegal_state(
+            "Genotype posteriors not yet implemented for ploidy != 2".to_string(),
+        ));
+    }
     let prior = get_dirichlet_prior(&allele_counts, DEFAULT_PLOIDY, use_flat_priors);
     let mut called = Vec::new();
     for genotype in &record.genotypes {
@@ -551,13 +617,16 @@ pub fn calculate_posterior_probs(
                 gq: None,
                 posteriors: None,
                 stripped: false,
+                non_ref: false,
             }),
             Some(likelihoods) => {
-                assert_eq!(
-                    likelihoods.len(),
-                    prior.len(),
-                    "likelihoods not of correct size"
-                );
+                if likelihoods.len() != prior.len() {
+                    return Err(illegal_state(format!(
+                        "Likelihoods not of correct size: expected {}, observed {}",
+                        prior.len(),
+                        likelihoods.len()
+                    )));
+                }
                 let unnormalized: Vec<f64> = likelihoods
                     .iter()
                     .zip(&prior)
@@ -568,44 +637,51 @@ pub fn calculate_posterior_probs(
                 let posterior: Vec<f64> =
                     unnormalized.iter().map(|value| value - log10_sum).collect();
                 let best = max_element_index(&posterior);
-                let alleles = genotype_alleles(DEFAULT_PLOIDY, best);
                 let gq = gq_log10_from_likelihoods(best, &posterior);
                 // `makeGenotypeCall`'s "no data" case: a hom-ref or no-call at GQ 0 and DP 0 is
-                // stripped to its GT, and with no PL left CGP calls it straight from the posteriors,
-                // without the <NON_REF> or no-call rules below.
-                if genotype.gq == Some(0)
+                // stripped to its GT.
+                let stripped = genotype.gq == Some(0)
                     && genotype.depth == Some(0)
-                    && genotype.alleles.iter().all(|index| *index == 0)
+                    && matches!(genotype.alleles.first(), Some(&(0 | NO_CALL)))
+                    && genotype
+                        .alleles
+                        .iter()
+                        .all(|index| *index == genotype.alleles[0]);
+                let mut alleles = genotype_alleles(DEFAULT_PLOIDY, best);
+                let non_ref = !stripped
+                    && alleles
+                        .iter()
+                        .any(|index| record.alleles[*index].is_non_ref());
+                // With no PL left the genotype is called straight from the posteriors, at its own
+                // ploidy and without the <NON_REF> or no-call rules below.
+                let direct = stripped || (genotype.likelihoods.is_none() && !non_ref);
+                if direct {
+                    alleles = genotype_alleles(genotype.alleles.len(), best);
+                    if let Some(past) = alleles.iter().find(|i| **i >= record.alleles.len()) {
+                        return Err(Refused::Java(
+                            "java.lang.IndexOutOfBoundsException",
+                            format!(
+                                "Index {past} out of bounds for length {}",
+                                record.alleles.len()
+                            ),
+                        ));
+                    }
+                } else if non_ref {
+                    // A recalled genotype whose alleles include <NON_REF> is written as hom-ref.
+                    alleles = vec![0; DEFAULT_PLOIDY];
+                } else if best == 0 && gq > crate::reference_confidence_merger::SUM_GL_THRESH_NOCALL
                 {
-                    called.push(CalledGenotype {
-                        sample: genotype.sample.clone(),
-                        alleles,
-                        gq: Some(gq_to_phred(gq)),
-                        posteriors: Some(gls_to_pls(&posterior)),
-                        stripped: true,
-                    });
-                    continue;
+                    // A hom-ref call less sure than SUM_GL_THRESH_NOCALL (-0.1) is no-called, so a
+                    // PL of 0,0,34 comes out as `./.`.
+                    alleles = vec![NO_CALL; DEFAULT_PLOIDY];
                 }
                 called.push(CalledGenotype {
                     sample: genotype.sample.clone(),
-                    // `makeGenotypeCall`: a recalled genotype whose alleles include <NON_REF> is
-                    // written as hom-ref, and a hom-ref call less sure than SUM_GL_THRESH_NOCALL
-                    // (-0.1) is no-called, so a PL of 0,0,34 comes out as `./.`.
-                    alleles: if alleles
-                        .iter()
-                        .any(|index| record.alleles[*index].is_non_ref())
-                    {
-                        vec![0; DEFAULT_PLOIDY]
-                    } else if best == 0
-                        && gq > crate::reference_confidence_merger::SUM_GL_THRESH_NOCALL
-                    {
-                        vec![NO_CALL; DEFAULT_PLOIDY]
-                    } else {
-                        alleles
-                    },
-                    gq: Some(gq_to_phred(gq)),
+                    alleles,
+                    gq: (direct || record.alleles.len() > 1).then(|| gq_to_phred(gq)),
                     posteriors: Some(gls_to_pls(&posterior)),
-                    stripped: false,
+                    stripped,
+                    non_ref,
                 });
             }
         }
@@ -635,30 +711,12 @@ fn max_element_index(values: &[f64]) -> usize {
     best
 }
 
-/// A recalled genotype's alleles out of the record's own, a no-call being `./.` of the diploid.
-pub fn called_alleles(
-    called: &CalledGenotype,
-    alleles: &[htsjdk_vcf::allele::Allele],
-) -> Vec<htsjdk_vcf::allele::Allele> {
-    if called.alleles.is_empty() {
-        return vec![htsjdk_vcf::allele::Allele::no_call(); DEFAULT_PLOIDY];
-    }
-    called
-        .alleles
-        .iter()
-        // `NO_CALL` is past every record's alleles.
-        .map(|index| {
-            alleles
-                .get(*index)
-                .cloned()
-                .unwrap_or_else(htsjdk_vcf::allele::Allele::no_call)
-        })
-        .collect()
-}
-
-/// `GenotypesCache.get(ploidy, index).asAlleleList`, for the diploid order AA AB BB AC BC CC.
+/// `GenotypesCache.get(ploidy, index).asAlleleList`, whose diploid order is AA AB BB AC BC CC.
 pub fn genotype_alleles(ploidy: usize, index: usize) -> Vec<usize> {
-    assert_eq!(ploidy, 2, "only the diploid order is ported");
+    if ploidy < 2 {
+        return vec![index; ploidy];
+    }
+    assert_eq!(ploidy, 2, "a record of another ploidy is refused");
     let mut position = 0;
     for allele2 in 0.. {
         for allele1 in 0..=allele2 {
@@ -706,7 +764,7 @@ pub fn apply(
 }
 
 /// One record as the posteriors read it: the alleles, the counts in INFO, and the genotypes.
-pub fn record_from_vc(vc: &htsjdk_vcf::variant::VariantContext) -> Record {
+pub fn record_from_vc(vc: &htsjdk_vcf::variant::VariantContext) -> Result<Record, Refused> {
     record_with(vc, &vc.genotypes)
 }
 
@@ -714,7 +772,23 @@ pub fn record_from_vc(vc: &htsjdk_vcf::variant::VariantContext) -> Record {
 pub fn record_with(
     vc: &htsjdk_vcf::variant::VariantContext,
     genotypes: &[htsjdk_vcf::variant::Genotype],
-) -> Record {
+) -> Result<Record, Refused> {
+    // `parsePosteriorsIntoProbSpace`: a PP that starts with a dot is none.
+    let posteriors = |genotype: &htsjdk_vcf::variant::Genotype| -> Result<_, Refused> {
+        let Some(text) = genotype.get("PP").and_then(|value| value.format()) else {
+            return Ok(None);
+        };
+        if text.starts_with('.') {
+            return Ok(None);
+        }
+        text.split(',')
+            .map(|number| {
+                htsjdk_vcf::genotype_likelihoods::parse_java_double(number)
+                    .ok_or_else(|| number_format(number))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
+    };
     let mut attributes = std::collections::BTreeMap::new();
     for key in ["AC", "AN", "MLEAC"] {
         if let Some((_, value)) = vc.attributes.iter().find(|(name, _)| name == key) {
@@ -728,7 +802,7 @@ pub fn record_with(
             }
         }
     }
-    Record {
+    Ok(Record {
         id: vc.id.clone(),
         start: vc.start as i32,
         alleles: vc
@@ -742,29 +816,24 @@ pub fn record_with(
         attributes,
         genotypes: genotypes
             .iter()
-            .map(|genotype| Genotype {
-                sample: genotype.sample_name.clone(),
-                alleles: genotype
-                    .alleles
-                    .iter()
-                    .filter_map(|allele| {
-                        vc.alleles.iter().position(|candidate| candidate == allele)
-                    })
-                    .collect(),
-                depth: genotype.dp,
-                gq: genotype.gq,
-                likelihoods: genotype.pl.clone(),
-                posteriors: genotype
-                    .extended
-                    .iter()
-                    .find(|(key, _)| key == "PP")
-                    .and_then(|(_, value)| value.format())
-                    .map(|text| {
-                        text.split(',')
-                            .filter_map(|piece| piece.trim().parse().ok())
-                            .collect()
-                    }),
+            .map(|genotype| -> Result<_, Refused> {
+                Ok(Genotype {
+                    sample: genotype.sample_name.clone(),
+                    alleles: genotype
+                        .alleles
+                        .iter()
+                        .map(|allele| {
+                            (vc.alleles.iter().position(|candidate| candidate == allele))
+                                .unwrap_or(NO_CALL)
+                        })
+                        .collect(),
+                    filtered: genotype.is_filtered(),
+                    depth: genotype.dp,
+                    gq: genotype.gq,
+                    likelihoods: genotype.pl.clone(),
+                    posteriors: posteriors(genotype)?,
+                })
             })
-            .collect(),
-    }
+            .collect::<Result<_, _>>()?,
+    })
 }

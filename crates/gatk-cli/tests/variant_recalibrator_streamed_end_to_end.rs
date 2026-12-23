@@ -178,8 +178,10 @@ fn a_streamed_run_reads_its_resources_at_the_driving_sites() {
         .map(|(_, line)| format!("{line}\n"))
         .collect();
     std::fs::write(dir.join("aggregate.vcf"), aggregate).expect("the aggregate");
-    // `-L` queries the driving input, which needs an index for that.
-    assert_success(&gatk(&["IndexFeatureFile", "-I", &path(&dir, "calls.vcf")]));
+    // The resources are queried where each call is, and the driving input under `-L`.
+    for name in ["calls.vcf", "hapmap.vcf", "dbsnp.vcf", "aggregate.vcf"] {
+        assert_success(&gatk(&["IndexFeatureFile", "-I", &path(&dir, name)]));
+    }
 
     let streamed = recalibrate(&dir, "streamed", &[]);
     let whole = recalibrate(&dir, "whole", &["-L", "chr1"]);

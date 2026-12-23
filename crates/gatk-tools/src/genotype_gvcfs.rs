@@ -41,16 +41,18 @@ use crate::genotyping_engine::{
     NUMBER_OF_DISCOVERED_ALLELES_KEY,
 };
 use crate::reference_confidence_merger::{MergeNotes, Merger};
-use crate::variant_annotator_engine::PedigreeArguments;
+use crate::variant_annotator_engine::{to_values, PedigreeArguments};
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_annotation::info_annotation::{AnnotationValue, InfoFieldAnnotation};
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::allele_list::{AlleleList, SampleList};
 use gatk_engine::java_random::JavaRandom;
+use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::{self, AttributeError};
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, VcfHeader};
-use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
+use htsjdk_vcf::variant::{Genotype, Value, VariantContext, NO_LOG10_PERROR};
 
 /// `GATKVCFConstants.REFERENCE_GENOTYPE_QUALITY`.
 pub const REFERENCE_GENOTYPE_QUALITY: &str = "RGQ";
@@ -130,18 +132,58 @@ fn attribute_string(vc: &VariantContext, key: &str) -> Option<String> {
 }
 
 /// `getAttributeAsInt(key, default)`.
-pub(crate) fn attribute_int(vc: &VariantContext, key: &str, default: i64) -> i64 {
-    match attribute(vc, key) {
-        Some(Value::Int(value)) => *value,
-        Some(Value::Double(value)) => *value as i64,
-        Some(Value::Str(text)) => text.trim().parse().unwrap_or(default),
-        Some(Value::List(values)) if values.len() == 1 => match &values[0] {
-            Value::Int(value) => *value,
-            Value::Str(text) => text.trim().parse().unwrap_or(default),
-            _ => default,
-        },
-        _ => default,
-    }
+pub(crate) fn attribute_int(
+    vc: &VariantContext,
+    key: &str,
+    default: i32,
+) -> Result<i32, EngineError> {
+    Ok(attributes::as_int(attribute(vc, key), default)?)
+}
+
+/// The record's `AS_QUAL` and `AS_QUALapprox`, as `AS_QualByDepth.parseQualList(vc)` reads them.
+pub(crate) fn allele_specific_quals(vc: &VariantContext) -> (Option<Vec<String>>, Option<String>) {
+    use gatk_annotation::allele_specific_site_statistics as site;
+    let quals = attribute(vc, site::AS_QUAL_KEY).map(|value| match value {
+        Value::List(values) => values
+            .iter()
+            .map(crate::reference_confidence_merger::value_to_string)
+            .collect(),
+        other => vec![crate::reference_confidence_merger::value_to_string(other)],
+    });
+    (quals, attribute_string(vc, site::AS_RAW_QUAL_APPROX_KEY))
+}
+
+/// `QualByDepth.annotate`, which reads `QUALapprox` for a record without a QUAL, once it has a
+/// depth.
+pub(crate) fn qual_by_depth(
+    vc: &VariantContext,
+    likelihoods: Option<&AlleleLikelihoods<BamRecord>>,
+    random: &mut JavaRandom,
+) -> Result<Option<String>, EngineError> {
+    use gatk_annotation::site_statistics as site;
+    let approx = match attribute(vc, "QUALapprox") {
+        Some(value)
+            if vc.log10_p_error == NO_LOG10_PERROR
+                && site::qual_by_depth_depth(vc, likelihoods) != 0 =>
+        {
+            Some(
+                attributes::as_int(Some(value), 0).map_err(|error| match error {
+                    AttributeError::NumberFormat(_) => EngineError::Runtime {
+                        class: "org.broadinstitute.hellbender.exceptions.GATKException".to_string(),
+                        message: format!(
+                            "Error at: {}:{} when parsing QUALapprox: {}",
+                            vc.contig,
+                            vc.start,
+                            error.message()
+                        ),
+                    },
+                    other => other.into(),
+                })?,
+            )
+        }
+        present => present.map(|_| 0),
+    };
+    Ok(site::qual_by_depth(vc, likelihoods, approx, random))
 }
 
 impl AnnotationEngine {
@@ -263,14 +305,6 @@ fn limitation(what: String) -> EngineError {
     EngineError::Limitation(what)
 }
 
-/// A failure of an allele-specific annotation, as the reference class it stands for.
-fn annotation_failure(class: &str, detail: impl std::fmt::Debug) -> EngineError {
-    EngineError::Runtime {
-        class: class.to_string(),
-        message: format!("{detail:?}"),
-    }
-}
-
 /// `AS_QualByDepth.finalizeRawData(vc, originalVC)`, which `annotate` also runs with the same
 /// record twice: `AS_QD` from the genotyper's `AS_QUAL` (or the GVCF's `AS_QUALapprox`) over the
 /// original record's `AS_VarDP`, or the called genotypes' depths when it has none.
@@ -280,14 +314,7 @@ pub(crate) fn finalize_as_qual_by_depth(
     random: &mut JavaRandom,
 ) -> Result<Vec<(String, Value)>, EngineError> {
     use gatk_annotation::allele_specific_site_statistics as site;
-    let as_qual: Option<Vec<String>> = attribute(vc, site::AS_QUAL_KEY).map(|value| match value {
-        Value::List(values) => values
-            .iter()
-            .map(crate::reference_confidence_merger::value_to_string)
-            .collect(),
-        other => vec![crate::reference_confidence_merger::value_to_string(other)],
-    });
-    let approx = attribute_string(vc, site::AS_RAW_QUAL_APPROX_KEY);
+    let (as_qual, approx) = allele_specific_quals(vc);
     let depth = attribute_string(original, site::AS_VARIANT_DEPTH_KEY);
     let values = site::as_qual_by_depth(
         vc,
@@ -295,8 +322,7 @@ pub(crate) fn finalize_as_qual_by_depth(
         approx.as_deref(),
         depth.as_deref(),
         random,
-    )
-    .map_err(|error| annotation_failure("java.lang.IllegalStateException", error))?;
+    )?;
     let Some(values) = values else {
         return Ok(Vec::new());
     };
@@ -305,8 +331,7 @@ pub(crate) fn finalize_as_qual_by_depth(
         Value::Str(site::encode_value_list(&values, 2)),
     )];
     if let Some(approx) = &approx {
-        let quals = site::parse_qual_list(vc.alleles.len(), as_qual.as_deref(), Some(approx))
-            .map_err(|error| annotation_failure("java.lang.IllegalStateException", error))?;
+        let quals = site::parse_qual_list(vc.alleles.len(), as_qual.as_deref(), Some(approx))?;
         let joined: Vec<String> = quals.iter().map(|q| q.to_string()).collect();
         out.push((
             site::AS_RAW_QUAL_APPROX_KEY.to_string(),
@@ -337,15 +362,16 @@ pub(crate) fn finalize_raw_data(
     let rank_sum = |annotation: AsRankSum| -> Result<Vec<(String, Value)>, EngineError> {
         let raw = attribute_string(vc, annotation.raw_key());
         let alternates: Vec<Allele> = vc.alleles[1..].to_vec();
-        rank_sum::finalize_raw_data(annotation, &alternates, &original.alleles, raw.as_deref())
-            .map(pair)
-            .map_err(|error| annotation_failure("java.lang.IllegalStateException", error))
+        let raw = raw.as_deref();
+        let found = rank_sum::finalize_raw_data(annotation, &alternates, &original.alleles, raw)?;
+        Ok(pair(found))
     };
     let strand = |annotation: AsStrandBias| -> Result<Vec<(String, Value)>, EngineError> {
         let raw = attribute_string(vc, annotation.raw_key());
-        strand_bias::finalize_raw_data(annotation, &vc.alleles, &original.alleles, raw.as_deref())
-            .map(pair)
-            .map_err(|error| annotation_failure("java.lang.IllegalStateException", error))
+        let raw = raw.as_deref();
+        let found =
+            strand_bias::finalize_raw_data(annotation, &vc.alleles, &original.alleles, raw)?;
+        Ok(pair(found))
     };
     match entry.name {
         "AS_BaseQualityRankSumTest" => return rank_sum(AsRankSum::BaseQuality),
@@ -358,13 +384,12 @@ pub(crate) fn finalize_raw_data(
             let Some(raw) = attribute_string(vc, site::AS_RAW_RMS_MAPPING_QUALITY_KEY) else {
                 return Ok(Vec::new());
             };
-            let per_allele = site::as_rms_parse_raw(&original.alleles, &raw)
-                .map_err(|error| annotation_failure("java.lang.NumberFormatException", error))?;
+            let per_allele = site::as_rms_parse_raw(&original.alleles, &raw)?;
             let Some(finalized) = site::as_rms_finalized_string(vc, &per_allele) else {
-                return Err(annotation_failure(
-                    "java.lang.NullPointerException",
-                    "AS_RMSMappingQuality over a record with no genotypes",
-                ));
+                return Err(EngineError::Runtime {
+                    class: "java.lang.NullPointerException".to_string(),
+                    message: "AS_RMSMappingQuality over a record with no genotypes".to_string(),
+                });
             };
             return Ok(vec![
                 (
@@ -383,13 +408,7 @@ pub(crate) fn finalize_raw_data(
         "RMSMappingQuality" => {
             if let Some(raw) = attribute_string(vc, "RAW_MQandDP") {
                 let finalized =
-                    gatk_annotation::mapping_quality::RmsMappingQuality::finalize_raw_data(&raw)
-                        .map_err(|error| EngineError::Runtime {
-                            class:
-                                "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
-                                    .to_string(),
-                            message: format!("{error:?}"),
-                        })?;
+                    gatk_annotation::mapping_quality::RmsMappingQuality::finalize_raw_data(&raw)?;
                 Ok(vec![("MQ".to_string(), Value::Str(finalized))])
             } else if let Some(deprecated) = attribute_string(vc, "RAW_MQ") {
                 finalize_deprecated_raw_mq(vc, &deprecated, allow_old_rms)
@@ -423,10 +442,9 @@ fn finalize_deprecated_raw_mq(
     deprecated: &str,
     allow_old_rms: bool,
 ) -> Result<Vec<(String, Value)>, EngineError> {
-    const BAD_INPUT: &str = "org.broadinstitute.hellbender.exceptions.UserException$BadInput";
     if !allow_old_rms {
         return Err(EngineError::Runtime {
-            class: BAD_INPUT.to_string(),
+            class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput".to_string(),
             message: "Bad input: Presence of '-RAW_MQ' annotation is detected. This GATK version \
                 expects key RAW_MQandDP with a tuple of sum of squared MQ values and total reads \
                 over variant genotypes as the value. This could indicate that the provided input \
@@ -437,56 +455,39 @@ fn finalize_deprecated_raw_mq(
                 .to_string(),
         });
     }
-    // `Double.parseDouble`, whose failure escapes as itself.
-    let square_sum: f64 = deprecated
-        .trim()
-        .parse()
-        .map_err(|_| EngineError::Runtime {
-            class: "java.lang.NumberFormatException".to_string(),
-            message: format!("For input string: \"{deprecated}\""),
-        })?;
-    let rounded = gatk_engine::dragstr::java_math_round(square_sum);
+    // The depth comes before `Double.parseDouble`, whose failure escapes as itself.
     let depth = match attribute_string(vc, "MQ_DP") {
         Some(depth) => depth,
-        None => num_of_reads_without_likelihoods(vc).to_string(),
+        None => num_of_reads_without_likelihoods(vc)?.to_string(),
     };
+    let square_sum = gatk_engine::variant_getters::java_double(deprecated)?;
+    let rounded = gatk_engine::dragstr::java_math_round(square_sum);
     let finalized = gatk_annotation::mapping_quality::RmsMappingQuality::finalize_raw_data(
         &format!("{rounded},{depth}"),
-    )
-    .map_err(|error| EngineError::Runtime {
-        class: BAD_INPUT.to_string(),
-        message: format!("{error:?}"),
-    })?;
+    )?;
     Ok(vec![("MQ".to_string(), Value::Str(finalized))])
 }
 
 /// `RMSMappingQuality.getNumOfReads(vc, null)` on a record without `RAW_MQandDP`: `DP` less each
 /// hom-ref genotype's `MIN_DP`, or its `DP`; no `DP` is no reads, and no reads is -1, for a NaN.
-fn num_of_reads_without_likelihoods(vc: &VariantContext) -> i64 {
+fn num_of_reads_without_likelihoods(vc: &VariantContext) -> Result<i64, EngineError> {
+    // `Long.parseLong`.
+    let long = |text: &str| {
+        text.parse::<i64>()
+            .map_err(|_| AttributeError::NumberFormat(format!("For input string: \"{text}\"")))
+    };
     let mut reads = 0;
-    if attribute(vc, "DP").is_some() {
-        reads = attribute_int(vc, "DP", -1);
+    if let Some(depth) = attribute_string(vc, "DP") {
+        // `VariantContextGetters.getAttributeAsLong(vc, DP, -1)`.
+        reads = if depth == "." { -1 } else { long(&depth)? };
         for genotype in vc.genotypes.iter().filter(|g| g.is_hom_ref()) {
-            match genotype
-                .extended
-                .iter()
-                .find(|(key, _)| key == MIN_DP_FORMAT_KEY)
-            {
-                Some((_, value)) => {
-                    reads -= crate::reference_confidence_merger::value_to_string(value)
-                        .trim()
-                        .parse::<i64>()
-                        .unwrap_or(0)
-                }
-                None => reads -= genotype.dp.map(i64::from).unwrap_or(0),
-            }
+            reads -= match genotype.get(MIN_DP_FORMAT_KEY) {
+                Some(value) => long(&crate::reference_confidence_merger::value_to_string(value))?,
+                None => genotype.dp.map(i64::from).unwrap_or(0),
+            };
         }
     }
-    if reads <= 0 {
-        -1
-    } else {
-        reads
-    }
+    Ok(if reads <= 0 { -1 } else { reads })
 }
 
 /// `AlleleFraction.annotate` with no reads.
@@ -518,26 +519,21 @@ impl AnnotationEngine {
             class: class.to_string(),
             message: message.to_string(),
         };
-        let from_trait = |annotation: &dyn InfoFieldAnnotation| -> Vec<(String, Value)> {
-            annotation
-                .annotate(None, vc, None)
-                .into_iter()
-                .map(|(key, value)| (key, value_of(value)))
-                .collect()
-        };
+        let from_trait =
+            |annotation: &dyn InfoFieldAnnotation| to_values(annotation.annotate(None, vc, None));
         Ok(match entry.name {
             "ChromosomeCounts" => from_trait(&a::chromosome_counts::ChromosomeCounts),
             "Coverage" => from_trait(&a::coverage::Coverage),
-            "FisherStrand" => from_trait(&a::strand_bias::FisherStrand),
-            "StrandOddsRatio" => from_trait(&a::strand_bias::StrandOddsRatio),
+            "FisherStrand" => to_values(a::strand_bias::FisherStrand.annotate(vc, None)?),
+            "StrandOddsRatio" => to_values(a::strand_bias::StrandOddsRatio.annotate(vc, None)?),
             "RMSMappingQuality" => from_trait(&a::mapping_quality::RmsMappingQuality),
             "BaseQualityRankSumTest" => from_trait(&a::rank_sum::BaseQualityRankSumTest),
             "MappingQualityRankSumTest" => from_trait(&a::rank_sum::MappingQualityRankSumTest),
             "ReadPosRankSumTest" => from_trait(&a::rank_sum::ReadPosRankSumTest),
-            "ExcessHet" => a::heterozygosity::excess_het(&self.pedigree.founders(vc))
+            "ExcessHet" => a::heterozygosity::excess_het(&self.pedigree.founders(vc))?
                 .map(|value| vec![("ExcessHet".to_string(), Value::Str(value))])
                 .unwrap_or_default(),
-            "InbreedingCoeff" => a::heterozygosity::inbreeding_coeff(&self.pedigree.founders(vc))
+            "InbreedingCoeff" => a::heterozygosity::inbreeding_coeff(&self.pedigree.founders(vc))?
                 .map(|value| vec![("InbreedingCoeff".to_string(), Value::Str(value))])
                 .unwrap_or_default(),
             "AS_QualByDepth" => finalize_as_qual_by_depth(vc, vc, random)?
@@ -545,26 +541,20 @@ impl AnnotationEngine {
                 .filter(|(key, _)| key == "AS_QD")
                 .collect(),
             "AS_InbreedingCoeff" => {
-                a::allele_specific_site_statistics::as_inbreeding_coefficient(vc)
+                a::allele_specific_site_statistics::as_inbreeding_coefficient(vc)?
                     .map(|value| vec![("AS_InbreedingCoeff".to_string(), Value::Str(value))])
                     .unwrap_or_default()
             }
-            "AS_FisherStrand" => a::allele_specific_strand_bias::annotate_direct(
+            "AS_FisherStrand" => to_values(a::allele_specific_strand_bias::annotate_direct(
                 a::allele_specific_strand_bias::AsStrandBias::Fisher,
                 vc,
                 None,
-            )
-            .into_iter()
-            .map(|(key, value)| (key, value_of(value)))
-            .collect(),
-            "AS_StrandOddsRatio" => a::allele_specific_strand_bias::annotate_direct(
+            )),
+            "AS_StrandOddsRatio" => to_values(a::allele_specific_strand_bias::annotate_direct(
                 a::allele_specific_strand_bias::AsStrandBias::OddsRatio,
                 vc,
                 None,
-            )
-            .into_iter()
-            .map(|(key, value)| (key, value_of(value)))
-            .collect(),
+            )),
             // With no reads, these write nothing: `RankSumTest.annotate` has no element to rank, and
             // `RawGtCount.annotate` is null with or without them.
             "AS_StrandBiasMutectAnnotation"
@@ -583,11 +573,8 @@ impl AnnotationEngine {
             | "AS_ReadPosRankSumTest"
             | "AS_RMSMappingQuality" => Vec::new(),
             "QualByDepth" => {
-                let raw =
-                    attribute(vc, "QUALapprox").map(|_| attribute_int(vc, "QUALapprox", 0) as i32);
-                a::site_statistics::qual_by_depth(vc, None, raw, random)
-                    .map(|value| vec![("QD".to_string(), Value::Str(value))])
-                    .unwrap_or_default()
+                let value = qual_by_depth(vc, None, random)?;
+                (value.map(|value| vec![("QD".to_string(), Value::Str(value))])).unwrap_or_default()
             }
             // The two that read the likelihoods without looking whether there are any.
             "OriginalAlignment" => {
@@ -785,7 +772,7 @@ fn assign_no_calls_annotation_excluded(genotypes: &[Genotype]) -> Vec<Genotype> 
 fn int_of(value: &Value) -> Result<i32, EngineError> {
     match value {
         Value::Int(value) => Ok(*value as i32),
-        Value::Str(text) => text.trim().parse().map_err(|_| EngineError::Runtime {
+        Value::Str(text) => text.parse().map_err(|_| EngineError::Runtime {
             class: "java.lang.NumberFormatException".to_string(),
             message: format!("For input string: \"{text}\""),
         }),
@@ -926,7 +913,7 @@ impl Engine<'_> {
         include_non_variants: bool,
         somatic: Somatic,
     ) -> Result<Option<VariantContext>, EngineError> {
-        if original.is_variant() && attribute_int(&original, "DP", 0) > 0 {
+        if original.is_variant() && attribute_int(&original, "DP", 0)? > 0 {
             self.call_somatic_genotypes(original, somatic)
         } else if include_non_variants {
             Ok(Some(original))
@@ -949,13 +936,11 @@ impl Engine<'_> {
         };
         let npe = || runtime("java.lang.NullPointerException", String::new());
         let doubles = |genotype: &Genotype, key: &str| {
-            let value = genotype
-                .extended
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v);
-            gatk_engine::variant_getters::attribute_value_to_double_array(value, key, 0.0)
-                .map_err(|error| runtime("java.lang.NumberFormatException", format!("{error:?}")))
+            gatk_engine::variant_getters::attribute_value_to_double_array(
+                genotype.get(key),
+                key,
+                0.0,
+            )
         };
         let alternates = vc.alleles.len() - 1;
         let mut sums = vec![0.0f64; vc.alleles.len()];
@@ -1136,7 +1121,7 @@ impl Engine<'_> {
         include_non_variants: bool,
         random: &mut JavaRandom,
     ) -> Result<Option<VariantContext>, EngineError> {
-        let result = if original.is_variant() && attribute_int(&original, "DP", 0) > 0 {
+        let result = if original.is_variant() && attribute_int(&original, "DP", 0)? > 0 {
             let engine = if include_non_variants {
                 &mut self.forced
             } else {
@@ -1179,7 +1164,7 @@ impl Engine<'_> {
             original
         };
 
-        if is_polymorphic_in_samples(&result) && attribute_int(&result, "DP", 0) > 0 {
+        if is_polymorphic_in_samples(&result) && attribute_int(&result, "DP", 0)? > 0 {
             let genotypes =
                 GenotypesContext::new(assign_no_calls_annotation_excluded(&result.genotypes));
             let mut prepared = result;

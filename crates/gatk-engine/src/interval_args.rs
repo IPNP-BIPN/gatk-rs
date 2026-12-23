@@ -101,12 +101,15 @@ pub enum IntervalArgumentError {
     /// The removed `-L "a;b"` syntax, which is refused rather than split.
     LegacySemicolonSyntax(String),
     /// `UserException.MalformedFile`, the wrapper `featureFileToIntervals` puts around an
-    /// `IllegalArgumentException` a codec threw. Only that one exception type is caught, which is
-    /// why a codec's other refusals do not become this.
+    /// `IllegalArgumentException` a codec threw, whole message. Only that one exception type is
+    /// caught, which is why a codec's other refusals do not become this.
     FeatureFileMalformed(String),
-    /// A `TribbleException` from a codec, which `featureFileToIntervals` does **not** catch: it
-    /// leaves the engine as itself, without a path or a hint attached.
-    FeatureCodecRefused(String),
+    /// What a codec or its reader throws otherwise, which `featureFileToIntervals` does **not**
+    /// catch: it leaves the engine as itself.
+    FeatureCodecRefused {
+        class: &'static str,
+        message: String,
+    },
     /// `GATKException`: the engine could not build a Feature reader for the file at all, which is
     /// what a header the codec refuses produces. It is neither a `UserException` nor the codec's
     /// own exception, so a malformed VCF **header** and a malformed VCF **record** in the same

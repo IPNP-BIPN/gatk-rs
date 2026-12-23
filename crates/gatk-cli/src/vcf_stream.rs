@@ -5,6 +5,7 @@
 //! (the `Eager` branch of `read_vcf_with`) as an iterator: the same counter, the same `#` lines
 //! skipped without a count, and the same lazy genotype context over the line's own text.
 
+use gatk_engine::feature_reader::{decode_line_with, line_span, ordinary};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::variant_source::intervals_for_traversal;
 use htsjdk_vcf::genotype_parse::{
@@ -13,7 +14,7 @@ use htsjdk_vcf::genotype_parse::{
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header_parse::VcfVersion;
 use htsjdk_vcf::reader::VcfFile;
-use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes, RecordError};
+use htsjdk_vcf::record_parse::{InfoTypes, RecordError};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::VcfHeader;
 use std::collections::{HashMap, VecDeque};
@@ -199,16 +200,8 @@ impl<'a> LineDecoder<'a> {
             &self.info_types,
             *line_number,
             self.version,
-        );
-        let decoded = match decoded {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                return match without_empty_alts(line) {
-                    Some(line) => self.decode(&line, line_number, sites, deferred),
-                    None => Err(Failure::Record(error)),
-                }
-            }
-        };
+        )
+        .map_err(Failure::Record)?;
         let Some(decoded) = decoded else {
             return Ok(None);
         };
@@ -276,6 +269,7 @@ pub struct Records<'a> {
     /// A line outside the traversal's intervals is refused when it does not decode, whatever its
     /// place in the file.
     queried: bool,
+    walked: bool,
 }
 
 impl<'a> Records<'a> {
@@ -292,6 +286,7 @@ impl<'a> Records<'a> {
             deferred: None,
             traversal: None,
             queried: false,
+            walked: false,
         }
     }
 
@@ -335,6 +330,13 @@ impl<'a> Records<'a> {
     /// records (the line numbers of later refusals do not move) and never decoded.
     pub fn skipping(mut self, skip: impl FnMut(&str) -> bool + Send + 'a) -> Self {
         self.skip = Some(Box::new(skip));
+        self
+    }
+
+    /// The same records as a walker by variant takes them, which makes a `SimpleInterval` of each:
+    /// one that is none ends them as a [`Failure::Read`], for the whole run to say what that does.
+    pub fn walked(mut self) -> Self {
+        self.walked = true;
         self
     }
 
@@ -419,6 +421,12 @@ impl Records<'_> {
                         return Some(Ok(Taken::Line(taken)));
                     }
                 }
+                if let (true, Ok(record)) = (self.walked, &decoded) {
+                    if record.start < 1 || record.stop < record.start {
+                        let error = std::io::Error::other("a record without an interval");
+                        return Some(Err(Failure::Read(error)));
+                    }
+                }
                 return Some(decoded.map(Taken::Record));
             }
         }
@@ -498,54 +506,6 @@ impl Records<'_> {
         let (line, sites) = (&self.line, self.sites);
         (self.decoder).decode(line, &mut self.line_number, sites, self.deferred.as_mut())
     }
-}
-
-/// A record line's contig, start and, when no `END` can move it, stop.
-pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
-    let mut fields = line.split('\t');
-    let contig = fields.next()?;
-    let start: i64 = fields.next()?.parse().ok()?;
-    let reference = fields.nth(1)?;
-    let info = fields.nth(3)?;
-    let has_end = info.split(';').any(|field| field.starts_with("END"));
-    let stop = (!has_end).then(|| start + reference.len() as i64 - 1);
-    Some((contig, start, stop))
-}
-
-/// A record line less the empty alleles that end its ALT, which htsjdk's `String.split` drops.
-/// shortcut: not in a file read whole by `read_vcf`, which refuses them: htsjdk-rs's to fix.
-fn without_empty_alts(line: &str) -> Option<String> {
-    let mut fields: Vec<&str> = line.split('\t').collect();
-    let alts = fields.get(4)?.strip_suffix(',')?.trim_end_matches(',');
-    fields[4] = if alts.is_empty() { "." } else { alts };
-    Some(fields.join("\t"))
-}
-
-/// Whether a record line without an `END` is one the codec decodes, whatever its genotypes: the
-/// shapes nearly every line has. `false` only means that decoding it will tell.
-fn ordinary(line: &str, genotypes: bool) -> bool {
-    let bases = |allele: &str| {
-        let plain =
-            |base: u8| matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N');
-        !allele.is_empty() && allele.bytes().all(plain)
-    };
-    let mut fields = line.split('\t');
-    let mut next = || fields.next().unwrap_or("");
-    let (contig, start, id, reference) = (next(), next(), next(), next());
-    let (alternates, quality, filter, info) = (next(), next(), next(), next());
-    !contig.is_empty()
-        && start.parse::<i64>().is_ok()
-        && !id.is_empty()
-        && bases(reference)
-        && alternates.split(',').enumerate().all(|(index, allele)| {
-            let mut before = alternates.split(',').take(index).chain([reference]);
-            bases(allele) && !before.any(|other| other.eq_ignore_ascii_case(allele))
-        })
-        && (quality == "." || quality.parse::<f64>().is_ok())
-        && !matches!(filter, "" | "0")
-        && !info.is_empty()
-        && !info.contains(' ')
-        && fields.next().is_some() == genotypes
 }
 
 /// A file's record lines in pieces of some `size` bytes. One a traversal is over is the last.
@@ -836,7 +796,7 @@ mod tests {
                     #a comment\n\
                     1\t20\t.\tG\tT\t.\t.\t.\tGT\t0/0\t./.\r\n\
                     1\tx\t.\tG\tT\t.\t.\t.\tGT\t0/0\t./.";
-        let whole = htsjdk_vcf::reader::read_vcf(text).unwrap_err();
+        let whole = gatk_engine::feature_reader::read_vcf(text).unwrap_err();
         let expected = match &whole.error {
             htsjdk_vcf::reader::ReadError::Record(error) => error.message().to_string(),
             other => panic!("{other:?}"),
@@ -855,14 +815,14 @@ mod tests {
         };
 
         let end = header_end(text).unwrap();
-        let file = htsjdk_vcf::reader::read_vcf(&text[..end]).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(&text[..end]).unwrap();
         let lines = text[..end].lines().count();
         check(Records::new(Body::Text(text[end..].lines()), &file, lines).collect());
 
         let mut reader = LineReader::new(Box::new(text.as_bytes()), true);
         let (header, count) = reader.read_header().unwrap();
         assert_eq!(count, lines);
-        let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(&header).unwrap();
         check(Records::new(Body::Stream(reader), &file, count).collect());
     }
 
@@ -871,7 +831,7 @@ mod tests {
     #[test]
     fn a_line_met_is_refused_as_the_codec_refuses_it() {
         let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(header).unwrap();
         let taken = |rest: &str| {
             let line = format!("1\t60\t{rest}");
             let mut records = Records::new(Body::Text("".lines()), &file, 2);
@@ -879,8 +839,8 @@ mod tests {
                 return false;
             };
             let (met, record) = (met.unwrap(), records.record(&line).unwrap());
-            let line = without_empty_alts(&line).unwrap_or(line);
-            let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{line}\n")).unwrap();
+            let whole =
+                gatk_engine::feature_reader::read_vcf(&format!("{header}{line}\n")).unwrap();
             assert_eq!((met.start, met.stop), (record.start, record.stop), "{rest}");
             assert_eq!([record], whole.records[..], "{rest}");
             true
@@ -889,6 +849,9 @@ mod tests {
             ".\tA\tC\t.\t.\t.",
             "rs1\tac\tT,<DEL>,*\t50.1\tq10;q20\tDP=1;AF=0.1,0.2",
             ".\tN\t.\t-1\tPASS\tEND=70",
+            ".\tA\t<NON_REF>\t.\t.\tEND=60",
+            ".\tA\tC,*,<NON_REF>\t.\t.\tEND=50",
+            ".\tA\t.\t.\t.\tEND=x;END=70",
             ".\tA\tA[2:7[\t1e3\tPASS\tDB",
             // `String.split` drops the empty alleles at the end, and those only.
             ".\tA\tC,\t.\t.\t.",
@@ -913,6 +876,9 @@ mod tests {
             ".\tA\tC\t.\t.\t",
             ".\tA\tC\t.\t.\tA B",
             ".\tA\tC\t.\t.\tEND=x",
+            ".\tA\t*,*\t.\t.\t.",
+            ".\tA\t<\t.\t.\t.",
+            ".\t*\tC\t.\t.\t.",
             ".\tA\tC\t.\t.\t.\tGT\t0/1",
         ];
         for rest in good {
@@ -953,9 +919,9 @@ mod tests {
                 self.0.stop as i32
             }
         }
-        let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{body}")).unwrap();
+        let whole = gatk_engine::feature_reader::read_vcf(&format!("{header}{body}")).unwrap();
         let spans: Vec<Span> = whole.records.iter().map(Span).collect();
-        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(header).unwrap();
         let interval = |contig: &str, start, end| SimpleInterval {
             contig: contig.to_string(),
             start,
@@ -1007,7 +973,7 @@ mod tests {
     #[test]
     fn a_malformed_line_in_an_intervals_block_is_refused() {
         let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(header).unwrap();
         let intervals = [(140, 150), (180, 180)].map(|(start, end)| SimpleInterval {
             contig: "1".to_string(),
             start,

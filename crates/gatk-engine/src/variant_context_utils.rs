@@ -61,12 +61,9 @@ impl Allele {
         self.bases.is_empty()
     }
 
-    /// `Allele.isSymbolic()`, as far as the trimmer needs it: `<DEL>` and its kind.
-    ///
-    /// htsjdk also calls a breakend symbolic; nothing measured here reaches one, and the trimmer
-    /// treats both the same way, which is to leave them alone.
+    /// `Allele.isSymbolic()`: `<DEL>` and its kind, and the breakends.
     pub fn is_symbolic(&self) -> bool {
-        self.bases.first() == Some(&b'<') && self.bases.last() == Some(&b'>')
+        htsjdk_vcf::allele::would_be_symbolic(&self.bases)
     }
 
     /// `Allele.SPAN_DEL`, the `*` a record carries for a deletion that started earlier.
@@ -91,28 +88,48 @@ pub struct Variant {
 }
 
 impl Variant {
-    /// `isIndel()`: the type is INDEL only when every alternate differs from the reference in
-    /// length in the same way. Two alternates of different types are MIXED, which is not an indel.
+    /// `isIndel()`: the type is INDEL only when every alternate has bases and another number of
+    /// them than the reference. A symbolic alternate is SYMBOLIC, and alternates of different
+    /// types are MIXED.
     ///
-    /// The same rule as [`crate::pileup_summary`]'s neighbours; it lives here because this is what
-    /// decides whether the alignment runs at all.
+    /// It lives here because this is what decides whether the alignment runs at all.
     pub fn is_indel(&self) -> bool {
-        if self.alleles.len() < 2 {
-            return false;
-        }
-        let reference = &self.alleles[0];
-        let mut kind: Option<bool> = None;
-        for allele in &self.alleles[1..] {
-            // An alternate is "indel-shaped" when its length differs from the reference's.
-            let this = allele.len() != reference.len();
-            match kind {
-                None => kind = Some(this),
-                Some(seen) if seen != this => return false,
-                Some(_) => {}
-            }
-        }
-        kind.unwrap_or(false)
+        self.alleles.len() > 1
+            && self.alleles[1..]
+                .iter()
+                .all(|allele| !allele.is_symbolic() && allele.len() != self.alleles[0].len())
     }
+}
+
+/// The bases from `ref_start` to the one before the variant: what `leftAlignAndTrim` reads of
+/// `ref.getBases(refStart, vc.getEnd())`, a window that ends with the contig at the latest.
+fn bases_before<'a>(
+    variant: &Variant,
+    reference_bases: &'a [u8],
+    ref_start: i32,
+) -> Result<&'a [u8], AlignmentError> {
+    let (start, stop) = (ref_start as usize - 1, variant.start as usize - 1);
+    reference_bases.get(start..stop).ok_or_else(|| {
+        let contig = reference_bases.len();
+        if start < contig {
+            AlignmentError::Java(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                format!(
+                    "arraycopy: last source index {} out of bounds for byte[{}]",
+                    stop - start,
+                    contig - start
+                ),
+            )
+        } else {
+            AlignmentError::Java(
+                "java.lang.IllegalArgumentException",
+                format!(
+                    "Invalid interval. Contig:{} start:{ref_start} end:{contig}",
+                    variant.contig
+                ),
+            )
+        }
+    })
 }
 
 /// Whether the record that came back is as far left as the reference would allow.
@@ -168,8 +185,7 @@ pub fn left_align_and_trim_reporting(
     let mut leading_bases = max_leading_bases.min(10);
     loop {
         let ref_start = (variant.start - leading_bases).max(1);
-        // The slice the reference context would return: from `ref_start` to the variant's end.
-        let slice = &reference_bases[(ref_start - 1) as usize..variant.stop as usize];
+        let leading = bases_before(variant, reference_bases, ref_start)?;
         let variant_offset = variant.start - ref_start;
 
         // Each allele preceded by the reference bases before it, which is what gives the shift its
@@ -177,11 +193,7 @@ pub fn left_align_and_trim_reporting(
         let sequences: Vec<Vec<u8>> = variant
             .alleles
             .iter()
-            .map(|allele| {
-                let mut sequence = slice[..variant_offset as usize].to_vec();
-                sequence.extend_from_slice(&allele.bases);
-                sequence
-            })
+            .map(|allele| [leading, &allele.bases].concat())
             .collect();
         // `+1` to ignore the base shared by every allele.
         let mut ranges: Vec<IndexRange> = variant
@@ -219,6 +231,21 @@ pub fn left_align_and_trim_reporting(
             Alignment::Complete
         };
 
+        // `make()` validates the stop: a record that carries an `END` cannot end elsewhere.
+        let stop = variant.stop - right;
+        let end = variant.attributes.iter().find(|(key, _)| key == "END");
+        if let Some((_, end)) = end.filter(|(_, end)| end.parse() != Ok(stop)) {
+            return Err(AlignmentError::Java(
+                "htsjdk.tribble.TribbleException",
+                format!(
+                    "Badly formed variant context at location {}:{}; getEnd() was {stop} but this \
+                     VariantContext contains an END key with value {end}",
+                    variant.contig,
+                    variant.start - left
+                ),
+            ));
+        }
+
         // `alleles(alleleMap.values())`: a `HashMap` keyed by the record's own alleles, so the
         // order is the map's over their `hashCode`, with `makeAlleles` moving the reference first.
         let order = java_allele_order(&variant.alleles);
@@ -248,7 +275,7 @@ pub fn left_align_and_trim_reporting(
             Variant {
                 contig: variant.contig.clone(),
                 start: variant.start - left,
-                stop: variant.stop - right,
+                stop,
                 alleles,
                 genotypes,
                 attributes: variant.attributes.clone(),
@@ -297,17 +324,13 @@ fn would_shift_further(
         return Ok(false);
     }
     let wider_start = ref_start - 1;
-    let slice = &reference_bases[(wider_start - 1) as usize..variant.stop as usize];
+    let leading = bases_before(variant, reference_bases, wider_start)?;
     let variant_offset = variant.start - wider_start;
 
     let sequences: Vec<Vec<u8>> = variant
         .alleles
         .iter()
-        .map(|allele| {
-            let mut sequence = slice[..variant_offset as usize].to_vec();
-            sequence.extend_from_slice(&allele.bases);
-            sequence
-        })
+        .map(|allele| [leading, &allele.bases].concat())
         .collect();
     let mut ranges: Vec<IndexRange> = variant
         .alleles

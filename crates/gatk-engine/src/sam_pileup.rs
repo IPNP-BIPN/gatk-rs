@@ -223,6 +223,17 @@ Note that this codes is only valid for single-sample pileups",
     })
 }
 
+/// `decodeLoc`, by which a pileup is indexed: the contig and the position of the line as it is,
+/// neither trimmed nor read any further.
+pub fn decode_loc(line: &str) -> Result<(String, i32), PileupCodecError> {
+    let tokens = split_columns(line);
+    let position = tokens.get(1).ok_or(PileupCodecError::IndexOutOfBounds {
+        index: 1,
+        length: tokens.len(),
+    })?;
+    Ok((tokens[0].to_string(), parse_integer(position, "position")?))
+}
+
 /// `SPLIT_PATTERN.split(line, -1)`: the columns of a line, parted as the module note says.
 ///
 /// **What**: the text before each separator, then what follows the last one. The `-1` is what
