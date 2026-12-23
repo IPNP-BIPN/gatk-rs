@@ -20,6 +20,11 @@ next. Those tests are run once in the oracle's image by `test_resources/record.s
 down each command and its inputs; `record` keeps them in recorded.json and inputs/, and `extract`
 takes them in place of what it read.
 
+Every replayed command runs in a process and a container of its own, on both sides, and so does
+each earlier command of its test that it needs (`chained`). GATK's generator (`Utils`' static
+`Random(47382911)`) is therefore fresh for each command, whichever others the shard holds; it is
+not what a later command of the same test sees in GATK's own suite, where one JVM runs them all.
+
     # once per pinned release, on a host with the sources; the result is committed
     tools/coverage/test_resources/record.sh ../gatk-4.7.0.0 gatk-package-4.7.0.0-local.jar /tmp/recording
     python3 tools/coverage/test_resources.py record /tmp/recording
