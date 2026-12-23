@@ -592,7 +592,7 @@
       "tools": "Mutect2",
       "arguments": "--genotype-germline-sites-fraction strictly between 0 and 1, with a normal sample",
       "reason": "no-stable-bytes",
-      "why": "The germline sites are sampled by an unseeded generator. GATK 4.7.0.0 run twice with 0.5 on DREAM tumor_2 and normal_2, chromosome 20, wrote 174 and 162 records; with 1.0, twice the same 244. Without a normal the draw decides nothing, and the port answers."
+      "why": "The germline sites are sampled by an unseeded generator. GATK 4.7.0.0 run twice with 0.5 on DREAM tumor_2 and normal_2, chromosome 20, wrote 174 and 162 records; with 1.0, twice the same 244. Without a normal the port answers: SomaticGenotypingEngine.java draws once a site (line 175) and reads the draw once (line 178), after `!hasNormal ||`, and its generator (line 60) serves nothing else."
     },
     {
       "file": "crates/gatk-tools/src/sv_breakpoints.rs",

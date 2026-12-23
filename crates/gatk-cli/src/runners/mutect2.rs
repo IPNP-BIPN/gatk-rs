@@ -269,7 +269,9 @@ fn refuse_unported(parser: &Parser) -> Result<(), Thrown> {
             )));
         }
     }
-    // Without a normal no allele is taken for germline, and the draw decides nothing.
+    // The draw is made and read in one place, `SomaticGenotypingEngine` lines 175 and 178 (4.7.0.0),
+    // as `!hasNormal || considerGermlineActive || ...`: without a normal every allele has passed
+    // before the draw is asked, and nothing else uses that generator.
     let fraction = double_or(parser, "genotype-germline-sites-fraction", 1.0);
     if flag(parser, "genotype-germline-sites")
         && !arguments(parser, "normal-sample").is_empty()
