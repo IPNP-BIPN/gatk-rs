@@ -91,26 +91,27 @@ a `FILTER` the header does not declare, and `FilterVariantTranches`' of resource
 ## 2. The reference's own tests
 
 `tools/coverage/test_resources.py` replays the tool runs GATK 4.7.0.0's tests make, on both sides:
-2,480 invocations over 196 tools, and 158 tests not extracted, each with its reason (88 of them make
-no command a port could be given). 102 of the invocations are of 27 tools gatk-rs does not carry
+2,679 invocations over 205 tools, and 120 tests not extracted, each with its reason (39 read a bucket,
+32 are disabled). 102 of the invocations are of 27 tools gatk-rs does not carry
 (GATK's examples, the walkers its tests declare, Picard's NormalizeFasta) and are not replayed. The
 counts per tool are `tools/coverage/test_resources/measured.json`'s. A replay the reference refuses
 although its own test does not lacks something the test has: it is listed there under `refused`, and
 says nothing of the port.
 
-**42 invocations are excluded** (`exclusions.json`): the test asks for
+**46 invocations are excluded** (`exclusions.json`): the test asks for
 `-pairHMM AVX_LOGLESS_CACHING`, which the reference itself refuses on the CI runner ("Machine does
-not support AVX PairHMM"): HaplotypeCaller 37, HaplotypeCallerSpark 2,
-DirichletAlleleDepthAndFraction 2, Mutect2 1.
+not support AVX PairHMM"): HaplotypeCaller 40, HaplotypeCallerSpark 3,
+DirichletAlleleDepthAndFraction 2, Mutect2 1. The oracle image lacks `libgomp.so.1`,
+which GKL's `libgkl_utils.so` needs and `IntelPairHmm.load` loads first (read in the jar; no run with that
+library has been made). An image that installs it should give them an answer to be compared with.
 
 **Everything else is replayed and counted**, a refusal of the port as a divergence. The ones that
 stay, and why:
 
 | invocations | why |
 |---|---|
-| CompareReferences `testFullAlignmentMode` (6) | the port has no aligner and says so. The reference fails too, but only in the oracle image: the `nucmer` GATK unpacks from its jar needs `libgomp.so.1`, which the image does not install (exit 127). With that library beside it GATK answers |
-| HaplotypeCaller `testPairHMMResultsFile[0]`, `testVCFModeIsConcordantWithGATK3_8Results` (2), HaplotypeCallerSpark's one | they ask for the AVX PairHMM: the reference refuses, the port runs it |
-| Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` is cut by a shuffle without a seed: the reference differs from itself, and the port draws with a seed of its own. The calls do not move. The learned priors of `filteringStats.tsv` differ too, and for `[7]` those of the orientation model: their last digits where it was measured (arm64), the cause not established yet on x86-64 |
+| CompareReferences `testFullAlignmentMode` (6) | the port has no aligner and says so. The reference fails too, but only in the oracle image: the `nucmer` GATK unpacks from its jar needs `libgomp.so.1`, which the image does not install (exit 127). With that library beside it GATK exits 0 and writes the differences as a VCF (measured 2026-12-22 in the same image, on `hg19mini.fasta` against `hg19mini_chr1indel.fasta` and `hg19mini_chr2multiplesnps.fasta`), so these are a gap of the port and are not excluded |
+| Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` is cut by a shuffle without a seed: the reference differs from itself, and the port draws with a seed of its own (`permutect-shuffle` in [VALIDATION.md](VALIDATION.md)). The calls do not move. The learned priors of `filteringStats.tsv` differ too, and for `[7]` those of the orientation model: their last digits where it was measured (arm64), the cause not established yet on x86-64 |
 | RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score. The port writes what GATK writes on arm64; that HotSpot's x86-64 `Math.log10` makes the difference is the likely cause, not proved yet |
 | DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts (section 3) |
 | NVScoreVariants `test1DModel`, `test2DModel`, DetermineGermlineContigPloidy `testCase`, GermlineCNVCaller `testCase`, `testCohortWithInputModel` | the reference refuses: the image has no Python environment, or the model an earlier test writes is missing |
@@ -144,7 +145,8 @@ order of its own instead of the oracle's.
 | AnalyzeSaturationMutagenesis `--write-rejected-reads` | races the async BAM writer (4 of 18 reference runs differ) | held at `false` | #1477 |
 | BwaMemIndexImageCreator | writes heap pointers under ASLR (9 bytes) | compared with them masked | #1477, [pointers-that-reach-the-output.md](pointers-that-reach-the-output.md) |
 | GenomicsDBImport | names fragments by UUID, thread and clock; writes a `Date` and an absolute path | 133 of 134 files identical | #1477 |
-| DepthOfCoverage `--calculate-coverage-over-genes` | the active genes are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode` of its own, so transcripts that end together are written in their identity hashes' order: the reference on x86-64 and on arm64 give two orders, and `-XX:hashCode=N` alone gives others (`gene-coverage-order` in [VALIDATION.md](VALIDATION.md)) | the genes and their figures, not the order of one gene's transcripts | [depth_of_coverage.rs](../crates/gatk-tools/src/depth_of_coverage.rs) |
+| DepthOfCoverage `--calculate-coverage-over-genes` | the active genes are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode` of its own, so transcripts that end together are written in their identity hashes' order: the reference on x86-64 and on arm64 give two orders, `-XX:hashCode=N` alone gives others, and with N = 2, one hash for every object, GATK writes the port's files (`gene-coverage-order` in [VALIDATION.md](VALIDATION.md)) | the genes and their figures, not the order of one gene's transcripts | [depth_of_coverage.rs](../crates/gatk-tools/src/depth_of_coverage.rs) |
+| StructuralVariationDiscoveryPipelineSpark, FindBreakpointEvidenceSpark `--breakpoint-intervals` | each line ends in the seconds its assembly took, from two readings of the clock | the same line with the seconds set aside (`array-wall-clock` in [VALIDATION.md](VALIDATION.md)) | `AlignedAssemblyOrExcuse.writeIntervalFile` |
 | FilterAlignmentArtifacts, joint alignments of one score | they come out of a `HashSet` of lists whose elements have no `hashCode` of their own, so either may be the best: when they are on two contigs, the call is filtered with an `ALIGN_DIFF` of 0 or without the attribute | the order of broadinstitute/gatk#9618: by position | broadinstitute/gatk#9616 |
 | LocalAssembler traversals | the traversal set is hashed on its contigs' identity hashes and the transit map is keyed by identity, so the order of the GFA's `O` lines, the order of the FASTA's records under `--no-scaffolding` and the orientation kept for a traversal found from both ends are the JVM's | not the oracle's order: the port walks both in insertion order, which is GATK's with a `LinkedHashMap`. A divergence from stock GATK, accepted by the maintainer on 2026-11-30. The default FASTA is unaffected: its scaffolds are sorted by contig id | [local_assembler_engine.rs](../crates/gatk-tools/src/local_assembler_engine.rs) |
 
