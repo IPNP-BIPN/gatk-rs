@@ -2093,12 +2093,24 @@ def verdict(result, invocation):
     return "matched" if result["matched"] else "diverged"
 
 
+def by_file(answer):
+    """An answer's lines under the output file each belongs to."""
+    files, name = {}, ""
+    for line in answer.split("\n"):
+        name = (re.match(r"([\w./$-]+\.\w+): ", line) or [None, name])[1]
+        files.setdefault(name, []).append(line)
+    return files
+
+
 def first_difference(reference, port):
-    """Where two answers part, since a head kept to 4000 characters may not reach it."""
+    """Where two answers part, since a head kept to 4000 characters may not reach it, and every
+    file that differs: a draw no run repeats in the first must not hide another."""
     left, right = reference.split("\n"), port.split("\n")
+    ours, theirs = by_file(port), by_file(reference)
+    files = sorted(name for name in {**ours, **theirs} if ours.get(name) != theirs.get(name))
     for line, (a, b) in enumerate(zip(left, right)):
         if a != b:
-            return {"line": line, "reference": a[:2000], "port": b[:2000]}
+            return {"files": files, "line": line, "reference": a[:1000], "port": b[:1000]}
     return {"line": min(len(left), len(right)), "reference": f"{len(left)} lines", "port": f"{len(right)} lines"}
 
 
@@ -2349,7 +2361,8 @@ def self_check():
     assert jdouble(0.5) == "0.5" and jdouble(1e-5) == "1.0E-5" and jdouble(3.0) == "3.0" and jdouble(1.5e7) == "1.5E7"
     assert jformat("-O %s -x %d%% %03d%3d", ["/a", 3, 7, 7]) == "-O /a -x 3% 007  7"
     assert escape_expressions("-a 1 -select 'QD > 2.0' -b") == ["-a", "1", "-select", "QD > 2.0", "-b"]
-    assert first_difference("a\nb", "a\nc") == {"line": 1, "reference": "b", "port": "c"}
+    assert first_difference("d.txt: 1\nb\ne.vcf: 2\nx\nf.txt: 3", "d.txt: 1\nc\ne.vcf: 2\ny\nf.txt: 3") == \
+        {"files": ["d.txt", "e.vcf"], "line": 1, "reference": "b", "port": "c"}
     assert inject_verbosity(["-I", "x"]) == ["-I", "x", "--verbosity", "ERROR"]
     assert join_path("/a/b/", "c/") == "/a/b/c" and normalized("x//y/") == "x/y"
     assert Builder().add("O", "%s").tokens == ["--O", "%s"]
