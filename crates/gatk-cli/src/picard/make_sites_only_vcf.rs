@@ -21,7 +21,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     }
     let text = vcf_text(&input)?;
     let written = gatk_tools::make_sites_only_vcf::make_sites_only(&text, &samples, create_index)
-        .map_err(|error| match htsjdk_vcf::reader::read_vcf(&text) {
+        .map_err(|error| match gatk_engine::feature_reader::read_vcf(&text) {
         Err(failure) => unread_vcf(&format!("file://{}", absolute(&input)), &text, failure),
         Ok(_) => thrown(error.java_class(), error.message()),
     })?;
@@ -40,7 +40,7 @@ fn streamed(
 ) -> Option<()> {
     let mut lines = vcf_lines(input)?;
     let (header_text, header_lines) = lines.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&header_text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&header_text).ok()?;
     let has_dictionary = file
         .header
         .lines

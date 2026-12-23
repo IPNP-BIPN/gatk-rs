@@ -20,8 +20,8 @@
 //! `new VCFHeader(header)` and emitted in the writer's own order. A header written out of order
 //! comes back sorted whatever the format asked for.
 
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::header::HeaderLine;
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::vcf_file::write_vcf;
 
 /// What the run refuses, neither of which is raised by the tool's own code.

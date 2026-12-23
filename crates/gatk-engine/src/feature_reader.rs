@@ -1,0 +1,232 @@
+//! htsjdk's feature readers: the records they hand over, and what they throw at a line that a codec
+//! refuses.
+//!
+//! Every VCF of this workspace is read through here and not through `htsjdk_vcf` directly, which
+//! takes a few records that htsjdk's `AbstractVCFCodec` refuses or reads otherwise.
+
+use htsjdk_vcf::header_parse::VcfVersion;
+pub use htsjdk_vcf::reader::{GenotypeParsing, ReadError, ReadFailure, VcfFile};
+use htsjdk_vcf::record_parse::{self, DecodedRecord, InfoTypes, RecordError};
+use htsjdk_vcf::variant::{VariantContext, NO_LOG10_PERROR};
+use htsjdk_vcf::VcfHeader;
+
+/// [`htsjdk_vcf::reader::read_vcf`].
+pub fn read_vcf(text: &str) -> Result<VcfFile, ReadFailure> {
+    read_vcf_with(text, GenotypeParsing::Eager)
+}
+
+/// [`htsjdk_vcf::reader::read_vcf_with`].
+pub fn read_vcf_with(text: &str, parsing: GenotypeParsing) -> Result<VcfFile, ReadFailure> {
+    let mut read = htsjdk_vcf::reader::read_vcf_with(text, parsing);
+    let records = match &mut read {
+        Ok(file) => &mut file.records,
+        Err(failure) => &mut failure.records,
+    };
+    let refused = (records.iter_mut().enumerate())
+        .find_map(|(at, record)| settle(record).err().map(|message| (at, message)));
+    let Some((at, message)) = refused else {
+        return read;
+    };
+    let mut records = std::mem::take(records);
+    records.truncate(at);
+    let header = text.lines().take_while(|line| !line.starts_with("#CHROM"));
+    let line = header.count() + 1 + at + 1;
+    Err(ReadFailure {
+        error: ReadError::Record(malformed(line, &message)),
+        records,
+    })
+}
+
+/// [`htsjdk_vcf::record_parse::decode_line_with`].
+pub fn decode_line_with(
+    line: &str,
+    header: &VcfHeader,
+    info_types: &InfoTypes,
+    line_number: usize,
+    version: VcfVersion,
+) -> Result<Option<DecodedRecord>, RecordError> {
+    let mut decoded =
+        record_parse::decode_line_with(line, header, info_types, line_number, version)?;
+    if let Some(decoded) = &mut decoded {
+        settle(&mut decoded.variant).map_err(|message| malformed(line_number + 1, &message))?;
+    }
+    Ok(decoded)
+}
+
+/// What htsjdk's codec does with a record that `htsjdk_vcf` has taken: its refusal, or the filters
+/// it leaves.
+fn settle(record: &mut VariantContext) -> Result<(), String> {
+    // `Integer.parseInt`.
+    let past_an_int = |position: i64| i32::try_from(position).is_err();
+    if past_an_int(record.start) {
+        return Err(format!(
+            "{} is not a valid start position in the VCF format",
+            record.start
+        ));
+    }
+    if past_an_int(record.stop) && record.attributes.iter().any(|(key, _)| key == "END") {
+        return Err("the END value in the INFO field is not valid".to_string());
+    }
+    // `CommonInfo.setLog10PError`, which quotes what it held before.
+    if record.log10_p_error > 0.0 && record.log10_p_error != NO_LOG10_PERROR {
+        return Err("BUG: log10PError cannot be > 0 : 1.0".to_string());
+    }
+    if let Some(filters) = record.filters.as_mut().filter(|filters| filters.len() > 1) {
+        // `String.split` leaves out the empty names at the end, and a set holds each name once.
+        while filters.last().is_some_and(String::is_empty) {
+            filters.pop();
+        }
+        for at in (1..filters.len()).rev() {
+            if filters[..at].contains(&filters[at]) {
+                filters.remove(at);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `AbstractVCFCodec.generateException`.
+fn malformed(line: usize, message: &str) -> RecordError {
+    RecordError::Tribble(format!(
+        "The provided VCF file is malformed at approximately line number {line}: {message}"
+    ))
+}
+
+/// The class and the message of what the reader of the feature file `source` throws when its codec
+/// refuses `line` with `class` and `message`, `place` saying where it was; without a source, what a
+/// tool that reads the record's genotypes only later throws there.
+pub fn unread(
+    source: Option<&str>,
+    line: &str,
+    class: &'static str,
+    message: &str,
+    place: &str,
+) -> (&'static str, String) {
+    let alternates = line.split('\t').nth(4).unwrap_or_default().split(',');
+    let alleles = 1 + alternates.filter(|allele| *allele != ".").count();
+    if let Some(thrown) = negative_allele_index(message, alleles) {
+        return thrown;
+    }
+    match source {
+        // Where the line should be, Java prints the reader it came from.
+        Some(source) if class == "java.lang.NumberFormatException" => (
+            MALFORMED_FEATURE_FILE,
+            if has_block_compressed_extension(source) {
+                format!("Error parsing line: {line}, for input source: {source}")
+            } else {
+                format!(
+                    "Error parsing LineIteratorImpl(SynchronousLineReader) {place}, for input \
+                     source: {source}"
+                )
+            },
+        ),
+        Some(source) if class.starts_with("htsjdk.tribble.") => {
+            (class, format!("{message}, for input source: {source}"))
+        }
+        _ => (class, message.to_string()),
+    }
+}
+
+/// Where a file read from its start stops, past its `last` feature.
+pub fn place_after(last: Option<(&str, i64, i64)>) -> String {
+    last.map_or_else(
+        || "at the first record".to_string(),
+        |(contig, start, stop)| format!("just after record at: {contig}:{start}-{stop}"),
+    )
+}
+
+pub const MALFORMED_FEATURE_FILE: &str = "htsjdk.tribble.TribbleException$MalformedFeatureFile";
+
+/// The refusal of a genotype whose allele index is negative, which htsjdk leaves to the list of the
+/// record's `alleles`; `None` when `message` is another refusal.
+pub fn negative_allele_index(message: &str, alleles: usize) -> Option<(&'static str, String)> {
+    let index: i32 = message
+        .strip_prefix("The following invalid GT allele index was encountered in the file: ")?
+        .parse()
+        .ok()?;
+    Some((
+        "java.lang.IndexOutOfBoundsException",
+        format!("Index {index} out of bounds for length {alleles}"),
+    ))
+}
+
+/// `FileExtensions.BLOCK_COMPRESSED`.
+const BLOCK_COMPRESSED: [&str; 4] = [".gz", ".gzip", ".bgz", ".bgzf"];
+
+/// `IOUtil.hasBlockCompressedExtension(String)` (htsjdk 5.0.0):
+///
+/// ```java
+/// String cleanedPath = stripQueryStringIfPathIsAnHttpUrl(fileName);
+/// for (final String extension : FileExtensions.BLOCK_COMPRESSED) {
+///     if (cleanedPath.toLowerCase().endsWith(extension)) return true;
+/// }
+/// return false;
+/// ```
+///
+/// The first line is not ported: a name starting `http://` or `https://` keeps its query string
+/// here, so `https://h/x.rd.txt.gz?y` is not block compressed in this port and is in
+/// htsjdk.
+pub fn has_block_compressed_extension(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    BLOCK_COMPRESSED
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER: &str = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    const GOOD: &str = "1\t5\t.\tA\tC\t.\t.\t.\n";
+
+    /// The refusal of the record after a good one, by the whole read and by the line's.
+    fn refused(record: &str) -> String {
+        let failure = read_vcf(&format!("{HEADER}{GOOD}{record}\n{GOOD}")).unwrap_err();
+        assert_eq!(failure.records.len(), 1, "{record}");
+        let ReadError::Record(error) = failure.error else {
+            panic!("{record}");
+        };
+        let header = read_vcf(HEADER).unwrap();
+        let types = InfoTypes::new(&header.header);
+        let line = decode_line_with(record, &header.header, &types, 3, header.codec_version);
+        assert_eq!(line.unwrap_err(), error, "{record}");
+        error.message().to_string()
+    }
+
+    /// The first two as GATK 4.7.0.0 answered every tool of the VCF review.
+    #[test]
+    fn a_record_htsjdk_refuses_is_refused() {
+        let at = "The provided VCF file is malformed at approximately line number 4: ";
+        assert_eq!(
+            refused("1\t3000000000\t.\tA\tC\t.\t.\t."),
+            format!("{at}3000000000 is not a valid start position in the VCF format")
+        );
+        assert_eq!(
+            refused("1\t9\t.\tA\t<DEL>\t.\t.\tEND=3000000000"),
+            format!("{at}the END value in the INFO field is not valid")
+        );
+        assert_eq!(
+            refused("1\t9\t.\tA\tC\t-5\t.\t."),
+            format!("{at}BUG: log10PError cannot be > 0 : 1.0")
+        );
+    }
+
+    #[test]
+    fn filters_are_the_set_that_a_split_leaves() {
+        let filters = |column: &str| {
+            let text = format!("{HEADER}1\t9\t.\tA\tC\t.\t{column}\t.\n");
+            read_vcf(&text).unwrap().records.remove(0).filters
+        };
+        let named = |names: &[&str]| Some(names.iter().map(ToString::to_string).collect());
+        assert_eq!(filters("q10;"), named(&["q10"]));
+        assert_eq!(filters("q10;s50;q10"), named(&["q10", "s50"]));
+        assert_eq!(filters(";"), named(&[]));
+        assert_eq!(filters("."), None);
+        // Minus one is a missing quality in VCF 3, and minus ten is stored as one.
+        for quality in ["-1", "-10", "0"] {
+            let text = format!("{HEADER}1\t9\t.\tA\tC\t{quality}\t.\t.\n");
+            assert!(read_vcf(&text).is_ok(), "{quality}");
+        }
+    }
+}

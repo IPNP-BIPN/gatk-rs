@@ -40,8 +40,8 @@
 //! they do not, and this port follows the Java on both branches. The golden does not pin that
 //! difference down: its unsorted records do not overlap.
 
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::variant::{Value, VariantContext};
 
 /// One sequence of the dictionary, as far as an `@SQ` line reads it. `VCFContigHeaderLine`

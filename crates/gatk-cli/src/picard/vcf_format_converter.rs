@@ -52,7 +52,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
 fn streamed(parser: &Parser, input: &str, output: &str, create_index: bool) -> Option<()> {
     let mut lines = vcf_lines(input)?;
     let (text, header_lines) = lines.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
     let has_dictionary = file
         .header
         .lines

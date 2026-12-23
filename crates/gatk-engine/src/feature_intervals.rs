@@ -47,7 +47,9 @@ use std::path::Path;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_tribble::bed::{self, StartOffset};
 use htsjdk_tribble::{interval_list, vcf};
+use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
 
+use crate::feature_reader::{self, has_block_compressed_extension};
 use crate::interval::SimpleInterval;
 use crate::interval_args::{FeatureIntervals, IntervalArgumentError};
 
@@ -69,20 +71,13 @@ impl RegisteredCodecs {
         header: &SamHeader,
         path_hint: &str,
     ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
-        let mut intervals = Vec::new();
+        let mut intervals: Vec<SimpleInterval> = Vec::new();
         for line in text.lines() {
-            let feature = match bed::decode(line, StartOffset::One) {
-                Ok(Some(feature)) => feature,
-                Ok(None) => continue,
-                // A malformed BED line reaches the caller as a file that could not be read, which
-                // is the shape the reference's Tribble layer wraps a codec failure in. The exact
-                // exception is not measured yet: the golden has no malformed-BED case, so this is
-                // named as the nearest existing refusal rather than invented.
-                Err(_) => {
-                    return Err(IntervalArgumentError::IntervalFileMissing(
-                        path_hint.to_string(),
-                    ))
-                }
+            let decoded = bed::decode(line, StartOffset::One).map_err(|error| {
+                refused(path_hint, line, error.class(), &error.message(), &intervals)
+            })?;
+            let Some(feature) = decoded else {
+                continue;
             };
             // `createGenomeLoc(feature, true)` validates against the dictionary, so a contig the
             // header does not hold is refused here and not silently kept.
@@ -103,14 +98,16 @@ impl RegisteredCodecs {
         &self,
         text: &str,
         reference: &SamHeader,
+        path_hint: &str,
     ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
         let file_dictionary = htsjdk_bam::reader::parse_header_text(text);
-        let mut intervals = Vec::new();
+        let mut intervals: Vec<SimpleInterval> = Vec::new();
         for line in text.lines() {
-            let record = match interval_list::decode(line, Some(&file_dictionary)) {
-                Ok(Some(record)) => record,
-                Ok(None) => continue,
-                Err(error) => return Err(codec_failure(error)),
+            let decoded = interval_list::decode(line, Some(&file_dictionary)).map_err(|error| {
+                refused(path_hint, line, error.class(), &error.message(), &intervals)
+            })?;
+            let Some(record) = decoded else {
+                continue;
             };
             intervals.push(crate::interval::parse_interval(
                 &format!("{}:{}-{}", record.contig, record.start, record.end),
@@ -121,7 +118,8 @@ impl RegisteredCodecs {
     }
 }
 
-/// Which of the codec's refusals `featureFileToIntervals` converts and which it lets through.
+/// What `featureFileToIntervals` throws of the feature file `path` where its codec refuses `line`
+/// with `class` and `message`, after the features `read`.
 ///
 /// ```java
 /// catch (final IllegalArgumentException e) { throw new UserException.MalformedFile(...); }
@@ -130,15 +128,35 @@ impl RegisteredCodecs {
 /// Only `IllegalArgumentException` is caught. A `TribbleException`, which is what a wrong field
 /// count raises, is neither an `IllegalArgumentException` nor a `UserException`, so it leaves the
 /// engine as itself: the same malformed file produces two different exception classes depending on
-/// which of its lines is wrong.
-fn codec_failure(error: interval_list::IntervalListError) -> IntervalArgumentError {
-    match error {
-        interval_list::IntervalListError::NoDictionary
-        | interval_list::IntervalListError::FieldCount { .. } => {
-            IntervalArgumentError::FeatureCodecRefused(error.message())
-        }
-        other => IntervalArgumentError::FeatureFileMalformed(other.message()),
+/// which of its lines is wrong. A `NumberFormatException` never comes this far: htsjdk's reader
+/// turns it into a `TribbleException`.
+fn refused(
+    path: &str,
+    line: &str,
+    class: &'static str,
+    message: &str,
+    read: &[SimpleInterval],
+) -> IntervalArgumentError {
+    let last = (read.last()).map(|last| (&last.contig[..], last.start.into(), last.end.into()));
+    let place = feature_reader::place_after(last);
+    let (class, message) = feature_reader::unread(Some(path), line, class, message, &place);
+    if class == "java.lang.IllegalArgumentException" {
+        return IntervalArgumentError::FeatureFileMalformed(format!(
+            "File file://{} is malformed: Failure while loading intervals from file. caused by \
+             {message}",
+            absolute(path)
+        ));
     }
+    IntervalArgumentError::FeatureCodecRefused { class, message }
+}
+
+/// `Path.toAbsolutePath`, which keeps the path's `.` and `..` as they were.
+fn absolute(path: &str) -> String {
+    if Path::new(path).is_absolute() {
+        return path.to_string();
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    format!("{}/{path}", cwd.display())
 }
 
 /// Which codec claims a path, asked in the reference's own order.
@@ -167,48 +185,64 @@ impl RegisteredCodecs {
         reference: &SamHeader,
         path_hint: &str,
     ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
-        let frame = match htsjdk_vcf::header_parse::read_header_frame(text) {
-            Ok(frame) => frame,
-            // A file whose magic matched and whose header the codec refuses. The engine never
-            // gets a reader, so this is a GATKException rather than the codec's own exception:
-            // a malformed header and a malformed record in the same file are two classes.
-            Err(error) => return Err(IntervalArgumentError::FeatureSourceFailed(error.0)),
-        };
-        // The version the file declared, which the codec's text transformer needs: the percent
-        // escapes are read back only from 4.3 onwards.
-        let version = frame.version;
-        let header = htsjdk_vcf::header::VcfHeader {
-            lines: Vec::new(),
-            samples: frame.samples,
-        };
-        let mut intervals = Vec::new();
-        // Built once rather than by `decode_line` for every line.
-        let info_types = htsjdk_vcf::record_parse::InfoTypes::new(&header);
-        for (number, line) in text.lines().enumerate() {
-            match htsjdk_vcf::record_parse::decode_line_with(
-                line,
-                &header,
-                &info_types,
-                number,
-                version,
-            ) {
-                Ok(Some(decoded)) => {
-                    let variant = decoded.variant;
-                    intervals.push(crate::interval::parse_interval(
-                        &format!("{}:{}-{}", variant.contig, variant.start, variant.stop),
-                        reference,
-                    )?);
-                }
-                Ok(None) => continue,
-                // A record the codec cannot decode is a TribbleException, which
-                // `featureFileToIntervals` does not catch, so it leaves the engine as itself.
-                Err(error) => {
-                    let _ = path_hint;
-                    return Err(IntervalArgumentError::FeatureCodecRefused(format!(
-                        "{error:?}"
-                    )));
-                }
+        let mut end = 0;
+        for line in text.split_inclusive('\n') {
+            end += line.len();
+            if line.starts_with("#CHROM") {
+                break;
             }
+        }
+        // A file whose magic matched and whose header the codec refuses. The engine never gets a
+        // reader, so this is a GATKException rather than the codec's own exception: a malformed
+        // header and a malformed record in the same file are two classes.
+        let file = feature_reader::read_vcf(&text[..end]).map_err(|_| {
+            IntervalArgumentError::FeatureSourceFailed(format!(
+                "Error initializing feature reader for path {path_hint}"
+            ))
+        })?;
+        let (header, version) = (&file.header, file.codec_version);
+        // `parseVCFLine` parses the genotypes at the read when the samples are not in order, and
+        // nothing here ever looks at them.
+        let parsed = header.samples.windows(2).any(|pair| {
+            htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
+                == std::cmp::Ordering::Greater
+        });
+        let mut intervals: Vec<SimpleInterval> = Vec::new();
+        // Built once rather than by `decode_line` for every line.
+        let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header);
+        let mut number = text[..end].lines().count();
+        for line in text[end..].lines() {
+            let decoded =
+                feature_reader::decode_line_with(line, header, &info_types, number, version);
+            let decoded = decoded.and_then(|decoded| {
+                let Some(decoded) = decoded else {
+                    return Ok(None);
+                };
+                let variant = decoded.variant;
+                if let Some(block) = decoded.genotype_block.filter(|_| parsed) {
+                    let context = GenotypeContext {
+                        line,
+                        header,
+                        version,
+                        contig: &variant.contig,
+                        pos: variant.start,
+                        line_number: number + 1,
+                    };
+                    parse_genotypes(&block, &variant.alleles, &context)?;
+                }
+                Ok(Some(variant))
+            });
+            let Some(variant) = decoded.map_err(|error| {
+                refused(path_hint, line, error.class(), error.message(), &intervals)
+            })?
+            else {
+                continue;
+            };
+            number += 1;
+            intervals.push(crate::interval::parse_interval(
+                &format!("{}:{}-{}", variant.contig, variant.start, variant.stop),
+                reference,
+            )?);
         }
         Ok(intervals)
     }
@@ -242,17 +276,11 @@ impl FeatureIntervals for RegisteredCodecs {
         };
         // `FeatureDataSource` refuses a block compressed file with no tabix index beside it.
         if has_block_compressed_extension(&name) && !Path::new(&format!("{name}.tbi")).exists() {
-            let absolute = if path.is_absolute() {
-                name.clone()
-            } else {
-                // `toAbsolutePath`, which keeps the argument's `.` and `..` as they were.
-                let cwd = std::env::current_dir().unwrap_or_default();
-                format!("{}/{name}", cwd.display())
-            };
             return Some(Err(IntervalArgumentError::MissingIndex(format!(
-                "An index is required but was not found for file {name}:{absolute}. Support for \
-                 unindexed block-compressed files has been temporarily disabled. Try running \
-                 IndexFeatureFile on the input."
+                "An index is required but was not found for file {name}:{}. Support for unindexed \
+                 block-compressed files has been temporarily disabled. Try running \
+                 IndexFeatureFile on the input.",
+                absolute(&name)
             ))));
         }
         let text = match read_feature_text(path, &name) {
@@ -261,7 +289,7 @@ impl FeatureIntervals for RegisteredCodecs {
         };
         Some(match claimed {
             Claimed::Bed => self.bed_intervals(&text, header, &name),
-            Claimed::IntervalList => self.interval_list_intervals(&text, header),
+            Claimed::IntervalList => self.interval_list_intervals(&text, header, &name),
             Claimed::Vcf => self.vcf_intervals(&text, header, &name),
         })
     }
@@ -278,12 +306,4 @@ fn read_feature_text(path: &Path, name: &str) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let inflated = htsjdk_bgzf::read::decompress_all(&bytes).ok()?;
     String::from_utf8(inflated).ok()
-}
-
-/// `IOUtil.hasBlockCompressedExtension`.
-fn has_block_compressed_extension(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".gz", ".gzip", ".bgz", ".bgzf"]
-        .iter()
-        .any(|extension| lower.ends_with(extension))
 }

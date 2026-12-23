@@ -47,7 +47,7 @@ fn streamed(
 ) -> Option<()> {
     let mut lines = vcf_lines(input)?;
     let (header_text, header_lines) = lines.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&header_text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&header_text).ok()?;
     let header = renamed_header(&file.header, new, old).ok()?;
     let renamed = Arc::from(header.samples.clone());
     let mut out = VcfStream::create(parser, output, &header, flag(parser, "CREATE_INDEX"), None)?;

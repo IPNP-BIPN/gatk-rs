@@ -50,6 +50,7 @@ pub mod dragstr;
 pub mod error_probabilities;
 pub mod event_map;
 pub mod feature_intervals;
+pub mod feature_reader;
 pub mod features;
 pub mod filtering_engine;
 pub mod filtering_stats;

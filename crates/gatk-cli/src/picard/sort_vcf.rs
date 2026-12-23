@@ -125,7 +125,7 @@ fn streamed(
             }
             _ => text,
         };
-        let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+        let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
         checks.add(file.header.clone()).ok()?;
         readers.push((lines, header_lines));
         files.push(file);
@@ -281,7 +281,7 @@ fn samples(text: &str) -> Vec<String> {
 
 /// The input's own dictionary, from its contig lines.
 fn own(text: &str) -> Vec<Sequence> {
-    htsjdk_vcf::reader::read_vcf(text)
+    gatk_engine::feature_reader::read_vcf(text)
         .ok()
         .and_then(|file| dictionary(&file.header))
         .unwrap_or_default()

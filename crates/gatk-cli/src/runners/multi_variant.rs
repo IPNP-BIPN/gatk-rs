@@ -133,7 +133,7 @@ pub fn open_streamed(
             return None;
         }
         let (text, lines) = reader.read_header().ok()?;
-        let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+        let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
         opened.push(Driving {
             input,
             path,
@@ -547,7 +547,7 @@ mod tests {
             .collect();
         let (_, mut reader) = crate::runners::open_feature_stream(path).ok().unwrap();
         let (header, lines) = reader.read_header().ok().unwrap();
-        let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(&header).unwrap();
         let mut records = super::reached_records(path, (reader, lines), &file, Some(&intervals))?;
         records
             .by_ref()

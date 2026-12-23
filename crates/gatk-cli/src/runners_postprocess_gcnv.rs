@@ -629,7 +629,7 @@ fn clustered_cohort(path: &str) -> Result<Vec<VariantContext>, Thrown> {
     } else {
         bytes
     };
-    htsjdk_vcf::reader::read_vcf(&String::from_utf8_lossy(&text))
+    gatk_engine::feature_reader::read_vcf(&String::from_utf8_lossy(&text))
         .map(|file| file.records)
         .map_err(|error| {
             Thrown::non_user(PORT_FAILURE, format!("could not read {path}: {error:?}"))

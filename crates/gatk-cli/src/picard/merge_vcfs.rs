@@ -101,9 +101,11 @@ fn streamed(
         let mut lines = vcf_lines(path)?;
         let (text, header_lines) = lines.read_header().ok()?;
         let text = with_dictionary(text, &mut dictionary);
-        let file =
-            htsjdk_vcf::reader::read_vcf_with(&text, htsjdk_vcf::reader::GenotypeParsing::Deferred)
-                .ok()?;
+        let file = gatk_engine::feature_reader::read_vcf_with(
+            &text,
+            gatk_engine::feature_reader::GenotypeParsing::Deferred,
+        )
+        .ok()?;
         checks.add(&file.header).ok()?;
         inputs.push((file, lines, header_lines));
     }

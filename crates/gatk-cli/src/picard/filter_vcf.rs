@@ -1,6 +1,7 @@
 //! `FilterVcf.doWork`.
 
 use gatk_barclay::Parser;
+use gatk_engine::feature_reader::{read_vcf, ReadError, ReadFailure};
 use gatk_tools::filter_vcf::{
     filter_stream, filter_to, in_insertion_order, FilterError, ScriptFilter, Thresholds,
 };
@@ -8,7 +9,6 @@ use gatk_tools::javascript_variant_filter::{JavascriptVariantFilter, SCRIPT_ERRO
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use gatk_tools::output_file::{variant_format, VariantFormat};
 use htsjdk_vcf::bcf2::writer::Origin;
-use htsjdk_vcf::reader::{read_vcf, ReadError, ReadFailure};
 
 use super::{
     assert_readable, assert_writable, line_writer, thrown, vcf_lines, vcf_text, write_vcf,

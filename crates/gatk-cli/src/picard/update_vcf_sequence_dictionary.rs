@@ -58,7 +58,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
 fn streamed(parser: &Parser, input: &str, output: &str, dictionary: &[Sequence]) -> Option<()> {
     let mut lines = vcf_lines(input)?;
     let (text, header_lines) = lines.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
     let header = updated_header(&file.header, dictionary);
     let mut out = VcfStream::create(parser, output, &header, flag(parser, "CREATE_INDEX"), None)?;
     for record in Records::new(Body::Stream(lines), &file, header_lines).deferring(&file) {
@@ -81,7 +81,7 @@ fn extract_dictionary(path: &str) -> Result<Option<Vec<Sequence>>, Thrown> {
         }
     }
     if lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") {
-        let file = htsjdk_vcf::reader::read_vcf(&vcf_text(path)?)
+        let file = gatk_engine::feature_reader::read_vcf(&vcf_text(path)?)
             .map_err(|failure| thrown(failure.error.class(), failure.error.message()))?;
         return Ok(
             gatk_tools::vcf_to_interval_list::dictionary(&file.header).map(|sequences| {

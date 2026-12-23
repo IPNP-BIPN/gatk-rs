@@ -27,8 +27,8 @@
 //! `CREATE_INDEX` is on by default for this tool, so an input whose header declares no contigs is a
 //! refusal rather than an unindexed output.
 
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::encoder::EncodeError;
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::vcf_file::write_vcf;
 
 /// What the tool refuses.

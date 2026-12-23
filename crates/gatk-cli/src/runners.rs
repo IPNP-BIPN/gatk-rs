@@ -27,6 +27,7 @@
 
 use gatk_barclay::{Parser, Value};
 use gatk_engine::bgzf::WriterExt as _;
+use gatk_engine::feature_reader::{self, place_after, MALFORMED_FEATURE_FILE};
 use gatk_engine::interval::MergingRule;
 use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
 use gatk_engine::reads::ReadsDataSource;
@@ -1186,23 +1187,33 @@ fn interval_arguments(
         padding,
         exclusion_padding,
     )
-    .map_err(|error| Thrown {
-        failure: match error {
-            // A bad argument value is a `CommandLineException`, which is status ONE, and the two
-            // interval refusals are exactly that where the parse failures are status two.
-            gatk_engine::interval_arguments::IntervalArgumentError::EmptyIntersection {
-                ..
-            }
-            | gatk_engine::interval_arguments::IntervalArgumentError::ExcludedEverything {
-                ..
-            } => Failure::CommandLine,
-            _ => Failure::User,
-        },
-        exception: error.java_class(),
-        message: Some(error.message()),
-    })?;
+    .map_err(refused_intervals)?;
 
     Ok(Some(parameters))
+}
+
+/// What resolving `-L` and `-XL` throws.
+fn refused_intervals(error: gatk_engine::interval_arguments::IntervalArgumentError) -> Thrown {
+    use gatk_engine::interval_args::IntervalArgumentError as File;
+    use gatk_engine::interval_arguments::IntervalArgumentError as Refused;
+    let exception = error.java_class();
+    let failure = match error {
+        // A bad argument value is a `CommandLineException`, which is status ONE where the parse
+        // failures are status two.
+        Refused::EmptyIntersection { .. }
+        | Refused::ExcludedEverything { .. }
+        | Refused::File(File::LegacySemicolonSyntax(_)) => Failure::CommandLine,
+        // What reading a feature file throws is no `UserException`.
+        Refused::File(File::FeatureCodecRefused { .. } | File::FeatureSourceFailed(_)) => {
+            Failure::Other
+        }
+        _ => Failure::User,
+    };
+    Thrown {
+        failure,
+        exception,
+        message: Some(error.message()),
+    }
 }
 
 /// An integer argument, or zero where it was not given.
@@ -2178,8 +2189,8 @@ fn read_driving_vcf(
     text: &str,
     queried: bool,
 ) -> Result<htsjdk_vcf::reader::VcfFile, BadRecord> {
-    use htsjdk_vcf::reader::{read_vcf_with, GenotypeParsing, ReadError};
-    let failure = match htsjdk_vcf::reader::read_vcf(text) {
+    use gatk_engine::feature_reader::{read_vcf_with, GenotypeParsing, ReadError};
+    let failure = match gatk_engine::feature_reader::read_vcf(text) {
         Ok(file) => return Ok(file),
         Err(failure) => failure,
     };
@@ -2485,7 +2496,7 @@ fn count_variants_streamed(parser: &Parser) -> Option<i64> {
     let mut count = 0i64;
     let intervals = start.intervals.as_deref();
     if gatk_engine::variant_source::intervals_for_traversal(intervals).is_some() {
-        let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
+        let file = gatk_engine::feature_reader::read_vcf(&start.text).ok()?;
         let mut records = driving_records(&start.input, &file, intervals).ok()?;
         while let Some(record) = records.next_with(&mut |_| Some(())) {
             record.ok()?;
@@ -5280,7 +5291,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
 
     let resolved = resolve_read_filters(parser, "AnnotateVcfWithBamDepth")?;
     // The reads were read whole before the VCF was parsed, so a refusal of theirs comes first.
-    let file = match htsjdk_vcf::reader::read_vcf(&text) {
+    let file = match gatk_engine::feature_reader::read_vcf(&text) {
         Ok(file) => file,
         Err(_) => {
             each_input_read(parser, &resolved, |_, _| {})?;
@@ -6141,7 +6152,8 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
             return Err(streamed_run_restart());
         }
         // The records are read under the input's own header, before this run added to it.
-        let source = htsjdk_vcf::reader::read_vcf(&text).map_err(|_| streamed_run_restart())?;
+        let source =
+            gatk_engine::feature_reader::read_vcf(&text).map_err(|_| streamed_run_restart())?;
         apply_sites_only(parser, &mut file.header, &mut []);
         let mut sink = RecordSink::open(parser, &output, &file.header);
         let mut records = match driving_records(&input, &source, intervals.as_deref()) {
@@ -6970,7 +6982,7 @@ fn left_align_and_trim_streamed(parser: &Parser) -> Option<Result<(), Thrown>> {
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&start.text).ok()?;
     let arguments = align::Arguments {
         dont_trim_alleles: flag(parser, "dont-trim-alleles"),
         split_multiallelics: flag(parser, "split-multi-allelics"),
@@ -7646,7 +7658,7 @@ fn streamed_walk(parser: &Parser, run: impl Fn(bool) -> Outcome) -> Outcome {
 
 /// The VCF whose text the feature file at `path` holds, or `FeatureDataSource`'s refusal of it.
 pub(crate) fn parsed_vcf(path: &str, text: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-    htsjdk_vcf::reader::read_vcf(text).map_err(|failure| refused_vcf(path, text, failure))
+    gatk_engine::feature_reader::read_vcf(text).map_err(|failure| refused_vcf(path, text, failure))
 }
 
 /// [`parsed_vcf`]'s refusal of the feature file at `path`, whose text `read_vcf` refused.
@@ -7679,7 +7691,7 @@ pub(crate) fn unread_vcf(
     // Sorted samples' genotypes are parsed where a tool first looks at them, with no reader there
     // to name its file.
     let header = &text[..header_end(text).unwrap_or(text.len())];
-    let later = htsjdk_vcf::reader::read_vcf(header).is_ok_and(|file| {
+    let later = gatk_engine::feature_reader::read_vcf(header).is_ok_and(|file| {
         let mut sites = Records::new(Body::Text(line.lines()), &file, 0).sites();
         sites.all(|record| record.is_ok())
     });
@@ -7691,14 +7703,6 @@ pub(crate) fn unread_vcf(
         error.class(),
         error.message(),
         &place_after(last),
-    )
-}
-
-/// Where a file read from its start stops, past its `last` feature.
-fn place_after(last: Option<(&str, i64, i64)>) -> String {
-    last.map_or_else(
-        || "at the first record".to_string(),
-        |(contig, start, stop)| format!("just after record at: {contig}:{start}-{stop}"),
     )
 }
 
@@ -7727,48 +7731,11 @@ fn unread_line(
     message: &str,
     place: &str,
 ) -> Thrown {
-    let alternates = line.split('\t').nth(4).unwrap_or_default().split(',');
-    let alleles = 1 + alternates.filter(|allele| *allele != ".").count();
-    if let Some(thrown) = negative_allele_index(message, alleles) {
-        return thrown;
-    }
-    let (class, message) = match source {
-        // Where the line should be, Java prints the reader it came from.
-        Some(source) if class == "java.lang.NumberFormatException" => (
-            MALFORMED_FEATURE_FILE,
-            if has_block_compressed_extension(source) {
-                format!("Error parsing line: {line}, for input source: {source}")
-            } else {
-                format!(
-                    "Error parsing LineIteratorImpl(SynchronousLineReader) {place}, for input \
-                     source: {source}"
-                )
-            },
-        ),
-        Some(source) if class.starts_with("htsjdk.tribble.") => {
-            (class, format!("{message}, for input source: {source}"))
-        }
-        _ => (class, message.to_string()),
-    };
+    let (class, message) = feature_reader::unread(source, line, class, message, place);
     if class == gatk_tools::main_entry::USER_EXCEPTION {
         return Thrown::user(message);
     }
     Thrown::non_user(class, message)
-}
-
-const MALFORMED_FEATURE_FILE: &str = "htsjdk.tribble.TribbleException$MalformedFeatureFile";
-
-/// The refusal of a genotype whose allele index is negative, which htsjdk leaves to the list of the
-/// record's `alleles`; `None` when `message` is another refusal.
-fn negative_allele_index(message: &str, alleles: usize) -> Option<Thrown> {
-    let index: i32 = message
-        .strip_prefix("The following invalid GT allele index was encountered in the file: ")?
-        .parse()
-        .ok()?;
-    Some(Thrown::non_user(
-        "java.lang.IndexOutOfBoundsException",
-        format!("Index {index} out of bounds for length {alleles}"),
-    ))
 }
 
 /// What a tool throws that reads the genotypes of `record` once the reader has handed it over.
@@ -7776,8 +7743,10 @@ fn unread_genotypes(
     record: &htsjdk_vcf::variant::VariantContext,
     error: htsjdk_vcf::genotypes_context::GenotypeError,
 ) -> Thrown {
-    negative_allele_index(&error.message, record.alleles.len())
-        .unwrap_or_else(|| Thrown::non_user(error.class, error.message))
+    let (class, message) =
+        feature_reader::negative_allele_index(&error.message, record.alleles.len())
+            .unwrap_or((error.class, error.message));
+    Thrown::non_user(class, message)
 }
 
 /// A record of a supporting callset as the posteriors read it: `addAlleleCounts` reads the
@@ -7875,7 +7844,7 @@ impl VcfInput {
             return None;
         }
         let (text, lines) = reader.read_header().ok()?;
-        let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+        let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
         Some(VcfInput {
             text,
             file,
@@ -10861,7 +10830,7 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
 fn validate_variants_streamed(parser: &Parser) -> Option<Outcome> {
     let (start, stream) = variant_walker_startup_streamed(parser, "ValidateVariants").ok()?;
     stream?;
-    let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&start.text).ok()?;
     let intervals = start.intervals.as_deref();
     let source = (&start.input[..], &start.text[..]);
     let outcome = validate_variant_records(parser, source, intervals, || {
@@ -11074,8 +11043,10 @@ where
                     if parse.class == "java.lang.NumberFormatException" {
                         return Err(Thrown::non_user(parse.class, message.clone()));
                     }
-                    if let Some(thrown) = negative_allele_index(message, vc.alleles.len()) {
-                        return Err(thrown);
+                    if let Some((class, message)) =
+                        feature_reader::negative_allele_index(message, vc.alleles.len())
+                    {
+                        return Err(Thrown::non_user(class, message));
                     }
                 }
             }
@@ -12111,7 +12082,7 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
             .to_string(),
     }];
     let parsed_line = |text: &str| -> Option<HeaderLine> {
-        htsjdk_vcf::reader::read_vcf(&format!(
+        gatk_engine::feature_reader::read_vcf(&format!(
             "##fileformat=VCFv4.2\n##{text}\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
         ))
         .ok()
@@ -14977,11 +14948,7 @@ pub fn compare_interval_lists(parser: &Parser) -> Outcome {
             0,
             0,
         )
-        .map_err(|refusal| Thrown {
-            failure: Failure::User,
-            exception: refusal.java_class(),
-            message: Some(refusal.message()),
-        })?;
+        .map_err(refused_intervals)?;
         lists.push(parameters.intervals);
     }
 
@@ -16637,14 +16604,14 @@ mod plain_site_span_tests {
             ("chr20\t100\t.\tA\tC\t.\tPASS\tX=a b", false),
             ("#chr20\t100\t.\tA\tC\t.\tPASS\t.", false),
         ];
-        let file = htsjdk_vcf::reader::read_vcf(HEADER).expect("the header parses");
+        let file = gatk_engine::feature_reader::read_vcf(HEADER).expect("the header parses");
         for (line, vouched) in crafted {
             assert_eq!(plain_site_span(line).is_some(), vouched, "{line}");
             agrees(line, &file);
         }
         if let Ok(path) = std::env::var("GATK_RS_KNOWN_SITES_CHECK") {
             let text = std::fs::read_to_string(&path).expect("the file reads");
-            let file = htsjdk_vcf::reader::read_vcf(
+            let file = gatk_engine::feature_reader::read_vcf(
                 &text
                     .lines()
                     .take_while(|line| line.starts_with('#'))
@@ -18072,7 +18039,7 @@ fn pileup_summaries_streamed(
     let mut lines = lines;
     let (header_text, header_lines) = lines.read_header().ok()?;
     crate::vcf_stream::header_end(&header_text)?;
-    let vcf = htsjdk_vcf::reader::read_vcf(&header_text).ok()?;
+    let vcf = gatk_engine::feature_reader::read_vcf(&header_text).ok()?;
     let declares_allele_frequency = vcf.header.lines.iter().any(|line| {
         matches!(
             line,
@@ -20260,10 +20227,11 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
         Ok(file) => file,
         Err(BadRecord::Line(thrown)) => return Err(thrown),
         // A site that is not called keeps its genotypes unread, whatever they hold.
-        Err(BadRecord::Genotypes(..)) => {
-            htsjdk_vcf::reader::read_vcf_with(&text, htsjdk_vcf::reader::GenotypeParsing::Deferred)
-                .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?
-        }
+        Err(BadRecord::Genotypes(..)) => gatk_engine::feature_reader::read_vcf_with(
+            &text,
+            gatk_engine::feature_reader::GenotypeParsing::Deferred,
+        )
+        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?,
     };
 
     // `--only-output-calls-starting-in-intervals` is STARTS_IN by another name.
@@ -22454,7 +22422,7 @@ fn remove_nearby_indels_streamed(
         ));
     };
     let spacing = number_or(parser, "min-indel-spacing", 1);
-    let file = match htsjdk_vcf::reader::read_vcf(header_text) {
+    let file = match gatk_engine::feature_reader::read_vcf(header_text) {
         Ok(file) => file,
         Err(failure) => {
             return Err(unreadable(
@@ -22882,7 +22850,7 @@ fn update_vcf_sequence_dictionary_streamed(
             Thrown::command_line("Argument output was missing: Argument 'output' is required"),
         ));
     };
-    let file = match htsjdk_vcf::reader::read_vcf(header_text) {
+    let file = match gatk_engine::feature_reader::read_vcf(header_text) {
         Ok(file) => file,
         Err(failure) => {
             return Err(unreadable(
@@ -23108,8 +23076,8 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             )
         }
     };
-    let file =
-        htsjdk_vcf::reader::read_vcf(header_text).map_err(|failure| read_failure(failure.error))?;
+    let file = gatk_engine::feature_reader::read_vcf(header_text)
+        .map_err(|failure| read_failure(failure.error))?;
     let records = crate::vcf_stream::Records::new(body, &file, header_lines);
 
     // `onTraversalStart`: `ParsingUtils.isSorted` over the header's samples, by `compareTo`.
@@ -28545,7 +28513,7 @@ fn open_recal_stream(
 )> {
     let (_, mut reader) = open_feature_stream(path).ok()?;
     let (text, lines) = reader.read_header().ok()?;
-    let header = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    let header = gatk_engine::feature_reader::read_vcf(&text).ok()?;
     Some((header, reader, lines))
 }
 
@@ -31257,11 +31225,7 @@ fn load_stratification_engine(
             0,
             0,
         )
-        .map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: error.java_class(),
-            message: Some(error.message()),
-        })?;
+        .map_err(refused_intervals)?;
         if names.contains(name) {
             return Err(bad_input(
                 stratify::StratifyError::DuplicateTrack { name: name.clone() }.message(),
@@ -33584,7 +33548,7 @@ mod empty_list_element_tests {
             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
         let write = |info: &str| {
             let text = format!("{HEADER}chr1\t10\t.\tA\tC,G\t.\t.\t{info}\n");
-            let file = htsjdk_vcf::reader::read_vcf(&text).expect("a VCF");
+            let file = gatk_engine::feature_reader::read_vcf(&text).expect("a VCF");
             write_vcf_strict_or_lenient(false, &file.header, &file.records)
                 .unwrap_or_else(|_| panic!("{info}: refused"))
         };
@@ -33660,7 +33624,7 @@ mod overlap_index_tests {
                     2\t12\t.\tG\tC\t.\t.\t.\n\
                     1\t5\t.\tA\tT\t.\t.\t.\n\
                     1\t30\t.\tA\tT\t.\t.\t.\n";
-        let records = htsjdk_vcf::reader::read_vcf(text).unwrap().records;
+        let records = gatk_engine::feature_reader::read_vcf(text).unwrap().records;
         let index = OverlapIndex::new(&records);
         for contig in ["1", "2", "3"] {
             for start in 1..35i64 {

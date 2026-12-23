@@ -31,10 +31,10 @@
 //! dictionary is a refusal. A file with no dictionary at all is refused unless one was supplied
 //! separately.
 
+use gatk_engine::feature_reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::comparator::VariantContextComparator;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use htsjdk_vcf::merge::{smart_merge_headers, Source};
-use htsjdk_vcf::reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
 

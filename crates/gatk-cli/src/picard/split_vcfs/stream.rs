@@ -31,6 +31,7 @@ use std::path::Path;
 
 use gatk_barclay::Parser;
 use gatk_engine::bgzf::{Reader as BgzfReader, Writer as BgzfWriter, WriterExt as _};
+use gatk_engine::feature_reader::read_vcf;
 use gatk_tools::feature_codec::{feature_of_line, Codec};
 use gatk_tools::output_file::{special, Scratch};
 use gatk_tools::split_vcfs::{record_type, RecordType};
@@ -38,7 +39,6 @@ use htsjdk_tribble::index_write::Feature;
 use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator};
 use htsjdk_vcf::encoder::VcfEncoder;
 use htsjdk_vcf::header::HeaderLine;
-use htsjdk_vcf::reader::read_vcf;
 
 use super::super::output_type;
 use super::block;

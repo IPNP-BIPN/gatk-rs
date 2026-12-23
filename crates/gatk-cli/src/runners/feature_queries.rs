@@ -197,7 +197,7 @@ impl FeatureQueries {
             let header;
             (header, read) = lines.read_header().map_err(|_| refused())?;
             Codec::Vcf(Box::new(
-                htsjdk_vcf::reader::read_vcf(&header).map_err(|_| refused())?,
+                gatk_engine::feature_reader::read_vcf(&header).map_err(|_| refused())?,
             ))
         } else if claimed == Some(gatk_tools::feature_codec::Codec::Bed) {
             (lines.next_line(&mut String::new())).map_err(|_| refused())?;
@@ -899,7 +899,9 @@ mod tests {
                 text += &format!("{contig}\t{start}\t.\tA\t<DEL>\t.\t.\tEND={end}\n");
             }
         }
-        let whole = htsjdk_vcf::reader::read_vcf(&text).unwrap().records;
+        let whole = gatk_engine::feature_reader::read_vcf(&text)
+            .unwrap()
+            .records;
         let directory = std::env::temp_dir().join(format!("gatk-side-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         for name in ["side.vcf", "side.vcf.gz"] {

@@ -56,7 +56,7 @@ fn streamed(
 ) -> Option<std::io::Result<()>> {
     let mut lines = vcf_lines(input)?;
     let (header, header_lines) = lines.read_header().ok()?;
-    let vcf = htsjdk_vcf::reader::read_vcf(&header).ok()?;
+    let vcf = gatk_engine::feature_reader::read_vcf(&header).ok()?;
     let sequences = dictionary(&vcf.header)?;
 
     let output = std::path::Path::new(output);

@@ -5,6 +5,7 @@
 //! (the `Eager` branch of `read_vcf_with`) as an iterator: the same counter, the same `#` lines
 //! skipped without a count, and the same lazy genotype context over the line's own text.
 
+use gatk_engine::feature_reader::decode_line_with;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::variant_source::intervals_for_traversal;
 use htsjdk_vcf::genotype_parse::{
@@ -13,7 +14,7 @@ use htsjdk_vcf::genotype_parse::{
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header_parse::VcfVersion;
 use htsjdk_vcf::reader::VcfFile;
-use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes, RecordError};
+use htsjdk_vcf::record_parse::{InfoTypes, RecordError};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::VcfHeader;
 use std::collections::HashMap;
@@ -431,7 +432,8 @@ impl Records<'_> {
 pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     let mut fields = line.split('\t');
     let contig = fields.next()?;
-    let start: i64 = fields.next()?.parse().ok()?;
+    let start: i32 = fields.next()?.parse().ok()?;
+    let start = i64::from(start);
     let reference = fields.nth(1)?;
     let info = fields.nth(3)?;
     let has_end = info.split(';').any(|field| field.starts_with("END"));
@@ -452,14 +454,14 @@ fn ordinary(line: &str, genotypes: bool) -> bool {
     let (contig, start, id, reference) = (next(), next(), next(), next());
     let (alternates, quality, filter, info) = (next(), next(), next(), next());
     !contig.is_empty()
-        && start.parse::<i64>().is_ok()
+        && start.parse::<i32>().is_ok()
         && !id.is_empty()
         && bases(reference)
         && alternates.split(',').enumerate().all(|(index, allele)| {
             let mut before = alternates.split(',').take(index).chain([reference]);
             bases(allele) && !before.any(|other| other.eq_ignore_ascii_case(allele))
         })
-        && (quality == "." || quality.parse::<f64>().is_ok())
+        && (quality == "." || quality.parse::<f64>().is_ok_and(|quality| quality >= 0.0))
         && !matches!(filter, "" | "0")
         && !info.is_empty()
         && !info.contains(' ')
@@ -610,7 +612,7 @@ mod tests {
                     #a comment\n\
                     1\t20\t.\tG\tT\t.\t.\t.\tGT\t0/0\t./.\r\n\
                     1\tx\t.\tG\tT\t.\t.\t.\tGT\t0/0\t./.";
-        let whole = htsjdk_vcf::reader::read_vcf(text).unwrap_err();
+        let whole = gatk_engine::feature_reader::read_vcf(text).unwrap_err();
         let expected = match &whole.error {
             htsjdk_vcf::reader::ReadError::Record(error) => error.message().to_string(),
             other => panic!("{other:?}"),
@@ -629,14 +631,14 @@ mod tests {
         };
 
         let end = header_end(text).unwrap();
-        let file = htsjdk_vcf::reader::read_vcf(&text[..end]).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(&text[..end]).unwrap();
         let lines = text[..end].lines().count();
         check(Records::new(Body::Text(text[end..].lines()), &file, lines).collect());
 
         let mut reader = LineReader::new(Box::new(text.as_bytes()), true);
         let (header, count) = reader.read_header().unwrap();
         assert_eq!(count, lines);
-        let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(&header).unwrap();
         check(Records::new(Body::Stream(reader), &file, count).collect());
     }
 
@@ -645,7 +647,7 @@ mod tests {
     #[test]
     fn a_line_met_is_refused_as_the_codec_refuses_it() {
         let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(header).unwrap();
         let taken = |rest: &str| {
             let line = format!("1\t60\t{rest}");
             let mut records = Records::new(Body::Text("".lines()), &file, 2);
@@ -653,7 +655,8 @@ mod tests {
                 return false;
             };
             let (met, record) = (met.unwrap(), records.record(&line).unwrap());
-            let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{line}\n")).unwrap();
+            let whole =
+                gatk_engine::feature_reader::read_vcf(&format!("{header}{line}\n")).unwrap();
             assert_eq!((met.start, met.stop), (record.start, record.stop), "{rest}");
             assert_eq!([record], whole.records[..], "{rest}");
             true
@@ -721,9 +724,9 @@ mod tests {
                 self.0.stop as i32
             }
         }
-        let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{body}")).unwrap();
+        let whole = gatk_engine::feature_reader::read_vcf(&format!("{header}{body}")).unwrap();
         let spans: Vec<Span> = whole.records.iter().map(Span).collect();
-        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(header).unwrap();
         let interval = |contig: &str, start, end| SimpleInterval {
             contig: contig.to_string(),
             start,
@@ -775,7 +778,7 @@ mod tests {
     #[test]
     fn a_malformed_line_in_an_intervals_block_is_refused() {
         let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(header).unwrap();
         let intervals = [(140, 150), (180, 180)].map(|(start, end)| SimpleInterval {
             contig: "1".to_string(),
             start,

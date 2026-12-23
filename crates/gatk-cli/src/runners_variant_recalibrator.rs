@@ -509,7 +509,7 @@ fn read_feature_vcf_at(
     };
     // The records one at a time, as `read_vcf` decodes them; any refusal is the whole read's.
     let (header, body) = text.split_at(crate::vcf_stream::header_end(&text).unwrap_or(text.len()));
-    let file = htsjdk_vcf::reader::read_vcf(header).map_err(|_| refused(&text))?;
+    let file = gatk_engine::feature_reader::read_vcf(header).map_err(|_| refused(&text))?;
     let body = crate::vcf_stream::Body::Text(body.lines());
     for record in crate::vcf_stream::Records::new(body, &file, header.lines().count()) {
         let mut record = record.map_err(|_| refused(&text))?;

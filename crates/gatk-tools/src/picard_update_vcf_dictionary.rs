@@ -22,8 +22,8 @@
 //! the length and `assembly` when the sequence had `AS`. A sequence's `M5` and `UR` do not reach
 //! the VCF, so a round trip through this tool loses them whichever side they started on.
 
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::vcf_file::write_vcf;
 
 /// One sequence of the dictionary, as far as a contig line reads it.

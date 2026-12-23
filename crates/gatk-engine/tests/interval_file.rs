@@ -176,7 +176,7 @@ fn class_of(error: &IntervalArgumentError) -> &'static str {
         IntervalArgumentError::FeatureFileMalformed(_) => {
             "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile"
         }
-        IntervalArgumentError::FeatureCodecRefused(_) => "htsjdk.tribble.TribbleException",
+        IntervalArgumentError::FeatureCodecRefused { class, .. } => class,
         IntervalArgumentError::FeatureSourceFailed(_) => {
             "org.broadinstitute.hellbender.exceptions.GATKException"
         }

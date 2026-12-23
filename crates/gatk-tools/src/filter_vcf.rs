@@ -35,13 +35,13 @@
 
 use std::sync::Arc;
 
+use gatk_engine::feature_reader::{decode_line_with, read_vcf, ReadError, VcfFile};
 use htsjdk_vcf::encoder::{EncodeError, VcfEncoder};
 use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
 use htsjdk_vcf::genotype_type::compare_sample_names;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
-use htsjdk_vcf::reader::{read_vcf, ReadError, VcfFile};
-use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes};
+use htsjdk_vcf::record_parse::InfoTypes;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 use htsjdk_vcf::vcf_file::write_vcf;
 

@@ -90,7 +90,7 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
                 let headers: Vec<_> = texts
                     .iter()
                     .map(|text| {
-                        htsjdk_vcf::reader::read_vcf(text)
+                        gatk_engine::feature_reader::read_vcf(text)
                             .ok()
                             .map(|file| file.header)
                     })

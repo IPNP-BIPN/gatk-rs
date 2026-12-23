@@ -161,7 +161,7 @@ fn file_argument_class(error: &crate::interval_args::IntervalArgumentError) -> &
         File::LegacySemicolonSyntax(_) => {
             "org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue"
         }
-        File::FeatureCodecRefused(_) => "htsjdk.tribble.TribbleException",
+        File::FeatureCodecRefused { class, .. } => class,
         File::FeatureSourceFailed(_) => "org.broadinstitute.hellbender.exceptions.GATKException",
         File::MissingIndex(_) => {
             "org.broadinstitute.hellbender.exceptions.UserException$MissingIndex"
@@ -199,7 +199,10 @@ fn file_argument_message(error: &crate::interval_args::IntervalArgumentError) ->
                 absolute.display()
             )
         }
-        File::MissingIndex(message) => message.clone(),
+        File::MissingIndex(message)
+        | File::FeatureFileMalformed(message)
+        | File::FeatureSourceFailed(message)
+        | File::FeatureCodecRefused { message, .. } => message.clone(),
         File::LegacySemicolonSyntax(query) => format!(
             "Argument -L {query} has a bad value: The legacy -L \"interval1;interval2\" syntax is \
              no longer supported. Please use one -L argument for each interval or an interval file \

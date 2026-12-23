@@ -40,9 +40,9 @@
 //! A name with a space, a name that is a number, and the name the file already had are all
 //! accepted, and go into the column header as they are.
 
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::encoder::EncodeError;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
 use htsjdk_vcf::VcfHeader;

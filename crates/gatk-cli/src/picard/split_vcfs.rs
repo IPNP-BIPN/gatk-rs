@@ -10,10 +10,10 @@
 mod stream;
 
 use gatk_barclay::Parser;
+use gatk_engine::feature_reader::read_vcf;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use gatk_tools::output_file::{variant_format, VariantFormat};
 use gatk_tools::split_vcfs::{split_stream, RecordType, Split, SplitError};
-use htsjdk_vcf::reader::read_vcf;
 
 use super::{
     assert_readable, output_type, record_features, thrown, vcf_text, virtual_offsets, write_vcf,

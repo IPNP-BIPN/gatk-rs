@@ -34,9 +34,9 @@
 //! input's samples are kept and the header file's are discarded, so a sites-only header still
 //! writes the input's columns.
 
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::encoder::EncodeError;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::standard_header_lines::{standard_format_line, PRIMARY_KEYS};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;

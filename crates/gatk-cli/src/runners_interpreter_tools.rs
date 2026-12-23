@@ -1595,7 +1595,7 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     // text, which this read has already refused if it is malformed.
     let records_read = std::mem::take(&mut file.records).len();
     let read_records = || -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
-        let records = htsjdk_vcf::reader::read_vcf(&text)
+        let records = gatk_engine::feature_reader::read_vcf(&text)
             .map_err(|failure| Thrown::user(failure.error.message()))?
             .records;
         debug_assert_eq!(records.len(), records_read);

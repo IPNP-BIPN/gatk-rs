@@ -89,7 +89,8 @@ fn keep_noted(kept: &mut HashMap<String, Vec<Kept>>) {
             bytes
         };
         // A file the tool could read is one this parses; one it could not wrote no BCF.
-        let Ok(file) = htsjdk_vcf::reader::read_vcf(&String::from_utf8_lossy(&bytes)) else {
+        let Ok(file) = gatk_engine::feature_reader::read_vcf(&String::from_utf8_lossy(&bytes))
+        else {
             continue;
         };
         let encoder = VcfEncoder::new(&file.header);
@@ -180,7 +181,7 @@ pub(crate) fn positions(text: &str) -> Result<(Vec<i64>, i64), Thrown> {
 /// The header and records a VCF text is written from: each line that renders a record read from
 /// a BCF over the same samples is that record, which `take` uses up; any other is parsed back.
 fn records_of(text: &str, take: bool) -> Result<(VcfHeader, Vec<Encoded>), Thrown> {
-    let file = htsjdk_vcf::reader::read_vcf(text)
+    let file = gatk_engine::feature_reader::read_vcf(text)
         .map_err(|failure| thrown(failure.error.class(), failure.error.message()))?;
     let lines = text
         .split_inclusive('\n')
@@ -563,7 +564,7 @@ mod tests {
             ##contig=<ID=chr1,length=100>\n\
             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
             chr1\t5\t.\tA\tC\t9\t.\tReadPosRankSum=1.5;QD=2.0;MQ=60.0;DP=7;AN=2;AC=1\n";
-        let file = htsjdk_vcf::reader::read_vcf(text).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(text).unwrap();
         let record = VariantContext {
             genotypes: GenotypesContext::new(Vec::new()),
             ..file.records[0].clone()

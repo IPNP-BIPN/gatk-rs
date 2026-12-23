@@ -543,7 +543,7 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     }
     // Block compressed or not, as `CountVariantsSpark` opens it.
     let (_, text) = open_feature_input(&variant)?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    let file = gatk_engine::feature_reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: failure.error.class(),
         message: Some(failure.error.message()),
@@ -677,7 +677,7 @@ fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
         return None;
     }
     let (text, header_lines) = reader.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
     if !file.header.samples.is_empty() {
         return None;
     }
@@ -2350,7 +2350,7 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
         ));
     }
     let (_, text) = open_feature_input(&complex_vcf)?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    let file = gatk_engine::feature_reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: failure.error.class(),
         message: Some(failure.error.message()),
@@ -2433,7 +2433,7 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
 /// `new FeatureDataSource<>(path, ...)` on a VCF, whose refusal of a missing file names it as a URI.
 fn sv_feature_file(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
     let (_, text) = open_feature_input(path)?;
-    htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    gatk_engine::feature_reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: failure.error.class(),
         message: Some(failure.error.message()),

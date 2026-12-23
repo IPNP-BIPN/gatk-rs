@@ -1198,7 +1198,9 @@ impl IndexedResource {
         Some(IndexedResource {
             path: path.to_string(),
             index: index.into_iter().collect(),
-            file: Box::leak(Box::new(htsjdk_vcf::reader::read_vcf(&header).ok()?)),
+            file: Box::leak(Box::new(
+                gatk_engine::feature_reader::read_vcf(&header).ok()?,
+            )),
             header_lines,
             contig: String::new(),
             records: None,
