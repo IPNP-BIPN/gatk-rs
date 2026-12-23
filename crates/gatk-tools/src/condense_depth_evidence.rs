@@ -188,8 +188,10 @@ pub fn condense(
 /// `DepthEvidenceCodec.readActualHeader` and then `decode` over every other line: the header's
 /// sample names and the records.
 ///
-/// The header is the FIRST line whatever it holds, its columns after the third being the samples.
-/// Only a later line beginning `#Chr` is skipped; any other line is a record, and a count is
+/// shortcut: the well-formed files of the golden test, whose first line is the `#Chr` header. The
+/// tools read through `sv_evidence_text`, which also takes a first line without it as a record.
+///
+/// A later line beginning `#Chr` is skipped; any other line is a record, and a count is
 /// `Integer.parseUnsignedInt`, so a value up to `2^32 - 1` is read and wraps to a negative int.
 ///
 /// `Err` is a file the codec refuses, carrying what is wrong with it. The refusal the reference

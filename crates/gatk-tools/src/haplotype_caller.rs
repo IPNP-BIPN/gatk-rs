@@ -42,7 +42,9 @@ use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
 use crate::haplotype_caller_engine::{
     ActiveRegionEvaluator, ActivityState, ActivityType, IsActiveArguments,
 };
-use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments, VariantResources};
+use crate::hc_genotyping::{
+    CallAnnotator, Features, HcGenotypingArguments, RegionResources, VariantResources,
+};
 use crate::hc_region::{
     assembler_from, genotype_ahead, genotype_region, prepare_region, Ahead, AssemblerArguments,
     CallRegionContext, Prepared, RegionAssemblyArguments, RegionAssemblyError,
@@ -243,10 +245,11 @@ pub struct PdhmmArguments {
     pub results_file: Option<std::path::PathBuf>,
 }
 
-/// The fully qualified class a `class: message` names, `java.lang.` or GATK's own.
+/// The fully qualified class a `class: message` names, `java.lang.`, GATK's or htsjdk's.
 fn thrown_class(message: &str) -> Option<&str> {
     let (class, _) = message.split_once(": ")?;
-    let qualified = class.starts_with("java.lang.") || class.starts_with("org.broadinstitute.");
+    let packages = ["java.lang.", "org.broadinstitute.", "htsjdk."];
+    let qualified = packages.iter().any(|package| class.starts_with(package));
     (qualified && !class.contains(' ')).then_some(class)
 }
 
@@ -869,14 +872,17 @@ fn call_variants_into<T: Send>(
                     while arguments.intervals_apart && group[interval].end < span.start {
                         (interval, first) = (interval + 1, true);
                     }
-                    let records = resources.of(&span);
+                    // Only an active region's calls ask for features.
+                    let records = (region.is_active())
+                        .then(|| resources.of(region.padded_span()))
+                        .flatten();
                     Some(Ok((traversed, region_loci, local, records, (rows, first))))
                 },
                 prepare: |(mut traversed, region_loci, local, records, rows): (
                     TraversedRegion,
                     Option<Vec<_>>,
                     _,
-                    _,
+                    Option<RegionResources>,
                     _,
                 )| {
                     let context = CallRegionContext {
@@ -892,7 +898,7 @@ fn call_variants_into<T: Send>(
                                 Some(ploidy) => &custom_apart[&ploidy],
                                 None => &apart,
                             };
-                            genotype_ahead(prepared, &context, engine, annotator, &records)
+                            genotype_ahead(prepared, &context, engine, annotator, records.as_ref())
                                 .map_err(region_failure)?
                         } else {
                             Ahead::InTurn(prepared)
@@ -944,13 +950,19 @@ fn call_variants_into<T: Send>(
                                 local_engine,
                                 Some(CallAnnotator {
                                     engine: annotator,
-                                    resources: &records,
+                                    resources: match &records {
+                                        Some(records) => Features::Read(records),
+                                        None => Features::InTurn(resources),
+                                    },
                                     random,
                                 }),
                             )
                             .map_err(region_failure)?,
                         ),
                     });
+                    if let Some(records) = &records {
+                        resources.follow(records);
+                    }
                     Ok(())
                 },
             },

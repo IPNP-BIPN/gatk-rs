@@ -3,6 +3,7 @@
 //! genotyping engine's memory) stays in order on the calling thread, and the output is written
 //! behind it.
 
+use crate::main_entry::Thrown;
 use gatk_engine::assembly_region_walker::{RegionWalk, Step, WalkedWindow, WalkerError, Window};
 use gatk_engine::java_random::JavaRandom;
 use std::collections::{HashMap, VecDeque};
@@ -43,24 +44,45 @@ pub fn write_behind<T: Send, O>(
 
 /// What `read` streams for each question, asked in turn, read ahead of `work` on a thread of its own
 /// when there is more than one.
+///
+/// An exception thrown while an item is read takes that item's place, whatever the number of
+/// threads: `work` meets it in its turn, and what fails before it is what the run ends with.
 pub fn read_ahead<'r, Q: Clone + Send, T: Send + 'static, O>(
-    read: impl Fn(&Q) -> Box<dyn Iterator<Item = T> + 'r> + Send,
-    work: impl FnOnce(&dyn Fn(&Q) -> Box<dyn Iterator<Item = T> + 'r>) -> O,
+    read: impl Fn(&Q) -> Stream<'r, T> + Send,
+    work: impl FnOnce(&dyn Fn(&Q) -> Stream<'r, T>) -> O,
+) -> O {
+    read_ahead_on(threads(), read, work)
+}
+
+/// Items as they are read, or why one cannot be.
+pub type Stream<'r, T> = Box<dyn Iterator<Item = Result<T, Thrown>> + 'r>;
+
+fn read_ahead_on<'r, Q: Clone + Send, T: Send + 'static, O>(
+    threads: usize,
+    read: impl Fn(&Q) -> Stream<'r, T> + Send,
+    work: impl FnOnce(&dyn Fn(&Q) -> Stream<'r, T>) -> O,
 ) -> O {
     use std::sync::mpsc::{channel, sync_channel, SyncSender};
     /// How many are handed over at once, and how many times before the reader waits.
     const TOGETHER: usize = 256;
     const AHEAD: usize = 8;
-    if threads() <= 1 {
+    let read = move |question: &Q| -> Stream<'r, T> {
+        let mut items = Thrown::catch(|| Ok(read(question)))
+            .unwrap_or_else(|thrown| Box::new(std::iter::once(Err(thrown))));
+        Box::new(std::iter::from_fn(move || {
+            Thrown::catch(|| items.next().transpose()).transpose()
+        }))
+    };
+    if threads <= 1 {
         return work(&read);
     }
     std::thread::scope(|scope| {
-        let (ask, asked) = channel::<(Q, SyncSender<Vec<T>>)>();
+        let (ask, asked) = channel::<(Q, SyncSender<Vec<Result<T, Thrown>>>)>();
         let reader = scope.spawn(move || {
             for (question, answer) in asked {
                 let mut stream = read(&question);
                 loop {
-                    let some: Vec<T> = stream.by_ref().take(TOGETHER).collect();
+                    let some: Vec<_> = stream.by_ref().take(TOGETHER).collect();
                     // The stream is over, or nobody reads it any more.
                     if some.is_empty() || answer.send(some).is_err() {
                         break;
@@ -68,7 +90,7 @@ pub fn read_ahead<'r, Q: Clone + Send, T: Send + 'static, O>(
                 }
             }
         });
-        // Only a reader that panicked is gone, and its streams end there.
+        // Only a reader that panicked, by a fault of the port's, is gone, and its streams end there.
         let out = work(&|question| {
             let (answer, stream) = sync_channel(AHEAD);
             let _ = ask.send((question.clone(), answer));
@@ -260,6 +282,85 @@ pub fn each_in_order<J: Send, R: Send, E>(
     })
 }
 
+/// [`each_in_order`] for jobs that may fail to come, with `finish` on a thread of its own: jobs that
+/// take a while to pull and answers that take a while to finish would, one after the other, hold up
+/// the threads. The first failure of either ends it, once every answer before it is finished.
+pub fn each_in_order_apart<J: Send, R: Send, E: Send>(
+    threads: usize,
+    jobs: impl Iterator<Item = Result<J, E>>,
+    work: impl Fn(J) -> R + Sync,
+    mut finish: impl FnMut(R) -> Result<(), E> + Send,
+) -> Result<(), E> {
+    let mut failed = false;
+    let jobs = jobs.take_while(|job| !std::mem::replace(&mut failed, job.is_err()));
+    let work = |job: Result<J, E>| job.map(&work);
+    let mut finish = move |answer: Result<R, E>| finish(answer?);
+    if threads <= 1 {
+        return each_in_order(threads, jobs, work, finish);
+    }
+    std::thread::scope(|scope| {
+        let (give, answers) = std::sync::mpsc::sync_channel(threads);
+        let finisher = scope.spawn(move || answers.into_iter().try_for_each(&mut finish));
+        // A finisher that failed takes no more answers, and no more jobs are pulled then.
+        let _ = each_in_order(threads, jobs, work, |answer| give.send(answer));
+        drop(give);
+        (finisher.join()).unwrap_or_else(|panic| resume_unwind(panic))
+    })
+}
+
+/// How many items that are little work each, such as reads, a thread takes at once.
+const BATCH: usize = 128;
+
+/// The items by [`BATCH`]es, an error after the last batch before it.
+pub fn batches<T, E>(
+    items: impl Iterator<Item = Result<T, E>>,
+) -> impl Iterator<Item = Result<Vec<T>, E>> {
+    let mut items = items.fuse();
+    let mut failure = None;
+    std::iter::from_fn(move || {
+        let mut batch = Vec::new();
+        while failure.is_none() && batch.len() < BATCH {
+            match items.next() {
+                Some(Ok(item)) => batch.push(item),
+                Some(Err(error)) => failure = Some(error),
+                None => break,
+            }
+        }
+        match batch.is_empty() {
+            true => failure.take().map(Err),
+            false => Some(Ok(batch)),
+        }
+    })
+}
+
+/// Things that are costly to make and that one piece of work leaves for the next, so that there are
+/// no more of them than threads.
+pub struct Spares<T>(Mutex<Vec<T>>);
+
+impl<T> Default for Spares<T> {
+    fn default() -> Self {
+        Spares(Mutex::default())
+    }
+}
+
+impl<T> Spares<T> {
+    pub fn take(&self, new: impl FnOnce() -> T) -> T {
+        let spare = self.0.lock().expect("no panic holds it").pop();
+        spare.unwrap_or_else(new)
+    }
+
+    pub fn put(&self, thing: T) {
+        self.0.lock().expect("no panic holds it").push(thing);
+    }
+
+    pub fn with<R>(&self, new: impl FnOnce() -> T, work: impl FnOnce(&mut T) -> R) -> R {
+        let mut thing = self.take(new);
+        let result = work(&mut thing);
+        self.put(thing);
+        result
+    }
+}
+
 /// An iterator any thread takes from, each item by its number.
 pub struct Numbered<I> {
     /// The number of the next item.
@@ -439,6 +540,7 @@ mod tests {
     use gatk_engine::assembly_region_walker::{make_read_shards, Downsampler, WalkerReads};
     use gatk_engine::downsampling::positional_downsample_with;
     use gatk_engine::interval::SimpleInterval;
+    use gatk_engine::java_exception;
     use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
     use htsjdk_bam::record::BamRecord;
 
@@ -589,13 +691,42 @@ mod tests {
     /// Streams longer than what is held, left before their end or empty, and asked for again.
     #[test]
     fn what_is_read_ahead_is_what_is_read() {
-        let read = |from: &u32| -> Box<dyn Iterator<Item = u32>> { Box::new(*from..5_000) };
+        let read = |from: &u32| -> Stream<'_, u32> { Box::new((*from..5_000).map(Ok)) };
         let asked = [(0, 5_000), (10, 3), (4_999, 9), (5_000, 1), (0, 4_000)];
         let ahead = read_ahead(read, |stream| {
-            asked.map(|(from, most)| stream(&from).take(most).collect::<Vec<_>>())
+            asked.map(|(from, most)| stream(&from).take(most).flatten().collect::<Vec<_>>())
         });
-        let here = asked.map(|(from, most)| read(&from).take(most).collect::<Vec<_>>());
+        let here = asked.map(|(from, most)| read(&from).take(most).flatten().collect::<Vec<_>>());
         assert_eq!(ahead, here);
+    }
+
+    /// A job that fails while the reader is already past an exception further on, and the exception
+    /// alone.
+    #[test]
+    fn the_first_failure_wins_over_what_is_read_ahead() {
+        let read = |_: &()| -> Stream<'_, u32> {
+            Box::new((0..900).map(|item| match item {
+                600 => java_exception::throw("java.lang.IllegalStateException", "read".to_string()),
+                _ => Ok(item),
+            }))
+        };
+        for threads in [1, 2, 8] {
+            let run = |fails: u32| {
+                let outcome = read_ahead_on(threads, read, |stream| {
+                    let job = |item: Result<u32, Thrown>| {
+                        std::thread::sleep(std::time::Duration::from_micros(20));
+                        match item? {
+                            item if item == fails => Err(Thrown::user("region")),
+                            _ => Ok(()),
+                        }
+                    };
+                    each_in_order(threads, stream(&()), job, |answer| answer)
+                });
+                outcome.expect_err("one fails").message
+            };
+            assert_eq!(run(590).as_deref(), Some("region"), "{threads}");
+            assert_eq!(run(610).as_deref(), Some("read"), "{threads}");
+        }
     }
 
     #[test]
@@ -619,6 +750,42 @@ mod tests {
             );
             assert_eq!(outcome, Err("150"));
             assert_eq!(seen, (0..=150u64).map(|job| job * job).collect::<Vec<_>>());
+        }
+    }
+
+    /// Batches or single items, finished on a thread of its own or not: the items finished are those
+    /// before the first failure of either side.
+    #[test]
+    fn finishing_apart_ends_at_the_first_failure() {
+        let last = 3 * BATCH + 7;
+        for (refused, pulled, ends) in [
+            (usize::MAX, usize::MAX, None),
+            (BATCH + 1, usize::MAX, Some("refused")),
+            (usize::MAX, BATCH + 1, Some("pulled")),
+            (2 * BATCH, 2 * BATCH + 1, Some("refused")),
+            (40, 41, Some("refused")),
+        ] {
+            for threads in [1, 3] {
+                let items = (0..last).map(|item| match item == pulled {
+                    true => Err("pulled"),
+                    false => Ok(item),
+                });
+                let mut finished = Vec::new();
+                let mut finish = |batch: Vec<usize>| {
+                    batch.into_iter().try_for_each(|item| {
+                        if item == refused {
+                            return Err("refused");
+                        }
+                        finished.push(item);
+                        Ok(())
+                    })
+                };
+                let outcome =
+                    each_in_order_apart(threads, batches(items), |batch| batch, &mut finish);
+                assert_eq!(outcome.err(), ends);
+                let expected = last.min(refused).min(pulled);
+                assert_eq!(finished, (0..expected).collect::<Vec<_>>());
+            }
         }
     }
 

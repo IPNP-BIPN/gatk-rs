@@ -58,11 +58,11 @@
 use gatk_engine::genotype_index::GenotypeIndexError;
 use gatk_engine::java_hash::compare_strings;
 use gatk_engine::java_regex::{self, PatternSyntaxError};
-use gatk_engine::jexl::{
-    create_expression, create_expression_with_methods, Expression, JexlError, Value as JexlValue,
-};
+use gatk_engine::jexl::{create_expression, Expression, JexlError};
 use gatk_engine::subset_alleles::{subset_alleles, AssignmentMethod, Genotype};
 use gatk_engine::variant_context_utils::{never_trimmed, trim_alleles, Allele, Variant};
+
+use crate::jexl_match::{self, Names, Refusal};
 
 /// The four sample arguments and the flag that forgives a missing name.
 #[derive(Debug, Clone, Default)]
@@ -246,37 +246,6 @@ impl SortedSet {
 mod tests {
     use super::*;
 
-    /// `vc.getGenotype("S")` over a filtered half call, `./C`.
-    #[test]
-    fn a_select_expression_calls_the_genotype_s_methods() {
-        use htsjdk_vcf::allele::Allele;
-        let alleles = vec![Allele::no_call(), Allele::create(b"C", false).unwrap()];
-        let mut genotype = htsjdk_vcf::variant::Genotype::new("S", alleles);
-        genotype.dp = Some(3);
-        genotype.filters = Some("lowGQ".to_string());
-        let record = FilterRecord {
-            id: String::new(),
-            filters: Vec::new(),
-            info: Default::default(),
-            genotype_fields: vec![genotype_jexl_context(&genotype)],
-            genotype_objects: vec![("S".to_string(), Default::default())],
-            genotypes_read: Default::default(),
-        };
-        let sample = JexlValue::Str("S".to_string());
-        let get = ("getGenotype".to_string(), vec![sample]);
-        let call = |name: &str| vc_method(&record, "vc", &[get.clone(), (name.into(), vec![])]);
-        for name in ["isCalled", "isMixed", "isAvailable", "isFiltered"] {
-            assert_eq!(call(name).unwrap(), JexlValue::Bool(true), "{name}");
-        }
-        for name in ["isHom", "isHomRef", "isHet", "isHomVar", "isNoCall"] {
-            assert_eq!(call(name).unwrap(), JexlValue::Bool(false), "{name}");
-        }
-        assert_eq!(call("getDP").unwrap(), JexlValue::Int(3));
-        assert_eq!(call("getGQ").unwrap(), JexlValue::Int(-1));
-        assert!(call("isHetNonRef").is_err());
-        assert!(record.genotypes_read.get());
-    }
-
     /// The rows of the corpus's `sv_trio.vcf` (dad, kid, mom), against `fam1`'s one child.
     #[test]
     fn mendelian_violations_judge_complete_trios_only() {
@@ -296,7 +265,9 @@ mod tests {
             samples: names(&["dad", "kid", "mom"]),
         };
         let family: Vec<Family> = vec![(Some("mom".into()), Some("dad".into()), "kid".into())];
-        let judged = |record: &Record, gq: f64| has_mendelian_violation(record, &family, gq);
+        let judged = |record: &Record, gq: f64| {
+            has_mendelian_violation(record, &family, gq).expect("a diploid child")
+        };
         assert!(judged(&trio("0/0", "0/1", 40, "0/0"), 0.0));
         assert!(!judged(&trio("0/1", "0/1", 40, "0/0"), 0.0));
         assert!(judged(&trio("1/1", "0/0", 40, "0/0"), 0.0));
@@ -308,11 +279,13 @@ mod tests {
         assert!(!judged(&trio("0/0", "0/0", 40, "0/0"), 0.0));
         // A child the PED names but the record does not carry is skipped, not refused.
         let orphan: Vec<Family> = vec![(Some("mom".into()), None, "kid".into())];
-        assert!(!has_mendelian_violation(
-            &trio("0/0", "1/1", 40, "0/0"),
-            &orphan,
-            0.0
-        ));
+        let judged = |kid: &str, families: &[Family]| {
+            has_mendelian_violation(&trio("0/0", kid, 40, "0/0"), families, 0.0)
+        };
+        assert_eq!(judged("1/1", &orphan), Some(false));
+        // `getAlleles().get(1)` of a haploid child, unless all three are homozygous reference.
+        assert_eq!(judged("1", &family), None);
+        assert_eq!(judged("0", &family), Some(false));
     }
 
     fn names(values: &[&str]) -> Vec<String> {
@@ -436,6 +409,19 @@ pub fn into_subset(
     if kept.iter().all(|kept| *kept) && kept_alleles.len() == allele_count {
         return Ok(record);
     }
+
+    // `Genotype.hasGQ` and `hasDP`: a field written -1 is one the genotype does not have.
+    // shortcut: htsjdk-rs's reader is the place for it, for every tool; move it there when decision
+    // 0056 lets that crate change.
+    let mut record = record;
+    for genotype in &mut record.variant.genotypes {
+        genotype.gq = genotype.gq.filter(|gq| *gq != -1);
+        genotype.dp = genotype.dp.filter(|dp| *dp != -1);
+    }
+    let kept_genotypes = || {
+        let columns = record.variant.genotypes.iter().zip(&kept);
+        columns.filter(|(_, kept)| **kept).map(|(call, _)| call)
+    };
 
     // The depth is summed over the kept samples' ORIGINAL genotypes (`originalVC.getGenotype`),
     // so a DP the subsetting clears still counts, skipping the filtered ones, and written only
@@ -753,9 +739,8 @@ pub struct FilterArguments {
     pub select_genotype_expressions: Vec<String>,
     pub invert_select: bool,
     pub apply_jexl_filters_first: bool,
-    /// The two lists compiled, at the first record that evaluates them: `None` for one that does
-    /// not compile.
-    pub compiled: std::cell::OnceCell<[Vec<Option<Expression>>; 2]>,
+    /// The two lists compiled, at the first record that evaluates them, in the order they are.
+    pub compiled: std::cell::OnceCell<[Vec<Compiled>; 2]>,
 }
 
 impl Default for FilterArguments {
@@ -787,14 +772,6 @@ impl Default for FilterArguments {
 }
 
 impl FilterArguments {
-    /// Whether a `--select` expression calls a method, which [`vc_method`] answers from the
-    /// record's genotypes.
-    pub fn calls_methods(&self) -> bool {
-        let lacks =
-            |text: &String| matches!(create_expression(text), Err(JexlError::Unsupported(_)));
-        self.select_expressions.iter().any(lacks)
-    }
-
     /// `considerFilteredGenotypes`: the gate runs only where an argument moved a default.
     fn consider_filtered_genotypes(&self) -> bool {
         self.max_filtered_genotypes != i32::MAX
@@ -808,6 +785,9 @@ impl FilterArguments {
     }
 }
 
+/// An expression, and its place on the command line.
+pub type Compiled = (usize, Result<Expression, JexlError>);
+
 /// What an expression can refuse with, both of which reach the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectError {
@@ -819,22 +799,23 @@ pub enum SelectError {
         text: String,
         genotype: bool,
     },
-    /// The expression evaluated to something that is not a Boolean, which the reference CASTS
-    /// rather than tests: `(Boolean) filter.evaluate(...)`. A `--select QUAL` is a Double there and
-    /// the JVM's own `ClassCastException` reaches the handler, which prints its class and ends the
-    /// run at three. Carries the class the value had, because the message names it twice.
-    NotBoolean { class: &'static str },
+    /// What the reference lets through: a value that is no Boolean, which it CASTS rather than
+    /// tests, or another exception of the evaluation.
+    Thrown {
+        class: &'static str,
+        message: String,
+    },
+    /// An expression the port does not evaluate.
+    NotPorted(String),
 }
 
 impl SelectError {
     pub fn message(&self) -> String {
         match self {
-            SelectError::Invalid { index, genotype } => format!(
-                "Invalid JEXL expression detected for {}-{index}\nSee \
-                 https://gatk.broadinstitute.org/hc/en-us/articles/360035891011-JEXL-filtering-expressions \
-                 for documentation on using JEXL in GATK",
-                if *genotype { "select-genotype" } else { "select" }
-            ),
+            SelectError::Invalid { index, genotype } => user_error(&format!(
+                "Invalid JEXL expression detected for {}select-{index}",
+                if *genotype { "genotype-" } else { "" }
+            )),
             // The reference's own string, missing the space after the argument name.
             SelectError::Unparseable {
                 index,
@@ -845,12 +826,13 @@ impl SelectError {
                  Please see the JEXL docs for correct syntax.",
                 if *genotype { "genotype-" } else { "" }
             ),
-            // The JVM's message for a failed cast, which names the class, the target, and the
-            // module and loader both live in.
-            SelectError::NotBoolean { class } => format!(
-                "class {class} cannot be cast to class java.lang.Boolean ({class} and \
-                 java.lang.Boolean are in module java.base of loader 'bootstrap')"
-            ),
+            // A `NumberFormatException` is an `IllegalArgumentException`, so the tool catches it.
+            SelectError::Thrown {
+                class: "java.lang.NumberFormatException",
+                message,
+            } => user_error(message),
+            SelectError::Thrown { message, .. } => message.clone(),
+            SelectError::NotPorted(what) => format!("JEXL construct not ported: {what}"),
         }
     }
 
@@ -858,215 +840,23 @@ impl SelectError {
         match self {
             SelectError::Invalid { .. } => "org.broadinstitute.hellbender.exceptions.UserException",
             SelectError::Unparseable { .. } => "java.lang.IllegalArgumentException",
-            SelectError::NotBoolean { .. } => "java.lang.ClassCastException",
+            SelectError::Thrown {
+                class: "java.lang.NumberFormatException",
+                ..
+            } => "org.broadinstitute.hellbender.exceptions.UserException",
+            SelectError::Thrown { class, .. } => class,
+            SelectError::NotPorted(_) => "gatk_rs::PortLimitation",
         }
     }
 }
 
-/// The Java class a JEXL value has, which a failed cast to Boolean names.
-///
-/// The engine's literals are the reference's: a real is a Float unless it needs a Double, an
-/// integer is an Integer unless it needs a Long, and a variable's value keeps whatever class the
-/// context put in it. `QUAL` is a Double, which is the one this port has measured.
-fn jexl_value_class(value: &JexlValue) -> &'static str {
-    match value {
-        JexlValue::Null => "null",
-        JexlValue::Bool(_) => "java.lang.Boolean",
-        JexlValue::Int(_) => "java.lang.Integer",
-        JexlValue::Long(_) => "java.lang.Long",
-        JexlValue::Float(_) => "java.lang.Float",
-        JexlValue::Double(_) => "java.lang.Double",
-        JexlValue::Str(_) => "java.lang.String",
-    }
-}
-
-/// As much of a record as the filtering reads, beside the [`Record`] the subsetting works on.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct FilterRecord {
-    pub id: String,
-    /// The FILTER column: empty for `.` or `PASS`, the names otherwise.
-    pub filters: Vec<String>,
-    /// The names an expression reads, TYPED as `VariantJEXLContext` hands them over: `POS` is an
-    /// `Integer`, `QUAL` a `Double`, an INFO attribute the `String` htsjdk's codec decoded it to.
-    /// A `Number=A` field decodes to a list, so its value here is `[2]` or `[1, 1]`, and nothing
-    /// numeric compares against that: an expression over a per-allele annotation is a refusal
-    /// rather than a false, which is what the golden holds.
-    pub info: gatk_engine::jexl::Context,
-    /// Per sample, the fields a genotype expression reads.
-    pub genotype_fields: Vec<gatk_engine::jexl::Context>,
-    /// Per sample, in the same order: its name and its extended attributes alone, which is what
-    /// `vc.getGenotype(name).getExtendedAttribute(key)` reads.
-    pub genotype_objects: Vec<(String, gatk_engine::jexl::Context)>,
-    /// Whether an expression has read a genotype, which decodes the record's: they are then written
-    /// rebuilt, where untouched ones are written as the file's own text.
-    pub genotypes_read: std::cell::Cell<bool>,
-}
-
-/// The methods a `--select` expression may call on `vc`, as `VariantJEXLContext` hands JEXL the
-/// VariantContext itself: `getGenotype(name)`, then `getGQ()`, `getDP()`, `isFiltered()`, a
-/// predicate on the call's type or `getExtendedAttribute(key)` on it. A sample the record lacks is
-/// a null Genotype, and a method on null is the strict engine's `JexlException`.
-///
-/// shortcut: only these methods are answered and any other is refused; extend this match when a
-/// replay reaches another.
-fn vc_method(
-    record: &FilterRecord,
-    root: &str,
-    chain: &[(String, Vec<JexlValue>)],
-) -> Result<JexlValue, JexlError> {
-    {
-        let unsupported = || {
-            JexlError::Unsupported(format!(
-                "method call {root}.{}(...)",
-                chain
-                    .iter()
-                    .map(|(method, _)| method.as_str())
-                    .collect::<Vec<_>>()
-                    .join("(...).")
-            ))
-        };
-        let [(get, arguments), (method, method_arguments)] = chain else {
-            return Err(unsupported());
-        };
-        let (true, [JexlValue::Str(sample)]) =
-            (root == "vc" && get == "getGenotype", arguments.as_slice())
-        else {
-            return Err(unsupported());
-        };
-        record.genotypes_read.set(true);
-        let Some(index) = record
-            .genotype_objects
-            .iter()
-            .position(|(name, _)| name == sample)
-        else {
-            return Err(JexlError::NullReceiver(format!(
-                "{method} on a null Genotype"
-            )));
-        };
-        let fields = &record.genotype_fields[index];
-        let flag = |name: &str, on: &str| {
-            Ok(JexlValue::Bool(
-                fields.get(name) == Some(&JexlValue::Str(on.to_string())),
-            ))
-        };
-        match (method.as_str(), method_arguments.as_slice()) {
-            ("getGQ", []) => Ok(fields.get("GQ").cloned().unwrap_or(JexlValue::Int(-1))),
-            ("getDP", []) => Ok(fields.get("DP").cloned().unwrap_or(JexlValue::Int(-1))),
-            (
-                "isHom" | "isHomRef" | "isHet" | "isHomVar" | "isCalled" | "isNoCall" | "isMixed"
-                | "isAvailable",
-                [],
-            ) => flag(method, "1"),
-            ("isFiltered", []) => flag("isPassFT", "0"),
-            ("getExtendedAttribute", [JexlValue::Str(key)]) => Ok(record.genotype_objects[index]
-                .1
-                .get(key)
-                .cloned()
-                .unwrap_or(JexlValue::Null)),
-            _ => Err(unsupported()),
-        }
-    }
-}
-
-/// `GenotypeJEXLContext.get` for one genotype, in its order: the fixed map, then
-/// `getAnyAttribute`, then a name the genotype's filters contain. What none of them knows falls
-/// through to the variant's context, which [`passes_jexl_filters`] lays underneath.
-///
-/// The fixed map is `"1"`/`"0"` text for every `is*` name, `GT` as `getGenotypeString()`, `FT` as
-/// the filter text or `PASS`, and `GQ` as `getGQ()`, an `Integer` that is -1 when there is none.
-/// `isFiltered()` is asked rather than `filters` read, because htsjdk-rs holds a genotype
-/// `FT=PASS` as `Some("")` where htsjdk holds null. `getAnyAttribute` makes `DP` an `Integer` and
-/// `AD`/`PL` lists, which an expression sees as their `toString`; the rest are the codec's text.
-/// `g`, the Genotype object itself, is not here: its only use is a method call, which the engine
-/// refuses.
-pub fn genotype_jexl_context(
-    genotype: &htsjdk_vcf::variant::Genotype,
-) -> gatk_engine::jexl::Context {
-    let flag = |value: bool| JexlValue::Str(if value { "1" } else { "0" }.to_string());
-    let java_list = |values: &Vec<i32>| {
-        let items: Vec<String> = values.iter().map(|value| value.to_string()).collect();
-        JexlValue::Str(format!("[{}]", items.join(", ")))
-    };
-    let mut fields: gatk_engine::jexl::Context = genotype
-        .extended
-        .iter()
-        .map(|(key, value)| {
-            (
-                key.clone(),
-                JexlValue::Str(value.format().unwrap_or_default()),
-            )
-        })
-        .collect();
-    if let Some(dp) = genotype.dp {
-        fields.insert("DP".to_string(), JexlValue::Int(dp));
-    }
-    if let Some(ad) = &genotype.ad {
-        fields.insert("AD".to_string(), java_list(ad));
-    }
-    if let Some(pl) = &genotype.pl {
-        fields.insert("PL".to_string(), java_list(pl));
-    }
-    let filtered = genotype.is_filtered();
-    // `getFilters()`: `GenotypeBuilder.filters(List)` sorts two or more names before joining them,
-    // where htsjdk-rs keeps the order the FT field was written in.
-    let filters = genotype
-        .filters
-        .as_ref()
-        .filter(|_| filtered)
-        .map(|filters| {
-            let mut names: Vec<&str> = filters.split(';').collect();
-            names.sort_unstable();
-            names.join(";")
-        });
-    let separator = if genotype.phased { "|" } else { "/" };
-    let alleles: Vec<String> = genotype
-        .alleles
-        .iter()
-        .map(|allele| allele.base_string())
-        .collect();
-    let fixed = [
-        (
-            "GT",
-            JexlValue::Str(if alleles.is_empty() {
-                "NA".to_string()
-            } else {
-                alleles.join(separator)
-            }),
-        ),
-        ("isHom", flag(genotype.is_hom())),
-        ("isHomRef", flag(genotype.is_hom_ref())),
-        ("isHet", flag(genotype.is_het())),
-        ("isHomVar", flag(genotype.is_hom_var())),
-        ("isCalled", flag(genotype.is_called())),
-        ("isNoCall", flag(genotype.is_no_call())),
-        ("isMixed", flag(genotype.is_mixed())),
-        ("isAvailable", flag(genotype.is_available())),
-        ("isPassFT", flag(!filtered)),
-        (
-            "FT",
-            JexlValue::Str(filters.clone().unwrap_or_else(|| "PASS".to_string())),
-        ),
-        ("GQ", JexlValue::Int(genotype.gq.unwrap_or(-1))),
-    ];
-    for (name, value) in fixed {
-        fields.insert(name.to_string(), value);
-    }
-    // `getFilters().contains(name)`: String.contains, so every substring of the filter text is a
-    // name that resolves to "1", and `LowQD` answers for `QD` before the INFO field can.
-    // shortcut: every substring is a key, quadratic in the FT length; fine for filter names, and
-    // a lookup hook in the engine is the upgrade if one ever runs long.
-    if let Some(filters) = &filters {
-        for start in 0..filters.len() {
-            for end in start + 1..=filters.len() {
-                if let Some(name) = filters.get(start..end) {
-                    fields
-                        .entry(name.to_string())
-                        .or_insert_with(|| JexlValue::Str("1".to_string()));
-                }
-            }
-        }
-    }
-    fields
+/// The `UserException` a failed expression becomes.
+fn user_error(message: &str) -> String {
+    format!(
+        "{message}\nSee \
+         https://gatk.broadinstitute.org/hc/en-us/articles/360035891011-JEXL-filtering-expressions \
+         for documentation on using JEXL in GATK"
+    )
 }
 
 /// `applyFirstRoundOfFiltering` plus the two genotype-count gates, which run before the subset.
@@ -1075,23 +865,19 @@ pub fn genotype_jexl_context(
 /// [`keeps_after_tracks`], without the random, Mendelian and concordance gates that sit between.
 pub fn keeps_before_subset(
     record: &Record,
-    filter_record: &FilterRecord,
+    names: &Names,
     arguments: &FilterArguments,
     selection: &SampleSelection,
 ) -> Result<bool, SelectError> {
-    if !passes_variant_filter(record, filter_record, arguments) {
+    if !passes_variant_filter(record, names, arguments) {
         return Ok(false);
     }
-    keeps_after_tracks(record, filter_record, arguments, selection)
+    keeps_after_tracks(record, names, arguments, selection)
 }
 
 /// `makeVariantFilter` and `--exclude-filtered`: everything before the first random draw.
-pub fn passes_variant_filter(
-    record: &Record,
-    filter_record: &FilterRecord,
-    arguments: &FilterArguments,
-) -> bool {
-    if arguments.exclude_filtered && !filter_record.filters.is_empty() {
+pub fn passes_variant_filter(record: &Record, names: &Names, arguments: &FilterArguments) -> bool {
+    if arguments.exclude_filtered && names.vc().is_filtered() {
         return false;
     }
 
@@ -1113,10 +899,8 @@ pub fn passes_variant_filter(
     }
     // `VariantIDsVariantFilter` matches any one of the record's `;`-separated IDs.
     let any_id = |ids: &[String]| {
-        filter_record
-            .id
-            .split(';')
-            .any(|id| ids.iter().any(|k| k == id))
+        let held = &names.vc().id;
+        held.split(';').any(|id| ids.iter().any(|k| k == id))
     };
     if !arguments.keep_ids.is_empty() && !any_id(&arguments.keep_ids) {
         return false;
@@ -1164,49 +948,50 @@ pub type Family = (Option<String>, Option<String>, String);
 /// `new MendelianViolation(threshold, false, true).countFamilyViolations(db, samples, vc) > 0`.
 ///
 /// Complete trios only: a family with a member missing from the record, or one not called, is
-/// skipped, and so is one with a GQ under a positive threshold (an absent GQ is `-1`).
-pub fn has_mendelian_violation(record: &Record, families: &[Family], min_gq: f64) -> bool {
-    families.iter().any(|(mother, father, child)| {
+/// skipped, and so is one with a GQ under a positive threshold (an absent GQ is `-1`). `None` is
+/// the `IndexOutOfBoundsException` of a haploid child's `getAlleles().get(1)`.
+pub fn has_mendelian_violation(record: &Record, families: &[Family], min_gq: f64) -> Option<bool> {
+    let mut violations = families.iter().map(|(mother, father, child)| {
         let find = |id: Option<&str>| id.and_then(|id| genotype_of(record, id)).map(|(g, _)| g);
         let (Some(mom), Some(dad), Some(kid)) = (
             find(mother.as_deref()),
             find(father.as_deref()),
             find(Some(child)),
         ) else {
-            return false;
+            return Some(false);
         };
         if !is_called(mom) || !is_called(dad) || !is_called(kid) {
-            return false;
+            return Some(false);
         }
         if min_gq > 0.0
             && [mom, dad, kid]
                 .iter()
                 .any(|g| f64::from(g.gq.unwrap_or(-1)) < min_gq)
         {
-            return false;
+            return Some(false);
         }
         // `isViolation(gMom, gDad, gChild)` with all three called, so only its last branch.
         if [mom, dad, kid]
             .iter()
             .all(|g| call_type(g) == CallType::HomRef)
         {
-            return false;
+            return Some(false);
         }
-        // shortcut: a haploid child is an IndexOutOfBoundsException in the reference and no
-        // violation here; no fixture has one.
-        let (Some(first), Some(second)) = (kid.alleles.first(), kid.alleles.get(1)) else {
-            return false;
-        };
-        !(mom.alleles.contains(first) && dad.alleles.contains(second)
-            || mom.alleles.contains(second) && dad.alleles.contains(first))
-    })
+        let (first, second) = (kid.alleles.first()?, kid.alleles.get(1)?);
+        Some(
+            !(mom.alleles.contains(first) && dad.alleles.contains(second)
+                || mom.alleles.contains(second) && dad.alleles.contains(first)),
+        )
+    });
+    // Every family is judged, so a child that throws does whatever the one before it answered.
+    violations.try_fold(false, |found, one| Some(found | one?))
 }
 
 /// The rest of `applyFirstRoundOfFiltering` after the concordance tracks, and the two
 /// genotype-count gates.
 pub fn keeps_after_tracks(
     record: &Record,
-    filter_record: &FilterRecord,
+    names: &Names,
     arguments: &FilterArguments,
     selection: &SampleSelection,
 ) -> Result<bool, SelectError> {
@@ -1227,7 +1012,7 @@ pub fn keeps_after_tracks(
         }
     }
 
-    if arguments.apply_jexl_filters_first && !passes_jexl_filters(filter_record, arguments)? {
+    if arguments.apply_jexl_filters_first && !passes_jexl_filters(names, arguments)? {
         return Ok(false);
     }
 
@@ -1281,7 +1066,7 @@ pub fn keeps_after_tracks(
 /// record as the subset left it.
 pub fn keeps_after_subset(
     subset: &Record,
-    filter_record: &FilterRecord,
+    names: &Names,
     arguments: &FilterArguments,
 ) -> Result<bool, SelectError> {
     if arguments.exclude_non_variants {
@@ -1304,15 +1089,35 @@ pub fn keeps_after_subset(
         }
     }
 
-    Ok(arguments.apply_jexl_filters_first || passes_jexl_filters(filter_record, arguments)?)
+    Ok(arguments.apply_jexl_filters_first || passes_jexl_filters(names, arguments)?)
+}
+
+/// The order `initializeMatchExps` leaves the expressions in, that of a `HashMap` of their names:
+/// `select-1` comes before `select-0`, so with two the second answers first, or fails first.
+fn evaluation_order(genotype: bool, count: usize) -> Vec<usize> {
+    let kind = if genotype { "genotype-" } else { "" };
+    let names: Vec<String> = (0..count)
+        .map(|index| format!("{kind}select-{index}"))
+        .collect();
+    let order = gatk_engine::java_hash::hash_set_order(&names).expect("names of distinct hashes");
+    (order.iter())
+        .filter_map(|name| names.iter().position(|one| one == name))
+        .collect()
 }
 
 /// `initializeMatchExps` at `onTraversalStart`: every expression parses, or the run is refused
 /// before a record is read, whether or not one would have reached it.
 pub fn check_expressions(arguments: &FilterArguments) -> Result<(), SelectError> {
-    let site = arguments.select_expressions.iter().enumerate();
-    let genotype = arguments.select_genotype_expressions.iter().enumerate();
-    for (genotype, (index, text)) in site.map(|e| (false, e)).chain(genotype.map(|e| (true, e))) {
+    let site = evaluation_order(false, arguments.select_expressions.len());
+    let genotype = evaluation_order(true, arguments.select_genotype_expressions.len());
+    let texts = [
+        &arguments.select_expressions,
+        &arguments.select_genotype_expressions,
+    ];
+    let all = (site.into_iter().map(|index| (false, index)))
+        .chain(genotype.into_iter().map(|index| (true, index)));
+    for (genotype, index) in all {
+        let text = &texts[usize::from(genotype)][index];
         // What the port's JEXL lacks is said at the first record that needs it.
         if matches!(create_expression(text), Err(error) if !matches!(error, JexlError::Unsupported(_)))
         {
@@ -1328,99 +1133,57 @@ pub fn check_expressions(arguments: &FilterArguments) -> Result<(), SelectError>
 
 /// `passesJexlFilters`: the expressions are OR-ed, and `--invert-select` inverts EACH of them
 /// before the or, which is not the complement of the whole.
-fn passes_jexl_filters(
-    record: &FilterRecord,
-    arguments: &FilterArguments,
-) -> Result<bool, SelectError> {
-    if arguments.select_expressions.is_empty() && arguments.select_genotype_expressions.is_empty() {
+fn passes_jexl_filters(names: &Names, arguments: &FilterArguments) -> Result<bool, SelectError> {
+    let texts = [
+        &arguments.select_expressions,
+        &arguments.select_genotype_expressions,
+    ];
+    if texts.iter().all(|texts| texts.is_empty()) {
         return Ok(true);
     }
-    let [select, select_genotype] = arguments.compiled.get_or_init(|| {
-        let compile = |texts: &[String], create: fn(&str) -> Result<Expression, JexlError>| {
-            texts.iter().map(|text| create(text).ok()).collect()
-        };
-        [
-            compile(
-                &arguments.select_expressions,
-                create_expression_with_methods,
-            ),
-            compile(&arguments.select_genotype_expressions, create_expression),
-        ]
+    let compiled = (arguments.compiled).get_or_init(|| {
+        [false, true].map(|genotype| {
+            let texts = texts[usize::from(genotype)];
+            (evaluation_order(genotype, texts.len()).into_iter())
+                .map(|index| (index, create_expression(&texts[index])))
+                .collect()
+        })
     });
-    let methods = |root: &str, chain: &[(String, Vec<JexlValue>)]| vc_method(record, root, chain);
-    for (index, text) in arguments.select_expressions.iter().enumerate() {
-        let expression = (select[index].as_ref()).ok_or_else(|| SelectError::Unparseable {
-            index,
-            text: text.clone(),
-            genotype: false,
-        })?;
-        let matched = match expression.evaluate_with(&record.info, &methods) {
-            Ok(JexlValue::Bool(value)) => value,
-            // A method this port does not answer is the refusal it was when it did not parse.
-            Err(JexlError::Unsupported(what)) if what.starts_with("method call") => {
+    // `JEXLMap` answers a null and a name nothing resolves with its `TREAT_AS_MISMATCH`, a false
+    // that `--invert-select` turns into a true like any other.
+    let matches = |genotype: bool, (index, expression): &Compiled, names: &Names| {
+        let index = *index;
+        let expression = match expression {
+            Ok(expression) => expression,
+            Err(JexlError::Unsupported(what)) => return Err(SelectError::NotPorted(what.clone())),
+            Err(_) => {
                 return Err(SelectError::Unparseable {
                     index,
-                    text: text.clone(),
-                    genotype: false,
-                })
-            }
-            // `JEXLMap.evaluateExpression` catches `JexlException.Variable` and a null result and
-            // answers with the default `TREAT_AS_MISMATCH`, so a name nothing resolves is a false,
-            // which `--invert-select` then turns into a true like any other false.
-            Ok(JexlValue::Null) | Err(JexlError::UndefinedVariable(_)) => false,
-            // `(Boolean) filter.evaluate(...)`: a value of any other class is a failed CAST and not
-            // a false. Measured on rows of this tool's array where `--select QUAL` reaches a Double.
-            Ok(other) => {
-                return Err(SelectError::NotBoolean {
-                    class: jexl_value_class(&other),
-                })
-            }
-            // A per-allele annotation reaches here: the comparison is not defined over a list, and
-            // the reference turns the engine's complaint into a UserException naming the index.
-            Err(_) => {
-                return Err(SelectError::Invalid {
-                    index,
-                    genotype: false,
+                    text: texts[usize::from(genotype)][index].clone(),
+                    genotype,
                 })
             }
         };
-        if matched != arguments.invert_select {
+        match jexl_match::matches(expression, names, false, false) {
+            Ok(matched) => Ok(matched != arguments.invert_select),
+            Err(Refusal::Invalid) => Err(SelectError::Invalid { index, genotype }),
+            Err(Refusal::Thrown { class, message }) => Err(SelectError::Thrown { class, message }),
+            Err(Refusal::NotPorted(what)) => Err(SelectError::NotPorted(what)),
+        }
+    };
+    for expression in &compiled[0] {
+        if matches(false, expression, names)? {
             return Ok(true);
         }
     }
-    for (index, text) in arguments.select_genotype_expressions.iter().enumerate() {
-        let expression =
-            (select_genotype[index].as_ref()).ok_or_else(|| SelectError::Unparseable {
-                index,
-                text: text.clone(),
-                genotype: true,
-            })?;
+    for expression in &compiled[1] {
         // Any genotype matching is enough, and the result joins the or above rather than an and.
-        for fields in &record.genotype_fields {
-            // `GenotypeJEXLContext extends VariantJEXLContext`: what the genotype does not know,
-            // the variant's context answers.
-            let mut context = record.info.clone();
-            context.extend(
-                fields
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-            let matched = match expression.evaluate(&context) {
-                Ok(JexlValue::Bool(value)) => value,
-                Ok(JexlValue::Null) | Err(JexlError::UndefinedVariable(_)) => false,
-                Ok(other) => {
-                    return Err(SelectError::NotBoolean {
-                        class: jexl_value_class(&other),
-                    })
-                }
-                Err(_) => {
-                    return Err(SelectError::Invalid {
-                        index,
-                        genotype: true,
-                    })
-                }
-            };
-            if matched != arguments.invert_select {
+        let genotypes = names.genotypes().map_err(|error| SelectError::Thrown {
+            class: error.class,
+            message: error.message,
+        })?;
+        for genotype in genotypes {
+            if matches(true, expression, &Names::new(names.vc(), Some(genotype)))? {
                 return Ok(true);
             }
         }

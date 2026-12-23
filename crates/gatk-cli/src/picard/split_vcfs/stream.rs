@@ -32,7 +32,6 @@ use std::path::Path;
 use gatk_barclay::Parser;
 use gatk_engine::bgzf::{Reader as BgzfReader, Writer as BgzfWriter, WriterExt as _};
 use gatk_tools::feature_codec::{feature_of_line, Codec};
-use gatk_tools::index_feature_file::default_output;
 use gatk_tools::output_file::{special, Scratch};
 use gatk_tools::split_vcfs::{record_type, RecordType};
 use htsjdk_tribble::index_write::Feature;
@@ -41,11 +40,10 @@ use htsjdk_vcf::encoder::VcfEncoder;
 use htsjdk_vcf::header::HeaderLine;
 use htsjdk_vcf::reader::read_vcf;
 
-use super::super::vcf_format_converter::output_type;
-use super::block;
+use super::super::output_type;
+use super::{block, given};
 use crate::runners::{
-    argument, dictionary_from_any, flag, header_dictionary, java_absolute_path, modified_millis,
-    output_compression, OnTheFlyIndex,
+    flag, header_dictionary, java_absolute_path, modified_millis, output_compression, OnTheFlyIndex,
 };
 use crate::vcf_stream::{Body, Records};
 
@@ -70,16 +68,7 @@ pub(super) fn split(parser: &Parser, input: &str, snp_output: &str, indel_output
 fn run(parser: &Parser, input: &str, outputs: [&str; 2], create_index: bool) -> Option<()> {
     output_type(outputs[0]).ok()?;
     output_type(outputs[1]).ok()?;
-    let given: Option<Vec<(String, i32)>> = match argument(parser, "SEQUENCE_DICTIONARY") {
-        None => None,
-        Some(path) => Some(
-            dictionary_from_any(&path)
-                .ok()?
-                .into_iter()
-                .map(|record| (record.name.clone(), record.length))
-                .collect(),
-        ),
-    };
+    let given = given(parser).ok()?;
     let strict = flag(parser, "STRICT");
 
     let mut lines = Lines::open(input)?;
@@ -334,7 +323,7 @@ impl Sink {
                 if let Index::Tribble(index) = index {
                     let path = java_absolute_path(output);
                     let bytes = index.finish(dictionary, &path, size, modified_millis(output));
-                    std::fs::write(default_output(output), bytes).ok()?;
+                    std::fs::write(format!("{output}.idx"), bytes).ok()?;
                 }
                 Some(())
             }
@@ -354,7 +343,7 @@ impl Sink {
                 };
                 self.scratch.put_in_place(Path::new(output)).ok()?;
                 if let Some(tabix) = tabix {
-                    std::fs::write(default_output(output), tabix).ok()?;
+                    std::fs::write(format!("{output}.tbi"), tabix).ok()?;
                 }
                 Some(())
             }

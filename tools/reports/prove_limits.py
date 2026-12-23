@@ -64,9 +64,9 @@ def witness_twice(witness, fixtures, workdir):
     """One covering-array row of the reference run twice: what it wrote as written, and as compared.
 
     A limit on a covering-array mask (`run_array:<rule>`) names `witness` rows, each
-    `{"tool", "row"}` of the tool's t=2 array and optionally `"cpus": [a, b]` or `"java_options":
-    [a, b]`, the CPUs each run gets or its JVM options, for an instability that moves from host to
-    host rather than from run to run.
+    `{"tool", "row"}` of the tool's t=2 array and optionally `"cpus": [a, b]`, `"java_options":
+    [a, b]` or `"env": [a, b]`, the CPUs each run gets, its JVM options or one `NAME=value` of its
+    environment, for an instability that moves from host to host rather than from run to run.
     """
     sys.path.insert(0, str(REPO / "tools" / "coverage"))
     import run_array
@@ -84,7 +84,8 @@ def witness_twice(witness, fixtures, workdir):
         run_array.build_gcnv(fixtures)
         (fixtures / ".gcnv").touch()
     runs = []
-    for cpus, options in zip(witness.get("cpus", [None, None]), witness.get("java_options", ["", ""])):
+    for cpus, options, env in zip(witness.get("cpus", [None, None]), witness.get("java_options", ["", ""]),
+                                  witness.get("env", ["", ""])):
         seen = {}
 
         def spy(command, **kwargs):
@@ -92,6 +93,8 @@ def witness_twice(witness, fixtures, workdir):
                 command = command[:2] + ["--cpus", str(cpus)] + command[2:]
             if options and command[:2] == ["docker", "run"]:
                 command = command[:2] + ["-e", f"JAVA_TOOL_OPTIONS={options}"] + command[2:]
+            if env and command[:2] == ["docker", "run"]:
+                command = command[:2] + ["-e", env] + command[2:]
             seen["result"] = real_run(command, **kwargs)
             return seen["result"]
 

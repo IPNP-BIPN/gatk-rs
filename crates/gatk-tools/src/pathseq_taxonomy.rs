@@ -62,7 +62,8 @@
 //! dropped whatever its length.
 
 use gatk_engine::java_hash::{HashOrderError, JavaHashMap};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::BufRead;
 
 /// `PSTree.NULL_NODE`.
 pub const NULL_NODE: i32 = 0;
@@ -91,6 +92,8 @@ pub enum TaxonomyError {
     NoRelevantTaxa,
     /// A names or nodes line with too few columns.
     MalformedDump { file: &'static str, found: usize },
+    /// An `IOException` out of a file already open.
+    Unreadable { file: &'static str },
 }
 
 impl TaxonomyError {
@@ -101,6 +104,7 @@ impl TaxonomyError {
     /// The message as `UserException.BadInput` prints it, its "Bad input: " prefix included.
     pub fn message(&self) -> String {
         let body = match self {
+            TaxonomyError::Unreadable { file } => return format!("Error reading from {file} file"),
             TaxonomyError::NotAnInteger { value } => {
                 format!("Expected taxonomy ID to be an integer but found \"{value}\"")
             }
@@ -142,35 +146,44 @@ fn parse_taxon_id(value: &str) -> Result<i32, TaxonomyError> {
         })
 }
 
-/// `String.split("\\s*\\|\\s*")`, whose trailing empty fields Java drops.
-fn split_bars(text: &str) -> Vec<String> {
-    let mut fields: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let bytes: Vec<char> = text.chars().collect();
-    let mut index = 0;
-    while index < bytes.len() {
-        // A separator is any run of whitespace around exactly one bar.
-        let mut probe = index;
-        while probe < bytes.len() && bytes[probe].is_whitespace() {
-            probe += 1;
+/// `String.split("\\s*\\|\\s*")`, whose trailing empty fields Java drops unless nothing was split.
+fn split_bars(text: &str) -> Vec<&str> {
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r');
+    let mut fields: Vec<&str> = text.split('|').collect();
+    let last = fields.len() - 1;
+    for (at, field) in fields.iter_mut().enumerate() {
+        if at > 0 {
+            *field = field.trim_start_matches(space);
         }
-        if probe < bytes.len() && bytes[probe] == '|' {
-            probe += 1;
-            while probe < bytes.len() && bytes[probe].is_whitespace() {
-                probe += 1;
-            }
-            fields.push(std::mem::take(&mut current));
-            index = probe;
-            continue;
+        if at < last {
+            *field = field.trim_end_matches(space);
         }
-        current.push(bytes[index]);
-        index += 1;
     }
-    fields.push(current);
-    while fields.last().is_some_and(|field| field.is_empty()) {
+    while last > 0 && fields.last().is_some_and(|field| field.is_empty()) {
         fields.pop();
     }
     fields
+}
+
+/// `look` at each line of `reader`, `file` to the user, until it says there is no more to see.
+fn each_line(
+    mut reader: impl BufRead,
+    file: &'static str,
+    mut look: impl FnMut(&str) -> Result<bool, TaxonomyError>,
+) -> Result<(), TaxonomyError> {
+    let unreadable = |_| TaxonomyError::Unreadable { file };
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (reader.read_until(b'\n', &mut line)).map_err(unreadable)? == 0 {
+            return Ok(());
+        }
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        if !look(&String::from_utf8_lossy(text))? {
+            return Ok(());
+        }
+    }
 }
 
 /// `PSPathogenReferenceTaxonProperties`.
@@ -236,19 +249,6 @@ pub struct TreeNode {
     pub length: i64,
     /// A `HashSet<Integer>`, so its order is the file's.
     pub children: JavaHashMap<i32, ()>,
-}
-
-impl TreeNode {
-    /// `PSTreeNode.copy`, whose children are `new HashSet<>(this.children)`.
-    fn copy(&self) -> TreeNode {
-        TreeNode {
-            name: self.name.clone(),
-            rank: self.rank.clone(),
-            parent: self.parent,
-            length: self.length,
-            children: JavaHashMap::copy_of(self.children.keys().collect::<Vec<_>>().into_iter()),
-        }
-    }
 }
 
 /// `PSTree`.
@@ -406,19 +406,21 @@ impl PsTree {
     /// `retainNodes`, which also cuts the pointers that would dangle.
     ///
     /// The new map is `new HashMap<>(idsToKeep.size())` filled in the old one's order, and every
-    /// node kept is a `copy()`, so each table is re-sized by what it holds now.
+    /// node kept is a `copy()`, whose children are `new HashSet<>(this.children)`, so each table is
+    /// re-sized by what it holds now.
     pub fn retain_nodes(&mut self, keep: &BTreeSet<i32>) {
         let mut kept: JavaHashMap<i32, TreeNode> = JavaHashMap::with_capacity(keep.len());
-        for (id, node) in self.nodes.iter() {
-            if !keep.contains(id) {
+        for (id, mut node) in std::mem::take(&mut self.nodes).into_entries() {
+            if !keep.contains(&id) {
                 continue;
             }
-            let mut copy = node.copy();
-            copy.children.retain(|child, _| keep.contains(child));
-            if !keep.contains(&copy.parent) {
-                copy.parent = NULL_NODE;
+            let children: Vec<i32> = node.children.keys().copied().collect();
+            node.children = JavaHashMap::copy_of(children.iter());
+            node.children.retain(|child, _| keep.contains(child));
+            if !keep.contains(&node.parent) {
+                node.parent = NULL_NODE;
             }
-            kept.insert(*id, copy);
+            kept.insert(id, node);
         }
         self.nodes = kept;
     }
@@ -439,9 +441,9 @@ pub fn parse_reference_records(
         let mut index = 0;
         while index + 1 < tokens.len() && tax_id == NULL_NODE {
             if tokens[index] == "ref" {
-                accession = Some(tokens[index + 1].clone());
+                accession = Some(tokens[index + 1].to_string());
             } else if tokens[index] == "taxid" {
-                tax_id = parse_taxon_id(&tokens[index + 1])?;
+                tax_id = parse_taxon_id(tokens[index + 1])?;
             }
             index += 1;
         }
@@ -486,7 +488,7 @@ impl CatalogFormat {
 
 /// `parseCatalog`, which returns the accessions still not found.
 pub fn parse_catalog(
-    text: &str,
+    catalog: impl BufRead,
     format: CatalogFormat,
     by_accession: &BTreeMap<String, (String, i64)>,
     properties: &mut JavaHashMap<i32, TaxonProperties>,
@@ -496,59 +498,48 @@ pub fn parse_catalog(
         Some(previous) => previous.clone(),
         None => by_accession.keys().cloned().collect(),
     };
+    // A catalog has every accession of NCBI, and the reference few of them.
+    let wanted: HashMap<&str, &(String, i64)> = by_accession
+        .iter()
+        .map(|(accession, contig)| (accession.as_str(), contig))
+        .collect();
     let tax_column = format.tax_id_column();
     let accession_column = format.accession_column();
     let min_columns = tax_column.max(accession_column) + 1;
     let mut line_number: u64 = 1;
-    #[allow(clippy::explicit_counter_loop)]
-    for line in text.split('\n') {
+    each_line(catalog, "catalog", |line| {
         // The read loop stops at the first empty line, so everything after it is invisible.
         if line.is_empty() {
-            break;
+            return Ok(false);
         }
-        let tokens = split_with_limit(line.trim(), '\t', min_columns + 1);
-        if tokens.len() < min_columns {
+        // `split("\t", minColumns + 1)`, whose last field keeps everything left.
+        let fields = || line.trim().splitn(min_columns + 1, '\t');
+        let (Some(tax_id), Some(accession)) =
+            (fields().nth(tax_column), fields().nth(accession_column))
+        else {
             return Err(TaxonomyError::TooFewColumns {
                 expected: min_columns,
-                found: tokens.len(),
+                found: fields().count(),
                 line: line_number,
             });
-        }
-        let tax_id = parse_taxon_id(&tokens[tax_column])?;
-        let accession = &tokens[accession_column];
-        if let Some((name, length)) = by_accession.get(accession) {
+        };
+        let tax_id = parse_taxon_id(tax_id)?;
+        if let Some((name, length)) = wanted.get(accession) {
             add_reference_accession(properties, tax_id, name, *length);
             not_found.remove(accession);
         }
         line_number += 1;
-    }
+        Ok(true)
+    })?;
     Ok(not_found)
-}
-
-/// `String.split(regex, limit)` for a plain separator: the last field keeps everything left.
-fn split_with_limit(text: &str, separator: char, limit: usize) -> Vec<String> {
-    let mut fields: Vec<String> = Vec::new();
-    let mut rest = text;
-    while fields.len() + 1 < limit {
-        match rest.find(separator) {
-            Some(position) => {
-                fields.push(rest[..position].to_string());
-                rest = &rest[position + separator.len_utf8()..];
-            }
-            None => break,
-        }
-    }
-    fields.push(rest.to_string());
-    // Java drops trailing empty fields only when the limit is zero, which it is not here.
-    fields
 }
 
 /// `parseNamesFile`, which keeps only the scientific names.
 pub fn parse_names(
-    text: &str,
+    names: impl BufRead,
     properties: &mut JavaHashMap<i32, TaxonProperties>,
 ) -> Result<(), TaxonomyError> {
-    for line in text.lines() {
+    each_line(names, "taxonomy dump names", |line| {
         let tokens = split_bars(line);
         if tokens.len() < 4 {
             return Err(TaxonomyError::MalformedDump {
@@ -557,27 +548,26 @@ pub fn parse_names(
             });
         }
         if tokens[3] != "scientific name" {
-            continue;
+            return Ok(true);
         }
-        let tax_id = parse_taxon_id(&tokens[0])?;
-        let name = tokens[1].clone();
+        let tax_id = parse_taxon_id(tokens[0])?;
         match properties.get_mut(&tax_id) {
-            Some(existing) => existing.name = Some(name),
+            Some(existing) => existing.name = Some(tokens[1].to_string()),
             None => {
-                properties.insert(tax_id, TaxonProperties::named(&name));
+                properties.insert(tax_id, TaxonProperties::named(tokens[1]));
             }
         }
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 
 /// `parseNodesFile`, which returns the taxa it had never seen.
 pub fn parse_nodes(
-    text: &str,
+    nodes: impl BufRead,
     properties: &mut JavaHashMap<i32, TaxonProperties>,
 ) -> Result<Vec<i32>, TaxonomyError> {
     let mut not_found = Vec::new();
-    for line in text.lines() {
+    each_line(nodes, "taxonomy dump nodes", |line| {
         let tokens = split_bars(line);
         if tokens.len() < 3 {
             return Err(TaxonomyError::MalformedDump {
@@ -585,21 +575,21 @@ pub fn parse_nodes(
                 found: tokens.len(),
             });
         }
-        let tax_id = parse_taxon_id(&tokens[0])?;
-        let parent = parse_taxon_id(&tokens[1])?;
-        let rank = tokens[2].clone();
+        let tax_id = parse_taxon_id(tokens[0])?;
+        let parent = parse_taxon_id(tokens[1])?;
         if !properties.contains_key(&tax_id) {
             // A node the reference and the names file never mentioned is named after its id.
             not_found.push(tax_id);
             properties.insert(tax_id, TaxonProperties::named(&format!("tax_{tax_id}")));
         }
         let node = properties.get_mut(&tax_id).expect("just inserted");
-        node.rank = Some(rank);
+        node.rank = Some(tokens[2].to_string());
         if tax_id != ROOT_ID {
             // The root's parent stays unset.
             node.parent = parent;
         }
-    }
+        Ok(true)
+    })?;
     Ok(not_found)
 }
 
@@ -681,7 +671,7 @@ pub fn build(
     let mut not_found: Option<BTreeSet<String>> = None;
     if let Some(text) = refseq_catalog {
         not_found = Some(parse_catalog(
-            text,
+            text.as_bytes(),
             CatalogFormat::RefSeq,
             &by_accession,
             &mut properties,
@@ -690,15 +680,15 @@ pub fn build(
     }
     if let Some(text) = genbank_catalog {
         not_found = Some(parse_catalog(
-            text,
+            text.as_bytes(),
             CatalogFormat::GenBank,
             &by_accession,
             &mut properties,
             not_found.as_ref(),
         )?);
     }
-    parse_names(names, &mut properties)?;
-    parse_nodes(nodes, &mut properties)?;
+    parse_names(names.as_bytes(), &mut properties)?;
+    parse_nodes(nodes.as_bytes(), &mut properties)?;
     let tree = build_taxonomic_tree(&properties)?;
     remove_unused_tax_ids(&mut properties, &tree);
     let map = build_accession_to_tax_id(&properties, &tree, min_non_virus_contig_length);

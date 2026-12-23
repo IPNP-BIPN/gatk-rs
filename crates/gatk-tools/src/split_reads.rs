@@ -418,6 +418,11 @@ pub fn split_reads_to(
                     if key != format!(".{UNKNOWN_OUT_PREFIX}") {
                         return Err(RewriteError::Refusal(SplitError::UnrecognizedKey(key)));
                     }
+                    // A CRAM reader's traversal of the whole file reads the header again, so it is
+                    // without the lines the writers above added; a BAM reader's header has them.
+                    if extension == ".cram" && options.intervals.is_empty() {
+                        growing = input_header.clone();
+                    }
                     growing = header_for_sam_writer(&growing, TOOL_NAME, options);
                     open(&key, &growing, &mut files, &mut writers).map_err(RewriteError::Io)?;
                     keys.push(key);

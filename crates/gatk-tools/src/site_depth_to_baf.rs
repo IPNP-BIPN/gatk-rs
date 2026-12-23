@@ -356,17 +356,16 @@ pub fn run(
 ///
 /// Two decimals always, and no integer digit when the integer part is zero, so a half comes out
 /// `.50` rather than `0.50`. Ties go to even, which is `DecimalFormat`'s default and not
-/// `String.format`'s.
+/// `String.format`'s, and it is the exact value that is rounded: 2.675 is a little less than that
+/// and gives `2.67`, where `String.format` gives `2.68`.
 pub fn format_baf(value: f64) -> String {
-    let scaled = value * 100.0;
-    let floor = scaled.floor();
-    let rounded = match (scaled - floor).partial_cmp(&0.5) {
-        Some(std::cmp::Ordering::Greater) => floor + 1.0,
-        Some(std::cmp::Ordering::Less) => floor,
-        _ if (floor as i64) % 2 == 0 => floor,
-        _ => floor + 1.0,
-    } / 100.0;
-    let text = format!("{rounded:.2}");
+    let text = if value.abs() < 9e15 {
+        // Rust rounds the exact value, a tie to even, as well.
+        format!("{value:.2}")
+    } else {
+        // Past 2^53 Java prints the digits that tell the value from others, and then zeros.
+        crate::analyze_saturation_mutagenesis_engine::decimal_format(value, 2)
+    };
     // `#` before the point means the zero is not printed at all.
     if let Some(stripped) = text.strip_prefix("0.") {
         return format!(".{stripped}");

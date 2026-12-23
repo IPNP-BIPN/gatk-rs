@@ -15,8 +15,9 @@
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
+use gatk_tools::output_file::{variant_format, VariantFormat};
 
-use crate::runners::{flag, scalar};
+use crate::runners::{argument, flag, scalar};
 
 mod add_comments_to_bam;
 mod build_bam_index;
@@ -30,7 +31,7 @@ mod merge_vcfs;
 mod rename_sample_in_vcf;
 mod set_nm_and_uq_tags;
 mod set_nm_md_and_uq_tags;
-mod sort_vcf;
+pub(crate) mod sort_vcf;
 mod split_vcfs;
 mod update_vcf_sequence_dictionary;
 mod vcf_format_converter;
@@ -184,15 +185,13 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             ))
         }
         Ok(parser) => {
-            let _ = gatk_tools::tool_stdout::take();
-            let result = Thrown::catch(|| work(&parser, &mut stderr));
+            let result = crate::run_capturing(|| work(&parser, &mut stderr), &mut stdout);
             // `instanceMain`'s `finally`: a non-zero return earns the FAQ link, the run's last line.
             if matches!(result, Ok(code) if code != 0) && !flag(&parser, "QUIET") {
                 stderr.push_str(
                     "To get help, see http://broadinstitute.github.io/picard/index.html#GettingHelp\n",
                 );
             }
-            stdout.push_str(&gatk_tools::tool_stdout::take());
             result
         }
     };
@@ -395,6 +394,10 @@ pub(crate) fn assert_writable(path: &str) -> Result<(), Thrown> {
 
 /// A VCF's whole text, block-compressed or not, as `VCFFileReader` reads it.
 pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
+    whole_text(path).map(gatk_tools::feature_codec::declare_pl)
+}
+
+fn whole_text(path: &str) -> Result<String, Thrown> {
     if crate::bcf::is_bcf(path) {
         return crate::bcf::read_as_text(path);
     }
@@ -500,6 +503,25 @@ pub(crate) struct VcfStream<'a> {
     encoder: htsjdk_vcf::encoder::VcfEncoder<'a>,
 }
 
+/// What `VariantContextWriterBuilder.build()` writes to `output`, or its refusal of one whose
+/// format nothing says.
+pub(crate) fn output_type(output: &str) -> Result<VariantFormat, Thrown> {
+    variant_format(output).ok_or_else(|| {
+        thrown(
+            "java.lang.IllegalArgumentException",
+            "Output format type is not set, or could not be inferred from the output path. If a \
+             path was used, does it have a valid VCF extension (.vcf, .vcf.gz, .vcf.bgz, .bcf)?"
+                .to_string(),
+        )
+    })
+}
+
+/// Whether `build()` wants a dictionary for the index: a tabix one does without, and it does not
+/// look for a pipe's.
+fn index_needs_dictionary(format: VariantFormat) -> bool {
+    matches!(format, VariantFormat::Vcf | VariantFormat::Bcf)
+}
+
 /// The writer of a [`VcfStream`], after the header's text.
 pub(crate) fn line_writer(
     parser: &Parser,
@@ -508,13 +530,12 @@ pub(crate) fn line_writer(
     index: bool,
     dictionary: Option<Vec<(String, i32)>>,
 ) -> Option<crate::runners::VariantStreamWriter> {
-    vcf_format_converter::output_type(output).ok()?;
-    let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+    let format = output_type(output).ok()?;
     let has_dictionary = header
         .lines()
         .take_while(|line| line.starts_with("##"))
         .any(|line| line.starts_with("##contig="));
-    if index && !block_compressed && !has_dictionary {
+    if index && index_needs_dictionary(format) && !has_dictionary {
         return None;
     }
     // shortcut: a caller answers a refused index by writing the whole text again, which a pipe
@@ -565,6 +586,20 @@ impl<'a> VcfStream<'a> {
     }
 }
 
+/// `SamReaderFactory.makeDefault().getFileHeader(SEQUENCE_DICTIONARY).getSequenceDictionary()`: a
+/// BAM's, a CRAM's or SAM text's, whatever the file's name. Any other file, a VCF or a FASTA, is text
+/// without a header, whose dictionary is empty.
+pub(crate) fn given_dictionary(
+    parser: &Parser,
+) -> Result<Option<Vec<htsjdk_bam::header::SequenceRecord>>, Thrown> {
+    use crate::runners::reads_input::{file_header, stringency};
+    let Some(path) = argument(parser, "SEQUENCE_DICTIONARY") else {
+        return Ok(None);
+    };
+    let header = file_header(absolute(&path).as_ref(), stringency(parser))?;
+    Ok(Some(header.sequences))
+}
+
 /// `VCFHeader.setSequenceDictionary` on a header that has no contig lines: the dictionary's, in
 /// front of the column line, as `VCFContigHeaderLine(record, record.getAssembly())` renders them.
 pub(crate) fn with_contigs(text: &str, sequences: &[htsjdk_bam::header::SequenceRecord]) -> String {
@@ -605,21 +640,18 @@ pub(crate) fn write_vcf_with_dictionary(
     index: bool,
     dictionary: Option<&[htsjdk_bam::header::SequenceRecord]>,
 ) -> Result<(), Thrown> {
-    vcf_format_converter::output_type(output)?;
-    let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+    let format = output_type(output)?;
     let has_dictionary = text
         .lines()
         .take_while(|line| line.starts_with("##"))
         .any(|line| line.starts_with("##contig="));
-    // `VariantContextWriterBuilder.build()`: a Tribble index needs a dictionary, a tabix one does
-    // not.
-    if index && !block_compressed && !has_dictionary {
+    if index && index_needs_dictionary(format) && !has_dictionary {
         return Err(Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "A reference dictionary is required for creating Tribble indices on the fly",
         ));
     }
-    if index && block_compressed {
+    if index && format == VariantFormat::BlockCompressed {
         let (level, _) = crate::runners::output_compression(parser);
         let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())

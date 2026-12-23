@@ -13,14 +13,6 @@
 
 use gatk_corpus as corpus;
 
-/// The filters still refused, with the reason. Not one is a filter GATK refuses.
-const NOT_PORTED: &[&str] = &[
-    // The filter is ported over a context, but building that context from a read
-    // (`getAttributeAsString` of every tag) is not, and an absent tag throws while the traversal
-    // runs, which the port's infallible read filter cannot report (#1392).
-    "JexlExpressionReadTagValueFilter",
-];
-
 fn golden() -> String {
     corpus::read_golden(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -66,7 +58,7 @@ fn every_filter_and_argument_counts_what_gatk_counts() {
         "the golden's filters are the catalogue's"
     );
     let mut wrong = Vec::new();
-    for (filter, args, answer) in &cases {
+    for (_, args, answer) in &cases {
         let mut argv = vec![
             "CountReads".to_string(),
             "--input".to_string(),
@@ -87,9 +79,7 @@ fn every_filter_and_argument_counts_what_gatk_counts() {
         } else {
             format!("ERROR exit {}: {}", outcome.status, outcome.stderr.trim())
         };
-        let matches = if NOT_PORTED.contains(&filter.as_str()) {
-            outcome.status == 3
-        } else if let Some(error) = answer.strip_prefix("ERROR ") {
+        let matches = if let Some(error) = answer.strip_prefix("ERROR ") {
             let (class, message) = error.split_once(": ").expect("a class and a message");
             // A user exception prints as `A USER ERROR has occurred`, not by its class.
             let user = class == "org.broadinstitute.hellbender.exceptions.UserException";

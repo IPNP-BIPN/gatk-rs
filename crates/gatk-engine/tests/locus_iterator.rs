@@ -260,17 +260,19 @@ fn reads_with_a_deletion_at_an_end_are_refused() {
         let mut count = 0;
         elements_of(&read("r", "rg1", cigar, 10, 0), window, |_, _| count += 1).map(|()| count)
     };
-    for (cigar, refusal) in [
-        ("3D4M", MalformedRead::StartsWithDeletion),
-        ("2H3D4M", MalformedRead::StartsWithDeletion),
-        ("4M3D", MalformedRead::EndsWithDeletion),
+    for (cigar, edge, refusal) in [
+        ("3D4M", "starts", MalformedRead::StartsWithDeletion),
+        ("2H3D4M", "starts", MalformedRead::StartsWithDeletion),
+        ("4M3D", "ends", MalformedRead::EndsWithDeletion),
     ] {
         let walked = pileups(&[read("r", "rg1", cigar, 10, 0)], &mut |_, _| ());
-        assert_eq!(
-            format!("{walked:?}"),
-            format!("Err(Malformed({refusal:?}))"),
-            "{cigar}"
+        // `AlignmentStateMachine`'s own words.
+        let said = format!(
+            "Read r chr1:10-16 is malformed: read {edge} with deletion. Cigar: {cigar}. Although \
+             the SAM spec technically permits such reads, this is often indicative of malformed \
+             files."
         );
+        assert_eq!(walked, Err(ReadStateError::Malformed(said)), "{cigar}");
         assert_eq!(elements(cigar, (1, 50)), Err(refusal), "{cigar}");
     }
     // The deletion's last locus is past the window, and the read past the other.

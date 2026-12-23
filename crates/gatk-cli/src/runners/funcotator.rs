@@ -382,7 +382,7 @@ fn named_file(
     Err(bad_input(format!(
         "ERROR in config file: {} - {problem}: {}",
         java_file_uri(&config.display().to_string()),
-        path.display()
+        java_absolute_path(&path.display().to_string())
     )))
 }
 
@@ -391,6 +391,7 @@ fn named_file(
 fn find_data_sources(
     directories: &[String],
     reference_version: &str,
+    warnings: &mut Warnings,
 ) -> Result<Vec<FoundSource>, Thrown> {
     let mut sorted = directories.to_vec();
     sorted.sort();
@@ -420,10 +421,12 @@ fn find_data_sources(
                     fs::VersionVerdict::DateUnrepresentable => {
                         // `LocalDate.of` threw inside the reader's catch-all, which logs the
                         // exception and keeps the folder.
-                        eprintln!(
-                            "WARN  DataSourceUtils - Could not read MANIFEST.txt: unable to log data sources version information.\n{}",
-                            local_date_exception(version.year, version.month, version.day)
-                        );
+                        if warnings.unseen() {
+                            eprintln!(
+                                "WARN  DataSourceUtils - Could not read MANIFEST.txt: unable to log data sources version information.\n{}",
+                                local_date_exception(version.year, version.month, version.day)
+                            );
+                        }
                     }
                     fs::VersionVerdict::Acceptable => {}
                 }
@@ -732,6 +735,12 @@ fn create_factories(
         )?;
         let file_name = gtf_path.file_name().unwrap_or_default().to_string_lossy();
         let gtf_uri = java_file_uri(&gtf_path.display().to_string());
+        // Both GTF codecs look at the name first, so a compressed file has none.
+        if !file_name.to_lowercase().ends_with(".gtf") {
+            return Err(Thrown::user(format!(
+                "Cannot read {gtf_uri} because no suitable codecs found"
+            )));
+        }
         let gencode = over_lines(gtf_path, |lines| fe::gencode_version(&file_name, lines))?;
         // `GENCODE_GTF_MIN_VERSION_NUM_INCLUSIVE`: an older header stops the codec that took the file.
         if gencode.is_some_and(|version| version < 19) {
@@ -929,7 +938,7 @@ fn custom_severities(path: &str) -> Result<fe::Severities, Thrown> {
     let malformed = |message: String| Thrown {
         failure: Failure::User,
         exception: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
-        message: Some(format!("The input file is malformed: {message}")),
+        message: Some(format!("Unknown file is malformed: {message}")),
     };
     let mut severities = fe::Severities::default();
     let mut line_number = 1;
@@ -1267,6 +1276,16 @@ fn match_norm_allele(
     }
 }
 
+/// `values[index]`, with what Java throws past the end.
+fn value_at<T: ToString>(values: &[T], index: usize) -> Result<String, Thrown> {
+    values.get(index).map(T::to_string).ok_or_else(|| {
+        Thrown::non_user(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            format!("Index {index} out of bounds for length {}", values.len()),
+        )
+    })
+}
+
 /// `CustomMafFuncotationCreator.createCustomMafCountFields`: the count columns from the tumor's
 /// and the normal's genotypes, or their empty defaults when there is no pair.
 fn maf_count_fields(
@@ -1308,6 +1327,20 @@ fn maf_count_fields(
                 });
                 let normal_g = record.genotypes.iter().find(|g| g.sample_name == normal);
                 let normal_ad = normal_g.and_then(|g| g.ad.clone());
+                let count = |ad: &Option<Vec<i32>>, at: usize| match ad {
+                    Some(ad) => value_at(ad, at),
+                    None => Ok(String::new()),
+                };
+                let (t_alt, t_ref) = (count(&tumor_ad, index + 1)?, count(&tumor_ad, 0)?);
+                // `StringUtils.split`, which gives no empty piece.
+                let tumor_f = match &tumor_af {
+                    Some(af) => {
+                        let values = af.split(',').filter(|value| !value.is_empty());
+                        value_at(&values.collect::<Vec<_>>(), index)?
+                    }
+                    None => String::new(),
+                };
+                let (n_alt, n_ref) = (count(&normal_ad, index + 1)?, count(&normal_ad, 0)?);
                 let (m1, m2) = match normal_g {
                     None => ("__UNKNOWN__".to_string(), "__UNKNOWN__".to_string()),
                     Some(g) if g.alleles.len() < 2 => {
@@ -1318,29 +1351,7 @@ fn maf_count_fields(
                         (bases(0), bases(1))
                     }
                 };
-                vec![
-                    m1,
-                    m2,
-                    tumor_ad
-                        .as_ref()
-                        .map(|ad| ad[index + 1].to_string())
-                        .unwrap_or_default(),
-                    tumor_ad
-                        .as_ref()
-                        .map(|ad| ad[0].to_string())
-                        .unwrap_or_default(),
-                    normal_ad
-                        .as_ref()
-                        .map(|ad| ad[index + 1].to_string())
-                        .unwrap_or_default(),
-                    normal_ad
-                        .as_ref()
-                        .map(|ad| ad[0].to_string())
-                        .unwrap_or_default(),
-                    tumor_af
-                        .map(|af| af.split(',').nth(index).unwrap_or("").to_string())
-                        .unwrap_or_default(),
-                ]
+                vec![m1, m2, t_alt, t_ref, n_alt, n_ref, tumor_f]
             }
             _ => {
                 let mut v = vec!["__UNKNOWN__".to_string(), "__UNKNOWN__".to_string()];
@@ -1425,10 +1436,11 @@ fn factory_settings(
 fn start_engine(
     parser: &Parser,
     settings: &mut FactorySettings,
+    warnings: &mut Warnings,
 ) -> Result<Vec<DataSource>, Thrown> {
     let reference_version = scalar(parser, "ref-version").unwrap_or_default();
     let directories = arguments(parser, "data-sources-path");
-    let found = find_data_sources(&directories, &reference_version)?;
+    let found = find_data_sources(&directories, &reference_version, warnings)?;
     let mut sources = create_factories(&found, settings)?;
     sources.sort_by(|a, b| {
         let gencode = |source: &DataSource| source.gencode().is_some();
@@ -1539,7 +1551,7 @@ pub fn funcotate_segments(parser: &Parser) -> Outcome {
     }
     let (mut settings, defaults, overrides) = factory_settings(parser, true)?;
     // `isSupportingSegmentFuncotation`: GENCODE's alone do.
-    let mut sources = start_engine(parser, &mut settings)?;
+    let mut sources = start_engine(parser, &mut settings, &mut Warnings::default())?;
     sources.retain(|source| source.gencode().is_some());
     let gencode: Vec<&GencodeSource> = sources.iter().filter_map(DataSource::gencode).collect();
     let mapping_raw = {
@@ -1944,14 +1956,17 @@ pub fn funcotator(parser: &Parser) -> Outcome {
     // The records annotated and written as they are read, or, for whatever stops that, the file
     // read whole, which refuses in the reference's order.
     let is_maf = scalar(parser, "output-file-format").as_deref() == Some("MAF");
+    let mut warnings = Warnings::default();
     let streamed = if is_maf {
-        funcotator_maf_streamed(parser, &output)
+        funcotator_maf_streamed(parser, &output, &mut warnings)
     } else {
-        variants_streamed(parser, "Funcotator", |input| {
+        variants_streamed(parser, "Funcotator", Calls::Read, |input| {
             let walker = &input.walker;
-            let mut run =
-                FuncotatorRun::start(parser, &walker.input, &walker.text, &input.file).ok()?;
-            let header = run.header(parser, &input.file.header);
+            let file = &input.file;
+            let run =
+                FuncotatorRun::start(parser, &walker.input, &walker.text, file, &mut warnings);
+            let mut run = run.ok()?;
+            let header = run.header(parser, &file.header);
             Some((header, move |record| run.annotated(record).ok()))
         })
     };
@@ -1966,7 +1981,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
     } = variant_walker_startup(parser, "Funcotator")?;
     let file = parsed_vcf(&input, &text)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut run = FuncotatorRun::start(parser, &input, &text, &file)?;
+    let mut run = FuncotatorRun::start(parser, &input, &text, &file, &mut warnings)?;
     if is_maf {
         for record in kept {
             run.write_maf(record)?;
@@ -1988,11 +2003,16 @@ pub fn funcotator(parser: &Parser) -> Outcome {
 }
 
 /// A MAF of the records as they are read, as [`variants_streamed`] answers.
-fn funcotator_maf_streamed(parser: &Parser, output: &str) -> Option<Result<(), Thrown>> {
+fn funcotator_maf_streamed(
+    parser: &Parser,
+    output: &str,
+    warnings: &mut Warnings,
+) -> Option<Result<(), Thrown>> {
     use std::io::Write as _;
-    let input = StreamedVariants::open(parser, "Funcotator")?;
-    let walker = &input.walker;
-    let mut run = FuncotatorRun::start(parser, &walker.input, &walker.text, &input.file).ok()?;
+    let input = StreamedVariants::open(parser, "Funcotator", Calls::Read)?;
+    let (walker, file) = (&input.walker, &input.file);
+    let run = FuncotatorRun::start(parser, &walker.input, &walker.text, file, warnings);
+    let mut run = run.ok()?;
     let path = std::path::Path::new(output);
     let (scratch, mut out) = Scratch::create(path).ok()?;
     input.each(|record| {
@@ -2030,7 +2050,9 @@ impl FuncotatorRun {
         input: &str,
         text: &str,
         file: &htsjdk_vcf::reader::VcfFile,
+        warnings: &mut Warnings,
     ) -> Result<Self, Thrown> {
+        warnings.start();
         // `onTraversalStart`.
         let variants = Some(vcf_dictionary(text)).filter(|header| !header.sequences.is_empty());
         let variants = variants.or_else(|| index_dictionary(input));
@@ -2069,7 +2091,7 @@ impl FuncotatorRun {
                 "Given VCF {input} has already been annotated!"
             )));
         }
-        let sources = start_engine(parser, &mut settings)?;
+        let sources = start_engine(parser, &mut settings, warnings)?;
         let rendering = Rendering::new(parser, &sources, &defaults, &overrides);
         let pairs = sample_pairs(&file.header);
         if format == "MAF" && pairs.len() > 1 {
@@ -2156,7 +2178,7 @@ impl FuncotatorRun {
                 failure: Failure::User,
                 exception: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
                 message: Some(format!(
-                    "The input file is malformed: Not all attributes in the variant context appear in the metadata: {} .... Please add these attributes to the input metadata (e.g. VCF Header).",
+                    "Unknown file is malformed: Not all attributes in the variant context appear in the metadata: {} .... Please add these attributes to the input metadata (e.g. VCF Header).",
                     undeclared.join(", ")
                 )),
             });
@@ -2296,8 +2318,8 @@ mod data_source_tests {
         assert!(in_hash_set_order(Vec::new()).is_empty());
     }
 
-    /// Too old a version and transcripts without an index or a dictionary stop the start; a GTF
-    /// without an index stops the first query.
+    /// Too old a version, transcripts without an index or a dictionary, and a name that is not a
+    /// GTF's stop the start; a GTF without an index stops the first query.
     #[test]
     fn a_gencode_source_is_refused_for_what_it_lacks() {
         let dir = std::env::temp_dir().join(format!("gatk-rs-gencode-{}", std::process::id()));
@@ -2316,11 +2338,11 @@ mod data_source_tests {
             ("ncbi_build_version", "hg19"),
             ("gencode_fasta_path", "t.fasta"),
         ];
-        let source = FoundSource {
+        let source = |file: &str| FoundSource {
             config_path: dir.join("gencode.config"),
             properties: properties.map(|(k, v)| (k.into(), v.into())).into(),
             kind: fs::SourceType::Gencode,
-            file: dir.join("gencode.gtf"),
+            file: dir.join(file),
         };
         let settings = FactorySettings {
             mode: fe::TranscriptSelectionMode::All,
@@ -2335,9 +2357,11 @@ mod data_source_tests {
             severities: fe::Severities::default(),
             lookahead: 0,
         };
-        let created = || create_factories(std::slice::from_ref(&source), &settings);
+        let created = |file: &str| create_factories(&[source(file)], &settings);
         let refused = |start: &str| {
-            let message = created().err().and_then(|thrown| thrown.message);
+            let message = created("gencode.gtf")
+                .err()
+                .and_then(|thrown| thrown.message);
             assert!(
                 message.as_ref().is_some_and(|m| m.starts_with(start)),
                 "{message:?}"
@@ -2352,7 +2376,7 @@ mod data_source_tests {
         refused("Fasta dict file ");
         write("t.dict", "");
         let indexed = || {
-            created().ok().unwrap()[0]
+            created("gencode.gtf").ok().unwrap()[0]
                 .gencode()
                 .unwrap()
                 .unindexed
@@ -2361,6 +2385,10 @@ mod data_source_tests {
         assert!(!indexed());
         write("gencode.gtf.idx", "");
         assert!(indexed());
+        let compressed = created("gencode.gtf.gz").err().unwrap().message;
+        assert!(compressed
+            .unwrap()
+            .ends_with("/gencode.gtf.gz because no suitable codecs found"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

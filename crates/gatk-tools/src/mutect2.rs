@@ -1142,6 +1142,8 @@ pub enum Resource {
     /// The records near the last locus each asker asked about, from a file each reads as its loci
     /// advance.
     Near(Box<[std::cell::RefCell<Near>; 2]>),
+    /// A file without an index, and what the first query of it throws.
+    Unindexed(String),
 }
 
 /// Who asks a [`Resource`]: `isActive` runs ahead of genotyping.
@@ -1289,6 +1291,9 @@ impl Resource {
     ) -> Result<Vec<VariantContext>, Mutect2Error> {
         match self {
             Resource::Held(held) => Ok(held.overlapping(contig, start, end)),
+            Resource::Unindexed(message) => {
+                Err(failure(crate::main_entry::USER_EXCEPTION, message.clone()))
+            }
             Resource::Near(near) => near[asker as usize]
                 .borrow_mut()
                 .overlapping(contig, start, end)
@@ -2272,12 +2277,6 @@ fn call_mutations(
             })?;
         // `permutectTrainingDatasetEngines` then `permutectTestDatasetEngines`, `addData`.
         if let Some(permutect) = &arguments.permutect {
-            let contig_index = context
-                .header
-                .sequences
-                .iter()
-                .position(|s| s.name == annotated.contig)
-                .unwrap_or(0);
             let haplotype_refs: Vec<&Haplotype> = haplotypes.iter().collect();
             permutect
                 .lock()
@@ -2289,16 +2288,8 @@ fn call_mutations(
                     &trimmed_reads,
                     &fragments,
                     &haplotype_refs,
-                    contig_index,
                 )
-                .map_err(|e| match e {
-                    crate::permutect_dataset::DatasetError::Limitation(what) => {
-                        failure("PortLimitation", what)
-                    }
-                    crate::permutect_dataset::DatasetError::Runtime { class, message } => {
-                        failure(&class, message)
-                    }
-                })?;
+                .map_err(|e| failure(&e.class, e.message))?;
         }
         // `annotateReadLikelihoodsWithSupportedAlleles(trimmedCall, trimmedLikelihoods,
         // Fragment::getReads)`, for the bamout.

@@ -145,6 +145,18 @@ fn malformed_gtf(message: String) -> EngineError {
     }
 }
 
+/// What the JVM says of `aggregateRecordsIntoGeneFeature` with a gene or a transcript not read yet.
+fn null_pointer(of: &str, method: &str, argument: &str) -> EngineError {
+    let codecs = "org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtf";
+    EngineError {
+        class: "java.lang.NullPointerException",
+        message: format!(
+            "Cannot invoke \"{codecs}{of}Feature.{method}({codecs}{argument}Feature)\" because \"{}\" is null",
+            of.to_lowercase()
+        ),
+    }
+}
+
 /// `GencodeGtfFeature`'s constructor.
 fn parse_gtf_line(line: &str, line_number: usize) -> Result<GtfLine<'_>, EngineError> {
     let unexpected = |value: &str| EngineError {
@@ -253,8 +265,47 @@ pub fn gencode_version(
     })
 }
 
-/// A transcript still being read: itself, its exons, and the leaf features not yet attached.
-type OpenTranscript = (Transcript, Vec<Exon>, Vec<(&'static str, Span)>);
+/// The caches of `AbstractGtfCodec.decode`: what it has read of one gene and not yet put together.
+/// A line goes to its cache whatever came before it, so an exon may stand above its transcript.
+#[derive(Default)]
+struct GeneLines {
+    gene: Option<Gene>,
+    transcript: Option<Transcript>,
+    exons: Vec<Exon>,
+    leaves: Vec<(&'static str, Span)>,
+}
+
+impl GeneLines {
+    /// `aggregateRecordsIntoGeneFeature`: each leaf goes to the first exon that contains it, or
+    /// nowhere, the exons to the transcript and the transcript to the gene.
+    fn aggregate(&mut self) -> Result<(), EngineError> {
+        let mut leaves = std::mem::take(&mut self.leaves);
+        for mut exon in std::mem::take(&mut self.exons) {
+            let Some(transcript) = self.transcript.as_mut() else {
+                return Err(null_pointer("Transcript", "addExon", "Exon"));
+            };
+            leaves.retain(|(feature, span)| {
+                if !exon.span.contains(span) {
+                    return true;
+                }
+                match *feature {
+                    "cds" => exon.cds = Some(*span),
+                    "start_codon" => exon.start_codon = Some(*span),
+                    "stop_codon" => exon.stop_codon = Some(*span),
+                    "utr" => transcript.utrs.push(*span),
+                    _ => {}
+                }
+                false
+            });
+            transcript.exons.push(exon);
+        }
+        let Some(gene) = self.gene.as_mut() else {
+            return Err(null_pointer("Gene", "addTranscript", "Transcript"));
+        };
+        gene.transcripts.extend(self.transcript.take());
+        Ok(())
+    }
+}
 
 /// `AbstractGtfCodec.decode` over a whole file, of a GENCODE version or of Ensembl: each gene with its
 /// transcripts, each transcript with its exons, and each CDS, codon and UTR attached to the exon
@@ -267,33 +318,12 @@ pub fn parse_gtf(
     gencode: Option<i32>,
 ) -> Result<Vec<Gene>, EngineError> {
     let mut genes: Vec<Gene> = Vec::new();
-    let mut current: Option<(Gene, Option<OpenTranscript>)> = None;
-    let flush_transcript = |gene: &mut Gene, transcript: Option<OpenTranscript>| {
-        if let Some((mut transcript, exons, mut leaves)) = transcript {
-            for mut exon in exons {
-                leaves.retain(|(feature, span)| {
-                    if !exon.span.contains(span) {
-                        return true;
-                    }
-                    match *feature {
-                        "cds" => exon.cds = Some(*span),
-                        "start_codon" => exon.start_codon = Some(*span),
-                        "stop_codon" => exon.stop_codon = Some(*span),
-                        "utr" => transcript.utrs.push(*span),
-                        _ => {}
-                    }
-                    false
-                });
-                transcript.exons.push(exon);
-            }
-            gene.transcripts.push(transcript);
-        }
-    };
+    let mut read = GeneLines::default();
     for (at, line) in lines.enumerate() {
         let line = line.as_ref();
         if line.starts_with("##") || gencode.is_none() && line.starts_with("#!") {
             // The codec answers a comment with nothing, and what it had read is gone.
-            current = None;
+            read = GeneLines::default();
             continue;
         }
         let parsed = parse_gtf_line(line, at + 1)?;
@@ -312,81 +342,71 @@ pub fn parse_gtf(
                     let gene = format!("Decoded feature is not valid: {line}");
                     return Err(malformed_gtf(gene));
                 }
-                if let Some((mut gene, transcript)) = current.take() {
-                    flush_transcript(&mut gene, transcript);
-                    genes.push(gene);
+                if read.gene.is_some() {
+                    read.aggregate()?;
+                    genes.extend(read.gene.take());
                 }
-                current = Some((
-                    Gene {
-                        contig: parsed.contig.to_string(),
-                        span: parsed.span,
-                        transcripts: Vec::new(),
-                    },
-                    None,
-                ));
+                read.gene = Some(Gene {
+                    contig: parsed.contig.to_string(),
+                    span: parsed.span,
+                    transcripts: Vec::new(),
+                });
             }
             "transcript" => {
-                let Some((gene, transcript)) = current.as_mut() else {
-                    return Err(malformed_gtf(format!(
-                        "A transcript before any gene: {line}"
-                    )));
-                };
-                flush_transcript(gene, transcript.take());
+                if read.transcript.is_some() {
+                    read.aggregate()?;
+                }
                 let tags = parsed
                     .attributes
                     .iter()
                     .filter(|(key, _)| *key == "tag")
                     .map(|(_, value)| value.to_string())
                     .collect();
-                *transcript = Some((
-                    Transcript {
-                        contig: parsed.contig.to_string(),
-                        span: parsed.span,
-                        strand: parsed.strand,
-                        transcript_id: parsed.text("transcript_id"),
-                        transcript_type: parsed.text("transcript_type"),
-                        gene_name: parsed.text("gene_name"),
-                        gene_type: parsed.text("gene_type"),
-                        level: parsed.attribute("level").and_then(|v| v.parse().ok()),
-                        tags,
-                        exons: Vec::new(),
-                        utrs: Vec::new(),
-                    },
-                    Vec::new(),
-                    Vec::new(),
-                ));
-            }
-            "exon" => {
-                let Some((_, Some((_, exons, _)))) = current.as_mut() else {
-                    return Err(malformed_gtf(format!(
-                        "An exon before any transcript: {line}"
-                    )));
-                };
-                exons.push(Exon {
+                read.transcript = Some(Transcript {
+                    contig: parsed.contig.to_string(),
                     span: parsed.span,
-                    number: parsed
-                        .attribute("exon_number")
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(-1),
+                    strand: parsed.strand,
+                    transcript_id: parsed.text("transcript_id"),
+                    transcript_type: parsed.text("transcript_type"),
+                    gene_name: parsed.text("gene_name"),
                     gene_type: parsed.text("gene_type"),
-                    cds: None,
-                    start_codon: None,
-                    stop_codon: None,
+                    level: parsed.attribute("level").and_then(|v| v.parse().ok()),
+                    tags,
+                    exons: Vec::new(),
+                    utrs: Vec::new(),
                 });
             }
-            _ => {
-                let Some((_, Some((_, _, leaves)))) = current.as_mut() else {
-                    return Err(malformed_gtf(format!(
-                        "A feature before any transcript: {line}"
-                    )));
-                };
-                leaves.push((parsed.feature, parsed.span));
-            }
+            "exon" => read.exons.push(Exon {
+                span: parsed.span,
+                number: parsed
+                    .attribute("exon_number")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(-1),
+                gene_type: parsed.text("gene_type"),
+                cds: None,
+                start_codon: None,
+                stop_codon: None,
+            }),
+            _ => read.leaves.push((parsed.feature, parsed.span)),
         }
     }
-    if let Some((mut gene, transcript)) = current.take() {
-        flush_transcript(&mut gene, transcript);
-        genes.push(gene);
+    // The file's last gene, which no other line ends: one transcript alone is not taken for the
+    // whole of it.
+    let left = (read.exons.len(), read.leaves.len());
+    let more = |gene: &Gene| left != (0, 0) || !gene.transcripts.is_empty();
+    if read.gene.as_ref().is_some_and(more) {
+        read.aggregate()?;
+        genes.extend(read.gene);
+    } else if left != (0, 0) {
+        return Err(EngineError {
+            class: "org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException",
+            message: format!(
+                "Aggregated data left over after parsing complete: Exons: {} ; LeafFeatures: {}",
+                left.0, left.1
+            ),
+        });
+    } else if read.gene.is_some() || read.transcript.is_some() {
+        return Err(malformed_gtf("Decoded feature is not valid: null".into()));
     }
     Ok(genes)
 }
@@ -5215,6 +5235,30 @@ mod gtf_tests {
             refusal(&region, None).message,
             "Unexpected value: five_prime_utr"
         );
+    }
+
+    /// What IndexFeatureFile of GATK 4.7.0.0 says of a gene's lines in these orders.
+    #[test]
+    fn a_line_goes_to_its_cache_whatever_came_before_it() {
+        let text = gene("type", "");
+        let [gene, transcript, exon] = [0, 1, 2].map(|at| text.lines().nth(at).unwrap());
+        let read = |lines: &[&str]| parse_gtf(lines.iter(), None);
+        let whole = read(&[gene, transcript, exon]).unwrap();
+        for lines in [[gene, exon, transcript], [transcript, gene, exon]] {
+            assert_eq!(read(&lines).unwrap(), whole);
+        }
+        let two = &read(&[gene, transcript, transcript]).unwrap()[0].transcripts;
+        assert_eq!(two.iter().map(|one| one.exons.len()).sum::<usize>(), 0);
+        for (lines, message) in [
+            (&[gene][..], "Decoded feature is not valid: null"),
+            (&[gene, transcript], "Decoded feature is not valid: null"),
+            (&[gene, exon], "because \"transcript\" is null"),
+            (&[transcript, transcript], "because \"gene\" is null"),
+            (&[exon], "complete: Exons: 1 ; LeafFeatures: 0"),
+        ] {
+            assert!(read(lines).unwrap_err().message.ends_with(message));
+        }
+        assert_eq!(two.len(), 2);
     }
 }
 

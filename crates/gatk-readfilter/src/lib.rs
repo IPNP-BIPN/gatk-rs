@@ -373,7 +373,7 @@ fn tag_value<'a>(
 /// `Integer.parseInt(value.toString())`, which a `Long` overflows, a `Float`'s point refuses and an
 /// array's identity string never parses. A BAM's integer tags decode to `Integer` except an `I`
 /// above `Integer.MAX_VALUE`, which is a `Long`.
-fn attribute_as_integer(read: &BamRecord, name: &[u8; 2]) -> Option<Option<i32>> {
+pub fn attribute_as_integer(read: &BamRecord, name: &[u8; 2]) -> Option<Option<i32>> {
     use htsjdk_bam::tag::TagValue;
     Some(match &*tag_value(read, name)? {
         TagValue::Int(value) => i32::try_from(*value).ok(),
@@ -384,15 +384,29 @@ fn attribute_as_integer(read: &BamRecord, name: &[u8; 2]) -> Option<Option<i32>>
 }
 
 /// `getAttributeAsFloat`: a `Float` is itself, anything else `Float.parseFloat(value.toString())`.
-fn attribute_as_float(read: &BamRecord, name: &[u8; 2]) -> Option<Option<f32>> {
+pub fn attribute_as_float(read: &BamRecord, name: &[u8; 2]) -> Option<Option<f32>> {
     use htsjdk_bam::tag::TagValue;
     Some(match &*tag_value(read, name)? {
         TagValue::Float(value) => Some(*value),
         TagValue::Int(value) => value.to_string().parse().ok(),
-        TagValue::Char(c) => (*c as char).to_string().parse().ok(),
-        TagValue::Str(text) => text.parse().ok(),
+        TagValue::Char(c) => parse_java_float(&(*c as char).to_string()),
+        TagValue::Str(text) => parse_java_float(text),
         _ => None,
     })
+}
+
+/// `Float.parseFloat`: blanks around and a type letter after are taken, `inf` is not.
+///
+/// shortcut: a hexadecimal value (`0x1p3`) is refused where Java reads it; port it when a tag has one.
+fn parse_java_float(text: &str) -> Option<f32> {
+    let text = text.trim_matches(|c: char| c <= ' ');
+    let unsigned = text.trim_start_matches(['+', '-']);
+    if matches!(unsigned, "NaN" | "Infinity") {
+        return text.parse().ok();
+    }
+    let number = text.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(text);
+    let digits = |c: char| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-');
+    number.chars().all(digits).then(|| number.parse().ok())?
 }
 
 /// A tag's value as text.
@@ -1491,9 +1505,7 @@ mod tests {
 /// Expressions are ANDed, and the reference evaluates them in order, so the first one to throw is
 /// the one that surfaces.
 ///
-/// Only the decision over a context is here. Building that context from a read
-/// (`getAttributeAsString`) is not ported: no runner wires this filter, and the rendering that
-/// was here diverged from the adapter's on array tags and went untested (#1392).
+/// The attributes come from the caller, which holds the reads.
 pub mod jexl_filter {
     use gatk_engine::jexl::{Context, Expression, JexlError, Value};
 
@@ -1504,22 +1516,44 @@ pub mod jexl_filter {
         Drop,
         /// The expression evaluated to null and `v.equals(Boolean.TRUE)` dereferenced it.
         NullResult,
-        /// The engine refused: a parse error, an arithmetic error, or a coercion that threw.
-        Failed(JexlError),
+        /// The engine refused, on the expression at this index: an arithmetic error, or a coercion
+        /// that threw.
+        Failed(usize, JexlError),
     }
 
-    /// `test`, over the context the reference built. The conformance suite feeds it the strings
-    /// the reference's context handed over, which travel in its golden.
+    /// `test`, over the attributes a read has. `missing` answers for a name it has not.
     pub fn test_context(
         context: &Context,
         expressions: &[Expression],
-        _names: &[String],
+        missing: &dyn Fn(&str) -> JexlError,
     ) -> Decision {
-        for expression in expressions {
-            match expression.evaluate(context) {
-                Err(error) => return Decision::Failed(error),
+        // A dotted name is looked up a step at a time and then whole: no attribute has a dot.
+        let methods = |name: &str, chain: &[(String, Vec<Value>)]| {
+            let steps: Option<Vec<&str>> = (chain.iter())
+                .map(|(step, _)| step.strip_prefix('.'))
+                .collect();
+            let known = |step: &&str| context.contains_key(*step);
+            match (missing(name), steps, chain.first()) {
+                (JexlError::UndefinedVariable(_), Some(steps), _) if !steps.iter().any(known) => {
+                    Err(missing(&[&[name], steps.as_slice()].concat().join(".")))
+                }
+                (error @ JexlError::UndefinedVariable(_), _, Some((method, arguments))) => {
+                    match method.chars().next() {
+                        Some('[') => Err(error),
+                        Some('.' | '=') => Err(JexlError::Unsupported(format!(
+                            "a member of {name}, or a value given to it"
+                        ))),
+                        _ => gatk_engine::jexl::call(&Value::Null, method, arguments),
+                    }
+                }
+                (error, ..) => Err(error),
+            }
+        };
+        for (index, expression) in expressions.iter().enumerate() {
+            match expression.evaluate_with(context, &methods) {
+                Err(error) => return Decision::Failed(index, error),
                 // `v.equals(Boolean.TRUE)` on a null `v` is a NullPointerException, not a false.
-                // Only the `null` literal can reach this: an absent tag throws in the engine.
+                // An absent tag does not reach this: it throws in the engine.
                 Ok(Value::Null) => return Decision::NullResult,
                 Ok(Value::Bool(true)) => continue,
                 Ok(_) => return Decision::Drop,

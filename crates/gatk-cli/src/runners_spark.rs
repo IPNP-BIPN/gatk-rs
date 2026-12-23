@@ -19,28 +19,73 @@
 use super::*;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::lean_record::{self, AsRead, Fields, Lean};
-use gatk_engine::reads::{ReadsError, Records};
+use gatk_engine::reads::{ask_for_contigs, ReadsError, Records};
+use gatk_engine::two_bit::{TwoBitError, TwoBitReference};
 use gatk_tools::external_sort::{file_order, Placed, SortedRead};
 use gatk_tools::filter_resolution::ResolvedFilter;
+use gatk_tools::sam_output::not_written;
 use gatk_tools::{sv_breakpoints, sv_evidence};
+use htsjdk_bam::writer::WriteError;
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` refuses a missing
-/// FASTA by the path as given rather than by its `file://` URI.
+/// `ReferenceTwoBitSparkSource`, opened.
+fn two_bit(path: &str) -> Result<TwoBitReference, Thrown> {
+    TwoBitReference::open(std::path::Path::new(path)).map_err(|error| match error {
+        TwoBitError::User(message) => Thrown::user(message),
+        TwoBitError::Short => Thrown {
+            failure: Failure::Other,
+            exception: "java.nio.BufferUnderflowException",
+            message: None,
+        },
+    })
+}
+
+/// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` names a FASTA by the
+/// path as given rather than by its `file://` URI, and never asks for its index. A `.2bit` file has
+/// its contigs in itself, whatever stands beside it.
 fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
-    if let Some(path) = argument(parser, "reference") {
-        if !std::path::Path::new(&path).exists() {
-            return Err(Thrown {
-                failure: Failure::User,
-                exception:
-                    "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
-                message: Some(format!("The specified fasta file ({path}) does not exist.")),
-            });
-        }
+    let Some(path) = argument(parser, "reference") else {
+        return Ok(None);
+    };
+    let refused = |exception, message| Thrown {
+        failure: Failure::User,
+        exception,
+        message: Some(message),
+    };
+    if path.ends_with(".2bit") {
+        let mut header = SamHeader::default();
+        header.sequences = (two_bit(&path)?.sequences())
+            .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(name, length as i32))
+            .collect();
+        return Ok(Some(header));
     }
-    reference_dictionary(parser)
+    let Ok(dictionary) = dictionary_path(&path) else {
+        return Err(Thrown::user(format!(
+            "Couldn't read the given reference, reference must be a .fasta or .2bit file.\n \
+             Reference provided was: {path}"
+        )));
+    };
+    if !std::path::Path::new(&path).exists() {
+        return Err(refused(
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
+            format!("The specified fasta file ({path}) does not exist."),
+        ));
+    }
+    // `AbstractFastaSequenceFile.findSequenceDictionary`, which takes either name.
+    let beside = [dictionary, format!("{path}.dict")];
+    let Some(dictionary) = (beside.iter()).find(|name| std::path::Path::new(name).exists()) else {
+        return Err(refused(
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingReferenceDictFile",
+            format!(
+                "Fasta dict file for reference {path} does not exist. Please see \
+                 https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format \
+                 for help creating it."
+            ),
+        ));
+    };
+    dictionary_at(&path, dictionary).map(Some)
 }
 
 /// `LibraryIdGenerator.UNKNOWN_LIBRARY`.
@@ -167,6 +212,13 @@ fn spark_reads_open(
             "Failed to read bam header from {input}\n Caused by:{cause}"
         ))
     };
+    // `ReadsSparkSource.getHeader` catches an `IOException` and an `IllegalArgumentException`.
+    let caught = |thrown: Thrown| match thrown.exception {
+        "java.io.IOException"
+        | "java.lang.IllegalArgumentException"
+        | "java.lang.NumberFormatException" => failed(thrown.message.unwrap_or_default()),
+        _ => thrown,
+    };
     let lower = input.to_ascii_lowercase();
     let path = std::path::Path::new(input);
     // An empty file, by Disq's extension: htsjdk's BAM codec and CRAM header reader throw their own,
@@ -188,7 +240,7 @@ fn spark_reads_open(
     }
     // SAM text, and CRAM decoded against `--reference`, are read as the BAM they transcode to.
     if lower.ends_with(".sam") || lower.ends_with(".cram") {
-        if let Some(mut transcoded) = transcode_reads(parser, path, None)? {
+        if let Some(mut transcoded) = transcode_reads(parser, path, None).map_err(caught)? {
             // Disq reads all the lines of a SAM, under intervals too, and asks for no index.
             if lower.ends_with(".sam") {
                 transcoded.source.scan();
@@ -209,11 +261,18 @@ fn spark_reads_open(
     if !path.exists() {
         return Err(failed(format!("File {input} does not exist")));
     }
-    if splits_by_itself {
-        return ReadsDataSource::open_for_splits(path, None)
-            .map_err(|error| failed(format!("{error:?}")));
-    }
-    ReadsDataSource::open_unindexed(path).map_err(|error| failed(format!("{error:?}")))
+    let source = if splits_by_itself {
+        ReadsDataSource::open_for_splits(path, None)
+    } else {
+        ReadsDataSource::open_unindexed(path)
+    };
+    source
+        // Disq's reader has the path as it was given.
+        .and_then(|source| source.validating(input, reads_input::stringency(parser)))
+        .map_err(|error| match error {
+            ReadsError::Thrown { .. } => caught(super::reads_traversal_error(error)),
+            error => failed(format!("{error:?}")),
+        })
 }
 
 /// `SparkContextFactory.getSparkContext(name, getSparkProperties(), master)`: the properties are
@@ -361,6 +420,18 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
         source.leave_cigars();
     }
 
+    // `addReferenceFilesForSpark`, which looks for the dictionary beside a FASTA: no `.2bit` here.
+    let ships = [
+        "BaseRecalibratorSpark",
+        "BQSRPipelineSpark",
+        "HaplotypeCallerSpark",
+        "PileupSpark",
+        "ReadsPipelineSpark",
+    ];
+    if let (true, Some(path)) = (ships.contains(&tool), argument(parser, "reference")) {
+        dictionary_path(&path)?;
+    }
+
     Ok(SparkStart {
         source,
         header,
@@ -417,7 +488,9 @@ fn spark_split_source(
     if is_transcoded(input) {
         return Ok(source);
     }
-    ReadsDataSource::open_for_splits(path, Some(&index)).map_err(reads_traversal_error)
+    ReadsDataSource::open_for_splits(path, Some(&index))
+        .and_then(|source| source.validating(input, reads_input::stringency(parser)))
+        .map_err(super::reads_traversal_error)
 }
 
 /// What `getUnfilteredReads` traverses: the BAM with its index under intervals, from Disq's first
@@ -438,7 +511,9 @@ fn spark_traversal_source(
         match htsjdk_bam::sam_files::find_index(path) {
             // The transcoded source already carries the index its CRAM's `.crai` gave it.
             Some(_) if is_transcoded(input) => source,
-            Some(index) => ReadsDataSource::open(path, &index).map_err(reads_traversal_error)?,
+            Some(index) => ReadsDataSource::open(path, &index)
+                .and_then(|source| source.validating(input, reads_input::stringency(parser)))
+                .map_err(super::reads_traversal_error)?,
             // Refused once the region walker has checked its arguments.
             None if !given => source,
             None => return Err(no_spark_index(input)),
@@ -1099,7 +1174,8 @@ pub(super) fn shards_of(
 fn locus_task_failure(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
     match error {
         gatk_tools::locus_walker::LocusWalkerError::States(error) => {
-            pathseq_task_failure(format!("States({error:?})"))
+            let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
+            evidence_task_failure(&format!("{}: {}", error.class(), error.message()))
         }
         error => super::locus_traversal_error(error),
     }
@@ -1115,7 +1191,9 @@ pub(super) fn first_refusal(
     intervals: &[SimpleInterval],
     shard_size: i32,
 ) -> Result<(), Thrown> {
-    if flag(parser, "shuffle") {
+    // `--strict` cuts the reads a second time, by its regions, and never shuffles that.
+    let shuffle = flag(parser, "shuffle");
+    if shuffle && !flag(parser, "strict") {
         return Ok(());
     }
     if let Some((None, contig)) = first {
@@ -1125,7 +1203,7 @@ pub(super) fn first_refusal(
         ));
     }
     // `-L unmapped` alone leaves no shard, and so no task.
-    if first.is_none() && !intervals.is_empty() {
+    if !shuffle && first.is_none() && !intervals.is_empty() {
         let master = scalar(parser, "spark-master").unwrap_or_else(|| "local[*]".to_string());
         let slices = master
             .strip_prefix("local[")
@@ -2180,7 +2258,7 @@ pub fn structural_variation_discovery_pipeline_spark(parser: &Parser) -> Outcome
 fn cross_contigs_to_ignore(parser: &Parser, header: &SamHeader) -> Result<Vec<i32>, Thrown> {
     let mut ignored_contigs = Vec::new();
     if let Some(path) = argument(parser, "cross-contigs-to-ignore") {
-        let text = std::fs::read_to_string(&path).map_err(|error| {
+        let text = gatk_tools::text_input::open_file(&path).map_err(|error| {
             Thrown::user(format!(
                 "Couldn't read file {path}. Error was: {path} ({})",
                 java_io_reason(&error)
@@ -2257,8 +2335,48 @@ pub(super) fn evidence_task_failure(message: &str) -> Thrown {
     eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
     Thrown::non_user(
         "org.apache.spark.SparkException",
-        format!("Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: {message}"),
+        format!("{TASK_FAILED}{message}"),
     )
+}
+
+/// What a job whose task threw starts its message with, over the exception's class and message.
+const TASK_FAILED: &str = "Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: ";
+
+/// What the driver throws over an exception of a task.
+pub(super) fn task_failed(cause: Thrown) -> Thrown {
+    // `Throwable.toString`.
+    let message = cause.message.map(|message| format!(": {message}"));
+    evidence_task_failure(&format!(
+        "{}{}",
+        cause.exception,
+        message.unwrap_or_default()
+    ))
+}
+
+/// [`task_failed`] over what a task was refused as it read the reads; a decode's own refusal is that
+/// already.
+pub(super) fn reads_traversal_error(error: ReadsError) -> Thrown {
+    let cause = match error {
+        // Disq's query, over a file that lacks a contig the intervals name.
+        ReadsError::ContigNotInDictionary(contig) => Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            format!("Contig {contig} not present in reads sequence dictionary"),
+        ),
+        error => super::reads_traversal_error(error),
+    };
+    reads_input::take_decode_refusal().unwrap_or_else(|| task_failed(cause))
+}
+
+/// `SparkHadoopWriter.write` over a failure of its job: the task's exception stays in the log.
+fn write_job(thrown: Thrown) -> Thrown {
+    // A decode's own refusal is what the run would end with otherwise.
+    let thrown = reads_input::take_decode_refusal().unwrap_or(thrown);
+    let cause = |message: &String| message.strip_prefix(TASK_FAILED).map(str::to_string);
+    let Some(cause) = thrown.message.as_ref().and_then(cause) else {
+        return thrown;
+    };
+    eprintln!("ERROR Utils - Aborting task\n{cause}");
+    Thrown::non_user("org.apache.spark.SparkException", "Job aborted.")
 }
 
 /// Whether a Spark `WARN` is printed, at `SparkCommandLineArgumentCollection.getSparkVerbosity`.
@@ -2410,12 +2528,7 @@ fn write_sv_vcf(
         text.push('\n');
     }
     let text = gatk_engine::vcf_text::fill_text(&text);
-    std::fs::write(output, text.as_bytes()).map_err(|error| {
-        Thrown::user(format!(
-            "Could not create file at path:{output} due to {output} ({})",
-            java_io_reason(&error)
-        ))
-    })
+    create_file(output, text.as_bytes())
 }
 
 /// `DiscoverVariantsFromContigAlignmentsArgumentCollection.validate`.
@@ -2938,16 +3051,14 @@ fn load_cnv_calls(
 /// `ReferenceMultiSparkSource`: a `.2bit` reference by its name, or a FASTA.
 enum SparkReference {
     Fasta(Box<dyn gatk_engine::reference::Fasta>),
-    TwoBit(gatk_engine::two_bit::TwoBitReference),
+    TwoBit(TwoBitReference),
 }
 
 impl SparkReference {
     fn open(path: &str) -> Result<SparkReference, Thrown> {
         let file = std::path::Path::new(path);
         if path.ends_with(".2bit") {
-            return gatk_engine::two_bit::TwoBitReference::open(file)
-                .map(SparkReference::TwoBit)
-                .map_err(Thrown::user);
+            return two_bit(path).map(SparkReference::TwoBit);
         }
         gatk_engine::reference::open_fasta(file)
             .map(SparkReference::Fasta)
@@ -2974,7 +3085,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     spark_context(parser)?;
     // `initializeToolInputs` runs before `runTool`: the reference, `--input` for its dictionary,
     // and the intervals against the best of the two, which none at all cannot resolve.
-    let reference = reference_dictionary(parser)?;
+    let reference = spark_reference_dictionary(parser)?;
     let reads = match arguments(parser, "input").first() {
         Some(input) => Some(spark_reads_header(parser, input)?.header().clone()),
         None => None,
@@ -3042,9 +3153,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     };
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     let database = pathseq_taxonomy(parser)?;
-    let write = |path: &str, text: &str| {
-        std::fs::write(path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))
-    };
+    let write = |path: &str, text: &str| create_file(path, text.as_bytes());
     if let Some(path) = argument(parser, "score-warnings") {
         write(&path, &score::missing_accessions(&contigs, &database))?;
     }
@@ -3297,7 +3406,7 @@ fn pathseq_run_filter<P: Fn(usize) -> (u32, u32)>(
             format!("Started on: {}", java_display_now()),
         ];
         let text = filter::metrics_file(&filtered.metrics, &headers);
-        std::fs::write(&path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+        create_file(&path, text.as_bytes())?;
     }
     Ok(filtered)
 }
@@ -3352,9 +3461,7 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let names: Vec<String> = microbe.sequences.iter().map(|s| s.name.clone()).collect();
 
     let database = pathseq_taxonomy(parser)?;
-    let write = |path: &str, text: &str| {
-        std::fs::write(path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))
-    };
+    let write = |path: &str, text: &str| create_file(path, text.as_bytes());
     if let Some(path) = argument(parser, "score-warnings") {
         write(&path, &score::missing_accessions(&names, &database))?;
     }
@@ -4300,8 +4407,8 @@ pub fn sort_sam_spark(parser: &Parser) -> Outcome {
     let records = records.map(|read| {
         let read = read?;
         let record: &BamRecord = read.borrow();
-        match too_long_to_shuffle(&record.read_name) {
-            Some(refusal) => Err(Thrown::non_user("org.apache.spark.SparkException", refusal)),
+        match not_shuffled(record) {
+            Some(refusal) => Err(evidence_task_failure(&refusal)),
             None => Ok(read),
         }
     });
@@ -5174,7 +5281,7 @@ pub fn extract_original_alignment_records_by_name_spark(parser: &Parser) -> Outc
         )
     })?;
     // `parseReadNames`: `^@`, then `/1$`, then `/2$`, each off the line once.
-    let text = std::fs::read_to_string(&names_file).map_err(|_| {
+    let text = gatk_tools::text_input::open_file(&names_file).map_err(|_| {
         Thrown::user(format!(
             "Couldn't read file {names_file}. Error was: {names_file} (No such file or directory)"
         ))
@@ -5608,7 +5715,8 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     })?;
     let second_source = spark_reads_header(parser, &input2)?;
     let second_header = second_source.header().clone();
-    let second_source = spark_traversal_source(parser, &input2, second_source, false)?;
+    let mut second_source = spark_traversal_source(parser, &input2, second_source, false)?;
+    second_source.set_traverse_unmapped(source.traverses_unmapped());
 
     let filter = read_filter(parser, &filters, &header)?;
     let keep_all: Filter = Box::new(|_| true);
@@ -5834,9 +5942,7 @@ fn save_spark_metrics(parser: &Parser, text: &str) -> Result<(), Thrown> {
             "Null object is not allowed here.",
         ));
     };
-    std::fs::write(&output, text).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })
+    create_file(&output, text.as_bytes())
 }
 
 /// The `saveResults` of the three Spark metrics tools with a `--chart`: the metrics, then the
@@ -6116,9 +6222,7 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
 }
 
 fn write_multiple_metrics(output: &str, text: &str) -> Result<(), Thrown> {
-    std::fs::write(output, text).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })
+    create_file(output, text.as_bytes())
 }
 
 /// `CollectInsertSizeMetricsSpark.runTool`: `MetricsCollectorSparkTool`'s lifecycle over
@@ -6470,10 +6574,18 @@ type Reads<'a, T = BamRecord> = Box<dyn Iterator<Item = Result<T, Thrown>> + 'a>
 type Glance<'r, 'a> = &'r dyn Fn(usize, Fields) -> Result<Glances<'a, Thrown>, Thrown>;
 type Traverse<'r, 'a> = &'r dyn Fn(usize) -> Result<Reads<'a>, Thrown>;
 
-/// `SAMRecordSparkCodec.encode`, which every read that is shuffled goes through: what it says of a
-/// name longer than a BAM record's.
-fn too_long_to_shuffle(name: &str) -> Option<String> {
-    let length = name.len() + 1;
+/// `SAMRecordSparkCodec.encode`, which every read that is shuffled goes through: what it says of
+/// qualities that are not one a base, and of a name longer than a BAM record's.
+fn not_shuffled(read: &BamRecord) -> Option<String> {
+    let (bases, quals) = (read.read_bases.len(), read.base_qualities.len());
+    if quals != 0 && quals != bases {
+        return Some(format!(
+            "java.lang.RuntimeException: Mismatch between read length and quals length writing \
+             read {}; read length: {bases}; quals length: {quals}",
+            read.read_name
+        ));
+    }
+    let length = read.read_name.len() + 1;
     (length > 255).then(|| {
         format!(
             "java.lang.IllegalArgumentException: Value ({length}) to large to be written as ubyte."
@@ -6499,7 +6611,7 @@ fn mark_verdicts<'a>(
     let mut summaries = md::Summaries::new(grouped, tmp_dir(parser));
     let mut hit_indices = false;
     let (mut place, mut in_place, mut count) = (0, true, 0);
-    let mut too_long = None;
+    let mut unshuffled = None;
     let fields = Fields {
         bases: settings.as_ref().is_ok_and(md::MarkArguments::reads_bases),
         tags: match &settings {
@@ -6512,7 +6624,7 @@ fn mark_verdicts<'a>(
         for record in glance(at, fields)? {
             let record = record?;
             hit_indices |= md::hit_index(&record).is_some();
-            too_long = too_long.or_else(|| too_long_to_shuffle(&record.read_name));
+            unshuffled = unshuffled.or_else(|| not_shuffled(&record));
             let before = std::mem::replace(
                 &mut place,
                 file_order(record.reference_index, record.alignment_start),
@@ -6539,7 +6651,7 @@ fn mark_verdicts<'a>(
     // `constructLibraryIndex`, there too.
     library_index_refusal(libraries.len())?;
     // `querynameSortReadsIfNecessary`, the first of the tasks.
-    if let Some(message) = too_long.filter(|_| !grouped) {
+    if let Some(message) = unshuffled.filter(|_| !grouped) {
         let late = false;
         return Err(failure(md::TaskFailure { message, late }));
     }
@@ -6614,21 +6726,6 @@ fn sort_marked<'a>(
     let by_name = take_reads(parser, Some("queryname"), marked, output)?;
     let by_name = taken_records(by_name, output)?;
     take_reads(parser, Some("coordinate"), by_name, output)
-}
-
-/// [`super::reads_traversal_error`] of a traversal that `getReads` makes.
-pub(super) fn reads_traversal_error(error: ReadsError) -> Thrown {
-    match error {
-        // Disq's query, in the executor, over a file that lacks a contig the intervals name.
-        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
-            eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
-            Thrown::non_user(
-                "org.apache.spark.SparkException",
-                format!("Contig {contig} not present in reads sequence dictionary"),
-            )
-        }
-        error => super::reads_traversal_error(error),
-    }
 }
 
 /// `MarkDuplicatesSparkArgumentCollection`, with the optical finder's two settings as the caller's
@@ -6876,7 +6973,8 @@ fn write_spark_streamed(
         let parts: Reads<_> = if streams_spark_output(parser) {
             Box::new(records.map(|record| Ok((0, Some(record?.into())))))
         } else {
-            partition_reads(take_reads(parser, None, records, output)?, 1, None, output)?
+            let taken = take_reads(parser, None, records, output).map_err(write_job)?;
+            partition_reads(taken, 1, None, output)?
         };
         let parts = std::iter::once(Ok((0, None))).chain(parts);
         write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
@@ -6948,7 +7046,7 @@ fn write_spark_sorted(
             sketching.push(record);
         }
     });
-    let taken = take_reads(parser, sort_order.as_deref(), records, output)?;
+    let taken = take_reads(parser, sort_order.as_deref(), records, output).map_err(write_job)?;
     if let Some(sketch) = &sketch {
         // A partition Disq guessed wrong is read for the refusal it may hold.
         if sketch
@@ -7027,6 +7125,13 @@ impl Written {
         read_group_of(record, |group| {
             f(group, &record.base_qualities, record.read_bases.len())
         })
+    }
+
+    fn contigs(&self) -> [i32; 2] {
+        match self {
+            Written::Given(record) => [record.reference_index, record.mate_reference_index],
+            Written::Sorted(read) => read.contigs(),
+        }
     }
 
     fn name(&self) -> std::borrow::Cow<'_, str> {
@@ -7117,7 +7222,14 @@ fn write_spark_indexed(
     use std::io::Write;
     let (level, deflater) = output_compression(parser);
     let failed = write_failure;
-    let parts = parts.into_iter();
+    let parts = parts.into_iter().map(|part| {
+        let (index, record) = part.map_err(write_job)?;
+        if let Some(record) = &record {
+            ask_for_contigs(record.contigs())
+                .map_err(|error| write_job(reads_traversal_error(error)))?;
+        }
+        Ok((index, record))
+    });
     if flag(parser, "sharded-output") {
         let directory = std::path::Path::new(output);
         std::fs::create_dir_all(directory).map_err(|error| failed(output, error.to_string()))?;
@@ -7158,13 +7270,13 @@ fn write_spark_indexed(
             }
             if let (Some(record), Some((_, writer, order))) = (record, current.as_mut()) {
                 let record = record.into_record();
-                if let Err(refusal) = order.check(&record).map_err(reads_traversal_error) {
-                    let (class, message) = (refusal.exception, refusal.message.unwrap_or_default());
-                    return Err(evidence_task_failure(&format!("{class}: {message}")));
-                }
+                order
+                    .check(&record)
+                    .map_err(|error| write_job(reads_traversal_error(error)))?;
                 writer
                     .write(&record)
-                    .map_err(|error| failed(output, error.to_string()))?;
+                    .map_err(|error| not_written(header, &record, false, error))
+                    .map_err(|error| write_job(reads_traversal_error(error)))?;
             }
         }
         if let Some((_, writer, _)) = current {
@@ -7196,7 +7308,9 @@ fn write_spark_indexed(
         );
         return write_joined(output, |out| {
             let io = |error: std::io::Error| failed(output, error.to_string());
-            out.write_all(text_header.encode().as_bytes()).map_err(io)?;
+            let text = text_header.encode();
+            out.write_all(&gatk_tools::sam_output::ascii(&text))
+                .map_err(io)?;
             for part in parts {
                 let Some(record) = part?.1 else { continue };
                 let record = record.into_record();
@@ -7207,6 +7321,10 @@ fn write_spark_indexed(
                     name_of(record.mate_reference_index),
                 )
                 .ok_or_else(|| failed(output, "the SAM text could not be built".to_string()))?;
+                gatk_tools::sam_output::ask_for_tag_names(&record, &line)
+                    .map_err(reads_traversal_error)?;
+                // Disq trims each line: a read without a name loses its first tab.
+                let line = line.trim_matches(|each| each <= ' ');
                 out.write_all(line.as_bytes()).map_err(io)?;
                 out.write_all(b"\n").map_err(io)?;
             }
@@ -7287,7 +7405,10 @@ fn write_bam_parts(
                     encoded.clear();
                     record
                         .encode_into(&mut encoded)
-                        .map_err(|error| failed(output, format!("{error:?}")))?;
+                        .map_err(|error| {
+                            not_written(header, record, false, WriteError::Encode(error))
+                        })
+                        .map_err(|error| write_job(reads_traversal_error(error)))?;
                 }
                 let encoded = match &record {
                     Written::Sorted(SortedRead::Encoded { bytes, .. }) => bytes,
@@ -8256,17 +8377,20 @@ fn write_recalibrated(
     );
     match written {
         Ok(written) => written,
-        Err(error) => after_traversal(source, intervals, filter, Err(apply_bqsr_thrown(error))),
+        Err(error) => {
+            let refused = write_job(apply_bqsr_thrown(error));
+            after_traversal(source, intervals, filter, Err(refused))
+        }
     }
 }
 
-/// The transformer's refusals keep their class: a read group the table lacks is a `GATKException`,
-/// exit 3, and so is what would be a `UserException` out of an executor. The report is read on the
-/// driver.
+/// The report is read on the driver. The transformer is a task's, and so is what it refuses.
 fn apply_bqsr_thrown(error: gatk_tools::apply_bqsr::ApplyBqsrError) -> Thrown {
     use gatk_tools::apply_bqsr::ApplyBqsrError;
     match &error {
-        ApplyBqsrError::Transform(_) if error.is_user() => evidence_task_failure(&error.message()),
+        ApplyBqsrError::Transform(_) => {
+            task_failed(Thrown::non_user(error.java_class(), error.message()))
+        }
         _ if error.is_user() => Thrown {
             failure: Failure::User,
             exception: error.java_class(),

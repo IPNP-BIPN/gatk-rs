@@ -7,11 +7,12 @@ use gatk_engine::reads::{ReadsDataSource, ReadsError};
 use htsjdk_bam::record::BamRecord;
 
 type Records<'a> = Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>;
+type Open<'a> = Box<dyn Fn(&str, i32) -> Result<Records<'a>, ReadsError> + 'a>;
 
 /// The reads of one input around the site at hand.
 pub struct ReadWindow<'a> {
     source: &'a ReadsDataSource,
-    open: Box<dyn Fn() -> Result<Records<'a>, ReadsError> + 'a>,
+    open: Open<'a>,
     records: Records<'a>,
     /// The first read that starts past the site.
     next: Option<BamRecord>,
@@ -21,10 +22,12 @@ pub struct ReadWindow<'a> {
 }
 
 impl<'a> ReadWindow<'a> {
-    /// `open` starts the traversal, which starts again if the sites go back.
+    /// `open` starts the traversal at a site: of indexed reads, over the rest of its contig at
+    /// least, and of others, over the whole file. It starts again if the sites go back, and at each
+    /// contig of indexed reads.
     pub fn new(
         source: &'a ReadsDataSource,
-        open: impl Fn() -> Result<Records<'a>, ReadsError> + 'a,
+        open: impl Fn(&str, i32) -> Result<Records<'a>, ReadsError> + 'a,
     ) -> Self {
         ReadWindow {
             source,
@@ -49,9 +52,10 @@ impl<'a> ReadWindow<'a> {
         let index = index.map_or(-2, |index| index as i32);
         if index >= 0 {
             let site = (index, start);
-            if self.site.is_none_or(|last| site < last) {
+            let indexed = self.source.has_index();
+            if (self.site).is_none_or(|last| site < last || (indexed && last.0 != index)) {
                 self.held.clear();
-                self.records = (self.open)()?;
+                self.records = (self.open)(contig, start)?;
                 self.next = self.records.next().transpose()?;
             }
             self.site = Some(site);
@@ -112,7 +116,7 @@ mod tests {
                 gatk_tools::sam_output::write_records(&header, &records, false).expect("a BAM");
             let source = ReadsDataSource::from_bam_bytes(std::path::Path::new("w.bam"), &bam)
                 .expect("a source");
-            let mut window = ReadWindow::new(&source, || {
+            let mut window = ReadWindow::new(&source, |_, _| {
                 source
                     .records_all()
                     .map(|records| Box::new(records) as Records)

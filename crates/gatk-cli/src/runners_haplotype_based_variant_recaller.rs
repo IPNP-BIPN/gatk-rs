@@ -5,6 +5,7 @@
 //! file and the reads and haplotypes each record reaches.
 use super::*;
 use gatk_engine::haplotype::Haplotype;
+use gatk_engine::pair_hmm_likelihood_engine::PairHmmImplementation;
 
 /// A read's unclipped start and end, soft and hard clips both counted.
 fn unclipped_span(read: &BamRecord) -> (i32, i32) {
@@ -81,28 +82,14 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
 
     // traverse(): the engine first.
     let threshold = number_or(parser, "base-quality-score-threshold", 18);
-    if scalar(parser, "likelihood-calculation-engine").is_none_or(|name| name == "PairHMM") {
-        match scalar(parser, "pair-hmm-implementation").as_deref() {
-            // FASTEST_AVAILABLE stays on the Java kernel, as in HaplotypeCaller.
-            None
-            | Some("LOGLESS_CACHING")
-            | Some("FASTEST_AVAILABLE")
-            | Some("AVX_LOGLESS_CACHING")
-            | Some("AVX_LOGLESS_CACHING_OMP") => {}
-            Some(other) => {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!("the {other} PairHMM is not ported. This message is the port's own and not GATK's."),
-                ))
-            }
-        }
-        if threshold < 6 {
-            return Err(Thrown::non_user(
-                "java.lang.IllegalArgumentException",
-                "baseQualityScoreThreshold must be greater than or equal to 6 (QualityUtils.MIN_USABLE_Q_SCORE)"
-                    .to_string(),
-            ));
-        }
+    if scalar(parser, "likelihood-calculation-engine").is_none_or(|name| name == "PairHMM")
+        && threshold < 6
+    {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "baseQualityScoreThreshold must be greater than or equal to 6 (QualityUtils.MIN_USABLE_Q_SCORE)"
+                .to_string(),
+        ));
     }
     let dragstr_params = if flag(parser, "dont-use-dragstr-pair-hmm-scores") {
         None
@@ -147,9 +134,11 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             modify_soft_clipped_bases: false,
             dragstr_params: dragstr_params.clone(),
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
-            native_pair_hmm: haplotype_caller::native_pair_hmm(parser),
             // fgkl leaves the reads no haplotype explains without their likelihoods: here they are kept.
-            fgkl_pair_hmm: false,
+            pair_hmm: match haplotype_caller::pair_hmm_implementation(parser) {
+                PairHmmImplementation::Fastest => PairHmmImplementation::Logless,
+                named => named,
+            },
         },
         &flow_engine_arguments(parser),
         &flow_hmm_arguments(parser, pcr_error_model, dragstr_params),

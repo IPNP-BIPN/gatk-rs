@@ -173,15 +173,10 @@ struct Tagged<'a> {
 }
 
 /// `MITag.split("/")`: no slash leaves the whole string, and trailing empty fields are dropped.
-fn split(tag: &str) -> Vec<&str> {
-    if !tag.contains('/') {
-        return vec![tag];
-    }
-    let mut fields: Vec<&str> = tag.split('/').collect();
-    while fields.last() == Some(&"") {
-        fields.pop();
-    }
-    fields
+fn split(tag: &str) -> impl Iterator<Item = &str> {
+    let kept = tag.trim_end_matches('/');
+    let any = tag.is_empty() || !kept.is_empty();
+    kept.split('/').filter(move |_| any)
 }
 
 fn field(mi: &Option<String>, index: usize) -> Result<&str, DownsampleError> {
@@ -189,14 +184,13 @@ fn field(mi: &Option<String>, index: usize) -> Result<&str, DownsampleError> {
         class: "java.lang.NullPointerException",
         message: "Cannot invoke \"String.split(String)\" because \"MITag\" is null".to_string(),
     })?;
-    let fields = split(tag);
-    fields
-        .get(index)
-        .copied()
-        .ok_or_else(|| DownsampleError::Jvm {
-            class: "java.lang.ArrayIndexOutOfBoundsException",
-            message: format!("Index {index} out of bounds for length {}", fields.len()),
-        })
+    split(tag).nth(index).ok_or_else(|| DownsampleError::Jvm {
+        class: "java.lang.ArrayIndexOutOfBoundsException",
+        message: format!(
+            "Index {index} out of bounds for length {}",
+            split(tag).count()
+        ),
+    })
 }
 
 /// `MoleculeID.getMoleculeNumberOfRead`.
@@ -421,4 +415,26 @@ pub fn downsample_to<R>(
         None => write(&header, &mut sorted),
     };
     Ok((!unrenderable).then(|| (written, ended.flatten())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split;
+
+    #[test]
+    fn a_molecule_tag_splits_as_java_splits_it() {
+        let cases: [(&str, &[&str]); 8] = [
+            ("", &[""]),
+            ("/", &[]),
+            ("//", &[]),
+            ("12", &["12"]),
+            ("12/", &["12"]),
+            ("12/A", &["12", "A"]),
+            ("/A", &["", "A"]),
+            ("12//A/", &["12", "", "A"]),
+        ];
+        for (tag, fields) in cases {
+            assert_eq!(split(tag).collect::<Vec<_>>(), fields, "{tag:?}");
+        }
+    }
 }

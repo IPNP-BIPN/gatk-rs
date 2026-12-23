@@ -194,7 +194,9 @@ pub fn load_cnv_calls(
         } else if line.starts_with("##") {
             continue;
         } else if let Some(header) = line.strip_prefix('#') {
-            samples = header.split('\t').skip(9).map(str::to_string).collect();
+            // A tab at the end of the line names no sample.
+            let columns = header.trim_end_matches('\t').split('\t');
+            samples = columns.skip(9).map(str::to_string).collect();
         } else if !line.is_empty() {
             body.push(line);
         }

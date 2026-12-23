@@ -89,6 +89,7 @@
 
 use std::borrow::Cow;
 
+use gatk_engine::java_format::format_decimals;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
@@ -1713,21 +1714,22 @@ mod tests {
 ///
 /// The Java's two checks are `value != lastLOD` and `value > lastLOD`; the second is written
 /// `value <= last` here, which is not its negation for NaN: a NaN band is refused by the Java
-/// as out of order and passes here. The messages are the Java's `String.format("%f")`, written
-/// `{:.6}` here.
+/// as out of order and passes here. The messages are the Java's `String.format("%f")`.
 fn lod_partition_precision(bands: &[f64]) -> Result<i32, String> {
     let mut smallest = f64::INFINITY;
     let mut last = f64::NEG_INFINITY;
     for &value in bands {
         if value == last {
             return Err(format!(
-                "The value {value:.6} appears more than once in the list of TLOD partitions."
+                "The value {} appears more than once in the list of TLOD partitions.",
+                format_decimals(value, 6)
             ));
         }
         if value <= last {
             return Err(format!(
-                "The list of TLOD partitions is out of order. Previous value is {last:.6} but the \
-                 next is {value:.6}."
+                "The list of TLOD partitions is out of order. Previous value is {} but the next is {}.",
+                format_decimals(last, 6),
+                format_decimals(value, 6)
             ));
         }
         let delta = value - last;

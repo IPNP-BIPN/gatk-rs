@@ -29,7 +29,6 @@ use gatk_engine::locus_iterator::{elements_of, pieces_of, Piece, Run};
 use gatk_engine::pair_hmm::approximate_log10_sum_log10;
 use gatk_engine::pileup::PileupElement;
 use gatk_engine::qual_quantizer::qual_to_prob_log10;
-use gatk_engine::read_states::ReadStateError;
 use gatk_engine::read_utils;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
@@ -331,7 +330,7 @@ pub fn calculate_somatic_ref_confidence(
 }
 
 fn malformed(read: MalformedRead) -> EngineError {
-    runtime(format!("{:?}", ReadStateError::Malformed(read)))
+    runtime(format!("Malformed({read:?})"))
 }
 
 fn runtime(message: String) -> EngineError {
