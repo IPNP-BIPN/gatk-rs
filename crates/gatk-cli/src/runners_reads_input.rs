@@ -659,10 +659,12 @@ fn cram_index(path: &Path, header: &SamHeader) -> Result<htsjdk_bam::index::BamI
             ));
         }
         let mut text = Vec::new();
-        // `Scanner` takes a stream that fails for one that has ended.
-        // shortcut: it also forgets the last kilobyte it had read of it, which leaves GATK a cut
-        // index of fewer entries than this one, and most often of none.
-        let _ = decoder.read_to_end(&mut text);
+        // GATK reads on: `Scanner` takes a stream that fails for one that has ended, and a cut index
+        // leaves it most often no read, and no word of it.
+        decoder.read_to_end(&mut text).map_err(|error| {
+            let path = path.display();
+            refused(format!("The CRAI index {path} is cut or damaged: {error}"))
+        })?;
         let mut entries = Vec::new();
         for line in String::from_utf8_lossy(&text).lines() {
             let entry = htsjdk_cram::crai::CraiEntry::parse(line)
@@ -1329,6 +1331,37 @@ pub(crate) fn file_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_crai_is_refused() {
+        use std::io::Write;
+        let (header, _) = decode_header("@SQ\tSN:chr1\tLN:100000\n").unwrap();
+        let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut gzip = std::io::BufWriter::new(gzip);
+        for slice in 0..100 {
+            writeln!(
+                gzip,
+                "0\t{}\t500\t{}\t200\t900",
+                1 + 500 * slice,
+                1000 * slice
+            )
+            .unwrap();
+        }
+        let whole = gzip.into_inner().unwrap().finish().unwrap();
+        let name = format!("gatk-rs-cut-{}.crai", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        for kept in [
+            whole.len(),
+            whole.len() - 1,
+            whole.len() - 9,
+            whole.len() / 2,
+        ] {
+            std::fs::write(&path, &whole[..kept]).unwrap();
+            let read = cram_index(&path, &header);
+            assert_eq!(read.is_ok(), kept == whole.len(), "{kept}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// SAM text read a line at a time, decoded or transcoded, is the records and the header
     /// `read_sam` reads whole, `\r\n` included, up to a line that is not SAM.
