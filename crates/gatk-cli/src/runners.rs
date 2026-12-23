@@ -11888,10 +11888,17 @@ pub(crate) fn cram_preamble(
     let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
     let container = container.get(..size);
     let container = container.ok_or(htsjdk_cram::file::FileError::Truncated)?;
-    match damaged_cram_block(container, &header, major) {
-        Some(damaged) => Ok(Err(damaged)),
-        None => htsjdk_cram::file::read_preamble(bytes).map(Ok),
+    // `Container.readSAMFileHeaderContainer` reads one block and ignores the rest: samtools leaves
+    // zeros after it, for the header to grow into.
+    let block = &container[header.byte_length..];
+    let length =
+        htsjdk_cram::block::BlockHeader::read(block).map_or(0, |header| header.total_length(major));
+    if major >= 3 && (1..=block.len()).contains(&length) {
+        if let Err(damaged) = read_block(block, major) {
+            return Ok(Err(damaged));
+        }
     }
+    htsjdk_cram::file::read_preamble(bytes).map(Ok)
 }
 
 impl CramFile {
@@ -23693,7 +23700,10 @@ pub(crate) fn extracted_dictionary(
                 })?
         }
         "DICTIONARY" => dictionary(path)?,
-        "CRAM" => reads_input::open_cram(file)?,
+        "CRAM" => {
+            crate::picard::assert_readable(path)?;
+            reads_input::open_cram(file)?
+        }
         "SAM" => reads_input::file_header(file, stringency)?,
         "VCF" if !file.exists() => {
             return Err(Thrown::non_user(
