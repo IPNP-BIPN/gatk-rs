@@ -20,7 +20,7 @@
 //! back as `3.0`.
 
 use gatk_engine::pileup_summary::{self, PileupSummary, PileupSummaryError};
-use gatk_engine::tsv_table::java_double_to_string;
+use gatk_engine::tsv_table::{java_double_to_string, Table, TableError};
 
 /// `Mutect2Engine.CALLABLE_SITES_NAME`, the one statistic the aggregation map holds.
 pub const CALLABLE_SITES_NAME: &str = "callable";
@@ -35,6 +35,8 @@ pub enum GatherError {
     UnknownStatistic(String),
     /// The pileup-summary reader or writer refused.
     PileupSummary(PileupSummaryError),
+    /// The normal-artifact reader refused.
+    Table(TableError),
 }
 
 impl GatherError {
@@ -42,6 +44,7 @@ impl GatherError {
         match self {
             GatherError::UnknownStatistic(_) => "java.lang.IllegalStateException",
             GatherError::PileupSummary(error) => error.java_class(),
+            GatherError::Table(error) => error.java_class(),
         }
     }
 
@@ -50,16 +53,19 @@ impl GatherError {
             GatherError::UnknownStatistic(statistic) => {
                 format!("aggregations list missing key {statistic}")
             }
-            // `UserException.BadInput.getMessage()` prefixes `Bad input: `, which the pileup
-            // summary's own error carries without: its suite compares the message and this one
-            // compares what the tool printed.
-            GatherError::PileupSummary(error) => {
-                if self.java_class().ends_with("$BadInput") {
-                    format!("Bad input: {}", error.message())
-                } else {
-                    error.message()
-                }
-            }
+            // `UserException.BadInput.getMessage()` prefixes `Bad input: `, which the two errors
+            // carry without: their suites compare the message and this one compares what the tool
+            // printed.
+            GatherError::PileupSummary(error) => self.printed(error.message()),
+            GatherError::Table(error) => self.printed(error.message()),
+        }
+    }
+
+    fn printed(&self, message: String) -> String {
+        if self.java_class().ends_with("$BadInput") {
+            format!("Bad input: {message}")
+        } else {
+            message
         }
     }
 }
@@ -142,22 +148,125 @@ pub fn gather_pileup_summaries(
     pileup_summary::gather(&ordered).map_err(GatherError::PileupSummary)
 }
 
-/// `GatherNormalArtifactData.doWork`: every shard's records, in the order given.
-///
-/// The reader and the writer are the record's own, so an empty shard contributes its nothing and
-/// the header is written once.
-pub fn gather_normal_artifact_data(shards: &[&str]) -> String {
-    let mut records = Vec::new();
-    for shard in shards {
-        for line in shard.lines().skip(1).filter(|line| !line.is_empty()) {
-            records.push(line.to_string());
+/// The column line of `GatherNormalArtifactData`'s output, written once whatever follows.
+pub fn normal_artifact_header() -> String {
+    crate::get_normal_artifact_data::COLUMNS.join("\t") + "\n"
+}
+
+/// One shard of `GatherNormalArtifactData.doWork`: read into records, and written from them, so a
+/// number comes out as Java prints it and the columns in the writer's order.
+pub fn normal_artifact_records(text: &str, source: &str) -> Result<String, GatherError> {
+    match plain_artifact_records(text) {
+        Some(records) => Ok(records),
+        None => read_artifact_records(text, source),
+    }
+}
+
+/// The records of a shard as `GetNormalArtifactData` writes one, whose lines come out as they are
+/// but for the way the number is spelt; `None` for a shard with anything else in it.
+fn plain_artifact_records(text: &str) -> Option<String> {
+    if text
+        .bytes()
+        .any(|byte| matches!(byte, b'"' | b'\\' | b'#' | b'\r'))
+    {
+        return None;
+    }
+    let lines = text.strip_prefix(&normal_artifact_header())?.lines();
+    let as_java_prints_it = |count: &str| match count.as_bytes() {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.len() < 9 && rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    // Few numbers, each of them many times.
+    let mut spelt = std::collections::HashMap::new();
+    let mut out = String::with_capacity(text.len());
+    for line in lines {
+        let mut rest = line;
+        for _ in 0..4 {
+            let (count, after) = rest.split_once('\t')?;
+            if !as_java_prints_it(count) {
+                return None;
+            }
+            rest = after;
         }
+        let (downsampling, kind) = rest.split_once('\t')?;
+        if kind.contains('\t') {
+            return None;
+        }
+        if !spelt.contains_key(downsampling) {
+            let number = pileup_summary::parse_java_double(downsampling)?;
+            spelt.insert(downsampling, java_double_to_string(number));
+        }
+        out.push_str(&line[..line.len() - rest.len()]);
+        out.push_str(&spelt[downsampling]);
+        out.push('\t');
+        out.push_str(kind);
+        out.push('\n');
     }
-    let mut text = crate::get_normal_artifact_data::COLUMNS.join("\t");
-    text.push('\n');
-    for record in records {
-        text.push_str(&record);
-        text.push('\n');
+    Some(out)
+}
+
+fn read_artifact_records(text: &str, source: &str) -> Result<String, GatherError> {
+    use std::fmt::Write;
+
+    let table = Table::parse(text, source).map_err(GatherError::Table)?;
+    let mut out = String::with_capacity(text.len());
+    for (row, line) in table.rows.iter().zip(&table.row_lines) {
+        for column in &crate::get_normal_artifact_data::COLUMNS[..4] {
+            let count = table.get_int(row, column, source, *line);
+            let _ = write!(out, "{}\t", count.map_err(GatherError::Table)?);
+        }
+        let get = |column| table.get(row, column).map_err(GatherError::Table);
+        let (column, kind) = ("downsampling", "type");
+        let downsampling = pileup_summary::parse_java_double(get(column)?).ok_or_else(|| {
+            // `DataLine.getDouble` says `int` too.
+            GatherError::Table(TableError::NotAnInteger {
+                source: source.to_string(),
+                line: *line,
+                column: column.to_string(),
+                value: get(column).unwrap_or_default().to_string(),
+            })
+        })?;
+        let kind = gatk_engine::tsv_table::quote_if_needed(get(kind)?);
+        let _ = writeln!(out, "{}\t{kind}", java_double_to_string(downsampling));
     }
-    text
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain shard is written without the reader and any other goes through it: the two agree.
+    #[test]
+    fn a_plain_shard_comes_out_as_the_reader_gives_it() {
+        let row = "3\t44\t0\t77\t0.760\tSMALL_INDEL\n";
+        for (rows, plain) in [
+            (String::new(), true),
+            (
+                row.repeat(2) + "10\t1\t2\t3\t1\tSNV\n1\t1\t1\t1\tNaN\t",
+                true,
+            ),
+            (row.replace("44", "+44"), false),
+            (row.replace("44", "044"), false),
+            (row.replace("44", ""), false),
+            (row.replace("44", "9999999999"), false),
+            (row.replace("0.760", "often"), false),
+            (row.replace("SMALL", "a \\ b"), false),
+            (row.replace("SMALL_INDEL", "SMALL\tINDEL"), false),
+            (String::from("#a comment\n") + row, false),
+            (String::from(row) + "\n", false),
+            (row.replace('\n', "\r\n"), false),
+        ] {
+            let text = normal_artifact_header() + &rows;
+            let read = read_artifact_records(&text, "shard");
+            assert_eq!(normal_artifact_records(&text, "shard"), read, "{rows:?}");
+            assert_eq!(plain_artifact_records(&text).is_some(), plain, "{rows:?}");
+        }
+        let other_order = "type\tnormal_alt\tnormal_dp\ttumor_alt\ttumor_dp\tdownsampling\nSNV\t1\t2\t3\t4\t0.50\n";
+        assert_eq!(
+            normal_artifact_records(other_order, "shard").expect("a table"),
+            "1\t2\t3\t4\t0.5\tSNV\n"
+        );
+    }
 }

@@ -388,3 +388,69 @@ fn a_bam_that_shares_no_contig_with_the_vcf_is_refused_before_the_traversal() {
     assert_eq!(run.status, 0, "{}", run.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A CRAM's contigs must all be in the master dictionary and in the reference, and a CRAM is what
+/// is named so (`hasCramInput`): these reads are a BAM. The two refusals are GATK 4.7.0.0's own over
+/// a CRAM of such contigs; of the same reads in a file of another name it refuses nothing.
+#[test]
+fn every_contig_of_a_cram_input_is_asked_of_the_master_and_of_the_reference() {
+    let dir = scratch("cram-dictionaries");
+    let input = fixture(&golden(), &dir, "plain", true);
+    let reads = [("chr1", 1000), ("chrX", 100)];
+    for (name, contigs) in [("both", &reads[..]), ("one", &reads[..1])] {
+        let (mut fasta, mut index) = (String::new(), String::new());
+        let mut dictionary = "@HD\tVN:1.6\n".to_string();
+        for (contig, length) in contigs {
+            fasta += &format!(">{contig}\n");
+            index += &format!("{contig}\t{length}\t{}\t100\t101\n", fasta.len());
+            fasta += &format!("{}\n", "ACGT".repeat(25)).repeat(*length as usize / 100);
+            dictionary += &format!("@SQ\tSN:{contig}\tLN:{length}\n");
+        }
+        for (extension, text) in [("fasta", fasta), ("fasta.fai", index), ("dict", dictionary)] {
+            std::fs::write(dir.join(format!("{name}.{extension}")), text).expect("the fixture");
+        }
+    }
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let vcf = input.to_string_lossy().to_string();
+    for bam in ["reads.bam", "reads.cram"] {
+        empty_bam(&dir.join(bam), &reads);
+        let (bam, summary) = (path(bam), path("summary.tsv"));
+        for tool in [
+            &["CountVariants", "-V", &vcf][..],
+            &[
+                "Concordance",
+                "--truth",
+                &vcf,
+                "--evaluation",
+                &vcf,
+                "--summary",
+                &summary,
+            ],
+        ] {
+            for (reference, master) in [("one.fasta", None), ("both.fasta", Some("one.dict"))] {
+                let mut argv = args(tool);
+                argv.extend(args(&["-I", &bam, "-R", &path(reference)]));
+                if let Some(master) = master {
+                    argv.extend(args(&["--sequence-dictionary", &path(master)]));
+                }
+                let run = gatk_cli::run(&argv);
+                if !bam.ends_with(".cram") {
+                    assert_eq!(run.status, 0, "{argv:?}: {}", run.stderr);
+                    continue;
+                }
+                let own = master.map_or("reference", |_| "master sequence dictionary");
+                let refusal = format!(
+                    "Input files {own} and reads have incompatible contigs: Dictionary {own} is \
+                     missing contigs found in dictionary reads.  Missing contigs: \n chrX \n."
+                );
+                assert_eq!(
+                    run.status,
+                    main_entry::exit_status(Failure::User),
+                    "{argv:?}"
+                );
+                assert!(run.stderr.contains(&refusal), "{argv:?}: {}", run.stderr);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

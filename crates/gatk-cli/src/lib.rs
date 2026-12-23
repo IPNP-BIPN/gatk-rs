@@ -64,16 +64,15 @@ pub struct Outcome {
 /// between the two is Milestone C's, and it is visible rather than papered over.
 pub type Runner = fn(&[String]) -> Result<Option<String>, Thrown>;
 
-/// The runner, with what the tool printed while it ran put on standard output first, failure
-/// or not.
-fn run_capturing(
-    runner: Runner,
-    args: &[String],
+/// What `tool` answers, with what it printed while it ran put on standard output first, failure or
+/// not.
+fn run_capturing<T>(
+    tool: impl FnOnce() -> Result<T, Thrown>,
     stdout: &mut String,
-) -> Result<Option<String>, Thrown> {
+) -> Result<T, Thrown> {
     let _ = gatk_tools::tool_stdout::take();
     let _ = runners::reads_input::take_decode_refusal();
-    let result = Thrown::catch(|| runner(main_entry::tool_arguments(args)));
+    let result = Thrown::catch(tool);
     stdout.push_str(&gatk_tools::tool_stdout::take());
     runners::reads_input::take_decode_refusal().map_or(result, Err)
 }
@@ -180,7 +179,7 @@ pub fn run(args: &[String]) -> Outcome {
                 }
                 Some(runner) => match startup_refusal(&name, tool_args)
                     .map(Err)
-                    .unwrap_or_else(|| run_capturing(runner, args, &mut stdout))
+                    .unwrap_or_else(|| run_capturing(|| runner(tool_args), &mut stdout))
                 {
                     Ok(result) => {
                         if let Some(printed) = main_entry::tool_returned(result.as_deref()) {
@@ -211,7 +210,8 @@ pub fn run(args: &[String]) -> Outcome {
     }
 }
 
-/// What a `GATKTool` refuses in `onStartup` before the tool's own work: an unindexed
+/// What a program refuses before the tool's own work: a `--tmp-dir` it cannot use, then what a
+/// `GATKTool` refuses in `onStartup`, an unindexed
 /// block-compressed `FeatureInput` when the `FeatureManager` is built, then the progress meter at
 /// its end, for a tool that declares one.
 ///
@@ -222,11 +222,13 @@ fn startup_refusal(tool: &str, args: &[String]) -> Option<Thrown> {
         .iter()
         .any(|declaration| declaration.long_name == "seconds-between-progress-updates");
     let parser = parsed(tool, args).ok()?;
-    runners::feature_manager_refusal(&parser).or_else(|| {
-        declares
-            .then(|| runners::progress_meter_refusal(&parser))
-            .flatten()
-    })
+    runners::tmp_dir_refusal(&parser)
+        .or_else(|| runners::feature_manager_refusal(&parser))
+        .or_else(|| {
+            declares
+                .then(|| runners::progress_meter_refusal(&parser))
+                .flatten()
+        })
 }
 
 /// Whether this port can hand a tool's command line to the ported Barclay parser at all.

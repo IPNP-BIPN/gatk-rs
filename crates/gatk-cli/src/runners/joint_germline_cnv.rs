@@ -24,6 +24,8 @@
 
 use super::*;
 
+use std::borrow::Cow;
+
 use gatk_tools::sv_cluster_engine::{
     CanonicalLinkage, ClusteringType, CnvLinkage, Engine, EngineError, Padding,
 };
@@ -443,7 +445,13 @@ struct Traversal<'a> {
     clusterer: Engine<CanonicalLinkage>,
     defragmented: Vec<Member>,
     clustered: Vec<Member>,
+    /// The overlapping records being grouped, and where they end so far.
+    group: Vec<VariantContext>,
+    group_end: i64,
     written: Vec<VariantContext>,
+    /// Of a streamed run, where `written` goes as it fills.
+    sink: Option<RecordSink<'a>>,
+    keep: &'a dyn Fn(&VariantContext) -> bool,
 }
 
 impl Traversal<'_> {
@@ -503,41 +511,47 @@ impl Traversal<'_> {
         }
         let flushed = self.clusterer.flush();
         self.cluster(flushed)?;
-        let mut clustered = std::mem::take(&mut self.clustered);
-        clustered.sort_by_key(|member| member.call.position_a);
-        self.write(clustered)
+        self.write(i32::MAX)?;
+        self.resolve_group()
     }
 
-    /// `write`: overlapping records grouped, and each group's genotypes squared off.
-    fn write(&mut self, calls: Vec<Member>) -> Result<(), Thrown> {
-        let records: Vec<VariantContext> = calls.into_iter().map(sanitized).collect();
-        let mut group: Vec<VariantContext> = Vec::new();
-        let mut cluster_end: i64 = -1;
-        let mut cluster_contig: Option<String> = None;
-        for current in records {
-            let joins = (cluster_end == -1 || current.start < cluster_end)
-                && cluster_contig
-                    .as_deref()
-                    .is_none_or(|c| c == current.contig);
-            if joins {
-                if current.stop > cluster_end {
-                    cluster_end = current.stop;
-                }
-                if cluster_contig.is_none() {
-                    cluster_contig = Some(current.contig.clone());
-                }
-                group.push(current);
-            } else {
-                let resolved = resolve(self.settings, self.samples, &group)?;
-                self.written.extend(resolved);
-                cluster_end = current.stop;
-                cluster_contig = Some(current.contig.clone());
-                group = vec![current];
-            }
+    /// Of a streamed run, once in a while: the clusters written that start before any still to
+    /// come, none of which starts before the first call the engine holds.
+    fn settle(&mut self) -> Result<(), Thrown> {
+        if self.sink.is_none() || self.clustered.len() < 256 {
+            return Ok(());
         }
-        if !group.is_empty() {
-            let resolved = resolve(self.settings, self.samples, &group)?;
-            self.written.extend(resolved);
+        let held = self
+            .clusterer
+            .first_held()
+            .map(|first| first.call.position_a);
+        held.map_or(Ok(()), |first| self.write(first))
+    }
+
+    /// `write`, of the clusters that start before `end`: overlapping records grouped, and each
+    /// group's genotypes squared off.
+    fn write(&mut self, end: i32) -> Result<(), Thrown> {
+        (self.clustered).sort_by_key(|member| member.call.position_a);
+        let settled = (self.clustered).partition_point(|member| member.call.position_a < end);
+        for member in self.clustered.drain(..settled).collect::<Vec<_>>() {
+            let current = sanitized(member);
+            if !self.group.is_empty() && current.start >= self.group_end {
+                self.resolve_group()?;
+            }
+            self.group_end = self.group_end.max(current.stop);
+            self.group.push(current);
+        }
+        Ok(())
+    }
+
+    fn resolve_group(&mut self) -> Result<(), Thrown> {
+        let group = std::mem::take(&mut self.group);
+        self.group_end = -1;
+        (self.written).extend(resolve(self.settings, self.samples, &group)?);
+        if let Some(sink) = &mut self.sink {
+            if !sink.write(&mut self.written, self.keep) {
+                return Err(streamed_run_restart());
+            }
         }
         Ok(())
     }
@@ -621,8 +635,13 @@ fn parameter<T: std::str::FromStr>(parser: &Parser, name: &str, default: T) -> T
         .unwrap_or(default)
 }
 
-/// `JointGermlineCNVSegmentation`.
+/// `JointGermlineCNVSegmentation`, read and written as it goes; and again with the inputs read
+/// whole when anything stops that, which refuses in the reference's order.
 pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
+    streamed_first(|stream| joint_germline_cnv_run(parser, stream))
+}
+
+fn joint_germline_cnv_run(parser: &Parser, stream: bool) -> Outcome {
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
 
     let _ = resolve_read_filters(parser, TOOL)?;
@@ -632,11 +651,15 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
             "Argument variant was missing: Argument 'variant' is required",
         ));
     }
-    let driving = multi_variant::open(
-        inputs,
-        !flag(parser, "disable-sequence-dictionary-validation"),
-        intervals_specified(parser),
-    )?;
+    let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
+    let (driving, readers) = if stream {
+        let (driving, readers) = multi_variant::open_streamed(inputs, cross_validate)
+            .ok_or_else(streamed_run_restart)?;
+        (driving, Some(readers))
+    } else {
+        let queried = intervals_specified(parser);
+        (multi_variant::open(inputs, cross_validate, queried)?, None)
+    };
     let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
@@ -773,7 +796,30 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
     }
 
     let multi_sample = samples.len() != 1;
-    let (records, failure) = driving.merged(intervals.as_deref())?;
+    type Records<'a> =
+        Box<dyn Iterator<Item = Result<(usize, Cow<'a, VariantContext>), Thrown>> + 'a>;
+    if stream && !streams_to(parser, &output, &header) {
+        return Err(streamed_run_restart());
+    }
+    let records: Records = match readers {
+        Some(readers) => {
+            let records = driving.stream(readers, intervals.as_deref());
+            Box::new(records.ok_or_else(streamed_run_restart)?.map(|next| {
+                let (input, record) = next.map_err(|_| streamed_run_restart())?;
+                Ok::<_, Thrown>((input, Cow::Owned(record)))
+            }))
+        }
+        None => {
+            let (records, failure) = driving.merged(intervals.as_deref())?;
+            Box::new(
+                (records.into_iter())
+                    .map(|(input, record)| Ok((input, Cow::Borrowed(record))))
+                    .chain(failure.map(Err)),
+            )
+        }
+    };
+    let mut stream_header = header.clone();
+    apply_sites_only(parser, &mut stream_header, &mut []);
     let only_starting_inside = flag(parser, "ignore-variants-starting-outside-interval");
     let mut traversal = Traversal {
         settings: &settings,
@@ -783,11 +829,16 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
         clusterer,
         defragmented: Vec::new(),
         clustered: Vec::new(),
+        group: Vec::new(),
+        group_end: -1,
         written: Vec::new(),
+        sink: stream.then(|| RecordSink::open(parser, &output, &stream_header)),
+        keep: &*keep,
     };
     let result = (|| -> Result<(), Thrown> {
         let mut current: Option<String> = None;
-        for (input, record) in records {
+        for next in records {
+            let (input, record) = next?;
             let wrapped = |record: &VariantContext| driving.apply_failure(input, record);
             if only_starting_inside {
                 if let Some(intervals) = intervals.as_deref() {
@@ -806,7 +857,7 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
                 traversal.process_clusters()?;
             }
             current = Some(record.contig.clone());
-            let Some(member) = depth_only_record(record, &settings, &sequences, &wrapped)? else {
+            let Some(member) = depth_only_record(&record, &settings, &sequences, &wrapped)? else {
                 continue;
             };
             if multi_sample {
@@ -815,6 +866,7 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
                     .add_and_flush(member)
                     .map_err(engine_error)?;
                 traversal.cluster(groups)?;
+                traversal.settle()?;
             } else {
                 let groups = traversal
                     .defragmenter
@@ -823,18 +875,21 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
                 traversal.defragment(groups)?;
             }
         }
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
         traversal.process_clusters()
     })();
+    if let Some(sink) = traversal.sink.take() {
+        return match result {
+            Ok(()) => sink.finish(),
+            Err(_) => sink.restart(),
+        };
+    }
 
     // `closeTool`: whatever was written before a refusal stays written.
     let mut written = std::mem::take(&mut traversal.written);
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut header, &mut written);
     let out = write_vcf_honouring_lenient(parser, &header, &written)?;
-    write_variant_output(parser, &output, &out)?;
+    write_variant_output_indexed_by(parser, &output, &out, driving.index_contigs())?;
     result?;
     // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
     Ok(None)

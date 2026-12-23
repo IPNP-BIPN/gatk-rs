@@ -107,36 +107,13 @@ fn contig_lines(header: &VcfHeader) -> Vec<HeaderLine> {
         .collect()
 }
 
-/// The `(id, index)` pairs a contig list declares.
-fn contig_indices(lines: &[HeaderLine]) -> Vec<(String, i32)> {
-    lines
-        .iter()
-        .filter_map(|line| match line {
-            HeaderLine::Contig { index, fields } => {
-                let id = fields
-                    .iter()
-                    .find(|(key, _)| key == "ID")
-                    .map(|(_, value)| value.clone())
-                    .unwrap_or_default();
-                Some((id, *index))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// `isCompatible`: every contig this file declares must sit at the same index as in the first.
-fn is_compatible(first: &[(String, i32)], later: &[(String, i32)]) -> bool {
-    later.iter().all(|(id, index)| {
-        first
-            .iter()
-            .any(|(known, known_index)| known == id && known_index == index)
-    })
-}
-
 /// `doWork()`: every input's text in, one text out.
-pub fn merge(inputs: &[String], comments: &[String]) -> Result<String, MergeError> {
-    let mut checks = HeaderChecks::default();
+pub fn merge(
+    inputs: &[String],
+    given_dictionary: bool,
+    comments: &[String],
+) -> Result<String, MergeError> {
+    let mut checks = HeaderChecks::new(given_dictionary);
     let mut streams: Vec<Vec<VariantContext>> = Vec::new();
     for input in inputs {
         // `MergeVcfs` never looks at a sample column, so it never parses one, as `VCFFileReader` does.
@@ -182,26 +159,39 @@ pub fn merge(inputs: &[String], comments: &[String]) -> Result<String, MergeErro
 /// header they leave.
 #[derive(Default)]
 pub struct HeaderChecks {
+    given_dictionary: bool,
     headers: Vec<VcfHeader>,
     samples: Option<Vec<String>>,
-    first_contigs: Option<Vec<(String, i32)>>,
+    comparator: Option<VariantContextComparator>,
 }
 
 impl HeaderChecks {
+    /// `given_dictionary` when `SEQUENCE_DICTIONARY` was given: a first input still without contig
+    /// lines is then for the comparator to refuse, and a later one is compatible with any.
+    pub fn new(given_dictionary: bool) -> Self {
+        HeaderChecks {
+            given_dictionary,
+            ..HeaderChecks::default()
+        }
+    }
+
     /// One input's header, checked against the first's.
     pub fn add(&mut self, header: &VcfHeader) -> Result<(), MergeError> {
         let contigs = contig_lines(header);
-        if contigs.is_empty() {
+        if contigs.is_empty() && !self.given_dictionary {
             return Err(MergeError::MissingDictionary);
         }
-        let indices = contig_indices(&contigs);
-        match &self.first_contigs {
-            None => self.first_contigs = Some(indices),
-            Some(first) => {
-                if !is_compatible(first, &indices) {
-                    return Err(MergeError::IncompatibleContigs);
-                }
+        match &self.comparator {
+            None => {
+                let comparator = VariantContextComparator::from_header_lines(&contigs);
+                self.comparator = Some(comparator.map_err(|error| {
+                    MergeError::Vcf(error.class().to_string(), error.message().to_string())
+                })?);
             }
+            Some(first) if !first.is_compatible(&contigs) => {
+                return Err(MergeError::IncompatibleContigs)
+            }
+            Some(_) => {}
         }
         let mut names = header.samples.clone();
         names.sort();
@@ -218,7 +208,7 @@ impl HeaderChecks {
         Ok(())
     }
 
-    /// The merged header, with the comments, and the comparator its contigs make.
+    /// The merged header, with the comments, and the comparator of the first input's contigs.
     pub fn finish(
         self,
         comments: &[String],
@@ -260,10 +250,7 @@ impl HeaderChecks {
         };
         header.samples.sort();
 
-        let comparator = VariantContextComparator::from_header_lines(&contig_lines(&header))
-            .map_err(|error| {
-                MergeError::Vcf(error.class().to_string(), error.message().to_string())
-            })?;
+        let comparator = self.comparator.ok_or(MergeError::MissingDictionary)?;
         Ok((header, comparator))
     }
 }

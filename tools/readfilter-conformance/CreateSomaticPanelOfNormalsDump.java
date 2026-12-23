@@ -135,8 +135,8 @@ public class CreateSomaticPanelOfNormalsDump {
         // The germline resource is QUERIED by interval, so it needs an index beside it: without
         // one the run is refused before a record is read.
         htsjdk.tribble.index.Index index = htsjdk.tribble.index.IndexFactory.createLinearIndex(
-                germlinePath.toFile(), new htsjdk.variant.vcf.VCFCodec());
-        index.writeBasedOnFeatureFile(germlinePath.toFile());
+                germlinePath, new htsjdk.variant.vcf.VCFCodec());
+        index.writeBasedOnFeaturePath(germlinePath);
         System.out.printf("vcf\tmain=%s%n", ReferenceQueryDump.escape(main));
         System.out.printf("vcf\tfour=%s%n", ReferenceQueryDump.escape(four));
         System.out.printf("germline\tmain=%s%n", ReferenceQueryDump.escape(germline));

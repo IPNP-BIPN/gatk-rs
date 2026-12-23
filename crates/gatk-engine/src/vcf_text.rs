@@ -28,8 +28,11 @@ pub fn fill_empty_list_elements(line: &str, is_list: impl Fn(&str) -> bool) -> C
     let Some(info) = body.split('\t').nth(7) else {
         return Cow::Borrowed(line);
     };
-    let empty = |pair: &[u8]| matches!(pair, b"=," | b",," | b",;");
-    if !info.ends_with(',') && !info.as_bytes().windows(2).any(empty) {
+    // Beside a comma there is an empty element where the value starts, ends or has another comma.
+    let empty = |(at, _): (usize, &str)| {
+        info[..at].ends_with('=') || matches!(info.as_bytes().get(at + 1), None | Some(b',' | b';'))
+    };
+    if !info.match_indices(',').any(empty) {
         return Cow::Borrowed(line);
     }
     let fixed: Vec<String> = info

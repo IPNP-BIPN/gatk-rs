@@ -3,6 +3,7 @@
 use gatk_barclay::Parser;
 use gatk_tools::fix_vcf_header::{fix, fix_with_header, Invented};
 use gatk_tools::main_entry::Thrown;
+use gatk_tools::output_file::{variant_format, VariantFormat};
 
 use super::{assert_readable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream};
 use crate::runners::{argument, flag, scalar};
@@ -68,7 +69,7 @@ fn streamed(
     let (text, header_lines) = lines.read_header().ok()?;
     let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
     let mut out = VcfStream::create(parser, output, &header, true, None)?;
-    let bcf = crate::bcf::is_bcf(output);
+    let bcf = variant_format(output) == Some(VariantFormat::Bcf);
     let mut records = Records::new(Body::Stream(lines), &file, header_lines);
     if !bcf {
         records = records.deferring(&file);

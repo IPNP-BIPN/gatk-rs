@@ -76,8 +76,9 @@ pub(crate) fn cram_options(minor_version: u8) -> htsjdk_cram::writer::WriterOpti
 }
 
 /// `header` and `records` as htsjdk's `CRAMFileWriter` writes them to `output` against the
-/// reference `reference`, with the `.bai` `CRAMBAIIndexer` builds when `index` is set. A writer
-/// that refuses leaves both files there and empty, as the streams it opened first do in Java.
+/// reference `reference`, a container at a time, with the `.bai` `CRAMBAIIndexer` builds when
+/// `index` is set. A writer that refuses leaves both files there and empty, as the streams it opened
+/// first do in Java.
 ///
 /// With no reference, which only a Picard tool reaches, the writer has htsjdk's
 /// `CRAMLazyReferenceSource`, which refuses the first mapped record in its own words.
@@ -85,60 +86,23 @@ pub(crate) fn write_cram(
     output: &str,
     reference: Option<&str>,
     header: &SamHeader,
-    records: &[BamRecord],
+    records: impl IntoIterator<Item = Result<BamRecord, Thrown>>,
     index: bool,
     minor_version: u8,
-) -> Result<Vec<u8>, Thrown> {
+) -> Result<(), Thrown> {
     let index_path = format!("{output}.bai");
     let mut source: Box<dyn htsjdk_cram::reader::ReferenceSource> = match reference {
         Some(path) => cram_reference(path),
         None => Box::new(htsjdk_cram::reader::LazyReference),
     };
-    let written = htsjdk_cram::writer::write_cram_with(
+    let mut writer = htsjdk_cram::writer::CramWriter::with_options(
         header,
-        records,
         &file_id(output),
         source.as_mut(),
-        cram_options(minor_version),
-        index,
-    );
-    let (cram, bai) = match written {
-        Ok(written) => written,
-        Err(error) => {
-            if index {
-                write_file(&index_path, &[])?;
-            }
-            write_file(output, &[])?;
-            return Err(Thrown::non_user(error.java_exception(), error.message()));
-        }
-    };
-    write_file(output, &cram)?;
-    if let Some(bai) = bai {
-        write_file(&index_path, &bai)?;
-    }
-    Ok(cram)
-}
-
-/// [`write_cram`] a container at a time, over records that are not all in memory.
-fn write_cram_stream(
-    output: &str,
-    reference: &str,
-    source: &ReadsDataSource,
-    index: bool,
-    minor_version: u8,
-) -> Result<(), Thrown> {
-    let index_path = format!("{output}.bai");
-    let mut fasta = cram_reference(reference);
-    let mut writer = htsjdk_cram::writer::CramWriter::with_options(
-        source.header(),
-        &file_id(output),
-        fasta.as_mut(),
         cram_options(minor_version),
     );
     if index {
         writer = writer.with_index();
-    }
-    if index {
         // `createCRAMWriter` opens the index first.
         OutputFile::create(&index_path)?;
     }
@@ -150,8 +114,8 @@ fn write_cram_stream(
         write_file(output, &[])?;
         Err(Thrown::non_user(error.java_exception(), error.message()))
     };
-    for record in source.records_all().map_err(reads_traversal_error)? {
-        if let Err(error) = writer.write(record.map_err(reads_traversal_error)?) {
+    for record in records {
+        if let Err(error) = writer.write(record?) {
             return refused(error);
         }
         out.write(&writer.take_output())?;
@@ -224,7 +188,7 @@ pub(super) fn write_walked(
     // `createSAMWriter` checks these before the file exists, and the version for a BAM too.
     cram_arguments(parser, output)?;
     if output.ends_with(".cram") {
-        let scratch = reads_input::Scratch::new();
+        let scratch = reads_input::Scratch::new(&tmp_dir(parser));
         let written = write(&scratch.0, 1, htsjdk_bgzf::Deflater::Gkl, false).map_err(|error| {
             // The writer's refusal names its file, which is the output and not the scratch.
             let scratch = file_id(&scratch.0.to_string_lossy());
@@ -279,17 +243,32 @@ pub(super) fn write_transcoded(
             // htsjdk's writer builds an index only for a `SO:coordinate` file, whatever
             // `--create-output-bam-index` says.
             let index = index && gatk_tools::sam_output::indexes(source.header());
-            write_cram_stream(output, &reference, source, index, minor_version)?;
+            let records = source.records_all().map_err(reads_traversal_error)?;
+            let records = records.map(|record| record.map_err(reads_traversal_error));
+            let header = source.header();
+            write_cram(
+                output,
+                Some(&reference),
+                header,
+                records,
+                index,
+                minor_version,
+            )?;
         }
         None => write_sam_stream(output, source)?,
     }
     if flag(parser, "create-output-bam-md5") {
-        let digest = std::fs::File::open(output)
-            .and_then(gatk_tools::gather_bam_files::md5_of_reader)
-            .map_err(|error| could_not_write(output, error))?;
-        write_file(&format!("{output}.md5"), digest.as_bytes())?;
+        write_md5(output)?;
     }
     Ok(None)
+}
+
+/// The digest of the finished file `output`, beside it.
+pub(crate) fn write_md5(output: &str) -> Result<(), Thrown> {
+    let digest = std::fs::File::open(output)
+        .and_then(gatk_tools::gather_bam_files::md5_of_reader)
+        .map_err(|error| could_not_write(output, error))?;
+    write_file(&format!("{output}.md5"), digest.as_bytes())
 }
 
 /// A finished BAM written to `output` as `createSAMWriter`'s writer would have written its header

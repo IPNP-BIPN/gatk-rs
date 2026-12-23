@@ -234,10 +234,15 @@ impl Variant {
 
 impl VariantKey {
     /// `variantContextsMatch`, whose alternate-allele test is a size check and a containsAll.
+    ///
+    /// It compares the reference alleles with `==`, which in Java asks whether they are one object.
+    /// `Allele.create` gives one object for a base and a new one for anything longer, and the two
+    /// passes read the file apart, so a variant with a longer reference never matches.
     pub fn matches(&self, other: &VariantKey) -> bool {
         self.contig == other.contig
             && self.start == other.start
             && self.end == other.end
+            && self.reference_allele.len() == 1
             && self.reference_allele == other.reference_allele
             && self.alternate_alleles.len() == other.alternate_alleles.len()
             && other
@@ -405,6 +410,16 @@ pub fn ar_homvar_filter(
         .iter()
         .any(|gene| AUTOSOMAL_RECESSIVE_GENES.contains(gene));
     interesting && variant.hom_var_count > 0
+}
+
+/// Whether a transcript names an autosomal recessive gene: both `AR` filters ask that first, and
+/// only then for the variant's genotypes.
+pub fn names_recessive_gene(transcripts: &[Funcotations], reference: Reference) -> bool {
+    let gene_key = reference.key("hugoSymbol");
+    let genes = transcripts.iter().flat_map(|one| one.get(&gene_key));
+    genes
+        .into_iter()
+        .any(|gene| AUTOSOMAL_RECESSIVE_GENES.contains(&gene))
 }
 
 /// The first pass of `ArHetvarFilter`, a variant at a time: the variants of every autosomal

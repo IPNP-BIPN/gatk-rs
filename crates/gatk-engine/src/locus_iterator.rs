@@ -351,7 +351,7 @@ impl<'a, 'h> Contexts<'a, 'h> {
 
             // Critical, and the reference says so: the states advance only after the current
             // offsets and location have been read.
-            states.update_read_states()?;
+            states.update_read_states(header)?;
 
             if elements.is_empty() {
                 self.spare = elements;

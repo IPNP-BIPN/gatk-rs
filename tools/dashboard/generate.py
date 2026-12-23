@@ -37,6 +37,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "coverage"))
+from run_array import on_an_older_array  # noqa: E402
+
 REPO = Path(__file__).resolve().parents[2]
 INVENTORY = REPO / "tools" / "inventory" / "generated" / "inventory.json"
 STATUS = REPO / "docs" / "STATUS.md"
@@ -164,6 +167,8 @@ def load_manifests():
         if LOCAL_MEASURED.exists():
             with open(LOCAL_MEASURED) as fh:
                 summary["coverage"] = json.load(fh).get("tools", {})
+            for tool, value in summary["coverage"].items():
+                value["older"] = on_an_older_array(tool, value)
         found[name] = summary
     else:
         missing.append((name, path))
@@ -204,6 +209,8 @@ def coverage_cell(entry, manifests):
         f"t={measured['t']}, {measured['matched']}/{measured['rows']} rows "
         f"({measured['share']:.0%}){measured_by}"
     )
+    if measured.get("older"):
+        cell += ", **on an older array**"
     if measured["distinct_outputs"] <= 1:
         cell += ", **1 distinct output**"
     return cell

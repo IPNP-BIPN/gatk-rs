@@ -1874,9 +1874,9 @@
     },
     "HaplotypeBasedVariantRecaller": {
       "rows": 46,
-      "accepted": 29,
-      "rejected": 17,
-      "distinct_outputs": 20,
+      "accepted": 26,
+      "rejected": 20,
+      "distinct_outputs": 17,
       "matched": 46,
       "t": 2,
       "share": 1.0,

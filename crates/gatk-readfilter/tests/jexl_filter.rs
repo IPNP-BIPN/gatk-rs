@@ -63,25 +63,14 @@ fn render(value: &Value) -> String {
         Value::Bool(b) => format!("ok:Boolean:{b}"),
         Value::Int(i) => format!("ok:Integer:{i}"),
         Value::Long(l) => format!("ok:Long:{l}"),
-        Value::Float(f) => format!("ok:Float:{}", render_float(*f)),
-        Value::Double(d) => format!("ok:Double:{}", render_double(*d)),
+        Value::Float(f) => format!("ok:Float:{}", jmath::to_string::float_to_string(*f)),
+        Value::Double(d) => format!("ok:Double:{}", jmath::to_string::double_to_string(*d)),
         Value::Str(s) => format!("ok:String:{s}"),
-    }
-}
-
-fn render_float(value: f32) -> String {
-    if value == value.trunc() && value.is_finite() && value.abs() < 1e7 {
-        format!("{value:.1}")
-    } else {
-        format!("{value}")
-    }
-}
-
-fn render_double(value: f64) -> String {
-    if value == value.trunc() && value.is_finite() && value.abs() < 1e7 {
-        format!("{value:.1}")
-    } else {
-        format!("{value}")
+        Value::List(all) => match all.iter().all(|one| matches!(one, Value::Int(_))) {
+            true if !all.is_empty() => "ok:int[]:".to_string(),
+            _ => "ok:Object[]:".to_string(),
+        },
+        Value::Object(object) => panic!("a read has no {}", object.class),
     }
 }
 
@@ -95,7 +84,10 @@ fn class_of(error: &JexlError) -> String {
         JexlError::Arithmetic(_) => "E:java.lang.ArithmeticException".to_string(),
         JexlError::Parse(message) => panic!("the port failed to parse: {message}"),
         JexlError::Unsupported(message) => panic!("the port refuses: {message}"),
-        JexlError::NullReceiver(_) => "E:org.apache.commons.jexl2.JexlException".to_string(),
+        JexlError::Thrown(class, _) => format!("E:{class}"),
+        JexlError::NullReceiver(_) | JexlError::Invocation(_) => {
+            "E:org.apache.commons.jexl2.JexlException".to_string()
+        }
     }
 }
 
@@ -139,12 +131,12 @@ fn every_expression_answers_what_the_reference_answers() {
 
         // The filter's own answer. `Decision::NullResult` is the NullPointerException that
         // `!v.equals(Boolean.TRUE)` raises on a null, which no absent tag can reach.
-        let names: Vec<String> = context.keys().cloned().collect();
-        let ours = match jexl_filter::test_context(context, &[compiled], &names) {
+        let missing = |name: &str| JexlError::UndefinedVariable(name.to_string());
+        let ours = match jexl_filter::test_context(context, &[compiled], &missing) {
             Decision::Keep => "true".to_string(),
             Decision::Drop => "false".to_string(),
             Decision::NullResult => "E:java.lang.NullPointerException".to_string(),
-            Decision::Failed(error) => class_of(&error),
+            Decision::Failed(_, error) => class_of(&error),
         };
         assert_eq!(ours, expected, "filter {expression} on {label}");
         filtered += 1;
@@ -154,4 +146,81 @@ fn every_expression_answers_what_the_reference_answers() {
         "{evaluated} expression evaluations and {filtered} filter decisions over {} reads",
         contexts.len()
     );
+}
+
+/// The engine over typed values: what its grammar takes, each answer with its class, and each
+/// refusal with the message, which shows the expression and the place in it that threw.
+#[test]
+fn the_engine_takes_and_refuses_what_commons_jexl_does() {
+    let text = golden();
+    let mut context = Context::new();
+    let (mut same, mut elsewhere) = (0, 0);
+    let (mut refused, mut differ) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("value\t") {
+            let fields: Vec<&str> = rest.split('\t').collect();
+            let value = match fields[1] {
+                "Integer" => Value::Int(fields[2].parse().expect("an int")),
+                "Long" => Value::Long(fields[2].parse().expect("a long")),
+                "Double" => Value::Double(fields[2].parse().expect("a double")),
+                "Boolean" => Value::Bool(fields[2] == "true"),
+                "String" => Value::Str(fields[2].to_string()),
+                _ => Value::Null,
+            };
+            context.insert(fields[0].to_string(), value);
+        }
+        let Some((expression, expected)) = line
+            .strip_prefix("expr\t")
+            .and_then(|rest| rest.split_once('\t'))
+        else {
+            continue;
+        };
+        let compiled = jexl::create_expression(expression);
+        let ours = match &compiled {
+            Ok(compiled) => match compiled.evaluate(&context) {
+                Ok(value) => render(&value),
+                Err(JexlError::Unsupported(_)) => {
+                    refused.push(expression);
+                    continue;
+                }
+                Err(error) => {
+                    let (class, message) = compiled.thrown(&error, &context, None);
+                    format!("E:{class}: {message}")
+                }
+            },
+            Err(JexlError::Unsupported(_)) => {
+                refused.push(expression);
+                continue;
+            }
+            Err(error) => {
+                let (class, message) = error.thrown_by_the_parser();
+                format!("E:{class}: {message}")
+            }
+        };
+        // JavaCC looks ahead through a bracket within a bracket before it enters the outer one, and
+        // refuses a malformed inner one where the outer one opens; the port, where it is malformed.
+        let malformed =
+            |it: &str| it.starts_with("E:org.apache.commons.jexl2.JexlException$Parsing");
+        if ours == expected {
+            same += 1;
+        } else if malformed(&ours) && malformed(expected) {
+            elsewhere += 1;
+        } else {
+            differ.push(format!(
+                "{expression}\n    port {ours}\n    GATK {expected}"
+            ));
+        }
+    }
+    println!(
+        "{same} alike, {elsewhere} refused at another column, {} the port refuses:\n{}",
+        refused.len(),
+        refused.join("\n")
+    );
+    assert!(
+        differ.is_empty(),
+        "{} differ:\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
+    assert!(same > 3_300 && elsewhere < 5 && refused.len() < 120);
 }

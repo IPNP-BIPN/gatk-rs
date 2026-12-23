@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Self-check: every committed covering array varies what `fixtures.json` gives its tool, no less.
+"""Self-check: every committed covering array varies what `fixtures.json` gives its tool, no less,
+and has a row for every pair (or triple) the constraints permit.
 
 An array generated without `--fixtures` loses every path, so each of its rows is the same run with
 nothing to read: the reference and the port then agree on all of them, and the measurement is empty.
@@ -32,7 +33,9 @@ for path in files:
     varied = {argument for row in array["array"] for argument in row["arguments"]}
     if set(array["array"][0]["labels"]) != set(domain) or not varied <= given:
         stale.append(f"{path.name}: {len(given - varied)} values missing, {len(varied - given)} not given")
-print(f"{len(files)} arrays, {len(stale)} not made from fixtures.json")
+    elif array["coverage"] < 1:
+        stale.append(f"{path.name}: covers {array['tuples_covered']} of {array['tuples_total']}")
+print(f"{len(files)} arrays, {len(stale)} not made from fixtures.json or not whole")
 if stale:
     print("\n".join(stale))
     print("regenerate: covering.py --tool X --t N --fixtures tools/coverage/fixtures.json --json tools/coverage/arrays/X.tN.json")

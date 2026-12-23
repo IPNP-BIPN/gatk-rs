@@ -16,8 +16,9 @@
 use gatk_corpus as corpus;
 use gatk_engine::pair_hmm::{
     approximate_log10_sum_log10, initial_condition, initial_condition_log10, match_to_match_prob,
-    prior, qual_to_trans_probs, read_likelihood_given_haplotype_log10, DELETION_TO_DELETION,
-    INDEL_TO_MATCH, INSERTION_TO_INSERTION, MATCH_TO_DELETION, MATCH_TO_INSERTION, MATCH_TO_MATCH,
+    prior, qual_to_trans_probs, read_likelihood_given_haplotype_in_log10_space,
+    read_likelihood_given_haplotype_log10, HmmRead, DELETION_TO_DELETION, INDEL_TO_MATCH,
+    INSERTION_TO_INSERTION, MATCH_TO_DELETION, MATCH_TO_INSERTION, MATCH_TO_MATCH,
     TRISTATE_CORRECTION,
 };
 
@@ -27,9 +28,9 @@ fn golden() -> String {
     )
 }
 
-/// One case's LoglessPairHMM answer, as the bits the golden holds.
-fn bits(text: &str, label: &str) -> u64 {
-    let prefix = format!("likelihood\t{label}\tLoglessPairHMM=");
+/// One case's answer by `implementation`, as the bits the golden holds.
+fn bits(text: &str, label: &str, implementation: &str) -> u64 {
+    let prefix = format!("likelihood\t{label}\t{implementation}=");
     let row = text
         .lines()
         .find(|line| line.starts_with(&prefix))
@@ -185,11 +186,48 @@ fn every_likelihood_matches_the_golden() {
         let ours = likelihood(pair);
         assert_eq!(
             ours.to_bits(),
-            bits(&text, pair.label),
+            bits(&text, pair.label, "LoglessPairHMM"),
             "{}: {ours} against the golden's own",
             pair.label
         );
     }
+}
+
+/// `Log10PairHMM`: `EXACT` against the golden's twelve pairs, and `ORIGINAL`, whose sums are read
+/// off a table, on a row of GATK's own `expected.Original.hmmresults.txt` where the two part.
+#[test]
+fn the_log_space_model_matches_the_reference() {
+    let text = golden();
+    for pair in &PAIRS {
+        let length = pair.read.len();
+        let read = HmmRead {
+            bases: pair.read.as_bytes(),
+            quals: &vec![pair.base; length],
+            insertion_quals: &vec![pair.insertion; length],
+            deletion_quals: &vec![pair.deletion; length],
+            gap_continuation: &vec![pair.gap; length],
+        };
+        let ours =
+            read_likelihood_given_haplotype_in_log10_space(true, pair.haplotype.as_bytes(), &read);
+        let expected = f64::from_bits(bits(&text, pair.label, "Log10PairHMM"));
+        // `Math.pow` runs once a cell, and the host's may be an ulp from HotSpot's.
+        assert!((ours - expected).abs() < 1e-14, "{}: {ours}", pair.label);
+    }
+    let phred = |text: &str| -> Vec<u8> { text.bytes().map(|b| b - 33).collect() };
+    let indels = phred("IIIIIIIIIIIN");
+    let read = HmmRead {
+        bases: b"CCCTTGCATTTC",
+        quals: &phred("FGFHGGFHFGGF"),
+        insertion_quals: &indels,
+        deletion_quals: &indels,
+        gap_continuation: &phred("++++++++++++"),
+    };
+    let haplotype = b"CCCTTGCATTTCCATATGGACTTTATAATCAGCCATGTCAA";
+    let in_mode = |exact| {
+        let value = read_likelihood_given_haplotype_in_log10_space(exact, haplotype, &read);
+        format!("{value:.6}")
+    };
+    assert_eq!([in_mode(false), in_mode(true)], ["-1.660185", "-1.660184"]);
 }
 
 /// The initial condition, and what it is for.
@@ -201,7 +239,7 @@ fn the_initial_condition_is_a_power_of_two() {
     // It is subtracted back off, so the answer does not depend on it: doubling the haplotype's
     // length does not scale the likelihood, because the seed is spread over that length.
     let text = golden();
-    let identical = bits(&text, "identical");
+    let identical = bits(&text, "identical", "LoglessPairHMM");
     assert!(f64::from_bits(identical) < 0.0);
 }
 
@@ -251,8 +289,8 @@ fn a_mismatch_is_divided_by_three() {
     assert_eq!(prior(b'A', b'N', 30), matched);
     // And the quality moves it: the golden's two extremes differ by orders of magnitude.
     let text = golden();
-    let low = f64::from_bits(bits(&text, "low-base-quality"));
-    let high = f64::from_bits(bits(&text, "high-base-quality"));
+    let low = f64::from_bits(bits(&text, "low-base-quality", "LoglessPairHMM"));
+    let high = f64::from_bits(bits(&text, "high-base-quality", "LoglessPairHMM"));
     assert!(high < low, "a higher quality makes a mismatch cost more");
 }
 

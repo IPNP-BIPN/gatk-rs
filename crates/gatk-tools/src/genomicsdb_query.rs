@@ -411,13 +411,28 @@ struct WorkspaceContig {
     offset: i64,
 }
 
-/// One array directory, named `contig$start$end` by `GenomicsDBImport`.
+/// What one array directory holds of one contig: the whole of the array when `GenomicsDBImport`
+/// named it `contig$start$end`, one contig of several under `--merge-contigs-into-num-partitions`.
 #[derive(Debug, Clone)]
 pub struct ArrayDir {
     pub contig: String,
     pub start: i64,
     pub end: i64,
     path: PathBuf,
+}
+
+impl ArrayDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// `GenomicsDBUtils.getArrayColumnBounds`: the array's `genomicsdb_column_bounds.json`.
+pub fn column_bounds(array: &Path) -> Option<(i64, i64)> {
+    let path = array.join("genomicsdb_meta_dir/genomicsdb_column_bounds.json");
+    let bounds: Json = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let column = |key: &str| bounds.get(key).and_then(json_i64);
+    Some((column("min_column")?, column("max_column")?))
 }
 
 /// What `createExportConfiguration` points the native library at.
@@ -520,21 +535,40 @@ impl Workspace {
             let start = parts.next().and_then(|text| text.parse::<i64>().ok());
             let contig = parts.next();
             match (contig, start, end) {
-                (Some(contig), Some(start), Some(end)) => arrays.push(ArrayDir {
-                    contig: contig.to_string(),
-                    start,
-                    end,
-                    path: array_path,
-                }),
+                (Some(contig), Some(start), Some(end)) => arrays.push((
+                    (contig.to_string(), start),
+                    ArrayDir {
+                        contig: contig.to_string(),
+                        start,
+                        end,
+                        path: array_path,
+                    },
+                )),
                 _ => {
-                    return Err(format!(
-                        "the workspace has an array named {name}, which is not contig$start$end \
-                         as this port's GenomicsDB reader expects."
-                    ))
+                    // `checkVidIfContigStartsWithinColumnBounds`.
+                    let (min, max) = column_bounds(&array_path).ok_or_else(|| {
+                        format!("the workspace's array {name} has no column bounds.")
+                    })?;
+                    for contig in contigs
+                        .iter()
+                        .filter(|contig| min <= contig.offset && contig.offset < max)
+                    {
+                        arrays.push((
+                            (String::new(), min),
+                            ArrayDir {
+                                contig: contig.name.clone(),
+                                start: 1,
+                                end: contig.length,
+                                path: array_path.clone(),
+                            },
+                        ));
+                    }
                 }
             }
         }
-        arrays.sort_by(|a, b| a.contig.cmp(&b.contig).then(a.start.cmp(&b.start)));
+        // `ChrArrayFolderComparator`, for which an array of merged contigs is on no contig.
+        arrays.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let arrays = arrays.into_iter().map(|(_, array)| array).collect();
         Ok(Workspace {
             fields,
             contigs,
@@ -591,20 +625,9 @@ impl Workspace {
         let config = QueryConfig::new(self, &schema)?;
         let contig = self.contig(&array.contig)?;
         let column_begin = contig.offset + begin - 1;
-        let fragment = fragment(&array.path)?;
-        let starts = match &fragment {
-            Some(fragment) if capacity > 0 => {
-                tile_starts(fragment, schema.len(), column_begin, None)?
-            }
-            _ => Vec::new(),
-        };
-        let mut cells = Cells::open(
-            fragment.as_deref(),
-            &schema,
-            &config,
-            starts.first(),
-            capacity,
-        )?;
+        let fragments = fragments(&array.path)?;
+        let starts = piece_starts(&fragments, schema.len(), column_begin, None)?;
+        let mut cells = Cells::open(&fragments, &schema, &config, &starts[0], capacity)?;
         let column_end = contig.offset + end.min(contig.length) - 1;
         let mut operator = Operator::new(self, &config, options, contig, reference);
         scan(
@@ -645,23 +668,14 @@ impl Workspace {
         let contig = self.contig(&array.contig)?;
         let column_begin = contig.offset + begin - 1;
         let column_end = contig.offset + end.min(contig.length) - 1;
-        let fragment = fragment(&array.path)?;
-        let starts = match &fragment {
-            Some(fragment) if capacity > 0 => {
-                let every = (piece as u64).div_ceil(capacity);
-                tile_starts(
-                    fragment,
-                    schema.len(),
-                    column_begin,
-                    (threads > 1).then_some((every, column_end)),
-                )?
-            }
-            _ => Vec::new(),
-        };
+        let fragments = fragments(&array.path)?;
+        // The other fragments' cells between two cuts of the first count for the piece too.
+        let tiles = (piece / fragments.len().max(1)).div_ceil(capacity as usize);
+        let every = (threads > 1).then_some((tiles.max(1), column_end));
+        let starts = piece_starts(&fragments, schema.len(), column_begin, every)?;
         let rows = self.samples.len();
         if starts.len() < 2 {
-            let (from, start) = (fragment.as_deref(), starts.first());
-            let mut cells = Cells::open(from, &schema, &config, start, capacity)?;
+            let mut cells = Cells::open(&fragments, &schema, &config, &starts[0], capacity)?;
             let mut operator = Operator::new(self, &config, options, contig, &mut own);
             let mut out = String::new();
             scan(
@@ -676,12 +690,12 @@ impl Workspace {
             )?;
             return Ok((1, 0));
         }
-        let fragment = fragment.expect("its tiles start somewhere");
         let cuts: Vec<_> = starts.iter().map(|_| OnceLock::new()).collect();
         // The first column of a piece, but the first's: `None` for one with no place to cut at,
         // which the piece before it takes in.
         let cut = |number: usize| -> Result<Option<i64>, Reason> {
-            let made = cuts[number].get_or_init(|| cut_column(&fragment, &schema, &starts[number]));
+            let made =
+                cuts[number].get_or_init(|| cut_column(&fragments[0], &schema, &starts[number][0]));
             made.clone()
         };
         let span = |number: usize| -> Result<Option<(i64, i64)>, Reason> {
@@ -708,7 +722,7 @@ impl Workspace {
                     cells.seek(start, capacity)?;
                     Ok(cells)
                 }
-                None => Cells::open(Some(&fragment), &schema, &config, Some(start), capacity),
+                None => Cells::open(&fragments, &schema, &config, start, capacity),
             }
         };
         let work = |number: usize| -> Result<Option<Piece>, Reason> {
@@ -960,7 +974,7 @@ fn header_description(line: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// TileDB: the array schema and the one fragment
+// TileDB: the array schema and the fragments
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -1013,6 +1027,9 @@ fn read_schema(path: &Path) -> Result<(Vec<SchemaAttribute>, u64), Reason> {
     reader.string()?;
     reader.take(3)?;
     let capacity = u64::from_le_bytes(reader.take(8)?.try_into().expect("eight bytes"));
+    if capacity == 0 {
+        return Err("an array schema gives its tiles no capacity.".into());
+    }
     let count = reader.i32()?.max(0) as usize;
     let names = (0..count)
         .map(|_| reader.string())
@@ -1079,16 +1096,13 @@ fn book_skip(input: &mut impl std::io::Read, count: i64) -> Result<(), Reason> {
     Ok(())
 }
 
-/// Where the fragment's first tile whose last cell is at or past column `begin` starts, from its
-/// book-keeping (`BookKeeping::load`'s layout): the cells before it are all before `begin`, which a
-/// query never looks at, so it need not inflate them. Nothing when there is one tile, and no offsets
-/// for the first one alone. With `every`, a number of tiles and a last column, every so many tiles
-/// after it up to that column too.
+/// Where the tiles of a fragment that `pick` picks start, from its book-keeping
+/// (`BookKeeping::load`'s layout). `pick` is given the first and the last column of each tile, or
+/// nothing when there is one, and answers in order.
 fn tile_starts(
     fragment: &Path,
     attributes: usize,
-    begin: i64,
-    every: Option<(u64, i64)>,
+    pick: impl FnOnce(&[(i64, i64)]) -> Vec<usize>,
 ) -> Result<Vec<TileStart>, Reason> {
     let path = fragment.join("__book_keeping.tdb.gz");
     let file = fs::File::open(&path).map_err(|_| format!("{} cannot be read.", path.display()))?;
@@ -1100,88 +1114,113 @@ fn tile_starts(
     book_skip(input, domain)?;
     let tiles = book_i64(input)?;
     book_skip(input, tiles.saturating_mul(32))?;
-    if book_i64(input)? != tiles || tiles <= 1 {
-        return Ok(Vec::new());
-    }
-    let mut picked: Vec<i64> = Vec::new();
-    for at in 0..tiles {
-        let mut bounds = [0i64; 4];
-        for bound in &mut bounds {
-            *bound = book_i64(input)?;
-        }
-        // Cells are in column order, so a tile's first cell has its first column and its last cell
-        // its last.
-        let (first, last) = (bounds[1], bounds[3]);
-        let pick = match (picked.last(), every) {
-            (None, _) => last >= begin || at == tiles - 1,
-            (Some(_), Some((_, end))) if first > end => {
-                book_skip(input, (tiles - at - 1) * 32)?;
-                break;
+    let mut columns = Vec::new();
+    if book_i64(input)? == tiles && tiles > 1 {
+        for _ in 0..tiles {
+            let mut bounds = [0i64; 4];
+            for bound in &mut bounds {
+                *bound = book_i64(input)?;
             }
-            (Some(before), Some((every, _))) => (at - before) as u64 >= every,
-            (Some(_), None) => false,
-        };
-        if pick {
-            picked.push(at);
-            if every.is_none() {
-                book_skip(input, (tiles - at - 1) * 32)?;
-                break;
-            }
+            // Cells are in column order, so a tile's first cell has its first column and its last
+            // cell its last.
+            columns.push((bounds[1], bounds[3]));
         }
     }
+    let picked = pick(&columns);
     let mut starts: Vec<TileStart> = (picked.iter())
         .map(|tile| TileStart {
             tile: *tile as u64,
-            offsets: Vec::with_capacity(attributes + 1),
-            var_offsets: Vec::with_capacity(attributes),
+            offsets: vec![0; attributes + 1],
+            var_offsets: vec![0; attributes],
         })
         .collect();
-    if picked == [0] {
+    if picked.iter().all(|tile| *tile == 0) {
         return Ok(starts);
     }
     for list in 0..=2 * attributes {
-        let var = list > attributes;
         let count = book_i64(input)?;
-        let mut at = 0;
-        if !(var && count == 0) && count != tiles {
+        // A fixed-length attribute has no list of a data file.
+        if list > attributes && count == 0 {
+            continue;
+        }
+        if count != tiles {
             return Err("an array's book-keeping does not list every tile.".into());
         }
+        // Where the list is read to, and what it said last: a tile can be picked twice.
+        let (mut at, mut offset) = (0, 0);
         for (tile, start) in picked.iter().zip(&mut starts) {
-            let mut offset = 0;
-            if count != 0 {
+            let tile = *tile as i64;
+            if tile >= at {
                 book_skip(input, (tile - at) * 8)?;
                 offset = u64::try_from(book_i64(input)?)
                     .map_err(|_| "an array's book-keeping has a negative offset.".to_string())?;
                 at = tile + 1;
             }
-            match var {
-                true => start.var_offsets.push(offset),
-                false => start.offsets.push(offset),
+            match list.checked_sub(attributes + 1) {
+                Some(var) => start.var_offsets[var] = offset,
+                None => start.offsets[list] = offset,
             }
         }
-        if count != 0 {
-            book_skip(input, (tiles - at) * 8)?;
+        book_skip(input, (tiles - at) * 8)?;
+    }
+    Ok(starts)
+}
+
+/// Where the pieces of a query start in each of an array's fragments, a list a piece.
+///
+/// The first piece starts at the first tile whose last cell is at or past column `begin`: the cells
+/// before it are all before `begin`, which a query never looks at, so it need not inflate them.
+/// With `every`, a number of tiles and a last column, a piece starts at every so many tiles of the
+/// first fragment after it, up to that column, and in the other fragments at the tile that holds
+/// that one's first column or the next one they have.
+fn piece_starts(
+    fragments: &[PathBuf],
+    attributes: usize,
+    begin: i64,
+    every: Option<(usize, i64)>,
+) -> Result<Vec<Vec<TileStart>>, Reason> {
+    let first_at = |tiles: &[(i64, i64)], column: i64| {
+        let at = tiles.partition_point(|(_, last)| *last < column);
+        at.min(tiles.len().saturating_sub(1))
+    };
+    let mut columns = vec![begin];
+    let mut starts = vec![Vec::new()];
+    for (number, fragment) in fragments.iter().enumerate() {
+        let made = tile_starts(fragment, attributes, |tiles| {
+            if number > 0 {
+                return (columns.iter().map(|column| first_at(tiles, *column))).collect();
+            }
+            let mut picked = vec![first_at(tiles, begin)];
+            if let Some((every, end)) = every {
+                let later = tiles.iter().enumerate().skip(picked[0] + every);
+                for (at, (first, _)) in later.step_by(every).take_while(|(_, tile)| tile.0 <= end) {
+                    picked.push(at);
+                    columns.push(*first);
+                }
+            }
+            picked
+        })?;
+        starts.resize_with(columns.len(), Vec::new);
+        for (piece, start) in starts.iter_mut().zip(made) {
+            piece.push(start);
         }
     }
     Ok(starts)
 }
 
-/// The array's one fragment, if it has any.
-fn fragment(array: &Path) -> Result<Option<PathBuf>, Reason> {
+/// The array's fragments, one of each import batch, the one of the most cells first.
+fn fragments(array: &Path) -> Result<Vec<PathBuf>, Reason> {
     let mut fragments: Vec<PathBuf> = fs::read_dir(array)
         .map_err(|_| "an array cannot be listed.".to_string())?
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
         .collect();
-    if fragments.len() > 1 {
-        return Err(
-            "an array holds more than one fragment, from more than one import batch, which this \
-             port's GenomicsDB reader has not measured."
-                .into(),
-        );
-    }
-    Ok(fragments.pop())
+    fragments.sort_by_cached_key(|path| {
+        let cells = fs::metadata(path.join("__coords.tdb")).map_or(0, |file| file.len());
+        (std::cmp::Reverse(cells), path.clone())
+    });
+    Ok(fragments)
 }
 
 /// The first column after the tile's first one where a sample's record begins, if there is one in
@@ -1193,9 +1232,8 @@ fn cut_column(
     start: &TileStart,
 ) -> Result<Option<i64>, Reason> {
     let tile = |name: &str, offset: u64| -> Result<Vec<u8>, Reason> {
-        let mut tiles = TileFile::open(&fragment.join(format!("{name}.tdb")))?;
-        tiles.chunk = SEEKING_CHUNK;
-        tiles.seek(offset)?;
+        let mut tiles = TileFile::open(&fragment.join(format!("{name}.tdb")), SEEKING_CHUNK)?;
+        tiles.seek(offset);
         let mut tile = Vec::new();
         tiles.next_tile_into(&mut tile)?;
         Ok(tile)
@@ -1285,20 +1323,21 @@ struct TileFile {
     path: PathBuf,
     /// How much is read at a time.
     chunk: usize,
-    file: Option<fs::File>,
+    /// Where the next read starts, or `None` past the file's end. The file is open only while it is
+    /// read: the fragments of an array have more files than a process may hold open.
+    next: Option<u64>,
     compressed: Vec<u8>,
     at: usize,
     inflater: Inflater,
 }
 
 impl TileFile {
-    fn open(path: &Path) -> Result<TileFile, Reason> {
-        let file =
-            fs::File::open(path).map_err(|_| format!("{} cannot be read.", path.display()))?;
+    fn open(path: &Path, chunk: usize) -> Result<TileFile, Reason> {
+        fs::File::open(path).map_err(|_| format!("{} cannot be read.", path.display()))?;
         Ok(TileFile {
             path: path.to_path_buf(),
-            chunk: 256 << 10,
-            file: Some(file),
+            chunk,
+            next: Some(0),
             compressed: Vec::new(),
             at: 0,
             inflater: Inflater::new()?,
@@ -1306,18 +1345,10 @@ impl TileFile {
     }
 
     /// From the tile at `offset` in the file on.
-    fn seek(&mut self, offset: u64) -> Result<(), Reason> {
-        use std::io::Seek;
-        let unreadable = || format!("{} cannot be read.", self.path.display());
-        if self.file.is_none() {
-            self.file = Some(fs::File::open(&self.path).map_err(|_| unreadable())?);
-        }
-        let file = self.file.as_mut().expect("opened");
-        file.seek(std::io::SeekFrom::Start(offset))
-            .map_err(|_| unreadable())?;
+    fn seek(&mut self, offset: u64) {
+        self.next = Some(offset);
         self.compressed.clear();
         self.at = 0;
-        Ok(())
     }
 
     #[cfg(test)]
@@ -1328,7 +1359,7 @@ impl TileFile {
 
     /// The next tile appended to `out`, or `false` past the last.
     fn next_tile_into(&mut self, out: &mut Vec<u8>) -> Result<bool, Reason> {
-        use std::io::Read;
+        use std::os::unix::fs::FileExt;
         let corrupt = || "an array tile is not a zlib stream.".to_string();
         loop {
             if self.at < self.compressed.len() {
@@ -1342,7 +1373,7 @@ impl TileFile {
                     return Err(corrupt());
                 }
             }
-            let Some(file) = &mut self.file else {
+            let Some(next) = self.next else {
                 // What is left is a tile cut short, which the whole read refused too.
                 return if self.at < self.compressed.len() {
                     Err(corrupt())
@@ -1354,13 +1385,11 @@ impl TileFile {
             self.at = 0;
             let had = self.compressed.len();
             self.compressed.resize(had + self.chunk.max(had), 0);
-            let read = file
-                .read(&mut self.compressed[had..])
+            let read = fs::File::open(&self.path)
+                .and_then(|file| file.read_at(&mut self.compressed[had..], next))
                 .map_err(|_| format!("{} cannot be read.", self.path.display()))?;
             self.compressed.truncate(had + read);
-            if read == 0 {
-                self.file = None;
-            }
+            self.next = (read > 0).then(|| next + read as u64);
         }
     }
 }
@@ -1375,9 +1404,9 @@ struct Bytes {
 }
 
 impl Bytes {
-    fn open(path: &Path) -> Result<Bytes, Reason> {
+    fn open(path: &Path, chunk: usize) -> Result<Bytes, Reason> {
         Ok(Bytes {
-            tiles: TileFile::open(path)?,
+            tiles: TileFile::open(path, chunk)?,
             window: Vec::new(),
             base: 0,
             done: false,
@@ -1414,12 +1443,11 @@ impl Bytes {
     }
 
     /// From the tile at `offset` in the file on, which is byte `base` of the sequence.
-    fn seek(&mut self, offset: u64, base: u64) -> Result<(), Reason> {
-        self.tiles.seek(offset)?;
+    fn seek(&mut self, offset: u64, base: u64) {
+        self.tiles.seek(offset);
         self.window.clear();
         self.base = base;
         self.done = false;
-        Ok(())
     }
 
     /// The length of the whole sequence, every tile read.
@@ -1448,9 +1476,9 @@ struct Ints {
 }
 
 impl Ints {
-    fn open(path: &Path, stride: usize) -> Result<Ints, Reason> {
+    fn open(path: &Path, stride: usize, chunk: usize) -> Result<Ints, Reason> {
         Ok(Ints {
-            tiles: TileFile::open(path)?,
+            tiles: TileFile::open(path, chunk)?,
             stride,
             values: Vec::new(),
             at: 0,
@@ -1459,11 +1487,10 @@ impl Ints {
     }
 
     /// From the tile at `offset` in the file on.
-    fn seek(&mut self, offset: u64) -> Result<(), Reason> {
-        self.tiles.seek(offset)?;
+    fn seek(&mut self, offset: u64) {
+        self.tiles.seek(offset);
         self.values.clear();
         self.at = 0;
-        Ok(())
     }
 
     fn next(&mut self) -> Result<Option<i64>, Reason> {
@@ -1493,50 +1520,97 @@ enum Column {
     },
 }
 
-/// The cells of the array's one fragment, in TileDB's column-major order, read a tile at a time.
-///
-/// What [`Cells::next`] hands back is what the whole read held, cell for cell; a cell's fields
-/// are decoded only when asked for, which an END copy past the first pass never is.
+/// The cells of an array in TileDB's column-major order: its fragments', one of each import batch,
+/// merged. No two hold the same cell, since a batch has rows of its own.
 struct Cells<'a> {
+    fragments: Vec<Fragment<'a>>,
+    /// The next cell of each fragment, the least of them on top.
+    heads: std::collections::BinaryHeap<std::cmp::Reverse<(i64, i64, usize)>>,
+    /// The fragments whose next cell is not in `heads` yet.
+    unread: Vec<usize>,
+}
+
+impl<'a> Cells<'a> {
+    /// The cells from `starts` on, one of each fragment, when the fragments' tiles hold `capacity`
+    /// cells each but their last.
+    fn open(
+        paths: &[PathBuf],
+        schema: &[SchemaAttribute],
+        config: &'a QueryConfig,
+        starts: &[TileStart],
+        capacity: u64,
+    ) -> Result<Cells<'a>, Reason> {
+        // Every fragment holds a chunk of each of its files, so many of them hold less of each.
+        let whole = starts.iter().all(|start| start.tile == 0);
+        let most = if whole { 256 << 10 } else { SEEKING_CHUNK };
+        let chunk = ((256 << 10) / paths.len().max(1)).clamp(4 << 10, most);
+        let fragments = paths
+            .iter()
+            .map(|path| Fragment::open(path, schema, config, chunk))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut cells = Cells {
+            fragments,
+            heads: std::collections::BinaryHeap::new(),
+            unread: Vec::new(),
+        };
+        cells.seek(starts, capacity)?;
+        Ok(cells)
+    }
+
+    /// Every fragment from its tile of `starts` on: the cells before it are never handed back.
+    fn seek(&mut self, starts: &[TileStart], capacity: u64) -> Result<(), Reason> {
+        self.heads.clear();
+        self.unread = (0..self.fragments.len()).collect();
+        for (fragment, start) in self.fragments.iter_mut().zip(starts) {
+            fragment.seek(start, capacity)?;
+        }
+        Ok(())
+    }
+
+    /// [`Fragment::next`] of the fragment whose next cell comes first.
+    fn next(
+        &mut self,
+        decode: &dyn Fn(i64, i64) -> bool,
+        spare: &mut Vec<Vec<Option<Data>>>,
+    ) -> Result<Option<Cell>, Reason> {
+        while let Some(index) = self.unread.pop() {
+            if let Some((column, row)) = self.fragments[index].head()? {
+                self.heads.push(std::cmp::Reverse((column, row, index)));
+            }
+        }
+        let Some(std::cmp::Reverse((column, row, index))) = self.heads.pop() else {
+            return Ok(None);
+        };
+        self.unread.push(index);
+        self.fragments[index]
+            .next(column, row, decode, spare)
+            .map(Some)
+    }
+}
+
+/// The cells of one fragment, in TileDB's column-major order, read a tile at a time.
+///
+/// What [`Fragment::next`] hands back is what the whole read held, cell for cell; a cell's fields
+/// are decoded only when asked for, which an END copy past the first pass never is.
+struct Fragment<'a> {
     config: &'a QueryConfig,
     names: Vec<String>,
-    coordinates: Option<Ints>,
+    coordinates: Ints,
     columns: Vec<Column>,
     index: u64,
     /// This cell's bytes in each column's sequence, kept from one cell to the next.
     ranges: Vec<(u64, u64)>,
-    fragment: PathBuf,
 }
 
-impl<'a> Cells<'a> {
-    /// The cells from `start` on, or from the first one without it or its offsets, when the
-    /// fragment's tiles hold `capacity` cells each but its last.
+impl<'a> Fragment<'a> {
+    /// The fragment's files, at no cell yet: [`seek`](Self::seek) comes first.
     fn open(
-        fragment: Option<&Path>,
+        fragment: &Path,
         schema: &[SchemaAttribute],
         config: &'a QueryConfig,
-        start: Option<&TileStart>,
-        capacity: u64,
-    ) -> Result<Cells<'a>, Reason> {
-        let Some(fragment) = fragment else {
-            return Ok(Cells {
-                config,
-                names: Vec::new(),
-                coordinates: None,
-                columns: Vec::new(),
-                index: 0,
-                ranges: Vec::new(),
-                fragment: PathBuf::new(),
-            });
-        };
-        let start = start.filter(|start| !start.offsets.is_empty());
-        let chunk = |tiles: &mut TileFile| {
-            if start.is_some() {
-                tiles.chunk = SEEKING_CHUNK;
-            }
-        };
-        let mut coordinates = Ints::open(&fragment.join("__coords.tdb"), 2)?;
-        chunk(&mut coordinates.tiles);
+        chunk: usize,
+    ) -> Result<Fragment<'a>, Reason> {
+        let coordinates = Ints::open(&fragment.join("__coords.tdb"), 2, chunk)?;
         let mut columns = Vec::with_capacity(schema.len());
         for attribute in schema {
             let size: u64 = match attribute.cell_type {
@@ -1553,79 +1627,61 @@ impl<'a> Cells<'a> {
             };
             let file = fragment.join(format!("{}.tdb", attribute.name));
             columns.push(if attribute.values == i32::MAX {
-                let mut offsets = Ints::open(&file, 1)?;
-                chunk(&mut offsets.tiles);
-                let next = match start {
-                    None => offsets.next()?,
-                    Some(_) => None,
-                };
-                let mut bytes = Bytes::open(&fragment.join(format!("{}_var.tdb", attribute.name)))?;
-                chunk(&mut bytes.tiles);
+                let data = fragment.join(format!("{}_var.tdb", attribute.name));
                 Column::Var {
-                    offsets,
-                    next,
-                    bytes,
+                    offsets: Ints::open(&file, 1, chunk)?,
+                    next: None,
+                    bytes: Bytes::open(&data, chunk)?,
                 }
             } else {
-                let mut bytes = Bytes::open(&file)?;
-                chunk(&mut bytes.tiles);
                 Column::Fixed {
-                    bytes,
+                    bytes: Bytes::open(&file, chunk)?,
                     width: (size * attribute.values.max(0) as u64).max(1),
                 }
             });
         }
-        let mut cells = Cells {
+        Ok(Fragment {
             config,
             names: schema
                 .iter()
                 .map(|attribute| attribute.name.clone())
                 .collect(),
-            coordinates: Some(coordinates),
+            coordinates,
             columns,
             index: 0,
             ranges: Vec::new(),
-            fragment: fragment.to_path_buf(),
-        };
-        if let Some(start) = start {
-            cells.seek(start, capacity)?;
-        }
-        Ok(cells)
+        })
     }
 
     /// Every file from tile `start.tile` on: the cells before it are never handed back.
     fn seek(&mut self, start: &TileStart, capacity: u64) -> Result<(), Reason> {
         let index = start.tile * capacity;
         self.index = index;
-        // Let go of once the last cell was read.
-        if self.coordinates.is_none() {
-            let mut coordinates = Ints::open(&self.fragment.join("__coords.tdb"), 2)?;
-            coordinates.tiles.chunk = SEEKING_CHUNK;
-            self.coordinates = Some(coordinates);
-        }
-        if let Some(coordinates) = &mut self.coordinates {
-            coordinates.seek(start.offsets[self.columns.len()])?;
-        }
+        self.coordinates.seek(start.offsets[self.columns.len()]);
         for (at, column) in self.columns.iter_mut().enumerate() {
             match column {
                 Column::Fixed { bytes, width } => {
-                    bytes.seek(start.offsets[at], index * *width)?;
+                    bytes.seek(start.offsets[at], index * *width);
                 }
                 Column::Var {
                     offsets,
                     next,
                     bytes,
                 } => {
-                    offsets.seek(start.offsets[at])?;
+                    offsets.seek(start.offsets[at]);
                     *next = offsets.next()?;
                     // Offsets are into the whole data, so the tile's first is where it starts.
-                    let base = next.ok_or_else(|| {
-                        format!(
-                            "attribute {} does not have a value for every cell.",
-                            self.names[at]
-                        )
-                    })?;
-                    bytes.seek(start.var_offsets[at], base.max(0) as u64)?;
+                    let base = match *next {
+                        _ if start.tile == 0 => 0,
+                        Some(offset) => offset.max(0),
+                        None => {
+                            return Err(format!(
+                                "attribute {} does not have a value for every cell.",
+                                self.names[at]
+                            ))
+                        }
+                    };
+                    bytes.seek(start.var_offsets[at], base as u64);
                 }
             }
         }
@@ -1658,22 +1714,24 @@ impl<'a> Cells<'a> {
         )
     }
 
-    /// The next cell, its fields decoded when `decode` says so of its column and END, into one of
-    /// `spare`'s field lists when there is one, whose buffers it reuses.
-    fn next(
-        &mut self,
-        decode: &dyn Fn(i64, i64) -> bool,
-        spare: &mut Vec<Vec<Option<Data>>>,
-    ) -> Result<Option<Cell>, Reason> {
-        let Some(coordinates) = &mut self.coordinates else {
-            return Ok(None);
-        };
-        let Some(row) = coordinates.next()? else {
+    /// The column and row of the next cell, which [`next`](Self::next) then reads.
+    fn head(&mut self) -> Result<Option<(i64, i64)>, Reason> {
+        let Some(row) = self.coordinates.next()? else {
             return self.finish().map(|()| None);
         };
-        let column = coordinates
-            .next()?
-            .ok_or("an array's coordinates are cut short.")?;
+        let column = (self.coordinates.next()?).ok_or("an array's coordinates are cut short.")?;
+        Ok(Some((column, row)))
+    }
+
+    /// The cell at `column` and `row`, its fields decoded when `decode` says so of its column and
+    /// END, into one of `spare`'s field lists when there is one, whose buffers it reuses.
+    fn next(
+        &mut self,
+        column: i64,
+        row: i64,
+        decode: &dyn Fn(i64, i64) -> bool,
+        spare: &mut Vec<Vec<Option<Data>>>,
+    ) -> Result<Cell, Reason> {
         let index = self.index;
         self.index += 1;
         // Each attribute advanced once, so that the bytes of every column are this cell's.
@@ -1762,17 +1820,16 @@ impl<'a> Cells<'a> {
         if row < 0 {
             return Err("a cell has a negative row.".into());
         }
-        Ok(Some(Cell {
+        Ok(Cell {
             row: row as usize,
             column,
             end,
             fields,
-        }))
+        })
     }
 
     /// Past the last cell: every attribute must have ended there too.
     fn finish(&mut self) -> Result<(), Reason> {
-        self.coordinates = None;
         for at in 0..self.columns.len() {
             let ended = match &mut self.columns[at] {
                 Column::Fixed { bytes, width } => bytes.total()? / *width == self.index,
@@ -3830,9 +3887,12 @@ fn encode_gt(sample: &[i32], phased_ploidy: bool, produce: bool, out: &mut Vec<i
         if !int_valid(value) {
             return value;
         }
+        // TileDB's null, the largest int, wraps to a no-call as it does in htslib's
+        // `bcf_gt_unphased`.
+        let allele = value.wrapping_add(1) << 1;
         match (produce, with_phase && is_phased) {
-            (true, true) => ((value + 1) << 1) | 1,
-            (true, false) => (value + 1) << 1,
+            (true, true) => allele | 1,
+            (true, false) => allele,
             (false, true) => 1,
             (false, false) => 0,
         }
@@ -4438,8 +4498,7 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
         let path = dir.join("a.tdb");
         std::fs::write(&path, &file).unwrap();
         for chunk in [7, 4096, 1 << 20] {
-            let mut reader = TileFile::open(&path).unwrap();
-            reader.chunk = chunk;
+            let mut reader = TileFile::open(&path, chunk).unwrap();
             let mut read = Vec::new();
             while let Some(tile) = reader.next_tile().unwrap() {
                 read.push(tile);
@@ -4447,8 +4506,16 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
             assert_eq!(read, tiles, "chunk {chunk}");
         }
         let whole: Vec<u8> = tiles.concat();
-        let mut bytes = Bytes::open(&path).unwrap();
-        bytes.tiles.chunk = 1000;
+        // Between two reads the file is not held open, so one moved away is missed at the next.
+        let mut reader = TileFile::open(&path, 7).unwrap();
+        assert!(reader.next_tile().unwrap().is_some());
+        let away = dir.join("b.tdb");
+        std::fs::rename(&path, &away).unwrap();
+        let missed =
+            std::iter::from_fn(|| reader.next_tile().transpose()).any(|tile| tile.is_err());
+        assert!(missed);
+        std::fs::rename(&away, &path).unwrap();
+        let mut bytes = Bytes::open(&path, 1000).unwrap();
         let mut at = 0u64;
         while at + 50 <= whole.len() as u64 {
             let got = bytes
@@ -4463,7 +4530,7 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
         assert!(bytes.range(0, 1).unwrap().is_none());
         assert_eq!(bytes.total().unwrap(), whole.len() as u64);
         // A read that jumps tiles ahead of the window, as one past skipped cells does.
-        let mut bytes = Bytes::open(&path).unwrap();
+        let mut bytes = Bytes::open(&path, 256 << 10).unwrap();
         for at in [0u64, 10, 1_500_000, 1_500_001, 3_900_000] {
             let got = bytes
                 .range(at, at + 50)
@@ -4475,15 +4542,14 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
         assert!(bytes.range(5_000_000, 5_000_001).unwrap().is_none());
         // Seeking to a tile, as a query from mid-contig does, after a read from the front.
         let base: u64 = tiles[..17].iter().map(|tile| tile.len() as u64).sum();
-        bytes.seek(starts[17], base).unwrap();
+        bytes.seek(starts[17], base);
         let got = bytes
             .range(base + 3, base + 200_000)
             .unwrap()
             .expect("in range");
         assert_eq!(got, &whole[base as usize + 3..base as usize + 200_000]);
         std::fs::write(&path, &file[..file.len() - 3]).unwrap();
-        let mut reader = TileFile::open(&path).unwrap();
-        reader.chunk = 333;
+        let mut reader = TileFile::open(&path, 333).unwrap();
         let refused = loop {
             match reader.next_tile() {
                 Ok(Some(_)) => {}
@@ -4599,6 +4665,14 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
         }
     }
 
+    /// No import writes the largest int into a genotype, but a workspace may hold it.
+    #[test]
+    fn the_null_int_in_a_genotype_is_a_no_call() {
+        let mut encoded = Vec::new();
+        encode_gt(&[0, 1, NULL_INT32], true, true, &mut encoded);
+        assert_eq!(encoded, [2, 1]);
+    }
+
     /// Every record the plain reference block check takes is one whose written line the grammar
     /// takes: a plain record, and each one- or two-field change to it, over every field the
     /// check reads.
@@ -4660,6 +4734,7 @@ chr1	100	rs100	GGCT	GT,G,<NON_REF>	.	.	AS_RAW_BaseQRankSum=|-0.500,1||;AS_RAW_MQ
             ints(&[1, 0, 0]),
             ints(&[0, 0, 1]),
             ints(&[0, 0, 0, 0, 0]),
+            ints(&[0, 0, NULL_INT32]),
             ints(&[0, 30]),
             ints(&[5, 30]),
             ints(&[0, 30, 300, 3]),

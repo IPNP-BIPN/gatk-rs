@@ -97,7 +97,9 @@ fn an_index_names_a_relative_input_by_its_absolute_uri() {
     let text_in = String::from_utf8(bytes(&text, "input", "plain")).expect("a text fixture");
     let index = build(&text_in, &Source::new("reads.vcf"), "reads.vcf").expect("the index");
     let here = std::env::current_dir().expect("a directory");
-    let uri = format!("file://{}/reads.vcf\0", here.display());
+    // A checkout in a folder whose name has a space is named with `%20`.
+    let here = here.display().to_string().replace(' ', "%20");
+    let uri = format!("file://{here}/reads.vcf\0");
     assert!(index
         .windows(uri.len())
         .any(|bytes| bytes == uri.as_bytes()));

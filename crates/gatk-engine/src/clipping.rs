@@ -215,14 +215,15 @@ impl ClippingOp {
             ClippingRepresentation::HardclipBases => {
                 hard_clip_bases(record, self.start, self.stop, header)
             }
-            ClippingRepresentation::SoftclipBases => self.soft_clip_bases(record),
+            ClippingRepresentation::SoftclipBases => self.soft_clip_bases(record.clone()),
             ClippingRepresentation::RevertSoftclippedBases => {
                 revert_softclipped_bases(record, header)
             }
         }
     }
 
-    /// [`ClippingOp::apply`] to a read the caller hands over: a hard clip cuts it in place.
+    /// [`ClippingOp::apply`] to a read the caller hands over, which a hard or a soft clip cuts in
+    /// place.
     pub fn apply_owned(
         &self,
         algorithm: ClippingRepresentation,
@@ -233,6 +234,7 @@ impl ClippingOp {
             ClippingRepresentation::HardclipBases => {
                 hard_clip_bases_owned(record, self.start, self.stop, header)
             }
+            ClippingRepresentation::SoftclipBases => self.soft_clip_bases(record),
             _ => self.apply(algorithm, &record, header),
         }
     }
@@ -265,8 +267,8 @@ impl ClippingOp {
     }
 
     /// `applySoftClipBases`.
-    fn soft_clip_bases(&self, record: &BamRecord) -> Result<BamRecord, ClipError> {
-        if read::is_unmapped(record) {
+    fn soft_clip_bases(&self, mut record: BamRecord) -> Result<BamRecord, ClipError> {
+        if read::is_unmapped(&record) {
             return Err(ClipError::refused(
                 "java.lang.IllegalArgumentException",
                 "Read Clipper cannot soft clip unmapped reads",
@@ -275,7 +277,7 @@ impl ClippingOp {
         let length = record.read_bases.len() as i32;
         // GATK issue #2022: a read cannot be entirely soft-clipped.
         if length <= 2 {
-            return Ok(record.clone());
+            return Ok(record);
         }
         let my_stop = self.stop.min(self.start + length - 2);
         if !(self.start <= 0 || my_stop == length - 1) {
@@ -287,18 +289,17 @@ impl ClippingOp {
                 ),
             ));
         }
-        let mut copy = record.clone();
-        let old_cigar = record.cigar.clone();
-        copy.cigar = clip_cigar(&old_cigar, self.start, my_stop + 1, Op::S)?;
+        let cigar = clip_cigar(&record.cigar, self.start, my_stop + 1, Op::S)?;
         // The shift uses the *uncapped* stop while the cigar used the capped one. That asymmetry
         // is the reference's, and it only shows on a read the cap actually changed.
         let shift = if self.start == 0 {
-            alignment_start_shift(&old_cigar, self.stop + 1)
+            alignment_start_shift(&record.cigar, self.stop + 1)
         } else {
             0
         };
-        copy.alignment_start = read_utils::start(record) + shift;
-        Ok(copy)
+        record.alignment_start = read_utils::start(&record) + shift;
+        record.cigar = cigar;
+        Ok(record)
     }
 }
 
@@ -644,18 +645,14 @@ fn reference_clip_op(
     Ok(Some(ClippingOp { start, stop }))
 }
 
-/// `clipByReferenceCoordinates` of a read the caller hands over, as [`ReadClipper::clip_read`]
-/// applies its one op: in place for a hard clip.
-fn clip_by_reference_coordinates_owned(
+/// [`ReadClipper::clip_read`] of a read the caller hands over, for one op: in place for a hard or a
+/// soft clip.
+fn clip_read_owned(
     read: BamRecord,
     header: Option<&SamHeader>,
-    ref_start: i32,
-    ref_stop: i32,
+    op: ClippingOp,
     algorithm: ClippingRepresentation,
 ) -> Result<BamRecord, ClipError> {
-    let Some(op) = reference_clip_op(&read, ref_start, ref_stop, algorithm)? else {
-        return Ok(read);
-    };
     let read_length = read.read_bases.len() as i32;
     let clipped = if op.start < read_length {
         ClippingOp {
@@ -670,6 +667,20 @@ fn clip_by_reference_coordinates_owned(
         return Ok(empty_read(&clipped));
     }
     Ok(clipped)
+}
+
+/// `clipByReferenceCoordinates` of a read the caller hands over.
+fn clip_by_reference_coordinates_owned(
+    read: BamRecord,
+    header: Option<&SamHeader>,
+    ref_start: i32,
+    ref_stop: i32,
+    algorithm: ClippingRepresentation,
+) -> Result<BamRecord, ClipError> {
+    match reference_clip_op(&read, ref_start, ref_stop, algorithm)? {
+        Some(op) => clip_read_owned(read, header, op, algorithm),
+        None => Ok(read),
+    }
 }
 
 /// [`hard_clip_to_region`] of a read the caller hands over.
@@ -1021,16 +1032,13 @@ pub fn changed(clipped: Cow<'_, BamRecord>) -> Option<BamRecord> {
 
 /// `ReadClipper.softClipByReferenceCoordinates`, the soft twin of the hard clip above.
 fn soft_clip_by_reference_coordinates(
-    read: &BamRecord,
+    read: BamRecord,
     header: Option<&SamHeader>,
     ref_start: i32,
     ref_stop: i32,
 ) -> Result<BamRecord, ClipError> {
-    ReadClipper::new(read, header).clip_by_reference_coordinates(
-        ref_start,
-        ref_stop,
-        ClippingRepresentation::SoftclipBases,
-    )
+    let soft = ClippingRepresentation::SoftclipBases;
+    clip_by_reference_coordinates_owned(read, header, ref_start, ref_stop, soft)
 }
 
 /// `ReadClipper.softClipBothEndsByReferenceCoordinates`.
@@ -1039,19 +1047,20 @@ fn soft_clip_by_reference_coordinates(
 /// right clip returned, and the same answer for `left == right`: an empty read, because clipping
 /// both ends at one coordinate clips everything.
 pub fn soft_clip_both_ends_by_reference_coordinates(
-    read: &BamRecord,
+    read: BamRecord,
     header: Option<&SamHeader>,
     left: i32,
     right: i32,
 ) -> Result<BamRecord, ClipError> {
     if read.read_bases.is_empty() || left == right {
-        return Ok(empty_read(read));
+        return Ok(empty_read(&read));
     }
+    // The right clip changes the cigar alone, which an empty read has not.
     let left_tail = soft_clip_by_reference_coordinates(read, header, right, -1)?;
     if left > read_utils::end(&left_tail) {
-        return Ok(empty_read(read));
+        return Ok(empty_read(&left_tail));
     }
-    soft_clip_by_reference_coordinates(&left_tail, header, -1, left)
+    soft_clip_by_reference_coordinates(left_tail, header, -1, left)
 }
 
 /// `ReadClipper.softClipToRegionIncludingClippedBases`.
@@ -1062,12 +1071,12 @@ pub fn soft_clip_both_ends_by_reference_coordinates(
 /// it on the strength of its clipped tails, which is the whole point of the "including clipped
 /// bases" in the name.
 pub fn soft_clip_to_region_including_clipped_bases(
-    read: &BamRecord,
+    read: BamRecord,
     header: Option<&SamHeader>,
     ref_start: i32,
     ref_stop: i32,
 ) -> Result<BamRecord, ClipError> {
-    let start = read_utils::unclipped_start(read);
+    let start = read_utils::unclipped_start(&read);
     let stop = start + count_ref_bases_and_clips(&read.cigar.elements) - 1;
 
     if start <= ref_stop && stop >= ref_start {
@@ -1078,10 +1087,10 @@ pub fn soft_clip_to_region_including_clipped_bases(
         } else if stop > ref_stop {
             soft_clip_by_reference_coordinates(read, header, ref_stop + 1, -1)
         } else {
-            Ok(read.clone())
+            Ok(read)
         }
     } else {
-        Ok(empty_read(read))
+        Ok(empty_read(&read))
     }
 }
 
@@ -1091,18 +1100,17 @@ pub fn soft_clip_to_region_including_clipped_bases(
 /// is where this differs from the reference-coordinate path: there, a clip covering everything
 /// goes through `clipRead` and comes back empty by arithmetic; here it is checked up front.
 pub fn soft_clip_by_read_coordinates(
-    read: &BamRecord,
+    read: BamRecord,
     header: Option<&SamHeader>,
     start: i32,
     stop: i32,
 ) -> Result<BamRecord, ClipError> {
     if read.read_bases.is_empty() {
-        return Ok(empty_read(read));
+        return Ok(empty_read(&read));
     }
     if start == 0 && stop == read.read_bases.len() as i32 - 1 {
-        return Ok(empty_read(read));
+        return Ok(empty_read(&read));
     }
-    let mut clipper = ReadClipper::new(read, header);
-    clipper.add_op(ClippingOp { start, stop });
-    clipper.clip_read(ClippingRepresentation::SoftclipBases)
+    let soft = ClippingRepresentation::SoftclipBases;
+    clip_read_owned(read, header, ClippingOp { start, stop }, soft)
 }

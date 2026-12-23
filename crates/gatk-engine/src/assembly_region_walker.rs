@@ -114,6 +114,10 @@ impl From<ReadStateError> for WalkerError {
     }
 }
 
+/// The class of [`ReadStateError::Malformed`].
+pub const MALFORMED_READ: &str =
+    "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead";
+
 impl WalkerError {
     /// The Java class the reference throws, as the dump prints it.
     pub fn class(&self) -> &'static str {
@@ -121,6 +125,7 @@ impl WalkerError {
             WalkerError::ReadState(ReadStateError::UndeclaredSample(_)) => {
                 "java.lang.IllegalStateException"
             }
+            WalkerError::ReadState(ReadStateError::Malformed(_)) => MALFORMED_READ,
             WalkerError::Region(error) => error.class(),
             WalkerError::Reads(_) => "UserException",
             _ => "java.lang.IllegalStateException",
@@ -135,6 +140,7 @@ impl WalkerError {
                 sample.clone().unwrap_or_else(|| "null".to_string())
             ),
             WalkerError::Region(error) => error.message(),
+            WalkerError::ReadState(ReadStateError::Malformed(message)) => message.clone(),
             WalkerError::ReadState(other) => format!("{other:?}"),
             WalkerError::Reads(message) => message.clone(),
             WalkerError::Unsorted => "reads out of coordinate order under a window".to_string(),

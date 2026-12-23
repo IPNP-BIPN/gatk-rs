@@ -11,7 +11,9 @@
 //! loads, and with the holes under their own letters.
 
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 
 use crate::bwa_index_image::{
     AMB_STRUCT_BYTES, ANN_STRUCT_BYTES, BNS_SEED, BNS_STRUCT_BYTES, BWT_STRUCT_BYTES, SA_INTERVAL,
@@ -151,11 +153,13 @@ impl<'a> Image<'a> {
                 out.write_all(&number.to_le_bytes())?;
             }
         }
-        let (low, high) = transform.places();
+        let (low, high) = transform.places(crate::in_order::threads());
         drop(transform.blocks);
-        out.write_all(&high)?;
+        for high in high {
+            out.write_all(&[high.into_inner()])?;
+        }
         for low in low {
-            out.write_all(&low.to_le_bytes())?;
+            out.write_all(&low.into_inner().to_le_bytes())?;
         }
         out.write_all(&(transform.whole as u64).to_le_bytes())?;
         out.flush()
@@ -249,51 +253,71 @@ impl Transform<'_> {
     #[inline]
     fn back(&self, row: usize) -> usize {
         let block = &self.blocks[row / 64];
-        let [_, c, g, t] = block.bases.map(|has| (has << (row % 64) >> 63) as usize);
-        let base = c + 2 * g + 3 * t;
+        let has = |base: usize| (block.bases[base] << (row % 64) >> 63) as usize;
+        let base = (has(1) + 2 * has(2) + 3 * has(3)) & 3;
         let ahead = (block.bases[base] & first(row % 64)).count_ones();
         (self.below[base] + block.before[base]) as usize + ahead as usize + 1
     }
 
     /// Where in the text each eighth row starts, the low 32 bits and the rest.
-    fn places(&self) -> (Vec<u32>, Vec<u8>) {
+    fn places(&self, threads: usize) -> (Vec<AtomicU32>, Vec<AtomicU8>) {
         let count = self.rows / 8 + 1;
-        let (mut low, mut high) = (vec![0u32; count], vec![0u8; count]);
-        let mut set = |row: usize, place: usize| {
-            low[row / 8] = place as u32;
-            high[row / 8] = (place >> 32) as u8;
+        let low: Vec<_> = (0..count).map(|_| AtomicU32::new(0)).collect();
+        let high: Vec<_> = (0..count).map(|_| AtomicU8::new(0)).collect();
+        let set = |row: usize, place: usize| {
+            low[row / 8].store(place as u32, Relaxed);
+            high[row / 8].store((place >> 32) as u8, Relaxed);
         };
-        let known = BWT_STRUCT_BYTES + read64(self.image.bytes, 56).unwrap_or(0) as usize * 4;
-        let mut starts = (0..self.rows).step_by(SA_INTERVAL).map(|row| match row {
-            0 => (0, self.rows - 1),
-            _ => {
-                let place = read64(self.image.bytes, known + row / SA_INTERVAL * 8);
-                (row, place.unwrap_or(0) as usize)
+        let samples = self.rows.div_ceil(SA_INTERVAL);
+        let share = samples.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for from in (0..samples).step_by(share) {
+                scope.spawn(move || self.follow(from..samples.min(from + share), &set));
             }
         });
-        // From each row that is known to the next that is, which is every row once. Nearly every step
-        // is out of the cache, so many are on their way at a time.
-        let mut walks: Vec<(usize, usize)> = Vec::with_capacity(64);
-        loop {
-            while walks.len() < walks.capacity() {
-                let Some((row, place)) = starts.next() else {
-                    break;
-                };
-                set(row, place);
-                if place != 0 {
-                    walks.push((row, place));
+        (low, high)
+    }
+
+    /// Hands `set` the eighth rows met on the way from each of these known rows, itself included, to
+    /// the next that is known; from all of them, that is every row once.
+    fn follow(&self, samples: Range<usize>, set: &impl Fn(usize, usize)) {
+        let known = BWT_STRUCT_BYTES + read64(self.image.bytes, 56).unwrap_or(0) as usize * 4;
+        let mut starts = samples
+            .map(|sample| match sample {
+                0 => (0, self.rows - 1),
+                _ => {
+                    let place = read64(self.image.bytes, known + sample * 8).unwrap_or(0);
+                    (sample * SA_INTERVAL, place as usize)
+                }
+            })
+            .inspect(|(row, place)| set(*row, *place))
+            .filter(|(_, place)| *place != 0);
+        let mut walks: Vec<_> = starts.by_ref().take(256).collect();
+        while !walks.is_empty() {
+            // Nearly every step is out of the cache, so a round's blocks are all asked for first.
+            let blocks = walks.iter().map(|(row, _)| self.blocks[row / 64].before[0]);
+            std::hint::black_box(blocks.fold(0, |all, one| all ^ one));
+            let mut at = 0;
+            while let Some(walk) = walks.get_mut(at) {
+                let (row, place) = (self.back(walk.0), walk.1 - 1);
+                *walk = (row, place);
+                at += 1;
+                if row % 8 != 0 && place != 0 {
+                    continue;
+                }
+                let known = row % SA_INTERVAL == 0;
+                if row % 8 == 0 && !known {
+                    set(row, place);
+                }
+                if known || place == 0 {
+                    if let Some(start) = starts.next() {
+                        *walk = start;
+                    } else {
+                        at -= 1;
+                        walks.swap_remove(at);
+                    }
                 }
             }
-            if walks.is_empty() {
-                return (low, high);
-            }
-            walks.retain_mut(|(row, place)| {
-                (*row, *place) = (self.back(*row), *place - 1);
-                if *row % 8 == 0 && *row % SA_INTERVAL != 0 {
-                    set(*row, *place);
-                }
-                *row % SA_INTERVAL != 0 && *place != 0
-            });
         }
     }
 }

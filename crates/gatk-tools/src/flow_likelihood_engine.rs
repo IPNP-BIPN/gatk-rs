@@ -23,7 +23,7 @@ use gatk_engine::haplotype::Haplotype;
 use gatk_engine::pair_hmm_likelihood_engine::log10_dynamic_read_qual_threshold;
 
 use crate::flow_based_read::{find_clipping, FlowArguments, FlowRead, FlowReadError};
-use crate::flow_pairhmm_align_reads_to_haplotypes::{clipped_score, FlowHaplotype};
+use crate::flow_pairhmm_align_reads_to_haplotypes::{FlowHaplotype, Scorer};
 
 /// `MAX_ERRORS_FOR_READ_CAP`.
 const MAX_ERRORS_FOR_READ_CAP: f64 = 3.0;
@@ -114,7 +114,7 @@ struct ScoredHaplotype {
     start: i32,
     end: i32,
     length: i32,
-    cigar: Option<htsjdk_bam::cigar::Cigar>,
+    cigar: htsjdk_bam::cigar::Cigar,
 }
 
 impl FlowLikelihoodEngine {
@@ -215,7 +215,7 @@ impl FlowLikelihoodEngine {
                 start: location.map(|l| l.start).unwrap_or(0),
                 end: location.map(|l| l.end).unwrap_or(0),
                 length: bases.len() as i32,
-                cigar: haplotype.cigar().cloned(),
+                cigar: haplotype.cigar().cloned().unwrap_or_default(),
             });
         }
         if self.arguments.trim_to_haplotype {
@@ -234,14 +234,17 @@ impl FlowLikelihoodEngine {
             }
         }
         let mut values = vec![vec![0.0; processed.len()]; haplotypes.len()];
-        for (h, haplotype) in scored_haplotypes.iter().enumerate() {
-            for (r, read) in processed.iter().enumerate() {
-                values[h][r] = if self.arguments.exact_matching {
-                    self.exact_matching(haplotype, read)?
+        let mut likely = 0;
+        for (r, read) in processed.iter().enumerate() {
+            let mut scorer = Scorer::new(&read.flow, self.arguments.optimized, likely);
+            for (values, haplotype) in values.iter_mut().zip(&scored_haplotypes) {
+                values[r] = if self.arguments.exact_matching {
+                    self.exact_matching(haplotype, read, &mut scorer)?
                 } else {
-                    self.haplotype_read_matching(haplotype, read)?
+                    self.haplotype_read_matching(haplotype, read, &mut scorer)?
                 };
             }
+            likely = scorer.likely;
         }
         Ok(values)
     }
@@ -261,18 +264,13 @@ impl FlowLikelihoodEngine {
         &self,
         haplotype: &ScoredHaplotype,
         read: &ScoredRead,
+        scorer: &mut Scorer,
     ) -> Result<f64, FlowEngineError> {
         self.check_read(read)?;
         if !read.flow.valid {
             return Ok(f64::NEG_INFINITY);
         }
-        Ok(clipped_score(
-            &haplotype.flow,
-            &read.flow,
-            0,
-            haplotype.flow.key.len(),
-            self.arguments.optimized,
-        ))
+        Ok(scorer.score(&haplotype.flow, 0..haplotype.flow.key.len()))
     }
 
     /// `haplotypeReadMatching`.
@@ -280,16 +278,16 @@ impl FlowLikelihoodEngine {
         &self,
         haplotype: &ScoredHaplotype,
         read: &ScoredRead,
+        scorer: &mut Scorer,
     ) -> Result<f64, FlowEngineError> {
         self.check_read(read)?;
         if !read.flow.valid {
             return Ok(f64::NEG_INFINITY);
         }
-        let cigar = haplotype.cigar.clone().unwrap_or_default();
         let index = |coordinate: i32| {
             gatk_engine::read_utils::read_index_for_reference_coordinate(
                 haplotype.start,
-                &cigar,
+                &haplotype.cigar,
                 coordinate,
             )
             .0
@@ -303,9 +301,9 @@ impl FlowLikelihoodEngine {
         if left_clip >= haplotype.length || right_clip >= haplotype.length {
             return Ok(f64::NEG_INFINITY);
         }
-        let (clip_left, left_hmer_clip) = find_clipping(left_clip, &haplotype.flow.key);
-        let reversed: Vec<i32> = haplotype.flow.key.iter().rev().copied().collect();
-        let (clip_right, right_hmer_clip) = find_clipping(right_clip, &reversed);
+        let key = haplotype.flow.key.iter().copied();
+        let (clip_left, left_hmer_clip) = find_clipping(left_clip, key.clone());
+        let (clip_right, right_hmer_clip) = find_clipping(right_clip, key.rev());
         let key_length = haplotype.flow.key.len() as i32;
         if clip_left >= key_length || clip_right >= key_length {
             return Ok(f64::NEG_INFINITY);
@@ -326,13 +324,7 @@ impl FlowLikelihoodEngine {
         } else {
             key_length
         };
-        Ok(clipped_score(
-            &haplotype.flow,
-            &read.flow,
-            clip_left as usize,
-            clip_right as usize,
-            self.arguments.optimized,
-        ))
+        Ok(scorer.score(&haplotype.flow, clip_left as usize..clip_right as usize))
     }
 }
 

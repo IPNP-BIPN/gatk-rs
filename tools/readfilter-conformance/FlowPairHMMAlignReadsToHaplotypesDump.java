@@ -169,7 +169,7 @@ public class FlowPairHMMAlignReadsToHaplotypesDump {
         final SAMFileHeader header = readHeader();
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(true)
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             writer.addAlignment(record(header, "r-like-ref", withChanges()));
             writer.addAlignment(record(header, "r-like-one", withChanges(10)));
             writer.addAlignment(record(header, "r-like-two", withChanges(10, 20)));
@@ -217,7 +217,7 @@ public class FlowPairHMMAlignReadsToHaplotypesDump {
     static String asSam(final Path bam) throws Exception {
         final StringBuilder text = new StringBuilder();
         try (final htsjdk.samtools.SamReader reader =
-                     htsjdk.samtools.SamReaderFactory.makeDefault().open(bam.toFile())) {
+                     htsjdk.samtools.SamReaderFactory.makeDefault().open(bam)) {
             for (final SAMRecord record : reader) {
                 text.append(PrintReadsDump.samLine(record));
             }

@@ -141,13 +141,14 @@ pub fn attribute_as_string(read: &BamRecord, name: &str) -> Option<String> {
     if bytes.len() != 2 {
         return None;
     }
-    match read.tags.get(Tag::new(&[bytes[0], bytes[1]]))? {
-        TagValue::Str(text) => Some(text.clone()),
-        TagValue::Char(c) => Some((*c as char).to_string()),
+    let value = read.tags.find(Tag::new(&[bytes[0], bytes[1]]))?;
+    match value.into_owned() {
+        TagValue::Str(text) => Some(text),
+        TagValue::Char(c) => Some((c as char).to_string()),
         // Every integral Java box type reaches `toString` as a decimal, and htsjdk narrows them all
         // to one variant.
         TagValue::Int(value) => Some(value.to_string()),
-        TagValue::Float(value) => Some(format_java_float(*value)),
+        TagValue::Float(value) => Some(jmath::to_string::float_to_string(value)),
         // `instanceof byte[]`: decoded as UTF-8, and `""` when empty.
         TagValue::ByteArray { values, .. } => Some(if values.is_empty() {
             String::new()
@@ -159,15 +160,6 @@ pub fn attribute_as_string(read: &BamRecord, name: &str) -> Option<String> {
         // `Object.toString`, which is `[S@1b6d3586`: an identity hash, not reproducible and not
         // meaningful. The reference produces it; this port refuses to invent one.
         _ => None,
-    }
-}
-
-/// `Float.toString`, which always prints a decimal point.
-fn format_java_float(value: f32) -> String {
-    if value == value.trunc() && value.is_finite() && value.abs() < 1e7 {
-        format!("{value:.1}")
-    } else {
-        format!("{value}")
     }
 }
 
@@ -367,15 +359,22 @@ mod tests {
 
     #[test]
     fn and_a_float_through_javas_tostring() {
-        let origin = tagged("a1", b"XN", TagValue::Float(1.5));
-        let updated =
-            update_read_tags(read("a1", 0), &origin, &["XN".to_string()]).expect("transferred");
-        assert_eq!(
-            updated.tags.get(Tag::new(b"XN")),
-            Some(&TagValue::Str("1.5".to_string()))
-        );
-        // `Float.toString` always prints a decimal point, which Rust's `{}` does not.
-        assert_eq!(format_java_float(2.0), "2.0");
+        // `Float.toString` always prints a decimal point, and an exponent where Rust's `{}` has
+        // none.
+        for (value, text) in [
+            (1.5, "1.5"),
+            (2.0, "2.0"),
+            (0.0009, "9.0E-4"),
+            (1e7, "1.0E7"),
+        ] {
+            let origin = tagged("a1", b"XN", TagValue::Float(value));
+            let updated =
+                update_read_tags(read("a1", 0), &origin, &["XN".to_string()]).expect("transferred");
+            assert_eq!(
+                updated.tags.get(Tag::new(b"XN")),
+                Some(&TagValue::Str(text.to_string()))
+            );
+        }
     }
 
     #[test]

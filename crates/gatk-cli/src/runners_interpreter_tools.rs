@@ -39,7 +39,7 @@
 //! gcnvkernel GATK's own scripts (`src/python/`, verbatim), as the reference does, and the
 //! segmenter's native port (`gatk_tools::gcnv_segments`) stays a library for now.
 use super::extract_variant_annotations_runner::{
-    labelled_walker_start, looked_through, looked_up, metadata, open_resources, reduced,
+    labelled_walker_start, looked_up, metadata, open_resources, reduced, site,
     validate_output_files, write_annotations, Columns, LabelledStart, Resource,
 };
 use super::*;
@@ -964,11 +964,7 @@ pub fn postprocess_germline_cnv_calls(parser: &Parser) -> Outcome {
     // `loadMasterSequenceDictionary`, `initializeReference`, `initializeReads`.
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
-    let inputs = arguments(parser, "input");
-    let reads: Vec<Vec<SequenceRecord>> = inputs
-        .iter()
-        .map(|path| reads_dictionary(parser, path, inputs.len()))
-        .collect::<Result<_, _>>()?;
+    let reads = unread_reads_dictionary(parser)?;
 
     // `initializeIntervals`, where this tool's own override answers before any other source.
     if !arguments(parser, "intervals").is_empty()
@@ -981,33 +977,13 @@ pub fn postprocess_germline_cnv_calls(parser: &Parser) -> Outcome {
         interval_arguments(parser, &best)?;
     }
 
-    // `validateSequenceDictionaries`.
+    validate_dictionaries(
+        parser,
+        [master.as_ref(), reference.as_ref(), reads.as_ref()],
+        &[],
+        None,
+    )?;
     if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            for one in &reads {
-                validate_against_master(master, "reads", one)?;
-            }
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-        if let Some(reference) = &reference {
-            for one in &reads {
-                gatk_tools::sequence_dictionary::validate(
-                    "reference",
-                    &reference.sequences,
-                    "reads",
-                    one,
-                    false,
-                    false,
-                )
-                .map_err(|refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                })?;
-            }
-        }
         // The feature dictionaries are compared with the best available one, asked for even
         // where this tool has no features, which is what reads the shards on every run.
         if master.is_none() {
@@ -1630,7 +1606,7 @@ fn extract_rows(
     resources: &mut [Resource],
     rows: &mut Columns,
 ) -> Result<(), Thrown> {
-    let record = reduced(variant);
+    let record = reduced(variant, &start.names);
     for found in metadata(variant, &record, resources, &start.arguments, true)? {
         rows.push(extract::row(
             &record,
@@ -1653,15 +1629,14 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         Columns::new(&start.sorted_labels, start.allele_specific, omit)
     };
     let first_pass = || {
-        let input = StreamedVariants::open(parser, tool)?;
+        let input = StreamedVariants::open(parser, tool, Calls::Skipped)?;
         drop(variant_output_filter(parser, input.walker.intervals.as_deref()).ok()?);
-        let mut opened = open_resources(parser, true).ok()?;
+        let mut opened = open_resources(parser, tool).ok()?;
         let header = &input.file.header;
         let start = labelled_walker_start(parser, &prefix, &header.lines, &opened).ok()?;
-        let mut resources = looked_up(&mut opened, header, &start.arguments).ok()?;
+        let mut resources = looked_up(&mut opened, &start.arguments);
         let mut extracted = columns(&start);
         input.each(|record| extract_rows(&record, &start, &mut resources, &mut extracted).ok())?;
-        looked_through(resources).ok()?;
         Some((input.file.header, start, extracted))
     };
     if let Some((header, start, extracted)) = first_pass() {
@@ -1671,7 +1646,8 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
             &start,
             || Ok(extracted),
             |header, rescorer| {
-                let streamed = StreamedVariants::open(parser, tool).and_then(|input| {
+                let input = StreamedVariants::open(parser, tool, Calls::Copied);
+                let streamed = input.and_then(|input| {
                     let mut rescorer = rescorer.clone();
                     let (output, header) = (&start.vcf_path, header.clone());
                     let of = |record| rescorer.of(record).ok().map(Some);
@@ -1687,14 +1663,14 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         );
     }
     let whole = WholeVariants::read(parser, tool)?;
-    let mut opened = open_resources(parser, false)?;
+    let mut opened = open_resources(parser, tool)?;
     let start = labelled_walker_start(parser, &prefix, &whole.file.header.lines, &opened)?;
     score_annotations(
         parser,
         &whole.file.header,
         &start,
         || {
-            let mut resources = looked_up(&mut opened, &whole.file.header, &start.arguments)?;
+            let mut resources = looked_up(&mut opened, &start.arguments);
             let mut extracted = columns(&start);
             for record in whole.traversed()? {
                 extract_rows(record, &start, &mut resources, &mut extracted)?;
@@ -1755,7 +1731,7 @@ impl Rescorer<'_> {
         use htsjdk_vcf::variant::Value;
         // What is extracted does not depend on the resources, and what they said is in the labels.
         let arguments = &self.start.arguments;
-        let found = metadata(&out, &reduced(&out), &mut [], arguments, true)?;
+        let found = metadata(&out, &site(&out), &mut [], arguments, true)?;
         if found.is_empty() {
             return Ok(out);
         }

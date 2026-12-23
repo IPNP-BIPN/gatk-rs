@@ -178,8 +178,9 @@ impl PanelError {
             ),
             // `%f`, which is six decimals.
             PanelError::Older(version) => format!(
-                "The version of the specified panel of normals ({version:.6}) is older than the \
-                 current version ({CURRENT_PON_VERSION:.6})."
+                "The version of the specified panel of normals ({}) is older than the current \
+                 version ({CURRENT_PON_VERSION:.6}).",
+                gatk_engine::java_format::format_decimals(*version, 6)
             ),
             PanelError::Missing(path) => path.to_string(),
         }

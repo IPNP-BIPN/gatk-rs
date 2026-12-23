@@ -22,10 +22,7 @@ const DIVERGED_INFERENCE_EXIT_CODE: i32 = 239;
 
 /// `String.format("%e", value)`.
 fn percent_e(value: f64) -> String {
-    if !value.is_finite() {
-        return gatk_engine::pair_hmm_likelihood_engine::java_scientific(value);
-    }
-    gatk_engine::java_format::format_scientific_upper(value, 6).replace('E', "e")
+    gatk_engine::java_format::format_scientific(value, 6)
 }
 
 fn double(parser: &Parser, name: &str, default: f64) -> f64 {
@@ -534,7 +531,8 @@ fn annotated_subset(
 ) -> Result<String, Thrown> {
     tables::can_read_file(path)?;
     let spans = tables::read_interval_spans(path)?.1;
-    let text = std::fs::read_to_string(path).map_err(|error| Thrown::user(error.to_string()))?;
+    let text =
+        gatk_tools::text_input::read_text(path).map_err(|error| Thrown::user(error.to_string()))?;
     let mut lines = text.lines().filter(|line| !line.starts_with('@'));
     let columns: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
     // `CopyNumberAnnotations.ANNOTATIONS`, in that order, each read as a double.

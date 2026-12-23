@@ -65,8 +65,8 @@ public class FeatureCacheDump {
         Files.write(bed, BED.getBytes());
         // Random access is a precondition of queryAndPrefetch: without an index the source throws
         // rather than falling back to a scan, and tells the user to run IndexFeatureFile.
-        final Index index = IndexFactory.createLinearIndex(bed.toFile(), new BEDCodec());
-        index.write(dir.resolve("features.bed.idx").toFile());
+        final Index index = IndexFactory.createLinearIndex(bed, new BEDCodec());
+        index.write(dir.resolve("features.bed.idx"));
 
         System.out.println("# FeatureCacheDump: what the lookahead cache returns");
 

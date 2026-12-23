@@ -23,6 +23,7 @@
 //! a hopscotch set sized for both lists, holding the first list then the second, and iterated.
 
 use crate::hopscotch::{Hopscotch, HopscotchEntry, HopscotchFailed};
+use crate::in_order::{each_in_order, threads, Spares};
 use crate::sv_kmer::{kmer_of, DustFilteredKmerizer, SvKmerLong};
 
 /// What stops the tool once a k-mer exists.
@@ -220,16 +221,15 @@ fn count_kmers(
         &chunks[start..(slice + 1) * chunks.len() / partitions]
     };
 
-    let mut shuffled = Vec::with_capacity(partitions);
-    let mut counts = new_table();
-    for slice in 0..partitions {
+    let tables = Spares::default();
+    let count_slice = |slice: usize, counts: &mut Hopscotch<KmerAndCount>| {
         counts.clear();
         for (chunk_at, chunk) in slice_of(slice).iter().enumerate() {
             let mut kmers = DustFilteredKmerizer::new(chunk, k, max_dust);
             while let Some((kmer, start)) = kmers.next_at() {
                 let kmer = canonical(kmer, k)?;
                 bump(
-                    &mut counts,
+                    counts,
                     KmerAndCount {
                         kmer,
                         hash: kmer.hash_code(),
@@ -239,24 +239,39 @@ fn count_kmers(
                 )?;
             }
         }
-        shuffled.push(SliceCounts::of(&counts, partitions));
-    }
+        Ok(SliceCounts::of(counts, partitions))
+    };
+    let mut shuffled = Vec::with_capacity(partitions);
+    each_in_order(
+        threads(),
+        0..partitions,
+        |slice| tables.with(new_table, |counts| count_slice(slice, counts)),
+        |counted: Result<_, KmerFailure>| {
+            shuffled.push(counted?);
+            Ok::<_, KmerFailure>(())
+        },
+    )?;
 
-    let mut kept = Vec::new();
-    for partition in 0..partitions {
+    let reduce = |partition: usize, counts: &mut Hopscotch<KmerAndCount>| {
         counts.clear();
         for (slice, arrived) in shuffled.iter().enumerate() {
             for entry in arrived.of_partition(partition, slice_of(slice), k) {
-                bump(&mut counts, entry)?;
+                bump(counts, entry)?;
             }
         }
-        kept.extend(
-            counts
-                .iter()
-                .filter(|entry| entry.count > max_frequency)
-                .map(|entry| entry.kmer),
-        );
-    }
+        let kept = counts.iter().filter(|entry| entry.count > max_frequency);
+        Ok(kept.map(|entry| entry.kmer).collect::<Vec<_>>())
+    };
+    let mut kept = Vec::new();
+    each_in_order(
+        threads(),
+        0..partitions,
+        |partition| tables.with(new_table, |counts| reduce(partition, counts)),
+        |reduced: Result<_, KmerFailure>| {
+            kept.extend(reduced?);
+            Ok::<_, KmerFailure>(())
+        },
+    )?;
     Ok(kept)
 }
 

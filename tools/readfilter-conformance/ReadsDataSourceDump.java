@@ -227,7 +227,7 @@ public class ReadsDataSourceDump {
         records.add(unplaced(header, "x003"));
 
         final SAMFileWriterFactory factory = new SAMFileWriterFactory().setCreateIndex(true);
-        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam)) {
+        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam.toPath())) {
             for (final SAMRecord record : records) {
                 writer.addAlignment(record);
             }

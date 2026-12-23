@@ -17,7 +17,7 @@ use md5::{Digest, Md5};
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE};
-use gatk_tools::output_file::Scratch;
+use gatk_tools::output_file::{variant_format, Scratch, VariantFormat};
 
 use super::spark_runners::evidence_task_failure as task_failure;
 
@@ -147,7 +147,13 @@ impl VcfStream {
 
     pub(crate) fn open_as(opening: &Opening, output: &str, header_text: &str) -> VcfStream {
         let (level, spark) = (opening.level, opening.spark);
-        let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+        let format = variant_format(output);
+        let block_compressed = if spark {
+            // The caller has refused any other name.
+            !output.ends_with(".vcf")
+        } else {
+            format == Some(VariantFormat::BlockCompressed)
+        };
         let (dictionary, failed) = match &opening.dictionary {
             Ok(dictionary) => (dictionary.clone(), None),
             Err(message) => (None, Some(std::io::Error::other(message.clone()))),
@@ -179,7 +185,7 @@ impl VcfStream {
             failed,
         };
         match Scratch::create(Path::new(output)) {
-            Ok((scratch, _)) if !spark && crate::bcf::is_bcf(output) => {
+            Ok((scratch, _)) if !spark && format == Some(VariantFormat::Bcf) => {
                 stream.index = Index::None;
                 let body = Body::Bcf {
                     text: String::new(),
@@ -312,25 +318,31 @@ impl VcfStream {
                 format!("{digest:032x}").as_bytes(),
             )?;
         }
-        let companion = index_feature_file::default_output(&output);
         if !self.spark && !matches!(self.index, Index::None) {
             index_can_follow(&output)?;
         }
         let end = end.unwrap_or(0);
-        let index = match self.index {
+        let (index, companion) = match self.index {
             Index::None => return Ok(()),
-            Index::Tribble(index) => index.finish(
-                &self.dictionary,
-                &super::java_absolute_path(&output),
-                written as i64,
-                super::modified_millis(&output),
-            ),
-            Index::Tabix(index) => index.finish(end, self.level).map_err(refused)?,
+            Index::Tribble(index) => {
+                let index = index.finish(
+                    &self.dictionary,
+                    &super::java_absolute_path(&output),
+                    written as i64,
+                    super::modified_millis(&output),
+                );
+                (index, format!("{output}.idx"))
+            }
+            Index::Tabix(index) => {
+                let index = index.finish(end, self.level).map_err(refused)?;
+                (index, format!("{output}.tbi"))
+            }
             Index::Disq(index, first) => {
                 // Without a record they start where they end.
                 let first = first.unwrap_or(end as u64);
-                (index.finish(first, end - first as i64, self.level))
-                    .map_err(|cause| task_failure(&cause))?
+                let index = (index.finish(first, end - first as i64, self.level))
+                    .map_err(|cause| task_failure(&cause))?;
+                (index, format!("{output}.tbi"))
             }
         };
         std::fs::write(&companion, index).map_err(|error| {
@@ -347,10 +359,7 @@ pub(super) fn index_can_follow(output: &str) -> Result<(), Thrown> {
     if !std::fs::metadata(output).is_ok_and(|meta| !meta.is_file()) {
         return Ok(());
     }
-    if [".vcf", ".vcf.gz", ".vcf.bgz"]
-        .iter()
-        .any(|end| output.ends_with(end))
-    {
+    if variant_format(output) != Some(VariantFormat::Stream) {
         return Err(Thrown::non_user(
             "htsjdk.samtools.util.RuntimeIOException",
             format!(

@@ -13,7 +13,10 @@ use gatk_annotation::catalogue;
 use gatk_engine::allele_frequency_calculator::Priors;
 use gatk_engine::assembly_region_iterator::AssemblyRegionArgs;
 use gatk_engine::assembly_region_trimmer::TrimmerArguments;
-use gatk_engine::pair_hmm_likelihood_engine::{LikelihoodEngineArguments, PcrErrorModel};
+use gatk_engine::assembly_region_walker::{WalkerError, WalkerReads, MALFORMED_READ};
+use gatk_engine::pair_hmm_likelihood_engine::{
+    LikelihoodEngineArguments, PairHmmImplementation, PcrErrorModel,
+};
 use gatk_engine::read_threading_assembler::AssemblerSettings;
 use gatk_tools::genotyping_engine::{Configuration, SubsetMethod};
 use gatk_tools::gvcf_blocks::{BlockCombiner, Folded, RecordLines};
@@ -476,6 +479,18 @@ fn contamination_downsampling(
     }))
 }
 
+/// A read that a task cannot pile up. HaplotypeCallerSpark throws the task's own `UserException`
+/// again where the job that failed is not the one that writes the calls.
+fn malformed_in_a_task(rethrown: bool, message: &str) -> Thrown {
+    if rethrown {
+        return Thrown::user(message);
+    }
+    super::spark_runners::evidence_task_failure(&format!("{MALFORMED_READ}: {message}"))
+}
+
+/// What `SparkSharder` says of a read longer than a shard.
+const TOO_LONG: &str = "Max size of locatable exceeded.";
+
 /// The engine a Spark task built, refusing there what the walker refuses on the driver.
 fn spark_task_failure(spark: bool, message: &str) -> bool {
     spark && message == "Unable to perform flow based operations without the flow order"
@@ -737,6 +752,13 @@ const SPARK_HONOURED: &[&str] = &[
     "read-shard-padding",
     "output-shard-tmp-dir",
     "sharded-output",
+    // The splitting index is a BAM's: ReadsPipelineSpark's `--output-bam` goes through
+    // `write_spark_reads`, which writes the `.sbi` as PrintReadsSpark does, and
+    // HaplotypeCallerSpark writes no BAM. `--use-nio` moves only the input's split points, and the
+    // reads are collected and sorted whole before anything is called or written.
+    "create-output-bam-splitting-index",
+    "splitting-index-granularity",
+    "use-nio",
 ];
 
 /// What `ReadsPipelineSpark` reads before the caller: the duplicate marking and BQSR arguments.
@@ -777,12 +799,6 @@ const PIPELINE_HONOURED: &[&str] = &[
     "single-end-reads-end-position-significant",
     "static-quantized-quals",
     "use-original-qualities",
-    // `--output-bam` goes through `write_spark_reads`, which writes the `.sbi` as PrintReadsSpark
-    // does; `--use-nio` moves only the input's split points, and the reads are collected and
-    // sorted whole before anything is written.
-    "create-output-bam-splitting-index",
-    "splitting-index-granularity",
-    "use-nio",
 ];
 
 fn refuse_unported(parser: &Parser, tool: &str) -> Result<(), Thrown> {
@@ -852,27 +868,11 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let pipeline = tool == "ReadsPipelineSpark";
     let spark = pipeline || tool == "HaplotypeCallerSpark";
     refuse_unported(parser, tool)?;
-    // The likelihood engines this port carries; the PairHMM kernels are below.
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
         None | Some("PairHMM") | Some("FlowBased") | Some("FlowBasedHMM") => {}
         Some(other) => {
             return Err(limitation(&format!(
                 "the {other} likelihood engine is not ported for HaplotypeCaller."
-            )))
-        }
-    }
-    // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // LOGLESS_CACHING is the Java-order kernel; FASTEST_AVAILABLE (the default) puts fgkl's ahead of
-    // it, for the same calls (`pairhmm_fgkl`).
-    match scalar(parser, "pair-hmm-implementation").as_deref() {
-        None
-        | Some("LOGLESS_CACHING")
-        | Some("FASTEST_AVAILABLE")
-        | Some("AVX_LOGLESS_CACHING")
-        | Some("AVX_LOGLESS_CACHING_OMP") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PairHMM is not ported; only LOGLESS_CACHING and AVX_LOGLESS_CACHING(_OMP) are."
             )))
         }
     }
@@ -1119,8 +1119,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         Ok(Some(read))
     };
     // Each shard is queried, and a read the transformers refuse refuses when the traversal reaches
-    // it, its class kept here.
-    let refused = std::cell::RefCell::new(None);
+    // it, as does a line of a side file: its class is kept here.
+    let refused = super::Refused::default();
     // Disq needs an index for anything but SAM text: with no `-L` the intervals are the contigs.
     if spark && !pipeline && !source.has_index() && !source.scans() {
         return Err(super::spark_runners::no_spark_index(
@@ -1198,20 +1198,16 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             ));
         }
     }
-    let (overlap_names, resources, population) = super::variant_resources(parser)?;
-    // The Spark caller passes a `FeatureContext` over no features, so the lines stay and nothing
-    // on them is found.
+    // The Spark caller passes a `FeatureContext` over no features: the inputs are opened, their
+    // lines are in the header, and nothing is asked of them.
+    let asked = if pipeline { &[][..] } else { &traversal };
+    let (overlap_names, resources, population) =
+        super::variant_resources(parser, tool, asked, &refused)?;
     let resources = if pipeline {
         gatk_tools::hc_genotyping::VariantResources::default()
     } else {
         resources
     };
-    let population = population.map(|mut priors| {
-        if pipeline {
-            priors.records.clear();
-        }
-        priors
-    });
     let mut arguments = HaplotypeCallerArguments {
         intervals_apart: spark && !strict,
         trimmer: TrimmerArguments {
@@ -1229,8 +1225,24 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         assembler: assembler_arguments(parser, flag(parser, "adaptive-pruning")),
         pileup_detection: super::pileup_detection_arguments(parser),
         track_pileups: !spark || (pipeline && !flag(parser, "strict")),
-        // The pipeline hands its regions no features, so the file is read and then has nothing to say.
-        given_alleles: super::given_alleles(parser)?.filter(|_| !pipeline),
+        given_alleles: match argument(parser, "alleles") {
+            // The pipeline hands its regions no features: the file is opened and then asked nothing.
+            Some(path) if pipeline => {
+                super::SideVariants::open(parser, tool, &path)?;
+                None
+            }
+            asks => super::given_alleles(parser, tool, asked).map_err(|thrown| {
+                // A Spark tool's first query is a task's.
+                match asks.filter(|path| spark && !super::has_feature_index(path)) {
+                    Some(_) => super::spark_runners::evidence_task_failure(&format!(
+                        "{}: {}",
+                        thrown.exception,
+                        thrown.message.unwrap_or_default()
+                    )),
+                    None => thrown,
+                }
+            })?,
+        },
         assembly_region_out: argument(parser, "assembly-region-out").map(std::path::PathBuf::from),
         keep_rg: scalar(parser, "keep-rg"),
         just_determine_active_regions: flag(parser, "just-determine-active-regions"),
@@ -1368,8 +1380,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 dragstr_params.clone()
             },
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
-            native_pair_hmm: native_pair_hmm(parser),
-            fgkl_pair_hmm: fgkl_pair_hmm(parser),
+            pair_hmm: pair_hmm_implementation(parser),
         },
         genotyping: HcGenotypingArguments {
             contamination: contamination.clone(),
@@ -1522,6 +1533,29 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         )),
     };
     let sizes = (shard_size, shard_padding);
+    // What the strict mode's first job, the activity's, ends with where a read of a shard before
+    // the refusal it met cannot be piled up.
+    let misread = |shuffle: bool| -> Option<Thrown> {
+        use super::spark_runners::reads_per_shard;
+        use gatk_engine::locus_iterator::{Contexts, LocusIteratorOptions};
+        use gatk_engine::read_states::{DownsamplingInfo, ReadStateError, ReadStateManager};
+        let samples: Vec<_> = (hc::samples_from_header(&header).into_iter().map(Some)).collect();
+        for shard in reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, load().ok()?) {
+            let (shard, reads) = shard.ok()?;
+            let states = ReadStateManager::new(samples.clone(), DownsamplingInfo::NONE).ok()?;
+            let options = LocusIteratorOptions::default();
+            // The activity takes loci in up to the shard's last one, or the first after it.
+            let error = Contexts::new(&reads, samples.clone(), &header, options, states, &|_| true)
+                .find(|locus| !matches!(locus, Ok(locus) if locus.position < shard.end))
+                .and_then(Result::err);
+            if let Some(error) = error {
+                let malformed = matches!(error, ReadStateError::Malformed(_));
+                let message = WalkerError::from(error).message();
+                return malformed.then(|| malformed_in_a_task(!pipeline, &message));
+            }
+        }
+        None
+    };
     let mut unindexed = Vec::new();
     if spark {
         use super::spark_runners as spark;
@@ -1540,7 +1574,15 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 let sharded =
                     spark::reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads);
                 for shard in sharded {
-                    let (shard, reads) = shard?;
+                    let (shard, reads) = shard.map_err(|refusal| {
+                        misread(false).unwrap_or_else(|| match refusal.message {
+                            // A `UserException` too, which this tool throws again.
+                            Some(message) if !pipeline && message.starts_with(TOO_LONG) => {
+                                Thrown::user(message)
+                            }
+                            _ => refusal,
+                        })
+                    })?;
                     if reads.is_empty() && !spark::in_order(&places) {
                         arguments.shards_without_reads.push(shard);
                     }
@@ -1722,6 +1764,24 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         if !strict && !shuffle {
             refuse_unknown_contigs()?;
         }
+        if strict && shuffle {
+            // The regions are given their reads as shards are without `--shuffle`, which stops at
+            // what a shuffle passes over: a read with no contig, and one longer than a shard.
+            // shortcut: the shards stand for the regions, whose number only counts for a read past
+            // the last of them.
+            let sizes = (shard_size, arguments.region.assembly_region_padding);
+            let regions = super::spark_runners::reads_per_shard(
+                &contigs,
+                &traversal,
+                sizes,
+                false,
+                &header,
+                load()?,
+            );
+            for region in regions {
+                region.map_err(|refusal| misread(true).unwrap_or(refusal))?;
+            }
+        }
     }
     if flag(parser, "sites-only-vcf-output") {
         final_header.samples.clear();
@@ -1751,11 +1811,9 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
     };
     let mut streamed = StreamedVcf::new(parser, &output, &final_header, combiner, &lines, spark);
-    use gatk_engine::assembly_region_walker::WalkerReads;
     let called = if spark && !strict {
         use super::spark_runners as spark;
-        type Read = Result<htsjdk_bam::record::BamRecord, Thrown>;
-        let read = |_: &()| -> Box<dyn Iterator<Item = Read> + '_> {
+        let read = |_: &()| -> gatk_tools::in_order::Stream<'_, htsjdk_bam::record::BamRecord> {
             match load() {
                 Ok(reads) => Box::new(reads),
                 Err(refusal) => Box::new(std::iter::once(Err(refusal))),
@@ -1886,6 +1944,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 || (spark
                     && emit_mode == "GVCF"
                     && !error.at_startup
+                    && error.class != MALFORMED_READ
                     && streamed.stream.is_none()) =>
         {
             eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
@@ -1899,13 +1958,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             if error.closing && !spark {
                 streamed.discard();
             }
-            // A `UserException` is reported as a user error, by its message alone.
-            Some(if let Some(thrown) = refused.take() {
-                thrown
-            } else if error.class.contains("UserException") {
-                Thrown::user(error.message)
+            Some(if spark && error.class == MALFORMED_READ {
+                malformed_in_a_task(strict && !pipeline, &error.message)
             } else {
-                Thrown::non_user(java_class_name(&error.class), error.message)
+                super::walk_failure(refused.take(), &error.class, error.message)
             })
         }
     };
@@ -2291,12 +2347,18 @@ pub(crate) fn dragstr_params(
     let Some(path) = argument(parser, "dragstr-params-path") else {
         return Ok(None);
     };
-    // `CouldNotReadInputFile(message, e)` around the `NoSuchFileException`, whose message is the
-    // path as given.
-    let text = std::fs::read_to_string(&path).map_err(|_| {
-        Thrown::user(format!(
-            "Couldn't read file. Error was: {path} with exception: {path}"
-        ))
+    // `Files.newBufferedReader`: strict UTF-8, inflated under no name. `CouldNotReadInputFile`
+    // carries the exception's message: the path of a `NoSuchFileException`, the length of a
+    // `MalformedInputException`.
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        let reason = match error.kind() {
+            std::io::ErrorKind::InvalidData => "Input length = 1",
+            _ => path.as_str(),
+        };
+        Thrown::of_class(
+            "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
+            format!("Couldn't read file. Error was: {path} with exception: {reason}"),
+        )
     })?;
     Ok(Some(
         gatk_engine::dragstr::parse(&text, &path)
@@ -2304,22 +2366,49 @@ pub(crate) fn dragstr_params(
     ))
 }
 
-/// fgkl's kernel: `FASTEST_AVAILABLE`, the default.
-fn fgkl_pair_hmm(parser: &Parser) -> bool {
-    matches!(
-        scalar(parser, "pair-hmm-implementation").as_deref(),
-        None | Some("FASTEST_AVAILABLE")
-    )
+/// `--pair-hmm-implementation`'s kernel. `FASTEST_AVAILABLE` gives the calls of the Java one, as in
+/// the reference container, where GKL does not load.
+pub(crate) fn pair_hmm_implementation(parser: &Parser) -> PairHmmImplementation {
+    match scalar(parser, "pair-hmm-implementation").as_deref() {
+        Some("AVX_LOGLESS_CACHING" | "AVX_LOGLESS_CACHING_OMP") => {
+            PairHmmImplementation::Native(gatk_engine::pairhmm_gkl::Native {
+                variant: gatk_engine::pairhmm_gkl::variant(),
+                use_double: flag(parser, "native-pair-hmm-use-double-precision"),
+            })
+        }
+        Some(slow @ ("ORIGINAL" | "EXACT")) => PairHmmImplementation::Log10 {
+            exact: slow == "EXACT",
+        },
+        Some("LOGLESS_CACHING") => PairHmmImplementation::Logless,
+        _ => PairHmmImplementation::Fastest,
+    }
 }
 
-/// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-pub(crate) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
-    matches!(
-        scalar(parser, "pair-hmm-implementation").as_deref(),
-        Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
-    )
-    .then(|| gatk_engine::pairhmm_gkl::Native {
-        variant: gatk_engine::pairhmm_gkl::variant(),
-        use_double: flag(parser, "native-pair-hmm-use-double-precision"),
-    })
+#[cfg(test)]
+mod dragstr_params_tests {
+    /// The class GATK 4.7.0.0 throws, in a run of its own; `replay_refusals` holds the exit code
+    /// and the message.
+    #[test]
+    fn a_gzipped_file_is_a_file_that_could_not_be_read() {
+        let name = format!("dragstr-class-{}.txt.gz", std::process::id());
+        let path = std::env::temp_dir().join(name).display().to_string();
+        std::fs::write(&path, b"\x1f\x8b\x08\0\0\0\0\0").unwrap();
+        let command = [
+            "-I",
+            "i",
+            "-O",
+            "o",
+            "-R",
+            "r",
+            "--dragstr-params-path",
+            &path,
+        ];
+        let parser = crate::parse_for("HaplotypeCaller", &command.map(String::from)).unwrap();
+        let thrown = super::dragstr_params(&parser).unwrap_err();
+        assert_eq!(
+            thrown.exception,
+            "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
 }
