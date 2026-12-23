@@ -372,27 +372,36 @@ impl PairHmmLikelihoodEngine {
             } else if !hmm_reads.is_empty() {
                 // Every haplotype against the reads at once. The Java-order kernel resumes each
                 // from the columns of the earlier haplotype it shares the longest prefix with: the
-                // same bits as one pair at a time. fgkl spares it the pairs whose answer the
-                // normalisation and the filter below replace; what prints an answer needs them all.
+                // same bits as one pair at a time. A band spares it the cells that count for
+                // nothing, and fgkl the pairs whose answer the normalisation and the filter below
+                // replace, which a band only bounds: what prints an answer needs them all.
                 let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
                 let cap = self.arguments.log10_global_read_mismapping_rate;
                 let barred = (!self.arguments.symmetrically_normalize_alleles_to_reference)
                     .then(|| haplotypes.iter().position(Haplotype::is_reference))
                     .flatten();
+                let least = |read: &HmmRead<'_>| self.min_true_likelihood(read.quals);
                 if !(self.arguments.fgkl_pair_hmm
                     && self.arguments.results_file.is_none()
                     // The tools hand a disabled cap as `-Double.MAX_VALUE`: no answer to spare.
                     && cap > -f64::MAX
-                    && views.len() >= crate::pairhmm_fgkl::FEWEST_HAPLOTYPES
                     && !crate::genotyper_debug::is_enabled()
-                    && crate::pairhmm_fgkl::reads_likelihoods_to_normalize(
+                    && (crate::pair_hmm_band::reads_likelihoods_to_normalize(
                         &views,
                         &hmm_reads,
                         cap,
                         barred,
-                        |read| self.min_true_likelihood(read.quals),
+                        least,
                         &mut sample_values,
-                    ))
+                    ) || views.len() >= crate::pairhmm_fgkl::FEWEST_HAPLOTYPES
+                        && crate::pairhmm_fgkl::reads_likelihoods_to_normalize(
+                            &views,
+                            &hmm_reads,
+                            cap,
+                            barred,
+                            least,
+                            &mut sample_values,
+                        )))
                 {
                     let together =
                         part(hmm_reads.len(), cells(&hmm_reads, &views), JAVA_ORDER_PART)

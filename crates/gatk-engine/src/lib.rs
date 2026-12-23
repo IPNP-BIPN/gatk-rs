@@ -96,6 +96,7 @@ pub mod natural_log_utils;
 pub mod normal_artifact_filter;
 pub mod overhang_fixing_manager;
 pub mod pair_hmm;
+pub mod pair_hmm_band;
 pub mod pair_hmm_likelihood_engine;
 pub mod pairhmm_fgkl;
 pub mod pairhmm_gkl;

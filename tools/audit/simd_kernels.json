@@ -5,6 +5,21 @@
       "what": "LoglessPairHMM, one read per lane against one haplotype: each lane does the single pair's multiplies and adds in its order, unfused, no operation across lanes; AVX2 (4 lanes) and AVX-512F (8 lanes) dispatched at run time, the portable 4-lane body otherwise",
       "test": "crates/gatk-engine/tests/pair_hmm_port.rs"
     },
+    "crates/gatk-engine/src/pair_hmm_band/bounds.rs": {
+      "class": "lane-wise",
+      "what": "the passes over the bytes of bytes.rs, compiled with AVX2 enabled behind a run-time check on x86-64; no floating-point operation in lanes",
+      "test": "crates/gatk-engine/src/pair_hmm_band/mod.rs"
+    },
+    "crates/gatk-engine/src/pair_hmm_band/bytes.rs": {
+      "class": "lane-wise",
+      "what": "sixteen costs of the pair-HMM's bounds at a time, in whole numbers (saturating bytes): NEON on arm64, SSSE3 behind an AVX2 check on x86-64; no floating-point operation",
+      "test": "crates/gatk-engine/src/pair_hmm_band/mod.rs"
+    },
+    "crates/gatk-engine/src/pair_hmm_band/mod.rs": {
+      "class": "lane-wise",
+      "what": "LoglessPairHMM on a band of diagonals, a lower and an upper bound for each of two windows: each lane does the single pair's multiplies and adds in its order, unfused, no operation across lanes; AVX2 dispatched at run time on x86-64, the portable 4-lane body otherwise",
+      "test": "crates/gatk-engine/src/pair_hmm_band/mod.rs"
+    },
     "crates/gatk-engine/src/pairhmm_gkl/mod.rs": {
       "class": "lane-wise",
       "what": "GKL's native AVX PairHMM (VectorLoglessPairHMM), 16 reads per pass (a 4-lane tail) against one haplotype, sorted by length: each lane does the single pair's operations in GKL's order, unfused for the avx2 variant and fused exactly where GKL's AVX-512 kernel fuses, no operation across lanes; avx512f and avx2+fma target_feature wrappers on x86-64, the portable body otherwise",

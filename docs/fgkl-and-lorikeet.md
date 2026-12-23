@@ -44,6 +44,11 @@ Checked with a build that computed every matrix both ways, and used fgkl from tw
 `HaplotypeCaller` and `Mutect2` over HG002 chr20, and `HaplotypeCaller` over 20 Mb of NA12878, 195,263
 matrices of 102.7 million pairs. None differs. fgkl's largest error was 3.8·10⁻⁶.
 
+From 3 to 31 haplotypes the Java order itself answers, on a band of diagonals
+(`gatk_engine::pair_hmm_band`), where the CPU computes four pairs at a time. Fewer cells are computed,
+and a bound of all the others shows that the logarithm is the whole matrix's. fgkl keeps the matrices
+of more haplotypes, and those from 16 up on AVX-512.
+
 Under `--disable-symmetric-hmm-normalizing`, which DRAGEN mode sets, the reference haplotype does not
 count for the best answer of the first rule, and does for the second.
 
