@@ -91,7 +91,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::variant::VariantContext;
 
-use crate::heterozygosity::{heterozygosity_counts, HeterozygosityCounts};
+use crate::heterozygosity::{heterozygosity_counts, HeterozygosityCounts, LikelihoodsTooShort};
 use crate::rank_sum::format_decimals;
 use crate::site_statistics::fix_too_high_qd;
 use gatk_engine::java_random::JavaRandom;
@@ -133,6 +133,63 @@ pub enum AsSiteStatisticError {
     /// `NumberFormatException`, from `Integer.parseInt` or `Double.parseDouble`; `raw` is the text
     /// that failed.
     Malformed { raw: String },
+    /// `myData.getAlleles().get(i)` or `standardDepth.get(i)`, whose list is an array's when the
+    /// depths are the genotypes'.
+    IndexOutOfBounds {
+        index: usize,
+        length: usize,
+        array: bool,
+    },
+}
+
+impl AsSiteStatisticError {
+    pub fn class(&self) -> &'static str {
+        match self {
+            AsSiteStatisticError::QualCountMismatch { .. }
+            | AsSiteStatisticError::QualApproxCountMismatch { .. } => {
+                "java.lang.IllegalStateException"
+            }
+            AsSiteStatisticError::Malformed { .. } => "java.lang.NumberFormatException",
+            AsSiteStatisticError::IndexOutOfBounds { array: true, .. } => {
+                "java.lang.ArrayIndexOutOfBoundsException"
+            }
+            AsSiteStatisticError::IndexOutOfBounds { .. } => "java.lang.IndexOutOfBoundsException",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            AsSiteStatisticError::QualCountMismatch { .. } => {
+                "Number of AS_QUAL values doesn't match the number of alternate alleles."
+                    .to_string()
+            }
+            AsSiteStatisticError::QualApproxCountMismatch { .. } => {
+                "Number of AS_QUALapprox values doesn't match the number of alleles in the variant \
+                 context."
+                    .to_string()
+            }
+            AsSiteStatisticError::Malformed { raw } => format!("For input string: \"{raw}\""),
+            AsSiteStatisticError::IndexOutOfBounds { index, length, .. } => {
+                format!("Index {index} out of bounds for length {length}")
+            }
+        }
+    }
+}
+
+/// `Integer.parseInt`.
+fn parse_int(text: &str) -> Result<i32, AsSiteStatisticError> {
+    let raw = || text.to_string();
+    text.parse()
+        .map_err(|_| AsSiteStatisticError::Malformed { raw: raw() })
+}
+
+/// `String.split(regex)` without a limit, which drops the empty slots at the end.
+fn slots(raw: &str) -> Vec<&str> {
+    let mut tokens: Vec<&str> = raw.split(RAW_DELIM).collect();
+    while tokens.last().is_some_and(|token| token.is_empty()) {
+        tokens.pop();
+    }
+    tokens
 }
 
 /// `AS_QualByDepth.parseQualList`: the per-alternate qualities, from either key.
@@ -154,10 +211,6 @@ pub enum AsSiteStatisticError {
 /// is htsjdk 5.0.0's `CommonInfo.getAttributeAsList` for a list, and a plain `String` falls through
 /// to `return Collections.singletonList(o);`. The golden's `asqd triallelic` row, `AS_QUAL` set to
 /// the string `70,140`, is `E:java.lang.IllegalStateException`.
-///
-/// Two places the port reads more leniently than the Java: an `AS_QUAL` value is trimmed before
-/// parsing, where `Integer.parseInt(obj.toString())` does not trim; and the `AS_QUALapprox`
-/// cleaning below removes far more than the Java's regex does (see the note there).
 pub fn parse_qual_list(
     num_alleles: usize,
     as_qual: Option<&[String]>,
@@ -173,34 +226,14 @@ pub fn parse_qual_list(
         }
         // Collecting an iterator of `Result`s into one `Result<Vec<_>, _>` stops at the first
         // error and returns it, which is the Java loop's first `NumberFormatException`.
-        return values
-            .iter()
-            .map(|value| {
-                value
-                    .trim()
-                    .parse::<i32>()
-                    .map_err(|_| AsSiteStatisticError::Malformed {
-                        raw: value.to_string(),
-                    })
-            })
-            .collect();
+        return values.iter().map(|value| parse_int(value)).collect();
     }
 
     if let Some(text) = as_raw_qual_approx {
         // `vc.getAttributeAsString(GATKVCFConstants.AS_RAW_QUAL_APPROX_KEY, "")`, then
-        // `.replaceAll("\\[\\]\\s","")`.
-        //
-        // **The port differs here.** The Java string `"\\[\\]\\s"` is the regex `\[\]\s`: an
-        // escaped `[`, an escaped `]`, then one whitespace character, a three-character sequence
-        // and not a character class. It removes only the text `[]` followed by a space. The
-        // filter below removes every bracket and every whitespace character, anywhere. So
-        // `0| 30|40` parses to `[30, 40]` here and is a `NumberFormatException` in the Java
-        // (`Integer.parseInt(" 30")`), and `[0|30|40]` parses here and throws there on `40]`. No
-        // golden row has a bracket or a space.
-        let cleaned: String = text
-            .chars()
-            .filter(|c| *c != '[' && *c != ']' && !c.is_whitespace())
-            .collect();
+        // `.replaceAll("\\[\\]\\s","")`: not a character class but the text `[]` followed by a
+        // space, so a bracket or a space elsewhere stays, for `Integer.parseInt` to refuse.
+        let cleaned = text.replace("[] ", "");
         // `split(regex, -1)`, which keeps trailing empty tokens, as Rust's `split` always does.
         let values: Vec<&str> = cleaned.split(RAW_DELIM).collect();
         if values.len() != num_alleles {
@@ -212,17 +245,11 @@ pub fn parse_qual_list(
         let mut out = Vec::new();
         // `for (int i = 1; i < vc.getNAlleles(); i++)`: `.skip(1)` drops the reference's slot.
         for value in values.iter().skip(1) {
-            if value.is_empty() {
-                out.push(0);
+            out.push(if value.is_empty() {
+                0
             } else {
-                out.push(
-                    value
-                        .parse::<i32>()
-                        .map_err(|_| AsSiteStatisticError::Malformed {
-                            raw: value.to_string(),
-                        })?,
-                );
-            }
+                parse_int(value)?
+            });
         }
         return Ok(out);
     }
@@ -304,17 +331,7 @@ pub fn as_qual_by_depth(
         return Ok(None);
     }
     let depths: Vec<i32> = match as_variant_depth {
-        Some(text) => {
-            let mut out = Vec::new();
-            for piece in text.split(RAW_DELIM) {
-                out.push(piece.trim().parse::<i32>().map_err(|_| {
-                    AsSiteStatisticError::Malformed {
-                        raw: piece.to_string(),
-                    }
-                })?);
-            }
-            out
-        }
+        Some(text) => (slots(text).into_iter().map(parse_int)).collect::<Result<_, _>>()?,
         None => match allele_depths(vc) {
             // "all no-calls and homRefs".
             None => return Ok(None),
@@ -323,14 +340,22 @@ pub fn as_qual_by_depth(
     };
     let quals = parse_qual_list(vc.alleles.len(), as_qual, as_raw_qual_approx)?;
 
-    // `(double)standardDepth.get(0)`: `as f64` widens an `int` exactly.
-    let reference_depth = depths[0] as f64;
+    let depth = |index: usize| {
+        (depths.get(index).map(|depth| f64::from(*depth))).ok_or(
+            AsSiteStatisticError::IndexOutOfBounds {
+                index,
+                length: depths.len(),
+                array: as_variant_depth.is_none(),
+            },
+        )
+    };
+    let reference_depth = depth(0)?;
     let mut out = Vec::with_capacity(quals.len());
     for (index, qual) in quals.iter().enumerate() {
         // The reference's depth is added to every alternate's denominator; see the module note.
         // `alleleQualList.get(i) / (...)` is an `Integer` over a `double`, so the numerator is
         // widened too; a zero denominator gives infinity or `NaN`, not an exception.
-        let denominator = depths[index + 1] as f64 + reference_depth;
+        let denominator = depth(index + 1)? + reference_depth;
         out.push(fix_too_high_qd(*qual as f64 / denominator, random));
     }
     Ok(Some(out))
@@ -421,9 +446,7 @@ pub fn as_rms_raw_string(alleles: &[Allele], per_allele: &[(Allele, Option<f64>)
 ///
 /// Every allele starts present with a null value, the `AlleleSpecificAnnotationData` constructor's
 /// `attributeMap.put(a, null)`. More tokens than alleles is an index exception from
-/// `myData.getAlleles().get(i)` in the Java; the port stops at the last allele.
-/// `Double.parseDouble` trims surrounding whitespace and Rust's `parse` does not, so a padded value
-/// is refused here.
+/// `myData.getAlleles().get(i)`.
 pub fn as_rms_parse_raw(
     alleles: &[Allele],
     raw: &str,
@@ -432,26 +455,22 @@ pub fn as_rms_parse_raw(
         .iter()
         .map(|allele| (allele.clone(), None))
         .collect();
-    // `String.split(regex)` without a limit, so trailing empty slots are dropped and the alleles
-    // they would have filled keep their null.
-    let mut tokens: Vec<&str> = raw.split(RAW_DELIM).collect();
-    while tokens.last().is_some_and(|token| token.is_empty()) {
-        tokens.pop();
-    }
-    for (index, token) in tokens.iter().enumerate() {
-        if index >= out.len() {
-            break;
+    // The alleles of the empty slots at the end keep their null.
+    for (index, token) in slots(raw).into_iter().enumerate() {
+        if index >= alleles.len() {
+            return Err(AsSiteStatisticError::IndexOutOfBounds {
+                index,
+                length: alleles.len(),
+                array: false,
+            });
         }
         if token.is_empty() {
             continue;
         }
-        out[index].1 = Some(
-            token
-                .parse::<f64>()
-                .map_err(|_| AsSiteStatisticError::Malformed {
-                    raw: token.to_string(),
-                })?,
-        );
+        let value = htsjdk_vcf::genotype_likelihoods::parse_java_double(token);
+        out[index].1 = Some(value.ok_or_else(|| AsSiteStatisticError::Malformed {
+            raw: token.to_string(),
+        })?);
     }
     Ok(out)
 }
@@ -501,12 +520,11 @@ pub fn ad_counts(vc: &VariantContext) -> Option<Vec<(Allele, i32)>> {
 /// if (perAlleleValues.containsKey(current)) {
 /// ```
 ///
-/// **The port differs here**: the Java writes the delimiter **before** the lookup, so an absent
-/// alternate after the first written value still leaves an empty slot (`30.00,,20.00` for an
-/// absent middle alternate, a trailing `30.00,` for an absent last one); only absent alternates
-/// before any value vanish, as in the golden's `asmq ref-only` row (`AS_MQ=`). The port skips the
-/// delimiter too. The direct path reaches this whenever a later alternate of a multiallelic site
-/// has no informative read; no golden row has that shape.
+/// The delimiter is written **before** the lookup, so an absent alternate after the first written
+/// value still leaves an empty slot (`30.00,,20.00` for an absent middle alternate, a trailing
+/// `30.00,` for an absent last one); only absent alternates before any value vanish, as in the
+/// golden's `asmq ref-only` row (`AS_MQ=`). The direct path reaches this whenever a later
+/// alternate of a multiallelic site has no informative read.
 pub fn as_rms_finalized_string(
     vc: &VariantContext,
     per_allele: &[(Allele, Option<f64>)],
@@ -514,14 +532,13 @@ pub fn as_rms_finalized_string(
     let counts = ad_counts(vc)?;
     let mut out = String::new();
     for allele in vc.alternate_alleles() {
-        let Some((_, value)) = per_allele.iter().find(|(a, _)| a == allele) else {
-            // "ERROR: VC allele is not found in annotation alleles -- maybe there was trimming?"
-            // The Java has already written its delimiter by now; see the item note.
-            continue;
-        };
         if !out.is_empty() {
             out.push(LIST_DELIMITER);
         }
+        let Some((_, value)) = per_allele.iter().find(|(a, _)| a == allele) else {
+            // "ERROR: VC allele is not found in annotation alleles -- maybe there was trimming?"
+            continue;
+        };
         match value {
             None => out.push_str(MISSING_VALUE),
             // `Math.sqrt((double) perAlleleValues.get(current) / variantADs.get(current))`. Every
@@ -589,17 +606,19 @@ pub fn called_chromosome_count(vc: &VariantContext) -> usize {
 /// `heterozygosityUtils.getSampleCount() < MIN_SAMPLES` is on the heterozygosity calculator's
 /// sample count; the golden's `nine-samples` row writes nothing and `ten-het` writes `-1.0000`.
 /// The one calculator serves every alternate, as in the Java's loop.
-pub fn as_inbreeding_coefficient(vc: &VariantContext) -> Option<String> {
-    let counts = heterozygosity_counts(vc);
+pub fn as_inbreeding_coefficient(
+    vc: &VariantContext,
+) -> Result<Option<String>, LikelihoodsTooShort> {
+    let counts = heterozygosity_counts(vc)?;
     if counts.sample_count < MIN_SAMPLES {
-        return None;
+        return Ok(None);
     }
     let values: Vec<f64> = vc
         .alternate_alleles()
         .iter()
         .map(|alt| as_inbreeding_coefficient_for(vc, alt, &counts))
         .collect();
-    Some(encode_value_list(&values, 4))
+    Ok(Some(encode_value_list(&values, 4)))
 }
 
 #[cfg(test)]

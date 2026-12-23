@@ -23,11 +23,13 @@
 //! instead, and lets any item on the contig join, since its bound is the contig's length.
 
 use gatk_engine::java_hash::{JavaHashCode, JavaHashMap};
+use gatk_engine::variant_getters::genotype_int;
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::AttributeError;
 use htsjdk_vcf::variant::Genotype;
 
 use crate::sv_cluster::{CallRecord, Linkage};
-use crate::sv_collapser::{genotype_int, is_carrier, Member};
+use crate::sv_collapser::{is_carrier, Member};
 use crate::sv_stratify::SvType;
 
 /// A refusal raised inside an engine or a linkage, as the Java class and message.
@@ -49,6 +51,15 @@ impl EngineError {
         EngineError {
             class: "java.lang.IllegalArgumentException",
             message,
+        }
+    }
+}
+
+impl From<AttributeError> for EngineError {
+    fn from(error: AttributeError) -> EngineError {
+        EngineError {
+            class: error.class(),
+            message: error.message(),
         }
     }
 }
@@ -405,8 +416,10 @@ pub fn carrier_samples(
 ) -> Result<Vec<String>, EngineError> {
     let mut out = Vec::new();
     for genotype in genotypes {
-        let carrier = is_carrier(sv_type, alt, genotype)
-            .map_err(|error| EngineError::illegal_argument(error.message()))?;
+        let carrier = is_carrier(sv_type, alt, genotype).map_err(|error| EngineError {
+            class: error.class(),
+            message: error.message(),
+        })?;
         if carrier && !out.contains(&genotype.sample_name) {
             out.push(genotype.sample_name.clone());
         }
@@ -422,7 +435,7 @@ fn has_extended(genotype: &Genotype, key: &str) -> bool {
 fn copy_state(genotype: Option<&Genotype>, matched: Option<&Genotype>) -> Result<i32, EngineError> {
     match genotype {
         None => match matched {
-            Some(matched) => Ok(genotype_int(matched, "ECN", -1)),
+            Some(matched) => Ok(genotype_int(matched, "ECN", -1)?),
             None => Err(EngineError::illegal_argument(
                 "Both genotypes are null".to_string(),
             )),
@@ -430,8 +443,8 @@ fn copy_state(genotype: Option<&Genotype>, matched: Option<&Genotype>) -> Result
         Some(genotype) => Ok(genotype_int(
             genotype,
             "CN",
-            genotype_int(genotype, "RD_CN", -1),
-        )),
+            genotype_int(genotype, "RD_CN", -1)?,
+        )?),
     }
 }
 
@@ -645,8 +658,8 @@ impl EngineLinkage for CnvLinkage {
             let genotype_b = b.genotypes.iter().find(|g| g.sample_name == *sample);
             if let (Some(genotype_a), Some(genotype_b)) = (genotype_a, genotype_b) {
                 if has_extended(genotype_a, "CN") && has_extended(genotype_b, "CN") {
-                    let delta_a = genotype_a.ploidy() as i32 - genotype_int(genotype_a, "CN", 0);
-                    let delta_b = genotype_b.ploidy() as i32 - genotype_int(genotype_b, "CN", 0);
+                    let delta_a = genotype_a.ploidy() as i32 - genotype_int(genotype_a, "CN", 0)?;
+                    let delta_b = genotype_b.ploidy() as i32 - genotype_int(genotype_b, "CN", 0)?;
                     if delta_a != delta_b {
                         return Ok(false);
                     }

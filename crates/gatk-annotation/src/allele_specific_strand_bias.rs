@@ -140,6 +140,33 @@ pub enum AsStrandBiasError {
     ReferenceAlleleCount { found: usize },
 }
 
+impl AsStrandBiasError {
+    pub fn class(&self) -> &'static str {
+        match self {
+            AsStrandBiasError::AlleleCountMismatch { .. } => "java.lang.IllegalStateException",
+            AsStrandBiasError::MalformedCount { .. } => "java.lang.NumberFormatException",
+            AsStrandBiasError::ReferenceAlleleCount { .. } => "java.lang.IllegalArgumentException",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            AsStrandBiasError::AlleleCountMismatch { .. } => {
+                "Number of alleles and number of allele-specific entries do not match.  \
+                 Allele-specific annotations should have an entry for each allele including the \
+                 reference."
+                    .to_string()
+            }
+            AsStrandBiasError::MalformedCount { raw } => {
+                format!("For input string: \"{}\"", raw.trim())
+            }
+            AsStrandBiasError::ReferenceAlleleCount { found } => {
+                crate::allele_specific_rank_sum::reference_allele_count(*found)
+            }
+        }
+    }
+}
+
 /// `AS_FisherStrand` and `AS_StrandOddsRatio`, the two subclasses of `AS_StrandBiasTest`.
 ///
 /// The two members, which differ in their key and in whether they filter the reference out. One
@@ -614,31 +641,24 @@ pub fn calculate_reduced_data(
 ///
 /// (The `warn` call is one line in `AS_StrandBiasTest.java`, wrapped here.)
 ///
-/// **The port differs here**: the Java writes the delimiter **before** the lookup, so a missing
-/// alternate after the first written value still leaves an empty slot (`1.721,,0.000` for a
-/// missing middle alternate, a trailing `1.721,` for a missing last one); only missing alternates
-/// before any value vanish. The port skips the delimiter too, giving `1.721,0.000` and `1.721`.
-/// No golden row has a missing alternate.
+/// The delimiter is written **before** the lookup, so a missing alternate after the first written
+/// value still leaves an empty slot (`1.721,,0.000` for a missing middle alternate, a trailing
+/// `1.721,` for a missing last one); only missing alternates before any value vanish.
 pub fn make_reduced_annotation_string(
     alternates: &[Allele],
     per_allele: &[(Allele, Option<f64>)],
 ) -> String {
     let mut out = String::new();
     for allele in alternates {
+        if !out.is_empty() {
+            out.push(REDUCED_DELIM);
+        }
         match per_allele.iter().find(|(a, _)| a == allele) {
             // "ERROR: VC allele not found in annotation alleles -- maybe there was trimming?",
-            // logged and then no value appended. The Java has already appended the delimiter by
-            // this point (see the item note); the port has not.
-            None => continue,
-            Some((_, value)) => {
-                if !out.is_empty() {
-                    out.push(REDUCED_DELIM);
-                }
-                match value {
-                    None => out.push_str(MISSING_VALUE),
-                    Some(value) => out.push_str(&format_decimals(*value, 3)),
-                }
-            }
+            // logged and then no value appended.
+            None => {}
+            Some((_, None)) => out.push_str(MISSING_VALUE),
+            Some((_, Some(value))) => out.push_str(&format_decimals(*value, 3)),
         }
     }
     out

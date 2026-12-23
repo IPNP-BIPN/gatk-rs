@@ -31,6 +31,7 @@ use gatk_engine::feature_reader::{self, place_after, MALFORMED_FEATURE_FILE};
 use gatk_engine::interval::MergingRule;
 use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
 use gatk_engine::reads::ReadsDataSource;
+use gatk_engine::variant_getters::{attribute, string_as_double};
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
 use gatk_tools::output_file::{self, variant_format, Scratch, VariantFormat};
@@ -5551,11 +5552,15 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
                 }
                 _ => concordance::EvalType::Other,
             };
-            totals.add(
-                eval_type,
-                info_as_double(&eval, &eval_key),
-                info_as_double(&truth, &truth_key),
-            );
+            // `Double.valueOf((String) vc.getAttribute(key))` of the two, once both have the key.
+            let values = match (attribute(&eval, &eval_key), attribute(&truth, &truth_key)) {
+                (Some(eval), Some(truth)) => Some((
+                    string_as_double(eval).map_err(attribute_refused)?,
+                    string_as_double(truth).map_err(attribute_refused)?,
+                )),
+                _ => None,
+            };
+            totals.add(eval_type, values.map(|v| v.0), values.map(|v| v.1));
             Ok(())
         },
     )?;
@@ -5565,15 +5570,9 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
     Ok(Some("SUCCESS".to_string()))
 }
 
-/// `vc.getAttributeAsDouble(key, 0)`, which is absent rather than zero here: a record with no such
-/// key is counted and contributes nothing.
-fn info_as_double(record: &htsjdk_vcf::variant::VariantContext, key: &str) -> Option<f64> {
-    record
-        .attributes
-        .iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, value)| value.format())
-        .and_then(|text| text.parse().ok())
+/// What a typed accessor of a record's attributes throws, which no tool catches.
+fn attribute_refused(error: htsjdk_vcf::attributes::AttributeError) -> Thrown {
+    Thrown::non_user(error.class(), error.message())
 }
 
 /// `CallCopyRatioSegments.doWork`: segments in, called segments out, and a second file beside them.
@@ -7424,7 +7423,7 @@ fn split_refusal(error: gatk_engine::variant_context_utils::SplitError) -> Throw
             "java.lang.IndexOutOfBoundsException"
         }
         gatk_engine::variant_context_utils::SplitError::Alignment(error) => error.class(),
-        _ => "org.broadinstitute.hellbender.exceptions.GATKException",
+        gatk_engine::variant_context_utils::SplitError::GenotypeIndex(error) => error.java_class(),
     };
     Thrown::non_user(exception, error.message())
 }
@@ -10390,26 +10389,8 @@ fn validation_record(
     genotypes: bool,
     full: bool,
 ) -> gatk_tools::validate_variants::Record {
-    let integers = |key: &str| -> Vec<i32> {
-        vc.attributes
-            .iter()
-            .find(|(name, _)| name == key)
-            .and_then(|(_, value)| value.format())
-            .map(|text| {
-                text.split(',')
-                    .filter_map(|piece| piece.trim().parse().ok())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let values = |key: &str| {
-        let mut attributes = vc.attributes.iter();
-        let found = attributes.find(|(name, _)| name == key);
-        found.map_or(0, |(_, value)| match value {
-            htsjdk_vcf::variant::Value::List(items) => items.len(),
-            _ => 1,
-        })
-    };
+    use gatk_engine::variant_getters::attribute;
+    use htsjdk_vcf::attributes::{as_string, as_string_list};
     let mut attributes: Vec<(String, String)> = Vec::new();
     let mut variant_type = String::new();
     if full {
@@ -10430,7 +10411,10 @@ fn validation_record(
                 vc.alleles.iter().position(|candidate| candidate == allele)
             }
         };
-        genotype.alleles.iter().map(index).collect()
+        gatk_tools::validate_variants::Call {
+            alleles: genotype.alleles.iter().map(index).collect(),
+            filtered: genotype.is_filtered(),
+        }
     };
     let genotypes = if genotypes {
         vc.genotypes.try_get()
@@ -10456,10 +10440,9 @@ fn validation_record(
             vc.id.split(';').map(str::to_string).collect()
         },
         filters: vc.filters.clone().unwrap_or_default(),
-        allele_counts: integers("AC"),
-        allele_number: integers("AN").first().copied(),
-        allele_count_values: values("AC"),
-        allele_frequency_values: values("AF"),
+        allele_counts: as_string_list(attribute(vc, "AC"), ""),
+        allele_number: attribute(vc, "AN").map(|value| as_string(Some(value), "")),
+        allele_frequency_values: as_string_list(attribute(vc, "AF"), "").len(),
         genotypes: match genotypes {
             Ok(genotypes) => Ok(genotypes.iter().map(calls).collect()),
             Err(refusal) => Err(refusal.message),
@@ -10575,6 +10558,9 @@ where
     // `throwOrWarn`: with `--warn-on-errors` the message is logged and the traversal carries on, so
     // every refusal below goes through this and a warning run ends at zero.
     let refuse = |error: validate::ValidationError| -> Option<Thrown> {
+        if let validate::ValidationError::NotAnInteger { .. } = error {
+            return Some(Thrown::non_user(error.java_class(), error.message()));
+        }
         if arguments.warn_on_errors {
             return None;
         }
@@ -11641,12 +11627,14 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
 fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_engine::accumulate_data::AccumulationAllele;
     use gatk_engine::allele_filter::GenotypeData;
-    use gatk_engine::filtering_engine::{EngineArguments, Record};
+    use gatk_engine::filtering_engine::{EngineArguments, EngineError, Record};
     use gatk_engine::mutect_filter_list::FilterArguments;
     use gatk_engine::somatic_clustering_model::AlternateAllele;
     use gatk_engine::threshold_calculator::Strategy;
+    use gatk_engine::variant_getters::attribute_value_to_double_array;
     use gatk_tools::filter_mutect_calls as fmc;
     use gatk_tools::mutect_gathers as gathers;
+    use htsjdk_vcf::attributes::{as_int, as_int_list, as_string, as_string_list};
     use htsjdk_vcf::header::HeaderLine;
     use htsjdk_vcf::variant::Value;
 
@@ -11859,41 +11847,36 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
     drop(text);
     // The calls, for the engine and then for the output: read twice, or held whole.
     let calls = || walk(stream, &input, &file, intervals.as_deref(), Calls::Read);
-    let text_of = |value: &Value| value.format().unwrap_or_default();
-    let values_of = |value: &Value| -> Vec<String> {
-        match value {
-            Value::List(items) => items.iter().map(text_of).collect(),
-            other => text_of(other).split(',').map(str::to_string).collect(),
-        }
-    };
-    let info = |record: &htsjdk_vcf::variant::VariantContext, key: &str| -> Option<Vec<String>> {
-        record
-            .attributes
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| values_of(value))
-    };
-    let doubles = |record: &htsjdk_vcf::variant::VariantContext, key: &str| -> Option<Vec<f64>> {
-        info(record, key).map(|values| {
-            values
-                .iter()
-                .map(|value| value.trim().parse::<f64>().unwrap_or(0.0))
-                .collect()
-        })
-    };
-    let ints = |record: &htsjdk_vcf::variant::VariantContext, key: &str| -> Option<Vec<i32>> {
-        info(record, key).map(|values| {
-            values
-                .iter()
-                .map(|value| value.trim().parse::<i32>().unwrap_or(0))
-                .collect()
-        })
-    };
-
     let mut records: Vec<Record> = Vec::new();
     for variant in calls()? {
         let variant = &*variant?;
         variant.genotypes.decode();
+        // What reading an annotation throws, for the filter that reads it first.
+        let refusals = std::cell::RefCell::new(Vec::new());
+        let refused = |filter: &'static str, class: &'static str, message: String| {
+            (refusals.borrow_mut()).push((filter, EngineError::Filter { class, message }));
+        };
+        let info = |key: &str| attribute(variant, key);
+        let doubles = |filter, value: Option<&Value>, key: &str, missing: f64| {
+            attribute_value_to_double_array(value, key, missing).unwrap_or_else(|error| {
+                refused(filter, error.class(), error.message());
+                Some(Vec::new())
+            })
+        };
+        let ints = |filter, key: &str, default: i32| {
+            let value = info(key)?;
+            Some(as_int_list(Some(value), default).unwrap_or_else(|error| {
+                refused(filter, error.class(), error.message());
+                Vec::new()
+            }))
+        };
+        let int = |filter, key: &str| {
+            let value = info(key)?;
+            Some(as_int(Some(value), 0).unwrap_or_else(|error| {
+                refused(filter, error.class(), error.message());
+                0
+            }))
+        };
         let reference = variant.reference();
         let reference_length = reference.len() as i32;
         let alternates: Vec<AccumulationAllele> = variant
@@ -11944,26 +11927,21 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
         let mut allele_fractions = Vec::new();
         let mut phasing = Vec::new();
         for genotype in variant.genotypes.iter() {
+            let tumor = !normal_samples.contains(&genotype.sample_name);
             genotypes.push(GenotypeData {
-                tumor: !normal_samples.contains(&genotype.sample_name),
+                tumor,
                 allele_depths: genotype.ad.clone().unwrap_or_default(),
                 values: Vec::new(),
             });
+            // No filter reads the normal's.
+            let fractions = genotype.get("AF").filter(|_| tumor);
             allele_fractions.push(
-                genotype
-                    .get("AF")
-                    .map(|value| {
-                        values_of(value)
-                            .iter()
-                            .map(|text| text.trim().parse::<f64>().unwrap_or(0.0))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                doubles("MinAlleleFractionFilter", fractions, "AF", f64::NAN).unwrap_or_default(),
             );
             let field = |key: &str| {
                 genotype
                     .get(key)
-                    .map(text_of)
+                    .map(|value| value.format().unwrap_or_default())
                     .filter(|text| !text.is_empty() && text != ".")
             };
             phasing.push((field("PGT"), field("PID")));
@@ -12009,6 +11987,7 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
                 })
                 .collect()
         };
+        let tumor_log_10_odds = doubles("TumorEvidenceFilter", info("TLOD"), "TLOD", -1.0);
         let snp_or_mnp = !kinds.is_empty()
             && (kinds.iter().all(|kind| *kind == "SNP") || kinds.iter().all(|kind| *kind == "MNP"));
         let read_orientation_posteriors = if snp_or_mnp && !priors_by_sample.is_empty() {
@@ -12021,26 +12000,17 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
                 .iter()
                 .map(|bases| bases.as_bytes())
                 .collect();
-            let tumor_log_10_odds = doubles(variant, "TLOD");
             let contig_length = fasta
                 .as_ref()
                 .and_then(|fasta| fasta.sequence_length(&variant.contig))
                 .map_or(0, |length| length as i32);
             let mut posteriors = Vec::new();
-            for genotype in variant.genotypes.iter() {
-                let Some(priors) = priors_by_sample.get(&Some(genotype.sample_name.clone())) else {
+            for (genotype, data) in variant.genotypes.iter().zip(&genotypes) {
+                let priors = priors_by_sample.get(&Some(genotype.sample_name.clone()));
+                let Some(priors) = priors.filter(|_| data.tumor) else {
                     posteriors.push(0.0);
                     continue;
                 };
-                let format_ints = |key: &str| -> Option<Vec<i32>> {
-                    genotype.get(key).map(|value| {
-                        values_of(value)
-                            .iter()
-                            .map(|text| text.trim().parse::<i32>().unwrap_or(0))
-                            .collect()
-                    })
-                };
-                let (f1r2, f2r1) = (format_ints("F1R2"), format_ints("F2R1"));
                 // `getKmerAround(position, 1)`, null where the window cannot reach both sides;
                 // the reference reader uppercases and turns IUPAC codes into N.
                 let kmer_around = |center: i32| -> Option<String> {
@@ -12065,27 +12035,27 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
                     priors,
                     &fmc::OrientationGenotype {
                         hom_ref: genotype.is_hom_ref(),
-                        f1r2: f1r2.as_deref(),
-                        f2r1: f2r1.as_deref(),
+                        f1r2: genotype.get("F1R2"),
+                        f2r1: genotype.get("F2R1"),
                     },
                     tumor_log_10_odds.as_deref(),
                     &alternate_bases,
                     variant.start as i32,
                     kmer_around,
                 );
-                match posterior {
-                    Ok(posterior) => posteriors.push(posterior),
-                    Err(error) => {
-                        write_records(Vec::new())?;
-                        return Err(Thrown::non_user(error.class, error.message));
-                    }
-                }
+                posteriors.push(posterior.unwrap_or_else(|error| {
+                    refused("ReadOrientationFilter", error.class, error.message);
+                    0.0
+                }));
             }
             Some(posteriors)
         } else {
             None
         };
-        let single_int = |key: &str| ints(variant, key).and_then(|values| values.first().copied());
+        // Two filters read theirs only beside what else they require.
+        let (events, germline) = ("ClusteredEventsFilter", "GermlineFilter");
+        let counts_events = info("ECNT").is_some() && info("ECNTH").is_some();
+        let reads_normal = info("TLOD").is_some() && info("POPAF").is_some();
         records.push(Record {
             start: variant.start as i32,
             reference_length,
@@ -12093,28 +12063,39 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
             genotypes,
             allele_fractions,
             phasing,
-            tumor_log_10_odds: doubles(variant, "TLOD"),
-            normal_artifact_log_10_odds: doubles(variant, "NALOD"),
-            normal_log_10_odds: doubles(variant, "NLOD"),
-            population_af: doubles(variant, "POPAF"),
-            median_base_quality: ints(variant, "MBQ"),
-            median_mapping_quality: ints(variant, "MMQ"),
-            median_fragment_length: ints(variant, "MFRL"),
-            median_read_position: ints(variant, "MPOS"),
-            unique_alt_read_count: ints(variant, "AS_UNIQ_ALT_READ_COUNT"),
-            strand_bias_table: info(variant, "AS_SB_TABLE").map(|values| values.join(",")),
-            n_count: single_int("NCount"),
-            event_count_in_region: single_int("ECNT"),
+            tumor_log_10_odds,
+            normal_artifact_log_10_odds: doubles(
+                "NormalArtifactFilter",
+                info("NALOD"),
+                "NALOD",
+                -1.0,
+            ),
+            normal_log_10_odds: doubles(
+                germline,
+                info("NLOD").filter(|_| reads_normal),
+                "NLOD",
+                -1.0,
+            ),
+            population_af: doubles("ContaminationFilter", info("POPAF"), "POPAF", f64::INFINITY),
+            median_base_quality: ints("BaseQualityFilter", "MBQ", 0),
+            median_mapping_quality: ints("MappingQualityFilter", "MMQ", 0),
+            median_fragment_length: ints("FragmentLengthFilter", "MFRL", 0),
+            median_read_position: ints("ReadPositionFilter", "MPOS", 0),
+            unique_alt_read_count: ints("DuplicatedAltReadFilter", "AS_UNIQ_ALT_READ_COUNT", 1),
+            strand_bias_table: info("AS_SB_TABLE").map(|table| as_string(Some(table), "")),
+            n_count: int("NRatioFilter", "NCount"),
             // One count per alternate, of which the filter compares the largest.
-            event_count_in_haplotype: ints(variant, "ECNTH")
+            event_count_in_haplotype: (counts_events.then(|| ints(events, "ECNTH", 0)).flatten())
                 .and_then(|counts| counts.into_iter().max()),
-            repeats_per_allele: info(variant, "RPA"),
-            repeat_unit: info(variant, "RU").map(|values| values.join(",")),
-            in_panel_of_normals: variant.attributes.iter().any(|(key, _)| key == "PON"),
+            event_count_in_region: counts_events.then(|| int(events, "ECNT")).flatten(),
+            repeats_per_allele: info("RPA").map(|values| as_string_list(Some(values), "")),
+            repeat_unit: info("RU").map(|unit| as_string(Some(unit), "")),
+            in_panel_of_normals: info("PON").is_some(),
             indel_lengths,
             contaminations,
             minor_allele_fractions,
             read_orientation_posteriors,
+            refusals: refusals.into_inner(),
         });
     }
 
@@ -17515,7 +17496,7 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
         }
         // `message()` already carries the `Bad input: ` the exception adds, so the runner does not
         // add a second one: the reference prints the prefix once.
-        Err(refusal) => Err(Thrown::user(refusal.message())),
+        Err(refusal) => Err(by_class(refusal.java_class(), refusal.message())),
     };
     let walk = PileupWalk {
         source: &source,
@@ -20032,17 +20013,10 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
                  database: &mut Vec<htsjdk_vcf::variant::VariantContext>,
                  random: &mut gatk_engine::java_random::JavaRandom|
      -> Result<(), genotyping::EngineError> {
-        let depth = record
-            .attributes
-            .iter()
-            .find(|(key, _)| key == "DP")
-            .map(|(_, value)| gatk_tools::reference_confidence_merger::value_to_string(value))
-            .and_then(|text| text.trim().parse::<i64>().ok())
-            .unwrap_or(0);
-
+        let depth = gatk_engine::variant_getters::attribute(record, "DP");
         if !record.is_variant()
             || !gatk_tools::genotype_gvcfs::is_properly_polymorphic(record)
-            || depth == 0
+            || htsjdk_vcf::attributes::as_int(depth, 0)? == 0
         {
             if engine.keep_all_sites {
                 let mut kept = gatk_tools::gnarly_engine::finalize_raw_mq(record)?;
@@ -22693,11 +22667,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             let read = to_bcf.then(|| bridged.clone());
             let subset =
                 gatk_tools::select_variants::into_subset(bridged, &selection, &subset_arguments)
-                    .map_err(|error| Thrown {
-                        failure: Failure::User,
-                        exception: "org.broadinstitute.hellbender.exceptions.GATKException",
-                        message: Some(error.message()),
-                    })?;
+                    .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
             // The second round of JEXL sees the record the subset produced, not the one that was read.
             // With no expression to evaluate nothing reads it, so it is not built; one copied through is
             // the record that was read.
@@ -26134,32 +26104,17 @@ pub fn numt_filter_tool(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// A genotype's `AF`, as `getAttributeAsDoubleArray` reads it: `None` when the genotype has none,
-/// and a `.` inside the list as a missing entry.
-fn genotype_allele_fractions(genotype: &htsjdk_vcf::variant::Genotype) -> Option<Vec<Option<f64>>> {
-    use htsjdk_vcf::variant::Value;
-    let value = genotype
-        .extended
-        .iter()
-        .find(|(key, _)| key == "AF")
-        .map(|(_, value)| value)?;
-    let items: Vec<String> = match value {
-        Value::Missing => return None,
-        Value::List(items) => items
-            .iter()
-            .map(|item| item.format().unwrap_or_default())
-            .collect(),
-        other => other
-            .format()
-            .unwrap_or_default()
-            .split(',')
-            .map(str::to_string)
-            .collect(),
-    };
-    if items.len() == 1 && items[0] == "." {
-        return None;
-    }
-    Some(items.iter().map(|item| item.parse::<f64>().ok()).collect())
+/// `VariantContextGetters.getAttributeAsDoubleArray(g, "AF", () -> null, missing)`.
+fn genotype_allele_fractions(
+    genotype: &htsjdk_vcf::variant::Genotype,
+    missing: f64,
+) -> Result<Option<Vec<f64>>, gatk_engine::variant_getters::NonNumericValue> {
+    let value = (genotype.extended.iter()).find(|(key, _)| key == "AF");
+    gatk_engine::variant_getters::attribute_value_to_double_array(
+        value.map(|(_, value)| value),
+        "AF",
+        missing,
+    )
 }
 
 /// `MTLowHeteroplasmyFilterTool`: every low-heteroplasmy allele filtered, but only once more of
@@ -26214,7 +26169,7 @@ pub fn mt_low_heteroplasmy_filter_tool(parser: &Parser) -> Outcome {
                 allele_fractions: copy
                     .genotypes
                     .iter()
-                    .map(genotype_allele_fractions)
+                    .map(|genotype| genotype_allele_fractions(genotype, f64::MAX))
                     .collect(),
                 filters: copy.filters.clone().unwrap_or_default(),
                 as_filter_status: as_filter_status(&copy),
@@ -26230,8 +26185,9 @@ pub fn mt_low_heteroplasmy_filter_tool(parser: &Parser) -> Outcome {
             let out = htsjdk_vcf::vcf_file::write_vcf(&header, &none)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?;
             write_variant_output(parser, &output, &out)?;
-            let class = match error {
+            let class = match &error {
                 low_het::LowHetError::NoAlleleFraction => "java.lang.NullPointerException",
+                low_het::LowHetError::Value(error) => error.class(),
                 low_het::LowHetError::Filter(_) => "java.lang.IllegalArgumentException",
             };
             return Err(Thrown::non_user(class, error.message()));
@@ -26543,11 +26499,7 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     let annotations = arguments(parser, "summed-annotation-to-divide");
-    let refused = |error: average::AverageError| Thrown {
-        failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException",
-        message: Some(error.message()),
-    };
+    let refused = |error: average::AverageError| by_class(error.java_class(), error.message());
 
     let file = parsed_vcf(&input, &text)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
@@ -26975,22 +26927,10 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
     ));
 
     let score_of = |record: &htsjdk_vcf::variant::VariantContext| -> Result<Option<f64>, Thrown> {
-        match record.attributes.iter().find(|(key, _)| *key == info_key) {
-            None => Ok(None),
-            Some((_, Value::List(_))) => Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!("the {info_key} score is a list, which the reference casts to a String"),
-            )),
-            Some((_, value)) => {
-                let text = value.format().unwrap_or_default();
-                text.parse::<f64>().map(Some).map_err(|_| {
-                    Thrown::non_user(
-                        "java.lang.NumberFormatException",
-                        format!("For input string: \"{text}\""),
-                    )
-                })
-            }
-        }
+        (attribute(record, &info_key)
+            .map(string_as_double)
+            .transpose())
+        .map_err(attribute_refused)
     };
 
     // The first pass.
@@ -27046,7 +26986,13 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
                             }
                         };
                     if matched {
-                        let score = score_of(record)?.unwrap_or(f64::NAN);
+                        let score = match score_of(record) {
+                            Ok(score) => score.unwrap_or(f64::NAN),
+                            Err(refused) => {
+                                header_only(&header)?;
+                                return Err(refused);
+                            }
+                        };
                         if kind == VariantType::Snp {
                             snp_scores.push(score);
                         } else {
@@ -28942,7 +28888,11 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         } else {
             Vec::new()
         };
-        let number = gatk_tools::sv_collapser::genotype_int;
+        // shortcut: a copy number that is no integer counts as absent, where GATK refuses the CNV
+        // pair that compares it, upgrade when a call set holds one.
+        let number = |genotype: &_, key: &str, default| {
+            gatk_engine::variant_getters::genotype_int(genotype, key, default).unwrap_or(default)
+        };
         let genotypes = variant
             .genotypes
             .iter()
@@ -31213,15 +31163,6 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
         let eval = step
             .eval
             .map(|index| &eval_file.records[eval_loci[index].index]);
-        let int_attribute = |record: &htsjdk_vcf::variant::VariantContext, key: &str| {
-            record
-                .attributes
-                .iter()
-                .find(|(name, _)| name == key)
-                .and_then(|(_, value)| value.format())
-                .and_then(|text| text.parse::<i32>().ok())
-                .unwrap_or(0)
-        };
         let depths = match eval {
             Some(eval) => {
                 let Some(genotype) = eval.genotypes.iter().find(|g| g.sample_name == tumor) else {
@@ -31235,10 +31176,18 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
             }
             None => {
                 let truth = truth.expect("a step with no eval has truth");
-                Some(vec![
-                    int_attribute(truth, mc3::MC3_REF_COUNT_KEY),
-                    int_attribute(truth, mc3::MC3_ALT_COUNT_KEY),
-                ])
+                let count = |key| {
+                    let value = gatk_engine::variant_getters::attribute(truth, key);
+                    htsjdk_vcf::attributes::as_int(value, 0)
+                };
+                let counts = [mc3::MC3_REF_COUNT_KEY, mc3::MC3_ALT_COUNT_KEY].into_iter();
+                match counts.map(count).collect() {
+                    Ok(counts) => Some(counts),
+                    Err(error) => {
+                        finish(&written)?;
+                        return Err(attribute_refused(error));
+                    }
+                }
             }
         };
         let site = truth.or(eval).expect("a step has at least one record");

@@ -132,6 +132,9 @@ impl Default for PriorArguments {
 pub enum RecordError {
     /// `Utils.validateArg`: `tumorADs must have one entry per allele including the ref allele`.
     AlleleDepthsMismatched,
+    /// `get(i)` of the probabilities, one per alternate that is not symbolic, by the index of the
+    /// alternate among all of them.
+    IndexOutOfBounds { index: usize, length: usize },
 }
 
 /// One alternate allele of a record, as much of it as this model looks at.
@@ -400,17 +403,26 @@ impl SomaticClusteringModel {
             if alternate.symbolic {
                 continue;
             }
+            let at = |values: &[f64]| {
+                (values.get(index).copied()).ok_or(RecordError::IndexOutOfBounds {
+                    index,
+                    length: values.len(),
+                })
+            };
             // The two thresholds are the same number and not the same behaviour.
-            if artifact_probabilities[index] > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
+            let artifact = at(artifact_probabilities)?;
+            if artifact > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
                 self.obvious_artifact_count += 1;
                 continue;
-            } else if non_somatic_probabilities[index] > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
+            }
+            let non_somatic = at(non_somatic_probabilities)?;
+            if non_somatic > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
                 continue;
             }
             self.data.push(Datum::new(
                 tumor_log_odds[index],
-                artifact_probabilities[index],
-                non_somatic_probabilities[index],
+                artifact,
+                non_somatic,
                 tumor_ads[index + 1],
                 total_ad,
                 indel_length(reference_length, *alternate),

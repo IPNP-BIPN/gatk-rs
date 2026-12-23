@@ -93,6 +93,46 @@ pub fn subset_alleles(
     Ok(out)
 }
 
+/// The values an `int[]` holds at these indices, as `getNewAlleleBasedReadCountAnnotation` reads
+/// an `AD` for the alleles kept.
+pub fn values_at(
+    values: &[i32],
+    indices: impl IntoIterator<Item = usize>,
+) -> Result<Vec<i32>, GenotypeIndexError> {
+    let at = |index| {
+        (values.get(index).copied()).ok_or(GenotypeIndexError::IndexOutOfBounds {
+            index,
+            length: values.len(),
+        })
+    };
+    indices.into_iter().map(at).collect()
+}
+
+/// `Integer.parseInt` of each value of a comma-separated annotation.
+pub fn parse_counts(text: &str) -> Result<Vec<i32>, GenotypeIndexError> {
+    let parse = |count: &str| {
+        (count.parse()).map_err(|_| GenotypeIndexError::NotAnInteger(count.to_string()))
+    };
+    text.split(',').map(parse).collect()
+}
+
+/// `subsetSACAlleles`: two strands per allele, in the record's allele order.
+pub fn subset_sac_alleles(
+    sac: &str,
+    original_allele_count: usize,
+    kept: &[usize],
+) -> Result<Vec<i32>, GenotypeIndexError> {
+    let old = parse_counts(sac)?;
+    if kept.len() == original_allele_count {
+        return Ok(old);
+    }
+    let alleles = (0..original_allele_count).filter(|allele| kept.contains(allele));
+    values_at(
+        &old,
+        alleles.flat_map(|allele| [2 * allele, 2 * allele + 1]),
+    )
+}
+
 fn subset_one(
     genotype: &Genotype,
     default_ploidy: usize,
@@ -175,25 +215,13 @@ fn subset_one(
     );
 
     // `subsetSACAlleles`, read off the ORIGINAL genotype, so even the no-data branch that
-    // cleared the attributes gets it back: two strands per allele, in the record's allele order.
+    // cleared the attributes gets it back.
     if let Some((_, sac)) = genotype.attributes.iter().find(|(key, _)| key == "SAC") {
-        let value = if kept.len() == original_allele_count {
-            sac.clone()
-        } else {
-            // shortcut: a SAC that is not two integers per allele is left as written where GATK
-            // throws; upgrade if a replay meets one.
-            let old: Vec<i32> = sac.split(',').filter_map(|v| v.parse().ok()).collect();
-            if old.len() < 2 * original_allele_count {
-                sac.clone()
-            } else {
-                (0..original_allele_count)
-                    .filter(|allele| kept.contains(allele))
-                    .flat_map(|allele| [old[2 * allele], old[2 * allele + 1]])
-                    .map(|count| count.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            }
-        };
+        let value = subset_sac_alleles(sac, original_allele_count, kept)?
+            .iter()
+            .map(|count| count.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
         match result.attributes.iter_mut().find(|(key, _)| key == "SAC") {
             Some((_, slot)) => *slot = value,
             None => result.attributes.push(("SAC".to_string(), value)),
@@ -208,7 +236,7 @@ fn subset_one(
     // cleared it wins. Otherwise the AD is PERMUTED, not summed, and a dropped allele takes its
     // depth with it.
     if let (Some(ad), true) = (&genotype.ad, result.ad.is_some()) {
-        result.ad = Some(kept.iter().map(|index| ad[*index]).collect());
+        result.ad = Some(values_at(ad, kept.iter().copied())?);
     }
     Ok(result)
 }

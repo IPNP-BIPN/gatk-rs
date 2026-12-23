@@ -24,6 +24,8 @@
 //! Whether any record carries it or not, and whether the input declared it or not. A run asking
 //! for an annotation the file never mentions still declares `AVERAGE_` for it.
 
+use gatk_engine::variant_getters::{attribute, java_double};
+use htsjdk_vcf::attributes::{as_double, as_string_list, AttributeError};
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Value, VariantContext};
 
@@ -38,11 +40,19 @@ pub enum AverageError {
     /// No annotation given at all. The parser refuses first, so this is unreachable from a
     /// command line and kept because it is the tool's own.
     NoAnnotations,
+    /// `genotypeCounts.get(index)` of a `RAW_GT_COUNT` with fewer than three counts.
+    TooFewCounts { index: usize, length: usize },
+    /// A count, or an annotation to divide, that is no number.
+    NotANumber(AttributeError),
 }
 
 impl AverageError {
-    pub fn java_class(&self) -> &str {
-        "org.broadinstitute.hellbender.exceptions.UserException"
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            AverageError::TooFewCounts { .. } => "java.lang.IndexOutOfBoundsException",
+            AverageError::NotANumber(error) => error.class(),
+            _ => "org.broadinstitute.hellbender.exceptions.UserException",
+        }
     }
 
     pub fn message(&self) -> String {
@@ -53,6 +63,10 @@ impl AverageError {
             AverageError::NoAnnotations => {
                 "--summed-annotation-to-divide must be provided.".to_string()
             }
+            AverageError::TooFewCounts { index, length } => {
+                format!("Index {index} out of bounds for length {length}")
+            }
+            AverageError::NotANumber(error) => error.message(),
         }
     }
 }
@@ -87,67 +101,33 @@ pub fn header_with_averages(
     Ok(out)
 }
 
-/// `getAttributeAsStringList(key, "")`, for the one key this tool reads.
-fn counts(record: &VariantContext) -> Option<Vec<String>> {
-    record
-        .attributes
-        .iter()
-        .find(|(key, _)| key == RAW_GENOTYPE_COUNT_KEY)
-        .map(|(_, value)| match value {
-            Value::List(values) => values.iter().map(render).collect(),
-            other => vec![render(other)],
-        })
-}
-
-fn render(value: &Value) -> String {
-    match value {
-        Value::Int(number) => number.to_string(),
-        Value::Double(number) => number.to_string(),
-        Value::Str(text) => text.clone(),
-        Value::Bool(flag) => flag.to_string(),
-        Value::Missing => ".".to_string(),
-        Value::List(values) => values.iter().map(render).collect::<Vec<String>>().join(","),
-    }
-}
-
-/// `getAttributeAsDouble(annot, 0)`.
-fn attribute_as_double(record: &VariantContext, key: &str) -> Option<f64> {
-    record
-        .attributes
-        .iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, value)| match value {
-            Value::Double(number) => Some(*number),
-            Value::Int(number) => Some(*number as f64),
-            Value::Str(text) => text.parse().ok(),
-            _ => None,
-        })
-}
-
 /// `apply` for one record: the record the writer is handed.
 pub fn apply(
     record: &VariantContext,
     annotations: &[String],
 ) -> Result<VariantContext, AverageError> {
-    let counts = counts(record).ok_or_else(|| AverageError::MissingCounts {
-        contig: record.contig.clone(),
-        start: record.start,
-    })?;
-    let divisor: f64 = counts
-        .get(1)
-        .and_then(|value| value.parse::<f64>().ok())
-        .unwrap_or(0.0)
-        + counts
-            .get(2)
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(0.0);
+    let counts =
+        attribute(record, RAW_GENOTYPE_COUNT_KEY).ok_or_else(|| AverageError::MissingCounts {
+            contig: record.contig.clone(),
+            start: record.start,
+        })?;
+    let counts = as_string_list(Some(counts), "");
+    let count = |index: usize| {
+        let text = counts.get(index).ok_or(AverageError::TooFewCounts {
+            index,
+            length: counts.len(),
+        })?;
+        java_double(text).map_err(AverageError::NotANumber)
+    };
+    let divisor = count(1)? + count(2)?;
     if divisor <= 0.0 {
         // `if (counter > 0)`, and the else branch adds the variant as it stands.
         return Ok(record.clone());
     }
     let mut out = record.clone();
     for annotation in annotations {
-        if let Some(value) = attribute_as_double(record, annotation) {
+        if let Some(value) = attribute(record, annotation) {
+            let value = as_double(Some(value), 0.0).map_err(AverageError::NotANumber)?;
             out.attributes.push((
                 format!("AVERAGE_{annotation}"),
                 Value::Double(value / divisor),

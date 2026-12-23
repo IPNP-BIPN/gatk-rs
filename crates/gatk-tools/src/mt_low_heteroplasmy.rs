@@ -37,6 +37,8 @@
 //! substitution is for a missing entry WITHIN a multi-valued array: `AF=0.05,.` filters its first
 //! alternate and never its second.
 
+use gatk_engine::variant_getters::NonNumericValue;
+
 use crate::numt_filter::{merged_as_filter_string, NuMTError, Record as FilterRecord};
 
 /// `GATKVCFConstants.LOW_HET_FILTER_NAME`.
@@ -66,7 +68,7 @@ pub struct Record {
     pub alternates: Vec<String>,
     /// Per genotype, the `AF` list. `None` is both an absent field and a bare `.`, which the
     /// reference cannot tell apart and throws on either way.
-    pub allele_fractions: Vec<Option<Vec<Option<f64>>>>,
+    pub allele_fractions: Vec<Fractions>,
     pub filters: Vec<String>,
     pub as_filter_status: Option<String>,
 }
@@ -76,6 +78,8 @@ pub struct Record {
 pub enum LowHetError {
     /// The first pass asked a genotype for an allele fraction it does not have.
     NoAlleleFraction,
+    /// A pass read an allele fraction that is no number.
+    Value(NonNumericValue),
     /// The merge into `AS_FilterStatus` found nothing to merge into.
     Filter(NuMTError),
 }
@@ -84,6 +88,7 @@ impl LowHetError {
     pub fn java_class(&self) -> &str {
         match self {
             LowHetError::NoAlleleFraction => "java.lang.NullPointerException",
+            LowHetError::Value(error) => error.class(),
             LowHetError::Filter(error) => error.java_class(),
         }
     }
@@ -93,30 +98,25 @@ impl LowHetError {
             LowHetError::NoAlleleFraction => {
                 "Cannot read the array length because \"array\" is null".to_string()
             }
+            LowHetError::Value(error) => error.message(),
             LowHetError::Filter(error) => error.message(),
         }
     }
 }
 
 /// `VariantContextGetters.getAttributeAsDoubleArray(g, AF, () -> null, Double.MAX_VALUE)`: a
-/// missing entry inside the array becomes `Double.MAX_VALUE`, and an absent attribute is null.
-fn fractions(genotype: &Option<Vec<Option<f64>>>) -> Result<Vec<f64>, LowHetError> {
-    match genotype {
-        None => Err(LowHetError::NoAlleleFraction),
-        Some(values) => Ok(values
-            .iter()
-            .map(|value| value.unwrap_or(f64::MAX))
-            .collect()),
-    }
-}
+/// missing entry inside the array becomes `Double.MAX_VALUE`, and an absent attribute is null. A
+/// refusal is thrown where a pass asks for the array.
+pub type Fractions = Result<Option<Vec<f64>>, NonNumericValue>;
 
 /// `isSiteLowHeteroplasmy`, which reads EVERY genotype and therefore throws on one without `AF`.
 pub fn is_site_low_heteroplasmy(record: &Record) -> Result<bool, LowHetError> {
     for genotype in &record.allele_fractions {
-        if fractions(genotype)?
-            .iter()
-            .any(|fraction| *fraction < LOW_HET_THRESHOLD)
-        {
+        let fractions = (genotype.as_ref())
+            .map_err(|error| LowHetError::Value(error.clone()))?
+            .as_ref()
+            .ok_or(LowHetError::NoAlleleFraction)?;
+        if fractions.iter().any(|one| *one < LOW_HET_THRESHOLD) {
             return Ok(true);
         }
     }
@@ -130,33 +130,23 @@ pub fn is_not_filtered(record: &Record) -> bool {
 
 /// `areAllelesArtifacts`: per alternate allele, the maximum across the genotypes that HAVE an
 /// allele fraction, compared strictly against the threshold.
-pub fn alleles_are_artifacts(record: &Record) -> Vec<bool> {
+pub fn alleles_are_artifacts(record: &Record) -> Result<Vec<bool>, LowHetError> {
     let mut by_alternate: Vec<Vec<f64>> = vec![Vec::new(); record.alternates.len()];
-    for genotype in record.allele_fractions.iter().flatten() {
-        let values: Vec<f64> = genotype
-            .iter()
-            .map(|value| value.unwrap_or(f64::MAX))
-            .collect();
-        for (slot, fraction) in by_alternate.iter_mut().zip(values) {
-            slot.push(fraction);
+    for genotype in &record.allele_fractions {
+        let fractions = genotype
+            .as_ref()
+            .map_err(|e| LowHetError::Value(e.clone()))?;
+        for (slot, fraction) in by_alternate.iter_mut().zip(fractions.iter().flatten()) {
+            slot.push(*fraction);
         }
     }
-    by_alternate
-        .iter()
+    Ok((by_alternate.into_iter())
         .map(|fractions| {
-            fractions
-                .iter()
-                .copied()
-                .fold(None::<f64>, |best, value| {
-                    Some(match best {
-                        None => value,
-                        Some(best) => best.max(value),
-                    })
-                })
-                .unwrap_or(0.0)
-                < LOW_HET_THRESHOLD
+            // `Double::compareTo`, to which no number is above NaN.
+            let highest = fractions.into_iter().max_by(f64::total_cmp).unwrap_or(0.0);
+            highest < LOW_HET_THRESHOLD
         })
-        .collect()
+        .collect())
 }
 
 /// Both passes over a whole file: count, decide, then filter.
@@ -173,7 +163,7 @@ pub fn run(records: &[Record], arguments: &Arguments) -> Result<Vec<Record>, Low
     for record in records {
         let mut out = record.clone();
         if failed_low_het {
-            let applied = alleles_are_artifacts(record);
+            let applied = alleles_are_artifacts(record)?;
             if !applied.contains(&false) {
                 // A record whose filter column was PASS loses it, since the filter set gains a
                 // member and PASS is only ever the empty set.

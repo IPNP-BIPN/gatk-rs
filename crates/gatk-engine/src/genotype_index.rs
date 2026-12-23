@@ -94,7 +94,7 @@
 //!   Java's `IntStream.range(..).map(..).sum()`;
 //! - a function's last expression is its return value; `return` is only written for early exits.
 
-/// What the combinatorics refuses, as the reference's `IllegalArgumentException`s.
+/// What the combinatorics and the subsetting that calls it refuse, in the reference's classes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenotypeIndexError {
     /// `Utils.validateArg((alleleCountArray.length & 1) == 0, ...)`. Of the reference's checks in
@@ -103,6 +103,10 @@ pub enum GenotypeIndexError {
     OddLengthCounts,
     /// A binomial too large for the reference's `int`, which it refuses rather than wraps.
     TooManyGenotypes { ploidy: usize, alleles: usize },
+    /// An `AD` or a `SAC` with fewer values than the alleles of its record ask for.
+    IndexOutOfBounds { index: usize, length: usize },
+    /// `Integer.parseInt` of a `SAC` value.
+    NotAnInteger(String),
 }
 
 impl GenotypeIndexError {
@@ -118,12 +122,24 @@ impl GenotypeIndexError {
             GenotypeIndexError::TooManyGenotypes { ploidy, alleles } => format!(
                 "the number of genotypes is too large for ploidy {ploidy} and {alleles} alleles"
             ),
+            GenotypeIndexError::IndexOutOfBounds { index, length } => {
+                format!("Index {index} out of bounds for length {length}")
+            }
+            GenotypeIndexError::NotAnInteger(text) => format!("For input string: \"{text}\""),
         }
     }
 
-    /// Both refusals are `Utils.validateArg`, which throws `IllegalArgumentException`.
+    /// The first two are `Utils.validateArg`, which throws `IllegalArgumentException`.
     pub fn java_class(&self) -> &'static str {
-        "java.lang.IllegalArgumentException"
+        match self {
+            GenotypeIndexError::OddLengthCounts | GenotypeIndexError::TooManyGenotypes { .. } => {
+                "java.lang.IllegalArgumentException"
+            }
+            GenotypeIndexError::IndexOutOfBounds { .. } => {
+                "java.lang.ArrayIndexOutOfBoundsException"
+            }
+            GenotypeIndexError::NotAnInteger(_) => "java.lang.NumberFormatException",
+        }
     }
 }
 

@@ -68,6 +68,7 @@
 //!   compared with a `double`.
 
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::{as_int, AttributeError};
 use htsjdk_vcf::variant::{Genotype, VariantContext};
 
 /// `GATKVCFConstants.HI_CONF_DENOVO_KEY`.
@@ -419,9 +420,9 @@ pub fn possible_de_novo(
 
 /// `TransmittedSingleton.annotate`: the parents that transmitted, and those that did not.
 ///
-/// `allele_count` is the site's `AC` attribute, defaulting to zero, which is what gates the two
-/// branches: exactly two copies for a transmitted singleton and exactly one for a non-transmitted
-/// one. It is the caller's reading of `vc.getAttributeAsInt(VCFConstants.ALLELE_COUNT_KEY, 0)`.
+/// The site's `AC` attribute, zero without one, gates the two branches: exactly two copies for a
+/// transmitted singleton and exactly one for a non-transmitted one. It is read for a trio whose
+/// child is deep enough, so a malformed one is refused there and nowhere else.
 ///
 /// **The call-rate gate** counts genotypes whose `GQ` is above 20, not called genotypes, though
 /// the reference's documentation says "Call Rate". A genotype with no `GQ` reads as -1 and so
@@ -436,10 +437,9 @@ pub fn possible_de_novo(
 pub fn transmitted_singleton(
     vc: &VariantContext,
     trios: &[Trio],
-    allele_count: i32,
-) -> Vec<(String, Vec<String>)> {
+) -> Result<Vec<(String, Vec<String>)>, AttributeError> {
     if vc.alleles.len() != 2 || trios.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // Strictly greater than the threshold here, where the per-trio GQ tests below are
     // greater-or-equal.
@@ -451,7 +451,7 @@ pub fn transmitted_singleton(
     // `(double) highQualCalls / vc.getNSamples()`: a `double` division.
     let call_rate = high_quality_calls as f64 / vc.genotypes.len() as f64;
     if call_rate < CALL_RATE_THRESHOLD {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut transmitted = Vec::new();
     let mut non_transmitted = Vec::new();
@@ -480,17 +480,17 @@ pub fn transmitted_singleton(
         let child_high_gq_hom_ref =
             is_hom_ref(child) && genotype_quality(child) >= TS_HI_GQ_THRESHOLD;
 
-        // All three read the **child's** depth in the reference. See the module note.
-        let child_deep = depth(child) >= TS_HI_DP_THRESHOLD;
-        let mom_deep = depth(child) >= TS_HI_DP_THRESHOLD;
-        let dad_deep = depth(child) >= TS_HI_DP_THRESHOLD;
+        // `childIsHighDepth`, `momIsHighDepth` and `dadIsHighDepth` all read the **child's** depth
+        // in the reference. See the module note.
+        if depth(child) < TS_HI_DP_THRESHOLD {
+            continue;
+        }
+        let count = vc.attributes.iter().find(|(key, _)| key == "AC");
+        let allele_count = as_int(count.map(|(_, value)| value), 0)?;
 
         // Two independent `if`s, as in the reference, not an `if`/`else`: a trio is tested for
         // both lists.
-        if child_deep
-            && mom_deep
-            && dad_deep
-            && allele_count == 2
+        if allele_count == 2
             && child_high_gq_het
             && one_parent_has_allele
             && mom_high_gq
@@ -498,14 +498,7 @@ pub fn transmitted_singleton(
         {
             transmitted.push(matching_parent.clone());
         }
-        if child_deep
-            && mom_deep
-            && dad_deep
-            && allele_count == 1
-            && child_high_gq_hom_ref
-            && mom_high_gq
-            && dad_high_gq
-        {
+        if allele_count == 1 && child_high_gq_hom_ref && mom_high_gq && dad_high_gq {
             non_transmitted.push(matching_parent.clone());
         }
     }
@@ -516,7 +509,7 @@ pub fn transmitted_singleton(
     if !non_transmitted.is_empty() {
         out.push((NON_TRANSMITTED_SINGLETON_KEY.to_string(), non_transmitted));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

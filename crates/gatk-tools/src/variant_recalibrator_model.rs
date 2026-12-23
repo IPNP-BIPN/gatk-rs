@@ -607,27 +607,8 @@ impl TrainingSet {
     }
 }
 
-/// `Double.valueOf(String)` for the forms a VCF or a tag writes: surrounding blanks are trimmed,
-/// and a trailing `d` or `f` is Java's own suffix.
-pub fn java_parse_double(text: &str) -> Option<f64> {
-    let trimmed = text.trim_matches(|c: char| c <= ' ');
-    let body = trimmed
-        .strip_suffix(['d', 'D', 'f', 'F'])
-        .unwrap_or(trimmed);
-    match body {
-        "NaN" | "+NaN" | "-NaN" => return Some(f64::NAN),
-        "Infinity" | "+Infinity" => return Some(f64::INFINITY),
-        "-Infinity" => return Some(f64::NEG_INFINITY),
-        _ => {}
-    }
-    if body.is_empty()
-        || body.contains(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
-        || body.eq_ignore_ascii_case("inf")
-    {
-        return None;
-    }
-    body.parse::<f64>().ok()
-}
+/// `Double.valueOf(String)`.
+pub use htsjdk_vcf::genotype_likelihoods::parse_java_double as java_parse_double;
 
 /// What `decodeAnnotation` reads off a record for one key.
 pub enum AttributeValue<'a> {
@@ -674,10 +655,15 @@ pub fn decode_annotation(
         let index = allele_index.unwrap_or(0);
         match list.get(index) {
             Some(text) => parse(text),
+            // `emptyList()`, `singletonList(value)` and an `ArrayList` each word it their way.
             None => {
                 return Err(ModelError::new(
                     "java.lang.IndexOutOfBoundsException",
-                    format!("Index {index} out of bounds for length {}", list.len()),
+                    match list.len() {
+                        0 => format!("Index: {index}"),
+                        1 => format!("Index: {index}, Size: 1"),
+                        length => format!("Index {index} out of bounds for length {length}"),
+                    },
                 ))
             }
         }

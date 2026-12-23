@@ -44,7 +44,7 @@ use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::Cardinality;
 use htsjdk_vcf::variant::{Value, VariantContext};
 
-use crate::genotype_gvcfs::{attribute, attribute_int, put, value_of};
+use crate::genotype_gvcfs::{put, qual_by_depth, value_of};
 use crate::genotyping_engine::EngineError;
 
 /// `VCFConstants.DBSNP_KEY`.
@@ -519,13 +519,11 @@ fn annotate_raw(
     use gatk_annotation::allele_specific_site_statistics as as_site;
     use gatk_annotation::allele_specific_strand_bias::{self as as_sb, AsStrandBias};
     let rank_sum = |kind: AsRankSum| -> Result<Vec<(String, Value)>, EngineError> {
-        Ok(as_rank::annotate_raw_data(kind, vc, Some(site.likelihoods))
-            .map_err(|error| EngineError::Runtime {
-                class: "java.lang.IllegalStateException".to_string(),
-                message: format!("{error:?}"),
-            })?
-            .map(|(key, text)| vec![(key, Value::Str(text))])
-            .unwrap_or_default())
+        Ok(
+            as_rank::annotate_raw_data(kind, vc, Some(site.likelihoods))?
+                .map(|(key, text)| vec![(key, Value::Str(text))])
+                .unwrap_or_default(),
+        )
     };
     let strand_bias = |kind: AsStrandBias| -> Vec<(String, Value)> {
         as_sb::annotate_raw_data(kind, vc, Some(site.likelihoods))
@@ -647,7 +645,7 @@ fn annotate_info(
             if !founders.genotypes.is_empty() && founders.is_variant() {
                 no_likelihoods(&founders)?;
             }
-            string("ExcessHet", a::heterozygosity::excess_het(&founders))
+            string("ExcessHet", a::heterozygosity::excess_het(&founders)?)
         }
         "FisherStrand" => from_trait(&a::strand_bias::FisherStrand),
         "FragmentLength" => per_allele(&a::per_allele::FragmentLength, vc, site)?,
@@ -661,7 +659,7 @@ fn annotate_info(
             }
             string(
                 "InbreedingCoeff",
-                a::heterozygosity::inbreeding_coeff(&founders),
+                a::heterozygosity::inbreeding_coeff(&founders)?,
             )
         }
         "LikelihoodRankSumTest" => to_values(a::rank_sum::annotate(
@@ -696,14 +694,7 @@ fn annotate_info(
                 likelihoods,
             ))
         }
-        "QualByDepth" => {
-            let raw =
-                attribute(vc, "QUALapprox").map(|_| attribute_int(vc, "QUALapprox", 0) as i32);
-            string(
-                "QD",
-                a::site_statistics::qual_by_depth(vc, likelihoods, raw, random),
-            )
-        }
+        "QualByDepth" => string("QD", qual_by_depth(vc, likelihoods, random)?),
         "RMSMappingQuality" => from_trait(&a::mapping_quality::RmsMappingQuality),
         "RawGtCount" => from_trait(&a::raw_gt_count::RawGtCount),
         "ReadPosRankSumTest" => from_trait(&a::rank_sum::ReadPosRankSumTest),
@@ -754,7 +745,7 @@ fn annotate_info(
         )],
         "AS_InbreedingCoeff" => string(
             "AS_InbreedingCoeff",
-            a::allele_specific_site_statistics::as_inbreeding_coefficient(vc),
+            a::allele_specific_site_statistics::as_inbreeding_coefficient(vc)?,
         ),
         // `FlowAnnotatorBase`'s members. The flow order is the default `TGCA` here: the reads are
         // not flow based and `--flow-order-for-annotations` is not carried, which is also why
@@ -777,14 +768,10 @@ fn annotate_info(
         .into_iter()
         .map(|(key, ids)| (key, Value::List(ids.into_iter().map(Value::Str).collect())))
         .collect(),
-        "TransmittedSingleton" => a::pedigree::transmitted_singleton(
-            vc,
-            &pedigree.trios,
-            attribute_int(vc, "AC", 0) as i32,
-        )
-        .into_iter()
-        .map(|(key, ids)| (key, Value::List(ids.into_iter().map(Value::Str).collect())))
-        .collect(),
+        "TransmittedSingleton" => a::pedigree::transmitted_singleton(vc, &pedigree.trios)?
+            .into_iter()
+            .map(|(key, ids)| (key, Value::List(ids.into_iter().map(Value::Str).collect())))
+            .collect(),
         "VariantType" | "GcContent" | "HmerIndelLength" | "HmerIndelNuc" | "HmerMotifs"
         | "IndelClassify" | "IndelLength" | "CycleSkipStatus" => {
             flow_values(entry.name, vc, site, flow_order)?

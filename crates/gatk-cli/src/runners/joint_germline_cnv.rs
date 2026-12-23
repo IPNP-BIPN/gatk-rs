@@ -27,7 +27,7 @@ use super::*;
 use gatk_tools::sv_cluster_engine::{
     CanonicalLinkage, ClusteringType, CnvLinkage, Engine, EngineError, Padding,
 };
-use gatk_tools::sv_collapser::{self as collapser, genotype_int, Member};
+use gatk_tools::sv_collapser::{self as collapser, Member};
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
@@ -130,7 +130,7 @@ impl Settings {
     ) -> Result<i32, Thrown> {
         if let Some(genotype) = genotype {
             if has_extended(genotype, "ECN") {
-                return Ok(genotype_int(genotype, "ECN", 0));
+                return genotype_int(genotype, "ECN", 0);
             }
         }
         if !ALLOSOMAL_CONTIGS.contains(&contig) {
@@ -174,13 +174,12 @@ fn depth_only_record(
     let genotypes: Vec<Genotype> = record.genotypes.iter().cloned().collect();
     if genotypes.len() == 1 {
         let genotype = &genotypes[0];
-        let null_call = has_extended(genotype, "CN")
-            && genotype_int(genotype, "CN", 0) == 0
-            && is_no_call(genotype);
         if is_hom_ref(genotype)
             || (is_no_call(genotype) && !has_extended(genotype, "CN"))
-            || genotype_int(genotype, "QS", 0) < settings.min_quality
-            || null_call
+            || genotype_int(genotype, "QS", 0)? < settings.min_quality
+            || (has_extended(genotype, "CN")
+                && genotype_int(genotype, "CN", 0)? == 0
+                && is_no_call(genotype))
         {
             return Ok(None);
         }
@@ -226,6 +225,11 @@ fn depth_only_record(
         genotypes: kept,
         filters: variant.filters.clone().unwrap_or_default(),
     }))
+}
+
+/// `getAttributeAsInt(genotype, key, default)`.
+fn genotype_int(genotype: &Genotype, key: &str, default: i32) -> Result<i32, Thrown> {
+    gatk_engine::variant_getters::genotype_int(genotype, key, default).map_err(attribute_refused)
 }
 
 /// `GATKVariantContextUtils.makePloidyLengthAlleleList`.
@@ -317,7 +321,7 @@ fn update_genotypes(
                 (*copy_number, ploidy_length(ploidy, &reference))
             }
             (_, Some(genotype)) => {
-                let copy_number = genotype_int(genotype, "CN", ploidy);
+                let copy_number = genotype_int(genotype, "CN", ploidy)?;
                 let alleles = if ploidy as usize == genotype.ploidy() {
                     genotype.alleles.clone()
                 } else {
@@ -395,7 +399,7 @@ fn resolve(
             .unwrap_or(current.start as i32);
         for genotype in current.genotypes.iter() {
             if has_extended(genotype, "CN") {
-                let copy_number = genotype_int(genotype, "CN", settings.ref_autosomal_copy_number);
+                let copy_number = genotype_int(genotype, "CN", settings.ref_autosomal_copy_number)?;
                 match copy_numbers
                     .iter_mut()
                     .find(|(name, _)| *name == genotype.sample_name)

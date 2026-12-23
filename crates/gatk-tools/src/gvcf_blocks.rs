@@ -377,23 +377,16 @@ struct HomRefBlock {
 /// ```
 ///
 /// `None` is the genotype without `PP`, which the Java callers test with
-/// `hasExtendedAttribute` before calling. One difference: an entry that is not an integer reads
-/// as 0 here, where `Integer.parseInt` throws.
-fn posteriors(genotype: &Genotype) -> Option<Vec<i32>> {
-    // `?` on an `Option` returns `None` from the function when the key is absent.
-    let (_, value) = genotype
-        .extended
-        .iter()
-        .find(|(key, _)| key == PHRED_SCALED_POSTERIORS_KEY)?;
+/// `hasExtendedAttribute` before calling.
+fn posteriors(genotype: &Genotype) -> Result<Option<Vec<i32>>, EngineError> {
+    let Some(value) = genotype.get(PHRED_SCALED_POSTERIORS_KEY) else {
+        return Ok(None);
+    };
     let text = value.format().unwrap_or_default();
     if text.starts_with('.') {
-        return genotype.pl.clone();
+        return Ok(genotype.pl.clone());
     }
-    Some(
-        text.split(',')
-            .map(|part| part.trim().parse().unwrap_or(0))
-            .collect(),
-    )
+    Ok(Some(gatk_engine::subset_alleles::parse_counts(&text)?))
 }
 
 impl HomRefBlock {
@@ -431,7 +424,7 @@ impl HomRefBlock {
         // `getMaxPloidy` falls back to the default only when every genotype has ploidy 0.
         let ploidy = if max == 0 { default_ploidy } else { max };
         let min_pls = g.pl.clone();
-        let min_pps = posteriors(g);
+        let min_pps = posteriors(g)?;
         let min_gq = match (&min_pps, &min_pls, g.gq) {
             (Some(pps), _, _) => calculate_gq_from_pls(pps)?,
             (None, Some(pls), _) => calculate_gq_from_pls(pls)?,
@@ -487,7 +480,7 @@ impl HomRefBlock {
             genotype.ploidy(),
             genotype.gq,
             genotype.pl.as_deref(),
-            posteriors(genotype),
+            posteriors(genotype)?,
             genotype.dp,
         )
     }

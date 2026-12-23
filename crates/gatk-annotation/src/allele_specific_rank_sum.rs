@@ -138,12 +138,56 @@ pub enum AsRankSumError {
     /// `IllegalArgumentException` from `AlleleSpecificAnnotationData`: no reference allele, or more
     /// than one.
     ReferenceAlleleCount { found: usize },
-    /// `ArrayIndexOutOfBoundsException`: the raw string carries more allele slots than the variant
-    /// has alleles.
-    TooManyAlleleSlots { slots: usize, alleles: usize },
+    /// `IndexOutOfBoundsException`: the raw string carries more allele slots than the variant has
+    /// alleles.
+    TooManyAlleleSlots { alleles: usize },
+    /// `ArrayIndexOutOfBoundsException`: a bin with no count after it.
+    MissingCount { index: usize },
+    /// `Double.parseDouble` of a bin or `Integer.parseInt` of a count.
+    NotANumber(String),
     /// A bin index the histogram refuses: `Histogram`'s `GATKException`, "Histogram values are
     /// suspiciously extreme", or a non-positive count.
     Histogram(HistogramError),
+}
+
+impl AsRankSumError {
+    pub fn class(&self) -> &'static str {
+        match self {
+            AsRankSumError::NotExactlyOneSample { .. } => "java.lang.IllegalStateException",
+            AsRankSumError::ReferenceAlleleCount { .. } => "java.lang.IllegalArgumentException",
+            AsRankSumError::TooManyAlleleSlots { .. } => "java.lang.IndexOutOfBoundsException",
+            AsRankSumError::MissingCount { .. } => "java.lang.ArrayIndexOutOfBoundsException",
+            AsRankSumError::NotANumber(_) => "java.lang.NumberFormatException",
+            AsRankSumError::Histogram(_) => {
+                "org.broadinstitute.hellbender.exceptions.GATKException"
+            }
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            AsRankSumError::NotExactlyOneSample { .. } => {
+                "Calculating raw data for allele-specific rank sums requires variant context input \
+                 with exactly one sample, as in a gVCF."
+                    .to_string()
+            }
+            AsRankSumError::ReferenceAlleleCount { found } => reference_allele_count(*found),
+            AsRankSumError::TooManyAlleleSlots { alleles: length } => {
+                format!("Index {length} out of bounds for length {length}")
+            }
+            AsRankSumError::MissingCount { index } => {
+                format!("Index {index} out of bounds for length {index}")
+            }
+            AsRankSumError::NotANumber(message) => message.clone(),
+            AsRankSumError::Histogram(error) => error.message(),
+        }
+    }
+}
+
+/// `AlleleSpecificAnnotationData.checkRefAlleles`.
+pub(crate) fn reference_allele_count(found: usize) -> String {
+    let count = if found == 0 { "no" } else { "multiple" };
+    format!("ERROR: {count} reference alleles found in annotation data\n")
 }
 
 /// `AS_BaseQualityRankSumTest`, `AS_MappingQualityRankSumTest` and `AS_ReadPosRankSumTest`.
@@ -415,18 +459,10 @@ pub fn annotate_raw_data(
 /// `AS_RankSumTest.parseRawDataString`: positional, over the alleles the caller supplies.
 ///
 /// The raw string's tokens line up with the allele list index for index, the reference's token
-/// being the empty one the leading delimiter creates. More tokens than alleles is the reference's
-/// `ArrayIndexOutOfBoundsException`.
+/// being the empty one the leading delimiter creates.
 ///
 /// Java's `parseRawDataString` takes an `AlleleSpecificAnnotationData` whose constructor has
 /// already checked the reference allele; the port takes the allele list and runs that check first.
-///
-/// Malformed input the Java throws on is not all refused here. The Java reads
-/// `rawListEntriesAsStringVector[j + 1]` without a bounds test and calls `Integer.parseInt` on it;
-/// the port skips a bin with no count and an unparsable bin, and reads an unparsable count as zero,
-/// which `add_count` then refuses as non-positive (a refusal, but not the Java's
-/// `NumberFormatException`). `rawDataString.charAt(0)` throws on an empty string; `starts_with`
-/// does not. No writer of this field produces any of these.
 pub fn parse_raw_data_string(
     alleles: &[Allele],
     raw: &str,
@@ -450,37 +486,33 @@ pub fn parse_raw_data_string(
 
     // `rawDataNoBrackets.split(AnnotationUtils.ALLELE_SPECIFIC_SPLIT_REGEX)`, no limit argument.
     let tokens = split_dropping_trailing_empties(without_brackets, ALLELE_SPECIFIC_RAW_DELIM);
-    if tokens.len() > alleles.len() {
-        return Err(AsRankSumError::TooManyAlleleSlots {
-            slots: tokens.len(),
-            alleles: alleles.len(),
-        });
-    }
     for (index, token) in tokens.iter().enumerate() {
-        // `alleleData.split(RAW_DELIM)`. Rust's `split` keeps trailing empty pieces where Java's
-        // drops them; the extra pieces are empty and the `is_empty` test below skips them.
-        let entries: Vec<&str> = token.split(RAW_DELIM).collect();
-        // Pairs of `bin,count`: `j` steps by two, Java's `j+=2`.
-        let mut j = 0usize;
-        while j < entries.len() {
-            if !entries[j].is_empty() {
-                let Ok(value) = entries[j].trim().parse::<f64>() else {
-                    // `Double.parseDouble` throws a NumberFormatException, which the reference does
-                    // not catch. No writer of this field produces one.
-                    j += 2;
-                    continue;
-                };
-                // A NaN bin is skipped here, which is the only reason `Histogram.add(d, count)`
-                // never sees one despite having no guard of its own.
-                if !value.is_nan() && j + 1 < entries.len() && !entries[j + 1].is_empty() {
-                    let count: i32 = entries[j + 1].trim().parse().unwrap_or(0);
-                    per_allele[index]
-                        .1
-                        .add_count(value, count)
-                        .map_err(AsRankSumError::Histogram)?;
-                }
+        let Some((_, histogram)) = per_allele.get_mut(index) else {
+            let alleles = alleles.len();
+            return Err(AsRankSumError::TooManyAlleleSlots { alleles });
+        };
+        // `alleleData.split(RAW_DELIM)`: pairs of `bin,count`.
+        let entries = split_dropping_trailing_empties(token, RAW_DELIM);
+        for (pair, entry) in entries.chunks(2).enumerate() {
+            if entry[0].is_empty() {
+                continue;
             }
-            j += 2;
+            let value = gatk_engine::variant_getters::java_double(&entry[0])
+                .map_err(|error| AsRankSumError::NotANumber(error.message()))?;
+            // A NaN bin is skipped here, which is the only reason `Histogram.add(d, count)`
+            // never sees one despite having no guard of its own.
+            if value.is_nan() {
+                continue;
+            }
+            let index = 2 * pair + 1;
+            let count = entry.get(1).ok_or(AsRankSumError::MissingCount { index })?;
+            if !count.is_empty() {
+                let count = count.trim();
+                let count = count.parse().map_err(|_| {
+                    AsRankSumError::NotANumber(format!("For input string: \"{count}\""))
+                })?;
+                (histogram.add_count(value, count)).map_err(AsRankSumError::Histogram)?;
+            }
         }
     }
     Ok(per_allele)

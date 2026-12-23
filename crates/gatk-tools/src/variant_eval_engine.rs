@@ -24,7 +24,9 @@
 use std::collections::BTreeMap;
 
 use gatk_engine::gatk_report::{Report, Sorting, Table, Value as ReportValue};
+use gatk_engine::variant_getters::attribute;
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::{as_double, as_double_list, as_int, AttributeError};
 use htsjdk_vcf::genotype_type::{
     is_monomorphic_in_samples, is_polymorphic_in_samples, GenotypeType,
 };
@@ -70,6 +72,17 @@ impl EvalError {
         EvalError {
             class: "org.broadinstitute.hellbender.exceptions.GATKException",
             message,
+            user: false,
+        }
+    }
+}
+
+/// What a typed accessor of a record's attributes throws.
+impl From<AttributeError> for EvalError {
+    fn from(error: AttributeError) -> EvalError {
+        EvalError {
+            class: error.class(),
+            message: error.message(),
             user: false,
         }
     }
@@ -200,13 +213,6 @@ fn is_filtered(vc: &VariantContext) -> bool {
     vc.is_filtered()
 }
 
-fn attribute<'a>(vc: &'a VariantContext, key: &str) -> Option<&'a Value> {
-    vc.attributes
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value)
-}
-
 fn value_text(value: &Value) -> String {
     crate::reference_confidence_merger::value_to_string(value)
 }
@@ -220,59 +226,6 @@ fn attribute_string(vc: &VariantContext, key: &str) -> Option<String> {
         ),
         other => value_text(other),
     })
-}
-
-/// `getAttributeAsInt(key, 0)`, which throws on text that is not a number.
-fn attribute_int(vc: &VariantContext, key: &str) -> Result<i64, String> {
-    match attribute(vc, key) {
-        None | Some(Value::Missing) => Ok(0),
-        Some(Value::Int(value)) => Ok(*value),
-        Some(Value::List(_)) => Err("java.lang.ClassCastException".to_string()),
-        Some(other) => {
-            let text = value_text(other);
-            if text == "." {
-                return Ok(0);
-            }
-            text.trim()
-                .parse()
-                .map_err(|_| format!("For input string: \"{text}\""))
-        }
-    }
-}
-
-/// `getAttributeAsDoubleList(key, 0.0)`.
-fn attribute_double_list(vc: &VariantContext, key: &str) -> Result<Vec<f64>, String> {
-    let values: Vec<Value> = match attribute(vc, key) {
-        None => return Ok(Vec::new()),
-        Some(Value::List(values)) => values.clone(),
-        Some(other) => vec![other.clone()],
-    };
-    values
-        .iter()
-        .map(|value| match value {
-            Value::Double(number) => Ok(*number),
-            Value::Int(number) => Ok(*number as f64),
-            Value::Missing => Ok(0.0),
-            other => {
-                let text = value_text(other);
-                if text == "." {
-                    Ok(0.0)
-                } else {
-                    text.trim()
-                        .parse()
-                        .map_err(|_| format!("For input string: \"{text}\""))
-                }
-            }
-        })
-        .collect()
-}
-
-/// `getAttributeAsDouble(key, 0.0)`.
-fn attribute_double(vc: &VariantContext, key: &str) -> f64 {
-    attribute_double_list(vc, key)
-        .ok()
-        .and_then(|values| values.first().copied())
-        .unwrap_or(0.0)
 }
 
 /// `BaseUtils.simpleBaseToBaseIndex`.
@@ -605,14 +558,14 @@ impl Stratifier {
                 };
                 let mut ac: i64 = 0;
                 if is_biallelic(eval) {
-                    if attribute(eval, "MLEAC").is_some() {
-                        if let Ok(value) = attribute_int(eval, "MLEAC") {
-                            ac = value.min(*nchrom);
-                        }
-                    } else if attribute(eval, "AC").is_some() {
-                        if let Ok(value) = attribute_int(eval, "AC") {
-                            ac = value;
-                        }
+                    let likeliest = attribute(eval, "MLEAC");
+                    match as_int(likeliest.or_else(|| attribute(eval, "AC")), 0).map(i64::from) {
+                        Ok(count) if likeliest.is_some() => ac = count.min(*nchrom),
+                        Ok(count) => ac = count,
+                        // Several counts for one allele are passed over; text that is no number
+                        // is not.
+                        Err(AttributeError::ClassCast(_)) => {}
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 if ac == 0 && eval.is_variant() {
@@ -637,10 +590,13 @@ impl Stratifier {
                     return Ok(Vec::new());
                 };
                 let frequency = (|| -> Result<f64, String> {
-                    let mut frequency = max_of(&attribute_double_list(eval, "AF")?)?;
+                    let max_af = |vc| {
+                        max_of(&as_double_list(attribute(vc, "AF"), 0.0).map_err(|e| e.message())?)
+                    };
+                    let mut frequency = max_af(eval)?;
                     if *use_comp {
                         frequency = match comp {
-                            Some(comp) => max_of(&attribute_double_list(comp, "AF")?)?,
+                            Some(comp) => max_af(comp)?,
                             None => 0.0,
                         };
                     }
@@ -670,7 +626,7 @@ impl Stratifier {
                 let is_cpg = site.reference_start_bases.starts_with(b"CG");
                 vec![s(ALL), s(if is_cpg { "CpG" } else { "non_CpG" })]
             }
-            StratKind::Degeneracy => degeneracy_states(eval),
+            StratKind::Degeneracy => degeneracy_states(eval)?,
             StratKind::EvalFeatureInput => vec![s(eval_name)],
             StratKind::Family => vec![State::Str(family.unwrap_or("null").to_string())],
             StratKind::Filter => {
@@ -868,18 +824,17 @@ fn degeneracy_table(amino_acid: &str, frame: i64) -> Option<&'static str> {
     })
 }
 
-fn degeneracy_states(eval: Option<&VariantContext>) -> Vec<State> {
+fn degeneracy_states(eval: Option<&VariantContext>) -> Result<Vec<State>, AttributeError> {
     let mut states = vec![s(ALL)];
-    let Some(eval) = eval else { return states };
-    if !eval.is_variant() {
-        return states;
-    }
+    let Some(eval) = eval.filter(|eval| eval.is_variant()) else {
+        return Ok(states);
+    };
     let mut kind: Option<String> = None;
     let mut amino_acid: Option<String> = None;
     let mut frame: Option<i64> = None;
     if attribute(eval, "refseq.functionalClass").is_some() {
         amino_acid = attribute_string(eval, "refseq.variantAA");
-        frame = Some(attribute_int(eval, "refseq.frame").unwrap_or(0));
+        frame = Some(as_int(attribute(eval, "refseq.frame"), 0)?.into());
     } else if attribute(eval, "refseq.functionalClass_1").is_some() {
         let mut id = 1;
         loop {
@@ -896,8 +851,8 @@ fn degeneracy_states(eval: Option<&VariantContext>) -> Vec<State> {
                     amino_acid = attribute_string(eval, &format!("refseq.variantAA_{id}"));
                     if amino_acid.is_some() {
                         let frame_key = format!("refseq.frame_{id}");
-                        if attribute(eval, &frame_key).is_some() {
-                            frame = Some(attribute_int(eval, &frame_key).unwrap_or(0));
+                        if let Some(value) = attribute(eval, &frame_key) {
+                            frame = Some(as_int(Some(value), 0)?.into());
                         }
                     }
                 }
@@ -921,7 +876,7 @@ fn degeneracy_states(eval: Option<&VariantContext>) -> Vec<State> {
             states.push(s("null"));
         }
     }
-    states
+    Ok(states)
 }
 
 fn functional_class_states(eval: Option<&VariantContext>) -> Vec<State> {
@@ -1837,7 +1792,7 @@ impl Evaluator {
                 }
                 if vc.genotypes.is_empty() {
                     af.called += 1;
-                    af.sum += attribute_double(vc, "AF");
+                    af.sum += as_double(attribute(vc, "AF"), 0.0)?;
                 }
             }
             _ => {}
@@ -2039,7 +1994,7 @@ impl Evaluator {
             }
             Evaluator::ValidationReport(report) => {
                 let Some(comp) = comp else { return Ok(()) };
-                let eval_status = site_status(eval);
+                let eval_status = site_status(eval)?;
                 let do_subset = !comp.genotypes.is_empty()
                     && !samples_for_evaluation.is_empty()
                     && samples_for_evaluation
@@ -2050,9 +2005,9 @@ impl Evaluator {
                         comp,
                         samples_for_evaluation,
                         false,
-                    )))
+                    )))?
                 } else {
-                    site_status(Some(comp))
+                    site_status(Some(comp))?
                 };
                 report.counts[comp_status][eval_status] += 1;
             }
@@ -2582,28 +2537,20 @@ impl TiTv {
 }
 
 /// `ValidationReport.calcSiteStatus`: NO_CALL, FILTERED, MONO or POLY, as ordinals.
-fn site_status(vc: Option<&VariantContext>) -> usize {
-    let Some(vc) = vc else { return 0 };
+fn site_status(vc: Option<&VariantContext>) -> Result<usize, AttributeError> {
+    let Some(vc) = vc else { return Ok(0) };
     if is_filtered(vc) {
-        return 1;
+        return Ok(1);
     }
     if is_monomorphic_in_samples(vc) {
-        return 2;
+        return Ok(2);
     }
-    if !vc.genotypes.is_empty() {
-        return 3;
-    }
-    if attribute(vc, "AC").is_some() {
-        if vc.alleles.len() > 2 {
-            return 3;
+    match attribute(vc, "AC") {
+        Some(count) if vc.genotypes.is_empty() && vc.alleles.len() == 2 => {
+            Ok(if as_int(Some(count), 0)? > 0 { 3 } else { 2 })
         }
-        return if attribute_int(vc, "AC").unwrap_or(0) > 0 {
-            3
-        } else {
-            2
-        };
+        _ => Ok(3),
     }
-    3
 }
 
 /// `GenomeLoc.reciprocialOverlapFraction`.

@@ -89,6 +89,23 @@ pub enum RawMqError {
     Malformed { raw: String },
 }
 
+impl RawMqError {
+    pub fn class(&self) -> &'static str {
+        "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            RawMqError::WrongNumberOfValues { found } => format!(
+                "Bad input: Raw value for annotation has {found} values, expected {NUM_LIST_ENTRIES}"
+            ),
+            RawMqError::Malformed { raw } => {
+                format!("Bad input: malformed RAW_MQandDP annotation: {raw}")
+            }
+        }
+    }
+}
+
 /// `RMSMappingQuality.calculateRawData`: the `(sum of squares, reads used)` tuple, over every
 /// sample's reads in matrix order.
 ///

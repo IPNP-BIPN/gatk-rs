@@ -39,7 +39,7 @@
 //! gcnvkernel GATK's own scripts (`src/python/`, verbatim), as the reference does, and the
 //! segmenter's native port (`gatk_tools::gcnv_segments`) stays a library for now.
 use super::extract_variant_annotations_runner::{
-    labelled_walker_start, matrix, metadata, reduced, validate_output_files, LabelledStart,
+    datum, labelled_walker_start, matrix, metadata, reduced, validate_output_files, LabelledStart,
 };
 use super::*;
 use gatk_engine::temporary::make_in;
@@ -1722,8 +1722,8 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
             extracted.push(
                 found
                     .iter()
-                    .map(|e| extract::row(&reduced_record, e, &names, allele_specific))
-                    .collect(),
+                    .map(|e| datum(&record, &reduced_record, e, &names, allele_specific))
+                    .collect::<Result<_, _>>()?,
             );
         }
     }

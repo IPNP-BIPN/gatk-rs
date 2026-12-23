@@ -74,6 +74,57 @@ pub(super) fn reduced(record: &htsjdk_vcf::variant::VariantContext) -> extract::
     }
 }
 
+/// `LabeledVariantAnnotationsDatum`: the row of one extracted entry. An annotation that is no
+/// number is a `NaN`, but a list read as one number is refused, and so is a list shorter than the
+/// alternates.
+pub(super) fn datum(
+    record: &htsjdk_vcf::variant::VariantContext,
+    reduced: &extract::Record,
+    extracted: &extract::Extracted,
+    names: &[String],
+    allele_specific: bool,
+) -> Result<extract::Row, Thrown> {
+    use gatk_engine::variant_getters::{attribute, string_as_double};
+    use htsjdk_vcf::attributes::{as_double, as_list, AttributeError};
+
+    for name in names {
+        let value = attribute(record, name);
+        let read = if allele_specific && name.starts_with(extract::ALLELE_SPECIFIC_PREFIX) {
+            let values = as_list(value);
+            let mut alternates = reduced.alternates.iter();
+            let index = alternates.position(|alternate| *alternate == extracted.alternates[0]);
+            let index = index.expect("one of the record's own alternates");
+            match values.get(index) {
+                Some(value) => string_as_double(value),
+                None if values.is_empty() => continue,
+                None => {
+                    return Err(Thrown::non_user(
+                        "java.lang.IndexOutOfBoundsException",
+                        match value {
+                            Some(htsjdk_vcf::variant::Value::List(_)) => {
+                                format!("Index {index} out of bounds for length {}", values.len())
+                            }
+                            _ => format!("Index: {index}, Size: 1"),
+                        },
+                    ))
+                }
+            }
+        } else {
+            as_double(value, f64::NAN)
+        };
+        if let Err(error @ AttributeError::ClassCast(_)) = read {
+            return Err(Thrown::user(format!(
+                "Could not extract annotation {name} from variant context: {}. Encountered \
+                 exception: {}: {}",
+                java_variant_context_string(record, "Unknown"),
+                error.class(),
+                error.message()
+            )));
+        }
+    }
+    Ok(extract::row(reduced, extracted, names, allele_specific))
+}
+
 /// `hasGenotypes` and `isPolymorphicInSamples` of a resource record.
 fn genotype_facts(record: &htsjdk_vcf::variant::VariantContext) -> (bool, bool) {
     let has = record.genotypes.iter().next().is_some();
@@ -547,8 +598,8 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
             labeled.push(
                 labeled_found
                     .iter()
-                    .map(|e| extract::row(&reduced_record, e, &names, allele_specific))
-                    .collect(),
+                    .map(|e| datum(record, &reduced_record, e, &names, allele_specific))
+                    .collect::<Result<_, _>>()?,
             );
             // `writeExtractedVariantToVCF`: the reference and the labelled alternates, flagged
             // with the union of their labels.
@@ -575,18 +626,21 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
             written.push(out);
         }
         if maximum > 0 {
-            let unlabeled: Vec<extract::Row> = found
-                .iter()
-                .filter(|e| e.labels.is_empty())
-                .map(|e| extract::row(&reduced_record, e, &names, allele_specific))
-                .collect();
+            let unlabeled: Vec<&extract::Extracted> =
+                found.iter().filter(|e| e.labels.is_empty()).collect();
+            let rows = || -> Result<Vec<extract::Row>, Thrown> {
+                let row = |e: &&extract::Extracted| {
+                    datum(record, &reduced_record, e, &names, allele_specific)
+                };
+                unlabeled.iter().map(row).collect()
+            };
             if !unlabeled.is_empty() {
                 if unlabeled_index < maximum {
-                    reservoir.push(unlabeled);
+                    reservoir.push(rows()?);
                 } else {
                     let j = random.next_int_bound(unlabeled_index as i32) as usize;
                     if j < maximum {
-                        reservoir[j] = unlabeled;
+                        reservoir[j] = rows()?;
                     }
                 }
                 unlabeled_index += 1;

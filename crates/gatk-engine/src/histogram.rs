@@ -62,16 +62,34 @@ use std::collections::BTreeMap;
 const BIN_EPSILON: f64 = 0.01;
 
 /// What the reference raises as `GATKException`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistogramError {
     /// A bin index outside `int` range: "Histogram values are suspiciously extreme". Reachable
     /// from a value near the limits of a `double`, since the bin index is the value divided by the
     /// bin size.
-    ValueTooExtreme,
+    ValueTooExtreme(String),
     /// `add(value, count)` with a count below one.
     NonPositiveCount,
     /// `add(other)` where the two bin sizes differ.
     MismatchedBinSize,
+}
+
+impl HistogramError {
+    fn too_extreme(value: f64) -> Self {
+        HistogramError::ValueTooExtreme(crate::tsv_table::java_double_to_string(value))
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            HistogramError::ValueTooExtreme(value) => format!(
+                "Histogram values are suspiciously extreme.  Failed to add {value} to the Histogram."
+            ),
+            HistogramError::NonPositiveCount => {
+                "Cannot add non-positive counts to Histogram.".to_string()
+            }
+            HistogramError::MismatchedBinSize => "Histogram bin sizes are mismatched".to_string(),
+        }
+    }
 }
 
 /// `CompressedDataList<Integer>`: a map from value to count, iterated and printed in **sorted**
@@ -279,7 +297,7 @@ impl Histogram {
         }
         let key = self.binned_value(d);
         if !Self::valid_bin_key(key) {
-            return Err(HistogramError::ValueTooExtreme);
+            return Err(HistogramError::too_extreme(d));
         }
         self.data.add(key as i32);
         Ok(())
@@ -293,7 +311,7 @@ impl Histogram {
         }
         let key = self.binned_value(d);
         if !Self::valid_bin_key(key) {
-            return Err(HistogramError::ValueTooExtreme);
+            return Err(HistogramError::too_extreme(d));
         }
         self.data.add_count(key as i32, count);
         Ok(())
@@ -329,7 +347,7 @@ impl Histogram {
     pub fn get(&self, d: f64) -> Result<Option<i32>, HistogramError> {
         let key = self.binned_value(d);
         if !Self::valid_bin_key(key) {
-            return Err(HistogramError::ValueTooExtreme);
+            return Err(HistogramError::too_extreme(d));
         }
         // The map's `.get` yields a reference to the count or nothing; `.copied()` turns that
         // into the count itself or nothing.

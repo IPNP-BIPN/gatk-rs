@@ -35,6 +35,7 @@ use std::collections::VecDeque;
 
 use gatk_engine::allele_frequency_calculator::{AfCalculationResult, AlleleFrequencyCalculator};
 use gatk_engine::genotype_index::{canonical_genotypes, genotype_count, subsetted_pl_indices};
+use gatk_engine::subset_alleles::{parse_counts, subset_sac_alleles, values_at};
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
@@ -94,6 +95,45 @@ pub enum EngineError {
     Limitation(String),
 }
 
+impl From<gatk_engine::genotype_index::GenotypeIndexError> for EngineError {
+    fn from(error: gatk_engine::genotype_index::GenotypeIndexError) -> Self {
+        EngineError::Runtime {
+            class: error.java_class().to_string(),
+            message: error.message(),
+        }
+    }
+}
+
+impl From<gatk_annotation::heterozygosity::LikelihoodsTooShort> for EngineError {
+    fn from(error: gatk_annotation::heterozygosity::LikelihoodsTooShort) -> Self {
+        let (index, length) = (error.index, error.length);
+        gatk_engine::genotype_index::GenotypeIndexError::IndexOutOfBounds { index, length }.into()
+    }
+}
+
+/// Refusals that know the class and the message the reference throws.
+macro_rules! thrown_as_they_are {
+    ($($error:ty),* $(,)?) => {$(
+        impl From<$error> for EngineError {
+            fn from(error: $error) -> Self {
+                EngineError::Runtime {
+                    class: error.class().to_string(),
+                    message: error.message(),
+                }
+            }
+        }
+    )*};
+}
+
+thrown_as_they_are!(
+    htsjdk_vcf::attributes::AttributeError,
+    gatk_engine::variant_getters::NonNumericValue,
+    gatk_annotation::mapping_quality::RawMqError,
+    gatk_annotation::allele_specific_rank_sum::AsRankSumError,
+    gatk_annotation::allele_specific_strand_bias::AsStrandBiasError,
+    gatk_annotation::allele_specific_site_statistics::AsSiteStatisticError,
+);
+
 impl From<gatk_engine::allele_frequency_calculator::AfCalcError> for EngineError {
     fn from(error: gatk_engine::allele_frequency_calculator::AfCalcError) -> Self {
         EngineError::Runtime {
@@ -114,6 +154,11 @@ pub struct GenotypingEngine {
     genotype_priors: Option<GenotypePriors>,
     /// `--use-posteriors-to-calculate-qual`.
     use_posteriors_to_calculate_qual: bool,
+}
+
+/// An `int[]` attribute.
+fn int_list(values: &[i32]) -> Value {
+    Value::List((values.iter().map(|value| Value::Int(i64::from(*value)))).collect())
 }
 
 fn is_span_del(allele: &Allele) -> bool {
@@ -643,14 +688,16 @@ pub fn subset_alleles_with_priors(
                 })
         })
         .collect::<Result<_, _>>()?;
-    let index_error =
-        |error: gatk_engine::genotype_index::GenotypeIndexError| EngineError::Runtime {
-            class: error.java_class().to_string(),
-            message: error.message(),
-        };
     // `getNewAlleleBasedReadCountAnnotation`: the reads of `<NON_REF>` are dropped, so that a merge
     // does not count them again under other alleles.
     let kept_non_ref = alleles_to_keep.iter().position(|a| *a == non_ref());
+    let kept_counts = |old: &[i32]| -> Result<Vec<i32>, EngineError> {
+        let mut new = values_at(old, kept.iter().copied())?;
+        if let Some(index) = kept_non_ref {
+            new[index] = 0;
+        }
+        Ok(new)
+    };
     let mut out = Vec::with_capacity(genotypes.len());
     for g in genotypes {
         let ploidy = if g.ploidy() > 0 {
@@ -658,8 +705,8 @@ pub fn subset_alleles_with_priors(
         } else {
             default_ploidy
         };
-        let indices = subsetted_pl_indices(ploidy, &kept).map_err(index_error)?;
-        let expected = genotype_count(ploidy, original_alleles.len()).map_err(index_error)?;
+        let indices = subsetted_pl_indices(ploidy, &kept)?;
+        let expected = genotype_count(ploidy, original_alleles.len())?;
 
         let mut new_likelihoods: Option<Vec<f64>> = None;
         let mut new_log10_gq = f64::NEG_INFINITY;
@@ -690,24 +737,9 @@ pub fn subset_alleles_with_priors(
             if !allele_based_length_annotations.contains(key) {
                 remapped.push((key.clone(), value.clone()));
             } else if key == "F1R2" || key == "F2R1" {
-                let counts: Vec<i32> = crate::reference_confidence_merger::value_to_string(value)
-                    .split(',')
-                    .map(|count| count.trim().parse().unwrap_or(0))
-                    .collect();
-                remapped.push((
-                    key.clone(),
-                    Value::List(
-                        kept.iter()
-                            .enumerate()
-                            .map(|(new, index)| match counts.get(*index) {
-                                Some(count) if Some(new) != kept_non_ref => {
-                                    Value::Int(i64::from(*count))
-                                }
-                                _ => Value::Int(0),
-                            })
-                            .collect(),
-                    ),
-                ));
+                let old =
+                    parse_counts(&crate::reference_confidence_merger::value_to_string(value))?;
+                remapped.push((key.clone(), int_list(&kept_counts(&old)?)));
             } else if key == "AF" {
                 removed_allele_fraction = true;
             }
@@ -730,16 +762,16 @@ pub fn subset_alleles_with_priors(
             priors,
         )?;
 
-        if g.extended.iter().any(|(key, _)| key == "SAC") {
-            return Err(EngineError::Limitation(
-                "subsetting SAC to the alleles kept is not ported yet.".to_string(),
-            ));
+        if let Some((_, sac)) = g.extended.iter().find(|(key, _)| key == "SAC") {
+            let sac = crate::reference_confidence_merger::value_to_string(sac);
+            let sac = int_list(&subset_sac_alleles(&sac, original_alleles.len(), &kept)?);
+            match built.extended.iter_mut().find(|(key, _)| key == "SAC") {
+                Some((_, value)) => *value = sac,
+                None => built.extended.push(("SAC".to_string(), sac)),
+            }
         }
         if let (Some(ad), true) = (&g.ad, built.ad.is_some()) {
-            let mut new_ad: Vec<i32> = kept.iter().map(|index| ad[*index]).collect();
-            if let Some(index) = kept_non_ref {
-                new_ad[index] = 0;
-            }
+            let new_ad = kept_counts(ad)?;
             // "if we have recalculated AD and the original genotype had AF but was then removed,
             // then recalculate AF based on AD counts", without the reference's entry.
             if removed_allele_fraction {
