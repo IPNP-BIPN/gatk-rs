@@ -394,6 +394,10 @@ pub(crate) fn assert_writable(path: &str) -> Result<(), Thrown> {
 
 /// A VCF's whole text, block-compressed or not, as `VCFFileReader` reads it.
 pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
+    whole_text(path).map(gatk_tools::feature_codec::declare_pl)
+}
+
+fn whole_text(path: &str) -> Result<String, Thrown> {
     if crate::bcf::is_bcf(path) {
         return crate::bcf::read_as_text(path);
     }

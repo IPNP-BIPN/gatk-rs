@@ -573,6 +573,8 @@ pub struct Definition {
     default_value_as_string: String,
     /// `hasBeenSet`.
     has_been_set: bool,
+    /// `originalCommandLineValues`: what the command line gave, when a file of values was among it.
+    original_values: Option<Vec<String>>,
 }
 
 impl Definition {
@@ -599,6 +601,7 @@ impl Definition {
             value: initial,
             default_value_as_string,
             has_been_set: false,
+            original_values: None,
         }
     }
 
@@ -645,6 +648,12 @@ impl Definition {
     /// `getHasBeenSet()`.
     pub fn has_been_set(&self) -> bool {
         self.has_been_set
+    }
+
+    /// `getOriginalCommandLineValues()`, which `getCommandLine` prints in place of the values a
+    /// file gave.
+    pub fn original_values(&self) -> Option<&[String]> {
+        self.original_values.as_deref()
     }
 
     /// `hasBoundedRange()`.
@@ -789,6 +798,7 @@ impl Definition {
                     .iter()
                     .any(|extension| raw.ends_with(extension))
                 {
+                    self.original_values = Some(values.to_vec());
                     load_collection_list_file(&raw, files)?
                 } else {
                     vec![raw]

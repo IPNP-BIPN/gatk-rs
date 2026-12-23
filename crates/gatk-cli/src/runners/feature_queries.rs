@@ -164,6 +164,8 @@ pub(super) struct FeatureQueries {
     /// The lines a VCF's codec has read, which its refusals count: the header's, and each line as
     /// often as a query decoded it.
     lines: usize,
+    /// The file is a VCF 3.3, whose lines are put in version 4's words.
+    vcf3: bool,
     /// `None` for a file without one, which the first query refuses and nothing before it: with a
     /// `-L` that holds no record, GATK takes an unindexed BED (measured).
     index: Option<Index>,
@@ -197,7 +199,8 @@ impl FeatureQueries {
             LineReader::new(Box::new(BufReader::new(text)), true)
         } else {
             LineReader::new(Box::new(file), false)
-        };
+        }
+        .of(path);
         let mut magic = [0; 4];
         if open()?.read_exact(&mut magic).is_ok() && &magic == b"BCF\x02" {
             return Self::bcf(path);
@@ -271,6 +274,7 @@ impl FeatureQueries {
         };
         Ok(FeatureQueries {
             lines: read,
+            vcf3: gatk_tools::feature_codec::is_vcf3(path),
             ..Self::new(path, codec, index, Vec::new())
         })
     }
@@ -280,6 +284,7 @@ impl FeatureQueries {
             path: path.to_string(),
             codec,
             lines: 0,
+            vcf3: false,
             index,
             lookahead: LOOKAHEAD,
             cached: None,
@@ -372,6 +377,11 @@ impl FeatureQueries {
         // The first feature a query gives names the contig it is taken to be on, and one on another
         // ends the block.
         let mut named = None;
+        if self.vcf3 {
+            for text in &mut texts {
+                *text = gatk_engine::vcf3::lines(text);
+            }
+        }
         for text in &texts {
             for found in self.codec.features(text, self.lines) {
                 self.lines += 1;
@@ -436,28 +446,6 @@ impl FeatureQueries {
         read.ok()
     }
 
-    /// The spans of the features overlapping `contig:start-end`.
-    pub(super) fn over(
-        &mut self,
-        contig: &str,
-        start: i32,
-        end: i32,
-    ) -> Result<Vec<(i32, i32)>, Thrown> {
-        self.query(contig, start, end)?;
-        self.found.drain(..self.last);
-        self.last = 0;
-        Ok((self.found.iter())
-            .filter(|(name, from, to)| name == contig && *from <= end && start <= *to)
-            .map(|(_, from, to)| (*from, *to))
-            .collect())
-    }
-
-    /// The features the queries since the last call read, for a caller that keeps them all.
-    pub(super) fn taken(&mut self) -> Vec<(String, i32, i32)> {
-        self.last = 0;
-        std::mem::take(&mut self.found)
-    }
-
     /// `getValues(contig:start-end)` of a VCF: the records that overlap it, genotypes aside.
     pub(super) fn records(
         &mut self,
@@ -480,6 +468,28 @@ impl FeatureQueries {
             .take_while(|record| bcf || record.start <= i64::from(end))
             .filter(|record| record.contig == contig && record.start <= i64::from(end));
         Ok(near.filter(|record| !before(record)).collect())
+    }
+
+    /// The spans of the features overlapping `contig:start-end`.
+    pub(super) fn over(
+        &mut self,
+        contig: &str,
+        start: i32,
+        end: i32,
+    ) -> Result<Vec<(i32, i32)>, Thrown> {
+        self.query(contig, start, end)?;
+        self.found.drain(..self.last);
+        self.last = 0;
+        Ok((self.found.iter())
+            .filter(|(name, from, to)| name == contig && *from <= end && start <= *to)
+            .map(|(_, from, to)| (*from, *to))
+            .collect())
+    }
+
+    /// The features the queries since the last call read, for a caller that keeps them all.
+    pub(super) fn taken(&mut self) -> Vec<(String, i32, i32)> {
+        self.last = 0;
+        std::mem::take(&mut self.found)
     }
 
     /// The features the queries since the last call found, with those a later query inside the last
@@ -553,6 +563,7 @@ pub(super) struct VariantInput {
     pub(super) path: String,
     pub(super) file: Box<htsjdk_vcf::reader::VcfFile>,
     lines: usize,
+    vcf3: bool,
     index: Option<Index>,
 }
 
@@ -561,6 +572,7 @@ impl VariantInput {
         let FeatureQueries {
             codec,
             lines,
+            vcf3,
             index,
             ..
         } = FeatureQueries::open(path)?;
@@ -570,6 +582,7 @@ impl VariantInput {
                     path: path.to_string(),
                     file,
                     lines,
+                    vcf3,
                     index,
                 })
             }
@@ -596,6 +609,7 @@ impl VariantInput {
         let records = Records::new(Body::Text("".lines()), &self.file, self.lines);
         VariantQueries {
             path: &self.path,
+            vcf3: self.vcf3,
             index: self.index.as_mut(),
             records: calls.of(records, &self.file),
             cached: None,
@@ -616,6 +630,8 @@ const HELD_TEXT: usize = 32 << 20;
 /// codec refuses there; what it finds is held as text, and decoded once a driving record meets it.
 pub(super) struct VariantQueries<'a> {
     path: &'a str,
+    /// Its lines are put in version 4's words.
+    vcf3: bool,
     index: Option<&'a mut Index>,
     records: Records<'a>,
     /// What the cache covers: from the last driving record to where the last read stopped.
@@ -771,6 +787,7 @@ impl VariantQueries<'_> {
     ) -> Result<(), Thrown> {
         let Self {
             path,
+            vcf3,
             index: Some(index),
             records,
             cut,
@@ -795,6 +812,10 @@ impl VariantQueries<'_> {
             if covered.is_some() && cut.is_some() {
                 return Ok(false);
             }
+            let line = &*match vcf3 {
+                true => gatk_engine::vcf3::line(line),
+                false => line.into(),
+            };
             let met = records.met(line).map_err(|failure| {
                 let place = match (&named, last) {
                     (Some(name), Some((from, stop))) => {

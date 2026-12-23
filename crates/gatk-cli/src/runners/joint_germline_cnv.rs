@@ -889,7 +889,7 @@ fn joint_germline_cnv_run(parser: &Parser, stream: bool) -> Outcome {
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut header, &mut written);
     let out = write_vcf_honouring_lenient(parser, &header, &written)?;
-    write_variant_output(parser, &output, &out)?;
+    write_variant_output_indexed_by(parser, &output, &out, driving.index_contigs())?;
     result?;
     // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
     Ok(None)

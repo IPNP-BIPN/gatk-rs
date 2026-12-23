@@ -20,6 +20,7 @@ use super::*;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::lean_record::{self, AsRead, Fields, Lean};
 use gatk_engine::reads::{ask_for_contigs, ReadsError, Records};
+use gatk_engine::two_bit::{TwoBitError, TwoBitReference};
 use gatk_tools::external_sort::{file_order, Placed, SortedRead};
 use gatk_tools::filter_resolution::ResolvedFilter;
 use gatk_tools::sam_output::not_written;
@@ -29,20 +30,62 @@ use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` refuses a missing
-/// FASTA by the path as given rather than by its `file://` URI.
+/// `ReferenceTwoBitSparkSource`, opened.
+fn two_bit(path: &str) -> Result<TwoBitReference, Thrown> {
+    TwoBitReference::open(std::path::Path::new(path)).map_err(|error| match error {
+        TwoBitError::User(message) => Thrown::user(message),
+        TwoBitError::Short => Thrown {
+            failure: Failure::Other,
+            exception: "java.nio.BufferUnderflowException",
+            message: None,
+        },
+    })
+}
+
+/// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` names a FASTA by the
+/// path as given rather than by its `file://` URI, and never asks for its index. A `.2bit` file has
+/// its contigs in itself, whatever stands beside it.
 fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
-    if let Some(path) = argument(parser, "reference") {
-        if !std::path::Path::new(&path).exists() {
-            return Err(Thrown {
-                failure: Failure::User,
-                exception:
-                    "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
-                message: Some(format!("The specified fasta file ({path}) does not exist.")),
-            });
-        }
+    let Some(path) = argument(parser, "reference") else {
+        return Ok(None);
+    };
+    let refused = |exception, message| Thrown {
+        failure: Failure::User,
+        exception,
+        message: Some(message),
+    };
+    if path.ends_with(".2bit") {
+        let mut header = SamHeader::default();
+        header.sequences = (two_bit(&path)?.sequences())
+            .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(name, length as i32))
+            .collect();
+        return Ok(Some(header));
     }
-    reference_dictionary(parser)
+    let Ok(dictionary) = dictionary_path(&path) else {
+        return Err(Thrown::user(format!(
+            "Couldn't read the given reference, reference must be a .fasta or .2bit file.\n \
+             Reference provided was: {path}"
+        )));
+    };
+    if !std::path::Path::new(&path).exists() {
+        return Err(refused(
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
+            format!("The specified fasta file ({path}) does not exist."),
+        ));
+    }
+    // `AbstractFastaSequenceFile.findSequenceDictionary`, which takes either name.
+    let beside = [dictionary, format!("{path}.dict")];
+    let Some(dictionary) = (beside.iter()).find(|name| std::path::Path::new(name).exists()) else {
+        return Err(refused(
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingReferenceDictFile",
+            format!(
+                "Fasta dict file for reference {path} does not exist. Please see \
+                 https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format \
+                 for help creating it."
+            ),
+        ));
+    };
+    dictionary_at(&path, dictionary).map(Some)
 }
 
 /// `LibraryIdGenerator.UNKNOWN_LIBRARY`.
@@ -375,6 +418,18 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
     let every_read = |filter: &ResolvedFilter| filter.name == "AllowAllReadsReadFilter";
     if counts && intervals.is_empty() && filters.iter().all(every_read) {
         source.leave_cigars();
+    }
+
+    // `addReferenceFilesForSpark`, which looks for the dictionary beside a FASTA: no `.2bit` here.
+    let ships = [
+        "BaseRecalibratorSpark",
+        "BQSRPipelineSpark",
+        "HaplotypeCallerSpark",
+        "PileupSpark",
+        "ReadsPipelineSpark",
+    ];
+    if let (true, Some(path)) = (ships.contains(&tool), argument(parser, "reference")) {
+        dictionary_path(&path)?;
     }
 
     Ok(SparkStart {
@@ -2473,12 +2528,7 @@ fn write_sv_vcf(
         text.push('\n');
     }
     let text = gatk_engine::vcf_text::fill_text(&text);
-    std::fs::write(output, text.as_bytes()).map_err(|error| {
-        Thrown::user(format!(
-            "Could not create file at path:{output} due to {output} ({})",
-            java_io_reason(&error)
-        ))
-    })
+    create_file(output, text.as_bytes())
 }
 
 /// `DiscoverVariantsFromContigAlignmentsArgumentCollection.validate`.
@@ -3001,16 +3051,14 @@ fn load_cnv_calls(
 /// `ReferenceMultiSparkSource`: a `.2bit` reference by its name, or a FASTA.
 enum SparkReference {
     Fasta(Box<dyn gatk_engine::reference::Fasta>),
-    TwoBit(gatk_engine::two_bit::TwoBitReference),
+    TwoBit(TwoBitReference),
 }
 
 impl SparkReference {
     fn open(path: &str) -> Result<SparkReference, Thrown> {
         let file = std::path::Path::new(path);
         if path.ends_with(".2bit") {
-            return gatk_engine::two_bit::TwoBitReference::open(file)
-                .map(SparkReference::TwoBit)
-                .map_err(Thrown::user);
+            return two_bit(path).map(SparkReference::TwoBit);
         }
         gatk_engine::reference::open_fasta(file)
             .map(SparkReference::Fasta)
@@ -3037,7 +3085,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     spark_context(parser)?;
     // `initializeToolInputs` runs before `runTool`: the reference, `--input` for its dictionary,
     // and the intervals against the best of the two, which none at all cannot resolve.
-    let reference = reference_dictionary(parser)?;
+    let reference = spark_reference_dictionary(parser)?;
     let reads = match arguments(parser, "input").first() {
         Some(input) => Some(spark_reads_header(parser, input)?.header().clone()),
         None => None,
@@ -3105,9 +3153,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     };
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
     let database = pathseq_taxonomy(parser)?;
-    let write = |path: &str, text: &str| {
-        std::fs::write(path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))
-    };
+    let write = |path: &str, text: &str| create_file(path, text.as_bytes());
     if let Some(path) = argument(parser, "score-warnings") {
         write(&path, &score::missing_accessions(&contigs, &database))?;
     }
@@ -3360,7 +3406,7 @@ fn pathseq_run_filter<P: Fn(usize) -> (u32, u32)>(
             format!("Started on: {}", java_display_now()),
         ];
         let text = filter::metrics_file(&filtered.metrics, &headers);
-        std::fs::write(&path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+        create_file(&path, text.as_bytes())?;
     }
     Ok(filtered)
 }
@@ -3415,9 +3461,7 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     let names: Vec<String> = microbe.sequences.iter().map(|s| s.name.clone()).collect();
 
     let database = pathseq_taxonomy(parser)?;
-    let write = |path: &str, text: &str| {
-        std::fs::write(path, text).map_err(|error| Thrown::user(format!("{path}: {error}")))
-    };
+    let write = |path: &str, text: &str| create_file(path, text.as_bytes());
     if let Some(path) = argument(parser, "score-warnings") {
         write(&path, &score::missing_accessions(&names, &database))?;
     }
@@ -5898,9 +5942,7 @@ fn save_spark_metrics(parser: &Parser, text: &str) -> Result<(), Thrown> {
             "Null object is not allowed here.",
         ));
     };
-    std::fs::write(&output, text).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })
+    create_file(&output, text.as_bytes())
 }
 
 /// The `saveResults` of the three Spark metrics tools with a `--chart`: the metrics, then the
@@ -6180,9 +6222,7 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
 }
 
 fn write_multiple_metrics(output: &str, text: &str) -> Result<(), Thrown> {
-    std::fs::write(output, text).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })
+    create_file(output, text.as_bytes())
 }
 
 /// `CollectInsertSizeMetricsSpark.runTool`: `MetricsCollectorSparkTool`'s lifecycle over

@@ -374,6 +374,38 @@ fn json_string_list(items: &[String]) -> String {
 }
 
 impl VidMap {
+    /// `regenerateVidUsingContigList`: the contigs kept, in their order, one after another.
+    pub fn retain_contigs(&mut self, keep: impl Fn(&str) -> bool) {
+        self.contigs.retain(|contig| keep(&contig.name));
+        let mut offset = 0;
+        for contig in &mut self.contigs {
+            contig.offset = offset;
+            offset += contig.length;
+        }
+    }
+
+    /// `coalesceContigsIntoNumPartitions`: the first and last column of each array. An array is
+    /// closed by the contig that brings it to its share of the columns, so there can be fewer
+    /// arrays than asked for, or one more, empty, after the last contig.
+    pub fn coalesce(&self, arrays: i64) -> Vec<(i64, i64)> {
+        let columns = self
+            .contigs
+            .last()
+            .map_or(0, |contig| contig.offset + contig.length);
+        let share = (columns + 1) / arrays;
+        let (mut begin, mut held, mut bounds) = (0, 0, Vec::new());
+        for contig in &self.contigs {
+            held += contig.length;
+            if held >= share {
+                let next = contig.offset + contig.length;
+                bounds.push((begin, next - 1));
+                (begin, held) = (next, 0);
+            }
+        }
+        bounds.push((begin, columns));
+        bounds
+    }
+
     /// `JsonFormat.printer().print`, in the field order of the message's descriptor.
     pub fn to_json(&self) -> String {
         let mut entries = Vec::with_capacity(self.fields.len());
@@ -2612,6 +2644,31 @@ mod tests {
         }
         text.push_str("##contig=<ID=chr20,length=64444167>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n");
         text
+    }
+
+    #[test]
+    fn contigs_are_merged_into_arrays_as_the_library_does() {
+        let vid = |lengths: &[(&str, i64)]| {
+            let contigs = lengths.iter().map(|(name, length)| Contig {
+                name: name.to_string(),
+                length: *length,
+                offset: 0,
+            });
+            let mut vid = VidMap {
+                fields: Vec::new(),
+                contigs: contigs.collect(),
+            };
+            vid.retain_contigs(|name| name != "unused");
+            vid
+        };
+        let two = vid(&[("chr20", 64444167), ("unused", 7), ("chr21", 46709983)]);
+        assert_eq!(two.contigs[1].offset, 64444167);
+        assert_eq!(two.coalesce(1), [(0, 111154150)]);
+        assert_eq!(two.coalesce(2), [(0, 64444166), (64444167, 111154150)]);
+        // Each contig fills an array, and a last one is left with nothing.
+        let three = vid(&[("a", 100), ("b", 100), ("c", 100)]);
+        let arrays = [(0, 99), (100, 199), (200, 299), (300, 300)];
+        assert_eq!(three.coalesce(3), arrays);
     }
 
     /// Columns that come back soon, late or changed by a byte.

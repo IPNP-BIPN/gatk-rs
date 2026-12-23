@@ -204,7 +204,7 @@ jobs:
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --release ${{ needs.changes.outputs.packages }}
+      - run: cargo test --release --no-fail-fast ${{ needs.changes.outputs.packages }}
 
       - name: Which PairHMM kernels this runner held to the single pair, and what each costs
         if: contains(needs.changes.outputs.packages, 'gatk-engine') || needs.changes.outputs.packages == '--workspace'
@@ -287,7 +287,7 @@ jobs:
           sudo locale-gen fr_FR.UTF-8 || true
           LC_ALL=fr_FR.UTF-8 LANG=fr_FR.UTF-8 TZ=Asia/Kolkata \
             TMPDIR=/tmp/gatk-rs-elsewhere RUST_TEST_THREADS=1 \
-            cargo test --workspace --release
+            cargo test --workspace --release --no-fail-fast
 
       - name: Two clean builds of the same source are the same bytes
         # A port whose own build is not reproducible cannot support a claim that its output is.

@@ -126,13 +126,13 @@ The first two are bugs, reported for fixing; they are listed here until they are
 **Read and variant callers (HaplotypeCaller, HaplotypeCallerSpark, RampedHaplotypeCaller, Mutect2).**
 - An argument outside the set the port carries is refused by name ("`--x` is a HaplotypeCaller
   argument this port does not carry yet").
-- `--pair-hmm-implementation` takes `FASTEST_AVAILABLE` (the default) and `LOGLESS_CACHING`, which give
-  the Java kernel's calls (docs/fgkl-and-lorikeet.md), and `AVX_LOGLESS_CACHING` (a port of GKL's
-  kernel, GATK's own default on an AVX host). The others are refused.
+- `--pair-hmm-implementation FASTEST_AVAILABLE`, the default, gives the calls of the Java
+  `LOGLESS_CACHING` kernel (docs/fgkl-and-lorikeet.md); GATK takes GKL's when the CPU has AVX and the
+  library loads. Named outright, all of them are carried.
 - `--dragen-pd-pair-hmm-implementation` and `--likelihood-calculation-engine` beyond `PairHMM` and
   `FlowBased` are refused.
 - More than one `-I` is refused where the files have no common order (see the read walkers below).
-- Mutect2: `--genotype-germline-sites-fraction` below 1, which draws from an unseeded generator.
+- Mutect2: `--genotype-germline-sites-fraction` below 1 with a normal sample, which draws from an unseeded generator.
 
 **Read walkers (PrintReads, ApplyBQSR, and others that share their start-up).** Several `--input` are
 merged as GATK merges them, whether or not their dictionaries are the same. Where they are not all

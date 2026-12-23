@@ -18,10 +18,11 @@
 use gatk_corpus as corpus;
 use gatk_tools::sv_annotate::{
     annotate_breakend, annotate_copy_number_variant, annotate_duplication,
-    annotate_structural_variant, annotation_type_for_breakend, count_breakends_inside_feature,
-    non_coding_tree, promoter_interval, sv_segments, AnnotateError, Annotation, ComplexSubtype,
-    Feature, FeatureKind, GtfIntervalTrees, Interval, NonCodingElement, SvType, Transcript,
-    Variant,
+    annotate_structural_variant, annotation_type_for_breakend, complex_annotation_intervals,
+    complex_subtype, count_breakends_inside_feature, non_coding_tree, parse_complex_intervals,
+    promoter_interval, segments_for_nearest_tss, sv_segments, AnnotateError, Annotation,
+    ComplexSubtype, Feature, FeatureKind, GtfIntervalTrees, Interval, NonCodingElement, SvSegment,
+    SvType, Transcript, Variant,
 };
 
 fn golden() -> String {
@@ -650,5 +651,133 @@ fn without_a_gtf_there_is_no_intergenic_flag() {
             "{}",
             record.id
         );
+    }
+}
+
+/// The segments of a subtype's `CPX_INTERVALS`, as the genes and then the nearest start sites are
+/// asked for them.
+fn complex(subtype: ComplexSubtype, items: &str) -> Result<[Vec<SvSegment>; 2], AnnotateError> {
+    let items: Vec<String> = items.split(',').map(str::to_string).collect();
+    let kept = complex_annotation_intervals(&parse_complex_intervals(&items)?, Some(subtype))?;
+    let rest: Vec<SvSegment> = (kept.iter())
+        .filter(|segment| segment.sv_type != SvType::Dup)
+        .cloned()
+        .collect();
+    let nearest = segments_for_nearest_tss(&rest, Some(subtype))?;
+    Ok([kept, nearest])
+}
+
+/// The `complexVariantIntervals` of GATK's `SVAnnotateEngineUnitTest`, and three more it does not
+/// have: an inversion loses the ends that were duplicated beside it, and one that was inserted
+/// elsewhere goes.
+#[test]
+fn a_complex_variant_is_annotated_by_the_segments_gatk_keeps() {
+    use ComplexSubtype::*;
+    let rows = [
+        (DDup, "DUP_chr1:280-420", "Dup chr1:280-420"),
+        (DDup, "INV_chr1:280-420,DUP_chr1:280-420", "Dup chr1:280-420"),
+        (
+            DupInv,
+            "DUP_chr1:44355904-44356327,INV_chr1:44355904-44357498",
+            "Dup chr1:44355904-44356327 Inv chr1:44356327-44357498",
+        ),
+        (
+            DupInvDup,
+            "DUP_chr1:247660974-248129213,INV_chr1:247660974-248587216,DUP_chr1:248520217-248587216",
+            "Dup chr1:247660974-248129213 Dup chr1:248520217-248587216 Inv chr1:248129213-248520217",
+        ),
+        (
+            DDupIDel,
+            "DUP_chr2:131488885-131489335,INV_chr2:131488885-131489335,DEL_chr2:130185450-130185720",
+            "Del chr2:130185450-130185720 Dup chr2:131488885-131489335",
+        ),
+        (
+            DDupIDel,
+            "DUP_chr3:95751919-95752156,DEL_chr3:95746923-95749272",
+            "Del chr3:95746923-95749272 Dup chr3:95751919-95752156",
+        ),
+        (InsIDel, "DEL_chr3:60521333-60521483", "Del chr3:60521333-60521483"),
+        (
+            InsIDel,
+            "INV_chr1:10-60,DEL_chr1:1100-1700,INS_chr1:10-60",
+            "Del chr1:1100-1700",
+        ),
+        (
+            DelInv,
+            "DEL_chr2:120379742-120383130,INV_chr2:120383130-120384123",
+            "Del chr2:120379742-120383130 Inv chr2:120383130-120384123",
+        ),
+        (
+            InvDel,
+            "INV_chr2:122719025-122719803,DEL_chr2:122719803-122724929",
+            "Inv chr2:122719025-122719803 Del chr2:122719803-122724929",
+        ),
+        (
+            DelInvDup,
+            "DEL_chr2:54002577-54003019,INV_chr2:54003019-54006204,DUP_chr2:54006057-54006204",
+            "Del chr2:54002577-54003019 Dup chr2:54006057-54006204 Inv chr2:54003019-54006057",
+        ),
+        (
+            DupInvDel,
+            "DUP_chr2:4157678-4157846,INV_chr2:4157678-4165085,DEL_chr2:4165085-4175888",
+            "Dup chr2:4157678-4157846 Del chr2:4165085-4175888 Inv chr2:4157846-4165085",
+        ),
+        (
+            DelInvDel,
+            "DEL_chr2:62384663-62387814,INV_chr2:62387814-62388322,DEL_chr2:62388322-62390272",
+            "Del chr2:62384663-62387814 Inv chr2:62387814-62388322 Del chr2:62388322-62390272",
+        ),
+        (
+            complex_subtype("piDUP_RF").expect("a subtype no rule names"),
+            "INV_chr1:20-30,DUP_chr1:5-9",
+            "Dup chr1:5-9 Inv chr1:20-30",
+        ),
+        // Only the name up to the next underscore is read, and it is a whole contig.
+        (InvDup, "DEL_chr1_KI270706v1_random:5-9", "Del chr1:1-2147483647"),
+    ];
+    for (subtype, items, expected) in rows {
+        let [kept, _] = complex(subtype, items).expect(items);
+        let kept: Vec<String> = (kept.iter())
+            .map(|segment| format!("{:?} {}", segment.sv_type, segment.interval))
+            .collect();
+        assert_eq!(kept.join(" "), expected, "{subtype:?} {items}");
+    }
+
+    // One nearest start site, from the outer ends of what a deletion is part of.
+    let [_, nearest] = complex(DelInvDup, "DEL_chr1:5-9,INV_chr1:10-20,DUP_chr1:18-20").unwrap();
+    assert_eq!(nearest.len(), 1);
+    assert_eq!(nearest[0].interval.to_string(), "chr1:5-18");
+
+    let refused = [
+        (
+            DelInv,
+            "DEL_chr1:5-9,INV_chr1:11-20",
+            "The two intervals need to be contiguous: chr1:5-9 chr1:11-20",
+        ),
+        (
+            InsIDel,
+            "INS_chr1:5-9",
+            "Index 0 out of bounds for length 0",
+        ),
+        (
+            DupInv,
+            "DUP_chr1:5-9,INV_chr1:11-20",
+            "SimpleIntervaL::subtract(): The two intervals need to overlap: chr1:11-20, chr1:5-9",
+        ),
+        (
+            DupInv,
+            "DUP_chr1:5-9,INV_chr1:5-9",
+            "SimpleIntervaL::subtract(): Interval to subtract chr1:5-9 cannot contain starting \
+             interval chr1:5-9",
+        ),
+        (
+            DDup,
+            "DUP_chr1:5-x",
+            "Problem parsing start/end value in interval string. Value was: x",
+        ),
+        (DDup, "DUP", "Index 1 out of bounds for length 1"),
+    ];
+    for (subtype, items, expected) in refused {
+        assert_eq!(complex(subtype, items).unwrap_err().message(), expected);
     }
 }

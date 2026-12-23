@@ -648,6 +648,8 @@ fn leading_hard_clip(cigar: &Cigar) -> usize {
 pub struct ContigAlignment {
     pub ref_id: i32,
     pub start: i64,
+    /// `getRefEnd`: past the last base aligned.
+    pub end: i64,
     pub reverse: bool,
     pub supplementary: bool,
     pub mapq: u32,
@@ -659,7 +661,9 @@ pub struct ContigAlignment {
     pub xa: Option<String>,
 }
 
-/// `BwaMemAligner` after `setIntraCtgOptions` and `setZDropOption`, for `FindBreakpointEvidenceSpark`.
+/// `BwaMemAligner` under options bwa-mem3 cannot be given, over single sequences: those of
+/// `FindBreakpointEvidenceSpark` ([`Self::from_image`]) and of `FilterAlignmentArtifacts`
+/// ([`Self::for_unitigs`]).
 ///
 /// `setIntraCtgOptions` writes its fields into the C struct through a `ByteBuffer`, and libbwa fills
 /// its scoring matrix only once, when the options are initialized. So a mismatch still costs what
@@ -668,7 +672,8 @@ pub struct ContigAlignment {
 /// the library and not the command.
 ///
 /// This is the one aligner still on bwa-mem4: `bwa-mem3-rs` 0.6.3 has no setter for the Z-dropoff,
-/// and no way to set `b` without refilling the matrix (`docs/bwa-mem3.md`).
+/// the drop ratio, the split factor or `MEM_F_ALL`, and no way to set `b` without refilling the
+/// matrix (`docs/bwa-mem3.md`).
 pub struct ContigAligner {
     fm: bwa_index::FmIndex,
     bns: bwa_index::BntSeq,
@@ -677,7 +682,42 @@ pub struct ContigAligner {
 }
 
 impl ContigAligner {
+    /// After `setIntraCtgOptions` and `setZDropOption`.
     pub fn from_image(image: &[u8], z_dropoff: i32) -> Result<ContigAligner, String> {
+        Self::with_options(
+            image,
+            bwa_mem4_core::MemOpt {
+                o_del: 16,
+                o_ins: 16,
+                b: 9,
+                pen_clip5: 5,
+                pen_clip3: 5,
+                zdrop: z_dropoff,
+                ..bwa_mem4_core::MemOpt::default()
+            },
+        )
+    }
+
+    /// As `RealignmentEngine` sets it: every alignment of a sequence is a line of its own.
+    pub fn for_unitigs(
+        image: &[u8],
+        min_seed_length: i32,
+        drop_ratio: f32,
+        split_factor: f32,
+    ) -> Result<ContigAligner, String> {
+        Self::with_options(
+            image,
+            bwa_mem4_core::MemOpt {
+                min_seed_len: min_seed_length,
+                drop_ratio,
+                split_factor,
+                flag: bwa_mem4_core::opt::flags::ALL,
+                ..bwa_mem4_core::MemOpt::default()
+            },
+        )
+    }
+
+    fn with_options(image: &[u8], options: bwa_mem4_core::MemOpt) -> Result<ContigAligner, String> {
         // Off, bwa-mem4's skip of a seed inside a longer one, which takes the longer one to have been
         // extended first. Past some 690 bases the seeds are scored again, and it may not have been.
         // Once: bwa-mem4 reads the variable once, and other threads may be reading the environment.
@@ -688,15 +728,6 @@ impl ContigAligner {
         write_index(image, &prefix)?;
         let fm = bwa_index::FmIndex::load(&prefix).map_err(|error| error.to_string())?;
         let bns = bwa_index::BntSeq::load(&prefix).map_err(|error| error.to_string())?;
-        let options = bwa_mem4_core::MemOpt {
-            o_del: 16,
-            o_ins: 16,
-            b: 9,
-            pen_clip5: 5,
-            pen_clip3: 5,
-            zdrop: z_dropoff,
-            ..bwa_mem4_core::MemOpt::default()
-        };
         Ok(ContigAligner {
             fm,
             bns,
@@ -722,15 +753,31 @@ impl ContigAligner {
                 let mut regions = bwa_mem4_mem::mem_sort_dedup_patch(fm, options, &codes, found);
                 bwa_mem4_mem::stamp_is_alt(bns, &mut regions);
                 bwa_mem4_mem::mem_mark_primary_se(options, &mut regions, id as u64);
-                let alternates =
-                    bwa_mem4_mem::alt::mem_gen_alt(fm, bns, options, &regions, length, &codes);
+                // `mem_reg2sam`: under `MEM_F_ALL` a secondary is a line and no line has an `XA`.
+                let all = options.flag & bwa_mem4_core::opt::flags::ALL != 0;
+                let alternates = if all {
+                    vec![None; regions.len()]
+                } else {
+                    bwa_mem4_mem::alt::mem_gen_alt(fm, bns, options, &regions, length, &codes)
+                };
                 let mut lines: Vec<ContigAlignment> = Vec::new();
                 for (region, xa) in regions.iter().zip(alternates) {
-                    if region.score < options.t || region.secondary >= 0 {
+                    let secondary = region.secondary >= 0;
+                    if region.score < options.t || secondary && (region.is_alt || !all) {
+                        continue;
+                    }
+                    if secondary
+                        && region.secondary < i32::MAX
+                        && (region.score as f32)
+                            < regions[region.secondary as usize].score as f32 * options.drop_ratio
+                    {
                         continue;
                     }
                     let aln = bwa_mem4_mem::reg2aln(fm, bns, options, length, &codes, region);
-                    let mut mapq = bwa_mem4_mem::mem_approx_mapq_se(options, region);
+                    let mut mapq = match secondary {
+                        true => 0,
+                        false => bwa_mem4_mem::mem_approx_mapq_se(options, region),
+                    };
                     if let Some(first) = lines.first() {
                         if !region.is_alt && mapq > first.mapq {
                             mapq = first.mapq;
@@ -739,13 +786,19 @@ impl ContigAligner {
                     lines.push(ContigAlignment {
                         ref_id: aln.rid,
                         start: aln.pos,
+                        // BAM's operators: M is 0 and D is 2.
+                        end: aln.pos
+                            + (aln.cigar.iter())
+                                .filter(|element| matches!(**element & 0xf, 0 | 2))
+                                .map(|element| i64::from(element >> 4))
+                                .sum::<i64>(),
                         reverse: aln.is_rev,
-                        supplementary: !lines.is_empty(),
+                        supplementary: !lines.is_empty() && !secondary,
                         mapq,
                         cigar: bwa_mem4_mem::cigar_string(&aln.cigar),
                         mismatches: aln.nm,
                         score: aln.score,
-                        suboptimal: aln.sub,
+                        suboptimal: if secondary { -1 } else { aln.sub },
                         md: aln.md,
                         xa,
                     });
@@ -754,6 +807,7 @@ impl ContigAligner {
                     lines.push(ContigAlignment {
                         ref_id: -1,
                         start: -1,
+                        end: -1,
                         reverse: false,
                         supplementary: false,
                         mapq: 0,

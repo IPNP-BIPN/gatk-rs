@@ -39,6 +39,8 @@ pub fn header_end(text: &str) -> Option<usize> {
 pub struct LineReader {
     reader: Box<dyn std::io::BufRead + Send>,
     strict: bool,
+    /// The lines are a VCF 3.3's, handed over as a VCF 4's.
+    vcf3: bool,
     bytes: Vec<u8>,
     /// Where the next line starts, from where the reading did.
     offset: u64,
@@ -49,9 +51,16 @@ impl LineReader {
         LineReader {
             reader,
             strict,
+            vcf3: false,
             bytes: Vec::new(),
             offset: 0,
         }
+    }
+
+    /// The same lines, as the codec of the file at `path` reads them.
+    pub fn of(mut self, path: &str) -> Self {
+        self.vcf3 = gatk_tools::feature_codec::is_vcf3(path);
+        self
     }
 
     /// The next line into `line`, without its `\n` or `\r\n`; `false` at the end.
@@ -76,6 +85,9 @@ impl LineReader {
         } else {
             line.push_str(&String::from_utf8_lossy(&self.bytes));
         }
+        if self.vcf3 {
+            *line = gatk_engine::vcf3::line(line).into_owned();
+        }
         Ok(true)
     }
 
@@ -93,12 +105,16 @@ impl LineReader {
         }
         self.reader.read_until(b'\n', &mut bytes)?;
         self.offset += bytes.len() as u64;
-        if self.strict {
+        let text = if self.strict {
             String::from_utf8(bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
         } else {
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        Ok(match self.vcf3 {
+            true => gatk_engine::vcf3::lines(&text),
+            false => text,
+        })
     }
 
     /// The lines up to and including `#CHROM`, or every line when there is none, and how many.
@@ -112,7 +128,7 @@ impl LineReader {
                 break;
             }
         }
-        Ok((header, count))
+        Ok((gatk_tools::feature_codec::declare_pl(header), count))
     }
 }
 
@@ -183,8 +199,16 @@ impl<'a> LineDecoder<'a> {
             &self.info_types,
             *line_number,
             self.version,
-        )
-        .map_err(Failure::Record)?;
+        );
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                return match without_empty_alts(line) {
+                    Some(line) => self.decode(&line, line_number, sites, deferred),
+                    None => Err(Failure::Record(error)),
+                }
+            }
+        };
         let Some(decoded) = decoded else {
             return Ok(None);
         };
@@ -400,6 +424,17 @@ impl Records<'_> {
         }
     }
 
+    /// [`next_with`](Self::next_with) for a tool that only counts the records: one whose line
+    /// plainly holds a record at a valid interval is not decoded.
+    pub fn next_counted(&mut self) -> Option<Result<Taken<()>, Failure>> {
+        let sorted = self.decoder.samples_were_already_sorted;
+        let genotypes = !self.decoder.samples.is_empty();
+        self.next_with(&mut |line| {
+            let span = line_span(line).filter(|(_, start, stop)| *start > 0 && stop.is_some());
+            (sorted && span.is_some() && ordinary(line, genotypes)).then_some(())
+        })
+    }
+
     /// The next line into `self.line`; `false` at the end.
     fn read_line(&mut self) -> Result<bool, Failure> {
         match &mut self.body {
@@ -475,6 +510,15 @@ pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     let has_end = info.split(';').any(|field| field.starts_with("END"));
     let stop = (!has_end).then(|| start + reference.len() as i64 - 1);
     Some((contig, start, stop))
+}
+
+/// A record line less the empty alleles that end its ALT, which htsjdk's `String.split` drops.
+/// shortcut: not in a file read whole by `read_vcf`, which refuses them: htsjdk-rs's to fix.
+fn without_empty_alts(line: &str) -> Option<String> {
+    let mut fields: Vec<&str> = line.split('\t').collect();
+    let alts = fields.get(4)?.strip_suffix(',')?.trim_end_matches(',');
+    fields[4] = if alts.is_empty() { "." } else { alts };
+    Some(fields.join("\t"))
 }
 
 /// Whether a record line without an `END` is one the codec decodes, whatever its genotypes: the
@@ -835,6 +879,7 @@ mod tests {
                 return false;
             };
             let (met, record) = (met.unwrap(), records.record(&line).unwrap());
+            let line = without_empty_alts(&line).unwrap_or(line);
             let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{line}\n")).unwrap();
             assert_eq!((met.start, met.stop), (record.start, record.stop), "{rest}");
             assert_eq!([record], whole.records[..], "{rest}");
@@ -845,12 +890,17 @@ mod tests {
             "rs1\tac\tT,<DEL>,*\t50.1\tq10;q20\tDP=1;AF=0.1,0.2",
             ".\tN\t.\t-1\tPASS\tEND=70",
             ".\tA\tA[2:7[\t1e3\tPASS\tDB",
+            // `String.split` drops the empty alleles at the end, and those only.
+            ".\tA\tC,\t.\t.\t.",
+            ".\tA\tC,,\t.\t.\t.",
+            ".\tA\t,\t.\t.\t.",
         ];
         let bad = [
             "\tA\tC\t.\t.\t.",
             ".\t\tC\t.\t.\t.",
             ".\tA\t\t.\t.\t.",
-            ".\tA\tC,\t.\t.\t.",
+            ".\tA\t,C\t.\t.\t.",
+            ".\tA\tC,,T\t.\t.\t.",
             ".\tA\ta\t.\t.\t.",
             ".\tA\tC,c\t.\t.\t.",
             ".\tR\tC\t.\t.\t.",

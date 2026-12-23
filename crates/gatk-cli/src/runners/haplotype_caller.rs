@@ -14,7 +14,9 @@ use gatk_engine::allele_frequency_calculator::Priors;
 use gatk_engine::assembly_region_iterator::AssemblyRegionArgs;
 use gatk_engine::assembly_region_trimmer::TrimmerArguments;
 use gatk_engine::assembly_region_walker::{WalkerError, WalkerReads, MALFORMED_READ};
-use gatk_engine::pair_hmm_likelihood_engine::{LikelihoodEngineArguments, PcrErrorModel};
+use gatk_engine::pair_hmm_likelihood_engine::{
+    LikelihoodEngineArguments, PairHmmImplementation, PcrErrorModel,
+};
 use gatk_engine::read_threading_assembler::AssemblerSettings;
 use gatk_tools::genotyping_engine::{Configuration, SubsetMethod};
 use gatk_tools::gvcf_blocks::{BlockCombiner, Folded, RecordLines};
@@ -750,6 +752,13 @@ const SPARK_HONOURED: &[&str] = &[
     "read-shard-padding",
     "output-shard-tmp-dir",
     "sharded-output",
+    // The splitting index is a BAM's: ReadsPipelineSpark's `--output-bam` goes through
+    // `write_spark_reads`, which writes the `.sbi` as PrintReadsSpark does, and
+    // HaplotypeCallerSpark writes no BAM. `--use-nio` moves only the input's split points, and the
+    // reads are collected and sorted whole before anything is called or written.
+    "create-output-bam-splitting-index",
+    "splitting-index-granularity",
+    "use-nio",
 ];
 
 /// What `ReadsPipelineSpark` reads before the caller: the duplicate marking and BQSR arguments.
@@ -790,12 +799,6 @@ const PIPELINE_HONOURED: &[&str] = &[
     "single-end-reads-end-position-significant",
     "static-quantized-quals",
     "use-original-qualities",
-    // `--output-bam` goes through `write_spark_reads`, which writes the `.sbi` as PrintReadsSpark
-    // does; `--use-nio` moves only the input's split points, and the reads are collected and
-    // sorted whole before anything is written.
-    "create-output-bam-splitting-index",
-    "splitting-index-granularity",
-    "use-nio",
 ];
 
 fn refuse_unported(parser: &Parser, tool: &str) -> Result<(), Thrown> {
@@ -865,27 +868,11 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let pipeline = tool == "ReadsPipelineSpark";
     let spark = pipeline || tool == "HaplotypeCallerSpark";
     refuse_unported(parser, tool)?;
-    // The likelihood engines this port carries; the PairHMM kernels are below.
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
         None | Some("PairHMM") | Some("FlowBased") | Some("FlowBasedHMM") => {}
         Some(other) => {
             return Err(limitation(&format!(
                 "the {other} likelihood engine is not ported for HaplotypeCaller."
-            )))
-        }
-    }
-    // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // LOGLESS_CACHING is the Java-order kernel; FASTEST_AVAILABLE (the default) puts fgkl's ahead of
-    // it, for the same calls (`pairhmm_fgkl`).
-    match scalar(parser, "pair-hmm-implementation").as_deref() {
-        None
-        | Some("LOGLESS_CACHING")
-        | Some("FASTEST_AVAILABLE")
-        | Some("AVX_LOGLESS_CACHING")
-        | Some("AVX_LOGLESS_CACHING_OMP") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PairHMM is not ported; only LOGLESS_CACHING and AVX_LOGLESS_CACHING(_OMP) are."
             )))
         }
     }
@@ -1238,7 +1225,24 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         assembler: assembler_arguments(parser, flag(parser, "adaptive-pruning")),
         pileup_detection: super::pileup_detection_arguments(parser),
         track_pileups: !spark || (pipeline && !flag(parser, "strict")),
-        given_alleles: super::given_alleles(parser, tool, asked)?.filter(|_| !pipeline),
+        given_alleles: match argument(parser, "alleles") {
+            // The pipeline hands its regions no features: the file is opened and then asked nothing.
+            Some(path) if pipeline => {
+                super::SideVariants::open(parser, tool, &path)?;
+                None
+            }
+            asks => super::given_alleles(parser, tool, asked).map_err(|thrown| {
+                // A Spark tool's first query is a task's.
+                match asks.filter(|path| spark && !super::has_feature_index(path)) {
+                    Some(_) => super::spark_runners::evidence_task_failure(&format!(
+                        "{}: {}",
+                        thrown.exception,
+                        thrown.message.unwrap_or_default()
+                    )),
+                    None => thrown,
+                }
+            })?,
+        },
         assembly_region_out: argument(parser, "assembly-region-out").map(std::path::PathBuf::from),
         keep_rg: scalar(parser, "keep-rg"),
         just_determine_active_regions: flag(parser, "just-determine-active-regions"),
@@ -1375,8 +1379,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 dragstr_params.clone()
             },
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
-            native_pair_hmm: native_pair_hmm(parser),
-            fgkl_pair_hmm: fgkl_pair_hmm(parser),
+            pair_hmm: pair_hmm_implementation(parser),
         },
         genotyping: HcGenotypingArguments {
             contamination: contamination.clone(),
@@ -2356,22 +2359,20 @@ pub(crate) fn dragstr_params(
     ))
 }
 
-/// fgkl's kernel: `FASTEST_AVAILABLE`, the default.
-fn fgkl_pair_hmm(parser: &Parser) -> bool {
-    matches!(
-        scalar(parser, "pair-hmm-implementation").as_deref(),
-        None | Some("FASTEST_AVAILABLE")
-    )
-}
-
-/// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-pub(crate) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
-    matches!(
-        scalar(parser, "pair-hmm-implementation").as_deref(),
-        Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
-    )
-    .then(|| gatk_engine::pairhmm_gkl::Native {
-        variant: gatk_engine::pairhmm_gkl::variant(),
-        use_double: flag(parser, "native-pair-hmm-use-double-precision"),
-    })
+/// `--pair-hmm-implementation`'s kernel. `FASTEST_AVAILABLE` gives the calls of the Java one, as in
+/// the reference container, where GKL does not load.
+pub(crate) fn pair_hmm_implementation(parser: &Parser) -> PairHmmImplementation {
+    match scalar(parser, "pair-hmm-implementation").as_deref() {
+        Some("AVX_LOGLESS_CACHING" | "AVX_LOGLESS_CACHING_OMP") => {
+            PairHmmImplementation::Native(gatk_engine::pairhmm_gkl::Native {
+                variant: gatk_engine::pairhmm_gkl::variant(),
+                use_double: flag(parser, "native-pair-hmm-use-double-precision"),
+            })
+        }
+        Some(slow @ ("ORIGINAL" | "EXACT")) => PairHmmImplementation::Log10 {
+            exact: slow == "EXACT",
+        },
+        Some("LOGLESS_CACHING") => PairHmmImplementation::Logless,
+        _ => PairHmmImplementation::Fastest,
+    }
 }

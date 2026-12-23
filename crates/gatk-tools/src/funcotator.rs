@@ -384,17 +384,11 @@ pub fn genome_change_string(
     }
 }
 
-/// `getTranscriptIdWithoutVersionNumber`, which strips a trailing dot and digits and nothing else.
+/// `getTranscriptIdWithoutVersionNumber`: what stands before the first dot, so that a lifted-over
+/// `ENST00000641515.2_4` loses its whole version.
 pub fn transcript_id_without_version_number(transcript_id: &str) -> String {
-    match transcript_id.rfind('.') {
-        Some(dot)
-            if dot + 1 < transcript_id.len()
-                && transcript_id[dot + 1..].bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            transcript_id[..dot].to_string()
-        }
-        _ => transcript_id.to_string(),
-    }
+    let bare = transcript_id.split_once('.').map(|(bare, _)| bare);
+    bare.unwrap_or(transcript_id).to_string()
 }
 
 /// The bad letters `sanitizeFuncotationFieldForVcf` encodes, in the order it lists them.

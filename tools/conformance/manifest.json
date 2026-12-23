@@ -5915,7 +5915,7 @@
         {
           "dump": "FilterAlignmentArtifactsDump",
           "golden": "crates/gatk-tools/tests/data/filter_alignment_artifacts.txt.gz",
-          "why": "Fifteen read-and-variant pairs through `supportsVariant` and thirteen sets of constructed alignments through `findJointAlignments`, both of them public and both decidable without an aligner. The realignment itself is not measured here: it is BWA's, and the assembly that produces the unitigs is the Mutect2 assembler's. What is measured is the two rules the tool owns. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 33029059438, and byte for byte what this laptop produced."
+          "why": "Fifteen read-and-variant pairs through `supportsVariant` and thirteen sets of constructed alignments through `findJointAlignments`, both of them public and both decidable without an aligner. The realignment itself is not measured here: the unitigs are the consensus of the supporting reads' pileups, BWA aligns them, and the tool's covering array and GATK's own test of it run both. What is measured is two rules the tool owns. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 33029059438, and byte for byte what this laptop produced."
         }
       ]
     },

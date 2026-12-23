@@ -269,8 +269,15 @@ fn refuse_unported(parser: &Parser) -> Result<(), Thrown> {
             )));
         }
     }
+    // The draw is made and read in one place, `SomaticGenotypingEngine` lines 175 and 178 (4.7.0.0),
+    // as `!hasNormal || considerGermlineActive || ...`: without a normal every allele has passed
+    // before the draw is asked, and nothing else uses that generator.
     let fraction = double_or(parser, "genotype-germline-sites-fraction", 1.0);
-    if flag(parser, "genotype-germline-sites") && fraction > 0.0 && fraction < 1.0 {
+    if flag(parser, "genotype-germline-sites")
+        && !arguments(parser, "normal-sample").is_empty()
+        && fraction > 0.0
+        && fraction < 1.0
+    {
         return Err(limitation(
             "--genotype-germline-sites-fraction below one draws from an unseeded generator.",
         ));
@@ -356,21 +363,6 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         Some(other) => {
             return Err(limitation(&format!(
                 "the {other} likelihood engine is not ported for Mutect2."
-            )))
-        }
-    }
-    // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // LOGLESS_CACHING is the Java-order kernel; FASTEST_AVAILABLE (the default) puts fgkl's ahead of
-    // it, for the same calls (`pairhmm_fgkl`).
-    match scalar(parser, "pair-hmm-implementation").as_deref() {
-        None
-        | Some("LOGLESS_CACHING")
-        | Some("FASTEST_AVAILABLE")
-        | Some("AVX_LOGLESS_CACHING")
-        | Some("AVX_LOGLESS_CACHING_OMP") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PairHMM is not ported; only LOGLESS_CACHING and AVX_LOGLESS_CACHING(_OMP) are."
             )))
         }
     }
@@ -632,8 +624,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             modify_soft_clipped_bases: true,
             dragstr_params: pair_hmm_dragstr.clone(),
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
-            native_pair_hmm: native_pair_hmm(parser),
-            fgkl_pair_hmm: fgkl_pair_hmm(parser),
+            pair_hmm: super::haplotype_caller::pair_hmm_implementation(parser),
         },
         normal_samples: normal_samples.clone(),
         initial_log_odds: if emit_reference_confidence {
@@ -1317,26 +1308,6 @@ fn permutect_datasets(
             .map(|s| s.name)
             .collect(),
     }))
-}
-
-/// fgkl's kernel: `FASTEST_AVAILABLE`, the default.
-fn fgkl_pair_hmm(parser: &Parser) -> bool {
-    matches!(
-        scalar(parser, "pair-hmm-implementation").as_deref(),
-        None | Some("FASTEST_AVAILABLE")
-    )
-}
-
-/// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
-    matches!(
-        scalar(parser, "pair-hmm-implementation").as_deref(),
-        Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
-    )
-    .then(|| gatk_engine::pairhmm_gkl::Native {
-        variant: gatk_engine::pairhmm_gkl::variant(),
-        use_double: flag(parser, "native-pair-hmm-use-double-precision"),
-    })
 }
 
 #[cfg(test)]

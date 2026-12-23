@@ -265,7 +265,9 @@ mod tests {
             samples: names(&["dad", "kid", "mom"]),
         };
         let family: Vec<Family> = vec![(Some("mom".into()), Some("dad".into()), "kid".into())];
-        let judged = |record: &Record, gq: f64| has_mendelian_violation(record, &family, gq);
+        let judged = |record: &Record, gq: f64| {
+            has_mendelian_violation(record, &family, gq).expect("a diploid child")
+        };
         assert!(judged(&trio("0/0", "0/1", 40, "0/0"), 0.0));
         assert!(!judged(&trio("0/1", "0/1", 40, "0/0"), 0.0));
         assert!(judged(&trio("1/1", "0/0", 40, "0/0"), 0.0));
@@ -277,11 +279,13 @@ mod tests {
         assert!(!judged(&trio("0/0", "0/0", 40, "0/0"), 0.0));
         // A child the PED names but the record does not carry is skipped, not refused.
         let orphan: Vec<Family> = vec![(Some("mom".into()), None, "kid".into())];
-        assert!(!has_mendelian_violation(
-            &trio("0/0", "1/1", 40, "0/0"),
-            &orphan,
-            0.0
-        ));
+        let judged = |kid: &str, families: &[Family]| {
+            has_mendelian_violation(&trio("0/0", kid, 40, "0/0"), families, 0.0)
+        };
+        assert_eq!(judged("1/1", &orphan), Some(false));
+        // `getAlleles().get(1)` of a haploid child, unless all three are homozygous reference.
+        assert_eq!(judged("1", &family), None);
+        assert_eq!(judged("0", &family), Some(false));
     }
 
     fn names(values: &[&str]) -> Vec<String> {
@@ -405,6 +409,19 @@ pub fn into_subset(
     if kept.iter().all(|kept| *kept) && kept_alleles.len() == allele_count {
         return Ok(record);
     }
+
+    // `Genotype.hasGQ` and `hasDP`: a field written -1 is one the genotype does not have.
+    // shortcut: htsjdk-rs's reader is the place for it, for every tool; move it there when decision
+    // 0056 lets that crate change.
+    let mut record = record;
+    for genotype in &mut record.variant.genotypes {
+        genotype.gq = genotype.gq.filter(|gq| *gq != -1);
+        genotype.dp = genotype.dp.filter(|dp| *dp != -1);
+    }
+    let kept_genotypes = || {
+        let columns = record.variant.genotypes.iter().zip(&kept);
+        columns.filter(|(_, kept)| **kept).map(|(call, _)| call)
+    };
 
     // The depth is summed over the kept samples' ORIGINAL genotypes (`originalVC.getGenotype`),
     // so a DP the subsetting clears still counts, skipping the filtered ones, and written only
@@ -931,42 +948,43 @@ pub type Family = (Option<String>, Option<String>, String);
 /// `new MendelianViolation(threshold, false, true).countFamilyViolations(db, samples, vc) > 0`.
 ///
 /// Complete trios only: a family with a member missing from the record, or one not called, is
-/// skipped, and so is one with a GQ under a positive threshold (an absent GQ is `-1`).
-pub fn has_mendelian_violation(record: &Record, families: &[Family], min_gq: f64) -> bool {
-    families.iter().any(|(mother, father, child)| {
+/// skipped, and so is one with a GQ under a positive threshold (an absent GQ is `-1`). `None` is
+/// the `IndexOutOfBoundsException` of a haploid child's `getAlleles().get(1)`.
+pub fn has_mendelian_violation(record: &Record, families: &[Family], min_gq: f64) -> Option<bool> {
+    let mut violations = families.iter().map(|(mother, father, child)| {
         let find = |id: Option<&str>| id.and_then(|id| genotype_of(record, id)).map(|(g, _)| g);
         let (Some(mom), Some(dad), Some(kid)) = (
             find(mother.as_deref()),
             find(father.as_deref()),
             find(Some(child)),
         ) else {
-            return false;
+            return Some(false);
         };
         if !is_called(mom) || !is_called(dad) || !is_called(kid) {
-            return false;
+            return Some(false);
         }
         if min_gq > 0.0
             && [mom, dad, kid]
                 .iter()
                 .any(|g| f64::from(g.gq.unwrap_or(-1)) < min_gq)
         {
-            return false;
+            return Some(false);
         }
         // `isViolation(gMom, gDad, gChild)` with all three called, so only its last branch.
         if [mom, dad, kid]
             .iter()
             .all(|g| call_type(g) == CallType::HomRef)
         {
-            return false;
+            return Some(false);
         }
-        // shortcut: a haploid child is an IndexOutOfBoundsException in the reference and no
-        // violation here; no fixture has one.
-        let (Some(first), Some(second)) = (kid.alleles.first(), kid.alleles.get(1)) else {
-            return false;
-        };
-        !(mom.alleles.contains(first) && dad.alleles.contains(second)
-            || mom.alleles.contains(second) && dad.alleles.contains(first))
-    })
+        let (first, second) = (kid.alleles.first()?, kid.alleles.get(1)?);
+        Some(
+            !(mom.alleles.contains(first) && dad.alleles.contains(second)
+                || mom.alleles.contains(second) && dad.alleles.contains(first)),
+        )
+    });
+    // Every family is judged, so a child that throws does whatever the one before it answered.
+    violations.try_fold(false, |found, one| Some(found | one?))
 }
 
 /// The rest of `applyFirstRoundOfFiltering` after the concordance tracks, and the two
