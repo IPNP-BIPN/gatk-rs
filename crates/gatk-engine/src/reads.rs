@@ -55,7 +55,7 @@ use htsjdk_bgzf::vfp;
 use crate::interval::SimpleInterval;
 use crate::java_exception::{throw, JavaException};
 use crate::lean_record::{self, AsRead, Lean};
-use crate::read_validation::{decode_header, report, HeaderError, Validation};
+use crate::read_validation::{decode_header, report, sequence_name, HeaderError, Validation};
 
 /// `BAMFileConstants.FIXED_BLOCK_SIZE`: the part of a record before its name.
 const FIXED_BLOCK_SIZE: usize = 32;
@@ -781,24 +781,34 @@ fn read_header(
             class: "java.lang.StringIndexOutOfBoundsException",
             message: format!("offset 0, count {length}, length 16"),
         })?;
-        while inflated.len() - at < length {
-            let block = blocks.next_block();
-            match block.map_err(|error| compressed.refused(error, address))? {
-                Some(block) => {
-                    inflated.extend_from_slice(&block.data);
-                    address += block.block_compressed_size as u64;
-                }
-                None => {
-                    return Err(ReadsError::Thrown {
-                        class: RUNTIME_EOF,
-                        message: format!(
-                            "Premature EOF. Expected {length} but only received {}; BinaryCodec in \
-                             readmode; streamed file (filename not available)",
-                            inflated.len() - at
-                        ),
-                    })
+        // `BlockCompressedInputStream.read` ends at an empty block with what it has, and is asked
+        // for the rest; one that begins with an empty block says the file is at its end.
+        let (mut received, mut taken) = (0, 0);
+        while received < length {
+            if inflated.len() == at + received {
+                let block = blocks.next_block();
+                let block = block.map_err(|error| compressed.refused(error, address))?;
+                address += (block.as_ref()).map_or(0, |block| block.block_compressed_size as u64);
+                match block.filter(|block| !block.data.is_empty()) {
+                    Some(block) => inflated.extend_from_slice(&block.data),
+                    None if taken > 0 => {
+                        taken = 0;
+                        continue;
+                    }
+                    None => {
+                        return Err(ReadsError::Thrown {
+                            class: RUNTIME_EOF,
+                            message: format!(
+                                "Premature EOF. Expected {length} but only received {received}; \
+                                 BinaryCodec in readmode; streamed file (filename not available)"
+                            ),
+                        })
+                    }
                 }
             }
+            let some = (inflated.len() - at - received).min(length - received);
+            received += some;
+            taken += some;
         }
         at += length;
         Ok(inflated[at - length..at].to_vec())
@@ -855,6 +865,7 @@ fn read_header(
             return refused("Invalid BAM file header: missing sequence name in".to_string());
         }
         let name = string(read(length - 1)?);
+        let name = sequence_name(&name);
         // `readByte`, whose own words count nothing.
         read(1).map_err(|error| match error {
             ReadsError::Thrown {
@@ -869,7 +880,7 @@ fn read_header(
         })?;
         let length = int(read(4)?);
         if binary_only {
-            header.sequences.push(SequenceRecord::new(&name, length));
+            header.sequences.push(SequenceRecord::new(name, length));
         } else if header.sequences[index].name != name {
             return refused(format!(
                 "For sequence {index}, text and binary have different names in"

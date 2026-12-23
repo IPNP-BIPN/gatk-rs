@@ -1,0 +1,2 @@
+chr1	10	left	2	s1
+chr1	20	left	x	s1

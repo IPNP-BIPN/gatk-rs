@@ -29,7 +29,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 
 | kind | what is refused |
 |---|---|
-| formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; an indexless `--features-file` |
+| formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; an indexless `--features-file` |
 | engine features | some GATK read filters; `-L unmapped`; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
 | second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT` |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
@@ -67,6 +67,11 @@ through its codecs' rules, with these gaps, of which the last is silent:
   compared with the run's sequence dictionary. A VCF whose contigs have other lengths, given as
   VariantAnnotator `--dbsnp` or SelectVariants `--concordance`, is exit 2 in GATK ("Input files best
   available and features have incompatible contigs") and exit 0 in the port.
+
+**A `.bci` output of ConvertCountsToDepthFile** is exit 3 with a `java.lang.ClassCastException` in
+the port because it is in GATK 4.7.0.0: the tool casts the writer of that format to the one of the
+text formats. Upstream `master` still does on 2026-12-23. The `.rd.txt` and `.rd.txt.gz` outputs are
+written, and PrintSVEvidence with `--sequence-dictionary` turns either into a `.rd.bci`.
 
 **Spark tools.** What they answer otherwise than GATK is at the end of
 [spark-parallel.md](spark-parallel.md).

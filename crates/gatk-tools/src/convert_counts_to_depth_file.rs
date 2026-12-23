@@ -98,6 +98,14 @@ pub struct Refused {
     pub user: bool,
 }
 
+/// `SimpleCountCodec.decode`: `None` for a line of the header.
+pub fn decode_line(line: &str) -> Result<Option<DepthEvidence>, Refused> {
+    if line.starts_with('@') || line.starts_with(COLUMN_HEADER) {
+        return Ok(None);
+    }
+    decode(line).map(Some)
+}
+
 /// `decode` on one record line, as the one-sample `DepthEvidence` the tool's `apply` makes of it: the
 /// interval's three fields, its validation, then the count, the order Java evaluates
 /// `new SimpleCount(new SimpleInterval(..), parseInt(split[3]))` in.
@@ -208,8 +216,8 @@ impl<L: FnMut(&mut String) -> io::Result<bool>> Iterator for Counts<L> {
                     }))
                 }
             }
-            if !self.line.starts_with('@') && !self.line.starts_with(COLUMN_HEADER) {
-                return Some(decode(&self.line));
+            if let Some(count) = decode_line(&self.line).transpose() {
+                return Some(count);
             }
         }
     }

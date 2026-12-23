@@ -31,7 +31,7 @@ mod merge_vcfs;
 mod rename_sample_in_vcf;
 mod set_nm_and_uq_tags;
 mod set_nm_md_and_uq_tags;
-mod sort_vcf;
+pub(crate) mod sort_vcf;
 mod split_vcfs;
 mod update_vcf_sequence_dictionary;
 mod vcf_format_converter;
