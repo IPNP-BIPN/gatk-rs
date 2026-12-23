@@ -55,12 +55,28 @@ impl DownsamplingInfo {
 pub enum ReadStateError {
     /// A read whose sample was not among those declared at construction.
     UndeclaredSample(Option<String>),
-    /// A cigar `AlignmentStateMachine` refuses.
-    Malformed(MalformedRead),
+    /// A cigar `AlignmentStateMachine` refuses, in the words of its `UserException.MalformedRead`.
+    Malformed(String),
     /// Downsampling, which this port does not reproduce. See the module doc.
     DownsamplingUnsupported,
     /// The leveling downsampler's permutation refused, which is a bug rather than a bad input.
     DownsamplingFailed,
+}
+
+impl ReadStateError {
+    /// What the reference says of `read`, which `AlignmentStateMachine` refuses.
+    pub fn malformed(error: &MalformedRead, read: &BamRecord, header: &SamHeader) -> Self {
+        let edge = match error {
+            MalformedRead::StartsWithDeletion => "starts",
+            MalformedRead::EndsWithDeletion => "ends",
+        };
+        ReadStateError::Malformed(format!(
+            "Read {} is malformed: read {edge} with deletion. Cigar: {}. Although the SAM spec \
+             technically permits such reads, this is often indicative of malformed files.",
+            crate::assembly_region::render_read(read, header),
+            read.cigar.to_text()
+        ))
+    }
 }
 
 /// One read, and where its state machine currently sits.
@@ -157,7 +173,7 @@ impl<'a> PerSampleReadStateManager<'a> {
     ///
     /// Returns how many were removed. A malformed cigar surfaces here rather than at construction,
     /// because the first step happened before the state was ever added.
-    pub fn update_read_states(&mut self) -> Result<usize, ReadStateError> {
+    pub fn update_read_states(&mut self, header: &SamHeader) -> Result<usize, ReadStateError> {
         // Compacted in place, in order: the same survivors as a fresh `Vec`, without one per base.
         let mut kept = 0;
         for index in 0..self.states.len() {
@@ -170,7 +186,10 @@ impl<'a> PerSampleReadStateManager<'a> {
                     }
                     kept += 1;
                 }
-                Err(error) => return Err(ReadStateError::Malformed(error)),
+                Err(error) => {
+                    let read = self.states[index].read;
+                    return Err(ReadStateError::malformed(&error, read, header));
+                }
             }
         }
         let removed = self.states.len() - kept;
@@ -237,9 +256,9 @@ impl<'a> ReadStateManager<'a> {
     }
 
     /// `updateReadStates`, across every sample.
-    pub fn update_read_states(&mut self) -> Result<(), ReadStateError> {
+    pub fn update_read_states(&mut self, header: &SamHeader) -> Result<(), ReadStateError> {
         for manager in &mut self.by_sample {
-            self.total_read_states -= manager.update_read_states()?;
+            self.total_read_states -= manager.update_read_states(header)?;
         }
         Ok(())
     }
@@ -308,7 +327,7 @@ impl<'a> ReadStateManager<'a> {
             reservoir.signal_end_of_input();
             let mut states = Vec::new();
             for read in reservoir.consume_finalized_items() {
-                states.extend(state_of(read)?);
+                states.extend(state_of(read, header)?);
             }
             admitted += self.by_sample[index].add_states(states, leveling)?;
         }
@@ -333,7 +352,7 @@ impl<'a> ReadStateManager<'a> {
             pending.pop_front_if(|read| (read.reference_index, read.alignment_start) == at)
         {
             let index = self.sample_index(read, header)?;
-            match state_of(read) {
+            match state_of(read, header) {
                 Ok(state) => admitted += self.by_sample[index].add_states(state, leveling)?,
                 Err(error) => {
                     if malformed.as_ref().is_none_or(|(before, _)| index < *before) {
@@ -360,9 +379,13 @@ impl<'a> ReadStateManager<'a> {
 /// The read's state at its first base on the genome. A read without one, all insertions and soft
 /// clips, is dropped in silence and never reaches any pileup, which upstream calls a todo rather
 /// than an error.
-fn state_of(read: &BamRecord) -> Result<Option<ReadState<'_>>, ReadStateError> {
+fn state_of<'a>(
+    read: &'a BamRecord,
+    header: &SamHeader,
+) -> Result<Option<ReadState<'a>>, ReadStateError> {
     let mut machine = AlignmentStateMachine::new(read);
-    let first = (machine.step_forward_on_genome()).map_err(ReadStateError::Malformed)?;
+    let first = (machine.step_forward_on_genome())
+        .map_err(|error| ReadStateError::malformed(&error, read, header))?;
     Ok(first.is_some().then(|| ReadState {
         read,
         machine,

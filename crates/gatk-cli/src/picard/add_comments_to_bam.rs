@@ -10,9 +10,9 @@ use gatk_engine::bgzf::{check_termination, FileTermination, WriterExt as _};
 use gatk_tools::add_comments_to_bam::{is_refused_by_name, CommentError};
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use gatk_tools::read_walker_refusal::RUNTIME_EOF;
-use htsjdk_bam::text_parse::ValidationStringency;
 
 use super::{absolute, assert_readable, assert_writable, thrown};
+use crate::runners::reads_input::{open_reads_against, stringency};
 use crate::runners::{
     argument, arguments, flag, is_coordinate_sorted, output_compression, reads_traversal_error,
 };
@@ -26,6 +26,12 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let refuse = |error: CommentError| thrown(error.java_class(), error.message());
     if is_refused_by_name(&absolute(&input)) {
         return Err(refuse(CommentError::SamNotSupported));
+    }
+    // `getFileHeader`, which validates the header. What is no BAM is refused further down.
+    let path = std::path::Path::new(&input);
+    let start = gatk_engine::reads::inflated_start(path).unwrap_or_default();
+    if start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC) {
+        open_reads_against(path, None, stringency(parser))?;
     }
     if comments.iter().any(|comment| comment.contains('\n')) {
         return Err(refuse(CommentError::ContainsNewline));
@@ -45,7 +51,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         (length, _) => length,
     };
     // Before the output is touched, which may be the input.
-    let head = Head::read(&input, crate::runners::reads_input::stringency(parser))?;
+    let head = Head::read(&input)?;
     // In place, the open file outlives its name, which the output then takes.
     if std::fs::canonicalize(&input).ok() == std::fs::canonicalize(&output).ok() {
         std::fs::remove_file(&output).map_err(|error| failed(&output, error))?;
@@ -135,10 +141,11 @@ pub(super) struct Head {
 impl Head {
     /// Refuses what has no whole header in the words of `findVirtualOffsetOfFirstRecordInBam`, so
     /// that it is never taken for a BAM without records.
-    pub(super) fn read(path: &str, stringency: ValidationStringency) -> Result<Head, Thrown> {
+    pub(super) fn read(path: &str) -> Result<Head, Thrown> {
         use gatk_engine::reads::{bam_header, ReadsError};
-        let (header, first_record) =
-            bam_header(std::path::Path::new(path), stringency).map_err(|error| match error {
+        // Read there without a word on what is wrong with it.
+        let (header, _, first_record) =
+            bam_header(std::path::Path::new(path)).map_err(|error| match error {
                 // Its `catch` of an `IOException`.
                 ReadsError::Thrown {
                     class: class @ "java.io.IOException",

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::vcf_stream::{line_span, Body, Failure, LineReader, Met, Records};
+use gatk_tools::base_recalibrator::KnownSites;
 use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
 use gatk_tools::variant_filtration::Mask;
 use htsjdk_tribble::index::{self, TribbleIndex};
@@ -69,6 +70,8 @@ enum Index {
     /// A BCF's features are all in [`FeatureQueries::found`].
     // shortcut: a BCF is read whole; read it by its index's blocks when one is too large for that.
     Bcf,
+    /// An empty `.tbi`, which htsjdk reads as an index of no contig.
+    Unnamed,
 }
 
 impl Index {
@@ -81,6 +84,9 @@ impl Index {
             return Ok(None);
         };
         let file = File::open(path).map_err(|_| refused())?;
+        if bytes.is_empty() && has_block_compressed_extension(path) {
+            return Ok(Some(Index::Unnamed));
+        }
         if !has_block_compressed_extension(path) {
             let index = TribbleIndex::read(&bytes).map_err(|_| unread_index(&bytes))?;
             return Ok(Some(Index::Text(index, file)));
@@ -232,6 +238,7 @@ fn walk(
                     }
                 }
             }
+            Index::Unnamed => {}
             Index::Bcf => unreachable!("no text"),
         }
         if !held.map_or(Ok(true), &mut novel)? {
@@ -261,7 +268,7 @@ impl Index {
         };
         // Both readers take `start - 1`.
         match self {
-            Index::Bcf => {}
+            Index::Bcf | Index::Unnamed => {}
             Index::Text(index, file) => {
                 let mut line = String::new();
                 // A contig the index does not name has no feature.
@@ -618,6 +625,50 @@ impl FeatureQueries {
             }
         }
         read
+    }
+
+    /// Whether [`Self::sites`] can read the file: a VCF or a BED that has an index.
+    pub(super) fn have_sites(&self) -> bool {
+        matches!(self.codec, Codec::Vcf(_) | Codec::Bed)
+            && !matches!(self.index, None | Some(Index::Bcf))
+    }
+
+    /// Adds the sites on the lines that queries for reads within `contig:start-end` can reach.
+    /// `None` where one of the lines is refused or names another contig: what becomes of it is for
+    /// those queries to say.
+    pub(super) fn sites(
+        &mut self,
+        contig: &str,
+        start: i32,
+        end: i32,
+        sites: &mut KnownSites,
+    ) -> Option<()> {
+        let end = add_exact(end, self.lookahead).ok()?;
+        let codec = &self.codec;
+        let genotypes = matches!(codec, Codec::Vcf(file) if !file.header.samples.is_empty());
+        let query = (contig, start, end);
+        let read = self
+            .index
+            .as_mut()?
+            .read(&self.path, query, &mut |_, line| {
+                let plain = match codec {
+                    Codec::Vcf(_) => known_sites::plain_site_span(line, genotypes),
+                    _ => None,
+                };
+                let (from, to) = match plain {
+                    Some((name, from, to)) if name == contig => (from as i32, to as i32),
+                    _ => match codec.features(line, 0).next() {
+                        None => return Ok(true),
+                        Some(Ok((name, from, to, _))) if name == contig => (from, to),
+                        _ => return Err(streamed_run_restart()),
+                    },
+                };
+                if from <= end && start <= to {
+                    sites.push(contig, from, to);
+                }
+                Ok(from <= end)
+            });
+        read.ok()
     }
 
     /// The spans of the features overlapping `contig:start-end`.

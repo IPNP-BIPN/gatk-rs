@@ -33,7 +33,11 @@
 //! `VariantJEXLContext` also exposes derived predicates (`vc.isSNP`, `isHet`, and the rest); those
 //! are a brick of their own and nothing here pretends to them.
 
-use gatk_engine::jexl::{create_expression, Expression, JexlError, Value};
+use gatk_engine::jexl::{create_expression, Expression, JexlError};
+use htsjdk_vcf::variant::{Genotype, VariantContext};
+
+use crate::jexl_match::{self, Names, Refusal};
+use crate::remove_nearby_indels::{variant_type, VariantType};
 
 /// `FILTER_DELIMITER`, which is how an existing FT is split back into names.
 pub const FILTER_DELIMITER: char = ';';
@@ -53,42 +57,6 @@ impl MatchExp {
             expression: create_expression(text)?,
         })
     }
-}
-
-/// The attributes an expression reads: the INFO fields, and a genotype's own fields when one is
-/// given.
-///
-/// Typed, for the reason [`gatk_engine::jexl::Context`] gives: the reference's context hands JEXL
-/// the object and not its text, and the arithmetic reads the class.
-pub type Context = gatk_engine::jexl::Context;
-
-/// As much of a record as the filtering reads.
-///
-/// `Eq` is gone with the typed context: a JEXL value can be a `Double`, and a double is not
-/// totally ordered.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Record {
-    pub contig: String,
-    pub start: i32,
-    pub stop: i32,
-    /// True where every alternate is one base against a one-base reference.
-    pub is_snp: bool,
-    /// The FILTER column as it arrived: `None` for `.`, empty for `PASS`.
-    pub filters: Option<Vec<String>>,
-    pub info: Context,
-    pub genotypes: Vec<GenotypeFields>,
-}
-
-/// One sample's fields, as far as a genotype expression reads them.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GenotypeFields {
-    /// `GenotypeJEXLContext`'s names for this genotype, laid over the record's context.
-    pub fields: Context,
-    /// `isCalled`: `setFilteredGenotypeToNocall` evaluates no expression on any other genotype
-    /// and passes it through as it arrived.
-    pub called: bool,
-    /// The FT the genotype arrived with, already split.
-    pub filters: Vec<String>,
 }
 
 /// The arguments this port reads.
@@ -138,19 +106,19 @@ pub struct Filtered {
 /// The whole traversal, which the cluster test makes non-local: a record's filters depend on its
 /// neighbours.
 pub fn filter_records(
-    records: &[Record],
+    records: &[VariantContext],
     site_expressions: &[MatchExp],
     genotype_expressions: &[MatchExp],
     mask: &Mask,
     arguments: &Arguments,
-) -> Vec<Filtered> {
+) -> Result<Vec<Filtered>, Refusal> {
     let clusters = ClusterIndex::new(records, arguments);
     records
         .iter()
         .enumerate()
-        .map(|(index, _record)| {
+        .map(|(index, record)| {
             filter_one(
-                records,
+                record,
                 &clusters,
                 index,
                 site_expressions,
@@ -187,9 +155,9 @@ impl FromIterator<(String, i32, i32)> for Mask {
 
 impl Mask {
     /// Whether a feature overlaps `record` extended by `extension` both ways.
-    fn overlaps(&self, record: &Record, extension: i32) -> bool {
-        let from = record.start.saturating_sub(extension);
-        let to = record.stop.saturating_add(extension);
+    fn overlaps(&self, record: &VariantContext, extension: i32) -> bool {
+        let from = (record.start as i32).saturating_sub(extension);
+        let to = (record.stop as i32).saturating_add(extension);
         self.0.get(&record.contig).is_some_and(|spans| {
             let reached = spans.partition_point(|(start, _)| *start <= to);
             reached > 0 && from <= spans[reached - 1].1
@@ -206,19 +174,19 @@ pub struct ClusterIndex {
 
 impl ClusterIndex {
     /// Empty when the window is closed, which is when no record is ever tested.
-    pub fn new(records: &[Record], arguments: &Arguments) -> Self {
+    pub fn new(records: &[VariantContext], arguments: &Arguments) -> Self {
         let mut starts: std::collections::HashMap<String, Vec<i32>> = Default::default();
         let mut indexed = Vec::new();
         if arguments.cluster_window >= 1 {
             indexed = records
                 .iter()
                 .map(|record| {
-                    record.is_snp.then(|| {
+                    is_snp(record).then(|| {
                         starts
                             .entry(record.contig.clone())
                             .or_default()
-                            .push(record.start);
-                        record.start
+                            .push(record.start as i32);
+                        record.start as i32
                     })
                 })
                 .collect();
@@ -228,20 +196,21 @@ impl ClusterIndex {
     }
 }
 
-/// One record's filters, against its neighbours in `records`. `clusters` is built from `records`,
-/// whose `index`-th entry alone may since have been replaced by another on the same contig (an
-/// allele-specific split).
+fn is_snp(record: &VariantContext) -> bool {
+    variant_type(record) == VariantType::Snp
+}
+
+/// One record's filters, against its neighbours. `record` is the `index`-th of those `clusters` was
+/// built from, or an allele-specific split of it.
 pub fn filter_one(
-    records: &[Record],
+    record: &VariantContext,
     clusters: &ClusterIndex,
     index: usize,
     site_expressions: &[MatchExp],
     genotype_expressions: &[MatchExp],
     mask: &Mask,
     arguments: &Arguments,
-) -> Filtered {
-    let record = &records[index];
-
+) -> Result<Filtered, Refusal> {
     // `invalidatePreviousFilters` empties the record BEFORE anything is added, so a filter it
     // arrived with is gone whatever happens next.
     let mut filters: Vec<String> = if arguments.invalidate_previous_filters {
@@ -259,58 +228,60 @@ pub fn filter_one(
         }
     }
 
-    if are_clustered_snps(records, clusters, index, arguments) {
+    if are_clustered_snps(record, clusters, index, arguments) {
         filters.push(CLUSTERED_SNP_FILTER_NAME.to_string());
     }
 
+    // `VariantContextUtils.engine.setSilent(true)`: an expression the engine fails on is a null, and
+    // a null is what `--missing-values-evaluate-as-failing` says.
+    let matches = |expression: &MatchExp, names: &Names, invert: bool| {
+        let missing = arguments.missing_values_evaluate_as_failing;
+        jexl_match::matches(&expression.expression, names, missing, true)
+            .map(|matched| matched != invert)
+    };
+    let names = Names::new(record, None);
     for expression in site_expressions {
-        if matches(
-            &record.info,
-            expression,
-            arguments.invert_filter_expression,
-            arguments.missing_values_evaluate_as_failing,
-        ) {
+        if matches(expression, &names, arguments.invert_filter_expression)? {
             push_once(&mut filters, &expression.name);
         }
     }
 
-    let mut genotype_filters = Vec::with_capacity(record.genotypes.len());
-    let mut no_called = Vec::with_capacity(record.genotypes.len());
+    // Looked at for these alone: they are otherwise written as the file had them.
+    let genotypes: &[Genotype] =
+        if genotype_expressions.is_empty() && !arguments.set_filtered_genotypes_to_no_call {
+            &[]
+        } else {
+            &record.genotypes
+        };
+    let mut genotype_filters = Vec::with_capacity(genotypes.len());
+    let mut no_called = Vec::with_capacity(genotypes.len());
     // `setFilteredGenotypeToNocall`: a genotype that is not called is kept as it is, and a called
     // one's filters are a LIST, its FT split and every matching expression's name appended, so a
     // name it already carried is there twice.
-    for genotype in &record.genotypes {
-        let mut names = genotype.filters.clone();
-        let expressions = if genotype.called {
-            genotype_expressions
-        } else {
-            &[]
-        };
-        for expression in expressions {
-            let mut context = record.info.clone();
-            context.extend(genotype.fields.clone());
-            // `GenotypeJEXLContext` binds `GQ` to `Genotype.getGQ()`, which is -1 when the
-            // genotype has none: never a missing value, so `--missing-values-evaluate-as-failing`
-            // cannot reach it.
-            context
-                .entry("GQ".to_string())
-                .or_insert(gatk_engine::jexl::Value::Int(-1));
-            if matches(
-                &context,
-                expression,
-                arguments.invert_genotype_filter_expression,
-                arguments.missing_values_evaluate_as_failing,
-            ) {
-                names.push(expression.name.clone());
+    for genotype in genotypes {
+        // `getFilters().split(";")`, asked only of a genotype `isFiltered()` says is one.
+        let filters = genotype.filters.as_ref().filter(|_| genotype.is_filtered());
+        let mut names: Vec<String> = filters
+            .map(|text| text.split(';').map(str::to_string).collect())
+            .unwrap_or_default();
+        let called = genotype.is_called();
+        if called {
+            let context = Names::new(record, Some(genotype));
+            for expression in genotype_expressions {
+                if matches(
+                    expression,
+                    &context,
+                    arguments.invert_genotype_filter_expression,
+                )? {
+                    names.push(expression.name.clone());
+                }
             }
         }
-        no_called.push(
-            arguments.set_filtered_genotypes_to_no_call && genotype.called && !names.is_empty(),
-        );
+        no_called.push(arguments.set_filtered_genotypes_to_no_call && called && !names.is_empty());
         genotype_filters.push(names);
     }
 
-    Filtered {
+    Ok(Filtered {
         filters: if filters.is_empty() {
             if arguments.invalidate_previous_filters {
                 None
@@ -322,7 +293,7 @@ pub fn filter_one(
         },
         genotype_filters,
         no_called,
-    }
+    })
 }
 
 /// `AlleleFilterUtils.addAlleleAndSiteFilters`: each alternate's new filters merged into its
@@ -389,7 +360,7 @@ pub fn add_allele_and_site_filters(
 /// `areClusteredSNPs`: a window below 1 disables it, and only SNPs count, as candidate and as
 /// neighbour.
 fn are_clustered_snps(
-    records: &[Record],
+    current: &VariantContext,
     clusters: &ClusterIndex,
     index: usize,
     arguments: &Arguments,
@@ -397,24 +368,24 @@ fn are_clustered_snps(
     if arguments.cluster_window < 1 {
         return false;
     }
-    let current = &records[index];
-    if !current.is_snp {
+    if !is_snp(current) {
         return false;
     }
+    let start = current.start as i32;
     // Every SNP of the contig whose start is within the window, this one as it now is.
     let all = clusters
         .starts
         .get(&current.contig)
         .map_or(&[][..], Vec::as_slice);
-    let low = all.partition_point(|&start| start < current.start - arguments.cluster_window);
-    let high = all.partition_point(|&start| start <= current.start + arguments.cluster_window);
+    let low = all.partition_point(|&other| other < start - arguments.cluster_window);
+    let high = all.partition_point(|&other| other <= start + arguments.cluster_window);
     let mut nearby = all[low..high].to_vec();
     if let Some(indexed) = clusters.indexed.get(index).copied().flatten() {
-        if let Some(at) = nearby.iter().position(|&start| start == indexed) {
+        if let Some(at) = nearby.iter().position(|&other| other == indexed) {
             nearby.swap_remove(at);
         }
     }
-    nearby.push(current.start);
+    nearby.push(start);
     if (nearby.len() as i32) < arguments.cluster_size {
         return false;
     }
@@ -424,26 +395,10 @@ fn are_clustered_snps(
     sorted.sort_unstable();
     let size = arguments.cluster_size as usize;
     sorted.windows(size).any(|run| {
-        run.first().copied().unwrap_or(0) <= current.start
-            && current.start <= run.last().copied().unwrap_or(0)
+        run.first().copied().unwrap_or(0) <= start
+            && start <= run.last().copied().unwrap_or(0)
             && run[size - 1] - run[0] <= arguments.cluster_window
     })
-}
-
-/// `matchesFilter`: the match, then the inversion. A missing field is an error in the reference's
-/// non-lenient engine, and `--missing-values-evaluate-as-failing` is what turns it into a match.
-fn matches(
-    context: &Context,
-    expression: &MatchExp,
-    invert: bool,
-    missing_as_failing: bool,
-) -> bool {
-    let matched = match expression.expression.evaluate(context) {
-        Ok(Value::Bool(value)) => value,
-        Ok(_) => false,
-        Err(_) => missing_as_failing,
-    };
-    matched != invert
 }
 
 /// A `LinkedHashSet` keeps the first insertion and ignores the rest.
@@ -488,6 +443,8 @@ pub fn rendered_genotype_filter(filtered: &Filtered, sample: usize) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use htsjdk_vcf::allele::Allele;
+    use htsjdk_vcf::variant::Value;
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| name.to_string()).collect()
@@ -529,24 +486,26 @@ mod tests {
         );
     }
 
-    fn record(start: i32, is_snp: bool, info: &[(&str, &str)], filters: Option<&[&str]>) -> Record {
-        Record {
-            contig: "chr1".to_string(),
-            start,
-            stop: start,
-            is_snp,
-            filters: filters.map(|names| names.iter().map(|n| n.to_string()).collect()),
-            info: info
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.to_string(),
-                        gatk_engine::jexl::Value::Str(value.to_string()),
-                    )
-                })
-                .collect(),
-            genotypes: Vec::new(),
-        }
+    fn alleles(is_snp: bool) -> Vec<Allele> {
+        let allele = |text, reference| Allele::from_str(text, reference).expect("an allele");
+        vec![
+            allele("A", true),
+            allele(if is_snp { "C" } else { "AT" }, false),
+        ]
+    }
+
+    fn record(
+        start: i32,
+        is_snp: bool,
+        info: &[(&str, &str)],
+        filters: Option<&[&str]>,
+    ) -> VariantContext {
+        let mut record = VariantContext::new("chr1", i64::from(start), alleles(is_snp));
+        record.filters = filters.map(|names| names.iter().map(|n| n.to_string()).collect());
+        record.attributes = (info.iter())
+            .map(|(key, value)| (key.to_string(), Value::Str(value.to_string())))
+            .collect();
+        record
     }
 
     #[test]
@@ -560,7 +519,8 @@ mod tests {
             &[],
             &Mask::default(),
             &Arguments::default(),
-        );
+        )
+        .expect("answers");
         assert_eq!(rendered_filters(&kept[0]), "PASS");
 
         let invalidated = filter_records(
@@ -572,18 +532,16 @@ mod tests {
                 invalidate_previous_filters: true,
                 ..Arguments::default()
             },
-        );
+        )
+        .expect("answers");
         assert_eq!(rendered_filters(&invalidated[0]), ".");
     }
 
     #[test]
     fn a_genotype_without_gq_reads_it_as_minus_one_not_missing() {
         let mut records = vec![record(100, true, &[], None)];
-        records[0].genotypes.push(GenotypeFields {
-            fields: Context::new(),
-            filters: Vec::new(),
-            called: true,
-        });
+        let called = vec![Genotype::new("S", alleles(true))];
+        records[0].genotypes = called.into();
         let expressions = vec![MatchExp::new("LowGQ", "GQ>10.0").expect("parses")];
         let kept = filter_records(
             &records,
@@ -594,7 +552,8 @@ mod tests {
                 missing_values_evaluate_as_failing: true,
                 ..Arguments::default()
             },
-        );
+        )
+        .expect("answers");
         assert!(kept[0].genotype_filters[0].is_empty());
     }
 
@@ -608,7 +567,8 @@ mod tests {
             &[],
             &Mask::default(),
             &Arguments::default(),
-        );
+        )
+        .expect("answers");
         // Insertion order is OldFilter then LowQD; the file says otherwise.
         assert_eq!(
             kept[0].filters,
@@ -628,16 +588,16 @@ mod tests {
         for extension in [0, 3] {
             for (start, length) in (1..110).flat_map(|start| [(start, 0), (start, 7)]) {
                 let mut record = record(start, true, &[], None);
-                record.stop = start + length;
+                record.stop = i64::from(start + length);
                 let scanned = features.iter().any(|(from, to)| {
-                    record.start <= to + extension && from - extension <= record.stop
+                    record.start as i32 <= to + extension && from - extension <= record.stop as i32
                 });
                 assert_eq!(
                     mask.overlaps(&record, extension),
                     scanned,
                     "{start} {length}"
                 );
-                let elsewhere = Record {
+                let elsewhere = VariantContext {
                     contig: "2".to_string(),
                     ..record
                 };
@@ -646,20 +606,20 @@ mod tests {
         }
     }
 
-    fn clustered_by_scan(records: &[Record], index: usize, arguments: &Arguments) -> bool {
+    fn clustered_by_scan(records: &[VariantContext], index: usize, arguments: &Arguments) -> bool {
         let current = &records[index];
-        if arguments.cluster_window < 1 || !current.is_snp {
+        if arguments.cluster_window < 1 || !is_snp(current) {
             return false;
         }
         let mut sorted: Vec<i32> = records
             .iter()
             .filter(|other| {
-                other.is_snp
+                is_snp(other)
                     && other.contig == current.contig
-                    && other.start >= current.start - arguments.cluster_window
-                    && other.start <= current.start + arguments.cluster_window
+                    && other.start >= current.start - i64::from(arguments.cluster_window)
+                    && other.start <= current.start + i64::from(arguments.cluster_window)
             })
-            .map(|other| other.start)
+            .map(|other| other.start as i32)
             .collect();
         if (sorted.len() as i32) < arguments.cluster_size {
             return false;
@@ -667,8 +627,8 @@ mod tests {
         sorted.sort_unstable();
         let size = arguments.cluster_size as usize;
         sorted.windows(size).any(|run| {
-            run[0] <= current.start
-                && current.start <= run[size - 1]
+            run[0] <= current.start as i32
+                && current.start as i32 <= run[size - 1]
                 && run[size - 1] - run[0] <= arguments.cluster_window
         })
     }
@@ -703,7 +663,7 @@ mod tests {
                 let clusters = ClusterIndex::new(&records, &arguments);
                 for index in 0..records.len() {
                     assert_eq!(
-                        are_clustered_snps(&records, &clusters, index, &arguments),
+                        are_clustered_snps(&records[index], &clusters, index, &arguments),
                         clustered_by_scan(&records, index, &arguments),
                         "window {window}, size {size}, record {index}"
                     );
@@ -712,9 +672,9 @@ mod tests {
                 let mut replaced = records.clone();
                 for index in (0..records.len()).step_by(7) {
                     let saved = replaced[index].clone();
-                    replaced[index].is_snp = !saved.is_snp;
+                    replaced[index].alleles = alleles(!is_snp(&saved));
                     assert_eq!(
-                        are_clustered_snps(&replaced, &clusters, index, &arguments),
+                        are_clustered_snps(&replaced[index], &clusters, index, &arguments),
                         clustered_by_scan(&replaced, index, &arguments),
                         "split, window {window}, size {size}, record {index}"
                     );
@@ -738,7 +698,7 @@ mod tests {
             cluster_window: 20,
             ..Arguments::default()
         };
-        let kept = filter_records(&records, &[], &[], &Mask::default(), &wide);
+        let kept = filter_records(&records, &[], &[], &Mask::default(), &wide).expect("answers");
         let rendered: Vec<String> = kept.iter().map(rendered_filters).collect();
         assert_eq!(
             rendered,
@@ -749,7 +709,7 @@ mod tests {
             cluster_window: 5,
             ..wide
         };
-        let kept = filter_records(&records, &[], &[], &Mask::default(), &narrow);
+        let kept = filter_records(&records, &[], &[], &Mask::default(), &narrow).expect("answers");
         assert!(kept.iter().all(|one| rendered_filters(one) == "PASS"));
     }
 }

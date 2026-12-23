@@ -13,13 +13,23 @@ const BASES: &str = "ACGTTGCA";
 const SHORT: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n\
                      @RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n";
 
+/// A path that no other call was given: the tests run side by side, and two can name a case alike.
+fn scratch(case: &str) -> std::path::PathBuf {
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "gatk-cli-reads-{case}-{}-{call}",
+        std::process::id()
+    ))
+}
+
 /// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{bam}`, `{sam}`,
 /// `{cram}` and `{vcf}` for one of that name, `{ref}`, `{wide}` and `{turned}` for a reference of
 /// chr1, of chr1 and chr2, and of chr2 and chr1, `{sites}` and `{unindexed}` for no known site, with
 /// an index and without, and `{spoilt}` for one at chr2:5000 whose line the codec refuses: the exit
 /// status, the standard error and the output, empty where there is none.
 fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
-    let dir = std::env::temp_dir().join(format!("gatk-cli-reads-{case}-{}", std::process::id()));
+    let dir = scratch(case);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let path = |name: &str| dir.join(name).to_string_lossy().to_string();
@@ -116,7 +126,7 @@ fn run_bam(
         writer.write(record).expect("a record");
     }
     let (bytes, index) = writer.finish_with_index().expect("the BAM");
-    let bam = std::env::temp_dir().join(format!("gatk-cli-{case}-{}.bam", std::process::id()));
+    let bam = scratch(case).with_extension("bam");
     let bam = bam.to_string_lossy().to_string();
     let bai = format!("{bam}.bai");
     std::fs::write(&bam, bytes).expect("the BAM file");
@@ -173,6 +183,10 @@ fn more_libraries_than_a_key_holds_are_refused() {
     }
 }
 
+/// What a job that writes reads ends with. The task's own failure is in the log, which goes to the
+/// error stream as it comes and not through [`run`].
+const WRITING: &str = "org.apache.spark.SparkException: Job aborted.\n";
+
 #[test]
 fn original_qualities_that_are_none_are_refused() {
     let space = format!("{HEADER}a\t0\t{READ}\tOQ:Z:IIII IIIII\n");
@@ -180,13 +194,7 @@ fn original_qualities_that_are_none_are_refused() {
     let distribution = "QualityScoreDistributionSpark";
     let index = "java.lang.ArrayIndexOutOfBoundsException: Index 7 out of bounds for length 7";
     for (case, sam, tool, output, refusal) in [
-        (
-            "revert",
-            &space,
-            "RevertSamSpark",
-            "{bam}",
-            "Invalid fastq character:  ",
-        ),
+        ("revert", &space, "RevertSamSpark", "{bam}", WRITING),
         (
             "cycle",
             &space,
@@ -349,7 +357,37 @@ fn what_a_recalibration_task_refuses_is_the_jobs_failure() {
     let (status, stderr, _) = run("apply", &long, &args);
     let _ = std::fs::remove_file(&path);
     assert_eq!(status, 3, "{stderr}");
-    assert!(stderr.contains(cycle), "{stderr}");
+    assert!(stderr.contains(WRITING), "{stderr}");
+}
+
+/// `JoinReadsWithVariants` looks 100,000 bases ahead. The golden of the read inputs cannot hold what
+/// it says: the message ends with the copy Spark made of the sites, in a folder of a random name.
+#[test]
+fn a_malformed_site_ahead_of_the_reads_stops_the_task() {
+    let inputs = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/argument-conformance/read_inputs"
+    );
+    let [reads, reference, sites] =
+        ["bqsr.sam", "r.fasta", "sites_ahead.vcf.gz"].map(|name| format!("{inputs}/{name}"));
+    let args = [
+        "BaseRecalibratorSpark",
+        "-I",
+        &reads,
+        "-R",
+        &reference,
+        "--known-sites",
+        &sites,
+        "-O",
+        "{out}",
+    ];
+    let (status, stderr, _) = run("ahead", "", &args);
+    let refusal = "org.apache.spark.SparkException: Job aborted due to stage failure: Task 0 in \
+                   stage 0.0 failed 1 times: htsjdk.tribble.TribbleException: The provided VCF \
+                   file is malformed at approximately line number 6: unparsable vcf record with \
+                   allele ?, for input source: ";
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stderr.starts_with(refusal), "{stderr}");
 }
 
 #[test]
@@ -513,6 +551,86 @@ fn the_regions_of_a_strict_caller_are_not_shuffled() {
         let expected = if refusal.is_empty() { 0 } else { 3 };
         assert_eq!(status, expected, "{reads}: {stderr}");
         assert!(stderr.contains(refusal), "{reads}: {stderr}");
+        // Without a shuffle the first job meets the long read, and its user error is thrown again.
+        if refusal == too_long {
+            let args = args.iter().map(|arg| arg.replace("--shuffle", "--strict"));
+            let args: Vec<_> = args.collect();
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let (status, stderr, _) = run_bam("regions", &sam, |_| {}, &args);
+            assert_eq!(status, 2, "{stderr}");
+            assert!(stderr.contains(refusal), "{stderr}");
+        }
+    }
+}
+
+/// A read whose CIGAR starts with a deletion, once no filter is there to drop it, is GATK's
+/// `MalformedRead`: a user error, but for a failed Spark job. Only HaplotypeCallerSpark throws the
+/// task's own exception again, and only outside the job that writes the calls. Recorded, but for
+/// Mutect2 and the locus walkers, which are from the source.
+#[test]
+fn a_read_that_starts_with_a_deletion_is_malformed() {
+    let good = matching(400, "10M", 10, "RG:Z:g1");
+    let good = &good[SHORT.len()..];
+    let bad = matching(120, "2D10M", 10, "RG:Z:g1");
+    let unmapped = "u\t4\tchr1\t500\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
+    let said = "Read a chr1:120-131 is malformed: read starts with deletion. Cigar: 2D10M. \
+                Although the SAM spec technically permits such reads, this is often indicative of \
+                malformed files.";
+    let unlike = "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+    let strict = "HaplotypeCallerSpark -O {vcf} --strict true --read-shard-size 100";
+    let coverage = "DepthOfCoverage -O {out} -L chr1";
+    for (tool, after, expected, words) in [
+        ("HaplotypeCaller -O {vcf}", "", 2, said),
+        ("Mutect2 -O {vcf}", "", 2, said),
+        ("Pileup -O {out}", "", 2, said),
+        (coverage, "", 2, said),
+        ("PileupSpark -O {out}", "", 3, said),
+        ("HaplotypeCallerSpark -O {vcf}", "", 3, said),
+        (strict, "", 2, said),
+        // The shard of the malformed read is over once a read past it comes, and only then is it
+        // piled up: a refusal met before that is the job's.
+        (strict, &(good.to_string() + unmapped), 2, said),
+        (strict, unmapped, 3, unlike),
+    ] {
+        let sam = bad.clone() + after;
+        let args = format!("{tool} -I {{in}} -R {{ref}} --disable-tool-default-read-filters true");
+        let args: Vec<_> = args.split_whitespace().collect();
+        let (status, stderr, _) = run_bam("leading", &sam, |_| {}, &args);
+        assert_eq!(status, expected, "{tool} {after}: {stderr}");
+        assert!(stderr.contains(words), "{tool} {after}: {stderr}");
+    }
+}
+
+/// A record of a contig that the header's dictionary lacks is no user error, whoever reads it.
+#[test]
+fn a_record_beyond_the_dictionary_is_an_illegal_argument() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    for tool in ["HaplotypeCaller", "Mutect2"] {
+        let args = [tool, "-I", "{in}", "-R", "{ref}", "-O", "{vcf}"];
+        // Its mate's contig: the index still leads to the read.
+        let beyond = |read: &mut BamRecord| read.mate_reference_index = 7;
+        let (status, stderr, _) = run_bam("beyond", &sam, beyond, &args);
+        assert_eq!(status, 3, "{tool}: {stderr}");
+        let said = "java.lang.IllegalArgumentException: Reference name for '7' not found in \
+                    sequence dictionary.";
+        assert!(stderr.contains(said), "{tool}: {stderr}");
+    }
+}
+
+/// Nor an unmapped read that has a place, which no filter dropped: the walk ends there.
+#[test]
+fn an_unmapped_read_ends_the_regions() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1")
+        + "u\t4\tchr1\t300\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
+    for tool in ["HaplotypeCaller", "Mutect2"] {
+        let args = [tool, "-I", "{in}", "-R", "{ref}", "-O", "{vcf}"];
+        let (status, stderr, _) = run_bam("unmapped", &sam, |_| {}, &args);
+        assert_eq!(status, 0, "{tool}: {stderr}");
+        let args = [&args[..], &["--disable-tool-default-read-filters", "true"]].concat();
+        let (status, stderr, _) = run_bam("unmapped", &sam, |_| {}, &args);
+        assert_eq!(status, 3, "{tool}: {stderr}");
+        let said = "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\"";
+        assert!(stderr.contains(said), "{tool}: {stderr}");
     }
 }
 
@@ -935,9 +1053,6 @@ fn a_sharded_output_is_held_to_its_order() {
         .last()
         .expect("a read")
         .replace("\t100\t", "\t200\t");
-    let refusal = "java.lang.IllegalArgumentException: Alignments added out of order in \
-                   SAMFileWriterImpl.addAlignment for null. Sort order is queryname. Offending \
-                   records are at [a] and [a]";
     let revert = &["RevertSamSpark", "-I", "{in}", "-O"][..];
     let sharded = &["{out}", "--sharded-output", "true"][..];
     for (first, output, expected) in [
@@ -949,7 +1064,7 @@ fn a_sharded_output_is_held_to_its_order() {
         let args = [revert, output].concat();
         let (status, stderr, _) = run_bam("shards", &sam, |_| {}, &args);
         assert_eq!(status, expected, "{first} {output:?}: {stderr}");
-        assert_eq!(stderr.contains(refusal), expected == 3, "{stderr}");
+        assert_eq!(stderr.contains(WRITING), expected == 3, "{stderr}");
     }
 }
 
@@ -1334,8 +1449,52 @@ fn a_name_too_long_for_a_record_is_not_shuffled() {
         let sam = format!("{HEADER}{}\t0\t{READ}\n", "n".repeat(length));
         let (status, stderr, _) = run("long", &sam, &[tool, "-I", "{in}", "-O", "{sam}"]);
         assert_eq!(status, expected, "{tool} {length}: {stderr}");
-        assert_eq!(stderr.contains(refusal), expected == 3, "{tool}: {stderr}");
+        let refused = stderr.contains(refusal) || stderr.contains(WRITING);
+        assert_eq!(refused, expected == 3, "{tool}: {stderr}");
     }
+}
+
+/// Nor is a read whose qualities are not one a base, which `PrintReadsSpark` writes as SAM text.
+#[test]
+fn a_read_short_of_a_quality_is_not_shuffled() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1").replace("??????????", "?????????");
+    let refusal = "java.lang.RuntimeException: Mismatch between read length and quals length \
+                   writing read a; read length: 10; quals length: 9";
+    for (tool, expected, words) in [
+        ("PrintReadsSpark", 0, ""),
+        ("SortSamSpark", 3, WRITING),
+        ("MarkDuplicatesSpark", 3, refusal),
+    ] {
+        let args = [
+            tool,
+            "-I",
+            "{in}",
+            "-O",
+            "{sam}",
+            "--read-validation-stringency",
+            "SILENT",
+        ];
+        let (status, stderr, _) = run("short", &sam, &args);
+        assert_eq!(status, expected, "{tool}: {stderr}");
+        assert!(stderr.contains(words), "{tool}: {stderr}");
+    }
+}
+
+/// The second BAM is traversed under the first's intervals, `unmapped` among them.
+#[test]
+fn both_bams_are_compared_over_the_unmapped_interval() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let args = [
+        "CompareDuplicatesSpark",
+        "-I",
+        "{in}",
+        "-I2",
+        "{in}",
+        "-L",
+        "unmapped",
+    ];
+    let (status, stderr, _) = run("unmapped-only", &sam, &args);
+    assert_eq!(status, 0, "{stderr}");
 }
 
 /// `-L unmapped` is the reads without a place, alone or after those of the other intervals.

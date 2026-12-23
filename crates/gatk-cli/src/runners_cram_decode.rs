@@ -3,8 +3,8 @@
 //! joined, an unmapped read's mapping quality of zero, the bases of a BAM.
 //!
 //! The records are the ones htsjdk-cram gives, or none: a container that needs a rule not written
-//! here (scores of some bases only, an embedded reference, `cF`), one that noodles refuses, and one
-//! it panics on are left to htsjdk-cram, whose records and refusals are htsjdk's.
+//! here (scores of some bases only, `cF`), one that noodles refuses, and one it panics on are left to
+//! htsjdk-cram, whose records and refusals are htsjdk's.
 
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
@@ -150,11 +150,17 @@ impl Decoder {
         let mut out = Vec::with_capacity(container.header().record_count());
         for (slice, header) in container.slices().zip(slices) {
             let slice = slice?;
-            // An embedded reference, none, or one htsjdk refuses for its MD5 of zeros.
-            let referenced = preservation.reference_required && header.reference_md5 != [0; 16];
-            if header.embedded_reference_content_id != EMBEDDED_REFERENCE_ABSENT
-                || (header.reference_context_id != -1 && !referenced)
-            {
+            // The reference that a slice brings along is not checked; of any other htsjdk refuses an
+            // MD5 of zeros.
+            let required = preservation.reference_required;
+            let known = match header.embedded_reference_content_id {
+                EMBEDDED_REFERENCE_ABSENT => {
+                    header.reference_context_id == -1
+                        || (required && header.reference_md5 != [0; 16])
+                }
+                _ => header.reference_context_id >= 0 && !required,
+            };
+            if !known {
                 return Err(left("no reference to check"));
             }
             let last = || self.last.lock().expect("no read panicked").take();
@@ -178,9 +184,13 @@ impl Decoder {
                 &external,
             )?;
             let region = last();
-            let region = region
-                .as_ref()
-                .map(|(start, bases)| (*start, bases.as_ref()));
+            let region = match &region {
+                Some((start, bases)) => Some((*start, bases.as_ref())),
+                None => external
+                    .iter()
+                    .find(|(id, _)| *id == header.embedded_reference_content_id)
+                    .map(|(_, bases)| (header.alignment_start.max(0) as usize, &bases[..])),
+            };
             let first = out.len();
             for record in records.iter() {
                 if self.counted && arrays {
@@ -497,6 +507,10 @@ fn cigar(record: &noodles_cram::Record<'_>) -> io::Result<Cigar> {
     let mut elements = Vec::with_capacity(4);
     for op in record.cigar().iter() {
         let op = op?;
+        // htsjdk makes the cigar of the read features, where such an operation leaves nothing.
+        if op.is_empty() {
+            continue;
+        }
         elements.push(CigarElement {
             length: u32::try_from(op.len()).map_err(io::Error::other)?,
             op: match op.kind() {

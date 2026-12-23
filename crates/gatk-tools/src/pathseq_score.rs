@@ -280,7 +280,7 @@ fn alternate_hits(
         if f64::from(matches) >= min_identity_bases {
             hits.push((
                 matches,
-                gatk_engine::reads::sequence_name(&values[contig]).to_string(),
+                gatk_engine::read_validation::sequence_name(&values[contig]).to_string(),
             ));
         }
     }
@@ -314,7 +314,7 @@ fn valid_hits(
             .map_or("", String::as_str);
         hits.push((
             matches,
-            gatk_engine::reads::sequence_name(contig).to_string(),
+            gatk_engine::read_validation::sequence_name(contig).to_string(),
         ));
     }
     alternate_hits(record, b"XA", (0, 2, 3), min_identity_bases, &mut hits)?;

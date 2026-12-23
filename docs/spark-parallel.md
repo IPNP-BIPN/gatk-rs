@@ -164,10 +164,11 @@ Silent, and found by running GATK 4.7.0.0 beside the port on small files:
 
 - An input that GATK reads in several partitions (a BAM above `--bam-partition-size`, 32 MiB by
   default). The port gives the answer of one partition, which is also GATK's when it is given one:
-  - `MarkDuplicatesSpark --treat-unsorted-as-querygroup-ordered true` over a file whose header does not
-    say that it is grouped. GATK leaves the reads of a name in two partitions where a cut falls between
-    them, and there marks as a duplicate the unmapped mate of a read that is not one. It puts them
-    together in a file that is sorted or grouped by its header, and in one that the tool sorts.
+  - `MarkDuplicatesSpark --treat-unsorted-as-querygroup-ordered true` over a file whose header says
+    neither that it is sorted by name nor that it is grouped. GATK leaves the reads of a name in two
+    partitions where a cut falls between them, and there marks as a duplicate the unmapped mate of a read
+    that is not one: at most one name at each cut. Without that option, or with such a header, it puts the
+    reads of a name together first, and the port's answer is the same.
   - `PathSeqFilterSpark`: the unpaired output has the same reads in another order. The paired output and
     the metrics are the same.
   - `PileupSpark`: joined in their order, the parts are the same text. A line can be in another part.

@@ -9,12 +9,11 @@ use gatk_tools::main_entry::Thrown;
 use gatk_tools::set_nm_md_and_uq_tags::{check_sort_order, fix_record, Arguments};
 use htsjdk_bam::fasta::ReferenceSequence;
 use htsjdk_bam::fasta_index::{IndexedFasta, PositionalFile};
-use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
-use super::gather_bam_files::{read_reads, stream_reads, write_bam_stream, write_reads};
+use super::gather_bam_files::{read_reads, write_reads};
 use super::{assert_readable, assert_writable, thrown};
-use crate::runners::{argument, flag};
+use crate::runners::{argument, flag, reads_traversal_error};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
     let input = argument(parser, "INPUT").unwrap_or_default();
@@ -26,33 +25,14 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         is_bisulfite_sequence: flag(parser, "IS_BISULFITE_SEQUENCE"),
         set_only_uq: flag(parser, "SET_ONLY_UQ"),
     };
-    let create_index = flag(parser, "CREATE_INDEX");
-    let create_md5 = flag(parser, "CREATE_MD5_FILE");
-    let sorted = |header: &SamHeader| {
-        check_sort_order(header.attributes.get("SO"))
-            .map_err(|error| thrown(error.java_class(), error.message()))
-    };
-
-    if !output.ends_with(".sam") && !output.ends_with(".cram") {
-        if let Some((header, records)) = stream_reads(&input) {
-            sorted(&header)?;
-            let mut contigs = Contigs::open(&reference)?;
-            let fixed = records.map(|record| {
-                let mut record = record?;
-                contigs.fix(&mut record, &arguments)?;
-                Ok(record)
-            });
-            write_bam_stream(parser, &output, &header, fixed, create_index, create_md5)?;
-            return Ok(0);
-        }
-    }
-    let (header, mut records) = read_reads(&input)?;
-    sorted(&header)?;
+    let source = read_reads(parser, &input)?;
+    check_sort_order(source.header().attributes.get("SO"))
+        .map_err(|error| thrown(error.java_class(), error.message()))?;
     let mut contigs = Contigs::open(&reference)?;
-    for record in &mut records {
-        contigs.fix(record, &arguments)?;
-    }
-    write_reads(parser, &output, &header, &records, create_index, create_md5)?;
+    let records = source.records_all().map_err(reads_traversal_error)?;
+    write_reads(parser, &output, source.header(), records, |record| {
+        contigs.fix(record, &arguments)
+    })?;
     Ok(0)
 }
 

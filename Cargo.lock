@@ -1168,6 +1168,7 @@ dependencies = [
  "memchr",
  "metal",
  "noodles-bgzf",
+ "regex",
  "smallvec",
 ]
 
@@ -1202,6 +1203,7 @@ dependencies = [
  "gatk-corpus",
  "gatk-engine",
  "htsjdk-bam",
+ "jmath",
 ]
 
 [[package]]

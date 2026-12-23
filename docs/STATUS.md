@@ -136,7 +136,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `SplitSamByNumberOfReads` | record-transform | oracle-backed | cram-io, rawrecords, split | 4 | t=2, 13/13 rows (100%) | not measured |
 | `SplitVcfs` | variant-transform | oracle-backed | split-vcfs, vcfgz | 2 | t=2, 25/25 rows (100%) | not measured |
 | `UmiAwareMarkDuplicatesWithMateCigar` | record-transform | oracle-backed | headerlines, umiduplicates, umiduplicates-noreadgroup | 3 | t=2, 26/26 rows (100%) | not measured |
-| `UpdateVcfSequenceDictionary` | variant-transform | oracle-backed | picard-update-vcf-dictionary, vcfgz | 2 | t=2, 17/17 rows (100%) | not measured |
+| `UpdateVcfSequenceDictionary` | variant-transform | oracle-backed | picard-update-vcf-dictionary, read-inputs, vcfgz | 3 | t=2, 17/17 rows (100%) | not measured |
 | `ValidateSamFile` | reporting-walker | oracle-backed | validatesam | 6 | t=2, 15/15 rows (100%), **1 distinct output** | not measured |
 | `VcfFormatConverter` | variant-transform | oracle-backed | bcf, bcf-partial, vcf-format-converter, vcfgz | 4 | t=2, 16/16 rows (100%) | not measured |
 | `VcfToAdpc` | array-utility | oracle-backed | vcftoadpc | 1 | t=2, 15/15 rows (100%) | not measured |
@@ -299,10 +299,10 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `PreprocessIntervals` | interval-utility | oracle-backed | preprocess-intervals | 1 | t=2, 20/20 rows (100%) | 0.004 / 0.095 |
 | `PrintBGZFBlockInformation` | unclassified | oracle-backed | print-bgzf-block-information | 1 | t=2, 6/6 rows (100%) | 0.002 / 0.064 |
 | `PrintDistantMates` | record-transform | oracle-backed | print-distant-mates, read-inputs | 2 | t=2, 19/19 rows (100%) | 0.003 / 0.044 |
-| `PrintFileDiagnostics` | unclassified | oracle-backed | print-file-diagnostics | 1 | t=2, 6/6 rows (100%) | 0.002 / 0.064 |
+| `PrintFileDiagnostics` | unclassified | oracle-backed | print-file-diagnostics, read-inputs | 2 | t=2, 6/6 rows (100%) | 0.002 / 0.064 |
 | `PrintReadCounts` | sv-caller | oracle-backed | evidence-files, print-read-counts | 2 | t=2, 18/18 rows (100%) | 0.002 / 0.055 |
 | `PrintReads` | record-transform | oracle-backed | cram-output, expanded-command-line, printreads, read-inputs, tool-argument-declarations, tool-argument-enums | 6 | t=2, 21/21 rows (100%) | 0.003 / 0.044 |
-| `PrintReadsHeader` | record-transform | oracle-backed | print-reads-header | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.063 |
+| `PrintReadsHeader` | record-transform | oracle-backed | print-reads-header, read-inputs | 2 | t=2, 19/19 rows (100%) | 0.003 / 0.063 |
 | `PrintReadsSpark` | record-transform | oracle-backed | read-inputs, spark-walkers | 2 | t=2, 25/25 rows (100%) | not measured |
 | `PrintSVEvidence` | sv-caller | oracle-backed | evidence-files, print-sv-evidence | 2 | t=2, 17/17 rows (100%) | 0.002 / 0.051 |
 | `PrintVariantsSpark` | variant-transform | oracle-backed | spark-walkers | 1 | t=2, 27/27 rows (100%) | not measured |
@@ -320,11 +320,11 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `SVConcordance` | sv-caller | oracle-backed | sv-concordance | 1 | t=2, 23/23 rows (100%) | 0.003 / 0.064 |
 | `SVStratify` | sv-caller | oracle-backed | multi-variant-walker, sv-stratify | 2 | t=2, 17/17 rows (100%) | 0.002 / 0.059 |
 | `ScoreVariantAnnotations` | variant-transform | oracle-backed | interpreter-tools, vets-isolation-forest | 2 | t=2, 30/30 rows (100%) | not measured |
-| `SelectVariants` | variant-transform | oracle-backed | genomicsdb-query, select-variants-concordance, select-variants-filters, select-variants-header, select-variants-output, select-variants-samples, select-variants-subset, tool-argument-declarations, tool-argument-enums | 9 | t=2, 53/53 rows (100%) | 0.002 / 0.055 |
+| `SelectVariants` | variant-transform | oracle-backed | genomicsdb-query, jexl-variants, select-variants-concordance, select-variants-filters, select-variants-header, select-variants-output, select-variants-samples, select-variants-subset, tool-argument-declarations, tool-argument-enums | 10 | t=2, 53/53 rows (100%) | 0.002 / 0.055 |
 | `ShiftFasta` | reference-utility | oracle-backed | shift-fasta | 1 | t=2, 20/20 rows (100%) | 0.003 / 0.086 |
 | `SiteDepthtoBAF` | sv-caller | oracle-backed | evidence-files, site-depth-to-baf | 2 | t=2, 19/19 rows (100%) | 0.002 / 0.055 |
 | `SortSamSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 26/26 rows (100%) | not measured |
-| `SplitCRAM` | unclassified | oracle-backed | split-cram | 1 | t=2, 11/11 rows (100%) | 0.005 / 0.160 |
+| `SplitCRAM` | unclassified | oracle-backed | read-inputs, split-cram | 2 | t=2, 11/11 rows (100%) | 0.005 / 0.160 |
 | `SplitIntervals` | interval-utility | oracle-backed | split-intervals | 1 | t=2, 25/25 rows (100%) | 0.003 / 0.064 |
 | `SplitNCigarReads` | record-transform | oracle-backed | read-inputs, split-n-cigar-reads | 2 | t=2, 21/21 rows (100%) | 0.003 / 0.061 |
 | `SplitReads` | record-transform | oracle-backed | read-inputs, split-reads | 2 | t=2, 20/20 rows (100%) | 0.004 / 0.036 |
@@ -335,13 +335,13 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `TrainVariantAnnotationsModel` | variant-transform | oracle-backed | interpreter-tools, vets-isolation-forest | 2 | t=2, 11/11 rows (100%) | not measured |
 | `TransferReadTags` | record-transform | oracle-backed | transfer-read-tags | 1 | t=2, 21/21 rows (100%) | 0.002 / 0.035 |
 | `UnmarkDuplicates` | record-transform | oracle-backed | read-inputs, record-transform | 2 | t=2, 19/19 rows (100%) | 0.003 / 0.042 |
-| `UpdateVCFSequenceDictionary` | variant-transform | oracle-backed | update-vcf-sequence-dictionary | 1 | t=2, 26/26 rows (100%) | 0.002 / 0.055 |
+| `UpdateVCFSequenceDictionary` | variant-transform | oracle-backed | read-inputs, update-vcf-sequence-dictionary | 2 | t=2, 26/26 rows (100%) | 0.002 / 0.055 |
 | `VCFComparator` | unclassified | oracle-backed | multi-variant-walker, vcf-comparator | 2 | t=2, 55/55 rows (100%), **1 distinct output** | 0.003 / 0.056 |
 | `ValidateBasicSomaticShortMutations` | variant-walker | oracle-backed | validate-basic-somatic-short-mutations | 1 | t=2, 24/24 rows (100%) | 0.002 / 0.049 |
 | `ValidateVariants` | variant-walker | oracle-backed | validate-variants | 1 | t=2, 35/35 rows (100%), **1 distinct output** | 0.003 / 0.065 |
 | `VariantAnnotator` | unclassified | oracle-backed | variant-annotator | 1 | t=2, 132/132 rows (100%) | 0.003 / 0.061 |
 | `VariantEval` | variant-walker | oracle-backed | multi-variant-walker, variant-eval | 2 | t=2, 83/83 rows (100%) | 0.002 / 0.066 |
-| `VariantFiltration` | variant-transform | oracle-backed | variant-filtration | 1 | t=2, 23/23 rows (100%) | 0.002 / 0.055 |
+| `VariantFiltration` | variant-transform | oracle-backed | jexl-variants, variant-filtration | 2 | t=2, 23/23 rows (100%) | 0.002 / 0.055 |
 | `VariantRecalibrator` | variant-transform | oracle-backed | expanded-command-line, multi-variant-walker, variant-recalibrator | 3 | t=2, 27/27 rows (100%) | 0.081 / 1.010 |
 | `VariantsToTable` | variant-walker | oracle-backed | variants-to-table | 1 | t=2, 25/25 rows (100%) | 0.002 / 0.056 |
 

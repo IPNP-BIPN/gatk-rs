@@ -116,6 +116,7 @@ pub mod read_states;
 pub mod read_threading_assembler;
 pub mod read_threading_graph;
 pub mod read_utils;
+pub mod read_validation;
 pub mod reads;
 pub mod recal_datum;
 pub mod recal_utils;
