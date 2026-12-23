@@ -533,15 +533,32 @@ pub fn write_text<W: std::io::Write>(
             &mut line,
         )
         .ok_or_else(|| ReadsError::Malformed(format!("{} has no SAM text", record.read_name)))?;
+        ask_for_tag_names(&record, &line)?;
         line.push('\n');
         out.write_all(&ascii(&line)).map_err(io)?;
     }
     Ok(out)
 }
 
+/// `SAMTag.makeStringTag`, asked for the name of each tag of `record`, whose text is `line`: it looks
+/// them up in an array of `Short.MAX_VALUE`, by a number that a byte past ASCII makes negative.
+pub fn ask_for_tag_names(record: &BamRecord, line: &str) -> Result<(), ReadsError> {
+    if line.is_ascii() {
+        return Ok(());
+    }
+    let tags = record.tags.decoded();
+    match tags.iter().find(|(tag, _)| !(0..i16::MAX).contains(&tag.0)) {
+        Some((tag, _)) => Err(ReadsError::Thrown {
+            class: "java.lang.ArrayIndexOutOfBoundsException",
+            message: format!("Index {} out of bounds for length {}", tag.0, i16::MAX),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// What `AsciiWriter` makes of `text`: the low byte of each character. Those of a BAM's text are its
 /// bytes, so UTF-8 in one comes out as it went in.
-fn ascii(text: &str) -> std::borrow::Cow<'_, [u8]> {
+pub fn ascii(text: &str) -> std::borrow::Cow<'_, [u8]> {
     match text.is_ascii() {
         true => text.as_bytes().into(),
         false => text.chars().map(|each| each as u32 as u8).collect(),

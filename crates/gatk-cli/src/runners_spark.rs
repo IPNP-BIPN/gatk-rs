@@ -7267,7 +7267,9 @@ fn write_spark_indexed(
         );
         return write_joined(output, |out| {
             let io = |error: std::io::Error| failed(output, error.to_string());
-            out.write_all(text_header.encode().as_bytes()).map_err(io)?;
+            let text = text_header.encode();
+            out.write_all(&gatk_tools::sam_output::ascii(&text))
+                .map_err(io)?;
             for part in parts {
                 let Some(record) = part?.1 else { continue };
                 let record = record.into_record();
@@ -7278,6 +7280,8 @@ fn write_spark_indexed(
                     name_of(record.mate_reference_index),
                 )
                 .ok_or_else(|| failed(output, "the SAM text could not be built".to_string()))?;
+                gatk_tools::sam_output::ask_for_tag_names(&record, &line)
+                    .map_err(reads_traversal_error)?;
                 // Disq trims each line: a read without a name loses its first tab.
                 let line = line.trim_matches(|each| each <= ' ');
                 out.write_all(line.as_bytes()).map_err(io)?;

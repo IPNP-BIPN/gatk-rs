@@ -507,6 +507,10 @@ fn cigar(record: &noodles_cram::Record<'_>) -> io::Result<Cigar> {
     let mut elements = Vec::with_capacity(4);
     for op in record.cigar().iter() {
         let op = op?;
+        // htsjdk makes the cigar of the read features, where such an operation leaves nothing.
+        if op.is_empty() {
+            continue;
+        }
         elements.push(CigarElement {
             length: u32::try_from(op.len()).map_err(io::Error::other)?,
             op: match op.kind() {

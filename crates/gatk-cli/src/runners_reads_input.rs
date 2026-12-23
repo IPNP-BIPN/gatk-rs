@@ -7,7 +7,6 @@ use super::*;
 use gatk_engine::read_validation::{decode_header, report, HeaderError, Validation};
 use gatk_engine::reads::{named_path, unknown_contig, QueryInterval};
 use gatk_tools::read_walker_refusal::{ILLEGAL_ARGUMENT, SAM_FORMAT};
-use gatk_tools::variant_recalibrator_model::java_parse_double;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::{self, ParseError, ValidationStringency};
 use std::io::{BufRead, Read};
@@ -939,6 +938,11 @@ impl SamText {
             };
             Thrown::non_user(refusal.exception(), refusal.message())
         };
+        // GATK writes it as UTF-8. The BAM that a Spark tool reads here has a byte for a character.
+        if self.disq && line.chars().any(|each| each > '\u{ff}') {
+            let reason = "a character past U+00FF, or a byte that is not UTF-8, in a read";
+            return Err(refused((ILLEGAL_ARGUMENT, format!("{reason}: {line}"))));
+        }
         let format = |reason: &str| refused((SAM_FORMAT, reason.to_string()));
         // `reportErrorParsingLine`.
         let wrong = |reason: &str| match self.stringency {
@@ -1075,8 +1079,10 @@ impl SamText {
             if !silent && !bases.bytes().all(text_parse::is_valid_read_base) {
                 wrong("Invalid character in read bases")?;
             }
+            // `StringUtil.stringToBytes`, the low byte of each character, and
             // `SAMUtils.normalizeBases`.
-            let normal = bases.bytes().map(|base| match base.to_ascii_uppercase() {
+            let bases = bases.chars().map(|base| base as u32 as u8);
+            let normal = bases.map(|base| match base.to_ascii_uppercase() {
                 b'.' => b'N',
                 base => base,
             });
@@ -1107,6 +1113,20 @@ impl SamText {
         // shortcut: GATK looks at it once it is asked for, which SILENT may never do.
         record.cigar =
             text_parse::parse_cigar(cigar).map_err(|error| refused(line_refusal(error)))?;
+        // Java's lengths are signed.
+        for element in &record.cigar.elements {
+            let length = element.length as i32;
+            if length < 0 {
+                let op = element.op.to_char() as char;
+                return Err(refused((
+                    ILLEGAL_ARGUMENT,
+                    format!(
+                        "Cigar element being constructed with negative length: {length} and \
+                         operation: {op}"
+                    ),
+                )));
+            }
+        }
 
         if let Some(validation) = &self.validation {
             let errors = validation.errors_as_named(&record, [reference, mate], true, false);
@@ -1166,16 +1186,28 @@ fn tag(field: &str) -> Result<(Tag, TagValue), (&'static str, String)> {
         true => field.trim_end_matches(','),
         false => field,
     };
-    // `Float.parseFloat` knows `NaN` and `Infinity`, and neither `nan` nor `inf`.
-    // shortcut: it knows a few more notations (`1.5f`, `0x1p3`) that the parser refuses.
     let array = field[3..].strip_prefix("B:f,");
     if let Some(floats) = array.or(field[3..].strip_prefix("f:")) {
-        if floats.split(',').any(|it| java_parse_double(it).is_none()) {
-            let tag = array.map_or("Tag", |_| "Array tag");
-            return format(format!(
-                "{tag} of type f should have single-precision floating point value"
-            ));
+        let mut read = Vec::new();
+        for text in floats.split(',') {
+            match java_parse_float(text) {
+                Ok(Some(value)) => read.push(value),
+                Ok(None) => {
+                    let tag = array.map_or("Tag", |_| "Array tag");
+                    return format(format!(
+                        "{tag} of type f should have single-precision floating point value"
+                    ));
+                }
+                // Under every stringency: GATK keeps this tag.
+                Err(()) => {
+                    let reason = format!("Tag {field} has more digits than gatk-rs reads");
+                    return Err((ILLEGAL_ARGUMENT, reason));
+                }
+            }
         }
+        let name = Tag::new(field.as_bytes()[..2].try_into().expect("two bytes"));
+        let value = array.map_or(TagValue::Float(read[0]), |_| TagValue::FloatArray(read));
+        return Ok((name, value));
     }
     let tag = text_parse::parse_tag(field).map_err(line_refusal)?;
     let range = match field.get(2..7) {
@@ -1199,6 +1231,56 @@ fn tag(field: &str) -> Result<(Tag, TagValue), (&'static str, String)> {
         )),
         None => Ok(tag),
     }
+}
+
+/// `Float.parseFloat`: blanks around it, `NaN`, `Infinity`, a suffix of `f` or `d`, hexadecimal. `None`
+/// is no number to Java either.
+/// shortcut: a hexadecimal one of more than 52 bits or an exponent past a double's is refused, `Err`,
+/// until somebody writes one.
+fn java_parse_float(text: &str) -> Result<Option<f32>, ()> {
+    let text = text.trim_matches(|each| each <= ' ');
+    let (sign, number) = match text.as_bytes() {
+        [b'-', ..] => (-1.0, &text[1..]),
+        [b'+', ..] => (1.0, &text[1..]),
+        _ => (1.0, text),
+    };
+    match number {
+        "NaN" => return Ok(Some(f32::NAN)),
+        "Infinity" => return Ok(Some(sign * f32::INFINITY)),
+        _ => {}
+    }
+    let number = number.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(number);
+    let Some(hexadecimal) = number.strip_prefix("0x").or(number.strip_prefix("0X")) else {
+        let decimal = |each: u8| each.is_ascii_digit() || b".eE+-".contains(&each);
+        let starts = number.starts_with(|first: char| first.is_ascii_digit() || first == '.');
+        let read = (starts && number.bytes().all(decimal)).then(|| number.parse::<f32>().ok());
+        return Ok(read.flatten().map(|value| sign * value));
+    };
+    let Some((digits, exponent)) = hexadecimal.split_once(['p', 'P']) else {
+        return Ok(None);
+    };
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    let digits = format!("{whole}{part}");
+    let power = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+    if digits.is_empty()
+        || !digits.bytes().all(|each| each.is_ascii_hexdigit())
+        || power.is_empty()
+        || !power.bytes().all(|each| each.is_ascii_digit())
+    {
+        return Ok(None);
+    }
+    // Exact as a double, so that it is rounded once.
+    let digits = digits.trim_start_matches('0');
+    if digits.len() > 13 {
+        return Err(());
+    }
+    let digits = u64::from_str_radix(digits, 16).unwrap_or(0);
+    let exponent = exponent.parse::<i64>().map_err(|_| ())? - 4 * part.len() as i64;
+    if !(-1022..=900).contains(&exponent) {
+        return Err(());
+    }
+    let power = f64::from_bits(((exponent + 1023) as u64) << 52);
+    Ok(Some(sign * (digits as f64 * power) as f32))
 }
 
 /// What `SAMLineParser` throws for a line the parser refuses: the class and, where that is its own,
@@ -1331,6 +1413,36 @@ pub(crate) fn file_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_float_is_read_as_java_reads_it() {
+        for (text, value) in [
+            ("1.5", 1.5),
+            ("1.5f", 1.5),
+            (" 1.5D ", 1.5),
+            ("+.5e1", 5.0),
+            ("-Infinity", f32::NEG_INFINITY),
+            ("1e40", f32::INFINITY),
+            ("0x1p3", 8.0),
+            ("-0X.8P-2f", -0.125),
+            ("0x1.000001p0", 1.0),
+            ("0x1.0000018p0", 1.0 + f32::EPSILON),
+            ("0x1p-149", f32::from_bits(1)),
+        ] {
+            assert_eq!(java_parse_float(text), Ok(Some(value)), "{text}");
+        }
+        assert!(java_parse_float("NaN").unwrap().unwrap().is_nan());
+        for text in [
+            "", "f", "1.5ff", "1.5 f", "inf", "nan", "NaNf", "+-1", "0x1", "0xp3", "1_0",
+        ] {
+            assert_eq!(java_parse_float(text), Ok(None), "{text}");
+        }
+        for text in ["0x1.00000000000001p0", "0x1p99999999999999999999"] {
+            assert_eq!(java_parse_float(text), Err(()), "{text}");
+        }
+        let array = tag("XX:B:f,1.5f, 2,-3D").unwrap().1;
+        assert_eq!(array, TagValue::FloatArray(vec![1.5, 2.0, -3.0]));
+    }
 
     #[test]
     fn a_cut_crai_is_refused() {
