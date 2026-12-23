@@ -1344,10 +1344,19 @@ pub(super) fn per_shard<'a, T: Clone + 'a>(
     intervals: &'a [SimpleInterval],
     (shard_size, padding): (i32, i32),
     shuffle: bool,
-    items: impl Iterator<Item = Result<T, Thrown>> + 'a,
+    mut items: impl Iterator<Item = Result<T, Thrown>> + 'a,
     at: impl Fn(&T) -> (Option<usize>, i32, i32) + 'a,
     name: impl Fn(&T) -> String + 'a,
 ) -> Shards<'a, T> {
+    // An exception that unwinds from an item is given as a refusal, in its place after the shards
+    // before it, which can have one of their own.
+    let items = std::iter::from_fn(move || {
+        Thrown::catch(|| {
+            let item = items.next().transpose()?;
+            Ok(item.map(|item| (at(&item), item)))
+        })
+        .transpose()
+    });
     let mut place = 0;
     let shards = shards_of(intervals, shard_size).map(move |shard| {
         // Intervals are resolved against the best dictionary, and sorted by it.
@@ -1366,11 +1375,11 @@ pub(super) fn per_shard<'a, T: Clone + 'a>(
         let shards: Vec<PendingShard<T>> = shards.collect();
         let mut pairs = Vec::new();
         for item in items {
-            let item = match item {
+            let ((place, start, end), item) = match item {
                 Ok(item) => item,
                 Err(error) => return Box::new(std::iter::once(Err(error))),
             };
-            let (Some(place), start, end) = at(&item) else {
+            let Some(place) = place else {
                 continue;
             };
             if start > end {
@@ -1396,11 +1405,10 @@ pub(super) fn per_shard<'a, T: Clone + 'a>(
     let mut pending = std::collections::VecDeque::<PendingShard<T>>::new();
     Box::new(std::iter::from_fn(move || {
         for item in items.by_ref() {
-            let item = match item {
+            let ((place, start, end), item) = match item {
                 Ok(item) => item,
                 Err(error) => return Some(Err(error)),
             };
-            let (place, start, end) = at(&item);
             let size = end - start + 1;
             if size > shard_size {
                 return Some(Err(Thrown::non_user(

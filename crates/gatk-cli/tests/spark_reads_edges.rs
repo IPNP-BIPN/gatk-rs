@@ -577,6 +577,8 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
                 Although the SAM spec technically permits such reads, this is often indicative of \
                 malformed files.";
     let unlike = "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+    let belied = "b\t0\tchr1\t500\t60\t10S10N\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\t\
+                  CG:B:I,80,80\n";
     let strict = "HaplotypeCallerSpark -O {vcf} --strict true --read-shard-size 100";
     let coverage = "DepthOfCoverage -O {out} -L chr1";
     for (tool, after, expected, words) in [
@@ -590,6 +592,7 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
         // The shard of the malformed read is over once a read past it comes, and only then is it
         // piled up: a refusal met before that is the job's.
         (strict, &(good.to_string() + unmapped), 2, said),
+        (strict, &(good.to_string() + belied), 2, said),
         (strict, unmapped, 3, unlike),
     ] {
         let sam = bad.clone() + after;
