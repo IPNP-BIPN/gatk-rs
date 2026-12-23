@@ -369,7 +369,9 @@ pub fn add_allele_and_site_filters(
     } else {
         filters.unwrap_or_default()
     };
-    for name in first {
+    // `siteFiltersToAdd` is a `HashSet`.
+    let shared = gatk_engine::java_hash::hash_set_order(first).unwrap_or_else(|_| first.clone());
+    for name in &shared {
         if new_allele_filters[1..]
             .iter()
             .all(|other| other.contains(name))

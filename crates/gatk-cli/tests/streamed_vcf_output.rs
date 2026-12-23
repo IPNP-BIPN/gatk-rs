@@ -49,6 +49,91 @@ fn a_bcf_output_is_bcf() {
     assert!(filtered("out.bcf").starts_with(b"BCF\x02"));
 }
 
+/// The FILTER names and the INFO keys of a BCF's first record, in the file's order.
+fn ids_of_the_first_record(bcf: &[u8]) -> (Vec<String>, Vec<String>) {
+    /// A typed value's bytes, and what follows them.
+    fn typed(bytes: &[u8]) -> (&[u8], &[u8]) {
+        let width = match bytes[0] & 15 {
+            0 => 0,
+            2 => 2,
+            3 | 5 => 4,
+            _ => 1,
+        };
+        bytes[1..].split_at((bytes[0] >> 4) as usize * width)
+    }
+    let length = u32::from_le_bytes(bcf[5..9].try_into().expect("four bytes")) as usize;
+    let header = std::str::from_utf8(&bcf[9..9 + length]).expect("a header");
+    let mut names = vec!["PASS"];
+    for line in header.lines() {
+        let id = ["##FILTER=<ID=", "##INFO=<ID=", "##FORMAT=<ID="]
+            .iter()
+            .find_map(|kind| line.strip_prefix(kind)?.split(',').next());
+        names.extend(id.filter(|id| !names.contains(id)));
+    }
+    let named = |ids: &[u8]| -> Vec<String> {
+        ids.iter()
+            .map(|&id| names[id as usize].to_string())
+            .collect()
+    };
+    // Two lengths, CHROM, POS, rlen and QUAL; then the counts, ID, REF and ALT.
+    let site = &bcf[9 + length + 24..];
+    let fields = u16::from_le_bytes([site[0], site[1]]);
+    let mut rest = &site[8..];
+    for _ in 0..3 {
+        rest = typed(rest).1;
+    }
+    let (filters, mut rest) = typed(rest);
+    let mut keys = Vec::new();
+    for _ in 0..fields {
+        let (key, value) = typed(rest);
+        keys.extend(named(key));
+        rest = typed(value).1;
+    }
+    (named(filters), keys)
+}
+
+/// `BCF2Writer` writes a record's filters and fields in the order of the set and the map the tool
+/// left them in. GATK 4.7.0.0 wrote these two of this record.
+#[test]
+fn a_bcf_has_the_order_of_the_tools_maps() {
+    let path = scratch("bcf-order");
+    let field = |id: &str, number: &str, kind: &str| {
+        format!("##INFO=<ID={id},Number={number},Type={kind},Description=\"d\">\n")
+    };
+    let vcf = [
+        "##fileformat=VCFv4.2\n##FILTER=<ID=LowQ,Description=\"d\">\n",
+        &field("AC", "A", "Integer"),
+        &field("AF", "A", "Float"),
+        &field("AN", "1", "Integer"),
+        &field("DP", "1", "Integer"),
+        &field("QD", "1", "Float"),
+        &field("DB", "0", "Flag"),
+        "##contig=<ID=c1,length=30000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        "c1\t598\t.\tC\tA\t30\tLowQ\tAC=1;AF=0.25;AN=4;DP=20;QD=0.00;DB\n",
+    ];
+    std::fs::write(path("in.vcf"), vcf.concat()).expect("the input");
+    let reads = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c1\tLN:30000\n@RG\tID:r\tSM:s\n";
+    std::fs::write(path("in.sam"), reads).expect("the reads");
+    let bcf = |args: &str| {
+        let args = args.replace('@', &path(""));
+        let (status, stderr) = run(&args.split(' ').collect::<Vec<_>>());
+        assert_eq!(status, 0, "{stderr}");
+        ids_of_the_first_record(&std::fs::read(path("out.bcf")).expect("the output"))
+    };
+    let (filters, keys) =
+        bcf("VariantFiltration -V @in.vcf --filter-expression QD<20.0 --filter-name q -O @out.bcf");
+    assert_eq!(filters, ["LowQ", "q"]);
+    assert_eq!(keys, ["AC", "QD", "AF", "DP", "AN", "DB"]);
+
+    let sorted = "SortSam -I @in.sam -O @in.bam -SO coordinate --CREATE_INDEX true";
+    let sorted = sorted.replace('@', &path(""));
+    let (status, stderr) = run(&sorted.split(' ').collect::<Vec<_>>());
+    assert_eq!(status, 0, "{stderr}");
+    let (filters, keys) = bcf("AnnotateVcfWithBamDepth -I @in.bam -V @in.vcf -O @out.bcf");
+    assert_eq!(filters, ["LowQ"]);
+    assert_eq!(keys, ["AC", "QD", "AF", "DP", "AN", "DB", "BAM_DEPTH"]);
+}
+
 #[test]
 fn an_empty_list_element_is_written_as_missing() {
     let text = String::from_utf8(filtered("out.vcf")).expect("text");

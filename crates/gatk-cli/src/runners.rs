@@ -5302,12 +5302,19 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
     let sites_only = flag(parser, "sites-only-vcf-output");
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
-    let mut write = |mut record: htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
-        if !keep(&record) {
+    let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
+    let mut write = |read: htsjdk_vcf::variant::VariantContext, count: i32| -> Result<(), Thrown> {
+        if !keep(&read) {
             return Ok(());
         }
+        let source = to_bcf.then(|| crate::bcf::source_of(&file.header, &read));
+        let mut record = depth::annotate(read, count);
         if sites_only {
             record.genotypes = Vec::new().into();
+        }
+        if let Some(source) = source {
+            use crate::bcf::Step::{Copy, Put};
+            crate::bcf::keep_built(&header, source, &record, &[Copy, Put(depth::BAM_DEPTH)]);
         }
         writer.write(&encoder, &record)
     };
@@ -5341,7 +5348,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
                     })
                     .count() as i32;
             }
-            write(depth::annotate(record, count))?;
+            write(record, count)?;
         }
         writer.finish(parser)?;
         return Ok(None);
@@ -5365,7 +5372,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
         }
     })?;
     for (record, depth) in records.into_iter().zip(depths) {
-        write(depth::annotate(record.clone(), depth))?;
+        write(record.clone(), depth)?;
     }
     writer.finish(parser)?;
     Ok(None)
@@ -5684,8 +5691,8 @@ pub fn variant_filtration(parser: &Parser) -> Outcome {
 
 /// The tool, its records read, filtered and written a chunk at a time when `stream` says so and
 /// no record's filters depend on another's or on what the whole path checks first: a `--mask` that
-/// has its index, no `--cluster-window-size`, no `--max-variants-per-shard`, and a header declaring
-/// its contigs (the index's dictionary is the whole path's).
+/// has its index, no `--cluster-window-size`, no `--max-variants-per-shard`, a header declaring its
+/// contigs (the index's dictionary is the whole path's) and no BCF to write, which is held whole.
 fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::variant_filtration as filtration;
 
@@ -5711,6 +5718,10 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
+    if streamed && to_bcf {
+        return Err(streamed_run_restart());
+    }
     if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
         && !has_feature_index(&input)
     {
@@ -5890,12 +5901,7 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
                 // Written above, from the split records.
                 continue;
             }
-            let rendered = filtration::rendered_filters(&filtered[index]);
-            record.filters = match rendered.as_str() {
-                "." => None,
-                "PASS" => Some(Vec::new()),
-                names => Some(names.split(';').map(str::to_string).collect()),
-            };
+            record.filters.clone_from(&filtered[index].filters);
             if !genotypes {
                 continue;
             }
@@ -5926,6 +5932,11 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         }
         Ok(written)
     };
+    // What the order of a BCF's filters and fields goes back to.
+    let mut sources = Vec::new();
+    if to_bcf {
+        sources.extend((kept.iter()).map(|record| crate::bcf::source_of(&file.header, record)));
+    }
     let mut written = filter_chunk(kept)?;
 
     // The header gains one `##FILTER` line per filter this run can apply, in the reference's own
@@ -6116,7 +6127,35 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         return sink.finish();
     }
     written.retain(|record| keep(record));
+    sources.retain(|(record, _)| keep(record));
+    let recounted: Vec<bool> = (sources.iter().zip(&written))
+        .map(|((read, _), now)| {
+            tool_arguments.set_filtered_genotypes_to_no_call
+                && (read.genotypes.iter().zip(now.genotypes.iter()))
+                    .any(|(read, now)| read.alleles != now.alleles)
+        })
+        .collect();
     apply_sites_only(parser, &mut file.header, &mut written);
+    for ((mut source, written), recounted) in sources.into_iter().zip(&written).zip(recounted) {
+        use crate::bcf::Step::{Copy, Linked, Put, Remove};
+        let mut steps = vec![Copy];
+        if recounted {
+            // `setFilteredGenotypeToNocall`, as for `SelectVariants`.
+            steps.extend([Linked, Put("AN"), Put("AC"), Put("AF")]);
+            steps.extend([Remove("AN"), Remove("AC"), Remove("AF"), Copy]);
+        }
+        if allele_specific {
+            // `addAlleleAndSiteFilters` hands back a record it cannot annotate as it is.
+            if source.0.attributes == written.attributes {
+                continue;
+            }
+            steps.push(Put("AS_FilterStatus"));
+        }
+        if tool_arguments.invalidate_previous_filters {
+            source.0.filters = None;
+        }
+        crate::bcf::keep_built(&file.header, source, written, &steps);
+    }
     // A genotype rebuilt with an FT the header does not declare is the writer's
     // `IllegalStateException` at that record, the records before it already in the file.
     let (rendered, refusal) =
@@ -27243,10 +27282,12 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
     apply_sites_only(parser, &mut header, &mut []);
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
+    let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
     // Held for the whole traversal's refusals, which come before the encoder's.
     let mut written = Vec::new();
     for record in pass(Calls::Copied)? {
         let mut record = record?.into_owned();
+        let source = to_bcf.then(|| crate::bcf::source_of(&file.header, &record));
         if remove_old_filters {
             record.filters = None;
         }
@@ -27297,6 +27338,12 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
         }
         if flag(parser, "sites-only-vcf-output") {
             record.genotypes = Vec::new().into();
+        }
+        if let Some(mut source) = source {
+            if remove_old_filters {
+                source.0.filters = None;
+            }
+            crate::bcf::keep_built(&header, source, &record, &[crate::bcf::Step::Copy]);
         }
         if stream {
             writer.write(&encoder, &record)?;

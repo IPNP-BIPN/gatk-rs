@@ -17,13 +17,14 @@
 //! A tool that changes a record's INFO hands Java's writer a map it built through copies, puts and
 //! removes, each copy presized for what it copies, so the order depends on every step. Such a
 //! tool describes its steps to [`rebuilt`], which replays them on the source record's keys and
-//! keeps the result under the line the tool writes ([`keep_rebuilt`]). `SelectVariants` does.
-//! Any other line a tool changed is parsed back and written as a record from `VCFCodec`, which is
-//! the `Origin::VcfCodec` the writer replays.
+//! keeps the result under the line the tool writes ([`keep_rebuilt`]). `SelectVariants` does, and
+//! through [`keep_built`] `VariantFiltration`, `FilterVariantTranches` and
+//! `AnnotateVcfWithBamDepth`. Any other line a tool changed is parsed back and written as a record
+//! from `VCFCodec`, which is the `Origin::VcfCodec` the writer replays.
 //!
-//! shortcut: a tool that changes INFO without describing its steps writes `VCFCodec`'s order over
-//! its text, and a BCF read, edited and written as BCF loses its floats' digits past the third;
-//! upgrade by routing that tool's records through [`rebuilt`].
+//! shortcut: a tool that changes INFO or adds a filter without describing its steps writes
+//! `VCFCodec`'s order over its text, and a BCF read, edited and written as BCF loses its floats'
+//! digits past the third; upgrade by routing that tool's records through [`keep_built`].
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -267,9 +268,10 @@ fn copy_of(order: &[String]) -> JavaHashMap<String, ()> {
 
 /// The record `BCF2Writer` is handed when a tool builds `written` from `source` through `steps`:
 /// `written`'s fields, with its INFO in the order of the map the steps end in and each value the
-/// Java object behind it, and with the codec's filter order. `value` gives a key's Java value where
-/// the text lost it; otherwise a key a step put carries the written value and any other the
-/// source's. `None` where the writer would refuse the record, which the text path then reports.
+/// Java object behind it, and with the codec's order for the filters it was read with, which those
+/// the tool added follow in `written`'s. `value` gives a key's Java value where the text lost it;
+/// otherwise a key a step put carries the written value and any other the source's. `None` where
+/// the writer would refuse the record, which the text path then reports.
 ///
 /// The record comes back fully decoded, as `Origin::Bcf2Codec` expects. A record from VCFCodec is
 /// decoded by the writer in Java, and `fullyDecode` copies its map twice more.
@@ -360,14 +362,15 @@ pub(crate) fn rebuilt(
             Some((key.clone(), java))
         })
         .collect();
-    let filters = source.filters.as_ref().map(|filters| {
+    let filters = written.filters.as_ref().map(|now| {
+        let filters = source.filters.as_deref().unwrap_or_default();
         let mut distinct: Vec<String> = Vec::new();
         for filter in filters {
             if !distinct.contains(filter) {
                 distinct.push(filter.clone());
             }
         }
-        match origin {
+        let mut order: Vec<String> = match origin {
             // `new HashSet<>(list)` over the codec's filter list.
             Origin::VcfCodec => {
                 let capacity = ((filters.len() as f32 / 0.75) as usize + 1).max(16);
@@ -377,7 +380,15 @@ pub(crate) fn rebuilt(
                     .collect()
             }
             Origin::Bcf2Codec => distinct,
+        };
+        // The builder's `LinkedHashSet`.
+        order.retain(|filter| now.contains(filter));
+        for filter in now {
+            if !order.contains(filter) {
+                order.push(filter.clone());
+            }
         }
+        order
     });
     let record = VariantContext {
         attributes,
@@ -424,6 +435,23 @@ pub(crate) fn keep_rebuilt(
         rebuilt: Some(read_by),
     };
     keep_under(header, as_written, kept);
+}
+
+/// [`keep_rebuilt`] of the record a tool built through `steps` from `source`, which [`source_of`]
+/// gave. Its genotypes are taken from the line, so they are not looked at here.
+pub(crate) fn keep_built(
+    header: &VcfHeader,
+    source: (VariantContext, Origin),
+    written: &VariantContext,
+    steps: &[Step],
+) {
+    let site = VariantContext {
+        genotypes: Vec::new().into(),
+        ..written.clone()
+    };
+    if let Some(record) = rebuilt(header, &source, &site, steps, |_| None) {
+        keep_rebuilt(header, record, source.1, written);
+    }
 }
 
 /// A record a tool holds as `origin` would, kept under the line it renders as, ahead of any record
