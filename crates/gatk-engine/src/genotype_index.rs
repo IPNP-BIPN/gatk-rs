@@ -103,6 +103,8 @@ pub enum GenotypeIndexError {
     OddLengthCounts,
     /// A binomial too large for the reference's `int`, which it refuses rather than wraps.
     TooManyGenotypes { ploidy: usize, alleles: usize },
+    /// htsjdk's `GenotypeLikelihoods.numLikelihoods` of a call without alleles.
+    NoPloidy { alleles: usize },
     /// An `AD` or a `SAC` with fewer values than the alleles of its record ask for.
     IndexOutOfBounds { index: usize, length: usize },
     /// `Integer.parseInt` of a `SAC` value.
@@ -122,6 +124,10 @@ impl GenotypeIndexError {
             GenotypeIndexError::TooManyGenotypes { ploidy, alleles } => format!(
                 "the number of genotypes is too large for ploidy {ploidy} and {alleles} alleles"
             ),
+            GenotypeIndexError::NoPloidy { alleles } => format!(
+                "numAlleles and ploidy must both exceed 0, but they are numAlleles: {alleles}, \
+                 ploidy: 0"
+            ),
             GenotypeIndexError::IndexOutOfBounds { index, length } => {
                 format!("Index {index} out of bounds for length {length}")
             }
@@ -129,12 +135,13 @@ impl GenotypeIndexError {
         }
     }
 
-    /// The first two are `Utils.validateArg`, which throws `IllegalArgumentException`.
+    /// The first two are `Utils.validateArg`, which throws `IllegalArgumentException`, as htsjdk
+    /// does for the third.
     pub fn java_class(&self) -> &'static str {
         match self {
-            GenotypeIndexError::OddLengthCounts | GenotypeIndexError::TooManyGenotypes { .. } => {
-                "java.lang.IllegalArgumentException"
-            }
+            GenotypeIndexError::OddLengthCounts
+            | GenotypeIndexError::TooManyGenotypes { .. }
+            | GenotypeIndexError::NoPloidy { .. } => "java.lang.IllegalArgumentException",
             GenotypeIndexError::IndexOutOfBounds { .. } => {
                 "java.lang.ArrayIndexOutOfBoundsException"
             }

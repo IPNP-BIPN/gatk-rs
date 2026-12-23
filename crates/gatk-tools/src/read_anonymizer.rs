@@ -239,6 +239,12 @@ pub fn read_anonymizer_with(
             })?;
         anonymised.push(anonymize_read(entry.read, &bases, arguments));
     }
+    // `createSAMWriter(output, false)`: htsjdk puts the reads in the header's order.
+    match source.header().attributes.get("SO") {
+        Some("coordinate") => anonymised.sort_by(htsjdk_bam::coordinate::compare),
+        Some("queryname") => anonymised.sort_by(htsjdk_bam::query_name::compare),
+        _ => {}
+    }
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
     crate::sam_output::write_records_with(
         &header,
@@ -247,6 +253,55 @@ pub fn read_anonymizer_with(
         level,
         deflater,
     )
+}
+
+/// `createSAMWriter(output, false)`: htsjdk puts the reads in the order the header names, stably.
+/// shortcut: reads that a coordinate header lies about are only ordered among those of one start;
+/// sort them all if such a file ever has to be read.
+fn in_writer_order<'a>(
+    reads: impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a,
+    header: &htsjdk_bam::header::SamHeader,
+    tmp_dir: &std::path::Path,
+) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>, ReadsError> {
+    let unspilled = |error: std::io::Error| ReadsError::Io(error.to_string());
+    match header.attributes.get("SO") {
+        Some("coordinate") => {
+            let place = |read: &BamRecord| (read.reference_index, read.alignment_start);
+            let mut reads = reads.peekable();
+            let mut tied = Vec::new().into_iter();
+            Ok(Box::new(std::iter::from_fn(move || {
+                if let Some(read) = tied.next() {
+                    return Some(Ok(read));
+                }
+                let mut run = match reads.next()? {
+                    Ok(first) => vec![first],
+                    refused => return Some(refused),
+                };
+                let at = place(&run[0]);
+                let beside = |read: &_| matches!(read, Ok(read) if place(read) == at);
+                while let Some(Ok(read)) = reads.next_if(beside) {
+                    run.push(read);
+                }
+                run.sort_by(htsjdk_bam::coordinate::compare);
+                tied = run.into_iter();
+                tied.next().map(Ok)
+            })))
+        }
+        Some("queryname") => {
+            let by_name = htsjdk_bam::query_name::compare;
+            let mut sorter = crate::external_sort::ExternalSorter::new(
+                by_name,
+                crate::print_distant_mates::SORT_BUDGET,
+                tmp_dir,
+            );
+            for read in reads {
+                sorter.push(read?).map_err(unspilled)?;
+            }
+            let sorted = sorter.finish().map_err(unspilled)?;
+            Ok(Box::new(sorted.map(move |read| read.map_err(unspilled))))
+        }
+        _ => Ok(Box::new(reads)),
+    }
 }
 
 /// [`read_anonymizer_with`] written to `path` as the reads come, holding neither the traversal
@@ -262,6 +317,7 @@ pub fn read_anonymizer_to(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
+    tmp_dir: &std::path::Path,
 ) -> Result<Result<crate::sam_output::Written, std::io::Error>, ReadsError> {
     let source_header = source.header();
     let traversed = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)?;
@@ -285,7 +341,7 @@ pub fn read_anonymizer_to(
     crate::sam_output::write_bam_file(
         path,
         &header,
-        anonymised,
+        in_writer_order(anonymised, source_header, tmp_dir)?,
         options.create_output_bam_index,
         level,
         deflater,
@@ -316,6 +372,30 @@ mod tests {
             mapping_quality: 60,
             ..BamRecord::default()
         }
+    }
+
+    #[test]
+    fn the_writer_orders_the_reads_of_one_start() {
+        let names = |order: &str| -> Vec<String> {
+            let mut header = htsjdk_bam::header::SamHeader::default();
+            header.set_sort_order(order);
+            let reads = [("c", 1), ("a", 1), ("d", 2), ("b", 2), ("a", 3)].map(|(name, start)| {
+                Ok(BamRecord {
+                    read_name: name.to_string(),
+                    alignment_start: start,
+                    ..read(&[(4, Op::M)], b"ACGT")
+                })
+            });
+            let ordered = in_writer_order(reads.into_iter(), &header, &std::env::temp_dir());
+            let names = ordered.expect("an order").map(|read| {
+                let read = read.expect("a read");
+                format!("{}{}", read.read_name, read.alignment_start)
+            });
+            names.collect()
+        };
+        assert_eq!(names("coordinate"), ["a1", "c1", "b2", "d2", "a3"]);
+        assert_eq!(names("queryname"), ["a1", "a3", "b2", "c1", "d2"]);
+        assert_eq!(names("unsorted"), ["c1", "a1", "d2", "b2", "a3"]);
     }
 
     #[test]

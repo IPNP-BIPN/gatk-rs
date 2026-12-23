@@ -454,7 +454,7 @@ pub fn into_subset(
     if kept_alleles.len() != allele_count {
         variant.genotypes = subset_alleles(
             &variant.genotypes,
-            2,
+            0,
             allele_count,
             &kept_alleles,
             AssignmentMethod::DoNotAssignGenotypes,

@@ -145,6 +145,10 @@ fn subset_one(
     } else {
         genotype.alleles.len()
     };
+    if ploidy == 0 {
+        let alleles = kept.len();
+        return Err(GenotypeIndexError::NoPloidy { alleles });
+    }
     let expected = genotype_count(ploidy, original_allele_count)?;
     let indices = subsetted_pl_indices(ploidy, kept)?;
 

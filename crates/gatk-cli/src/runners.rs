@@ -6348,14 +6348,7 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    // `ReadUtils.getSamplesFromHeader(...)`: the SM of the first read group, which is the column
-    // name the table carries.
-    let sample = header
-        .read_groups
-        .iter()
-        .find_map(|group| group.attributes.get("SM").map(str::to_string))
-        .unwrap_or_default();
-
+    let sample = sample_name(&header)?;
     let filter = read_filter(parser, &filters, &header)?;
     // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
     // locus iterator refuses, rather than none.
@@ -16484,6 +16477,7 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
             level,
             deflater,
             flag(parser, "create-output-bam-md5"),
+            &tmp_dir(parser),
         )
         .map_err(traversal_failure)?
         .map_err(|error| could_not_write(&output, error))?;

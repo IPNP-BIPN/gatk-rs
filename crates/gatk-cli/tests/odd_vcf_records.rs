@@ -368,8 +368,9 @@ fn filter_mutect_calls_writes_the_genotypes_it_read() {
     assert!(text.ends_with("\tGT:AD:DP\t0/1:25,6:31\n"), "{text}");
 }
 
-/// GATK 4.7.0.0's words on a haploid genotype. A split record that keeps the stop of a deletion
-/// without its `END` is no record: by reading, and so is the text of the whole one.
+/// GATK 4.7.0.0's words on a haploid genotype. The rest is by reading: unused alternates taken
+/// from a call without alleles, and a split record, which is none when it keeps the stop of a
+/// deletion without its `END`.
 #[test]
 fn a_record_the_tool_has_no_answer_for_is_refused() {
     let haploid = vcf(
@@ -383,6 +384,24 @@ fn a_record_the_tool_has_no_answer_for_is_refused() {
         stderr.contains(
             "java.lang.IllegalStateException: Genotype posteriors not yet implemented for ploidy \
              != 2"
+        ),
+        "{stderr}"
+    );
+    let uncalled = vcf("uncalled", &["chr1\t10\t.\tA\tC\t50\t.\tDP=5\tDP\t3\n"]);
+    let output = format!("{uncalled}.out.vcf");
+    let (status, stderr) = run(&[
+        "SelectVariants",
+        "-V",
+        &uncalled,
+        "--remove-unused-alternates",
+        "-O",
+        &output,
+    ]);
+    assert_eq!(status, 3, "{stderr}");
+    assert!(
+        stderr.contains(
+            "java.lang.IllegalArgumentException: numAlleles and ploidy must both exceed 0, but \
+             they are numAlleles: 1, ploidy: 0"
         ),
         "{stderr}"
     );

@@ -356,7 +356,7 @@ pub fn print_distant_mates_to(
 
 /// What the sort holds before it spills to `tmp_dir`, as htsjdk's `SortingCollection` does past
 /// `maxRecordsInRam`.
-const SORT_BUDGET: usize = 64 << 20;
+pub(crate) const SORT_BUDGET: usize = 64 << 20;
 
 /// Every read the traversal reaches, moved onto its mate, in coordinate order.
 fn moved_reads(
