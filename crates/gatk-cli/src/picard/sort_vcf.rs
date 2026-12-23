@@ -13,7 +13,8 @@ use gatk_tools::sort_vcf::{contig_indexes, sort, Checks, SortError};
 use std::io::{BufRead, Write};
 
 use super::{
-    absolute, assert_readable, thrown, vcf_lines, vcf_text, with_contigs, write_vcf, VcfStream,
+    absolute, assert_readable, read_refusal, thrown, vcf_lines, vcf_text, with_contigs, write_vcf,
+    VcfStream,
 };
 use crate::runners::{argument, arguments, dictionary_from_any, flag};
 use crate::vcf_stream::{Body, Records};
@@ -84,7 +85,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 .replace("<masked>", &absolute(&inputs[index])),
             None => error.message(),
         };
-        thrown(error.java_class(), message)
+        read_refusal(&inputs, thrown(error.java_class(), message))
     })?;
     write_vcf(parser, &output, &sorted, create_index)?;
     Ok(0)

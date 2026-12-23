@@ -5,7 +5,7 @@ use gatk_tools::fix_vcf_header::{fix, fix_with_header, Invented};
 use gatk_tools::main_entry::Thrown;
 use gatk_tools::output_file::{variant_format, VariantFormat};
 
-use super::{assert_readable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream};
+use super::{assert_readable, read_refusal, thrown, vcf_lines, vcf_text, write_vcf, VcfStream};
 use crate::runners::{argument, flag, scalar};
 use crate::vcf_stream::{Body, Records};
 
@@ -34,7 +34,15 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         ),
         None => fix(&text, check_first_n_records),
     }
-    .map_err(|error| thrown(error.java_class(), error.message()))?;
+    .map_err(|error| {
+        read_refusal(
+            &[Some(input), header]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+            thrown(error.java_class(), error.message()),
+        )
+    })?;
 
     write_indexed_vcf(parser, &output, &fixed)?;
     Ok(0)

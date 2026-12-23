@@ -9,7 +9,8 @@ use gatk_tools::main_entry::Thrown;
 use gatk_tools::vcf_format_converter::{convert, Arguments, Input};
 
 use super::{
-    absolute, assert_readable, assert_writable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream,
+    absolute, assert_readable, assert_writable, read_refusal, thrown, vcf_lines, vcf_text,
+    write_vcf, VcfStream,
 };
 use crate::runners::{argument, flag};
 use crate::vcf_stream::{Body, Records};
@@ -42,7 +43,12 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
             create_index,
         },
     )
-    .map_err(|error| thrown(error.java_class(), error.message()))?;
+    .map_err(|error| {
+        read_refusal(
+            std::slice::from_ref(&input),
+            thrown(error.java_class(), error.message()),
+        )
+    })?;
     write_vcf(parser, &output, &converted, create_index)?;
     Ok(0)
 }

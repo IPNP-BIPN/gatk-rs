@@ -57,6 +57,173 @@ fn a_malformed_record_of_a_track_is_refused_between_the_driving_records() {
     );
 }
 
+/// The samples are not in order, so the genotypes are parsed at the read. Every tool adds to its
+/// codec's words the file as it opened it: GATK's as it is given, Picard's as a URI.
+#[test]
+fn every_tool_words_a_refused_record_as_its_reader_does() {
+    let good = "chr1\t10\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t0/1:3\t0/1:3\n";
+    let malformed = "htsjdk.tribble.TribbleException: The provided VCF file is malformed at \
+                     approximately line number 9: ";
+    let refused = [
+        (
+            "chr1\t20\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t7/1:3\t0/1:3\n",
+            "htsjdk.tribble.TribbleException$InternalCodecException: The allele with index 7 is \
+             not defined in the REF/ALT columns in the record"
+                .to_string(),
+        ),
+        (
+            "chr1\t20\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t0/1:3\n",
+            format!(
+                "{malformed}there are 1 genotypes while the header requires that 2 genotypes be \
+                 present for all records at chr1:20"
+            ),
+        ),
+        (
+            "chr1\t20\t.\tA\tC\t50x\t.\tDP=5\tGT:DP\t0/1:3\t0/1:3\n",
+            "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing \
+             LineIteratorImpl(SynchronousLineReader) just after record at: chr1:10-10"
+                .to_string(),
+        ),
+        (
+            "chr1\t3000000000\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t0/1:3\t0/1:3\n",
+            format!("{malformed}3000000000 is not a valid start position in the VCF format"),
+        ),
+        (
+            "chr1\t20\t.\tA\tC\t50\t.\tEND=3000000000\tGT:DP\t0/1:3\t0/1:3\n",
+            format!("{malformed}the END value in the INFO field is not valid"),
+        ),
+    ];
+    let whole = vcf("whole", &[GOOD]);
+    for (at, (record, what)) in refused.iter().enumerate() {
+        let input = vcf(&format!("refused{at}"), &[]);
+        let text = HEADER.replace("\tA\n", "\tb\ta\n") + good + record;
+        std::fs::write(&input, text).expect("the input");
+        let output = format!("{input}.out.vcf");
+        let list = format!("{input}.interval_list");
+        let walker =
+            |tool: &'static str, more: &[&str]| (tool, [&[tool, "-V", &input][..], more].concat());
+        let picard =
+            |tool: &'static str, more: &[&str]| (tool, [&[tool, "-I", &input][..], more].concat());
+        let source = ["--source-dictionary", &whole, "--replace", "-O", &output];
+        let walkers = [
+            walker("CountVariants", &[]),
+            walker("ValidateVariants", &[]),
+            walker("VariantsToTable", &["-F", "POS", "-O", &output]),
+            walker("SelectVariants", &["-O", &output]),
+            walker("VariantFiltration", &["-O", &output]),
+            walker(
+                "RemoveNearbyIndels",
+                &["--min-indel-spacing", "5", "-O", &output],
+            ),
+            walker("UpdateVCFSequenceDictionary", &source),
+            ("-L", vec!["CountVariants", "-V", &whole, "-L", &input]),
+        ];
+        let tools = [
+            picard("SortVcf", &["-O", &output]),
+            picard("MergeVcfs", &["-O", &output]),
+            picard("FixVcfHeader", &["-O", &output]),
+            picard("FilterVcf", &["-O", &output]),
+            picard("MakeSitesOnlyVcf", &["-O", &output]),
+            picard("VcfToIntervalList", &["-O", &list]),
+            picard(
+                "VcfFormatConverter",
+                &["--REQUIRE_INDEX", "false", "-O", &output],
+            ),
+            picard(
+                "SplitVcfs",
+                &["--SNP_OUTPUT", &output, "--INDEL_OUTPUT", &list],
+            ),
+            picard(
+                "UpdateVcfSequenceDictionary",
+                &["-SD", &whole, "-O", &output],
+            ),
+        ];
+        let sources = [input.clone(), format!("file://{input}")];
+        for (tools, source) in [&walkers[..], &tools[..]].into_iter().zip(sources) {
+            for (tool, args) in tools {
+                let (status, stderr) = run(args);
+                let expected = format!("{what}, for input source: {source}");
+                assert!(
+                    status == 3 && stderr.contains(&expected),
+                    "{tool} {status}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_walker_refuses_a_record_that_is_no_interval() {
+    for (case, record, span) in [
+        (
+            "zero",
+            "chr1\t0\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t0/1:3\n",
+            "start:0 end:0",
+        ),
+        (
+            "back",
+            "chr1\t20\t.\tA\tC\t50\t.\tEND=15\tGT:DP\t0/1:3\n",
+            "start:20 end:15",
+        ),
+    ] {
+        let input = vcf(case, &[record, LATER]);
+        let output = format!("{input}.out.vcf");
+        for args in [
+            &["CountVariants", "-V", &input][..],
+            &["VariantsToTable", "-V", &input, "-F", "POS", "-O", &output],
+            &["SelectVariants", "-V", &input, "-O", &output],
+            &[
+                "RemoveNearbyIndels",
+                "-V",
+                &input,
+                "--min-indel-spacing",
+                "5",
+                "-O",
+                &output,
+            ],
+        ] {
+            let (status, stderr) = run(args);
+            let expected =
+                format!("java.lang.IllegalArgumentException: Invalid interval. Contig:chr1 {span}");
+            assert!(
+                status == 3 && stderr.contains(&expected),
+                "{args:?} {status}: {stderr}"
+            );
+        }
+    }
+}
+
+/// Genotypes are read where a tool asks for them, and `split` drops the empty names at the end.
+#[test]
+fn a_record_no_tool_looks_into_is_counted() {
+    let input = vcf(
+        "counted",
+        &[
+            "chr1\t10\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t7/1:3\n",
+            "chr1\t20\t.\tA\tC\t50\tq;\tDP=5\tGT:DP\t0/1:3\n",
+        ],
+    );
+    let output = format!("{input}.count");
+    let (status, stderr) = run(&["CountVariants", "-V", &input, "-O", &output]);
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&output).expect("the count"), "2");
+}
+
+#[test]
+fn a_file_of_other_features_is_no_variant_file() {
+    let input = vcf("other", &[]).replace(".vcf", ".bed");
+    std::fs::write(&input, "chr1\t0\t10\n").expect("the input");
+    let (status, stderr) = run(&["CountVariants", "-V", &input]);
+    let expected = format!(
+        "File file://{input} is of the wrong type. It should contain Features of type \
+         VariantContext, but instead contains Features of type(s): [BEDFeature]"
+    );
+    assert!(
+        status == 2 && stderr.contains(&expected),
+        "{status}: {stderr}"
+    );
+}
+
 #[test]
 fn an_undeclared_key_is_an_illegal_state() {
     let input = vcf(

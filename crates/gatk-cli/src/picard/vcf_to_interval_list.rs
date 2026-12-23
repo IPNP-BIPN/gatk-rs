@@ -7,7 +7,7 @@ use gatk_tools::vcf_to_interval_list::{
 };
 use std::io::Write;
 
-use super::{assert_readable, assert_writable, thrown, vcf_lines, vcf_text};
+use super::{assert_readable, assert_writable, read_refusal, thrown, vcf_lines, vcf_text};
 use crate::runners::{argument, flag, scalar, write_file};
 use crate::vcf_stream::{Body, Records};
 
@@ -24,8 +24,12 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     if let Some(written) = streamed(&input, &output, include_filtered, method) {
         return written.map(|()| 0).map_err(|_| trouble(&output));
     }
-    let list = convert(&vcf_text(&input)?, include_filtered, method)
-        .map_err(|error| thrown(error.java_class(), error.message()))?;
+    let list = convert(&vcf_text(&input)?, include_filtered, method).map_err(|error| {
+        read_refusal(
+            std::slice::from_ref(&input),
+            thrown(error.java_class(), error.message()),
+        )
+    })?;
     write_file(&output, list.as_bytes())?;
     Ok(0)
 }

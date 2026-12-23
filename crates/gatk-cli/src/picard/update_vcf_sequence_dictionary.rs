@@ -10,10 +10,10 @@ use gatk_tools::main_entry::Thrown;
 use gatk_tools::picard_update_vcf_dictionary::{read_dictionary, update, updated_header, Sequence};
 
 use super::{
-    assert_readable, assert_writable, index_needs_dictionary, output_type, thrown, vcf_lines,
-    vcf_text, write_vcf, VcfStream,
+    assert_readable, assert_writable, index_needs_dictionary, output_type, read_refusal, thrown,
+    vcf_header, vcf_lines, vcf_text, write_vcf, VcfStream,
 };
-use crate::runners::{argument, flag};
+use crate::runners::{argument, flag, java_path_uri, unread_vcf};
 use crate::vcf_stream::{Body, Records};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -47,8 +47,12 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 .to_string(),
         ));
     };
-    let updated =
-        update(&text, &dictionary).map_err(|error| thrown(error.java_class(), error.message()))?;
+    let updated = update(&text, &dictionary).map_err(|error| {
+        read_refusal(
+            std::slice::from_ref(&input),
+            thrown(error.java_class(), error.message()),
+        )
+    })?;
     write_vcf(parser, &output, &updated, flag(parser, "CREATE_INDEX"))?;
     Ok(0)
 }
@@ -81,8 +85,9 @@ fn extract_dictionary(path: &str) -> Result<Option<Vec<Sequence>>, Thrown> {
         }
     }
     if lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") {
-        let file = gatk_engine::feature_reader::read_vcf(&vcf_text(path)?)
-            .map_err(|failure| thrown(failure.error.class(), failure.error.message()))?;
+        let header = vcf_header(path)?;
+        let file = gatk_engine::feature_reader::read_vcf(&header)
+            .map_err(|failure| unread_vcf(&java_path_uri(path), &header, failure))?;
         return Ok(
             gatk_tools::vcf_to_interval_list::dictionary(&file.header).map(|sequences| {
                 sequences

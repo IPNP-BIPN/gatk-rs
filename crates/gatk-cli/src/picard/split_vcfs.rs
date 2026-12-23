@@ -16,8 +16,8 @@ use gatk_tools::output_file::{variant_format, VariantFormat};
 use gatk_tools::split_vcfs::{split_stream, RecordType, Split, SplitError};
 
 use super::{
-    assert_readable, output_type, record_features, thrown, vcf_text, virtual_offsets, write_vcf,
-    TabixChecks,
+    assert_readable, output_type, read_refusal, record_features, thrown, vcf_text, virtual_offsets,
+    write_vcf, TabixChecks,
 };
 use crate::runners::{argument, dictionary_from_any, flag, output_compression, write_variant_file};
 
@@ -61,7 +61,10 @@ fn exact(
                 .collect(),
         ),
     };
-    let refuse = |error: SplitError| thrown(error.java_class(), error.message());
+    let refuse = |error: SplitError| {
+        let refusal = thrown(error.java_class(), error.message());
+        read_refusal(&[input.to_string()], refusal)
+    };
     // The library's own dictionary check is the header's; a given dictionary answers it instead.
     // The reader and the dictionary refuse before the two writers are built and refuse a name.
     let written = split_stream(

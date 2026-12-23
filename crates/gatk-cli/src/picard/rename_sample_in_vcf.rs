@@ -5,7 +5,10 @@ use gatk_tools::main_entry::Thrown;
 use gatk_tools::rename_sample_in_vcf::{rename, rename_record, renamed_header, RenameError};
 use std::sync::Arc;
 
-use super::{assert_readable, assert_writable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream};
+use super::{
+    assert_readable, assert_writable, read_refusal, thrown, vcf_lines, vcf_text, write_vcf,
+    VcfStream,
+};
 use crate::runners::{argument, flag};
 use crate::vcf_stream::{Body, Records};
 
@@ -30,7 +33,10 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 "Index 0 out of bounds for length 0".to_string(),
             )
         }
-        other => thrown(other.java_class(), other.message()),
+        other => read_refusal(
+            std::slice::from_ref(&input),
+            thrown(other.java_class(), other.message()),
+        ),
     })?;
     write_vcf(parser, &output, &written, flag(parser, "CREATE_INDEX"))?;
     Ok(0)

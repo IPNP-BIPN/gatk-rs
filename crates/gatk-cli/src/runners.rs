@@ -5147,15 +5147,7 @@ fn annotate_vcf_with_expected_allele_fraction_run(parser: &Parser, stream: bool)
     // reference wrote a file with no FORMAT column and the port wrote the genotypes.
     apply_sites_only(parser, &mut header, &mut []);
     let sites_only = flag(parser, "sites-only-vcf-output");
-    let records: Driven = if stream {
-        driven(&input, &file, intervals.as_deref(), Calls::Read)?
-    } else {
-        Box::new(
-            variants_in_traversal(&file.records, intervals.as_deref(), &input)?
-                .into_iter()
-                .map(|record| Ok(std::borrow::Cow::Borrowed(record))),
-        )
-    };
+    let records = walk(stream, &input, &file, intervals.as_deref(), Calls::Read)?;
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
     for record in records {
@@ -7809,6 +7801,23 @@ fn driven<'a>(
     })))
 }
 
+/// The records of a variant walker's run: [`driven`], or those of the file held whole.
+fn walk<'a>(
+    stream: bool,
+    path: &str,
+    file: &'a htsjdk_vcf::reader::VcfFile,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    calls: Calls,
+) -> Result<Driven<'a>, Thrown> {
+    if stream {
+        return driven(path, file, intervals, calls);
+    }
+    let reached = traversal_indices(&file.records, intervals, path)?;
+    Ok(Box::new(reached.into_iter().map(|at| {
+        Ok(std::borrow::Cow::Borrowed(&file.records[at]))
+    })))
+}
+
 /// A VCF's header, and its records whole or still to be read.
 struct VcfInput {
     /// The file's text, its header alone when the records are still to be read.
@@ -9397,15 +9406,7 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     if sites_only {
         header.samples.clear();
     }
-    let records: Driven = if stream {
-        driven(&input, &file, intervals.as_deref(), Calls::Read)?
-    } else {
-        Box::new(
-            variants_in_traversal(&file.records, intervals.as_deref(), &input)?
-                .into_iter()
-                .map(|record| Ok(std::borrow::Cow::Borrowed(record))),
-        )
-    };
+    let records = walk(stream, &input, &file, intervals.as_deref(), Calls::Read)?;
     let mut callsets: Vec<FeatureLookup> = (supporting.iter_mut())
         .map(|callset| callset.lookup(Calls::Copied))
         .collect();
@@ -12120,15 +12121,7 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
 
     drop(text);
     // The calls, for the engine and then for the output: read twice, or held whole.
-    let calls = || -> Result<Driven<'_>, Thrown> {
-        if stream {
-            return driven(&input, &file, intervals.as_deref(), Calls::Read);
-        }
-        let kept = traversal_indices(&file.records, intervals.as_deref(), &input)?;
-        Ok(Box::new(kept.into_iter().map(|index| {
-            Ok(std::borrow::Cow::Borrowed(&file.records[index]))
-        })))
-    };
+    let calls = || walk(stream, &input, &file, intervals.as_deref(), Calls::Read);
     let text_of = |value: &Value| value.format().unwrap_or_default();
     let values_of = |value: &Value| -> Vec<String> {
         match value {
@@ -20188,7 +20181,7 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
             &text,
             gatk_engine::feature_reader::GenotypeParsing::Deferred,
         )
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?,
+        .map_err(|failure| refused_vcf(&input, &text, failure))?,
     };
 
     // `--only-output-calls-starting-in-intervals` is STARTS_IN by another name.
@@ -21458,15 +21451,7 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
     let minimum_base_quality = number_or(parser, "min-base-quality-score", 10);
 
     // The traversal.
-    let records: Driven = if stream {
-        driven(&input, &file, intervals.as_deref(), Calls::Read)?
-    } else {
-        Box::new(
-            variants_in_traversal(&file.records, intervals.as_deref(), &input)?
-                .into_iter()
-                .map(|record| Ok(std::borrow::Cow::Borrowed(record))),
-        )
-    };
+    let records = walk(stream, &input, &file, intervals.as_deref(), Calls::Read)?;
     let filter = match &reads_header {
         Some(header) => Some(read_filter(parser, &read_filters, header)?),
         None => None,
@@ -22292,33 +22277,20 @@ fn java_class_name(class: &str) -> &'static str {
 /// than an equality. Both are the port's business; what the runner adds is the header the output
 /// carries and the traversal that decides which records reach the buffer at all.
 pub fn remove_nearby_indels(parser: &Parser) -> Outcome {
-    let (start, stream) = variant_walker_startup_streamed(parser, "RemoveNearbyIndels")?;
+    streamed_walk(parser, |stream| remove_nearby_indels_run(parser, stream))
+}
+
+/// A record is held only while the buffer may still emit it, and written when it does.
+fn remove_nearby_indels_run(parser: &Parser, stream: bool) -> Outcome {
     let VariantWalkerStart {
         input,
-        mut text,
+        text,
         intervals,
-        ..
-    } = start;
-    let stream = match stream {
-        Some((reader, lines))
-            if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref())
-                .is_none() =>
-        {
-            return remove_nearby_indels_streamed(parser, &input, &text, reader, lines);
-        }
-        stream => stream,
+    } = if stream {
+        variant_walker_startup_streamed(parser, "RemoveNearbyIndels")?.0
+    } else {
+        variant_walker_startup(parser, "RemoveNearbyIndels")?
     };
-    // shortcut: `-L` and a GenomicsDB workspace keep the whole text; stream them when a run needs.
-    if let Some((mut reader, _)) = stream {
-        let mut line = String::new();
-        while reader
-            .next_line(&mut line)
-            .map_err(|_| not_block_compressed(&input))?
-        {
-            text.push_str(&line);
-            text.push('\n');
-        }
-    }
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -22328,167 +22300,55 @@ pub fn remove_nearby_indels(parser: &Parser) -> Outcome {
     let spacing = number_or(parser, "min-indel-spacing", 1);
 
     let file = parsed_vcf(&input, &text)?;
-    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let records: Vec<htsjdk_vcf::variant::VariantContext> = kept.into_iter().cloned().collect();
-
+    let records = walk(stream, &input, &file, intervals.as_deref(), Calls::Copied)?;
     let mut header = file.header.clone();
     for line in default_tool_vcf_header_lines(parser, "RemoveNearbyIndels") {
         header.lines.push(line);
     }
-    let emitted = gatk_tools::remove_nearby_indels::remove_nearby_indels(&records, spacing);
-    let written: Vec<htsjdk_vcf::variant::VariantContext> = emitted
-        .into_iter()
-        .map(|index| records[index].clone())
-        .collect();
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> =
-        written.into_iter().filter(|record| keep(record)).collect();
-    apply_sites_only(parser, &mut header, &mut written);
-    let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-
-    write_variant_output(parser, &output, &out)?;
-    // `onTraversalSuccess` returns the word, which `handleResult` prints.
-    Ok(Some("SUCCESS".to_string()))
-}
-
-/// [`remove_nearby_indels`] over the records one at a time, for a run with no `-L`. A record is
-/// held only while the buffer may still emit it, and written when it does.
-///
-/// The whole-text path decompressed the file at startup and decoded every record before anything
-/// else, so a file that cannot be read was refused first, and a malformed record next. Every
-/// refusal here therefore reads the rest of the file first, and answers with the earliest of
-/// those if there is one.
-fn remove_nearby_indels_streamed(
-    parser: &Parser,
-    input: &str,
-    header_text: &str,
-    reader: crate::vcf_stream::LineReader,
-    header_lines: usize,
-) -> Outcome {
-    let unreadable = |mut reader: crate::vcf_stream::LineReader, thrown: Thrown| {
-        let mut line = String::new();
-        loop {
-            match reader.next_line(&mut line) {
-                Ok(true) => {}
-                Ok(false) => return thrown,
-                Err(_) => return not_block_compressed(input),
-            }
-        }
-    };
-    let Some(output) = argument(parser, "output") else {
-        return Err(unreadable(
-            reader,
-            Thrown::command_line("Argument output was missing: Argument 'output' is required"),
-        ));
-    };
-    let spacing = number_or(parser, "min-indel-spacing", 1);
-    let file = match gatk_engine::feature_reader::read_vcf(header_text) {
-        Ok(file) => file,
-        Err(failure) => {
-            return Err(unreadable(
-                reader,
-                Thrown::user(format!("{:?}", failure.error)),
-            ))
-        }
-    };
-    let record_refusal = |error| {
-        Thrown::user(format!(
-            "{:?}",
-            htsjdk_vcf::reader::ReadError::Record(error)
-        ))
-    };
-    let mut records = crate::vcf_stream::Records::new(
-        crate::vcf_stream::Body::Stream(reader),
-        &file,
-        header_lines,
-    )
-    .deferring(&file);
-    let settle = |records: &mut crate::vcf_stream::Records, thrown: Thrown| -> Thrown {
-        let mut first = None;
-        for record in records {
-            match record {
-                Err(crate::vcf_stream::Failure::Read(_)) => return not_block_compressed(input),
-                Err(crate::vcf_stream::Failure::Record(error)) if first.is_none() => {
-                    first = Some(record_refusal(error));
-                }
-                _ => {}
-            }
-        }
-        first.unwrap_or(thrown)
-    };
-
-    let mut header = file.header.clone();
-    for line in default_tool_vcf_header_lines(parser, "RemoveNearbyIndels") {
-        header.lines.push(line);
-    }
-    let keep = match variant_output_filter(parser, None) {
-        Ok(keep) => keep,
-        Err(thrown) => return Err(settle(&mut records, thrown)),
-    };
-    // `apply_sites_only`, on the header now and on each record as it is written.
+    apply_sites_only(parser, &mut header, &mut []);
     let sites_only = flag(parser, "sites-only-vcf-output");
-    if sites_only {
-        header.samples.clear();
-    }
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
-    // shortcut: an output that cannot be created is refused before the records' own refusals,
-    // where the whole-text path wrote last; read them first if such a run is ever compared.
-    let mut writer = match VariantStreamWriter::create(parser, &output, &header.write(), None) {
-        Ok(writer) => writer,
-        Err(thrown) => return Err(settle(&mut records, thrown)),
-    };
+    let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
 
     let mut buffer = gatk_tools::remove_nearby_indels::IndelSpacing::new(spacing);
-    let mut held: std::collections::VecDeque<(usize, htsjdk_vcf::variant::VariantContext)> =
-        std::collections::VecDeque::new();
+    let mut held = std::collections::VecDeque::new();
     let mut emitted = Vec::new();
     // Write what the buffer emitted, in order, and drop what it let go of.
-    let mut flush =
-        |held: &mut std::collections::VecDeque<(usize, htsjdk_vcf::variant::VariantContext)>,
-         emitted: &mut Vec<usize>,
-         still: Option<usize>|
-         -> Result<(), Thrown> {
-            let mut emitted_now = emitted.drain(..).peekable();
-            while let Some((index, _)) = held.front() {
-                let index = *index;
-                if still.is_some_and(|first| index >= first) {
-                    break;
-                }
-                let (_, mut record) = held.pop_front().expect("a held record");
-                if emitted_now.next_if_eq(&index).is_none() {
-                    continue;
-                }
-                if !keep(&record) {
-                    continue;
-                }
-                if sites_only {
-                    record.genotypes = Vec::new().into();
-                }
-                writer.write(&encoder, &record)?;
+    let mut flush = |held: &mut std::collections::VecDeque<(
+        usize,
+        std::borrow::Cow<htsjdk_vcf::variant::VariantContext>,
+    )>,
+                     emitted: &mut Vec<usize>,
+                     still: Option<usize>|
+     -> Result<(), Thrown> {
+        let mut emitted_now = emitted.drain(..).peekable();
+        while let Some((index, _)) = held.front() {
+            let index = *index;
+            if still.is_some_and(|first| index >= first) {
+                break;
             }
-            debug_assert!(emitted_now.next().is_none(), "an emitted record is held");
-            Ok(())
-        };
-    let mut index = 0;
-    while let Some(record) = records.next() {
-        let record = match record {
-            Ok(record) => record,
-            Err(crate::vcf_stream::Failure::Read(_)) => return Err(not_block_compressed(input)),
-            Err(crate::vcf_stream::Failure::Record(error)) => {
-                let thrown = record_refusal(error);
-                return Err(settle(&mut records, thrown));
+            let (_, record) = held.pop_front().expect("a held record");
+            if emitted_now.next_if_eq(&index).is_none() || !keep(&record) {
+                continue;
             }
-        };
+            let mut record = record.into_owned();
+            if sites_only {
+                record.genotypes = Vec::new().into();
+            }
+            writer.write(&encoder, &record)?;
+        }
+        debug_assert!(emitted_now.next().is_none(), "an emitted record is held");
+        Ok(())
+    };
+    for (index, record) in records.enumerate() {
+        let record = record?;
         buffer.add(
             gatk_tools::remove_nearby_indels::Site::of(index, &record),
             &mut emitted,
         );
         held.push_back((index, record));
-        index += 1;
-        if let Err(thrown) = flush(&mut held, &mut emitted, buffer.buffered().next()) {
-            return Err(settle(&mut records, thrown));
-        }
+        flush(&mut held, &mut emitted, buffer.buffered().next())?;
     }
     buffer.finish(&mut emitted);
     flush(&mut held, &mut emitted, None)?;
@@ -22658,33 +22518,21 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
                 .message(),
         ));
     }
-    let (start, stream) = variant_walker_startup_streamed(parser, "UpdateVCFSequenceDictionary")?;
+    streamed_walk(parser, |stream| {
+        update_vcf_sequence_dictionary_run(parser, stream)
+    })
+}
+
+fn update_vcf_sequence_dictionary_run(parser: &Parser, stream: bool) -> Outcome {
     let VariantWalkerStart {
         input,
-        mut text,
+        text,
         intervals,
-        ..
-    } = start;
-    let stream = match stream {
-        Some((reader, lines))
-            if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref())
-                .is_none() =>
-        {
-            return update_vcf_sequence_dictionary_streamed(parser, &input, &text, reader, lines);
-        }
-        stream => stream,
+    } = if stream {
+        variant_walker_startup_streamed(parser, "UpdateVCFSequenceDictionary")?.0
+    } else {
+        variant_walker_startup(parser, "UpdateVCFSequenceDictionary")?
     };
-    // shortcut: `-L` and a GenomicsDB workspace keep the whole text; stream them when a run needs.
-    if let Some((mut reader, _)) = stream {
-        let mut line = String::new();
-        while reader
-            .next_line(&mut line)
-            .map_err(|_| not_block_compressed(&input))?
-        {
-            text.push_str(&line);
-            text.push('\n');
-        }
-    }
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -22721,10 +22569,9 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
     // The traversal's own refusal comes FIRST: `-L` over an input with no random access is refused
     // while the data source is bounded, which is before `onTraversalStart` runs at all. Measured on
     // row 21 of this tool's array, where the port answered the dictionary check.
-    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
+    let records = walk(stream, &input, &file, intervals.as_deref(), Calls::Copied)?;
     gatk_tools::update_vcf_sequence_dictionary::check_replace(&own, flag(parser, "replace"))
         .map_err(refuse)?;
-    let records: Vec<htsjdk_vcf::variant::VariantContext> = kept.into_iter().cloned().collect();
 
     // `outputHeader.setSequenceDictionary(sourceDictionary)`: the contig lines are REPLACED, and
     // they carry the index they had in the dictionary rather than the one they had in the file.
@@ -22736,24 +22583,28 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
         header.lines.push(line);
     }
     header.lines.extend(contig_lines(&dictionary));
-
-    let (written, refusal) =
-        gatk_tools::update_vcf_sequence_dictionary::update_dictionary(&dictionary, &records);
-    let emitted: Vec<htsjdk_vcf::variant::VariantContext> = written
-        .into_iter()
-        .map(|index| records[index].clone())
-        .collect();
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    let mut emitted: Vec<htsjdk_vcf::variant::VariantContext> =
-        emitted.into_iter().filter(|record| keep(record)).collect();
-    apply_sites_only(parser, &mut header, &mut emitted);
-    let out = htsjdk_vcf::vcf_file::write_vcf(&header, &emitted)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    write_variant_output(parser, &output, &out)?;
-    match refusal {
-        Some(error) => Err(refuse(error)),
-        None => Ok(None),
+    apply_sites_only(parser, &mut header, &mut []);
+    let sites_only = flag(parser, "sites-only-vcf-output");
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
+    for record in records {
+        let mut record = record?.into_owned();
+        let checked =
+            gatk_tools::update_vcf_sequence_dictionary::check_variant(&dictionary, &record);
+        if let Err(error) = checked {
+            writer.finish(parser)?;
+            return Err(refuse(error));
+        }
+        if keep(&record) {
+            if sites_only {
+                record.genotypes = Vec::new().into();
+            }
+            writer.write(&encoder, &record)?;
+        }
     }
+    writer.finish(parser)?;
+    Ok(None)
 }
 
 /// How `UpdateVCFSequenceDictionary` refuses: four of the seven are `CommandLineException`s, which
@@ -22782,172 +22633,6 @@ fn update_vcf_sequence_dictionary_refusal(
     }
 }
 
-/// [`update_vcf_sequence_dictionary`] over the records one at a time, for a run with no `-L`.
-///
-/// The whole-text path decompressed the file at startup and decoded every record before anything
-/// else, so a file that cannot be read was refused first, and a malformed record next. Every
-/// refusal here therefore reads the rest of the file first, and answers with the earliest of
-/// those if there is one.
-fn update_vcf_sequence_dictionary_streamed(
-    parser: &Parser,
-    input: &str,
-    header_text: &str,
-    reader: crate::vcf_stream::LineReader,
-    header_lines: usize,
-) -> Outcome {
-    let unreadable = |mut reader: crate::vcf_stream::LineReader, thrown: Thrown| {
-        let mut line = String::new();
-        loop {
-            match reader.next_line(&mut line) {
-                Ok(true) => {}
-                Ok(false) => return thrown,
-                Err(_) => return not_block_compressed(input),
-            }
-        }
-    };
-    let Some(output) = argument(parser, "output") else {
-        return Err(unreadable(
-            reader,
-            Thrown::command_line("Argument output was missing: Argument 'output' is required"),
-        ));
-    };
-    let file = match gatk_engine::feature_reader::read_vcf(header_text) {
-        Ok(file) => file,
-        Err(failure) => {
-            return Err(unreadable(
-                reader,
-                Thrown::user(format!("{:?}", failure.error)),
-            ))
-        }
-    };
-    let record_refusal = |error| {
-        Thrown::user(format!(
-            "{:?}",
-            htsjdk_vcf::reader::ReadError::Record(error)
-        ))
-    };
-    let mut records = crate::vcf_stream::Records::new(
-        crate::vcf_stream::Body::Stream(reader),
-        &file,
-        header_lines,
-    )
-    .deferring(&file);
-    let first_failure = |records: &mut crate::vcf_stream::Records| -> Option<Thrown> {
-        let mut first = None;
-        for record in records {
-            match record {
-                Err(crate::vcf_stream::Failure::Read(_)) => {
-                    return Some(not_block_compressed(input))
-                }
-                Err(crate::vcf_stream::Failure::Record(error)) if first.is_none() => {
-                    first = Some(record_refusal(error));
-                }
-                _ => {}
-            }
-        }
-        first
-    };
-    let settle = |records: &mut crate::vcf_stream::Records, thrown: Thrown| -> Thrown {
-        first_failure(records).unwrap_or(thrown)
-    };
-
-    let refuse = update_vcf_sequence_dictionary_refusal;
-    let source = match argument(parser, "source-dictionary") {
-        None => None,
-        Some(path) => match dictionary_from_any(&path) {
-            Ok(sequences) => Some((path.clone(), sequences)),
-            Err(thrown) => return Err(settle(&mut records, thrown)),
-        },
-    };
-    let dictionaries = master_dictionary(parser).and_then(|master| {
-        let reference = reference_dictionary(parser)?;
-        gatk_tools::update_vcf_sequence_dictionary::best_available_dictionary(
-            source
-                .as_ref()
-                .map(|(name, sequences)| (name.as_str(), sequences.as_slice())),
-            master.as_ref().map(|header| header.sequences.as_slice()),
-            reference.as_ref().map(|header| header.sequences.as_slice()),
-            !flag(parser, "disable-sequence-dictionary-validation"),
-        )
-        .map_err(refuse)
-    });
-    let dictionary = match dictionaries {
-        Ok(dictionary) => dictionary,
-        Err(thrown) => return Err(settle(&mut records, thrown)),
-    };
-    let own: Vec<htsjdk_bam::header::SequenceRecord> = sequence_dictionary_of(&file.header)
-        .into_iter()
-        .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(&name, length))
-        .collect();
-    if let Err(error) =
-        gatk_tools::update_vcf_sequence_dictionary::check_replace(&own, flag(parser, "replace"))
-    {
-        return Err(settle(&mut records, refuse(error)));
-    }
-
-    let mut header = file.header.clone();
-    header
-        .lines
-        .retain(|line| !matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }));
-    for line in default_tool_vcf_header_lines(parser, "UpdateVCFSequenceDictionary") {
-        header.lines.push(line);
-    }
-    header.lines.extend(contig_lines(&dictionary));
-    let keep = match variant_output_filter(parser, None) {
-        Ok(keep) => keep,
-        Err(thrown) => return Err(settle(&mut records, thrown)),
-    };
-    // `apply_sites_only`, on the header now and on each record as it is written.
-    let sites_only = flag(parser, "sites-only-vcf-output");
-    if sites_only {
-        header.samples.clear();
-    }
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
-    // shortcut: an output that cannot be created is refused before the records' own refusals,
-    // where the whole-text path wrote last; read them first if such a run is ever compared.
-    let mut writer = match VariantStreamWriter::create(parser, &output, &header.write(), None) {
-        Ok(writer) => writer,
-        Err(thrown) => return Err(settle(&mut records, thrown)),
-    };
-    let mut refusal = None;
-    while let Some(record) = records.next() {
-        let mut record = match record {
-            Ok(record) => record,
-            Err(crate::vcf_stream::Failure::Read(_)) => return Err(not_block_compressed(input)),
-            Err(crate::vcf_stream::Failure::Record(error)) => {
-                let thrown = record_refusal(error);
-                return Err(settle(&mut records, thrown));
-            }
-        };
-        // `update_dictionary`: the records before the first the dictionary refuses are written.
-        if let Err(error) =
-            gatk_tools::update_vcf_sequence_dictionary::check_variant(&dictionary, &record)
-        {
-            refusal = Some(error);
-            break;
-        }
-        if !keep(&record) {
-            continue;
-        }
-        if sites_only {
-            record.genotypes = Vec::new().into();
-        }
-        if let Err(thrown) = writer.write(&encoder, &record) {
-            return Err(settle(&mut records, thrown));
-        }
-    }
-    if let Some(error) = refusal {
-        // A malformed or unreadable record after the refused one was refused before any output.
-        if let Some(thrown) = first_failure(&mut records) {
-            return Err(thrown);
-        }
-        writer.finish(parser)?;
-        return Err(refuse(error));
-    }
-    writer.finish(parser)?;
-    Ok(None)
-}
-
 /// `SAMSequenceDictionaryExtractor.extractDictionary`, over the file kinds the corpus can hold.
 ///
 /// A `.dict` and a SAM header are the same lines; a BAM carries them in its header; a VCF declares
@@ -22957,10 +22642,12 @@ pub(crate) fn dictionary_from_any(
     path: &str,
 ) -> Result<Vec<htsjdk_bam::header::SequenceRecord>, Thrown> {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        return Ok(vcf_dictionary(&text).sequences);
+    if [".vcf", ".vcf.gz", ".vcf.bgz", ".bcf"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+    {
+        std::fs::File::open(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+        return Ok(vcf_dictionary(&crate::picard::vcf_header(path)?).sequences);
     }
     if lower.ends_with(".fasta") || lower.ends_with(".fa") || lower.ends_with(".fna") {
         let beside = dictionary_path(path)?;
@@ -23013,11 +22700,6 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    let read_failure = |error: htsjdk_vcf::reader::ReadError| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(error.message()),
-    };
     // The header alone, and the records one at a time after it, read from the file as they are
     // reached. A file with no `#CHROM` line is all header, which refuses it as the codec does.
     let (header_text, body, header_lines) = match stream {
@@ -23036,8 +22718,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             )
         }
     };
-    let file = gatk_engine::feature_reader::read_vcf(header_text)
-        .map_err(|failure| read_failure(failure.error))?;
+    let file = parsed_vcf(&input, header_text)?;
     let records = crate::vcf_stream::Records::new(body, &file, header_lines);
 
     // `onTraversalStart`: `ParsingUtils.isSorted` over the header's samples, by `compareTo`.
@@ -23422,13 +23103,14 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             Ok(())
         };
 
-    let mut records = calls.of(records, &file).map(|record| match record {
-        Ok(record) => Ok(record),
-        Err(crate::vcf_stream::Failure::Record(error)) => {
-            Err(read_failure(htsjdk_vcf::reader::ReadError::Record(error)))
-        }
-        Err(crate::vcf_stream::Failure::Read(_)) => Err(not_block_compressed(&input)),
-    });
+    // The file read whole tells what its reader throws at the line that ends the records.
+    let refusal = |_| {
+        let read = open_feature_input(&input).and_then(|(_, text)| parsed_vcf(&input, &text));
+        read.err().unwrap_or_else(streamed_run_restart)
+    };
+    let mut records = calls
+        .of(records, &file)
+        .map(|record| record.map_err(refusal));
     match gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()) {
         // The whole file in file order, which needs no record but the one being selected.
         None => {

@@ -11,7 +11,8 @@ use gatk_tools::output_file::{variant_format, VariantFormat};
 use htsjdk_vcf::bcf2::writer::Origin;
 
 use super::{
-    assert_readable, assert_writable, line_writer, thrown, vcf_lines, vcf_text, write_vcf,
+    assert_readable, assert_writable, line_writer, read_refusal, thrown, vcf_lines, vcf_text,
+    write_vcf,
 };
 use crate::runners::{argument, flag, scalar, StreamedVcf};
 
@@ -76,8 +77,12 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         Some(file) if !header_fails() => Some(script_filter(&file)?),
         _ => None,
     };
-    let filtered = filter_to(&text, &thresholds, vcf_or_bcf, script.as_mut())
-        .map_err(|error| thrown(error.java_class(), error.message()))?;
+    let filtered = filter_to(&text, &thresholds, vcf_or_bcf, script.as_mut()).map_err(|error| {
+        read_refusal(
+            std::slice::from_ref(&input),
+            thrown(error.java_class(), error.message()),
+        )
+    })?;
     // Picard 3.5.0 sets or unsets `INDEX_ON_THE_FLY` from `CREATE_INDEX` (b976447cf); 3.4.0 kept
     // the builder's default and indexed whatever it said.
     let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
@@ -216,7 +221,8 @@ fn streamed(
     } else if let Some(error) = write_error {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     } else if let Err(error) = result {
-        thrown(error.java_class(), error.message())
+        let refusal = thrown(error.java_class(), error.message());
+        read_refusal(&[input.to_string()], refusal)
     } else {
         sink.finish()?;
         return Ok(0);

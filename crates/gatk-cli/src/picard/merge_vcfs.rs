@@ -12,8 +12,8 @@ use gatk_tools::main_entry::Thrown;
 use gatk_tools::merge_vcfs::{merge, merge_sorted, HeaderChecks, MergeError};
 
 use super::{
-    absolute, assert_readable, thrown, unroll_paths, vcf_lines, vcf_text, with_contigs,
-    write_vcf_with_dictionary, VcfStream,
+    absolute, assert_readable, read_refusal, thrown, unroll_paths, vcf_lines, vcf_text,
+    with_contigs, write_vcf_with_dictionary, VcfStream,
 };
 use crate::runners::{argument, arguments, dictionary_from_any, flag};
 use crate::vcf_stream::{Body, Records};
@@ -48,8 +48,9 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let merged = match merge(&texts, &arguments(parser, "COMMENT")) {
         Ok(merged) => merged,
         Err(error) => {
-            return Err(header_refusal(&texts, &paths)
-                .unwrap_or_else(|| thrown(error.java_class(), error.message())))
+            return Err(header_refusal(&texts, &paths).unwrap_or_else(|| {
+                read_refusal(&paths, thrown(error.java_class(), error.message()))
+            }))
         }
     };
     // `setReferenceDictionary(sequenceDictionary)`: SEQUENCE_DICTIONARY when given, which is what

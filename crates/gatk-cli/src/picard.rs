@@ -17,7 +17,7 @@ use gatk_barclay::Parser;
 use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
 use gatk_tools::output_file::{variant_format, VariantFormat};
 
-use crate::runners::{flag, scalar};
+use crate::runners::{flag, java_path_uri, scalar};
 
 mod add_comments_to_bam;
 mod build_bam_index;
@@ -404,6 +404,32 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
         return Ok(String::from_utf8_lossy(&inflated).into_owned());
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The header of the VCF at `path`, without its records but for a BCF.
+pub(crate) fn vcf_header(path: &str) -> Result<String, Thrown> {
+    if !crate::bcf::is_bcf(path) {
+        if let Some((header, _)) = vcf_lines(path).and_then(|mut lines| lines.read_header().ok()) {
+            return Ok(header);
+        }
+    }
+    vcf_text(path)
+}
+
+/// `refusal` as `VCFFileReader` words it: where the codec refused one of the `inputs`, the reader
+/// adds which and where.
+pub(crate) fn read_refusal(inputs: &[String], refusal: Thrown) -> Thrown {
+    let read = inputs.iter().find_map(|input| {
+        // A pipe is not read twice.
+        if gatk_tools::output_file::special(std::path::Path::new(input)) {
+            return None;
+        }
+        let text = vcf_text(input).ok()?;
+        let failure = gatk_engine::feature_reader::read_vcf(&text).err()?;
+        (failure.error.class() == refusal.exception)
+            .then(|| crate::runners::unread_vcf(&java_path_uri(input), &text, failure))
+    });
+    read.unwrap_or(refusal)
 }
 
 /// [`vcf_text`] cut after the header and the first `records` record lines, read no further.
