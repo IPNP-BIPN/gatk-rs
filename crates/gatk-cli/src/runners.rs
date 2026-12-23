@@ -18790,7 +18790,15 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
     } else {
         variant_walker_startup(parser, "VariantsToTable")?
     };
-    let file = driving_vcf(&input, &text, intervals.as_deref())?;
+    let file = match read_driving_vcf(&input, &text, intervals.as_deref()) {
+        Ok(file) => file,
+        Err(BadRecord::Line(thrown)) => return Err(thrown),
+        // A record that is skipped keeps its genotypes unread, whatever they hold.
+        Err(BadRecord::Genotypes(..)) => {
+            feature_reader::read_vcf_with(&text, feature_reader::GenotypeParsing::Deferred)
+                .map_err(|failure| refused_vcf(&input, &text, failure))?
+        }
+    };
     let declared = vcf_declarations(&text);
     let mut fields = arguments(parser, "fields");
     let mut genotype_fields = arguments(parser, "genotype-fields");
@@ -18882,6 +18890,9 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
         if !table_arguments.show_filtered && record.is_filtered() {
             return Ok(());
         }
+        if table_arguments.read_genotypes() {
+            (record.genotypes.try_get()).map_err(|error| unread_genotypes(record, error))?;
+        }
         emitted += 1;
         gatk_tools::variants_to_table::extract_fields(
             record,
@@ -18946,12 +18957,7 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
         Ok(())
     };
     if stream {
-        let calls = if table_arguments.read_genotypes() {
-            Calls::Read
-        } else {
-            Calls::Copied
-        };
-        for record in driven(&input, &file, intervals.as_deref(), calls)? {
+        for record in driven(&input, &file, intervals.as_deref(), Calls::Copied)? {
             emit(&*record?)?;
         }
     } else {

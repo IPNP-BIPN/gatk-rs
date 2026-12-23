@@ -791,3 +791,31 @@ fn a_file_uri_is_the_path_it_names() {
     assert!(written.contains(&typed), "{written}");
     assert!(std::path::Path::new(&format!("{output}.idx")).exists());
 }
+
+/// A record that is skipped keeps its genotypes unread, whatever they hold.
+#[test]
+fn a_table_reads_the_genotypes_of_its_rows() {
+    let bad = "chr1\t20\t.\tA\tC\t50\tlow\tDP=5\tGT:DP\t7/1:3\n";
+    let input = vcf("table-of-genotypes", &[GOOD, bad, LATER]);
+    let output = format!("{input}.table");
+    let args = [
+        "VariantsToTable",
+        "-V",
+        &input,
+        "-F",
+        "POS",
+        "-GF",
+        "GT",
+        "-O",
+        &output,
+    ];
+    let (status, stderr) = run(&args);
+    assert_eq!(status, 0, "{stderr}");
+    let written = std::fs::read_to_string(&output).expect("the table");
+    assert_eq!(written, "POS\tA.GT\n10\tA/C\n900\tA/C\n");
+    let (status, stderr) = run(&[&args[..], &["--show-filtered"]].concat());
+    assert_eq!(status, 3, "{stderr}");
+    let expected =
+        "TribbleException$InternalCodecException: The allele with index 7 is not defined";
+    assert!(stderr.contains(expected), "{stderr}");
+}
