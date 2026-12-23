@@ -187,46 +187,6 @@ fn validate_paths(
     Ok((inputs, prefix, output))
 }
 
-/// A `SimpleCountCollection` TSV.
-struct ReadCounts {
-    sample: String,
-    dictionary: Vec<SequenceRecord>,
-    records: Vec<(Span, String)>,
-}
-
-/// `SimpleCountCollection.read`, TSV or HDF5 (by its first bytes), the HDF5 read as the TSV it would
-/// be written as.
-fn read_counts(path: &str) -> Result<ReadCounts, Thrown> {
-    let ((dictionary, spans), (sample, columns, rows)) =
-        if gatk_tools::hdf5_reader::is_hdf5_file(path) {
-            let text = gatk_tools::collect_read_counts::read_text(path)?;
-            (
-                tables::read_interval_spans_text(path, &text)?,
-                tables::read_sample_rows_text(path, &text)?,
-            )
-        } else {
-            (
-                tables::read_interval_spans(path)?,
-                tables::read_sample_rows(path)?,
-            )
-        };
-    let count = columns.iter().position(|c| c == "COUNT").ok_or_else(|| {
-        Thrown::user(
-            "Bad input: Bad header in file.  Not all mandatory columns are present.  Missing: COUNT",
-        )
-    })?;
-    let records = spans
-        .into_iter()
-        .zip(rows)
-        .map(|(span, row)| (span, row[count].clone()))
-        .collect();
-    Ok(ReadCounts {
-        sample,
-        dictionary,
-        records,
-    })
-}
-
 /// A `SimpleIntervalCollection`'s text: the dictionary, the columns, the intervals.
 fn interval_text(dictionary: &[SequenceRecord], intervals: &[Span]) -> String {
     let mut text = SamHeader {
@@ -252,9 +212,10 @@ fn resolve_intervals(
     if specified {
         validate_copy_number_intervals(parser)?;
     }
-    let counts = read_counts(first)?;
+    let counts = tables::read_simple_counts(first)?;
+    let dictionary = counts.metadata.dictionary.clone();
     let header = SamHeader {
-        sequences: counts.dictionary.clone(),
+        sequences: dictionary.clone(),
         ..SamHeader::default()
     };
     let intervals = match interval_arguments(parser, &header)? {
@@ -267,25 +228,22 @@ fn resolve_intervals(
                 end: i.end,
             })
             .collect(),
-        None => counts.records.into_iter().map(|(span, _)| span).collect(),
+        None => counts.spans(),
     };
-    Ok((counts.dictionary, intervals))
-}
-
-fn key(span: &Span) -> (String, i32, i32) {
-    (span.contig.clone(), span.start, span.end)
+    Ok((dictionary, intervals))
 }
 
 /// `streamOfSubsettedAndValidatedReadCounts`: each file's counts at the intervals, in its order.
-fn subset_read_counts(paths: &[String], intervals: &[Span]) -> Result<Vec<ReadCounts>, Thrown> {
-    let wanted: std::collections::HashSet<(String, i32, i32)> = intervals.iter().map(key).collect();
+fn subset_read_counts(
+    paths: &[String],
+    intervals: &[Span],
+) -> Result<Vec<tables::SimpleCounts>, Thrown> {
+    let wanted: std::collections::HashSet<&Span> = intervals.iter().collect();
     paths
         .iter()
         .map(|path| {
-            let mut counts = read_counts(path)?;
-            counts
-                .records
-                .retain(|(span, _)| wanted.contains(&key(span)));
+            let mut counts = tables::read_simple_counts(path)?;
+            counts.records.retain(|(span, _)| wanted.contains(span));
             if counts.records.len() != wanted.len() {
                 return Err(illegal(format!(
                     "Intervals for read-count file {path} do not contain all specified intervals."
@@ -399,16 +357,15 @@ pub(super) fn ploidy(parser: &Parser) -> Outcome {
                 .iter()
                 .position(|c| *c == span.contig)
                 .expect("a contig");
-            let count: i32 = count.parse().map_err(|_| {
-                Thrown::user(format!(
-                    "Bad input: Expected an int value but found {count}"
-                ))
-            })?;
             // `Collectors.summingInt`.
-            sums[at] = sums[at].wrapping_add(count);
+            sums[at] = sums[at].wrapping_add(*count);
         }
         let sums: Vec<String> = sums.iter().map(i32::to_string).collect();
-        coverage.push_str(&format!("{}\t{}\n", counts.sample, sums.join("\t")));
+        coverage.push_str(&format!(
+            "{}\t{}\n",
+            counts.metadata.sample,
+            sums.join("\t")
+        ));
     }
     let coverage_file = TempFile::new(&tmp_dir, "samples-by-coverage-per-contig", ".tsv")?;
     write_file(&coverage_file.0, coverage.as_bytes())?;
@@ -532,40 +489,22 @@ fn annotated_subset(
     dictionary: &[SequenceRecord],
     intervals: &[Span],
 ) -> Result<String, Thrown> {
-    tables::can_read_file(path)?;
-    let spans = tables::read_interval_spans(path)?.1;
-    let text = std::fs::read_to_string(path).map_err(|error| Thrown::user(error.to_string()))?;
-    let mut lines = text.lines().filter(|line| !line.starts_with('@'));
-    let columns: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
-    // `CopyNumberAnnotations.ANNOTATIONS`, in that order, each read as a double.
-    let keys: Vec<(&str, usize)> = ["GC_CONTENT", "MAPPABILITY", "SEGMENTAL_DUPLICATION_CONTENT"]
-        .into_iter()
-        .filter_map(|name| columns.iter().position(|c| *c == name).map(|at| (name, at)))
-        .collect();
-    let wanted: std::collections::HashSet<(String, i32, i32)> = intervals.iter().map(key).collect();
+    let annotated = tables::read_annotated_intervals(path)?;
+    let wanted: std::collections::HashSet<&Span> = intervals.iter().collect();
     let mut out = interval_text(dictionary, &[]).replace("CONTIG\tSTART\tEND\n", "");
-    let names: Vec<&str> = keys.iter().map(|(name, _)| *name).collect();
-    out.push_str(&format!("CONTIG\tSTART\tEND\t{}\n", names.join("\t")).replace("\t\n", "\n"));
+    let names: Vec<&str> = (annotated.annotations.iter().map(|(name, _)| *name)).collect();
+    out.push_str(&format!("CONTIG\tSTART\tEND\t{}\n", names.join("\t")));
     let mut kept = 0;
-    for (span, line) in spans.iter().zip(lines) {
-        if !wanted.contains(&key(span)) {
+    for (index, span) in annotated.spans.iter().enumerate() {
+        if !wanted.contains(span) {
             continue;
         }
         kept += 1;
-        let values: Vec<&str> = line.split('\t').collect();
-        let mut row = format!("{}\t{}\t{}", span.contig, span.start, span.end);
-        for (_, at) in &keys {
-            let value = gatk_tools::variant_recalibrator_model::java_parse_double(values[*at])
-                .ok_or_else(|| {
-                    Thrown::user(format!(
-                        "Bad input: Expected a double value but found {}",
-                        values[*at]
-                    ))
-                })?;
-            row.push('\t');
-            row.push_str(&gatk_engine::java_format::format_decimals(value, 6));
+        out.push_str(&format!("{}\t{}\t{}", span.contig, span.start, span.end));
+        for (_, values) in &annotated.annotations {
+            out.push('\t');
+            out.push_str(&gatk_engine::java_format::format_decimals(values[index], 6));
         }
-        out.push_str(&row);
         out.push('\n');
     }
     if kept != wanted.len() {
@@ -639,8 +578,9 @@ pub(super) fn caller(parser: &Parser) -> Outcome {
     // `writeIntervalSubsetReadCountFiles`.
     let mut count_files = Vec::new();
     for counts in subset_read_counts(&inputs, &intervals)? {
-        let file = TempFile::new(&tmp_dir, &format!("{}.rc", counts.sample), ".tsv")?;
-        let mut text = tables::header(&counts.sample, Some(&counts.dictionary));
+        let metadata = &counts.metadata;
+        let file = TempFile::new(&tmp_dir, &format!("{}.rc", metadata.sample), ".tsv")?;
+        let mut text = tables::header(&metadata.sample, Some(&metadata.dictionary));
         text.push_str("CONTIG\tSTART\tEND\tCOUNT\n");
         for (span, count) in &counts.records {
             text.push_str(&format!(

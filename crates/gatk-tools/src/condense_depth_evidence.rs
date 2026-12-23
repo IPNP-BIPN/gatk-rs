@@ -25,6 +25,8 @@
 //! `DepthEvidenceCodec.decode` adds one to the start it reads, and `encode` subtracts it again, so
 //! a bin written `0 100` is the closed interval 1..=100 and is a hundred bases long.
 
+use gatk_engine::feature_reader::{place_after, unread};
+
 /// One bin, as the tool holds it: one-based and closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepthEvidence {
@@ -177,53 +179,76 @@ pub fn condense(
     Ok(written)
 }
 
-/// `DepthEvidenceCodec.readActualHeader` and then `decode` over every other line: the header's
-/// sample names and the records.
+/// An `.rd.txt` as its reader hands it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Depths {
+    /// The header's columns after the third.
+    pub samples: Vec<String>,
+    pub records: Vec<DepthEvidence>,
+    /// The class and the message of the line that ends the records, if one does.
+    pub refused: Option<(&'static str, String)>,
+}
+
+/// `DepthEvidenceCodec.readActualHeader` and then `decode` over every other line, up to one it
+/// refuses. `source` is the name the reader's refusal gives the file. `None` is a header the codec
+/// refuses.
 ///
 /// The header is the FIRST line whatever it holds, its columns after the third being the samples.
-/// Only a later line beginning `#Chr` is skipped; any other line is a record, and a count is
-/// `Integer.parseUnsignedInt`, so a value up to `2^32 - 1` is read and wraps to a negative int.
-///
-/// `Err` is a file the codec refuses, carrying what is wrong with it. The refusal the reference
-/// prints is Tribble's wrapping of the codec's exception, which names an iterator by its identity
-/// hash for a bad record, so it is described here rather than reproduced.
-pub fn read(text: &str) -> Result<(Vec<String>, Vec<DepthEvidence>), String> {
+/// Only a later line beginning `#Chr` is skipped; any other line is a record.
+pub fn read(text: &str, source: &str) -> Option<Depths> {
     let mut lines = text.lines();
-    let header = lines
-        .next()
-        .ok_or_else(|| "the file has no header line".to_string())?;
-    let columns: Vec<&str> = header.split('\t').collect();
-    if columns.len() < 3 {
-        return Err(format!("the header has {} columns", columns.len()));
-    }
-    let samples = columns[3..].iter().map(|name| name.to_string()).collect();
-    let unsigned = |field: &str| {
-        field
-            .parse::<u32>()
-            .map(|value| value as i32)
-            .map_err(|_| format!("{field:?} is not an unsigned int"))
+    let columns: Vec<&str> = lines.next()?.split('\t').collect();
+    let samples = columns.get(3..)?.iter().map(|name| name.to_string());
+    let mut depths = Depths {
+        samples: samples.collect(),
+        records: Vec::new(),
+        refused: None,
     };
-    let mut records = Vec::new();
-    for line in lines {
-        if line.starts_with("#Chr") {
-            continue;
+    for line in lines.filter(|line| !line.starts_with("#Chr")) {
+        match decode(line) {
+            Ok(record) => depths.records.push(record),
+            Err((class, message)) => {
+                let last = (depths.records.last())
+                    .map(|bin| (bin.contig.as_str(), bin.start.into(), bin.end.into()));
+                let place = place_after(last);
+                depths.refused = Some(unread(Some(source), line, class, &message, &place));
+                // The iterator reads one record ahead, so the one before the refused line is never
+                // handed over either.
+                depths.records.pop();
+                break;
+            }
         }
-        let columns: Vec<&str> = line.split('\t').collect();
-        if columns.len() < 3 {
-            return Err(format!("a record has {} columns", columns.len()));
-        }
-        records.push(DepthEvidence {
-            contig: columns[0].to_string(),
-            // Zero-based on disk, one-based here.
-            start: unsigned(columns[1])?.wrapping_add(1),
-            end: unsigned(columns[2])?,
-            counts: columns[3..]
-                .iter()
-                .map(|count| unsigned(count))
-                .collect::<Result<_, _>>()?,
-        });
     }
-    Ok((samples, records))
+    Some(depths)
+}
+
+/// `DepthEvidenceCodec.decode`. A number is `Integer.parseUnsignedInt`'s, so a value up to
+/// `2^32 - 1` is read and wraps to a negative int.
+fn decode(line: &str) -> Result<DepthEvidence, (&'static str, String)> {
+    let columns: Vec<&str> = line.split('\t').collect();
+    if columns.len() < 3 {
+        return Err((
+            "java.lang.IllegalArgumentException",
+            format!("Expected at least 3 columns but found {}", columns.len()),
+        ));
+    }
+    let unsigned = |field: &str| match field.parse::<u32>() {
+        Ok(value) => Ok(value as i32),
+        Err(_) => Err((
+            "java.lang.NumberFormatException",
+            format!("For input string: \"{field}\""),
+        )),
+    };
+    Ok(DepthEvidence {
+        contig: columns[0].to_string(),
+        // Zero-based on disk, one-based here.
+        start: unsigned(columns[1])?.wrapping_add(1),
+        end: unsigned(columns[2])?,
+        counts: columns[3..]
+            .iter()
+            .map(|count| unsigned(count))
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 /// `DepthEvidenceCodec.encode` plus the header the sink writes first.

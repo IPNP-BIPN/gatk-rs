@@ -149,6 +149,24 @@ impl Thrown {
     }
 }
 
+/// A column the table does not have is `DataLine`'s own refusal, anything else a `BadInput`, whose
+/// constructor puts `Bad input: ` in front of the message.
+impl From<gatk_engine::tsv_table::TableError> for Thrown {
+    fn from(error: gatk_engine::tsv_table::TableError) -> Self {
+        let (exception, message) = (error.java_class(), error.message());
+        match error {
+            gatk_engine::tsv_table::TableError::NoSuchColumn(_) => {
+                Self::non_user(exception, message)
+            }
+            _ => Self {
+                failure: Failure::User,
+                exception,
+                message: Some(format!("Bad input: {message}")),
+            },
+        }
+    }
+}
+
 /// `mainEntry`'s catch blocks, in the order they are written.
 pub fn exit_status(failure: Failure) -> i32 {
     match failure {

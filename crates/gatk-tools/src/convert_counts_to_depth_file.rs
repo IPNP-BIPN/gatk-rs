@@ -97,8 +97,6 @@ pub struct Counts {
 pub struct Refused {
     pub java_class: &'static str,
     pub message: String,
-    /// `MalformedFile` is a `UserException`; the JVM's own exceptions are not.
-    pub user: bool,
 }
 
 /// `decode` on one record line: the interval's three fields, its validation, then the count, the
@@ -115,7 +113,6 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
         fields.get(index).copied().ok_or_else(|| Refused {
             java_class: "java.lang.ArrayIndexOutOfBoundsException",
             message: format!("Index {index} out of bounds for length {}", fields.len()),
-            user: false,
         })
     };
     let number = |index: usize| -> Result<i32, Refused> {
@@ -124,7 +121,6 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
             message: format!(
                 "Unknown file is malformed: Line = {line} is not formatted correctly."
             ),
-            user: true,
         })
     };
     let contig = field(0)?;
@@ -133,7 +129,6 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
         return Err(Refused {
             java_class: "java.lang.IllegalArgumentException",
             message: format!("Invalid interval. Contig:{contig} start:{start} end:{end}"),
-            user: false,
         });
     }
     Ok(SimpleCount {

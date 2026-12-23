@@ -499,39 +499,50 @@ pub struct ArtifactPriors {
 }
 
 /// `ArtifactPriorCollection.readArtifactPriors`: the canonical contexts' rows, each set with its
-/// reverse complement; a row for any other context is read and never used.
-pub fn read_artifact_priors(text: &str, source: &str) -> Result<ArtifactPriors, RunError> {
+/// reverse complement; a row for any other context is decoded like the others and never used.
+pub fn read_artifact_priors(
+    text: &str,
+    source: &str,
+) -> Result<ArtifactPriors, crate::main_entry::Thrown> {
     use crate::learn_read_orientation_model::{canonical_kmers, reverse_complement, State};
-    let table = gatk_engine::tsv_table::Table::parse(text, source)
-        .map_err(|error| RunError::new(error.java_class(), error.message()))?;
+    use crate::main_entry::{Failure, Thrown};
+    let table = gatk_engine::tsv_table::Table::parse(text, source)?;
+    // The reader calls `Double.valueOf` and `Integer.parseInt` itself, not the line's own getters.
+    let malformed = |value: &str| {
+        Thrown::non_user(
+            "java.lang.NumberFormatException",
+            format!("For input string: \"{value}\""),
+        )
+    };
+    let mut rows = Vec::with_capacity(table.rows.len());
+    for row in &table.rows {
+        let context = table.get(row, "context")?;
+        let mut pi = [0.0; crate::learn_read_orientation_model::NUM_STATES];
+        for state in State::all() {
+            let value = table.get(row, &state.name().to_lowercase())?;
+            pi[state.index()] = htsjdk_vcf::genotype_likelihoods::parse_java_double(value)
+                .ok_or_else(|| malformed(value))?;
+        }
+        for column in ["num_examples", "num_alt_examples"] {
+            let value = table.get(row, column)?;
+            value.parse::<i32>().map_err(|_| malformed(value))?;
+        }
+        rows.push((context, pi));
+    }
     let mut by_context = std::collections::HashMap::new();
     for context in canonical_kmers() {
         // `priors.stream().filter(...).findAny()`, which the sequential stream answers first.
-        let row = table
-            .rows
-            .iter()
-            .find(|row| table.get(row, "context").ok() == Some(context.as_str()))
-            .ok_or_else(|| {
-                RunError::new(
-                    "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-                    format!(
-                        "Bad input: ArtifactPrior object isn't present for reference context \
-                         {context}in file {source}"
-                    ),
-                )
+        let pi = (rows.iter())
+            .find(|(name, _)| *name == context)
+            .map(|(_, pi)| *pi)
+            .ok_or_else(|| Thrown {
+                failure: Failure::User,
+                exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                message: Some(format!(
+                    "Bad input: ArtifactPrior object isn't present for reference context \
+                     {context}in file {source}"
+                )),
             })?;
-        let mut pi = [0.0; crate::learn_read_orientation_model::NUM_STATES];
-        for state in State::all() {
-            let value = table
-                .get(row, &state.name().to_lowercase())
-                .map_err(|error| RunError::new(error.java_class(), error.message()))?;
-            pi[state.index()] = value.parse::<f64>().map_err(|_| {
-                RunError::new(
-                    "java.lang.NumberFormatException",
-                    format!("For input string: \"{value}\""),
-                )
-            })?;
-        }
         let mut reverse = [0.0; crate::learn_read_orientation_model::NUM_STATES];
         for state in State::all() {
             reverse[state.index()] = pi[state.reverse_complement().index()];

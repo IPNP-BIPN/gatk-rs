@@ -2131,6 +2131,34 @@ fn feature_input_codec(input: &str) -> Result<gatk_tools::feature_codec::Codec, 
     })
 }
 
+/// `FeatureWalker.initializeDrivingFeatures` up to the reader: the features of the file at `path`,
+/// refused where the tool takes others only.
+fn driving_features(path: &str, accepted: &[&str]) -> Result<&'static str, Thrown> {
+    let meta = std::fs::metadata(path);
+    if !meta.is_ok_and(|meta| !meta.is_file() || std::fs::File::open(path).is_ok()) {
+        // `CouldNotReadInputFile(String)`, whose message is what it is given.
+        return Err(Thrown {
+            failure: Failure::User,
+            exception:
+                "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
+            message: Some(java_path_uri(path)),
+        });
+    }
+    let features = match feature_queries::other_features(path) {
+        Some(features) => features,
+        None => match feature_input_codec(path)? {
+            gatk_tools::feature_codec::Codec::Vcf => "VariantContext",
+            gatk_tools::feature_codec::Codec::Bed => "BEDFeature",
+        },
+    };
+    if !accepted.contains(&features) {
+        return Err(Thrown::user(format!(
+            "File {path} contains features of the wrong type."
+        )));
+    }
+    Ok(features)
+}
+
 /// [`feature_input_codec`] where the features are to be `VariantContext`s: the refusal of a file
 /// that another codec claims.
 pub(crate) fn variant_type_refusal(input: &str) -> Result<(), Thrown> {
@@ -2576,20 +2604,6 @@ impl gatk_engine::variant_source::Located for Locus {
     fn stop(&self) -> i32 {
         self.stop
     }
-}
-
-/// `SimpleCountCollection.read` of a TSV with no line past its `@` header: `TableReader` finds no
-/// column line and refuses at the count of lines it skipped. An empty `.hdf5` is not HDF5 by its
-/// first bytes, so it is read, and refused, as this TSV. Measured on the replay of
-/// `FilterIntervalsIntegrationTest` and `CreateReadCountPanelOfNormalsIntegrationTest`.
-pub(crate) fn counts_column_line(path: &str, text: &str) -> Result<(), Thrown> {
-    if text.lines().all(|line| line.starts_with('@')) {
-        return Err(bad_input(format!(
-            "format error in '{path}' at line {}: premature end of table: header line not found",
-            text.lines().count()
-        )));
-    }
-    Ok(())
 }
 
 /// `UserException$BadInput`, whose constructor puts `Bad input: ` in front of the message.
@@ -5069,46 +5083,17 @@ fn annotate_vcf_with_expected_allele_fraction_run(parser: &Parser, stream: bool)
         ));
     }
 
-    // `MixingFraction.readMixingFractions`, which is a `TableReader`: comment lines first, then a
-    // column line, and a column the reader asks for by NAME. A table that is not this tool's is
-    // refused by the reader rather than misread, and the refusal is an `IllegalArgumentException`
-    // naming the column -- status three, not a user error. Measured on the row that hands this
-    // tool `GetPileupSummaries`' table, where the port read two of its columns as a sample and a
-    // fraction and refused for a reason of its own.
-    let table_text = std::fs::read_to_string(&fractions_path)
-        .map_err(|error| Thrown::user(format!("{fractions_path}: {error}")))?;
-    let mut rows = table_text
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty());
-    let Some(column_line) = rows.next() else {
-        return Err(bad_input(format!(
-            "format error in '{fractions_path}' at line {}: premature end of table: header line \
-             not found",
-            table_text.lines().count()
-        )));
-    };
-    let columns: Vec<&str> = column_line.split('\t').collect();
-    let column = |name: &str| -> Result<usize, Thrown> {
-        columns
-            .iter()
-            .position(|found| *found == name)
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    "java.lang.IllegalArgumentException",
-                    format!("there is no such column: {name}"),
-                )
-            })
-    };
-    let sample_column = column("SAMPLE")?;
-    let fraction_column = column("MIXING_FRACTION")?;
+    // `MixingFraction.readMixingFractions`, which is a `TableReader`: a table that is not this
+    // tool's is refused by its first row, whose column is not there -- status three, not a user
+    // error. Measured on the row that hands this tool `GetPileupSummaries`' table.
+    let table_text = gatk_tools::model_segments_tool::read_text(&fractions_path)?;
+    let mixing = gatk_engine::tsv_table::Table::parse(&table_text, &fractions_path)?;
     let mut table: Vec<(String, f64)> = Vec::new();
-    for line in rows {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let (Some(sample), Some(value)) = (fields.get(sample_column), fields.get(fraction_column))
-        else {
-            continue;
-        };
-        table.push((sample.to_string(), value.trim().parse().unwrap_or(f64::NAN)));
+    for (row, &line) in mixing.rows.iter().zip(&mixing.row_lines) {
+        table.push((
+            mixing.get(row, "SAMPLE")?.to_string(),
+            mixing.get_double(row, "MIXING_FRACTION", &fractions_path, line)?,
+        ));
     }
 
     let file = parsed_vcf(&input, &text)?;
@@ -5621,59 +5606,22 @@ pub fn call_copy_ratio_segments(parser: &Parser) -> Outcome {
     let outlier = bound("outlier-neutral-segment-copy-ratio-z-score-threshold", 2.0);
     let calling_threshold = bound("calling-copy-ratio-z-score-threshold", 2.0);
 
-    let text = std::fs::read_to_string(&input)
-        .map_err(|error| Thrown::user(format!("{input}: {error}")))?;
-    // The file is a SAM header, a column line and the rows. Only the header's sample name and
-    // dictionary travel into the output, rebuilt as `metadata.toHeader()`.
-    let mut header = String::new();
-    let mut rows = Vec::new();
-    let mut columns_seen = false;
-    let mut sample = String::new();
-    for line in text.lines() {
-        if line.starts_with('@') {
-            header.push_str(line);
-            header.push('\n');
-            if let Some(rest) = line.strip_prefix("@RG\t") {
-                for field in rest.split('\t') {
-                    if let Some(name) = field.strip_prefix("SM:") {
-                        sample = name.to_string();
-                    }
-                }
-            }
-            continue;
-        }
-        if !columns_seen {
-            columns_seen = true;
-            continue;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        rows.push(calling::CopyRatioSegment {
-            contig: fields[0].to_string(),
-            start: fields[1].parse().unwrap_or_default(),
-            end: fields[2].parse().unwrap_or_default(),
-            num_points: fields[3].parse().unwrap_or_default(),
-            mean_log2_copy_ratio: fields[4].trim().parse().unwrap_or(f64::NAN),
-        });
-    }
+    // Only the header's sample name and dictionary travel into the output, rebuilt as
+    // `metadata.toHeader()`.
+    let (metadata, rows) = gatk_tools::model_segments_tool::read_copy_ratio_segments(&input)?;
 
     let calls = calling::make_calls(&rows, lower, upper, outlier, calling_threshold)
         .map_err(|error| Thrown::non_user(error.java_class(), error.message().to_string()))?;
 
-    let dictionary = htsjdk_bam::reader::parse_header_text(&header).sequences;
-    let header = gatk_tools::model_segments_tool::header(&sample, Some(&dictionary));
+    let header =
+        gatk_tools::model_segments_tool::header(&metadata.sample, Some(&metadata.dictionary));
     write_file(
         &output,
         calling::write_called(&header, &rows, &calls).as_bytes(),
     )?;
     write_file(
         &legacy_segments_path(&output),
-        calling::write_legacy(&sample, &rows, &calls).as_bytes(),
+        calling::write_legacy(&metadata.sample, &rows, &calls).as_bytes(),
     )?;
     Ok(None)
 }
@@ -6506,16 +6454,6 @@ fn write_allelic_counts(
     Ok(None)
 }
 
-/// One copy-number table as its reader sees it: the metadata, the column names, and the rows.
-///
-/// The header is kept rather than skipped because it IS the collection's sequence dictionary, and
-/// the columns are kept by name because the reader asks for them by name.
-struct Table {
-    header: SamHeader,
-    columns: Vec<String>,
-    body: Vec<Vec<String>>,
-}
-
 /// `FilterIntervals.doWork`: three filters over one shared mask, and the order is the arithmetic.
 ///
 /// The second CHAIN here: the annotated intervals are what `AnnotateIntervals` writes and the
@@ -6525,6 +6463,7 @@ struct Table {
 /// exactly one ends with none and is then refused for having nothing left.
 pub fn filter_intervals(parser: &Parser) -> Outcome {
     use gatk_tools::filter_intervals as filtering;
+    use gatk_tools::model_segments_tool as tables;
 
     let _ = resolve_read_filters(parser, "FilterIntervals")?;
     let output = argument(parser, "output").ok_or_else(|| {
@@ -6537,69 +6476,6 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
     validate_copy_number_intervals(parser)?;
     let annotated = argument(parser, "annotated-intervals");
     let counts_paths = arguments(parser, "input");
-
-    // A table of this shape is a SAM header, a column line and the rows; the columns are named and
-    // the reader asks for them by name, which is what `CollectAllelicCounts`' reader does too.
-    //
-    // `AbstractRecordCollection`'s constructor calls `IOUtils.canReadFile` before it opens
-    // anything, so a path that is not a file is refused by the CHECK rather than by the read, and
-    // the message names the file's absolute path. Measured on a row of this tool's array that
-    // passed `--annotated-intervals=` with no value, where the reference printed the working
-    // directory: "Couldn't read file /work. Error was: The input file does not exist."
-    //
-    // A counts table is read as `SimpleCountCollection.read` reads it, which takes HDF5 as well;
-    // the annotated intervals are TSV only.
-    let read_table = |path: &str, counts: bool| -> Result<Table, Thrown> {
-        can_read_file(path)?;
-        let text = if counts {
-            gatk_tools::collect_read_counts::read_text(path)?
-        } else {
-            std::fs::read_to_string(path)
-                .map_err(|error| Thrown::user(format!("{path}: {error}")))?
-        };
-        // A table with no line past its `@` header has no column line. The annotated intervals
-        // are refused by `CopyNumberFormatsUtils.readColumnsFromHeader`, by absolute path; the
-        // counts as `counts_column_line` says. Measured on the replay of
-        // `FilterIntervalsIntegrationTest`, whose inputs are empty there, where the port went on
-        // and refused an empty intersection.
-        if counts {
-            counts_column_line(path, &text)?;
-        } else if text.lines().all(|line| line.starts_with('@')) {
-            return Err(bad_input(format!(
-                "The input file {} does not have a header (starting with comment character @).",
-                java_absolute_path(path)
-            )));
-        }
-        // The `@SQ` block at the head of the table is the collection's METADATA, which is the
-        // dictionary `-L` resolves against and the dictionary the output interval list carries.
-        // It is the file's own and not the reference's: this tool takes no `--reference`, and a
-        // run that resolved `-L` against an empty dictionary refused every interval as an unknown
-        // contig.
-        let header = htsjdk_bam::reader::parse_header_text(
-            &text
-                .lines()
-                .take_while(|line| line.starts_with('@'))
-                .map(|line| format!("{line}\n"))
-                .collect::<String>(),
-        );
-        let mut rows = text
-            .lines()
-            .filter(|line| !line.starts_with('@') && !line.trim().is_empty());
-        let columns: Vec<String> = rows
-            .next()
-            .unwrap_or_default()
-            .split('\t')
-            .map(str::to_string)
-            .collect();
-        let body = rows
-            .map(|line| line.split('\t').map(str::to_string).collect())
-            .collect();
-        Ok(Table {
-            header,
-            columns,
-            body,
-        })
-    };
 
     // `validateArguments` runs before a single input is opened, and its order is observable: the
     // missing-inputs refusal is a `UserException` at two, and the duplicate check under it is a
@@ -6619,69 +6495,20 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
         ));
     }
 
-    let mut intervals: Vec<filtering::Interval> = Vec::new();
-    let mut annotations: Vec<(String, Vec<f64>)> = Vec::new();
-    // `metadata`, which is the FIRST input's dictionary: the annotated intervals when they were
-    // given, and the first counts file otherwise.
-    let mut metadata: Option<SamHeader> = None;
-    if let Some(path) = &annotated {
-        let Table {
-            header,
-            columns,
-            body: rows,
-        } = read_table(path, false)?;
-        metadata = Some(header);
-        for row in &rows {
-            intervals.push(filtering::Interval {
-                contig: row[0].clone(),
-                start: row[1].parse().unwrap_or_default(),
-                end: row[2].parse().unwrap_or_default(),
-            });
-        }
-        for (index, name) in columns.iter().enumerate().skip(3) {
-            annotations.push((
-                name.clone(),
-                rows.iter()
-                    .map(|row| {
-                        row.get(index)
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(f64::NAN)
-                    })
-                    .collect(),
-            ));
-        }
-    }
-
-    // Each counts file keeps its OWN intervals, because the matrix is built by looking each
-    // interval up per file rather than by position: a file whose rows are a different set is
-    // refused, and a file whose rows are a superset is subset down.
-    let mut counts_tables: Vec<(String, Vec<filtering::Interval>, Vec<f64>)> = Vec::new();
-    for path in &counts_paths {
-        let Table {
-            header, body: rows, ..
-        } = read_table(path, true)?;
-        if metadata.is_none() {
-            metadata = Some(header);
-        }
-        let file_intervals: Vec<filtering::Interval> = rows
-            .iter()
-            .map(|row| filtering::Interval {
-                contig: row[0].clone(),
-                start: row[1].parse().unwrap_or_default(),
-                end: row[2].parse().unwrap_or_default(),
-            })
-            .collect();
-        if intervals.is_empty() && annotated.is_none() {
-            intervals = file_intervals.clone();
-        }
-        counts_tables.push((
-            path.clone(),
-            file_intervals,
-            rows.iter()
-                .map(|row| row.get(3).and_then(|v| v.parse().ok()).unwrap_or(f64::NAN))
-                .collect(),
-        ));
-    }
+    // `resolveAndValidateIntervals`: the annotated intervals, then the first counts file, whose
+    // dictionary is the metadata only where there are no annotated intervals.
+    let annotated = annotated
+        .map(|path| tables::read_annotated_intervals(&path))
+        .transpose()?;
+    let mut first = counts_paths
+        .first()
+        .map(|path| tables::read_simple_counts(path))
+        .transpose()?;
+    let (dictionary, mut intervals, mut annotations) = match (annotated, &first) {
+        (Some(annotated), _) => (annotated.dictionary, annotated.spans, annotated.annotations),
+        (None, Some(first)) => (first.metadata.dictionary.clone(), first.spans(), Vec::new()),
+        (None, None) => Default::default(),
+    };
 
     // The three refusals are not the same KIND: the empty intersection is an
     // `IllegalArgumentException` from `Utils.validateArg`, which leaves exit three, and the other
@@ -6699,11 +6526,10 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
             }
         }
     };
-    if intervals.is_empty() {
-        return Err(refuse(filtering::FilterError::EmptyIntersection));
-    }
-
-    let dictionary = metadata.unwrap_or_default();
+    let dictionary = SamHeader {
+        sequences: dictionary,
+        ..SamHeader::default()
+    };
     // The dictionary goes into the output list whole: `IntervalList` is built from the metadata's
     // own `SAMSequenceDictionary`, so an `M5` the annotated intervals carried is written out with
     // it. Measured on this tool's array, where the only differing byte was that field.
@@ -6725,6 +6551,7 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
     //
     // With both kinds of input the intersection is taken TWICE, the annotated intervals first and
     // the first counts file second, so a bin either side is missing is gone before any filter runs.
+    // With counts alone the second one drops nothing.
     let requested = interval_arguments(parser, &dictionary)?.map(|parameters| parameters.intervals);
     // Sets rather than scans: a chr20 run of 64,444 bins spent its time comparing contig names.
     let requested: Option<std::collections::HashSet<(&str, i32, i32)>> =
@@ -6734,19 +6561,18 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
                 .map(|window| (window.contig.as_str(), window.start, window.end))
                 .collect()
         });
-    let first_counted: Option<std::collections::HashSet<&filtering::Interval>> = counts_tables
-        .first()
-        .map(|(_, file, _)| file.iter().collect());
+    let first_counted: Option<std::collections::HashSet<&filtering::Interval>> = first
+        .as_ref()
+        .map(|counts| counts.records.iter().map(|(span, _)| span).collect());
     let kept: Vec<usize> = (0..intervals.len())
         .filter(|&index| {
             let interval = &intervals[index];
             let asked = requested.as_ref().is_none_or(|windows| {
                 windows.contains(&(interval.contig.as_str(), interval.start, interval.end))
             });
-            let counted = annotated.is_none()
-                || first_counted
-                    .as_ref()
-                    .is_none_or(|file| file.contains(interval));
+            let counted = first_counted
+                .as_ref()
+                .is_none_or(|file| file.contains(interval));
             asked && counted
         })
         .collect();
@@ -6758,41 +6584,16 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
         *values = kept.iter().map(|&index| values[index]).collect();
     }
 
-    // `constructReadCountMatrix`: one row per file, each pulled out by INTERVAL and not by row
-    // number, and a file that does not carry every intersected interval is refused at three.
-    let mut counts: Vec<Vec<f64>> = Vec::new();
-    for (path, file_intervals, values) in &counts_tables {
-        // The first row carrying each interval, as `position` finds it.
-        let mut row_of: std::collections::HashMap<&filtering::Interval, usize> =
-            std::collections::HashMap::with_capacity(file_intervals.len());
-        for (index, interval) in file_intervals.iter().enumerate() {
-            row_of.entry(interval).or_insert(index);
-        }
-        let row: Vec<f64> = intervals
-            .iter()
-            .filter_map(|interval| row_of.get(interval).map(|index| values[*index]))
-            .collect();
-        if row.len() != intervals.len() {
-            return Err(Thrown::non_user(
-                "java.lang.IllegalArgumentException",
-                format!(
-                    "Intervals for read-count file {path} do not contain all specified intervals."
-                ),
-            ));
-        }
-        counts.push(row);
-    }
-
     let mut mask = vec![false; intervals.len()];
     let bound = |name: &str, default: f64| -> f64 {
         scalar(parser, name)
             .and_then(|text| text.parse().ok())
             .unwrap_or(default)
     };
-    // The annotations run first and in the header's own order, because the mask is SHARED: an
-    // interval a GC filter failed is not in the population the count percentiles are taken over.
+    // The annotations run first, because the mask is SHARED: an interval a GC filter failed is not
+    // in the population the count percentiles are taken over.
     for (name, values) in &annotations {
-        let (minimum, maximum) = match name.as_str() {
+        let (minimum, maximum) = match *name {
             "GC_CONTENT" => (
                 bound("minimum-gc-content", 0.1),
                 bound("maximum-gc-content", 0.9),
@@ -6801,14 +6602,36 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
                 bound("minimum-mappability", 0.9),
                 bound("maximum-mappability", 1.0),
             ),
-            "SEGMENTAL_DUPLICATION_CONTENT" => (
+            _ => (
                 bound("minimum-segmental-duplication-content", 0.0),
                 bound("maximum-segmental-duplication-content", 0.5),
             ),
-            _ => continue,
         };
         filtering::update_mask_by_annotation(&mut mask, values, minimum, maximum)
             .map_err(refuse)?;
+    }
+    // `constructReadCountMatrix`: one row per file, the counts of the intervals that are left in
+    // the file's own order, and a file that does not carry every one of them is refused at three.
+    let wanted: std::collections::HashSet<&filtering::Interval> = intervals.iter().collect();
+    let mut counts: Vec<Vec<f64>> = Vec::new();
+    for path in &counts_paths {
+        let file = match first.take() {
+            Some(first) => first,
+            None => tables::read_simple_counts(path)?,
+        };
+        let row: Vec<f64> = (file.records.iter())
+            .filter(|(span, _)| wanted.contains(span))
+            .map(|(_, count)| f64::from(*count))
+            .collect();
+        if row.len() != wanted.len() {
+            return Err(Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                format!(
+                    "Intervals for read-count file {path} do not contain all specified intervals."
+                ),
+            ));
+        }
+        counts.push(row);
     }
     if !counts.is_empty() {
         filtering::update_mask_by_low_counts(
@@ -9565,41 +9388,10 @@ pub fn denoise_read_counts(parser: &Parser) -> Outcome {
     if let Some(path) = &annotated {
         can_read_file(path)?;
     }
-    let text = gatk_tools::collect_read_counts::read_text(&input)?;
-    // The `@SQ` block is the metadata, the `@RG`'s `SM` the sample, and the rows the counts.
-    let header = htsjdk_bam::reader::parse_header_text(
-        &text
-            .lines()
-            .take_while(|line| line.starts_with('@'))
-            .map(|line| format!("{line}\n"))
-            .collect::<String>(),
-    );
+    let table = gatk_tools::model_segments_tool::read_simple_counts(&input)?;
     // The whole `@SQ` record, M5 and UR included: `metadata.toHeader()` keeps every attribute.
-    let sequences = &header.sequences;
-    let sample = header
-        .read_groups
-        .iter()
-        .find_map(|group| group.attributes.get("SM").map(str::to_string))
-        .unwrap_or_default();
-
-    let mut intervals: Vec<denoise::Interval> = Vec::new();
-    let mut counts: Vec<f64> = Vec::new();
-    for line in text
-        .lines()
-        .filter(|line| !line.starts_with('@') && !line.trim().is_empty())
-        .skip(1)
-    {
-        let columns: Vec<&str> = line.split('\t').collect();
-        if columns.len() < 4 {
-            continue;
-        }
-        intervals.push(denoise::Interval {
-            contig: columns[0].to_string(),
-            start: columns[1].parse().unwrap_or_default(),
-            end: columns[2].parse().unwrap_or_default(),
-        });
-        counts.push(columns[3].parse().unwrap_or(f64::NAN));
-    }
+    let (sequences, sample) = (&table.metadata.dictionary, &table.metadata.sample);
+    let (intervals, counts) = (table.spans(), table.counts());
     let rows = |intervals: &[denoise::Interval]| -> Vec<(String, i32, i32)> {
         intervals
             .iter()
@@ -9640,11 +9432,11 @@ pub fn denoise_read_counts(parser: &Parser) -> Outcome {
         let kept = rows(&panel.panel_intervals);
         write_file(
             &standardized,
-            denoise::write(sequences, &sample, &kept, &standardized_values).as_bytes(),
+            denoise::write(sequences, sample, &kept, &standardized_values).as_bytes(),
         )?;
         write_file(
             &denoised,
-            denoise::write(sequences, &sample, &kept, &denoised_values).as_bytes(),
+            denoise::write(sequences, sample, &kept, &denoised_values).as_bytes(),
         )?;
         return Ok(None);
     }
@@ -9660,7 +9452,7 @@ pub fn denoise_read_counts(parser: &Parser) -> Outcome {
     // status three, as the panel branch above reports the same refusal.
     let values = denoise::standardize_with_gc(&counts, gc_content.as_deref())
         .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
-    let table = denoise::write(sequences, &sample, &rows(&intervals), &values);
+    let table = denoise::write(sequences, sample, &rows(&intervals), &values);
     // The same bytes twice: with no panel the denoised result IS the standardised one.
     write_file(&standardized, table.as_bytes())?;
     write_file(&denoised, table.as_bytes())?;
@@ -9925,6 +9717,7 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
 /// [`gatk_tools::print_read_counts`], where a golden measures it.
 pub fn print_read_counts(parser: &Parser) -> Outcome {
     use gatk_tools::print_read_counts as counts;
+    use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
 
     let _ = resolve_read_filters(parser, "PrintReadCounts")?;
     let input = argument(parser, "input-counts").ok_or_else(|| {
@@ -9939,14 +9732,8 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
     // rather than read as the table it holds. Measured on four rows of this tool's array.
     // Both codecs take the gzipped name too (`FORMAT_SUFFIX + ".gz"`), and the depth evidence has a
     // binary form.
-    let plain = input.strip_suffix(".gz").unwrap_or(&input);
-    let binary = input.ends_with(".rd.bci");
-    if !(binary || plain.ends_with(".counts.tsv") || plain.ends_with(".rd.txt")) {
-        return Err(Thrown::user(format!(
-            "Cannot read file://{} because no suitable codecs found",
-            java_absolute_path(&input)
-        )));
-    }
+    let features = driving_features(&input, &["DepthEvidence", "SimpleCount"])?;
+    let encoding = codecs::find(&input).map(|codec| codec.encoding);
     let unreadable = || {
         Thrown::user(
             index_feature_file::Refusal::CouldNotReadInputFile {
@@ -9956,62 +9743,43 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
         )
     };
     let bytes = std::fs::read(&input).map_err(|_| unreadable())?;
-    let bci = binary
-        .then(|| gatk_tools::sv_bci::read_depth(&bytes).map_err(|error| bci_error(&input, error)))
-        .transpose()?;
-    let text = if input.ends_with(".gz") {
-        gunzip(&bytes).map_err(|_| unreadable())?
-    } else if binary {
-        String::new()
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
+    let text = || match encoding {
+        Some(Encoding::Text {
+            block_compressed: true,
+        }) => gunzip(&bytes).map_err(|_| unreadable()),
+        _ => Ok(String::from_utf8_lossy(&bytes).into_owned()),
     };
 
-    // The two headers this tool accepts, told apart the way the codecs tell them apart: a SAM
-    // header begins with `@`, a depth header with its column names.
+    // The two headers this tool accepts, and the refusal of the line that ends the records.
     let mut own_dictionary = None;
-    let parsed = if let Some(bci) = bci {
+    let (mut parsed, mut refused) = if encoding == Some(Encoding::Bci) {
+        let bci =
+            gatk_tools::sv_bci::read_depth(&bytes).map_err(|error| bci_error(&input, error))?;
         own_dictionary = Some(bci.dictionary);
-        counts::Input::Depth(counts::DepthFile {
-            samples: bci.samples,
-            records: bci.records,
-        })
-    } else if text.starts_with('@') {
-        let header = htsjdk_bam::reader::parse_header_text(
-            &text
-                .lines()
-                .take_while(|line| line.starts_with('@'))
-                .map(|line| format!("{line}\n"))
-                .collect::<String>(),
-        );
-        let records = text
-            .lines()
-            .filter(|line| !line.starts_with('@') && !line.trim().is_empty())
-            .skip(1)
-            .filter_map(|line| {
-                let columns: Vec<&str> = line.split('\t').collect();
-                (columns.len() >= 4).then(|| counts::SimpleCount {
-                    contig: columns[0].to_string(),
-                    start: columns[1].parse().unwrap_or_default(),
-                    end: columns[2].parse().unwrap_or_default(),
-                    count: columns[3].parse().unwrap_or_default(),
-                })
-            })
-            .collect();
-        counts::Input::Counts(counts::CountsFile { header, records })
+        let (samples, records) = (bci.samples, bci.records);
+        let depths = counts::DepthFile { samples, records };
+        (counts::Input::Depth(depths), None)
+    } else if features == "SimpleCount" {
+        let file = simple_counts(&input, &text()?)?;
+        let refused = (file.refused).map(|refused| by_class(refused.java_class, refused.message));
+        let (header, records) = (file.header, file.records);
+        let counts = counts::CountsFile { header, records };
+        (counts::Input::Counts(counts), refused)
     } else {
-        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-        let header = lines.next().unwrap_or_default();
-        counts::Input::Depth(counts::DepthFile {
-            samples: counts::depth_header_samples(header),
-            records: lines.filter_map(counts::decode_depth).collect(),
-        })
+        let file = depth_evidence(&input, &text()?)?;
+        let refused = (file.refused).map(|(class, message)| by_class(class, message));
+        let (samples, records) = (file.samples, file.records);
+        let depths = counts::DepthFile { samples, records };
+        (counts::Input::Depth(depths), refused)
     };
 
     let master = master_dictionary(parser)?.map(|header| header.sequences);
     let features = evidence_dictionaries(std::slice::from_ref(&input), own_dictionary.iter());
     let traversal = feature_tool_startup(parser, &features, None)?;
     require_feature_index(&input, traversal.as_deref())?;
+    if let counts::Input::Depth(file) = &mut parsed {
+        refused = walked_depths(&mut file.records, traversal.as_deref()).or(refused);
+    }
     // The features' header's own dictionary first, which only the binary form has.
     let dictionary = own_dictionary
         .and(features.into_iter().next())
@@ -10033,6 +9801,7 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
         &prefix,
         argument(parser, "output-file-list").as_deref(),
         &intervals,
+        refused.is_some(),
     );
     // A refused run still WROTE: the files the tool had opened before it threw are on disk, half a
     // header and all, which is what the golden measures and why they are written before the
@@ -10042,29 +9811,70 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
         std::fs::write(&path, contents.as_bytes())
             .map_err(|_| Thrown::user(format!("Can't open {path} for output.")))?;
     }
-    if let Some(error) = &run.error {
-        // The class is borrowed from the error rather than a constant, so it is matched to one of
-        // the three the module can name: a `Thrown` holds a `&'static str`.
-        let class = match error.java_class() {
-            "org.broadinstitute.hellbender.exceptions.UserException" => {
-                "org.broadinstitute.hellbender.exceptions.UserException"
-            }
-            "java.lang.ArrayIndexOutOfBoundsException" => {
-                "java.lang.ArrayIndexOutOfBoundsException"
-            }
-            _ => "java.lang.IllegalArgumentException",
-        };
-        return Err(Thrown {
-            failure: if class == "org.broadinstitute.hellbender.exceptions.UserException" {
-                Failure::User
-            } else {
-                Failure::Other
-            },
-            exception: class,
-            message: Some(error.message()),
-        });
+    match run.error {
+        Some(error) => Err(by_class(error.java_class(), error.message())),
+        None => refused.map_or(Ok(None), Err),
     }
-    Ok(None)
+}
+
+/// A `.counts.tsv` as `SimpleCountCodec` reads it, whose refusal of the header is wrapped twice on
+/// its way out.
+fn simple_counts(
+    input: &str,
+    text: &str,
+) -> Result<gatk_tools::convert_counts_to_depth_file::Counts, Thrown> {
+    gatk_tools::convert_counts_to_depth_file::read_counts(text)
+        .map_err(|_| unread_feature_header(input))
+}
+
+/// An `.rd.txt` as `DepthEvidenceCodec` reads it.
+fn depth_evidence(
+    input: &str,
+    text: &str,
+) -> Result<gatk_tools::condense_depth_evidence::Depths, Thrown> {
+    gatk_tools::condense_depth_evidence::read(text, input)
+        .ok_or_else(|| unread_feature_header(input))
+}
+
+/// [`depth_evidence`] for a tool that reads its files whole before its walk: the samples and the
+/// records, or the refusal of the first line there is one for.
+fn all_depth_evidence(
+    input: &str,
+    text: &str,
+) -> Result<
+    (
+        Vec<String>,
+        Vec<gatk_tools::condense_depth_evidence::DepthEvidence>,
+    ),
+    Thrown,
+> {
+    let file = depth_evidence(input, text)?;
+    match file.refused {
+        Some((class, message)) => Err(by_class(class, message)),
+        None => Ok((file.samples, file.records)),
+    }
+}
+
+fn unread_feature_header(input: &str) -> Thrown {
+    Thrown::non_user(
+        "org.broadinstitute.hellbender.exceptions.GATKException",
+        format!("Error initializing feature reader for path {input}"),
+    )
+}
+
+/// What a `FeatureWalker` keeps of a file's depth evidence, and the refusal of the first bin that
+/// is no interval, which ends it there.
+fn walked_depths(
+    records: &mut Vec<gatk_tools::condense_depth_evidence::DepthEvidence>,
+    traversal: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Option<Thrown> {
+    records.retain(|bin| in_traversal(traversal, &bin.contig, bin.start, bin.end));
+    let (at, refused) = records.iter().enumerate().find_map(|(at, bin)| {
+        let refused = check_interval(&bin.contig, bin.start.into(), bin.end.into()).err()?;
+        Some((at, refused))
+    })?;
+    records.truncate(at);
+    Some(refused)
 }
 
 /// One read as the four SV evidence writers read it.
@@ -11911,6 +11721,7 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_engine::somatic_clustering_model::AlternateAllele;
     use gatk_engine::threshold_calculator::Strategy;
     use gatk_tools::filter_mutect_calls as fmc;
+    use gatk_tools::mutect_gathers as gathers;
     use htsjdk_vcf::header::HeaderLine;
     use htsjdk_vcf::variant::Value;
 
@@ -12063,10 +11874,18 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
             write_variant_output(parser, &output, &out)
         };
 
-    // `new Mutect2FilteringEngine(...)`, after the header is written: the contamination tables,
-    // the orientation priors, then (outside the two modes that drop GermlineFilter) the segments.
-    let models = fmc_models(parser, engine.list.mitochondria || engine.list.microbial);
-    let (contamination_by_sample, priors_by_sample, segments_by_sample) = match models {
+    // `new Mutect2FilteringEngine(...)`, after the header is written: the stats table if it is
+    // there, the contamination tables, the orientation priors, then (outside the two modes that
+    // drop GermlineFilter) the segments. A stats table that is not there is refused after them.
+    let stats_path = argument(parser, "stats").unwrap_or_else(|| format!("{input}.stats"));
+    let stats = if std::path::Path::new(&stats_path).exists() {
+        table_text(&stats_path).and_then(|text| Ok(Some(gathers::read_stats(&text, &stats_path)?)))
+    } else {
+        Ok(None)
+    };
+    let germline_dropped = engine.list.mitochondria || engine.list.microbial;
+    let models = stats.and_then(|stats| Ok((stats, fmc_models(parser, germline_dropped)?)));
+    let (stats, (contamination_by_sample, priors_by_sample, segments_by_sample)) = match models {
         Ok(models) => models,
         Err(thrown) => {
             write_records(Vec::new())?;
@@ -12086,10 +11905,7 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
         _ => None,
     };
 
-    // `new File(statsTable == null ? drivingVariantFile + ".stats" : statsTable)`, looked for
-    // after the header is written.
-    let stats_path = argument(parser, "stats").unwrap_or_else(|| format!("{input}.stats"));
-    let Ok(stats) = std::fs::read_to_string(&stats_path) else {
+    let Some(stats) = stats else {
         write_records(Vec::new())?;
         let missing = fmc::MissingStatsTable { path: stats_path };
         return Err(Thrown {
@@ -12098,14 +11914,10 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
             message: Some(missing.message()),
         });
     };
-    // `MutectStats.readFromFile`, of which the clustering model reads `callable` alone.
-    let callable_sites = stats.lines().skip(1).find_map(|line| {
-        let mut fields = line.split('\t');
-        match (fields.next(), fields.next()) {
-            (Some("callable"), Some(value)) => value.trim().parse::<f64>().ok(),
-            _ => None,
-        }
-    });
+    // The clustering model reads `callable` alone.
+    let callable_sites = (stats.iter())
+        .find(|stat| stat.statistic == gathers::CALLABLE_SITES_NAME)
+        .map(|stat| stat.value);
 
     let normal_samples: Vec<String> = file
         .header
@@ -12458,18 +12270,15 @@ type FmcModels = (
 fn fmc_models(parser: &Parser, germline_dropped: bool) -> Result<FmcModels, Thrown> {
     use gatk_engine::contamination_tables as tables;
     use gatk_engine::tsv_table::java_double_to_string;
-    let read = |path: &str| -> Result<String, Thrown> {
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))
-    };
-    let table_error = |error: tables::ContaminationTableError| Thrown {
-        failure: Failure::User,
-        exception: error.java_class(),
-        message: Some(error.message()),
+    let table_error = |error: tables::ContaminationTableError| match error {
+        tables::ContaminationTableError::Table(error) => error.into(),
+        error => Thrown::non_user(error.java_class(), error.message()),
     };
     // `.map(file -> readFromFile(file).get(0)).collect(Collectors.toMap(...))`.
     let mut contamination = std::collections::HashMap::new();
     for path in arguments(parser, "contamination-table") {
-        let records = tables::read_contamination(&read(&path)?, &path).map_err(table_error)?;
+        let records =
+            tables::read_contamination(&table_text(&path)?, &path).map_err(table_error)?;
         let first = records.into_iter().next().ok_or_else(|| {
             Thrown::non_user(
                 "java.lang.IndexOutOfBoundsException",
@@ -12498,8 +12307,7 @@ fn fmc_models(parser: &Parser, germline_dropped: bool) -> Result<FmcModels, Thro
             let table = gatk_tools::filter_mutect_calls::read_artifact_priors(
                 &String::from_utf8_lossy(&data),
                 &name,
-            )
-            .map_err(|error| Thrown::user(error.message))?;
+            )?;
             priors.insert(table.sample.clone(), table);
         }
     }
@@ -12507,7 +12315,7 @@ fn fmc_models(parser: &Parser, germline_dropped: bool) -> Result<FmcModels, Thro
     if !germline_dropped {
         for path in arguments(parser, "tumor-segmentation") {
             let (sample, records) =
-                tables::read_segments(&read(&path)?, &path).map_err(table_error)?;
+                tables::read_segments(&table_text(&path)?, &path).map_err(table_error)?;
             segments.insert(sample, records);
         }
     }
@@ -18144,20 +17952,10 @@ fn read_pileup_table(
     ),
     Thrown,
 > {
-    let text =
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-    // A `BadInput` says so in front of its message, as `UserException.BadInput` does.
-    gatk_engine::pileup_summary::read_from_file(&text, path).map_err(|error| {
-        match error.java_class() {
-            "org.broadinstitute.hellbender.exceptions.UserException$BadInput" => {
-                bad_input(error.message())
-            }
-            exception => Thrown {
-                failure: Failure::User,
-                exception,
-                message: Some(error.message()),
-            },
-        }
+    gatk_engine::pileup_summary::read_from_file(&table_text(path)?, path).map_err(|error| {
+        gather_error(gatk_tools::mutect_gathers::GatherError::PileupSummary(
+            error,
+        ))
     })
 }
 
@@ -24676,11 +24474,10 @@ fn fasta_kmers(
 /// * **then the sink is opened and its header written**, from the input's sample names, before a
 ///   single record is merged.
 ///
-/// Three things are refusals of the port's own rather than GATK's. A block-compressed or binary
+/// Two things are refusals of the port's own rather than GATK's. A block-compressed or binary
 /// OUTPUT is written through the GKL deflater and a tabix index or through the `.bci` container,
 /// none of which this runner carries. A block-compressed or binary INPUT is the same gap on the
-/// read side. And a malformed input is refused by Tribble wrapping the codec's exception, whose
-/// message names an iterator by its identity hash, so no byte of it can be reproduced.
+/// read side.
 pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
     use gatk_tools::condense_depth_evidence as condense;
     use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
@@ -24709,73 +24506,37 @@ pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
     let _ = resolve_read_filters(parser, "CondenseDepthEvidence")?;
     master_dictionary(parser)?;
     reference_dictionary(parser)?;
-    // `getCodecForFile` tests that the path is readable before it asks a codec anything.
-    let bytes = std::fs::read(&input).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: java_absolute_path(&input),
-            }
-            .message(),
+    driving_features(&input, &["DepthEvidence"])?;
+    let plain = |path: &str| {
+        let encoding = codecs::find(path).map(|codec| codec.encoding);
+        matches!(
+            encoding,
+            Some(Encoding::Text {
+                block_compressed: false
+            })
         )
-    })?;
-    match codecs::find(&input) {
-        Some(codec) if codec.feature_type != "DepthEvidence" => {
-            return Err(Thrown::user(format!(
-                "File {input} contains features of the wrong type."
-            )));
-        }
-        Some(codecs::Codec {
-            encoding: Encoding::Text {
-                block_compressed: false,
-            },
-            ..
-        }) => {}
-        Some(_) => {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                "CondenseDepthEvidence reads a block-compressed or .bci depth-evidence file, \
-                 which is not ported",
-            ));
-        }
-        // Every other codec the engine knows would be asked here, and is not ported: the SV
-        // evidence codecs are the ones this tool can accept.
-        None => {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "no SV evidence codec reads {input}, and the engine's others are not ported"
-                ),
-            ));
-        }
+    };
+    if !plain(&input) {
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            "CondenseDepthEvidence reads a block-compressed or .bci depth-evidence file, which is \
+             not ported",
+        ));
     }
+    let bytes = std::fs::read(&input).map_err(|error| broken_input(&input, error))?;
+    let condense::Depths {
+        samples,
+        mut records,
+        refused: unread,
+    } = depth_evidence(&input, &String::from_utf8_lossy(&bytes))?;
     let features: Vec<SamHeader> = index_dictionary(&input).into_iter().collect();
     let intervals = feature_tool_startup(parser, &features, None)?;
     require_feature_index(&input, intervals.as_deref())?;
-    let text = String::from_utf8_lossy(&bytes);
-    let (samples, mut records) = condense::read(&text).map_err(|problem| {
-        Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "{input} is a malformed depth-evidence file ({problem}), which Tribble refuses"
-            ),
-        )
-    })?;
-
-    records.retain(|record| {
-        in_traversal(
-            intervals.as_deref(),
-            &record.contig,
-            record.start,
-            record.end,
-        )
-    });
+    let stopped = walked_depths(&mut records, intervals.as_deref())
+        .or(unread.map(|(class, message)| by_class(class, message)));
     condense::check_lengths(&arguments).map_err(refused)?;
     condense::check_output(&output).map_err(refused)?;
-    if codecs::find(&output).map(|codec| codec.encoding)
-        != Some(Encoding::Text {
-            block_compressed: false,
-        })
-    {
+    if !plain(&output) {
         return Err(Thrown::non_user(
             PORT_LIMITATION,
             "CondenseDepthEvidence writes a block-compressed or .bci depth-evidence file, which is \
@@ -24785,11 +24546,14 @@ pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
     // A mismatch is raised inside `apply`, after the sink has written its header, and it is an
     // `IllegalArgumentException` rather than a user error. What the half-written file then holds
     // is the buffered writer's, which nothing has measured, so only the header is written here.
-    let merged = match condense::condense(&records, &arguments) {
-        Ok(merged) => merged,
-        Err(error) => {
+    // The same where the walk stops at a line or a bin that is refused.
+    let merged = condense::condense(&records, &arguments)
+        .map_err(|error| Thrown::non_user(error.java_class(), error.message()));
+    let merged = match (merged, stopped) {
+        (Ok(merged), None) => merged,
+        (Err(refused), _) | (Ok(_), Some(refused)) => {
             write_file(&output, condense::write(&samples, &[]).as_bytes())?;
-            return Err(Thrown::non_user(error.java_class(), error.message()));
+            return Err(refused);
         }
     };
     write_file(&output, condense::write(&samples, &merged).as_bytes())?;
@@ -24809,9 +24573,8 @@ pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
 ///   not one the engine consults;
 /// * **then `onTraversalStart`**: no codec for the output's name, then a codec for another type.
 ///
-/// Refusals of the port's own: a `.counts.tsv.gz` input, a `.bci` output, an input of a type the
-/// SV evidence codecs do not name, and a malformed record, which Tribble wraps in a message naming
-/// an iterator by its identity hash.
+/// Refusals of the port's own: a `.counts.tsv.gz` input, a `.bci` output, and an input of a type
+/// the SV evidence codecs do not name.
 pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
     use gatk_tools::convert_counts_to_depth_file as convert;
     use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
@@ -24869,13 +24632,7 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
             ),
         });
     }
-    let counts = convert::read_counts(&text).map_err(|header| {
-        let (_, message) = convert::header_error_chain(&input, &header).remove(0);
-        Thrown::non_user(
-            "org.broadinstitute.hellbender.exceptions.GATKException",
-            message,
-        )
-    })?;
+    let counts = simple_counts(&input, &text)?;
 
     // The counts header's dictionary is not one the engine collects; its index's is.
     let features: Vec<SamHeader> = index_dictionary(&input).into_iter().collect();
@@ -24936,12 +24693,7 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
     }
     // A record the codec refused stops the traversal; `closeTool` has written what came before.
     match counts.refused {
-        Some(refused) if refused.user => Err(Thrown {
-            failure: Failure::User,
-            exception: refused.java_class,
-            message: Some(refused.message),
-        }),
-        Some(refused) => Err(Thrown::non_user(refused.java_class, refused.message)),
+        Some(refused) => Err(by_class(refused.java_class, refused.message)),
         None => Ok(None),
     }
 }
@@ -25172,12 +24924,11 @@ fn concordance_walker_startup(
 /// first given.
 ///
 /// Refusals of the port's own: any evidence type but depth, a block-compressed or `.bci` file on
-/// either side, and a malformed input. What a run that fails mid-walk leaves in its output is the
-/// buffered writer's, which nothing has measured: the runner writes the header the sink opened
-/// with and nothing after it.
+/// either side, and a malformed input of another type than depth. What a run that fails mid-walk
+/// leaves in its output is the buffered writer's, which nothing has measured: the runner writes the
+/// header the sink opened with and nothing after it.
 pub fn print_sv_evidence(parser: &Parser) -> Outcome {
     use gatk_engine::multi_feature_walker as walker;
-    use gatk_tools::condense_depth_evidence as depth;
     use gatk_tools::print_sv_evidence as print;
     use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
 
@@ -25274,12 +25025,7 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
             evidence_files.push((feature_type, records));
             continue;
         }
-        let (samples, records) =
-            depth::read(&String::from_utf8_lossy(&bytes)).map_err(|problem| {
-                limitation(format!(
-                    "{input} is a malformed depth-evidence file ({problem}), which Tribble refuses"
-                ))
-            })?;
+        let (samples, records) = all_depth_evidence(input, &String::from_utf8_lossy(&bytes))?;
         if records
             .iter()
             .any(|record| record.counts.len() != samples.len())
@@ -25902,21 +25648,24 @@ pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
     }
 }
 
-/// The refusal each Mutect table reader raises for a file it cannot open: the `IOException` is
-/// caught and replaced, and the message names the file as the command line gave it.
-fn table_unreadable(path: &str) -> Thrown {
-    Thrown {
+/// The text of a table a Mutect reader opens. The `IOException` of one it cannot open is caught
+/// and replaced, and the message names the file as the command line gave it.
+fn table_text(path: &str) -> Result<String, Thrown> {
+    gatk_engine::tsv_table::read_text(path).map_err(|_| Thrown {
         failure: Failure::User,
         exception: "org.broadinstitute.hellbender.exceptions.UserException",
         message: Some(format!(
             "Encountered an IO exception while reading from {path}."
         )),
-    }
+    })
 }
 
-/// A gather's error, whose class is borrowed from the error: a `Thrown` holds a `&'static str`.
 fn gather_error(error: gatk_tools::mutect_gathers::GatherError) -> Thrown {
-    let class = error.java_class();
+    by_class(error.java_class(), error.message())
+}
+
+/// `class` thrown with `message`: a `UserException` is the user's failure, any other is not.
+fn by_class(class: &'static str, message: String) -> Thrown {
     Thrown {
         failure: if class.starts_with("org.broadinstitute.hellbender.exceptions.UserException") {
             Failure::User
@@ -25924,7 +25673,7 @@ fn gather_error(error: gatk_tools::mutect_gathers::GatherError) -> Thrown {
             Failure::Other
         },
         exception: class,
-        message: Some(error.message()),
+        message: Some(message),
     }
 }
 
@@ -25946,17 +25695,12 @@ pub fn merge_mutect_stats(parser: &Parser) -> Outcome {
     }
     let mut shards = Vec::new();
     for path in &paths {
-        let text = std::fs::read_to_string(path).map_err(|_| table_unreadable(path))?;
-        // `MutectStats.readFromFile` is a `TableReader`, which refuses a file with no column line.
-        if let Err(error) = gatk_engine::tsv_table::Table::parse(&text, path) {
-            if matches!(error, gatk_engine::tsv_table::TableError::NoHeader { .. }) {
-                return Err(bad_input(error.message()));
-            }
-        }
-        shards.push(text);
+        shards.push(gatk_tools::mutect_gathers::read_stats(
+            &table_text(path)?,
+            path,
+        )?);
     }
-    let texts: Vec<&str> = shards.iter().map(String::as_str).collect();
-    let merged = gatk_tools::mutect_gathers::merge_stats(&texts).map_err(gather_error)?;
+    let merged = gatk_tools::mutect_gathers::merge_stats(&shards).map_err(gather_error)?;
     write_file(&output, merged.as_bytes())?;
     Ok(Some("SUCCESS".to_string()))
 }
@@ -25969,8 +25713,6 @@ pub fn merge_mutect_stats(parser: &Parser) -> Outcome {
 /// `loadFastaDictionary(File)` rewraps it that way. The value `doWork` returns counts the shards
 /// kept, which is what the tool prints.
 pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
-    use gatk_engine::pileup_summary;
-
     let dictionary_path = argument(parser, "sequence-dictionary").ok_or_else(|| {
         Thrown::command_line(
             "Argument sequence-dictionary was missing: Argument 'sequence-dictionary' is required",
@@ -26013,28 +25755,19 @@ pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
         .iter()
         .map(|record| record.name.clone())
         .collect();
+    // `removeEmptyFiles`, which reads the shards one after another.
     let mut shards = Vec::new();
+    let mut kept = 0;
     for path in &inputs {
-        shards.push((
-            std::fs::read_to_string(path).map_err(|_| table_unreadable(path))?,
-            path.clone(),
-        ));
+        if !read_pileup_table(path)?.1.is_empty() {
+            kept += 1;
+        }
+        shards.push((table_text(path)?, path));
     }
     let pairs: Vec<(&str, &str)> = shards
         .iter()
         .map(|(text, path)| (text.as_str(), path.as_str()))
         .collect();
-    let mut kept = 0;
-    for (text, source) in &pairs {
-        let (_, records) = pileup_summary::read_from_file(text, source).map_err(|error| {
-            gather_error(gatk_tools::mutect_gathers::GatherError::PileupSummary(
-                error,
-            ))
-        })?;
-        if !records.is_empty() {
-            kept += 1;
-        }
-    }
     let gathered = gatk_tools::mutect_gathers::gather_pileup_summaries(&pairs, &dictionary)
         .map_err(gather_error)?;
     write_file(&output, gathered.as_bytes())?;
@@ -26044,33 +25777,36 @@ pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
 /// `GatherNormalArtifactData`: every shard's records in the order given, under one header.
 ///
 /// The concatenation is [`gatk_tools::mutect_gathers::gather_normal_artifact_data`]. The writer is
-/// opened before the first shard is read, so a run refused over an unreadable shard still leaves
-/// the file with its header and the records of the shards before it.
+/// opened before the first shard is read, so a run refused over a shard still leaves the file with
+/// its header and the records of the shards before it.
 pub fn gather_normal_artifact_data(parser: &Parser) -> Outcome {
+    use gatk_tools::mutect_gathers as gathers;
+
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     let inputs = arguments(parser, "input");
-    let mut shards = Vec::new();
+    let mut records = Vec::new();
+    let mut refused = None;
     for path in &inputs {
-        match std::fs::read_to_string(path) {
-            Ok(text) => shards.push(text),
-            Err(_) => {
-                let texts: Vec<&str> = shards.iter().map(String::as_str).collect();
-                write_file(
-                    &output,
-                    gatk_tools::mutect_gathers::gather_normal_artifact_data(&texts).as_bytes(),
-                )?;
-                return Err(table_unreadable(path));
+        let shard =
+            table_text(path).and_then(|text| Ok(gathers::read_normal_artifacts(&text, path)?));
+        match shard {
+            Ok(shard) => records.extend(shard),
+            Err(refusal) => {
+                refused = Some(refusal);
+                break;
             }
         }
     }
-    let texts: Vec<&str> = shards.iter().map(String::as_str).collect();
     write_file(
         &output,
-        gatk_tools::mutect_gathers::gather_normal_artifact_data(&texts).as_bytes(),
+        gathers::gather_normal_artifact_data(&records).as_bytes(),
     )?;
-    Ok(Some("SUCCESS".to_string()))
+    match refused {
+        Some(refusal) => Err(refusal),
+        None => Ok(Some("SUCCESS".to_string())),
+    }
 }
 
 /// `AnnotatedIntervalCollection.create`, up to the records: the file must be readable, then its
@@ -26089,11 +25825,8 @@ pub(crate) fn annotated_intervals(
     }
     let text = std::fs::read_to_string(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-    gatk_tools::annotated_interval::read(&text).map_err(|error| Thrown {
-        failure: Failure::Other,
-        exception: error.java_class(),
-        message: Some(error.message_with_source(&uri)),
-    })
+    gatk_tools::annotated_interval::read(&text)
+        .map_err(|error| by_class(error.java_class(), error.message_with_source(&uri)))
 }
 
 /// `getBestAvailableSequenceDictionary` for a tool that requires a reference: the master
@@ -26673,7 +26406,6 @@ fn distinct_feature_inputs(values: Vec<String>) -> Vec<String> {
 /// feature type is a refusal of the port's own.
 pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
     use gatk_engine::multi_feature_walker as walker;
-    use gatk_tools::condense_depth_evidence as depth;
     use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
     use std::io::Write;
 
@@ -26816,14 +26548,7 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
             located.push(features);
             continue;
         }
-        let (_, records) = depth::read(&String::from_utf8_lossy(&bytes)).map_err(|problem| {
-            Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "{input} is a malformed depth-evidence file ({problem}), which Tribble refuses"
-                ),
-            )
-        })?;
+        let (_, records) = all_depth_evidence(input, &String::from_utf8_lossy(&bytes))?;
         located.push(
             records
                 .iter()
@@ -30009,18 +29734,13 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
 fn read_clustering_config(
     path: &str,
 ) -> Result<Vec<gatk_tools::grouped_sv_cluster::StratumParameters>, Thrown> {
-    let text = std::fs::read_to_string(path).map_err(|_| {
+    let text = gatk_engine::tsv_table::read_text(path).map_err(|_| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "IO error while reading config table",
         )
     })?;
-    let table_error = |error: gatk_engine::tsv_table::TableError| Thrown {
-        failure: Failure::User,
-        exception: error.java_class(),
-        message: Some(error.message()),
-    };
-    let table = gatk_engine::tsv_table::Table::parse(&text, path).map_err(table_error)?;
+    let table = gatk_engine::tsv_table::Table::parse(&text, path)?;
     let header_line = text
         .lines()
         .position(|line| !line.starts_with('#'))
@@ -30035,25 +29755,14 @@ fn read_clustering_config(
         )),
     })?;
     let mut parameters = Vec::new();
-    for (row, line) in table.rows.iter().zip(&table.row_lines) {
-        let double = |column: &str| -> Result<f64, Thrown> {
-            let value = table.get(row, column).map_err(table_error)?;
-            value.parse::<f64>().map_err(|_| Thrown {
-                failure: Failure::User,
-                exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-                message: Some(format!(
-                    "Bad input: format error in '{path}' at line {line}: expected double value for column {column} but found {value}"
-                )),
-            })
-        };
+    for (row, &line) in table.rows.iter().zip(&table.row_lines) {
+        let double = |column: &str| table.get_double(row, column, path, line);
         parameters.push(gatk_tools::grouped_sv_cluster::StratumParameters {
-            name: table.get(row, "NAME").map_err(table_error)?.to_string(),
+            name: table.get(row, "NAME")?.to_string(),
             reciprocal_overlap: double("RECIPROCAL_OVERLAP")?,
             size_similarity: double("SIZE_SIMILARITY")?,
-            breakend_window: table
-                .get_int(row, "BREAKEND_WINDOW", path, *line)
-                .map_err(table_error)?,
             sample_overlap: double("SAMPLE_OVERLAP")?,
+            breakend_window: table.get_int(row, "BREAKEND_WINDOW", path, line)?,
         });
     }
     Ok(parameters)
@@ -30612,29 +30321,26 @@ type PloidyTable = Vec<(String, Vec<(String, i32)>)>;
 
 /// `PloidyTable`: the first column names the sample, every other one a contig.
 fn read_ploidy_table(path: &str) -> Result<PloidyTable, Thrown> {
-    let text = std::fs::read_to_string(path).map_err(|_| {
+    let text = gatk_engine::tsv_table::read_text(path).map_err(|_| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "IO error while reading ploidy table",
         )
     })?;
-    let table_error = |error: gatk_engine::tsv_table::TableError| Thrown {
-        failure: Failure::User,
-        exception: error.java_class(),
-        message: Some(error.message()),
-    };
-    let table = gatk_engine::tsv_table::Table::parse(&text, path).map_err(table_error)?;
+    let table = gatk_engine::tsv_table::Table::parse(&text, path)?;
     let mut ploidies: PloidyTable = Vec::new();
-    for (row, line) in table.rows.iter().zip(&table.row_lines) {
+    for (row, &line) in table.rows.iter().zip(&table.row_lines) {
         let mut contigs = Vec::new();
         for column in &table.columns[1..] {
-            let value = table
-                .get_int(row, column, path, *line)
-                .map_err(table_error)?;
-            contigs.push((column.clone(), value));
+            contigs.push((column.clone(), table.get_int(row, column, path, line)?));
         }
-        // `Collectors.toMap` would refuse a repeated sample; the last one is kept here.
-        ploidies.retain(|(sample, _)| *sample != row[0]);
+        // `Collectors.toMap`, whose message goes on with the two records' identity hashes.
+        if ploidies.iter().any(|(sample, _)| *sample == row[0]) {
+            return Err(Thrown::non_user(
+                "java.lang.IllegalStateException",
+                format!("Duplicate key {}", row[0]),
+            ));
+        }
         ploidies.push((row[0].clone(), contigs));
     }
     Ok(ploidies)
@@ -30867,26 +30573,15 @@ fn load_stratification_engine(
             .map_err(|error| bad_input(error.message()));
     };
 
-    let table_text = std::fs::read_to_string(config)
+    let table_text = gatk_engine::tsv_table::read_text(config)
         .map_err(|_| gatk("IO error while reading config table".to_string()))?;
-    let table =
-        gatk_engine::tsv_table::Table::parse(&table_text, config).map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: error.java_class(),
-            message: Some(error.message()),
-        })?;
+    let table = gatk_engine::tsv_table::Table::parse(&table_text, config)?;
     // The header line's number, which a format error names: the first line that is no comment.
     let header_line = table_text
         .lines()
         .position(|line| !line.starts_with('#'))
         .map(|index| index + 1)
         .unwrap_or(0);
-    if table.columns.is_empty() {
-        return Err(bad_input(format!(
-            "format error in '{config}' at line {}: premature end of table: header line not found",
-            table_text.lines().count()
-        )));
-    }
     stratify::check_columns(&table.columns).map_err(|error| {
         bad_input(format!(
             "format error in '{config}' at line {header_line}: {}",
@@ -33280,27 +32975,5 @@ mod dictionary_path_tests {
             assert_eq!(super::dictionary_path(reference).unwrap(), dictionary);
         }
         assert!(super::dictionary_path("/r/out").is_err());
-    }
-}
-
-#[cfg(test)]
-mod counts_column_line_tests {
-    use super::counts_column_line;
-
-    /// `TableReader`'s line is the count of `@` lines it skipped, as the reference printed it.
-    #[test]
-    fn a_counts_table_without_a_column_line_is_refused_at_the_lines_skipped() {
-        let refusal = |text| {
-            counts_column_line("c.tsv", text)
-                .unwrap_err()
-                .message
-                .unwrap()
-        };
-        assert_eq!(
-            refusal(""),
-            "Bad input: format error in 'c.tsv' at line 0: premature end of table: header line not found"
-        );
-        assert!(refusal("@HD\tVN:1.6\n@SQ\tSN:1\tLN:100\n").contains("at line 2:"));
-        assert!(counts_column_line("c.tsv", "@HD\tVN:1.6\nCONTIG\tSTART\tEND\tCOUNT\n").is_ok());
     }
 }

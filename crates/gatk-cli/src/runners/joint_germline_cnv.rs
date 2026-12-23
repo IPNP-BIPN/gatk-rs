@@ -545,42 +545,56 @@ impl Traversal<'_> {
 
 /// The model's call intervals: `featureFileToIntervals` over the file, intersected with the
 /// traversal intervals by `mergeListsBySetOperator`.
+///
+/// shortcut: the file is read as `-L` reads one, which wraps a codec's `IllegalArgumentException`
+/// (a bad strand in an interval list) where this argument does not; read it here if that matters.
 fn model_call_intervals(
     path: &str,
-    sequences: &[(String, i32)],
+    dictionary: &SamHeader,
     traversal: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Result<Vec<(usize, i32, i32)>, Thrown> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|_| Thrown::user(format!("Couldn't read file {path}")))?;
+    use gatk_engine::interval_args::FeatureIntervals;
+
+    let sequences = &dictionary.sequences;
+    feature_file_refusal(path)?;
+    let codecs = gatk_engine::feature_intervals::RegisteredCodecs;
+    let Some(intervals) =
+        codecs.intervals_from_feature_file(std::path::Path::new(path), dictionary)
+    else {
+        if feature_queries::other_features(path).is_none() {
+            feature_input_codec(path)?;
+        }
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            format!("{TOOL} reads {path}, which is no VCF, BED or interval list"),
+        ));
+    };
+    let intervals = intervals.map_err(|error| {
+        refused_intervals(gatk_engine::interval_arguments::IntervalArgumentError::File(error))
+    })?;
     let index_of = |contig: &str| -> Result<usize, Thrown> {
         sequences
             .iter()
-            .position(|(name, _)| name == contig)
+            .position(|sequence| sequence.name == contig)
             .ok_or_else(|| {
                 Thrown::user(format!(
                     "Contig {contig} not found in the sequence dictionary"
                 ))
             })
     };
-    let mut coverage = Vec::new();
-    for line in text.lines() {
-        if line.starts_with('@') || line.trim().is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        let start: i32 = fields.get(1).and_then(|f| f.parse().ok()).unwrap_or(0);
-        let end: i32 = fields.get(2).and_then(|f| f.parse().ok()).unwrap_or(0);
-        coverage.push((index_of(fields[0])?, start, end));
-    }
-    let traversal: Vec<(usize, i32, i32)> = match traversal {
-        Some(intervals) => intervals
+    let located = |intervals: &[gatk_engine::interval::SimpleInterval]| {
+        intervals
             .iter()
             .map(|interval| Ok((index_of(&interval.contig)?, interval.start, interval.end)))
-            .collect::<Result<_, Thrown>>()?,
+            .collect::<Result<Vec<(usize, i32, i32)>, Thrown>>()
+    };
+    let coverage = located(&intervals)?;
+    let traversal = match traversal {
+        Some(intervals) => located(intervals)?,
         None => sequences
             .iter()
             .enumerate()
-            .map(|(index, (_, length))| (index, 1, *length))
+            .map(|(index, sequence)| (index, 1, sequence.length))
             .collect(),
     };
     if coverage.is_empty() || traversal.is_empty() {
@@ -610,7 +624,10 @@ fn model_call_intervals(
         }
     }
     if out.is_empty() {
-        return Err(Thrown::user("There was an empty intersection"));
+        return Err(by_class(
+            "org.broadinstitute.hellbender.exceptions.UserException$EmptyIntersection",
+            "There was an empty intersection".to_string(),
+        ));
     }
     Ok(out)
 }
@@ -677,7 +694,7 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
     let padding = match argument(parser, "model-call-intervals") {
         Some(path) => Padding::Bins(model_call_intervals(
             &path,
-            &sequences,
+            &dictionary,
             intervals.as_deref(),
         )?),
         None => Padding::Fraction,

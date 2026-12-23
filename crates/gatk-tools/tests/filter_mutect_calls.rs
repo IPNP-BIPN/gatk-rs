@@ -508,5 +508,12 @@ fn artifact_priors_fill_the_reverse_complements_and_refuse_a_missing_context() {
     let error = read_artifact_priors(&missing, "t").unwrap_err();
     assert!(error
         .message
+        .unwrap()
         .contains(&format!("reference context {context}in file t")));
+
+    // The last row's count is decoded, whether or not a context asks for it.
+    let malformed = format!("{}\tx\n", table.trim_end().strip_suffix("\t0").unwrap());
+    let error = read_artifact_priors(&malformed, "t").unwrap_err();
+    assert_eq!(error.exception, "java.lang.NumberFormatException");
+    assert_eq!(error.message.unwrap(), "For input string: \"x\"");
 }

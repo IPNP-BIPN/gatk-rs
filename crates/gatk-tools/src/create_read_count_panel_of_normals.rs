@@ -922,12 +922,7 @@ pub const MAX_NUMBER_OF_VALUES_PER_HDF5_MATRIX: i64 = i32::MAX as i64 / 8;
 pub const DEFAULT_MAXIMUM_CHUNK_SIZE: i64 = MAX_NUMBER_OF_VALUES_PER_HDF5_MATRIX / 16;
 
 /// One genomic interval, one-based and closed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Interval {
-    pub contig: String,
-    pub start: i32,
-    pub end: i32,
-}
+pub type Interval = crate::model_segments_models::Span;
 
 /// `HDF5Utils.writeChunkedDoubleMatrix`: the row and column counts, the number of chunks, and the
 /// rows in chunks of as many whole rows as `maximum_chunk_size` values hold, the last one partial.

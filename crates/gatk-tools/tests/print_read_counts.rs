@@ -18,8 +18,8 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::print_read_counts::{
-    decode_depth, depth_header_samples, output_name, read_sample_name, reader_error_chain, run,
-    CountsFile, DepthFile, Disk, Input, Interval, PrintError, SimpleCount,
+    output_name, read_sample_name, reader_error_chain, run, CountsFile, DepthFile, Disk, Input,
+    Interval, PrintError, SimpleCount,
 };
 use htsjdk_bam::header::{ProgramRecord, ReadGroup, SamHeader, SequenceRecord};
 
@@ -153,16 +153,12 @@ fn dictionary(text: &str) -> Vec<SequenceRecord> {
 }
 
 fn depth_file(text: &str) -> DepthFile {
-    let mut samples = Vec::new();
-    let mut records = Vec::new();
-    for line in text.lines().filter(|line| !line.is_empty()) {
-        if line.starts_with("#Chr") {
-            samples = depth_header_samples(line);
-            continue;
-        }
-        records.push(decode_depth(line).expect("a record"));
+    let depths = gatk_tools::condense_depth_evidence::read(text, "input.rd.txt").expect("a header");
+    assert_eq!(depths.refused, None, "a well-formed input");
+    DepthFile {
+        samples: depths.samples,
+        records: depths.records,
     }
-    DepthFile { samples, records }
 }
 
 fn counts_file(text: &str) -> CountsFile {
@@ -214,6 +210,7 @@ fn depth_run(
         &prefix(label, glued),
         list_path.then_some(list.as_str()),
         intervals,
+        false,
     )
     .disk
 }
@@ -244,6 +241,7 @@ fn an_rd_header_carries_no_dictionary() {
         "<dir>/rd-no-dictionary/",
         None,
         &[],
+        false,
     );
     let error = outcome.error.expect("a refusal");
     assert_eq!(error, PrintError::NoDictionary);
@@ -304,6 +302,7 @@ fn a_short_record_crashes_and_leaves_half_a_header() {
         &prefix("rd-short-record", ""),
         None,
         &[],
+        false,
     );
     let error = outcome.error.expect("a refusal");
     assert_eq!(
@@ -369,6 +368,7 @@ fn a_counts_file_keeps_its_records_and_loses_its_header() {
         &prefix("counts-round-trip", ""),
         Some(list_path),
         &[],
+        false,
     );
     assert!(outcome.error.is_none());
     assert_eq!(
@@ -412,6 +412,7 @@ fn a_read_group_with_no_sample_is_refused_by_the_emptiness_test() {
         &prefix("counts-no-sample", ""),
         None,
         &[],
+        false,
     );
     let inner = outcome.error.expect("a refusal");
     assert_eq!(inner, PrintError::NullSampleName);

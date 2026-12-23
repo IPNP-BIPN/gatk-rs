@@ -56,6 +56,7 @@
 //!   owned copy a struct can keep. `&[String]` is a borrowed view of a `String[]`.
 //! - `.iter().map(..).collect::<Vec<String>>()` is Java's `stream().map(..).collect(toList())`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -89,6 +90,8 @@ pub enum TableError {
     /// A file that ends before its column line, which `TableReader`'s constructor refuses. `line`
     /// counts the lines read before the end.
     NoHeader { source: String, line: u64 },
+    /// A column line that names a column twice (`TableColumnCollection.checkNames`).
+    RepeatedColumn(String),
 }
 
 impl TableError {
@@ -115,10 +118,13 @@ impl TableError {
             TableError::NoHeader { source, line } => format!(
                 "format error in '{source}' at line {line}: premature end of table: header line not found"
             ),
+            TableError::RepeatedColumn(name) => {
+                format!("more than one column have the same name: {name}")
+            }
         }
     }
 
-    /// The Java class, which is not the same for all three.
+    /// The Java class, which is not the same for all.
     pub fn java_class(&self) -> &'static str {
         match self {
             TableError::NoSuchColumn(_) => "java.lang.IllegalArgumentException",
@@ -165,7 +171,7 @@ impl Table {
         // the element.
         for (index, line) in text.lines().enumerate() {
             let number = index as u64 + 1;
-            let values = split_line(line);
+            let values = fields(line);
             // A comment is recognised **after** the line is parsed, on the first field, and its
             // text is rebuilt by joining the fields with tabs. So a metadata value holding a tab,
             // which the writer quotes, is still read as one comment and not as a row.
@@ -189,8 +195,13 @@ impl Table {
                 continue;
             }
             if !header_seen {
-                table.columns = values;
+                table.columns = values.into_iter().map(Cow::into_owned).collect();
+                check_names(&table.columns)?;
                 header_seen = true;
+                continue;
+            }
+            // `isHeaderLine`: the column line again is not a row.
+            if values == table.columns {
                 continue;
             }
             if values.len() != table.columns.len() {
@@ -201,7 +212,9 @@ impl Table {
                     columns: table.columns.len(),
                 });
             }
-            table.rows.push(values);
+            table
+                .rows
+                .push(values.into_iter().map(Cow::into_owned).collect());
             table.row_lines.push(number);
         }
         if !header_seen {
@@ -253,6 +266,54 @@ impl Table {
             value: value.to_string(),
         })
     }
+
+    /// `DataLine.getDouble(column)`, whose refusal is the **int** getter's message:
+    ///
+    /// ```java
+    /// throw formatErrorFactory.apply(String.format("expected int value for column %s but found %s", ...));
+    /// ```
+    ///
+    /// The line is copied into the double getter, so a malformed frequency is reported as a bad
+    /// integer. It reaches the user, so the port says the same thing.
+    pub fn get_double(
+        &self,
+        row: &[String],
+        column: &str,
+        source: &str,
+        line: u64,
+    ) -> Result<f64, TableError> {
+        let value = self.get(row, column)?;
+        htsjdk_vcf::genotype_likelihoods::parse_java_double(value).ok_or_else(|| {
+            TableError::NotAnInteger {
+                source: source.to_string(),
+                line,
+                column: column.to_string(),
+                value: value.to_string(),
+            }
+        })
+    }
+}
+
+/// `TableColumnCollection.checkNames`: a column line that names a column twice is refused.
+pub fn check_names(columns: &[String]) -> Result<(), TableError> {
+    match (1..columns.len()).find(|&at| columns[..at].contains(&columns[at])) {
+        Some(at) => Err(TableError::RepeatedColumn(columns[at].clone())),
+        None => Ok(()),
+    }
+}
+
+/// `IOUtils.makeReaderMaybeGzipped`: the text of the file `path`, gunzipped when the name ends in
+/// `.gz`.
+pub fn read_text(path: &str) -> std::io::Result<String> {
+    let mut bytes = std::fs::read(path)?;
+    if path.ends_with(".gz") {
+        let mut text = Vec::new();
+        let mut reader = flate2::read::MultiGzDecoder::new(&bytes[..]);
+        std::io::Read::read_to_end(&mut reader, &mut text)?;
+        bytes = text;
+    }
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 /// `TableWriter`: the metadata, the header and the rows.
@@ -360,6 +421,15 @@ pub fn quote_if_needed(value: &str) -> String {
     out
 }
 
+/// The fields of one line of a table, copied only where a quote makes [`split_line`] rebuild them.
+pub fn fields(line: &str) -> Vec<Cow<'_, str>> {
+    if line.contains('"') {
+        split_line(line).into_iter().map(Cow::Owned).collect()
+    } else {
+        line.split(COLUMN_SEPARATOR).map(Cow::Borrowed).collect()
+    }
+}
+
 /// opencsv's parser: tab-separated, with quotes and backslash escapes.
 ///
 /// As written here: a `"` anywhere toggles quoting and is dropped; a backslash inside quotes is
@@ -432,6 +502,25 @@ mod tests {
             error.message(),
             "format error in 'file.table' at line 2: mismatch between number of values in line (2) and number of columns (3)"
         );
+    }
+
+    #[test]
+    fn a_column_line_counts_once_and_names_a_column_once() {
+        let table = Table::parse("a\tb\n1\t2\na\tb\n3\t4\n", "x").expect("parses");
+        assert_eq!((table.rows.len(), table.row_lines), (2, vec![2, 4]));
+        let error = Table::parse("a\tb\ta\n1\t2\t3\n", "x").unwrap_err();
+        assert_eq!(error, TableError::RepeatedColumn("a".to_string()));
+    }
+
+    #[test]
+    fn a_double_that_is_none_is_reported_as_an_int() {
+        let table = Table::parse("a\n1.5x\n 1e-3f \n", "file.table").expect("parses");
+        let double = |row: usize| table.get_double(&table.rows[row], "a", "file.table", 2);
+        assert_eq!(
+            double(0).unwrap_err().message(),
+            "format error in 'file.table' at line 2: expected int value for column a but found 1.5x"
+        );
+        assert_eq!(double(1), Ok(1e-3));
     }
 
     #[test]

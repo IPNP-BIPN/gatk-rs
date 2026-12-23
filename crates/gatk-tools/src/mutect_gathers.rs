@@ -12,7 +12,8 @@
 //! `GatherPileupSummaries` sorts its FILES by their first record against the sequence dictionary,
 //! having first dropped the files with no records at all, and does not sort within a file.
 //!
-//! `GatherNormalArtifactData` concatenates in the order it was given, empty shards included.
+//! `GatherNormalArtifactData` concatenates in the order it was given, empty shards included, and
+//! writes each record again from what it decoded.
 //!
 //! # The sum is a double
 //!
@@ -20,7 +21,7 @@
 //! back as `3.0`.
 
 use gatk_engine::pileup_summary::{self, PileupSummary, PileupSummaryError};
-use gatk_engine::tsv_table::java_double_to_string;
+use gatk_engine::tsv_table::{java_double_to_string, write_table, Table, TableError};
 
 /// `Mutect2Engine.CALLABLE_SITES_NAME`, the one statistic the aggregation map holds.
 pub const CALLABLE_SITES_NAME: &str = "callable";
@@ -72,14 +73,14 @@ pub struct MutectStat {
 }
 
 /// `MutectStats.readFromFile`, which is the two columns and nothing else.
-pub fn read_stats(text: &str) -> Vec<MutectStat> {
-    text.lines()
-        .skip(1)
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(statistic, value)| MutectStat {
-            statistic: statistic.to_string(),
-            value: value.parse().unwrap_or(f64::NAN),
+pub fn read_stats(text: &str, source: &str) -> Result<Vec<MutectStat>, TableError> {
+    let table = Table::parse(text, source)?;
+    (table.rows.iter().zip(&table.row_lines))
+        .map(|(row, &line)| {
+            Ok(MutectStat {
+                statistic: table.get(row, STATS_COLUMNS[0])?.to_string(),
+                value: table.get_double(row, STATS_COLUMNS[1], source, line)?,
+            })
         })
         .collect()
 }
@@ -90,29 +91,28 @@ pub fn read_stats(text: &str) -> Vec<MutectStat> {
 /// The reference accumulates into a `HashMap` and writes the entry set, so a file with more than
 /// one statistic would have Java's hash order; every file this port has met carries `callable`
 /// alone, which is the only key the aggregation map allows anyway, so first-seen order is enough.
-pub fn merge_stats(shards: &[&str]) -> Result<String, GatherError> {
-    let mut order: Vec<String> = Vec::new();
-    let mut totals: Vec<f64> = Vec::new();
-    for shard in shards {
-        for stat in read_stats(shard) {
-            match order.iter().position(|name| *name == stat.statistic) {
-                Some(index) => totals[index] += stat.value,
-                None => {
-                    order.push(stat.statistic);
-                    totals.push(stat.value);
-                }
+pub fn merge_stats(shards: &[Vec<MutectStat>]) -> Result<String, GatherError> {
+    let mut order: Vec<&String> = Vec::new();
+    let mut values: Vec<Vec<f64>> = Vec::new();
+    for stat in shards.iter().flatten() {
+        match order.iter().position(|name| **name == stat.statistic) {
+            Some(index) => values[index].push(stat.value),
+            None => {
+                order.push(&stat.statistic);
+                values.push(vec![stat.value]);
             }
         }
     }
     for statistic in &order {
-        if statistic != CALLABLE_SITES_NAME {
-            return Err(GatherError::UnknownStatistic(statistic.clone()));
+        if *statistic != CALLABLE_SITES_NAME {
+            return Err(GatherError::UnknownStatistic(statistic.to_string()));
         }
     }
     let mut text = STATS_COLUMNS.join("\t");
     text.push('\n');
-    for (statistic, total) in order.iter().zip(totals.iter()) {
-        text.push_str(&format!("{statistic}\t{}\n", java_double_to_string(*total)));
+    for (statistic, values) in order.iter().zip(&values) {
+        let total = gatk_engine::stream_sum::double_stream_sum(values);
+        text.push_str(&format!("{statistic}\t{}\n", java_double_to_string(total)));
     }
     Ok(text)
 }
@@ -142,22 +142,29 @@ pub fn gather_pileup_summaries(
     pileup_summary::gather(&ordered).map_err(GatherError::PileupSummary)
 }
 
-/// `GatherNormalArtifactData.doWork`: every shard's records, in the order given.
-///
-/// The reader and the writer are the record's own, so an empty shard contributes its nothing and
-/// the header is written once.
-pub fn gather_normal_artifact_data(shards: &[&str]) -> String {
-    let mut records = Vec::new();
-    for shard in shards {
-        for line in shard.lines().skip(1).filter(|line| !line.is_empty()) {
-            records.push(line.to_string());
-        }
-    }
-    let mut text = crate::get_normal_artifact_data::COLUMNS.join("\t");
-    text.push('\n');
-    for record in records {
-        text.push_str(&record);
-        text.push('\n');
-    }
-    text
+/// `NormalArtifactRecord.readFromFile`, each record as its writer composes it again.
+pub fn read_normal_artifacts(text: &str, source: &str) -> Result<Vec<Vec<String>>, TableError> {
+    let table = Table::parse(text, source)?;
+    let [normal_alt, normal_depth, tumor_alt, tumor_depth, downsampling, kind] =
+        crate::get_normal_artifact_data::COLUMNS;
+    (table.rows.iter().zip(&table.row_lines))
+        .map(|(row, &line)| {
+            let int = |column| -> Result<String, TableError> {
+                Ok(table.get_int(row, column, source, line)?.to_string())
+            };
+            Ok(vec![
+                int(normal_alt)?,
+                int(normal_depth)?,
+                int(tumor_alt)?,
+                int(tumor_depth)?,
+                java_double_to_string(table.get_double(row, downsampling, source, line)?),
+                table.get(row, kind)?.to_string(),
+            ])
+        })
+        .collect()
+}
+
+/// `GatherNormalArtifactData.doWork`: every shard's records, in the order given, under one header.
+pub fn gather_normal_artifact_data(records: &[Vec<String>]) -> String {
+    write_table(&crate::get_normal_artifact_data::COLUMNS, records, &[])
 }

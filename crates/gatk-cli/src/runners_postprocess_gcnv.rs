@@ -107,7 +107,7 @@ fn on_traversal_start(parser: &Parser, dictionary: &[SequenceRecord]) -> Result<
     // `getShardedCollectionSortOrder` validates the shards put together in that order, calls then
     // models, so a shard given twice is refused as unsorted before the two lists are compared.
     let assembled = |spans: &[Vec<Span>], order: &[usize]| -> Result<(), Thrown> {
-        let all: Vec<Span> = order.iter().flat_map(|&i| spans[i].clone()).collect();
+        let all: Vec<&Span> = order.iter().flat_map(|&i| &spans[i]).collect();
         gatk_tools::model_segments_tool::validate_intervals(dictionary, &all, |at| {
             format!("{}:{}-{}", all[at].contig, all[at].start, all[at].end)
         })
@@ -280,14 +280,22 @@ fn intervals_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
                 spans.len()
             )));
         }
-        let states: Vec<i64> = columns
-            .iter()
-            .map(|c| {
-                c.strip_prefix("COPY_NUMBER_")
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(0)
+        let state = |column: &String| {
+            let Some(number) = column.strip_prefix("COPY_NUMBER_") else {
+                return Err(bad_input(
+                    "The column names of the copy number posterior file must start with \
+                     COPY_NUMBER_."
+                        .to_string(),
+                ));
+            };
+            number.parse::<i32>().map(i64::from).map_err(|_| {
+                bad_input(format!(
+                    "Could not parse copy-number column string ({column}) to an integer \
+                     copy-number."
+                ))
             })
-            .collect();
+        };
+        let states: Vec<i64> = columns.iter().map(state).collect::<Result<_, _>>()?;
         for ((span, row), baseline) in spans.iter().zip(&posteriors).zip(&baselines) {
             let values: Vec<f64> = row
                 .iter()

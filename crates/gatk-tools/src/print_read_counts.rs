@@ -84,40 +84,7 @@ pub fn encode_count(count: &SimpleCount) -> String {
     )
 }
 
-/// One depth bin, one-based and closed as `DepthEvidence` carries it, which is NOT how the
-/// `.rd.txt` line it came from was written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DepthEvidence {
-    pub contig: String,
-    pub start: i32,
-    pub end: i32,
-    pub counts: Vec<i32>,
-}
-
-/// `DepthEvidenceCodec.decode`, which returns null for the header line and adds one to the start.
-pub fn decode_depth(line: &str) -> Option<DepthEvidence> {
-    if line.starts_with("#Chr") {
-        return None;
-    }
-    let tokens: Vec<&str> = line.split('\t').collect();
-    let counts = tokens[3..]
-        .iter()
-        .map(|token| token.parse::<i32>().unwrap_or(0))
-        .collect();
-    Some(DepthEvidence {
-        contig: tokens[0].to_string(),
-        // Adjust for 0-based indexing, as the reference puts it.
-        start: tokens[1].parse::<i32>().unwrap_or(0) + 1,
-        end: tokens[2].parse::<i32>().unwrap_or(0),
-        counts,
-    })
-}
-
-/// `DepthEvidenceCodec.readActualHeader`: the sample names are every column past the third, and
-/// the dictionary is null.
-pub fn depth_header_samples(line: &str) -> Vec<String> {
-    line.split('\t').skip(3).map(str::to_string).collect()
-}
+pub use crate::condense_depth_evidence::DepthEvidence;
 
 /// An `.rd.txt` reduced to what the tool reads from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +144,7 @@ pub enum PrintError {
 }
 
 impl PrintError {
-    pub fn java_class(&self) -> &str {
+    pub fn java_class(&self) -> &'static str {
         match self {
             PrintError::NoDictionary
             | PrintError::NoHeader
@@ -403,13 +370,15 @@ pub struct Run {
 ///
 /// `dictionary` is `--sequence-dictionary`, consulted only for an `.rd.txt` input. `list_path` is
 /// `--output-file-list`, written and closed before a single record. `intervals` is `-L`, which
-/// subsets the records and never the files.
+/// subsets the records and never the files. `refused` says that the records end where the reader
+/// refuses the next one.
 pub fn run(
     input: &Input,
     dictionary: Option<&[SequenceRecord]>,
     output_prefix: &str,
     list_path: Option<&str>,
     intervals: &[Interval],
+    refused: bool,
 ) -> Run {
     let mut disk = Disk::new();
     let (samples, sequences) = match input {
@@ -501,7 +470,7 @@ pub fn run(
     }
 
     // onTraversalSuccess, which a refusal never reaches, so the buffers die with it.
-    if error.is_none() {
+    if error.is_none() && !refused {
         for writer in writers.iter_mut() {
             writer.close(&mut disk);
         }

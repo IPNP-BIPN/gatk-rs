@@ -14,7 +14,8 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::mutect_gathers::{
-    gather_normal_artifact_data, gather_pileup_summaries, merge_stats, GatherError,
+    gather_normal_artifact_data, gather_pileup_summaries, merge_stats, read_normal_artifacts,
+    read_stats, GatherError, MutectStat,
 };
 
 fn golden() -> String {
@@ -53,8 +54,8 @@ const SUMMARY_COLUMNS: &str =
     "contig\tposition\tref_count\talt_count\tother_alt_count\tallele_frequency\n";
 
 /// The shards of each stats run.
-fn stats_run(label: &str) -> Vec<&'static str> {
-    match label {
+fn stats_run(label: &str) -> Vec<Vec<MutectStat>> {
+    let shards = match label {
         "three-shards" => vec![
             "statistic\tvalue\ncallable\t100.0\n",
             "statistic\tvalue\ncallable\t250.0\n",
@@ -68,7 +69,10 @@ fn stats_run(label: &str) -> Vec<&'static str> {
         "empty-shard" => vec!["statistic\tvalue\ncallable\t7.5\n", "statistic\tvalue\n"],
         "unknown-statistic" => vec!["statistic\tvalue\ncallable\t1.0\nother\t2.0\n"],
         other => panic!("{other} is in the golden but not configured here"),
-    }
+    };
+    (shards.iter())
+        .map(|shard| read_stats(shard, "x").expect("a table"))
+        .collect()
 }
 
 /// The shards of each pileup run, each with the name the messages use.
@@ -135,7 +139,10 @@ fn every_gather_writes_what_the_reference_writes() {
     }
 
     for label in ["two-shards", "reversed", "empty-shard"] {
-        let ours = gather_normal_artifact_data(&artifact_run(label));
+        let records: Vec<Vec<String>> = (artifact_run(label).iter())
+            .flat_map(|shard| read_normal_artifacts(shard, "x").expect("a table"))
+            .collect();
+        let ours = gather_normal_artifact_data(&records);
         assert_eq!(ours, value(&text, "artifact", label), "artifact/{label}");
         compared += 1;
     }

@@ -5,6 +5,7 @@
 //! what is here is `runPipeline`: the argument checks, the read-counts files read into one matrix,
 //! the annotated intervals validated against them, and the panel written.
 use super::*;
+use gatk_tools::model_segments_models::illegal;
 
 /// `validateAnnotatedIntervals`: only the GC column is read, and the intervals must be the
 /// counts' own, in their order. Shared by `CreateReadCountPanelOfNormals` and `DenoiseReadCounts`.
@@ -12,92 +13,16 @@ pub(crate) fn read_gc_content(
     path: &str,
     counted: &[gatk_tools::create_read_count_panel_of_normals::Interval],
 ) -> Result<Vec<f64>, Thrown> {
-    use gatk_tools::create_read_count_panel_of_normals as pon;
-    can_read_file(path)?;
-    let text =
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-    let mut rows = text
-        .lines()
-        .filter(|line| !line.starts_with('@') && !line.trim().is_empty());
-    let columns: Vec<&str> = rows.next().unwrap_or_default().split('\t').collect();
-    let gc_column = columns.iter().position(|c| *c == "GC_CONTENT");
-    let mut intervals = Vec::new();
-    let mut gc = Vec::new();
-    for row in rows {
-        let cells: Vec<&str> = row.split('\t').collect();
-        intervals.push(pon::Interval {
-            contig: cells[0].to_string(),
-            start: cells[1].parse().unwrap_or_default(),
-            end: cells[2].parse().unwrap_or_default(),
-        });
-        gc.push(
-            gc_column
-                .and_then(|c| cells.get(c))
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(f64::NAN),
-        );
-    }
-    if intervals != counted {
-        return Err(Thrown::non_user(
-            "java.lang.IllegalArgumentException",
+    let annotated = gatk_tools::model_segments_tool::read_annotated_intervals(path)?;
+    if annotated.spans != counted {
+        return Err(illegal(
             "Annotated intervals do not match provided intervals.",
         ));
     }
-    Ok(gc)
-}
-
-/// One `SimpleCountCollection` TSV: its header block, its intervals and its counts.
-struct CountsFile {
-    header: String,
-    intervals: Vec<gatk_tools::create_read_count_panel_of_normals::Interval>,
-    counts: Vec<f64>,
-}
-
-/// `SimpleCountCollection.read`, TSV or HDF5, the second read as the TSV it would be written as.
-fn read_counts(path: &str) -> Result<CountsFile, Thrown> {
-    use gatk_tools::create_read_count_panel_of_normals::Interval;
-    can_read_file(path)?;
-    let text = gatk_tools::collect_read_counts::read_text(path)?;
-    counts_column_line(path, &text)?;
-    let header: String = text
-        .lines()
-        .take_while(|line| line.starts_with('@'))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    let mut intervals = Vec::new();
-    let mut counts = Vec::new();
-    for line in text
-        .lines()
-        .filter(|line| !line.starts_with('@') && !line.trim().is_empty())
-        .skip(1)
-    {
-        let columns: Vec<&str> = line.split('\t').collect();
-        if columns.len() < 4 {
-            continue;
-        }
-        intervals.push(Interval {
-            contig: columns[0].to_string(),
-            start: columns[1].parse().unwrap_or_default(),
-            end: columns[2].parse().unwrap_or_default(),
-        });
-        counts.push(columns[3].parse().unwrap_or(f64::NAN));
-    }
-    Ok(CountsFile {
-        header,
-        intervals,
-        counts,
-    })
-}
-
-/// `SAMTextHeaderCodec.encode(new SAMFileHeader(dictionary))`: a header of nothing but the
-/// version and the dictionary. The `@SQ` lines are the counts file's own, which that codec wrote.
-fn dictionary_text(header: &str) -> String {
-    let mut text = String::from("@HD\tVN:1.6\n");
-    for line in header.lines().filter(|line| line.starts_with("@SQ")) {
-        text.push_str(line);
-        text.push('\n');
-    }
-    text
+    (annotated.annotations.into_iter())
+        .find(|(name, _)| *name == "GC_CONTENT")
+        .map(|(_, values)| values)
+        .ok_or_else(|| illegal("Annotation GC_CONTENT not contained in AnnotationMap."))
 }
 
 /// `HDF5SVDReadCountPanelOfNormals.create`'s catch: whatever throws once the panel file is open is
@@ -132,6 +57,7 @@ fn creation_failure(exception: &str, output: &str) -> Thrown {
 /// `CreateReadCountPanelOfNormals.runPipeline`.
 pub fn create_read_count_panel_of_normals(parser: &Parser) -> Outcome {
     use gatk_tools::create_read_count_panel_of_normals as pon;
+    use gatk_tools::model_segments_tool::read_simple_counts;
 
     let inputs = arguments(parser, "input");
     let output = argument(parser, "output").ok_or_else(|| {
@@ -209,41 +135,38 @@ pub fn create_read_count_panel_of_normals(parser: &Parser) -> Outcome {
     }
 
     let sample_filenames: Vec<String> = inputs.iter().map(|p| java_absolute_path(p)).collect();
-    let first = read_counts(&inputs[0])?;
-    if first.intervals.len() as i64 > maximum_chunk_size {
+    let first = read_simple_counts(&inputs[0])?;
+    let intervals = first.spans();
+    if intervals.len() as i64 > maximum_chunk_size {
         return Err(Thrown::non_user(
             "java.lang.IllegalArgumentException",
             format!(
                 "The number of intervals ({}) in each read-counts file cannot exceed the maximum \
                  chunk size ({maximum_chunk_size}).",
-                first.intervals.len()
+                intervals.len()
             ),
         ));
     }
 
     let gc_content: Option<Vec<f64>> = match &annotated {
         None => None,
-        Some(path) => Some(read_gc_content(path, &first.intervals)?),
+        Some(path) => Some(read_gc_content(path, &intervals)?),
     };
 
     let mut rows: Vec<Vec<f64>> = Vec::with_capacity(inputs.len());
     for (index, path) in inputs.iter().enumerate() {
-        let counts = if index == 0 {
-            CountsFile {
-                header: String::new(),
-                intervals: first.intervals.clone(),
-                counts: first.counts.clone(),
-            }
-        } else {
-            read_counts(path)?
-        };
-        if counts.intervals != first.intervals {
+        if index == 0 {
+            rows.push(first.counts());
+            continue;
+        }
+        let counts = read_simple_counts(path)?;
+        if !(counts.records.iter().map(|(span, _)| span)).eq(&intervals) {
             return Err(Thrown::non_user(
                 "java.lang.IllegalArgumentException",
                 pon::mismatched_intervals_message(path),
             ));
         }
-        rows.push(counts.counts);
+        rows.push(counts.counts());
     }
     let original = pon::Matrix::new(&rows);
 
@@ -291,13 +214,18 @@ pub fn create_read_count_panel_of_normals(parser: &Parser) -> Outcome {
     };
     preprocessed.values = standardized;
 
+    // `SAMTextHeaderCodec.encode(new SAMFileHeader(dictionary))`: the version and the dictionary.
+    let dictionary = SamHeader {
+        sequences: first.metadata.dictionary,
+        ..SamHeader::default()
+    };
     let command_line = crate::command_line::expanded("CreateReadCountPanelOfNormals", parser);
     let file = pon::write_panel(&pon::Panel {
         command_line: &command_line,
-        sequence_dictionary: &dictionary_text(&first.header),
+        sequence_dictionary: &dictionary.encode(),
         original_counts: &original,
         sample_filenames: &sample_filenames,
-        intervals: &first.intervals,
+        intervals: &intervals,
         gc_content: gc_content.as_deref(),
         preprocessed: &preprocessed,
         decomposition: decomposition.as_ref(),

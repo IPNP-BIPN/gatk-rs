@@ -1031,19 +1031,27 @@ fn funcotator_header(
 ///   under the minimum length is refused by the gene list;
 /// * **VCF and MAF output render the same funcotations** through the variant renderers.
 pub fn funcotate_segments(parser: &Parser) -> Outcome {
+    use gatk_tools::annotated_interval::{self, CollectionError};
+
     let _ = resolve_read_filters(parser, "FuncotateSegments")?;
     let segments_path = argument(parser, "segments").ok_or_else(|| {
         Thrown::command_line("Argument segments was missing: Argument 'segments' is required")
     })?;
     let output = output_path(parser)?;
     let reference_path = argument(parser, "reference").expect("a required argument");
-    let segments_text = std::fs::read_to_string(&segments_path).map_err(|_| {
-        Thrown::user(gatk_tools::read_walker_refusal::cannot_read(
-            &segments_path,
-            false,
-        ))
-    })?;
     let reference_header = reference_dictionary(parser)?.unwrap_or_default();
+    driving_features(&segments_path, &["AnnotatedInterval"])?;
+    let segments_text =
+        std::fs::read_to_string(&segments_path).map_err(|e| broken_input(&segments_path, e))?;
+    let segments = annotated_interval::read(&segments_text);
+    if let Err(
+        CollectionError::NoHeader
+        | CollectionError::RepeatedColumn(..)
+        | CollectionError::NoLocatableColumns(_),
+    ) = segments
+    {
+        return Err(unread_feature_header(&segments_path));
+    }
     let features: Vec<_> = index_dictionary(&segments_path).into_iter().collect();
     let intervals = feature_tool_startup(parser, &features, None)?;
     require_feature_index(&segments_path, intervals.as_deref())?;
@@ -1136,7 +1144,12 @@ pub fn funcotate_segments(parser: &Parser) -> Outcome {
         .filter(|f| !excluded.contains(f))
         .collect();
 
-    let mut parsed = parse_segments(&segments_text, &segments_path)?;
+    let mut parsed = match segments {
+        Ok(collection) => collection.records,
+        // Which is the collection's refusal, not the codec's.
+        Err(CollectionError::NoRecords) => Vec::new(),
+        Err(refused) => return Err(by_class(refused.java_class(), refused.message())),
+    };
     parsed.retain(|segment| {
         in_traversal(
             intervals.as_deref(),
@@ -1164,8 +1177,7 @@ pub fn funcotate_segments(parser: &Parser) -> Outcome {
             segment.start as i64,
         );
         let reference_allele = fe::Allele(String::from_utf8_lossy(&base).to_string());
-        let alternate =
-            fe::Allele(fs::allele_of(fs::call_of(&segment.annotations_map())).to_string());
+        let alternate = fe::Allele(fs::allele_of(fs::call_of(&segment.annotations)).to_string());
         // The attributes: END, then every annotation renamed through the mapping.
         let mut attributes: Vec<(String, String)> =
             vec![("END".to_string(), segment.end.to_string())];
@@ -1327,7 +1339,7 @@ pub fn funcotate_segments(parser: &Parser) -> Outcome {
 /// and the renderer's builder, which copies that map into one sized for it before it adds
 /// `FUNCOTATION`. The encoder refuses the first undeclared key it meets in that order.
 fn segment_attribute_order(
-    annotations: &[(String, String)],
+    annotations: &std::collections::BTreeMap<String, String>,
     mapping: &[(String, String)],
     attributes: &[(String, String)],
 ) -> Result<Vec<String>, Thrown> {
@@ -1335,7 +1347,7 @@ fn segment_attribute_order(
     let crowded = |error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}"));
     let mut converted: JavaHashMap<String, ()> = JavaHashMap::new();
     converted.insert("END".to_string(), ());
-    for (key, _) in annotations {
+    for key in annotations.keys() {
         converted.insert(key.clone(), ());
     }
     converted.check().map_err(crowded)?;
@@ -1384,113 +1396,6 @@ fn segment_vc_string(variant: &fe::Variant, attributes: &[(String, String)]) -> 
             .collect::<Vec<_>>()
             .join(", ")
     )
-}
-
-/// One segment of the file: its locus and its annotations, in column order.
-struct Segment {
-    contig: String,
-    start: i32,
-    end: i32,
-    annotations: Vec<(String, String)>,
-}
-
-impl Segment {
-    fn annotations_map(&self) -> std::collections::BTreeMap<String, String> {
-        self.annotations.iter().cloned().collect()
-    }
-}
-
-/// `AnnotatedIntervalCodec` over a segment file: `@` lines skipped, the first other line the
-/// columns, the locus columns found by the default config's names.
-fn parse_segments(text: &str, path: &str) -> Result<Vec<Segment>, Thrown> {
-    const CONTIG: [&str; 12] = [
-        "CONTIG",
-        "contig",
-        "Chromosome",
-        "chrom",
-        "chromosome",
-        "Chrom",
-        "seqname",
-        "seqnames",
-        "CHROM",
-        "target_contig",
-        "segment_contig",
-        "chr",
-    ];
-    const START: [&str; 14] = [
-        "START",
-        "start",
-        "Start",
-        "Start_Position",
-        "start_position",
-        "chromStart",
-        "segment_start",
-        "Start_position",
-        "target_start",
-        "Position",
-        "position",
-        "pos",
-        "POS",
-        "segment_start",
-    ];
-    const END: [&str; 16] = [
-        "END",
-        "end",
-        "End",
-        "End_Position",
-        "end_position",
-        "chromEnd",
-        "segment_end",
-        "End_position",
-        "target_end",
-        "stop",
-        "Stop",
-        "Position",
-        "position",
-        "pos",
-        "POS",
-        "segment_end",
-    ];
-    let mut lines = text.lines().filter(|line| !line.starts_with('@'));
-    let Some(header) = lines.next() else {
-        return Ok(Vec::new());
-    };
-    let columns: Vec<&str> = header.split('\t').collect();
-    let find = |names: &[&str]| {
-        names
-            .iter()
-            .find_map(|n| columns.iter().position(|c| c == n))
-    };
-    let (Some(contig), Some(start), Some(end)) = (find(&CONTIG), find(&START), find(&END)) else {
-        return Err(Thrown::user(format!(
-            "The segment file {path} has no contig, start or end column this port recognises."
-        )));
-    };
-    let mut out = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        let number = |i: usize| {
-            fields
-                .get(i)
-                .and_then(|v| v.parse::<i32>().ok())
-                .unwrap_or(0)
-        };
-        out.push(Segment {
-            contig: fields.get(contig).unwrap_or(&"").to_string(),
-            start: number(start),
-            end: number(end),
-            annotations: columns
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != contig && *i != start && *i != end)
-                .map(|(i, c)| (c.to_string(), fields.get(i).unwrap_or(&"").to_string()))
-                .collect(),
-        });
-    }
-    Ok(out)
 }
 
 /// `Funcotator`: a VCF annotated from a folder of data sources.
