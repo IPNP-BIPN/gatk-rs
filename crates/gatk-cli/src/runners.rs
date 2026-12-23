@@ -22849,7 +22849,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
                         return false;
                     }
                     // One off the reference is refused, inert or not.
-                    let mut fields = line.split('\t');
+                    let mut fields = crate::vcf_stream::columns(line);
                     let name = fields.next().unwrap_or_default();
                     if name != contig {
                         contig = name.to_string();

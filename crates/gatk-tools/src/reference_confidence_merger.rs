@@ -381,58 +381,64 @@ fn vc_depth(vc: &VariantContext) -> Result<i64, MergeError> {
 /// samples' integer MIN_DPs, every PL non-empty over a ploidy of one or two.
 pub fn is_plain_reference_block(line: &str, samples: usize) -> bool {
     // One pass over the bytes: a stream's every line comes through here.
-    let number = |text: &[u8]| (1..=9).contains(&text.len()) && text.iter().all(u8::is_ascii_digit);
-    let value =
-        |number: &[u8]| (number.iter()).fold(0, |n, digit| n * 10 + u32::from(digit - b'0'));
-    let mut fields = line.as_bytes().split(|byte| *byte == b'\t');
-    let [chrom, pos, id, reference, alternate, qual, filter, info, format] =
-        std::array::from_fn(|_| fields.next().unwrap_or(b""));
-    // Where PL is among each sample's five values.
-    let pl_at = match format {
-        b"GT:DP:GQ:MIN_DP:PL" => 4,
-        b"GT:GQ:MIN_DP:PL:DP" => 3,
-        _ => return false,
-    };
-    let site = !chrom.is_empty()
-        && chrom[0] != b'#'
-        && number(pos)
-        && value(pos) > 0
-        && id == b"."
-        && !reference.is_empty()
-        && reference.iter().all(|base| b"ACGTN".contains(base))
-        && alternate == b"<NON_REF>"
-        && qual == b"."
-        && filter == b"."
-        && (info == b"."
-            || (info.strip_prefix(b"END="))
-                .is_some_and(|end| number(end) && value(pos) <= value(end)));
-    let sample = |column: &[u8]| {
-        let gt = column.iter().position(|byte| *byte == b':');
-        let (ploidy, rest) = match gt.map(|end| (&column[..end], &column[end + 1..])) {
-            Some((b"0" | b".", rest)) => (1, rest),
-            Some((b"0/0" | b"./.", rest)) => (2, rest),
-            _ => return false,
-        };
-        // The four values after GT: the last runs to the column's end, so a fifth `:` fails it.
-        let mut values = rest.splitn(4, |byte| *byte == b':');
-        (1..5).all(|at| {
-            let Some(value) = values.next() else {
-                return false;
-            };
-            if at == pl_at {
-                let mut count = 0;
-                value.split(|byte| *byte == b',').all(|item| {
-                    count += 1;
-                    number(item)
-                }) && count == ploidy + 1
-            } else {
-                number(value)
+    fn text(rest: &mut &[u8], text: &[u8]) -> bool {
+        let after = rest.strip_prefix(text);
+        *rest = after.unwrap_or(rest);
+        after.is_some()
+    }
+    fn number(rest: &mut &[u8]) -> Option<u32> {
+        let (mut value, mut digits) = (0, 0);
+        while let Some(digit @ b'0'..=b'9') = rest.get(digits) {
+            if digits == 9 {
+                return None;
             }
+            value = value * 10 + u32::from(digit - b'0');
+            digits += 1;
+        }
+        *rest = &rest[digits..];
+        (digits > 0).then_some(value)
+    }
+    let rest = &mut line.as_bytes();
+    let site = |rest: &mut &[u8]| {
+        let chrom = rest.iter().position(|byte| *byte == b'\t')?;
+        if chrom == 0 || rest[0] == b'#' {
+            return None;
+        }
+        *rest = &rest[chrom + 1..];
+        let start = number(rest).filter(|start| *start > 0)?;
+        let bases = rest.strip_prefix(b"\t.\t")?;
+        let reference = (bases.iter()).take_while(|base| b"ACGTN".contains(base));
+        *rest = &bases[Some(reference.count()).filter(|count| *count > 0)?..];
+        let block = text(rest, b"\t<NON_REF>\t.\t.\t")
+            && (text(rest, b".\t")
+                || text(rest, b"END=")
+                    && number(rest).is_some_and(|end| start <= end)
+                    && text(rest, b"\t"));
+        // Where PL is among each sample's five values.
+        match block {
+            true if text(rest, b"GT:DP:GQ:MIN_DP:PL") => Some(4),
+            true if text(rest, b"GT:GQ:MIN_DP:PL:DP") => Some(3),
+            _ => None,
+        }
+    };
+    let Some(pl_at) = site(rest) else {
+        return false;
+    };
+    let sample = |rest: &mut &[u8]| {
+        let ploidy = if text(rest, b"\t0/0:") || text(rest, b"\t./.:") {
+            2
+        } else if text(rest, b"\t0:") || text(rest, b"\t.:") {
+            1
+        } else {
+            return false;
+        };
+        (1..5).all(|at| {
+            (at == 1 || text(rest, b":"))
+                && number(rest).is_some()
+                && (at != pl_at || (0..ploidy).all(|_| text(rest, b",") && number(rest).is_some()))
         })
     };
-    site && samples >= 1
-        && (0..samples).all(|_| fields.next().is_some_and(sample))
-        && fields.next().is_none()
+    samples >= 1 && (0..samples).all(|_| sample(rest)) && rest.is_empty()
 }
 
 /// `Object.toString()` of a decoded attribute: a string is itself, a list is `[a, b]`.

@@ -423,19 +423,31 @@ impl Records<'_> {
     }
 }
 
+/// `line.split('\t')` for the first columns, which are short: a search of its own for each costs
+/// more than reading their bytes.
+pub fn columns(line: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(line);
+    std::iter::from_fn(move || {
+        let line = rest?;
+        let end = line.bytes().position(|byte| byte == b'\t');
+        rest = end.map(|end| &line[end + 1..]);
+        Some(&line[..end.unwrap_or(line.len())])
+    })
+}
+
 /// A record line's contig, start and, unless it takes decoding an `END`, stop.
 fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
-    let mut fields = line.split('\t');
+    let mut fields = columns(line);
     let contig = fields.next()?;
     let start: i64 = fields.next()?.parse().ok()?;
     let reference = fields.nth(1)?;
     let info = fields.nth(3)?;
     // A GVCF's block has its `END` there and nothing else.
-    let end = info.strip_prefix("END=").and_then(number).map(i64::from);
-    let has_end = info.split(';').any(|field| field.starts_with("END"));
-    let stop = match end {
+    let stop = match info.strip_prefix("END=").and_then(number).map(i64::from) {
         Some(end) if start <= end => end,
-        _ if has_end => return Some((contig, start, None)),
+        _ if info.split(';').any(|field| field.starts_with("END")) => {
+            return Some((contig, start, None));
+        }
         _ => start + reference.len() as i64 - 1,
     };
     Some((contig, start, Some(stop)))
@@ -449,7 +461,7 @@ fn ordinary(line: &str, genotypes: bool) -> bool {
             |base: u8| matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N');
         !allele.is_empty() && allele.bytes().all(plain)
     };
-    let mut fields = line.split('\t');
+    let mut fields = columns(line);
     let mut next = || fields.next().unwrap_or("");
     let (contig, start, id, reference) = (next(), next(), next(), next());
     let (alternates, quality, filter, info) = (next(), next(), next(), next());
