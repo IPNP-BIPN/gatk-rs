@@ -91,6 +91,8 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     let truth_path = dir.join("truth.vcf");
     std::fs::write(&truth_path, section(&text, "vcf", "truth")).expect("the truth");
     let truth = truth_path.to_string_lossy().to_string();
+    let outcome = gatk_cli::run(&["IndexFeatureFile", "-I", &truth].map(str::to_string));
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
     let runs: Vec<(&str, &str, Vec<&str>, Vec<&str>)> = vec![
         ("test", &paired, vec!["test"], vec![]),
         (

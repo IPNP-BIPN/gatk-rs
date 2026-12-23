@@ -35,7 +35,7 @@ use crate::reference_confidence_model::{calculate_ref_confidence_records, RefRec
 
 use crate::genotyping_engine::GenotypingEngine;
 use crate::hc_genotyping::{
-    assign_genotype_likelihoods_full, BamoutTags, CallAnnotator, HcGenotypingArguments,
+    assign_genotype_likelihoods_full, BamoutTags, CallAnnotator, Features, HcGenotypingArguments,
     RegionResources,
 };
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
@@ -1120,25 +1120,29 @@ pub enum Ahead {
 }
 
 /// [`genotype_region`] on any thread, for a region whose calls hang on nothing before it: they
-/// draw from no generator and drop no `*` an earlier deletion may cover. Not for a bamout, whose
+/// draw from no generator, drop no `*` an earlier deletion may cover and ask for no feature that
+/// could not be read ahead (`resources`). Not for a bamout, whose
 /// regions are written in order.
 pub fn genotype_ahead(
     prepared: Prepared,
     context: &CallRegionContext<'_>,
     engine: &GenotypingEngine,
     annotator: &crate::variant_annotator_engine::Engine,
-    resources: &RegionResources,
+    resources: Option<&RegionResources>,
 ) -> Result<Ahead, RegionAssemblyError> {
     let mut g = match prepared {
         Prepared::Genotype(g) => g,
         done => return Ok(Ahead::InTurn(done)),
+    };
+    let Some(resources) = resources else {
+        return Ok(Ahead::InTurn(Prepared::Genotype(g)));
     };
     let mut engine = engine.apart();
     let untouched = gatk_engine::java_random::JavaRandom::new(0);
     let mut random = untouched.clone();
     let annotator = CallAnnotator {
         engine: annotator,
-        resources,
+        resources: Features::Read(resources),
         random: &mut random,
     };
     let calls = region_calls(&mut g, context, &mut engine, Some(annotator), None);
@@ -1217,6 +1221,7 @@ fn region_calls(
         g.assembly.full_reference_with_padding(),
         &g.ref_loc,
         g.genotyping_region.span(),
+        g.region.padded_span(),
         context.contig_bases.len() as i32,
         annotator,
         &g.filtered,
@@ -1229,7 +1234,7 @@ fn region_calls(
         &g.given,
         bamout_tags,
     )
-    .map_err(|e| RegionAssemblyError::Calling(format!("{e:?}")))
+    .map_err(engine_failure)
 }
 
 /// In reference-confidence mode, the flanks and the per-base records around the calls.

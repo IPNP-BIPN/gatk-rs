@@ -48,11 +48,13 @@ use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
-use crate::genotype_gvcfs::StartingIn;
 use crate::genotyping_engine::{EngineError, GenotypePriors, GenotypingEngine};
 use crate::variant_annotator_engine::{Engine as AnnotatorEngine, Site};
 use crate::variant_trim::reverse_trim_alleles;
 use gatk_engine::java_random::JavaRandom;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// The `HaplotypeCallerArgumentCollection` fields the genotyping engine reads.
 #[derive(Debug, Clone)]
@@ -114,45 +116,146 @@ impl ContaminationDownsampling {
     }
 }
 
-/// The feature inputs the annotator's overlap annotator queries at each call.
-#[derive(Debug, Clone, Default)]
+/// `ReadWalker.FEATURE_CACHE_LOOKAHEAD`: how far past its interval a query reads.
+pub const FEATURE_LOOKAHEAD: i32 = 1000;
+
+/// A feature input the annotator's overlap annotator queries at each call.
+pub trait OverlapInput {
+    /// The records over `span`, read before it is known whether a call asks for them. `None` when a
+    /// line [`FEATURE_LOOKAHEAD`] past it or nearer is one the reference refuses: only the query
+    /// itself says whether it reads that far.
+    fn read_ahead(&self, span: &SimpleInterval) -> Option<Vec<VariantContext>>;
+
+    /// `FeatureContext.getValues`: the records over `span`, `before` being the last query that read
+    /// the file.
+    fn query(
+        &self,
+        before: Option<&SimpleInterval>,
+        span: &SimpleInterval,
+    ) -> Result<Vec<VariantContext>, EngineError>;
+}
+
+/// What a query found, for a name or two and any thread.
+type Records = Arc<Vec<VariantContext>>;
+
+/// The feature inputs the calls' overlap annotator queries, over the span of each call's region.
+#[derive(Clone, Default)]
 pub struct VariantResources {
-    /// Each overlap name's records, in the annotator's `overlap_names` order.
-    pub overlaps: Vec<FeatureRecords>,
-    pub dbsnp: Option<FeatureRecords>,
+    /// Each overlap name's input, in the annotator's `overlap_names` order: the `--dbsnp` file is
+    /// one input under two names.
+    overlaps: Vec<Rc<dyn OverlapInput>>,
+    dbsnp: Option<Rc<dyn OverlapInput>>,
+    /// The last query of the calls made so far that read the files, from where they are read on.
+    filled: RefCell<Option<SimpleInterval>>,
 }
 
 impl VariantResources {
-    /// What the calls of a region spanning `span` can ask.
-    pub fn of(&self, span: &SimpleInterval) -> RegionResources {
-        // `--dbsnp` is asked once for both its names: a cursor does not go back.
-        let mut read: Vec<(&FeatureRecords, std::sync::Arc<StartingIn>)> = Vec::new();
+    pub fn new(overlaps: Vec<Rc<dyn OverlapInput>>, dbsnp: Option<Rc<dyn OverlapInput>>) -> Self {
+        VariantResources {
+            overlaps,
+            dbsnp,
+            filled: RefCell::default(),
+        }
+    }
+
+    /// What the calls of a region can ask, `span` being the region's with its padding.
+    pub fn of(&self, span: &SimpleInterval) -> Option<RegionResources> {
+        let mut read: Vec<(&Rc<dyn OverlapInput>, Records)> = Vec::new();
         let mut records = |input| {
-            if let Some((_, known)) = read.iter().find(|(r, _)| std::rc::Rc::ptr_eq(r, input)) {
-                return known.clone();
+            if let Some((_, known)) = read.iter().find(|(r, _)| Rc::ptr_eq(r, input)) {
+                return Some(known.clone());
             }
-            let (from, to) = (i64::from(span.start), i64::from(span.end));
-            let found = std::sync::Arc::new(input.starting_in(&span.contig, from, to));
+            let found = Arc::new(input.read_ahead(span)?);
             read.push((input, found.clone()));
-            found
+            Some(found)
         };
-        RegionResources {
-            overlaps: self.overlaps.iter().map(&mut records).collect(),
-            dbsnp: self.dbsnp.as_ref().map(&mut records),
+        Some(RegionResources {
+            dbsnp: match &self.dbsnp {
+                Some(input) => Some(records(input)?),
+                None => None,
+            },
+            overlaps: (self.overlaps.iter())
+                .map(&mut records)
+                .collect::<Option<_>>()?,
+            span: span.clone(),
+            asked: Cell::new(false),
+        })
+    }
+
+    /// The calls of `region` are made: what they asked, the queries that follow come after.
+    pub fn follow(&self, region: &RegionResources) {
+        if region.asked.get() {
+            self.fill(&region.span);
+        }
+    }
+
+    /// `FeatureCache.cacheHit`, else the cache filled by a query of `span`.
+    fn fill(&self, span: &SimpleInterval) {
+        let mut filled = self.filled.borrow_mut();
+        match &mut *filled {
+            Some(last)
+                if last.contig == span.contig
+                    && last.start <= span.start
+                    && span.end <= last.end.saturating_add(FEATURE_LOOKAHEAD) =>
+            {
+                last.start = span.start;
+            }
+            last => *last = Some(span.clone()),
         }
     }
 }
 
-/// [`VariantResources`]' records that start in one region.
-#[derive(Debug, Clone, Default)]
+/// The records of [`VariantResources`] over one region, for a call made on any thread.
+#[derive(Debug, Clone)]
 pub struct RegionResources {
-    overlaps: Vec<std::sync::Arc<StartingIn>>,
-    dbsnp: Option<std::sync::Arc<StartingIn>>,
+    overlaps: Vec<Records>,
+    dbsnp: Option<Records>,
+    span: SimpleInterval,
+    /// Whether a call asked for them.
+    asked: Cell<bool>,
 }
 
-/// One feature input's records by where they start, read as the calls advance when it is indexed.
-/// The `--dbsnp` file is one input under two names.
-pub type FeatureRecords = std::rc::Rc<crate::genotype_gvcfs::Dbsnp>;
+/// Where the overlap annotator finds the records over a call's region.
+#[derive(Clone, Copy)]
+pub enum Features<'a> {
+    Read(&'a RegionResources),
+    /// Asked for as each call is made, in the calls' order.
+    InTurn(&'a VariantResources),
+}
+
+/// The `--dbsnp` records, then each overlap name's.
+type Overlapping = (Option<Records>, Vec<Records>);
+
+/// `FeatureContext.getValues(input, start)`.
+fn starting_at(records: &[VariantContext], start: i64) -> Vec<&VariantContext> {
+    (records.iter())
+        .filter(|record| record.start == start)
+        .collect()
+}
+
+impl Features<'_> {
+    /// `annotateRsID`'s query, then `annotateOverlaps`', over `span`.
+    fn over(self, span: &SimpleInterval) -> Result<Overlapping, EngineError> {
+        let inputs = match self {
+            Features::Read(region) => {
+                region.asked.set(true);
+                return Ok((region.dbsnp.clone(), region.overlaps.clone()));
+            }
+            Features::InTurn(inputs) => inputs,
+        };
+        let query = |input: &Rc<dyn OverlapInput>| {
+            input
+                .query(inputs.filled.borrow().as_ref(), span)
+                .map(Arc::new)
+        };
+        let dbsnp = inputs.dbsnp.as_ref().map(query).transpose()?;
+        let overlaps = (inputs.overlaps.iter())
+            .map(query)
+            .collect::<Result<_, _>>()?;
+        inputs.fill(span);
+        Ok((dbsnp, overlaps))
+    }
+}
 
 /// The DRAGEN genotype models' switches.
 #[derive(Debug, Clone)]
@@ -228,7 +331,7 @@ pub fn assign_genotype_likelihoods(
 /// `QualByDepth` draws from.
 pub struct CallAnnotator<'a> {
     pub engine: &'a AnnotatorEngine,
-    pub resources: &'a RegionResources,
+    pub resources: Features<'a>,
     pub random: &'a mut JavaRandom,
 }
 
@@ -256,6 +359,7 @@ pub fn assign_genotype_likelihoods_annotated(
         reference,
         ref_loc,
         active_region_window,
+        active_region_window,
         contig_length,
         annotator,
         &[],
@@ -266,9 +370,9 @@ pub fn assign_genotype_likelihoods_annotated(
     )
 }
 
-/// `assignGenotypeLikelihoods` as `callRegion` runs it: with the annotations, and with each
-/// sample's reads filtered before genotyping, which the annotations still see
-/// (`addEvidence(overlappingFilteredReads, 0)`) wherever they overlap a call.
+/// `assignGenotypeLikelihoods` as `callRegion` runs it: with the annotations, whose features are
+/// asked for over `features`, and with each sample's reads filtered before genotyping, which the
+/// annotations still see (`addEvidence(overlappingFilteredReads, 0)`) wherever they overlap a call.
 #[allow(clippy::too_many_arguments)]
 pub fn assign_genotype_likelihoods_full(
     engine: &mut GenotypingEngine,
@@ -279,6 +383,7 @@ pub fn assign_genotype_likelihoods_full(
     reference: &[u8],
     ref_loc: &SimpleInterval,
     active_region_window: &SimpleInterval,
+    features: &SimpleInterval,
     contig_length: i32,
     mut annotator: Option<CallAnnotator<'_>>,
     filtered_reads: &[Vec<BamRecord>],
@@ -584,24 +689,16 @@ pub fn assign_genotype_likelihoods_full(
                             .collect();
                         for_annotation.add_evidence(s, &overlapping, 0.0);
                     }
-                    // `featureContext.getValues(input, start)`: the records that start where the
-                    // call does.
-                    let unread = |message| EngineError::Runtime {
-                        class: "htsjdk.tribble.TribbleException".to_string(),
-                        message,
-                    };
-                    let resources = annotator.resources;
-                    let overlaps = (resources.overlaps.iter())
-                        .map(|records| records.at(call.start).map_err(unread))
-                        .collect::<Result<_, _>>()?;
-                    let dbsnp = (resources.dbsnp.as_ref())
-                        .map(|records| records.at(call.start).map_err(unread))
-                        .transpose()?;
+                    // `annotateRsID`, then `annotateOverlaps`, over the region's features: the
+                    // records that start where the call does.
+                    let (dbsnp, overlaps) = annotator.resources.over(features)?;
                     let site = Site {
                         likelihoods: &for_annotation,
                         window: (i64::from(ref_loc.start), reference),
-                        overlaps,
-                        dbsnp,
+                        overlaps: (overlaps.iter())
+                            .map(|records| starting_at(records, call.start))
+                            .collect(),
+                        dbsnp: (dbsnp.as_ref()).map(|records| starting_at(records, call.start)),
                         resources: Vec::new(),
                         // `preFilteringAlleleLikelihoods`, which without `--flow-filter-alleles`
                         // is the matrix genotyped here, its haplotypes the ones given event maps.

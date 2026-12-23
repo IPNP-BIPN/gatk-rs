@@ -29,6 +29,9 @@
 //! with its FORMAT keys recomputed and sorted, even when nothing was asked for; only a record the
 //! walker skips, over an ambiguous reference base, keeps the file's own genotype text.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use gatk_annotation::allele_pseudo_depth as a_pd;
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_annotation::info_annotation::{AnnotationValue, InfoFieldAnnotation};
@@ -156,6 +159,31 @@ pub struct PedigreeArguments {
     /// `--denovo-parent-gq-threshold` and `--denovo-depth-threshold`.
     pub parent_gq_threshold: i32,
     pub depth_threshold: i32,
+}
+
+impl PedigreeArguments {
+    /// `PedigreeAnnotation.getFounderGenotypes`: every genotype, or only the founders' when there are
+    /// founders. Those are looked up by name, and htsjdk's lookup answers with the last genotype of a
+    /// name: a sample that GenotypeGVCFs wrote twice into a record it walks by locus counts once.
+    pub(crate) fn founders<'a>(&self, vc: &'a VariantContext) -> Cow<'a, VariantContext> {
+        if self.founder_ids.is_empty() {
+            return Cow::Borrowed(vc);
+        }
+        // Where the last genotype of each name is: a later one takes the place of an earlier one.
+        let last: HashMap<&str, usize> = (vc.genotypes.iter().enumerate())
+            .map(|(at, genotype)| (genotype.sample_name.as_str(), at))
+            .collect();
+        let mut kept: Vec<usize> = (self.founder_ids.iter())
+            .filter_map(|founder| last.get(founder.as_str()).copied())
+            .collect();
+        kept.sort_unstable();
+        // `--founder-id` may name one sample twice, which the reference's set holds once.
+        kept.dedup();
+        let mut subset = vc.clone();
+        subset.genotypes =
+            GenotypesContext::new(kept.iter().map(|at| vc.genotypes[*at].clone()).collect());
+        Cow::Owned(subset)
+    }
 }
 
 impl Engine {
@@ -585,7 +613,7 @@ fn annotate_raw(
     }
 }
 
-fn annotate_info(
+pub(crate) fn annotate_info(
     entry: &Entry,
     vc: &VariantContext,
     site: &Site<'_>,
@@ -593,21 +621,6 @@ fn annotate_info(
     pedigree: &PedigreeArguments,
     flow_order: Option<&str>,
 ) -> Result<Vec<(String, Value)>, EngineError> {
-    // `getFounderGenotypes`: every genotype, or only the founders' when there are founders.
-    let founders_only = |vc: &VariantContext| -> VariantContext {
-        if pedigree.founder_ids.is_empty() {
-            return vc.clone();
-        }
-        let mut subset = vc.clone();
-        subset.genotypes = GenotypesContext::new(
-            vc.genotypes
-                .iter()
-                .filter(|g| pedigree.founder_ids.contains(&g.sample_name))
-                .cloned()
-                .collect(),
-        );
-        subset
-    };
     use gatk_annotation as a;
     let likelihoods = Some(site.likelihoods);
     let from_trait = |annotation: &dyn InfoFieldAnnotation| {
@@ -653,7 +666,7 @@ fn annotate_info(
         "CountNs" => from_trait(&a::coverage::CountNs),
         "Coverage" => from_trait(&a::coverage::Coverage),
         "ExcessHet" => {
-            let founders = founders_only(vc);
+            let founders = pedigree.founders(vc);
             if !founders.genotypes.is_empty() && founders.is_variant() {
                 no_likelihoods(&founders)?;
             }
@@ -663,7 +676,7 @@ fn annotate_info(
         "FragmentLength" => per_allele(&a::per_allele::FragmentLength, vc, site)?,
         "GenotypeSummaries" => from_trait(&a::site_statistics::GenotypeSummaries),
         "InbreedingCoeff" => {
-            let founders = founders_only(vc);
+            let founders = pedigree.founders(vc);
             if founders.genotypes.len() >= a::heterozygosity::INBREEDING_MIN_SAMPLES
                 && founders.is_variant()
             {
@@ -892,24 +905,18 @@ fn flow_values(
         bases: site.window.1,
     };
     let computed = flow::annotate(vc, &window, flow_order.unwrap_or(flow::DEFAULT_FLOW_ORDER));
+    let refused = |refusal: flow::Refusal| EngineError::Runtime {
+        class: refusal.java_class().to_string(),
+        message: refusal.message(),
+    };
     if name == "CycleSkipStatus" {
         // Computed whatever the flow order, so a motif list that ran off the window throws; written
         // only with an actual flow order, which the annotation requires.
-        return match computed.cycle_skip {
-            Err(flow::CycleSkipError::MissingMotifList) => Err(EngineError::Runtime {
-                class: "java.lang.NullPointerException".to_string(),
-                message: "Cannot invoke \"java.util.List.get(int)\"".to_string(),
-            }),
-            Err(flow::CycleSkipError::KeyFromNullMotif) => Err(EngineError::Runtime {
-                class: "org.broadinstitute.hellbender.exceptions.GATKException".to_string(),
-                message: "baseArrayToKey periodGuard tripped".to_string(),
-            }),
-            Ok(css) if flow_order.is_some() => Ok(vec![(
-                "X_CSS".to_string(),
-                Value::List(css.into_iter().map(Value::Str).collect()),
-            )]),
-            Ok(_) => Ok(Vec::new()),
-        };
+        let css = computed.cycle_skip.map_err(refused)?;
+        let css = Value::List(css.into_iter().map(Value::Str).collect());
+        return Ok((flow_order.map(|_| ("X_CSS".to_string(), css)))
+            .into_iter()
+            .collect());
     }
     let strings = |values: &[String]| Value::List(values.iter().cloned().map(Value::Str).collect());
     let optional_strings = |values: &[Option<String>]| {
@@ -933,25 +940,22 @@ fn flow_values(
                     .collect(),
             ),
         )),
-        "HmerIndelLength" => out.push((
-            "X_HIL".to_string(),
-            Value::List(
-                computed
-                    .hmer_indel_length
-                    .iter()
-                    .map(|n| Value::Int(i64::from(*n)))
-                    .collect(),
-            ),
-        )),
-        "HmerIndelNuc" => out.push((
-            "X_HIN".to_string(),
-            optional_strings(&computed.hmer_indel_nuc),
-        )),
+        "HmerIndelLength" => {
+            if let Some(hmer) = computed.hmer.map_err(refused)? {
+                let lengths = hmer.length.iter().map(|n| Value::Int(i64::from(*n)));
+                out.push(("X_HIL".to_string(), Value::List(lengths.collect())));
+            }
+        }
+        "HmerIndelNuc" => {
+            if let Some(hmer) = computed.hmer.map_err(refused)? {
+                out.push(("X_HIN".to_string(), optional_strings(&hmer.nuc)));
+            }
+        }
         "HmerMotifs" => {
             if let Some(left) = &computed.left_motif {
                 out.push(("X_LM".to_string(), strings(left)));
             }
-            if let Some(right) = &computed.right_motif {
+            if let Some(right) = &computed.right_motif.map_err(refused)? {
                 out.push(("X_RM".to_string(), optional_strings(right)));
             }
         }
@@ -961,9 +965,8 @@ fn flow_values(
             }
         }
         _ => {
-            if let Some(kind) = computed.variant_type {
-                out.push(("VARIANT_TYPE".to_string(), Value::Str(kind)));
-            }
+            let kind = computed.variant_type.map_err(refused)?;
+            out.push(("VARIANT_TYPE".to_string(), Value::Str(kind)));
         }
     }
     Ok(out)

@@ -1135,7 +1135,9 @@ pub(super) fn first_refusal(
     intervals: &[SimpleInterval],
     shard_size: i32,
 ) -> Result<(), Thrown> {
-    if flag(parser, "shuffle") {
+    // `--strict` cuts the reads a second time, by its regions, and never shuffles that.
+    let shuffle = flag(parser, "shuffle");
+    if shuffle && !flag(parser, "strict") {
         return Ok(());
     }
     if let Some((None, contig)) = first {
@@ -1145,7 +1147,7 @@ pub(super) fn first_refusal(
         ));
     }
     // `-L unmapped` alone leaves no shard, and so no task.
-    if first.is_none() && !intervals.is_empty() {
+    if !shuffle && first.is_none() && !intervals.is_empty() {
         let master = scalar(parser, "spark-master").unwrap_or_else(|| "local[*]".to_string());
         let slices = master
             .strip_prefix("local[")

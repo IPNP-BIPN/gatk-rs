@@ -3,7 +3,7 @@
 //! What the codec refuses is refused when a query reads it, and not before.
 
 use super::*;
-use crate::vcf_stream::{Body, Failure, LineReader, Records, LOOKAHEAD};
+use crate::vcf_stream::{line_span, Body, Failure, LineReader, Met, Records};
 use gatk_tools::base_recalibrator::KnownSites;
 use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
 use gatk_tools::variant_filtration::Mask;
@@ -14,9 +14,20 @@ use htsjdk_vcf::reader::VcfFile;
 use htsjdk_vcf::variant::VariantContext;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
+
+/// `VariantWalkerBase.DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES`: how far past its interval a query
+/// that the feature cache does not answer reads.
+const LOOKAHEAD: i32 = 100_000;
+
+/// `ReadWalker.FEATURE_CACHE_LOOKAHEAD` and `FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES`: the
+/// same for a read or a locus walker, a caller or a Spark tool.
+const READS_LOOKAHEAD: i32 = gatk_tools::hc_genotyping::FEATURE_LOOKAHEAD;
+
+/// The same for [`VariantQueries::read_ahead`], so that few regions make it read again.
+const AHEAD_LOOKAHEAD: i32 = 1 << 16;
 
 /// A codec, with what the file's header gives it.
 enum Codec {
@@ -45,6 +56,106 @@ enum Index {
     Bcf,
     /// An empty `.tbi`, which htsjdk reads as an index of no contig.
     Unnamed,
+}
+
+impl Index {
+    /// The lines a query of `contig:start-end` decodes, each with its block's number, until `take`
+    /// answers `false`, which ends that block.
+    fn read(
+        &mut self,
+        path: &str,
+        (contig, start, end): (&str, i32, i32),
+        take: &mut dyn FnMut(usize, &str) -> Result<bool, Thrown>,
+    ) -> Result<(), Thrown> {
+        let unread = |error: String| {
+            Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                format!(
+                    "Error querying file {} over interval {contig}:{start}-{end}: {error}",
+                    absolute_path(path)
+                ),
+            )
+        };
+        // Both readers take `start - 1`.
+        match self {
+            Index::Bcf | Index::Unnamed => {}
+            Index::Text(index, file) => {
+                let mut line = String::new();
+                // A contig the index does not name has no feature.
+                let blocks = index.blocks(contig, start - 1, end).unwrap_or_default();
+                for (number, block) in blocks.iter().enumerate() {
+                    let mut lines = (file.seek(SeekFrom::Start(block.start as u64)))
+                        .and_then(|_| file.try_clone())
+                        .map(|file| BufReader::new(file.take(block.size as u64)))
+                        .map(|block| LineReader::new(Box::new(block), false))
+                        .map_err(|error| unread(error.to_string()))?;
+                    while (lines.next_line(&mut line)).map_err(|error| unread(error.to_string()))?
+                        && take(number, &line)?
+                    {}
+                }
+            }
+            Index::BlockCompressed(reader) => {
+                for line in reader.query_name(contig, start - 1, end) {
+                    let line = line.map_err(|error| unread(error.message()))?;
+                    if !take(0, &String::from_utf8_lossy(&line))? {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether htsjdk reads, for a query of one of `intervals`, a line of the VCF at `path` that does not
+/// say where it is, the last one before it that does being of `contig` and starting at `start`.
+pub(super) fn read_unplaced(
+    path: &str,
+    intervals: &[gatk_engine::interval::SimpleInterval],
+    (contig, start): (&str, i64),
+) -> bool {
+    let Ok(FeatureQueries {
+        index: Some(mut index),
+        ..
+    }) = FeatureQueries::open(path)
+    else {
+        return true;
+    };
+    for interval in intervals {
+        // A query that reads a line after the one looked for, and not that one, starts past it, and
+        // so do those of the intervals that follow.
+        let mut past = false;
+        let asked = (&interval.contig[..], interval.start, interval.end);
+        let read = index.read(path, asked, &mut |_, line| match line_span(line) {
+            Some((name, from, _)) => {
+                past |= name != contig || from > start;
+                Ok(from <= i64::from(interval.end))
+            }
+            None if line.starts_with('#') => Ok(true),
+            None => Err(streamed_run_restart()),
+        });
+        if read.is_err() {
+            return true;
+        }
+        if past {
+            break;
+        }
+    }
+    false
+}
+
+/// `FeatureDataSource.queryAndPrefetch` of a file that has no index.
+pub(super) fn unindexed(path: &str) -> Thrown {
+    Thrown::user(format!(
+        "Input {path} must support random access to enable queries by interval. If it's a file, \
+         please index it using the bundled tool IndexFeatureFile"
+    ))
+}
+
+/// `Math.addExact`, by which `FeatureContext` widens a query and `FeatureDataSource` looks ahead.
+pub(super) fn add_exact(end: i32, bases: i32) -> Result<i32, Thrown> {
+    (end.checked_add(bases))
+        .ok_or_else(|| Thrown::non_user("java.lang.ArithmeticException", "integer overflow"))
 }
 
 pub(super) struct FeatureQueries {
@@ -170,7 +281,7 @@ impl FeatureQueries {
             codec,
             lines: 0,
             index,
-            lookahead: LOOKAHEAD as i32,
+            lookahead: LOOKAHEAD,
             cached: None,
             records: VecDeque::new(),
             found,
@@ -178,10 +289,9 @@ impl FeatureQueries {
         }
     }
 
-    /// The same file for a read or a locus walker, or a Spark tool: `ReadWalker
-    /// .FEATURE_CACHE_LOOKAHEAD` and `FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES`.
+    /// The same file with [`READS_LOOKAHEAD`].
     pub(super) fn for_reads(mut self) -> Self {
-        self.lookahead = 1000;
+        self.lookahead = READS_LOOKAHEAD;
         self
     }
 
@@ -242,53 +352,22 @@ impl FeatureQueries {
             }
         }
         let path = &self.path;
-        let end = end.saturating_add(self.lookahead);
-        let unread = |error: String| {
-            Thrown::non_user(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                format!(
-                    "Error querying file {} over interval {contig}:{start}-{end}: {error}",
-                    absolute_path(path)
-                ),
-            )
-        };
-        // Both readers take `start - 1`; the lines each decodes for the query, and what stopped it.
-        let (mut texts, mut broken) = (Vec::new(), None);
-        match &mut self.index {
-            None => {
-                return Err(Thrown::user(format!(
-                    "Input {path} must support random access to enable queries by interval. If \
-                     it's a file, please index it using the bundled tool IndexFeatureFile"
-                )))
-            }
-            Some(Index::Bcf | Index::Unnamed) => return Ok(()),
-            Some(Index::Text(index, file)) => {
-                // A contig the index does not name has no feature.
-                for block in index.blocks(contig, start - 1, end).unwrap_or_default() {
-                    let mut bytes = Vec::new();
-                    file.seek(SeekFrom::Start(block.start as u64))
-                        .and_then(|_| file.take(block.size as u64).read_to_end(&mut bytes))
-                        .map_err(|error| unread(error.to_string()))?;
-                    texts.push(String::from_utf8_lossy(&bytes).into_owned());
-                }
-            }
-            Some(Index::BlockCompressed(reader)) => {
-                let mut text = String::new();
-                for line in reader.query_name(contig, start - 1, end) {
-                    match line {
-                        Ok(line) => {
-                            text.push_str(&String::from_utf8_lossy(&line));
-                            text.push('\n');
-                        }
-                        Err(error) => broken = Some(unread(error.message())),
-                    }
-                }
-                texts.push(text);
-            }
+        let index = self.index.as_mut().ok_or_else(|| unindexed(path))?;
+        let end = add_exact(end, self.lookahead)?;
+        // The lines the codec decodes for the query, and what stopped it.
+        let mut texts: Vec<String> = Vec::new();
+        let read = index.read(path, (contig, start, end), &mut |block, line| {
+            texts.resize(block + 1, String::new());
+            texts[block].push_str(line);
+            texts[block].push('\n');
+            Ok(true)
+        });
+        self.cached = Some((contig.to_string(), start, end));
+        if matches!(index, Index::Bcf) {
+            return Ok(());
         }
         self.last = self.found.len();
         self.records.clear();
-        self.cached = Some((contig.to_string(), start, end));
         let mut place = format!("at the first queried after {contig}:{start}");
         // The first feature a query gives names the contig it is taken to be on, and one on another
         // ends the block.
@@ -310,7 +389,7 @@ impl FeatureQueries {
                 }
             }
         }
-        broken.map_or(Ok(()), Err)
+        read
     }
 
     /// Whether [`Self::sites`] can read the file: a VCF or a BED that has an index.
@@ -329,55 +408,32 @@ impl FeatureQueries {
         end: i32,
         sites: &mut KnownSites,
     ) -> Option<()> {
-        let end = end.saturating_add(self.lookahead);
+        let end = add_exact(end, self.lookahead).ok()?;
         let codec = &self.codec;
         let genotypes = matches!(codec, Codec::Vcf(file) if !file.header.samples.is_empty());
-        // Whether the line after this one is read too.
-        let mut take = |line: &[u8]| -> Option<bool> {
-            let line = String::from_utf8_lossy(line);
-            let plain = match codec {
-                Codec::Vcf(_) => known_sites::plain_site_span(&line, genotypes),
-                _ => None,
-            };
-            let (from, to) = match plain {
-                Some((name, from, to)) if name == contig => (from as i32, to as i32),
-                _ => match codec.features(&line, 0).next() {
-                    None => return Some(true),
-                    Some(Ok((name, from, to, _))) if name == contig => (from, to),
-                    _ => return None,
-                },
-            };
-            if from <= end && start <= to {
-                sites.push(contig, from, to);
-            }
-            Some(from <= end)
-        };
-        match self.index.as_mut()? {
-            Index::Bcf | Index::Unnamed => {}
-            Index::BlockCompressed(reader) => {
-                for line in reader.query_name(contig, start - 1, end) {
-                    if !take(&line.ok()?)? {
-                        break;
-                    }
+        let query = (contig, start, end);
+        let read = self
+            .index
+            .as_mut()?
+            .read(&self.path, query, &mut |_, line| {
+                let plain = match codec {
+                    Codec::Vcf(_) => known_sites::plain_site_span(line, genotypes),
+                    _ => None,
+                };
+                let (from, to) = match plain {
+                    Some((name, from, to)) if name == contig => (from as i32, to as i32),
+                    _ => match codec.features(line, 0).next() {
+                        None => return Ok(true),
+                        Some(Ok((name, from, to, _))) if name == contig => (from, to),
+                        _ => return Err(streamed_run_restart()),
+                    },
+                };
+                if from <= end && start <= to {
+                    sites.push(contig, from, to);
                 }
-            }
-            Index::Text(index, file) => {
-                for block in index.blocks(contig, start - 1, end).unwrap_or_default() {
-                    file.seek(SeekFrom::Start(block.start as u64)).ok()?;
-                    let mut input = BufReader::new(file.take(block.size as u64));
-                    let mut line = Vec::new();
-                    while input.read_until(b'\n', &mut line).ok()? > 0 {
-                        let ending = line.iter().rev().take_while(|byte| b"\r\n".contains(byte));
-                        line.truncate(line.len() - ending.count());
-                        if !take(&line)? {
-                            break;
-                        }
-                        line.clear();
-                    }
-                }
-            }
-        }
-        Some(())
+                Ok(from <= end)
+            });
+        read.ok()
     }
 
     /// The spans of the features overlapping `contig:start-end`.
@@ -492,6 +548,320 @@ impl Codec {
             },
             Codec::Unindexed => Box::new(std::iter::empty()),
         }
+    }
+}
+
+/// A `FeatureInput<VariantContext>` that is a VCF: its header, and its records left in the file.
+pub(super) struct VariantInput {
+    pub(super) path: String,
+    pub(super) file: Box<htsjdk_vcf::reader::VcfFile>,
+    lines: usize,
+    index: Option<Index>,
+}
+
+impl VariantInput {
+    pub(super) fn open(path: &str) -> Result<Self, Thrown> {
+        let FeatureQueries {
+            codec,
+            lines,
+            index,
+            ..
+        } = FeatureQueries::open(path)?;
+        let features = match codec {
+            Codec::Vcf(file) => {
+                return Ok(VariantInput {
+                    path: path.to_string(),
+                    file,
+                    lines,
+                    index,
+                })
+            }
+            Codec::Bed => "BEDFeature",
+            Codec::IntervalList(_) => "Interval",
+            Codec::Table => "TableFeature",
+            Codec::Gff3 => "Gff3Feature",
+            Codec::Unindexed => "Feature",
+        };
+        Err(Thrown {
+            failure: gatk_tools::main_entry::Failure::User,
+            exception: "org.broadinstitute.hellbender.exceptions.UserException$WrongFeatureType",
+            message: Some(format!(
+                "File {} is of the wrong type. It should contain Features of type VariantContext, \
+                 but instead contains Features of type(s): [{features}]",
+                java_path_uri(path)
+            )),
+        })
+    }
+
+    /// The input to be asked where the features about each driving record are, whose genotypes are
+    /// what `calls` says.
+    pub(super) fn queries(&mut self, calls: Calls) -> VariantQueries<'_> {
+        let records = Records::new(Body::Text("".lines()), &self.file, self.lines);
+        VariantQueries {
+            path: &self.path,
+            index: self.index.as_mut(),
+            records: calls.of(records, &self.file),
+            cached: None,
+            cut: None,
+            lookahead: LOOKAHEAD,
+            stretch: None,
+            most: HELD_TEXT,
+            held: VecDeque::new(),
+        }
+    }
+}
+
+/// How much text of the records past a driving one is held, whatever the look-ahead covers.
+const HELD_TEXT: usize = 32 << 20;
+
+/// `FeatureDataSource.queryAndPrefetch` over a [`VariantInput`], for a variant walker. A query that
+/// the last one does not answer reads the file as far as GATK's cache does, and refuses what the
+/// codec refuses there; what it finds is held as text, and decoded once a driving record meets it.
+pub(super) struct VariantQueries<'a> {
+    path: &'a str,
+    index: Option<&'a mut Index>,
+    records: Records<'a>,
+    /// What the cache covers: from the last driving record to where the last read stopped.
+    cached: Option<(String, i32, i32)>,
+    /// The start of the first record of it that is not held, past `most` bytes of the others.
+    cut: Option<i64>,
+    lookahead: i32,
+    stretch: Option<Stretch>,
+    most: usize,
+    /// Its records, but for those a driving record has gone past, in the file's order.
+    held: VecDeque<Held>,
+}
+
+struct Held {
+    start: i64,
+    stop: i64,
+    line: String,
+    record: Option<VariantContext>,
+}
+
+/// The lines of a block compressed VCF where a caller's queries are: they come in order and read a
+/// kilobase or two each, so the file is read once for the 64 kb of them, and not from the start of
+/// the index's window for each.
+#[derive(Default)]
+struct Stretch {
+    over: Option<(String, i32, i32)>,
+    /// Each line's start and stop, and the furthest stop up to it, in the file's order.
+    lines: Vec<(i64, i64, i64, String)>,
+}
+
+impl Stretch {
+    /// [`Index::read`] of `contig:start-end`, about `most` bytes of lines past it being held.
+    fn read(
+        &mut self,
+        index: &mut Index,
+        path: &str,
+        (contig, start, end): (&str, i32, i32),
+        most: usize,
+        take: &mut dyn FnMut(usize, &str) -> Result<bool, Thrown>,
+    ) -> Result<(), Thrown> {
+        let within =
+            |(name, from, to): &(String, i32, i32)| name == contig && *from <= start && end <= *to;
+        if !self.over.as_ref().is_some_and(within) {
+            self.lines.clear();
+            let mut to = end.saturating_add(1 << 16);
+            let (mut reach, mut text) = (0, 0);
+            let read = index.read(path, (contig, start, to), &mut |_, line| {
+                let (from, stop) = tabix_span(line).ok_or_else(streamed_run_restart)?;
+                if text > most && from > i64::from(end) {
+                    to = from as i32 - 1;
+                    return Ok(false);
+                }
+                text += line.len();
+                reach = stop.max(reach);
+                self.lines.push((from, stop, reach, line.to_string()));
+                Ok(true)
+            });
+            self.over = read.is_ok().then(|| (contig.to_string(), start, to));
+        }
+        if self.over.is_none() {
+            // What cannot be read may be past the query.
+            return index.read(path, (contig, start, end), take);
+        }
+        let (start, end) = (i64::from(start), i64::from(end));
+        let first = (self.lines).partition_point(|&(_, _, reach, _)| reach < start);
+        for (from, stop, _, line) in &self.lines[first..] {
+            if *from > end || (*stop >= start && !take(0, line)?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The first and last bases of a VCF's line as `TabixReader.getIntv` has them.
+fn tabix_span(line: &str) -> Option<(i64, i64)> {
+    let mut fields = line.split('\t');
+    let start: i64 = fields.nth(1)?.parse().ok()?;
+    let reference = fields.nth(1)?;
+    let info = fields.nth(3)?;
+    let end = (info.strip_prefix("END=")).or_else(|| Some(info.split_once(";END=")?.1));
+    let stop = match end {
+        Some(end) => end.split(';').next()?.parse().ok()?,
+        None => start + reference.len() as i64 - 1,
+    };
+    Some((start, stop))
+}
+
+impl VariantQueries<'_> {
+    /// See [`FeatureQueries::for_reads`].
+    pub(super) fn look_ahead_for_reads(&mut self) {
+        self.lookahead = READS_LOOKAHEAD;
+        self.stretch = matches!(self.index, Some(Index::BlockCompressed(_))).then(Default::default);
+    }
+
+    /// [`Self::query`] for a call that may not come, by a reader of its own: what the query of any
+    /// call there could read has been read, and was not refused.
+    pub(super) fn read_ahead(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
+        let far = add_exact(end, READS_LOOKAHEAD)?;
+        let read = |(cached, from, to): &(String, i32, i32)| {
+            cached == contig && *from <= start && far <= *to
+        };
+        if !self.cached.as_ref().is_some_and(read) {
+            // A read that is refused leaves nothing held.
+            self.cached = None;
+        }
+        self.lookahead = AHEAD_LOOKAHEAD;
+        self.query(contig, start, end)
+    }
+
+    /// The query of `contig:start-end`, whose answer is in [`Self::found`].
+    pub(super) fn query(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
+        match &mut self.cached {
+            Some((cached, from, to)) if cached == contig && *from <= start && end <= *to => {
+                *from = start;
+                let covered = *to;
+                if self.cut.is_some_and(|cut| cut <= i64::from(end)) {
+                    self.read((contig, start, end), Some(covered))?;
+                } else {
+                    self.go_past(start.into());
+                }
+            }
+            _ => self.read((contig, start, end), None)?,
+        }
+        for held in (self.held.iter_mut()).take_while(|held| held.start <= i64::from(end)) {
+            if held.record.is_none() {
+                let record = self.records.record(&held.line);
+                held.record = Some(
+                    record.map_err(|failure| refused_line(self.path, &held.line, failure, ""))?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// `FeatureCache.trimToNewStartPosition`.
+    fn go_past(&mut self, start: i64) {
+        let mut over = Vec::new();
+        while self.held.front().is_some_and(|held| held.start < start) {
+            over.extend(self.held.pop_front().filter(|held| held.stop >= start));
+        }
+        while let Some(held) = over.pop() {
+            self.held.push_front(held);
+        }
+    }
+
+    /// The records from `start` on, those up to `end` held at least. All that the cache is to cover
+    /// is read, unless it is `covered`, as far as that: then nothing past what is held.
+    fn read(
+        &mut self,
+        (contig, start, end): (&str, i32, i32),
+        covered: Option<i32>,
+    ) -> Result<(), Thrown> {
+        let Self {
+            path,
+            index: Some(index),
+            records,
+            cut,
+            lookahead,
+            stretch,
+            most,
+            held,
+            ..
+        } = self
+        else {
+            return Err(unindexed(self.path));
+        };
+        let to = covered.map_or_else(|| add_exact(end, *lookahead), Ok)?;
+        held.clear();
+        *cut = None;
+        let mut text = 0;
+        // The first feature a query gives names the contig it is taken to be on, and one on another
+        // ends the block; so does one past the query.
+        let mut named: Option<String> = None;
+        let mut last = None;
+        let mut take = |_: usize, line: &str| -> Result<bool, Thrown> {
+            if covered.is_some() && cut.is_some() {
+                return Ok(false);
+            }
+            let met = records.met(line).map_err(|failure| {
+                let place = match (&named, last) {
+                    (Some(name), Some((from, stop))) => {
+                        format!("just after record at: {name}:{from}-{stop}")
+                    }
+                    _ => format!("at the first queried after {contig}:{start}"),
+                };
+                refused_line(path, line, failure, &place)
+            })?;
+            let Some(Met {
+                start: from,
+                stop,
+                record,
+            }) = met
+            else {
+                return Ok(true);
+            };
+            let name = line.split('\t').next().unwrap_or_default();
+            if from > i64::from(to) || named.as_ref().is_some_and(|named| named != name) {
+                return Ok(false);
+            }
+            if stop < i64::from(start) {
+                return Ok(true);
+            }
+            named.get_or_insert_with(|| name.to_string());
+            last = Some((from, stop));
+            if text > *most && from > i64::from(end) {
+                cut.get_or_insert(from);
+            }
+            if cut.is_none() {
+                text += line.len();
+                held.push_back(Held {
+                    start: from,
+                    stop,
+                    line: line.to_string(),
+                    record,
+                });
+            }
+            Ok(true)
+        };
+        let place = (contig, start, to);
+        match stretch {
+            Some(stretch) => stretch.read(index, path, place, *most, &mut take)?,
+            None => index.read(path, place, &mut take)?,
+        }
+        self.cached = Some((contig.to_string(), start, to));
+        Ok(())
+    }
+
+    /// The records the last query, which ended at `end`, found, in the file's order.
+    pub(super) fn found(&self, end: i64) -> impl Iterator<Item = &VariantContext> {
+        (self.held.iter())
+            .take_while(move |held| held.start <= end)
+            .filter_map(|held| held.record.as_ref())
+    }
+}
+
+/// What the reader of the VCF at `path` throws at a `line` its codec refuses, `place` saying where.
+fn refused_line(path: &str, line: &str, failure: Failure, place: &str) -> Thrown {
+    match failure {
+        Failure::Record(error) => {
+            unread_line(Some(path), line, error.class(), error.message(), place)
+        }
+        Failure::Read(error) => broken_input(path, error),
     }
 }
 
@@ -625,4 +995,67 @@ fn has_unread_format(path: &str) -> bool {
         ]
         .iter()
         .any(|extension| path.ends_with(extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A query finds what a scan of the records does, through either index, however little text past
+    /// it is held and however far it looks ahead.
+    #[test]
+    fn a_query_finds_what_a_scan_does() {
+        let mut text = "##fileformat=VCFv4.2\n\
+                        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop\">\n\
+                        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+            .to_string();
+        for contig in ["1", "2"] {
+            for index in 0..400 {
+                let start = 1 + 700 * index;
+                // One in nine reaches over the twenty that follow it.
+                let end = start + if index % 9 == 0 { 14_000 } else { index % 5 };
+                text += &format!("{contig}\t{start}\t.\tA\t<DEL>\t.\t.\tEND={end}\n");
+            }
+        }
+        let whole = htsjdk_vcf::reader::read_vcf(&text).unwrap().records;
+        let directory = std::env::temp_dir().join(format!("gatk-side-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for name in ["side.vcf", "side.vcf.gz"] {
+            let path = directory.join(name).to_string_lossy().into_owned();
+            if name.ends_with(".gz") {
+                let mut writer = htsjdk_bgzf::BgzfWriter::new(File::create(&path).unwrap());
+                writer.write_all(text.as_bytes()).unwrap();
+                writer.finish().unwrap();
+            } else {
+                std::fs::write(&path, &text).unwrap();
+            }
+            let indexed = crate::run(&["IndexFeatureFile".into(), "-I".into(), path.clone()]);
+            assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+            let ways = [HELD_TEXT, 3000, 0].map(|most| [(most, false), (most, true)]);
+            for (most, for_reads) in ways.concat() {
+                let mut input = VariantInput::open(&path).ok().unwrap();
+                let mut queries = input.queries(Calls::Read);
+                queries.most = most;
+                if for_reads {
+                    queries.look_ahead_for_reads();
+                }
+                for contig in ["1", "2", "3"] {
+                    for start in (1..300_000).step_by(1_234) {
+                        let end = start + start % 900;
+                        assert!(queries.query(contig, start, end).is_ok());
+                        let found: Vec<_> = queries.found(end.into()).collect();
+                        let (from, to) = (i64::from(start), i64::from(end));
+                        let expected: Vec<_> = (whole.iter())
+                            .filter(|record| record.contig == contig)
+                            .filter(|record| record.start <= to && record.stop >= from)
+                            .collect();
+                        let way = format!("{name} {most} {for_reads}");
+                        assert_eq!(found, expected, "{way} {contig}:{start}-{end}");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }
