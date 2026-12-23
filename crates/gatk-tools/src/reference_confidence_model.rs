@@ -597,6 +597,7 @@ fn ref_vs_any(
         terms,
         informative: vec![0; bases.calls.len()],
         sums: vec![0.0; bases.calls.len() * terms.width],
+        room: Default::default(),
     };
     for &read in &bases.reads {
         adding.add(read)?;
@@ -628,6 +629,8 @@ struct RefVsAny<'b, 'a> {
     informative: Vec<u8>,
     /// By base, its likelihoods and the count of its reads. Those under a call are not looked at.
     sums: Vec<f64>,
+    /// Room for the next read's [`informative_bases`].
+    room: (Vec<bool>, Vec<i32>),
 }
 
 impl<'a> RefVsAny<'_, 'a> {
@@ -649,6 +652,9 @@ impl<'a> RefVsAny<'_, 'a> {
             }
         })
         .map_err(malformed)?;
+        if let Some(bits) = informative {
+            self.room.0 = bits;
+        }
         match soft_clips {
             Some(Err(error)) => Err(error),
             _ => Ok(()),
@@ -668,8 +674,8 @@ impl<'a> RefVsAny<'_, 'a> {
         let offset = cigar_modified_offset(&run.first);
         if informative.is_none() {
             let first = loci.clone().find(|&at| self.asks(at));
-            let bits = |first| self.informative_bases(run.first.read, offset + first - at, first);
-            *informative = first.map(bits);
+            *informative = first
+                .map(|first| self.informative_bases(run.first.read, offset + first - at, first));
         }
         // A base that no longer asks is past the cap already.
         let bits = informative.as_ref().and_then(|bits| bits.get(offset..));
@@ -734,13 +740,16 @@ impl<'a> RefVsAny<'_, 'a> {
     }
 
     /// [`informative_bases`] of a read whose base `offset` lies on the base `at`, which asks.
-    fn informative_bases(&self, read: &BamRecord, offset: usize, at: usize) -> Vec<bool> {
+    fn informative_bases(&mut self, read: &BamRecord, offset: usize, at: usize) -> Vec<bool> {
         let (bases, size) = (
             self.bases,
             self.arguments.indel_informative_depth_indel_size,
         );
         let reference = (bases.ref_bases, bases.plain);
-        informative_bases(read, offset, reference, bases.ref_start + at, size)
+        let mut bits = std::mem::take(&mut self.room.0);
+        let room = (&mut bits, &mut self.room.1);
+        informative_bases(read, offset, reference, bases.ref_start + at, size, room);
+        bits
     }
 }
 
@@ -887,21 +896,23 @@ fn aligned_one_to_one(read: &BamRecord) -> (Cow<'_, [u8]>, Cow<'_, [u8]>) {
 /// `ref_start`: true where no indel of up to `max_indel_size` bases explains the read better than
 /// its alignment. Past its end all are false.
 ///
-/// `plain` is [`Bases::plain`] of `ref_bases`.
+/// `plain` is [`Bases::plain`] of `ref_bases`. The bits go into `bits`; `baseline` is room.
 fn informative_bases(
     read: &BamRecord,
     read_start: usize,
     (ref_bases, plain): (&[u8], bool),
     ref_start: usize,
     max_indel_size: usize,
-) -> Vec<bool> {
+    (bits, baseline): (&mut Vec<bool>, &mut Vec<i32>),
+) {
+    bits.clear();
     let read_length = read.read_bases.len();
     if read_length < read_start + max_indel_size || ref_bases.len() < ref_start + max_indel_size {
-        return Vec::new();
+        return;
     }
     let (bases, quals) = aligned_one_to_one(read);
     if bases.len() <= read_start + max_indel_size {
-        return Vec::new();
+        return;
     }
     let reference_shorter = bases.len() > ref_bases.len() - ref_start + read_start;
     let last = if reference_shorter {
@@ -913,15 +924,15 @@ fn informative_bases(
 
     let aligned = (&bases[read_start..], &quals[read_start..]);
     let reference = &ref_bases[ref_start..];
-    let baseline = baseline_mismatch_qualities(aligned, reference, plain);
+    baseline_mismatch_qualities(aligned, reference, plain, baseline);
     // True where an indel is plausible, until all of them are flipped.
-    let mut bits = vec![false; bases.len()];
+    bits.resize(bases.len(), false);
     let marked = last.min(past_break);
     for indel_size in 1..=max_indel_size {
         for (read_shift, ref_shift) in [(0, indel_size), (indel_size, 0)] {
             let marked = &mut bits[read_start.min(marked)..marked];
             traverse_for_indel_mismatches(
-                marked, aligned, reference, &baseline, read_shift, ref_shift,
+                marked, aligned, reference, baseline, read_shift, ref_shift,
             );
         }
     }
@@ -931,7 +942,6 @@ fn informative_bases(
     if last < past_break && reference_shorter {
         bits[last - 1] = false;
     }
-    bits
 }
 
 /// `calculateBaselineMMQualities`: from each position on, the summed quality of the mismatches
@@ -940,10 +950,12 @@ fn baseline_mismatch_qualities(
     (bases, quals): (&[u8], &[u8]),
     reference: &[u8],
     plain: bool,
-) -> Vec<i32> {
+    results: &mut Vec<i32>,
+) {
     const TOGETHER: usize = 16;
     let n = bases.len().min(reference.len());
-    let mut results = vec![0; n];
+    // Every one is written below.
+    results.resize(n, 0);
     let mut sum = 0i32;
     let blocks = (results.rchunks_mut(TOGETHER))
         .zip(
@@ -966,7 +978,6 @@ fn baseline_mismatch_qualities(
             *result = sum;
         }
     }
-    results
 }
 
 /// `traverseEndOfReadForIndelMismatches`: walking back from the end of the read with an insertion
@@ -1378,6 +1389,7 @@ pub(crate) mod tests {
     fn the_bases_with_no_plausible_indel_are_the_references() {
         let mut random = JavaRandom::new(5);
         let (mut set, mut clear, mut odd) = (0, 0, 0);
+        let (mut got, mut baseline) = (Vec::new(), Vec::new());
         for round in 0..200 {
             let mut reference = random_bases(&mut random, 160 + round);
             if round % 3 == 0 {
@@ -1403,7 +1415,8 @@ pub(crate) mod tests {
                     read.read_bases[at] = *base;
                 }
                 let plain = !ref_bases.iter().any(|&base| is_mismatch(base, base));
-                let got = informative_bases(read, offset, (&ref_bases, plain), start, size);
+                let room = (&mut got, &mut baseline);
+                informative_bases(read, offset, (&ref_bases, plain), start, size, room);
                 let expected = java::informative_bases(read, offset, &ref_bases, start, size);
                 for at in 0..got.len().max(expected.len()) {
                     let [got, expected] = [&got, &expected].map(|bits| bits.get(at) == Some(&true));

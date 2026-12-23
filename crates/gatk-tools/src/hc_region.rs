@@ -14,6 +14,7 @@
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::assembly_based_caller_utils::{finalize_region, FinalizeArguments, FinalizeError};
 use gatk_engine::assembly_region::AssemblyRegion;
+use gatk_engine::assembly_region_iterator::drop_for_the_next;
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimResult};
 use gatk_engine::assembly_result_set::{AssemblyResultSet, ResultSetError};
 use gatk_engine::haplotype::Haplotype;
@@ -1351,7 +1352,7 @@ fn reference_model_for_no_variation(
             one_sample || own() == Some(sample.as_str())
         })
         .collect();
-    calculate_ref_confidence_records(
+    let records = calculate_ref_confidence_records(
         ref_bases,
         region.span(),
         padded.start,
@@ -1361,8 +1362,9 @@ fn reference_model_for_no_variation(
         &[],
         &context.genotyping.ref_confidence,
         context.genotyping.population.as_ref(),
-    )
-    .map_err(engine_failure)
+    );
+    drop_for_the_next(region);
+    records.map_err(engine_failure)
 }
 
 /// A reference exception as `class: message`, with the class fully qualified, which is how the

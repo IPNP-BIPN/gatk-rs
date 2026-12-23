@@ -248,11 +248,59 @@ pub struct TraversedRegion {
     shared: Vec<Arc<BamRecord>>,
 }
 
+thread_local! {
+    /// Reads that nothing needs any more, whose allocations the copies of the next region take.
+    static ROOM: std::cell::RefCell<Vec<BamRecord>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// The most reads kept for that by a thread, some 200 KiB.
+const MOST_ROOM: usize = 256;
+
+/// Drops a region, and keeps the allocations of its reads for the next [`TraversedRegion::fill`] on
+/// this thread.
+pub fn drop_for_the_next(mut region: AssemblyRegion) {
+    ROOM.with_borrow_mut(|room| {
+        let free = MOST_ROOM - room.len();
+        room.extend(region.take_reads().into_iter().take(free));
+    });
+}
+
+/// A copy of `read` in the allocations of another.
+fn copy_into(room: BamRecord, read: &BamRecord) -> BamRecord {
+    let (mut read_name, mut cigar) = (room.read_name, room.cigar);
+    let (mut read_bases, mut base_qualities) = (room.read_bases, room.base_qualities);
+    read_name.clone_from(&read.read_name);
+    cigar.elements.clone_from(&read.cigar.elements);
+    read_bases.clone_from(&read.read_bases);
+    base_qualities.clone_from(&read.base_qualities);
+    BamRecord {
+        read_name,
+        flags: read.flags,
+        reference_index: read.reference_index,
+        alignment_start: read.alignment_start,
+        mapping_quality: read.mapping_quality,
+        cigar,
+        mate_reference_index: read.mate_reference_index,
+        mate_alignment_start: read.mate_alignment_start,
+        inferred_insert_size: read.inferred_insert_size,
+        read_bases,
+        base_qualities,
+        tags: read.tags.clone(),
+    }
+}
+
 impl TraversedRegion {
     /// The region's own copies of its reads added to it, on any thread; nothing the second time.
     pub fn fill(&mut self, header: &SamHeader) -> Result<(), RegionError> {
         let shared = std::mem::take(&mut self.shared);
-        let reads = shared.into_iter().map(Arc::unwrap_or_clone).collect();
+        let reads = ROOM.with_borrow_mut(|room| {
+            let own = |read| {
+                Arc::try_unwrap(read).unwrap_or_else(|read| match room.pop() {
+                    Some(room) => copy_into(room, &read),
+                    None => BamRecord::clone(&read),
+                })
+            };
+            shared.into_iter().map(own).collect()
+        });
         self.region.add_all(reads, header)
     }
 }
@@ -653,4 +701,56 @@ fn contig_of<'h>(record: &BamRecord, header: &'h SamHeader) -> &'h str {
         .ok()
         .and_then(|index| header.sequences.get(index))
         .map_or("null", |sequence| sequence.name.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use htsjdk_bam::header::SequenceRecord;
+    use htsjdk_bam::tag::{Tag, TagValue};
+
+    fn read(name: &str, cigar: &str, bases: &[u8]) -> BamRecord {
+        let mut read = BamRecord {
+            read_name: name.to_string(),
+            flags: 0x10,
+            reference_index: 0,
+            alignment_start: 40 + bases.len() as i32,
+            mapping_quality: bases.len() as u8,
+            cigar: htsjdk_bam::text_parse::parse_cigar(cigar).unwrap(),
+            mate_reference_index: 0,
+            mate_alignment_start: 7,
+            inferred_insert_size: -(bases.len() as i32),
+            read_bases: bases.to_vec(),
+            base_qualities: bases.iter().map(|base| base % 41).collect(),
+            tags: Default::default(),
+        };
+        let group = TagValue::Str(format!("group of {name}"));
+        read.tags.insert(Tag::new(b"RG"), group);
+        read
+    }
+
+    #[test]
+    fn a_copy_in_the_place_of_another_read_is_the_read() {
+        let mut header = SamHeader::default();
+        header.sequences.push(SequenceRecord::new("1", 1000));
+        let span = SimpleInterval::new("1", 1, 200).unwrap();
+        let short = Arc::new(read("a", "4M", b"ACGT"));
+        let long = Arc::new(read("another", "3S4M2D2M", b"TTTGGCAAC"));
+        // Each is copied in the place of the other, after the first round.
+        for shared in [vec![short.clone(), long.clone()], vec![long.clone(), long]]
+            .into_iter()
+            .cycle()
+            .take(6)
+        {
+            let mut traversed = TraversedRegion {
+                region: AssemblyRegion::new(span.clone(), span.clone(), true).unwrap(),
+                is_active: true,
+                shared: shared.clone(),
+            };
+            traversed.fill(&header).unwrap();
+            let expected: Vec<BamRecord> = shared.iter().map(|read| (**read).clone()).collect();
+            assert_eq!(traversed.region.reads(), expected);
+            drop_for_the_next(traversed.region);
+        }
+    }
 }
