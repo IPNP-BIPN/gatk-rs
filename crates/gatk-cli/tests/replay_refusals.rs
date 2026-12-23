@@ -663,3 +663,81 @@ fn an_index_lists_the_contigs_the_merged_header_drops() {
         "{index}"
     );
 }
+
+/// `SelectVariantsIntegrationTest.testRepeatedLineSelectionAndExludeFiltered`: a depth or a quality
+/// written -1 is none, in the sum of the depths and in the genotype written.
+#[test]
+fn a_depth_of_minus_one_is_no_depth() {
+    let dir = std::env::temp_dir().join(format!("replay-depth-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    let text = "##fileformat=VCFv4.2\n##contig=<ID=1,length=100>\n\
+                ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n\
+                ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+                ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n\
+                ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"q\">\n\
+                #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\n\
+                1\t10\t.\tG\tA\t9\t.\tDP=9\tGT:DP:GQ\t0/1:19:7\t./.:-1:-1\t0/1:4:5\n";
+    std::fs::write(path("in.vcf"), text).unwrap();
+    let (input, output) = (path("in.vcf"), path("out.vcf"));
+    let command = [
+        "SelectVariants",
+        "-V",
+        &input,
+        "-O",
+        &output,
+        "-sn",
+        "A",
+        "-sn",
+        "B",
+    ];
+    assert_eq!(refusal(&command), (0, String::new()));
+    let written = std::fs::read_to_string(&output).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let record: Vec<&str> = written.lines().last().unwrap().split('\t').collect();
+    assert!(record[7].ends_with("DP=19"), "{written}");
+    assert_eq!(record[8..], ["GT:DP:GQ", "0/1:19:7", "./."], "{written}");
+}
+
+/// `SVAnnotateIntegrationTest.testSVAnnotate`, whose BED is block compressed.
+#[test]
+fn a_block_compressed_bed_is_read_as_the_plain_one() {
+    let dir = std::env::temp_dir().join(format!("replay-bed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    let text = "##fileformat=VCFv4.2\n##ALT=<ID=DEL,Description=\"d\">\n\
+                ##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n\
+                ##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"t\">\n\
+                ##contig=<ID=chr1,length=9000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                chr1\t100\ta\tN\t<DEL>\t.\t.\tEND=900;SVTYPE=DEL\n";
+    std::fs::write(path("in.vcf"), text).unwrap();
+    let bed = b"chr1\t300\t400\tDNase\n";
+    std::fs::write(path("a.bed"), bed).unwrap();
+    std::fs::write(
+        path("a.bed.gz"),
+        gatk_engine::bgzf::compress(bed, 5).unwrap(),
+    )
+    .unwrap();
+    let annotated = ["a.bed", "a.bed.gz"].map(|name| {
+        let output = path("out.vcf");
+        let (input, bed) = (path("in.vcf"), path(name));
+        let command = [
+            "SVAnnotate",
+            "-V",
+            &input,
+            "--non-coding-bed",
+            &bed,
+            "-O",
+            &output,
+        ];
+        assert_eq!(refusal(&command), (0, String::new()), "{name}");
+        std::fs::read_to_string(&output).unwrap()
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        annotated[0].contains("PREDICTED_NONCODING_SPAN=DNase"),
+        "{}",
+        annotated[0]
+    );
+    assert_eq!(annotated[0], annotated[1]);
+}

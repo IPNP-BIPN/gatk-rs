@@ -271,7 +271,7 @@ impl FeatureIntervals for RegisteredCodecs {
 /// `BlockCompressedInputStream` when the path carries one of `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`,
 /// and as it is otherwise. `None` for a file that cannot be read, or one the extension calls
 /// block compressed and that is not BGZF.
-fn read_feature_text(path: &Path, name: &str) -> Option<String> {
+pub fn read_feature_text(path: &Path, name: &str) -> Option<String> {
     if !has_block_compressed_extension(name) {
         return std::fs::read_to_string(path).ok();
     }

@@ -32072,7 +32072,8 @@ fn sv_annotator(
 
     // `onTraversalStart`: the GTF, then the BED, then the writer.
     let read = |path: &str| {
-        std::fs::read_to_string(path).map_err(|_| {
+        let text = gatk_engine::feature_intervals::read_feature_text(path.as_ref(), path);
+        text.ok_or_else(|| {
             Thrown::user(
                 index_feature_file::Refusal::CouldNotReadInputFile {
                     path: java_absolute_path(path),

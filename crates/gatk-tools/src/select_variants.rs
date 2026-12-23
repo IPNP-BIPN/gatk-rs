@@ -441,6 +441,19 @@ pub fn into_subset(
         return Ok(record);
     }
 
+    // `Genotype.hasGQ` and `hasDP`: a field written -1 is one the genotype does not have.
+    // shortcut: htsjdk-rs's reader is the place for it, for every tool; move it there when decision
+    // 0056 lets that crate change.
+    let mut record = record;
+    for genotype in &mut record.variant.genotypes {
+        genotype.gq = genotype.gq.filter(|gq| *gq != -1);
+        genotype.dp = genotype.dp.filter(|dp| *dp != -1);
+    }
+    let kept_genotypes = || {
+        let columns = record.variant.genotypes.iter().zip(&kept);
+        columns.filter(|(_, kept)| **kept).map(|(call, _)| call)
+    };
+
     // The depth is summed over the kept samples' ORIGINAL genotypes (`originalVC.getGenotype`),
     // so a DP the subsetting clears still counts, skipping the filtered ones, and written only
     // where at least one of them had a DP at all: where none does, the record keeps its own.
