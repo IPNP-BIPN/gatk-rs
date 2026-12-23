@@ -838,3 +838,27 @@ fn an_expression_sees_the_no_calls_of_filtered_genotypes() {
         assert_eq!(records.count(), expected, "{no_calls:?}: {written}");
     }
 }
+
+/// An interval file that is not there, and a file that is none.
+#[test]
+fn a_file_of_no_intervals_is_refused_in_gatks_words() {
+    let input = vcf("no-intervals", &[GOOD]);
+    let text = format!("{input}.txt");
+    std::fs::write(&text, "chr1:1-10\n").expect("a file");
+    let missing = format!("{input}.list");
+    let neither = format!(
+        "Couldn't read file {text}. Error was: The file {text} exists, but does not contain \
+         Features (ie., is not in a supported Feature file format such as vcf, bcf, bed, or \
+         interval_list), and does not have one of the supported interval file extensions ([.list, \
+         .intervals]). Please rename your file with the appropriate extension. If {text} is NOT \
+         supposed to be a file, please move or rename the file at location {text}"
+    );
+    let gone = format!(
+        "Couldn't read file file://{missing}. Error was: The interval file does not exist."
+    );
+    for (intervals, expected) in [(&text, neither), (&missing, gone)] {
+        let (status, stderr) = run(&["CountVariants", "-V", &input, "-L", intervals]);
+        assert_eq!(status, 2, "{stderr}");
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+}
