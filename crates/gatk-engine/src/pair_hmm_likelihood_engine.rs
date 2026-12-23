@@ -270,13 +270,20 @@ impl PairHmmLikelihoodEngine {
                 value
             }
         };
-        for i in 0..qualities.len() {
-            if !self.arguments.disable_cap_read_qualities_to_map_q {
-                qualities[i] = qualities[i].min(mapping_quality);
+        // One loop for each of the three, which the compiler does many bases at a time.
+        let cap = if self.arguments.disable_cap_read_qualities_to_map_q {
+            u8::MAX
+        } else {
+            mapping_quality
+        };
+        let threshold = self.arguments.base_quality_score_threshold;
+        for quality in &mut *qualities {
+            *quality = fixed((*quality).min(cap), threshold);
+        }
+        for of_gaps in [insertion, deletion] {
+            for quality in &mut of_gaps[..qualities.len()] {
+                *quality = fixed(*quality, MIN_USABLE_Q_SCORE as i8);
             }
-            qualities[i] = fixed(qualities[i], self.arguments.base_quality_score_threshold);
-            insertion[i] = fixed(insertion[i], MIN_USABLE_Q_SCORE as i8);
-            deletion[i] = fixed(deletion[i], MIN_USABLE_Q_SCORE as i8);
         }
     }
 
@@ -327,28 +334,41 @@ impl PairHmmLikelihoodEngine {
             for read in &processed {
                 match &self.arguments.dragstr_params {
                     Some(params) => match dragstr_impute(params, &read.bases) {
-                        Ok((gop, gcp)) => imputed.push((gop.clone(), gop, gcp)),
+                        Ok(open_and_on) => imputed.push(open_and_on),
                         Err(error) => {
                             impute_error = Some(LikelihoodEngineError::Dragstr(error));
                             break;
                         }
                     },
-                    None => imputed.push((
-                        read.insertion_qualities.clone(),
-                        read.deletion_qualities.clone(),
-                        vec![self.arguments.gap_continuation_penalty as u8; read.bases.len()],
-                    )),
+                    None => break,
                 }
             }
-            let hmm_reads: Vec<HmmRead<'_>> = processed
+            let longest = processed.iter().map(|read| read.bases.len()).max();
+            let constant =
+                vec![self.arguments.gap_continuation_penalty as u8; longest.unwrap_or(0)];
+            let known = match self.arguments.dragstr_params {
+                Some(_) => imputed.len(),
+                None => processed.len(),
+            };
+            let hmm_reads: Vec<HmmRead<'_>> = processed[..known]
                 .iter()
-                .zip(&imputed)
-                .map(|(read, (insertion, deletion, gap_continuation))| HmmRead {
-                    bases: &read.bases,
-                    quals: &read.qualities,
-                    insertion_quals: insertion,
-                    deletion_quals: deletion,
-                    gap_continuation,
+                .enumerate()
+                .map(|(r, read)| {
+                    let (insertion_quals, deletion_quals, gap_continuation) = match imputed.get(r) {
+                        Some((open, on)) => (open, open, &on[..]),
+                        None => (
+                            &read.insertion_qualities,
+                            &read.deletion_qualities,
+                            &constant[..read.bases.len()],
+                        ),
+                    };
+                    HmmRead {
+                        bases: &read.bases,
+                        quals: &read.qualities,
+                        insertion_quals,
+                        deletion_quals,
+                        gap_continuation,
+                    }
                 })
                 .collect();
             // GKL's kernel takes every haplotype at once, the Java kernel one at a time; either
