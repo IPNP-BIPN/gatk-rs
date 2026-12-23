@@ -82,7 +82,7 @@ a `FILTER` the header does not declare, and `FilterVariantTranches`' of resource
 ## 2. The reference's own tests
 
 `tools/coverage/test_resources.py` replays the tool runs GATK 4.7.0.0's tests make, on both sides:
-2,496 invocations over 196 tools, and 158 tests not extracted, each with its reason (88 of them make
+2,480 invocations over 196 tools, and 158 tests not extracted, each with its reason (88 of them make
 no command a port could be given). 102 of the invocations are of 27 tools gatk-rs does not carry
 (GATK's examples, the walkers its tests declare, Picard's NormalizeFasta) and are not replayed. The
 counts per tool are `tools/coverage/test_resources/measured.json`'s. A replay the reference refuses
@@ -101,12 +101,10 @@ stay, and why:
 |---|---|
 | CompareReferences `testFullAlignmentMode` (6) | the port has no aligner and says so. The reference fails too, but only in the oracle image: the `nucmer` GATK unpacks from its jar needs `libgomp.so.1`, which the image does not install (exit 127). With that library beside it GATK answers |
 | HaplotypeCaller `testPairHMMResultsFile[0]`, `testVCFModeIsConcordantWithGATK3_8Results` (2), HaplotypeCallerSpark's one | they ask for the AVX PairHMM: the reference refuses, the port runs it |
-| AlleleFrequencyQC, VariantRecalibrator `testInGatkLiteDocker` | they write into the test resources, which are mounted read-only |
-| Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` is cut by a shuffle without a seed: the reference differs from itself, and the port draws with a seed of its own. The calls do not move |
-| Funcotator (85 of 87) | they are counted as matches and are none: CI had not fetched the references' archives, so each side only failed to unpack them |
-| GenomicsDBImport `testGenomicsDBImportFileInputsAgainstCombineGVCFMergeContigsToSinglePartition` | the contig merge (section 1) |
-| RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score, a difference of `Math.log10`: HotSpot's x86-64 intrinsic is not its arm64 one, and the port writes what GATK writes on arm64 |
+| Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` is cut by a shuffle without a seed: the reference differs from itself, and the port draws with a seed of its own. The calls do not move. The learned priors of `filteringStats.tsv` differ too, and for `[7]` those of the orientation model: their last digits where it was measured (arm64), the cause not established yet on x86-64 |
+| RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score. The port writes what GATK writes on arm64; that HotSpot's x86-64 `Math.log10` makes the difference is the likely cause, not proved yet |
 | DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts (section 3) |
+| NVScoreVariants `test1DModel`, `test2DModel`, DetermineGermlineContigPloidy `testCase`, GermlineCNVCaller `testCase`, `testCohortWithInputModel` | the reference refuses: the image has no Python environment, or the model an earlier test writes is missing |
 | PileupSpark over a FASTA without a `.fai` | both sides refuse it, GATK in a worker with exit 3 and the name of a folder it draws, the port at the start with exit 2 |
 
 **Refusals in other words**, with GATK's exit status (measured on the native 4.7.0.0 jar, 2026-12-23):
