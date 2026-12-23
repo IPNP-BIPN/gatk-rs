@@ -64,7 +64,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CheckReferenceCompatibility | gatk-rs | oracle-backed | 25 suite | 0 suite | 21/21 (100.0%) | 2 | 2329 probes (+7), 0/11 diverge | 16/16 (1 inapplicable) | 7 | 0 | none | yes |
 | CheckTerminatorBlock | gatk-rs | oracle-backed | 27 suite | 0 suite | 12/12 (100.0%) | 2 | 852 probes (+7), 0/6 diverge | not measured | 5 | 0 | none | tests |
 | CleanSam | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| ClipReads | gatk-rs | oracle-backed | 222 suite | 0 suite | 24/24 (100.0%) | 2 | 2512 probes (+2), 0/13 diverge | 17/17 | 5 | 0 | run_array:md5-of-compressed | quarantine |
+| ClipReads | gatk-rs | oracle-backed | 245 suite | 0 suite | 24/24 (100.0%) | 2 | 2512 probes (+2), 0/13 diverge | 17/17 | 5 | 0 | run_array:md5-of-compressed | quarantine |
 | ClusterCrosscheckMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectAlignmentSummaryMetrics | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectAllelicCounts | gatk-rs | oracle-backed | 6 suite | 0 suite | 22/22 (100.0%) | 2 | 2991 probes (+5), 0/12 diverge | 0/0 (1 unextracted) | 6 | 0 | none | tests |
@@ -123,7 +123,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CountBasesInReference | gatk-rs | oracle-backed | 191 suite | 0 suite | 19/19 (100.0%) | 2 | 2047 probes (+0), 0/6 diverge | 3/3 | 4 | 0 | none | yes |
 | CountBasesSpark | gatk-rs | oracle-backed | 6 | 0 | 20/20 (100.0%) | 2 | 2096 probes (+16), 0/12 diverge | 7/7 | 5 | 0 | none | yes |
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 23/23 (100.0%) | 2 | 2431 probes (+4), 0/10 diverge | 2/2 | 4 | 0 | none | yes |
-| CountReads | gatk-rs | oracle-backed | 36828 suite | 6 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 38/38 | 5 | 0 | none | yes |
+| CountReads | gatk-rs | oracle-backed | 36851 suite | 6 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 38/38 | 5 | 0 | none | yes |
 | CountReadsSpark | gatk-rs | oracle-backed | 24 | 1 | 20/20 (100.0%) | 2 | 2036 probes (+16), 0/10 diverge | 19/19 | 5 | 0 | none | yes |
 | CountVariants | gatk-rs | oracle-backed | 36432 suite | 12 suite | 32/32 (100.0%) | 2 | 2299 probes (+2), 0/9 diverge | 10/10 | 9 | 0 | none | yes |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 21/21 (100.0%) | 2 | 1680 probes (+19), 0/13 diverge | 28/28 | 7 | 0 | none | yes |
@@ -288,7 +288,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | SamToFastqWithTags | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ScatterIntervalsByNs | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ScoreVariantAnnotations | gatk-rs | oracle-backed | 210 suite | 51 suite | 30/30 (100.0%) | 2 | 2821 probes (+31), 0/22 diverge | 6/6 (1 unextracted) | 10 | 0 | none; limit [hdf5-clock](#hdf5-clock) | tests |
-| SelectVariants | gatk-rs | oracle-backed | 36903 suite | 0 suite | 53/53 (100.0%); t=3: 248/248 (100.0%) | 3 | 3100 probes (+1), 0/14 diverge | 95/99 (1 inapplicable) | 8 | 0 | none | tests |
+| SelectVariants | gatk-rs | oracle-backed | 38319 suite | 0 suite | 53/53 (100.0%); t=3: 248/248 (100.0%) | 3 | 3100 probes (+1), 0/14 diverge | 95/99 (1 inapplicable) | 8 | 0 | none | tests |
 | SetNmAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 889 probes (+13), 0/6 diverge | not measured | 7 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | SetNmMdAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 888 probes (+13), 0/6 diverge | not measured | 7 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | ShiftFasta | gatk-rs | oracle-backed | 37 suite | 0 suite | 20/20 (100.0%) | 2 | 1948 probes (+3), 0/10 diverge | 3/3 | 2 | 0 | none | yes |
@@ -321,7 +321,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | ValidateVariants | gatk-rs | oracle-backed | 25 suite | 0 suite | 35/35 (100.0%) | 2 | 2608 probes (+29), 0/16 diverge | 37/40 | 6 | 0 | none | tests |
 | VariantAnnotator | gatk-rs | oracle-backed | 13 suite | 0 suite | 132/132 (100.0%) | 2 | 5682 probes (+3), 0/37 diverge | 11/11 | 13 | 0 | run_array:md5-of-compressed | quarantine |
 | VariantEval | gatk-rs | oracle-backed | 258 suite | 0 suite | 83/83 (100.0%) | 2 | 4303 probes (+4), 0/35 diverge | 45/46 | 15 | 0 | none | tests |
-| VariantFiltration | gatk-rs | oracle-backed | 227 suite | 0 suite | 23/23 (100.0%); t=3: 71/71 (100.0%) | 3 | 2450 probes (+0), 0/11 diverge | 31/31 | 5 | 0 | run_array:md5-of-compressed | quarantine |
+| VariantFiltration | gatk-rs | oracle-backed | 1643 suite | 0 suite | 23/23 (100.0%); t=3: 71/71 (100.0%) | 3 | 2450 probes (+0), 0/11 diverge | 31/31 | 5 | 0 | run_array:md5-of-compressed | quarantine |
 | VariantRecalibrator | gatk-rs | oracle-backed | 285 suite | 0 suite | 27/27 (100.0%); t=3: 84/84 (100.0%) | 3 | 4323 probes (+0), 0/16 diverge | 18/19 | 8 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | VariantsToTable | gatk-rs | oracle-backed | 75 suite | 0 suite | 25/25 (100.0%) | 2 | 2513 probes (+11), 0/13 diverge | 22/23 | 4 | 0 | none | tests |
 | VcfFormatConverter | gatk-rs | oracle-backed | 13 suite | 0 suite | 31/31 (100.0%) | 2 | 884 probes (+13), 0/7 diverge | not measured | 8 | 0 | run_array:tribble-mtime | tests, quarantine |
@@ -452,14 +452,6 @@ gatk-rs writes BGZF through noodles-bgzf and flate2 since 71963853 (htsjdk-rs de
 Verdict: bio-identical: the likelihood matrix agrees to 12 decimals; the calls and every other output are compared as written.
 
 LoglessPairHMM returns Math.log10(sum) - Math.log10(2^1020). HotSpot's Math.log10 is a correctly rounded stub on x86-64 and fdlibm on arm64; the port takes fdlibm's on every target (82cd2c09), so its output does not depend on the machine. Near 10^290 one ulp of the first log10 is 5.7e-14. Measured 2026-12-16 on fuzz case `--pcr-indel-model=HOSTILE` (hbvr_reads.bam, LOGLESS_CACHING): gatk-rs-oracle:4.7.0.0 (x86-64, Temurin 17.0.19) writes -16.521042908945788 for read V:10; the same jar on arm64 (eclipse-temurin:17-jre, 17.0.21.1, native) writes -16.521042908945844, which is the port's, and the two Java runs differ on no other line of the matrix's 104. The reference does not reproduce itself across CPUs, so no port can match both.
-
-### jexl-read-filter
-
-**--read-filter JexlExpressionReadTagValueFilter is refused.** Tools: none named.
-
-Verdict: a refusal, not a divergence: every tool that takes --read-filter exits 3 (PortLimitation) on this one filter rather than answer differently.
-
-The filter is ported over a JEXL context, but building that context from a read (`getAttributeAsString` of every tag) is not, and GATK throws mid-traversal on a read that lacks a tag the expression names (`JexlException$Variable`), which the port's infallible read filter cannot report (#1392). The other 55 filters and every argument they declare count what GATK counts: suite `read-filter-arguments`, which lists this filter as the one refused.
 
 
 ## What each array draws on and leaves out
@@ -2182,7 +2174,7 @@ The variants, resources, annotations and modes are ExtractVariantAnnotations': t
 
 ### SelectVariants
 
-Suites: `select-variants-samples`, `select-variants-subset`, `select-variants-filters`, `select-variants-output`, `select-variants-header`, `select-variants-concordance`, `tool-argument-declarations`, `tool-argument-enums`, `genomicsdb-query`.
+Suites: `select-variants-samples`, `select-variants-subset`, `select-variants-filters`, `select-variants-output`, `select-variants-header`, `select-variants-concordance`, `tool-argument-declarations`, `tool-argument-enums`, `genomicsdb-query`, `jexl-variants`.
 
 Inputs: `indexed.vcf`, `population.bcf`, `population.vcf`, `reads.bai`, `reads.bam`, `sv_trio.ped`, `sv_trio.vcf`, `sv_trio_comp.vcf`.
 
@@ -2438,7 +2430,7 @@ ve_eval2.vcf is two diploid samples written by hand over cgv_ref.fasta: a SNP sh
 
 ### VariantFiltration
 
-Suites: `variant-filtration`.
+Suites: `variant-filtration`, `jexl-variants`.
 
 Inputs: `indexed.vcf`, `known.bed`, `population.vcf`, `reads.bai`, `reads.bam`.
 

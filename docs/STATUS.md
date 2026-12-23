@@ -320,7 +320,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `SVConcordance` | sv-caller | oracle-backed | sv-concordance | 1 | t=2, 23/23 rows (100%) | 0.003 / 0.064 |
 | `SVStratify` | sv-caller | oracle-backed | multi-variant-walker, sv-stratify | 2 | t=2, 17/17 rows (100%) | 0.002 / 0.059 |
 | `ScoreVariantAnnotations` | variant-transform | oracle-backed | interpreter-tools, vets-isolation-forest | 2 | t=2, 30/30 rows (100%) | not measured |
-| `SelectVariants` | variant-transform | oracle-backed | genomicsdb-query, select-variants-concordance, select-variants-filters, select-variants-header, select-variants-output, select-variants-samples, select-variants-subset, tool-argument-declarations, tool-argument-enums | 9 | t=2, 53/53 rows (100%) | 0.002 / 0.055 |
+| `SelectVariants` | variant-transform | oracle-backed | genomicsdb-query, jexl-variants, select-variants-concordance, select-variants-filters, select-variants-header, select-variants-output, select-variants-samples, select-variants-subset, tool-argument-declarations, tool-argument-enums | 10 | t=2, 53/53 rows (100%) | 0.002 / 0.055 |
 | `ShiftFasta` | reference-utility | oracle-backed | shift-fasta | 1 | t=2, 20/20 rows (100%) | 0.003 / 0.086 |
 | `SiteDepthtoBAF` | sv-caller | oracle-backed | site-depth-to-baf | 1 | t=2, 19/19 rows (100%) | 0.002 / 0.055 |
 | `SortSamSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 26/26 rows (100%) | not measured |
@@ -341,7 +341,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `ValidateVariants` | variant-walker | oracle-backed | validate-variants | 1 | t=2, 35/35 rows (100%), **1 distinct output** | 0.003 / 0.065 |
 | `VariantAnnotator` | unclassified | oracle-backed | variant-annotator | 1 | t=2, 132/132 rows (100%) | 0.003 / 0.061 |
 | `VariantEval` | variant-walker | oracle-backed | multi-variant-walker, variant-eval | 2 | t=2, 83/83 rows (100%) | 0.002 / 0.066 |
-| `VariantFiltration` | variant-transform | oracle-backed | variant-filtration | 1 | t=2, 23/23 rows (100%) | 0.002 / 0.055 |
+| `VariantFiltration` | variant-transform | oracle-backed | jexl-variants, variant-filtration | 2 | t=2, 23/23 rows (100%) | 0.002 / 0.055 |
 | `VariantRecalibrator` | variant-transform | oracle-backed | expanded-command-line, multi-variant-walker, variant-recalibrator | 3 | t=2, 27/27 rows (100%) | 0.081 / 1.010 |
 | `VariantsToTable` | variant-walker | oracle-backed | variants-to-table | 1 | t=2, 25/25 rows (100%) | 0.002 / 0.056 |
 

@@ -30,7 +30,7 @@ use gatk_engine::bgzf::WriterExt as _;
 use gatk_engine::interval::MergingRule;
 use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
 use gatk_engine::read_validation::{decode_header, report};
-use gatk_engine::reads::ReadsDataSource;
+use gatk_engine::reads::{MergeOrder, ReadsDataSource};
 use gatk_tools::hc_genotyping::OverlapInput;
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
@@ -686,6 +686,74 @@ fn only_counts(
     }
 }
 
+/// `JexlExpressionReadTagValueFilter.test`. The expressions are parsed at the first read that gets
+/// there, and a malformed one is refused then.
+fn jexl_read_filter(texts: Vec<String>) -> impl Fn(&BamRecord) -> bool + Send + Sync {
+    use gatk_engine::java_exception::throw;
+    use gatk_engine::jexl::{create_expression, Context, Expression, JexlError, Value};
+    use gatk_readfilter::jexl_filter::{test_context, Decision};
+    let refuse = |error: &JexlError, thrown: &dyn Fn() -> (&'static str, String)| -> ! {
+        let (class, message) = match error {
+            JexlError::Unsupported(what) => (
+                PORT_LIMITATION,
+                format!("--read-filter-expression: {what} is not ported yet. This message is the port's own and not GATK's."),
+            ),
+            _ => thrown(),
+        };
+        throw(class, message)
+    };
+    let compiled: std::sync::OnceLock<Vec<Expression>> = std::sync::OnceLock::new();
+    let is_legal = |name: &str| {
+        matches!(name.as_bytes(), [first, second]
+            if first.is_ascii_alphabetic() && second.is_ascii_alphanumeric())
+    };
+    move |read: &BamRecord| {
+        let expressions = compiled.get_or_init(|| {
+            let parsed = |text: &String| {
+                create_expression(text)
+                    .unwrap_or_else(|error| refuse(&error, &|| error.thrown_by_the_parser()))
+            };
+            texts.iter().map(parsed).collect()
+        });
+        let attribute =
+            |name: &str| gatk_tools::transfer_read_tags::attribute_as_string(read, name);
+        let context: Context = (expressions.iter().flat_map(Expression::names))
+            .filter(|name| is_legal(name))
+            .filter_map(|name| Some((name.to_string(), Value::Str(attribute(name)?))))
+            .collect();
+        let missing = |name: &str| {
+            if !is_legal(name) {
+                return JexlError::Thrown(
+                    "java.lang.IllegalArgumentException",
+                    illegal_attribute(name),
+                );
+            }
+            let tag = htsjdk_bam::tag::Tag::new(&[name.as_bytes()[0], name.as_bytes()[1]]);
+            match read.tags.get(tag) {
+                // `Object.toString` of an array.
+                Some(_) => JexlError::Unsupported(format!("the text of {name}, an array,")),
+                None => JexlError::UndefinedVariable(name.to_string()),
+            }
+        };
+        match test_context(&context, expressions, &missing) {
+            Decision::Keep => true,
+            Decision::Drop => false,
+            Decision::NullResult => throw(
+                "java.lang.NullPointerException",
+                "Cannot invoke \"Object.equals(Object)\" because \"v\" is null".to_string(),
+            ),
+            Decision::Failed(index, error) => refuse(&error, &|| {
+                expressions[index].thrown(&error, &context, None)
+            }),
+        }
+    }
+}
+
+/// `ReadUtils.assertAttributeNameIsLegal`.
+fn illegal_attribute(name: &str) -> String {
+    format!("Read attribute {name} invalid: attribute names must be non-null two-character Strings matching the pattern /[A-Za-z][A-Za-z0-9]/")
+}
+
 /// The predicate the resolved list becomes, once a header exists to read a filter against.
 fn read_filter<'a>(
     parser: &'a Parser,
@@ -804,14 +872,13 @@ fn read_filter<'a>(
             let negated = filter.negated;
             with_header.push(Box::new(move |read: &BamRecord| built(read) != negated));
         } else if name == "JexlExpressionReadTagValueFilter" {
-            // tools/reports/limits.json `jexl-read-filter`: a read lacking a tag the expression
-            // names throws mid-traversal in GATK, which an infallible filter cannot report.
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "{name} is a GATK read filter that this port does not carry yet: the expression's context is not built from a read. This message is the port's own and not GATK's."
-                ),
-            ));
+            let texts = arguments(parser, "read-filter-expression");
+            if texts.is_empty() {
+                return Err(missing_filter_argument(name, "read-filter-expression"));
+            }
+            let negated = filter.negated;
+            let test = jexl_read_filter(texts);
+            with_header.push(Box::new(move |read: &BamRecord| test(read) != negated));
         } else {
             return Err(Thrown::non_user(
                 PORT_LIMITATION,
@@ -1304,6 +1371,34 @@ fn sets_traversal_bounds(tool: &str) -> bool {
     )
 }
 
+/// Whether the tool answers for each read without a look at the others, so that several inputs in no
+/// common order give one answer but for the order of the reads written. A walker over loci or
+/// regions does not: GATK piles up, or refuses, what the order of the day gives it.
+fn treats_each_read_alone(tool: &str) -> bool {
+    matches!(
+        tool,
+        "CountReads"
+            | "CountBases"
+            | "FlagStat"
+            | "CollectReadCounts"
+            | "BaseRecalibrator"
+            | "PrintReads"
+            | "PrintReadsHeader"
+            | "GetSampleName"
+            | "ApplyBQSR"
+            | "UnmarkDuplicates"
+            | "RevertBaseQualityScores"
+            | "AddOriginalAlignmentTags"
+            | "LeftAlignIndels"
+            | "ReadAnonymizer"
+            | "SplitReads"
+            | "ClipReads"
+            | "PrintDistantMates"
+            | "AddFlowBaseQuality"
+            | "AddFlowSNVQuality"
+    )
+}
+
 /// The reference a CRAM is decoded or written against: htsjdk-rs's own reader, or the engine's for
 /// a block-compressed FASTA, which that one does not open.
 // shortcut: a whole contig of a `.fasta.gz` is held at a time (250 MB at most for a human one),
@@ -1543,6 +1638,7 @@ fn open_walker_reads(
 /// when `ReadsPathDataSource.indicesAvailable` is true.
 fn merged_reads(
     parser: &Parser,
+    tool: &str,
     inputs: &[String],
     intervals_given: bool,
     master_is_none: bool,
@@ -1575,26 +1671,24 @@ fn merged_reads(
         .collect();
     let merged = gatk_tools::sam_file_header_merger::merge_for_walker(&headers)
         .map_err(|message| Thrown::non_user("htsjdk.samtools.SAMException", message))?;
-    let order = merged
-        .merged
-        .header
-        .attributes
-        .get("SO")
-        .unwrap_or("unsorted");
-    let limitation = |what: &str| {
-        Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "More than one --input {what} is a GATK feature that this port does not carry \
-                 yet. This message is the port's own and not GATK's."
-            ),
-        )
+    let order = match merged.merged.header.attributes.get("SO") {
+        Some("coordinate") => Some(MergeOrder::Coordinate),
+        Some("queryname") => Some(MergeOrder::Queryname),
+        // The order of the records is then the Java machine's business (`MergeOrder::Unsorted`), and
+        // so is the answer of every tool but those.
+        Some("unsorted") => {
+            // Those ask for reads by interval alone, which an input without an index refuses.
+            let refuses = !all_indexed
+                && matches!(
+                    tool,
+                    "VariantAnnotator" | "HaplotypeCaller" | "RampedHaplotypeCaller" | "Mutect2"
+                );
+            (refuses || treats_each_read_alone(tool)).then_some(MergeOrder::Unsorted)
+        }
+        Some("duplicate") => None,
+        _ => Some(MergeOrder::Unknown),
     };
-    if merged.merged.merged_dictionaries {
-        return Err(limitation("with different sequence dictionaries"));
-    }
-    // An `unsorted` merge orders records by `System.identityHashCode`, which no run repeats.
-    if order != "coordinate" && order != "queryname" {
+    let Some(order) = order else {
         // What GATK refuses before it reads a record comes first.
         reads_input::validate_reads_dictionaries(
             parser,
@@ -1603,10 +1697,13 @@ fn merged_reads(
             &merged.merged.header,
             cram_input(parser),
         )?;
-        return Err(limitation(
-            "that are not all coordinate or all queryname sorted",
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            "More than one --input is read in no set order when they are not all coordinate or all \
+             queryname sorted, and this tool's answer depends on it. This message is the port's own \
+             and not GATK's.",
         ));
-    }
+    };
     let tables = gatk_engine::reads::MergeTables {
         read_group_collisions: merged.read_group_collisions,
         program_collisions: merged.program_collisions,
@@ -1621,7 +1718,8 @@ fn merged_reads(
                 },
             )
             .collect(),
-        queryname: order == "queryname",
+        contigs: merged.contigs,
+        order,
     };
     let mut sources = sources.into_iter();
     let first = sources.next().expect("more than one input");
@@ -1667,7 +1765,7 @@ fn read_walker_startup_with(
     let (source, index, deferred_parse_refusal) = if inputs.len() == 1 {
         open_walker_reads(parser, &inputs[0], 0, 1, intervals_given, master.is_none())?
     } else {
-        merged_reads(parser, &inputs, intervals_given, master.is_none())?
+        merged_reads(parser, tool, &inputs, intervals_given, master.is_none())?
     };
     let header = source
         .as_ref()
@@ -5612,25 +5710,27 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         }
     }
     // `initializeMatchExps(names, exps)` puts the pairs in a `HashMap`, so a repeated name keeps its
-    // LAST expression and is applied, and declared, once. Measured on GATK 4.7.0.0.
+    // LAST expression and is applied, and declared, once. Measured on GATK 4.7.0.0. They are read
+    // and evaluated in that map's order, which decides which of two that fail is the one reported.
     type Compiled = (Vec<(String, String)>, Vec<filtration::MatchExp>);
     let compiled = |names: &str, expressions: &str| -> Result<Compiled, Thrown> {
         let (names, expressions) = (arguments(parser, names), arguments(parser, expressions));
         a_name_for_each_expression(&names, &expressions)?;
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        for (name, text) in names.into_iter().zip(expressions) {
-            match pairs.iter_mut().find(|(known, _)| *known == name) {
-                Some(slot) => slot.1 = text,
-                None => pairs.push((name, text)),
-            }
-        }
+        let last: std::collections::HashMap<&String, &String> =
+            names.iter().zip(&expressions).collect();
+        let pairs: Vec<(String, String)> = gatk_engine::java_hash::hash_set_order(&names)
+            .map_err(|error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}")))?
+            .into_iter()
+            .map(|name| (name.clone(), last[&name].clone()))
+            .collect();
         let expressions = pairs
             .iter()
             .map(|(name, text)| {
                 filtration::MatchExp::new(name, text).map_err(|error| match error {
-                    gatk_engine::jexl::JexlError::Unsupported(_) => {
-                        Thrown::user(format!("Invalid JEXL expression detected: {error:?}"))
-                    }
+                    gatk_engine::jexl::JexlError::Unsupported(what) => Thrown::non_user(
+                        PORT_LIMITATION,
+                        format!("JEXL construct not ported: {what}"),
+                    ),
                     _ => invalid_expression(name, text),
                 })
             })
@@ -5695,40 +5795,42 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
             }
             mask = features.mask();
         }
-        let mut records: Vec<filtration::Record> = kept
-            .iter()
-            .map(|record| filtration_record(record, &site, &genotype, genotypes))
-            .collect();
-        let clusters = filtration::ClusterIndex::new(&records, &tool_arguments);
-        let filtered = filtration::filter_records(&records, &site, &genotype, &mask, &tool_arguments);
+        // The alternates' results are merged by `addAlleleAndSiteFilters`, and the record's
+        // genotypes are never filtered at all, because the split carries none.
+        let filtered = if allele_specific {
+            Vec::new()
+        } else {
+            filtration::filter_records(&kept, &site, &genotype, &mask, &tool_arguments)
+                .map_err(refused_match)?
+        };
+        // The neighbours a cluster test reads are the file's, around the split.
+        let clusters = filtration::ClusterIndex::new(&kept, &tool_arguments);
+        let mut allele_filters: Vec<Vec<Vec<String>>> = Vec::new();
+        for (index, split) in splits.iter().enumerate() {
+            let filters = split.iter().map(|split| {
+                let (site, genotype, mask) = (&site, &genotype, &mask);
+                filtration::filter_one(
+                    split,
+                    &clusters,
+                    index,
+                    site,
+                    genotype,
+                    mask,
+                    &tool_arguments,
+                )
+                .map(|one| one.filters.unwrap_or_default())
+            });
+            allele_filters.push(filters.collect::<Result<_, _>>().map_err(refused_match)?);
+        }
 
         let mut written = kept;
         if allele_specific {
-            // The alternates' results are merged by `addAlleleAndSiteFilters`, and the record's
-            // genotypes are never filtered at all, because the split carries none.
-            for (index, record) in written.iter_mut().enumerate() {
+            for (record, allele_filters) in written.iter_mut().zip(&allele_filters) {
                 let original = &record.clone();
-                let mut allele_filters = Vec::new();
-                for split in &splits[index] {
-                    let split = filtration_record(split, &site, &genotype, genotypes);
-                    // The neighbours a cluster test reads are the file's, around the split.
-                    let saved = std::mem::replace(&mut records[index], split);
-                    let one = filtration::filter_one(
-                        &records,
-                        &clusters,
-                        index,
-                        &site,
-                        &genotype,
-                        &mask,
-                        &tool_arguments,
-                    );
-                    records[index] = saved;
-                    allele_filters.push(one.filters.unwrap_or_default());
-                }
                 if let Some((status, filters)) = filtration::add_allele_and_site_filters(
                     as_filter_status(original).as_deref(),
                     original.filters.clone(),
-                    &allele_filters,
+                    allele_filters,
                     tool_arguments.invalidate_previous_filters,
                 ) {
                     record.filters = filters;
@@ -6057,89 +6159,20 @@ fn simple_split(
     Ok(split)
 }
 
-/// A record as the filtering reads it: the FILTER column, its `genotypes` when they are asked for,
-/// their fields when there are genotype `expressions`, and the INFO fields those or the `site`
-/// ones look up.
-fn filtration_record(
-    record: &htsjdk_vcf::variant::VariantContext,
-    site: &[gatk_tools::variant_filtration::MatchExp],
-    expressions: &[gatk_tools::variant_filtration::MatchExp],
-    genotypes: bool,
-) -> gatk_tools::variant_filtration::Record {
-    use gatk_tools::variant_filtration as filtration;
-    let read = |name: &str| {
-        let mut all = site.iter().chain(expressions);
-        all.any(|expression| expression.expression.reads(name))
-    };
-    // `VariantJEXLContext`'s fixed names come FIRST and the INFO attributes after them, because an
-    // expression says `QUAL > 50` and no INFO field is called QUAL. A context of attributes alone
-    // refuses the expression as an unknown variable, which reads as "the filter did not match":
-    // measured on rows of this tool's array, where the reference applied the site filter and the
-    // port applied only the mask.
-    // The values are the OBJECTS the reference's map hands JEXL rather than their text: `POS` is an
-    // `Integer`, `QUAL` a `Double` and `N_ALLELES` an `Integer`, which is what makes `QUAL > 50` an
-    // answer rather than a `NumberFormatException` (#1142). An INFO attribute is the `String` the
-    // codec decoded it to, and `FILTER` is text on both of its branches.
-    use gatk_engine::jexl::Value as JexlValue;
-    let mut info: filtration::Context = filtration::Context::new();
-    info.insert("CHROM".to_string(), JexlValue::Str(record.contig.clone()));
-    info.insert("POS".to_string(), JexlValue::Int(record.start as i32));
-    info.insert(
-        "QUAL".to_string(),
-        JexlValue::Double(-10.0 * record.log10_p_error),
-    );
-    info.insert(
-        "N_ALLELES".to_string(),
-        JexlValue::Int(record.alleles.len() as i32),
-    );
-    let filtered = record
-        .filters
-        .as_ref()
-        .is_some_and(|filters| !filters.is_empty());
-    info.insert(
-        "FILTER".to_string(),
-        JexlValue::Str(if filtered { "1" } else { "0" }.to_string()),
-    );
-    for (key, value) in record.attributes.iter().filter(|(key, _)| read(key)) {
-        if let Some(text) = value.format() {
-            info.insert(key.clone(), JexlValue::Str(text));
-        }
-    }
-    for filter in record.filters.iter().flatten().filter(|name| read(name)) {
-        info.entry(filter.clone())
-            .or_insert_with(|| JexlValue::Str("1".to_string()));
-    }
-    let genotypes: &[htsjdk_vcf::variant::Genotype] =
-        if genotypes { &record.genotypes } else { &[] };
-    let genotypes = genotypes
-        .iter()
-        .map(|genotype| filtration::GenotypeFields {
-            // `GenotypeJEXLContext`: `GQ` and `DP` the genotype's own, `GT`, `FT` and the `is*`
-            // names, then its other fields; the record's context lies underneath.
-            fields: if expressions.is_empty() {
-                filtration::Context::new()
-            } else {
-                gatk_tools::select_variants::genotype_jexl_context(genotype)
-            },
-            // `getFilters().split(";")`, asked only of a genotype `isFiltered()` says is one.
-            filters: genotype
-                .filters
-                .as_ref()
-                .filter(|_| genotype.is_filtered())
-                .map(|text| text.split(';').map(str::to_string).collect())
-                .unwrap_or_default(),
-            called: genotype.is_called(),
-        })
-        .collect();
-    filtration::Record {
-        contig: record.contig.clone(),
-        start: record.start as i32,
-        stop: record.stop as i32,
-        is_snp: gatk_tools::remove_nearby_indels::variant_type(record)
-            == gatk_tools::remove_nearby_indels::VariantType::Snp,
-        filters: record.filters.clone(),
-        info,
-        genotypes,
+/// What stops `VariantFiltration` where an expression has no answer: its engine is silent, so only
+/// what `JEXLMap` lets through does.
+fn refused_match(refusal: gatk_tools::jexl_match::Refusal) -> Thrown {
+    use gatk_tools::jexl_match::Refusal;
+    match refusal {
+        Refusal::Thrown { class, message } => Thrown::non_user(class, message),
+        Refusal::NotPorted(what) => Thrown::non_user(
+            PORT_LIMITATION,
+            format!("JEXL construct not ported: {what}"),
+        ),
+        Refusal::Invalid => Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Invalid JEXL expression detected".to_string(),
+        ),
     }
 }
 
@@ -15781,35 +15814,46 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
             attributes.push(("X_SMQ_RIGHT_MEAN".to_string(), int(feature.smq_right_mean)));
         }
         for attribute in &settings.copy_attributes {
-            let Ok(name) = <[u8; 2]>::try_from(attribute.name.as_bytes()) else {
-                continue;
+            let legal =
+                |name: &[u8; 2]| name[0].is_ascii_alphabetic() && name[1].is_ascii_alphanumeric();
+            let name = <[u8; 2]>::try_from(attribute.name.as_bytes())
+                .ok()
+                .filter(legal);
+            let Some(name) = name else {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalArgumentException",
+                    illegal_attribute(&attribute.name),
+                ));
             };
-            let Some(value) = read.tags.get(htsjdk_bam::tag::Tag::new(&name)) else {
+            if read.tags.get(htsjdk_bam::tag::Tag::new(&name)).is_none() {
                 continue;
-            };
-            use htsjdk_bam::tag::TagValue;
+            }
             let key = attribute.key(&settings.copy_attribute_prefix);
-            let limitation = || {
+            let mismatch = || {
                 Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!("--copy-attr {key}: this tag's value is not converted by the port. This message is the port's own and not GATK's."),
+                    "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch",
+                    format!("Attribute {} not of (or convertible to) type integer", attribute.name),
                 )
             };
-            // Every kind goes through the tag's `toString()`, a number of the kind asked for aside,
-            // which its own text gives back.
-            let text = match value {
-                TagValue::Str(text) => text.clone(),
-                TagValue::Int(number) => number.to_string(),
-                TagValue::Char(c) => (*c as char).to_string(),
-                TagValue::Float(number) => java_float_to_string(*number),
-                _ => return Err(limitation()),
-            };
             let converted = match attribute.kind.as_str() {
-                "Integer" => Value::Int(text.parse().map_err(|_| limitation())?),
-                "Float" => Value::Str(java_float_to_string(
-                    text.parse().map_err(|_| limitation())?,
-                )),
-                _ => Value::Str(text),
+                "Integer" => {
+                    let number = gatk_readfilter::attribute_as_integer(read, &name).flatten();
+                    Value::Int(i64::from(number.ok_or_else(mismatch)?))
+                }
+                "Float" => {
+                    let number = gatk_readfilter::attribute_as_float(read, &name).flatten();
+                    Value::Str(java_float_to_string(number.ok_or_else(mismatch)?))
+                }
+                _ => {
+                    let text =
+                        gatk_tools::transfer_read_tags::attribute_as_string(read, &attribute.name);
+                    Value::Str(text.ok_or_else(|| {
+                        Thrown::non_user(
+                            PORT_LIMITATION,
+                            format!("--copy-attr {key}: GATK writes the address of an array, which no run repeats. This message is the port's own and not GATK's."),
+                        )
+                    })?)
+                }
             };
             attributes.push((key, converted));
         }
@@ -16334,29 +16378,34 @@ fn ground_truth_scorer_traverse(
     let no_output = flag(parser, "gt-no-output");
     let exclude_zero_flows = flag(parser, "exclude-zero-flows");
     // A feature is looked at for its place alone.
-    let features: Option<Vec<Locus>> = match argument(parser, "features-file") {
+    let features: Option<Result<Vec<Locus>, Thrown>> = match argument(parser, "features-file") {
         Some(path) => {
-            if !has_feature_index(&path) {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    "--features-file without an index is not ported. This message is the port's own and not GATK's."
-                        .to_string(),
-                ));
-            }
-            let (_, text) = open_feature_input(&path)?;
-            let records = parsed_vcf(&path, &text)?.records.into_iter();
             let locus = |record: htsjdk_vcf::variant::VariantContext| Locus {
                 contig: record.contig,
                 start: record.start as i32,
                 stop: record.stop as i32,
             };
-            Some(records.map(locus).collect())
+            // Barclay itself makes the `FeatureDataSource`, whose refusal is then an argument's.
+            let (_, text) = open_feature_input(&path).map_err(|_| {
+                Thrown::command_line(format!(
+                    "Argument features-file has a bad value: {path}. Failure constructing \
+                     'FeatureDataSource' from the string '{path}'."
+                ))
+            })?;
+            // Its first query is what an unindexed file refuses, not the opening.
+            Some(match has_feature_index(&path) {
+                true => {
+                    let records = parsed_vcf(&path, &text)?.records.into_iter();
+                    Ok(records.map(locus).collect())
+                }
+                false => Err(feature_queries::unindexed(&path)),
+            })
         }
         None => None,
     };
-    let features = features
-        .as_deref()
-        .map(gatk_engine::contig_spans::ContigSpans::new);
+    let features = features.as_ref().map(|loci| {
+        (loci.as_deref().map_err(Clone::clone)).map(gatk_engine::contig_spans::ContigSpans::new)
+    });
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
@@ -16435,6 +16484,7 @@ fn ground_truth_scorer_traverse(
         let window = window?;
 
         if let Some(features) = &features {
+            let features = features.as_ref().map_err(Clone::clone)?;
             let under = SimpleInterval {
                 contig: contig(&read).to_string(),
                 start: read_utils::start(&clipped),
@@ -17802,7 +17852,9 @@ pub(crate) fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Th
             thrown
         }
         ReadsError::Io(reason) => Thrown::user(reason),
-        ReadsError::ContigNotInDictionary(_) => Thrown::user(format!("{error:?}")),
+        ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
+            "Contig {contig} not present in reads sequence dictionary"
+        )),
     }
 }
 
@@ -20930,6 +20982,10 @@ fn write_variant_eval_report(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
 /// `VariantEval`, a multi-variant walker grouped on start over its evals, `--dbsnp` and comps.
 pub fn variant_eval(parser: &Parser) -> Outcome {
     let (output, report) = variant_eval_report(parser, None)?;
+    if flag(parser, "list") {
+        eprint!("{}", gatk_tools::variant_eval_engine::module_list());
+        return Ok(None);
+    }
     // `IOUtils.makePrintStreamMaybeGzipped`: a plain `GZIPOutputStream`, at the default level.
     let bytes = if output.ends_with(".gz") {
         java_gzip(report.as_bytes(), 6)
@@ -20981,11 +21037,6 @@ fn variant_eval_report_run(
             format!("{what} This message is the port's own and not GATK's."),
         )
     };
-    if flag(parser, "list") {
-        return Err(limitation(
-            "--list prints the module catalogue and exits; not ported.",
-        ));
-    }
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -21094,6 +21145,31 @@ fn variant_eval_report_run(
         .map(|(contig, _, _)| contig.clone())
         .collect();
 
+    let strat_intervals = feature_track(parser, "strat-intervals")?;
+    let known_cnvs = feature_track(parser, "known-cnvs")?;
+    let gold_standard = match argument(parser, "gold-standard") {
+        Some(path) => {
+            let (_, text) = open_feature_input(&path)?;
+            Some(parsed_vcf(&path, &text)?.records)
+        }
+        None => None,
+    };
+
+    // `MultiVariantDataSource.setIntervalsForTraversal`.
+    if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some() {
+        if let Some((input, _)) = driving.iter().find(|(path, _)| !has_feature_index(path)) {
+            return Err(Thrown::user(format!(
+                "Input {input} must support random access to enable traversal by intervals. If \
+                 it's a file, please index it using the bundled tool IndexFeatureFile"
+            )));
+        }
+    }
+
+    // `listModulesAndExit` opens `VariantEval.onTraversalStart`; the output is not looked at.
+    if qc.is_none() && flag(parser, "list") {
+        return Ok(Default::default());
+    }
+
     // `AlleleFrequencyQC.onTraversalStart` reads the alias before `super.onTraversalStart()`, so a
     // header without one fails ahead of everything `VariantEval` validates there. The merged
     // header keeps one line per key, the last input's where several carry it.
@@ -21199,16 +21275,6 @@ fn variant_eval_report_run(
         selects.push(ve::SelectExpression { name, expression });
     }
     selects.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let strat_intervals = feature_track(parser, "strat-intervals")?;
-    let known_cnvs = feature_track(parser, "known-cnvs")?;
-    let gold_standard = match argument(parser, "gold-standard") {
-        Some(path) => {
-            let (_, text) = open_feature_input(&path)?;
-            Some(parsed_vcf(&path, &text)?.records)
-        }
-        None => None,
-    };
 
     let arguments_for_engine = ve::Arguments {
         reference_window_padding: number_or(parser, "reference-window-padding", 1),
@@ -21554,8 +21620,7 @@ pub(crate) fn overlap_map(
 /// * **a feature input with no index is refused at its first query**, which is the first record
 ///   annotated: the expressions' resources first, then `--dbsnp`, then every `--comparison`.
 ///
-/// More than one `--input`, a pedigree and the flow annotations' arguments are the port's
-/// limitations, and so is any annotation the engine does not carry.
+/// An annotation the engine does not carry is the port's limitation.
 ///
 /// The records, the feature inputs and the reads are read beside one another, unless one of them or
 /// the traversal is not in order: then the variants and the feature inputs are held.
@@ -21601,12 +21666,6 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
     // `validateAndResolvePlugins`, at parse time, before the tool starts.
     let annotation_flow_order = flow_order_for_annotations(parser, &resolved)?;
     let reads_paths = arguments(parser, "input");
-    if reads_paths.len() > 1 {
-        return Err(limitation(
-            "more than one --input is merged by coordinate, which is not ported for \
-             VariantAnnotator.",
-        ));
-    }
 
     let VariantWalkerStart {
         input,
@@ -21656,6 +21715,19 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
         None => None,
     };
     let reads = match reads_paths.first() {
+        Some(_) if reads_paths.len() > 1 => {
+            let (source, index, refusal) = merged_reads(
+                parser,
+                "VariantAnnotator",
+                &reads_paths,
+                intervals.is_some(),
+                false,
+            )?;
+            if let Some(refusal) = refusal {
+                return Err(Thrown::non_user(refusal.exception(), refusal.message()));
+            }
+            source.map(|source| (source, index.is_some()))
+        }
         Some(path) => {
             let path = std::path::Path::new(path);
             let text = reads_input::is_sam_text(path);
@@ -23874,8 +23946,14 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     // Whether nothing at all reads one, a BCF being encoded from them: a record is then written as
     // it was read, less what `--drop-info-annotation` names, and its genotypes are never parsed.
     let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
-    // A method called on `vc` reads the genotypes of the records it is evaluated on, and no other's.
-    let methods = filter_arguments.calls_methods();
+    // An expression reads the genotypes of the records it is evaluated on, and no other's. One the
+    // port cannot parse is refused below, or at the first record that evaluates it.
+    let expressions: Vec<gatk_engine::jexl::Expression> = (filter_arguments.select_expressions)
+        .iter()
+        .chain(&filter_arguments.select_genotype_expressions)
+        .filter_map(|text| gatk_engine::jexl::create_expression(text).ok())
+        .collect();
+    let methods = (expressions.iter()).any(gatk_tools::jexl_match::reads_genotypes);
     let copied = !touches_genotypes && !methods && families.is_none() && !to_bcf;
     let calls = if copied { Calls::Copied } else { Calls::Read };
     // Whether the genotype of a sample is looked at, once each has been parsed: a dropped one is
@@ -23901,18 +23979,11 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     let jexl_after_subset = jexl && !filter_arguments.apply_jexl_filters_first;
     gatk_tools::select_variants::check_expressions(&filter_arguments)
         .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
-    let expressions: Result<Vec<_>, _> = filter_arguments
-        .select_expressions
-        .iter()
-        .chain(&filter_arguments.select_genotype_expressions)
-        .map(|text| gatk_engine::jexl::create_expression(text))
-        .collect();
-    // One the port's JEXL lacks is refused at the first record that evaluates it.
-    let reads = |name: &str| {
-        let read = |all: &Vec<gatk_engine::jexl::Expression>| all.iter().any(|one| one.reads(name));
-        expressions.as_ref().map_or(true, read)
-    };
-    let genotype_jexl = methods || !filter_arguments.select_genotype_expressions.is_empty();
+    // Whether an expression reads what the subset counts anew, or a genotype.
+    let counted = ["AN", "AC", "AF", "DP"];
+    let genotype_jexl = methods
+        || !filter_arguments.select_genotype_expressions.is_empty()
+        || (expressions.iter()).any(|one| counted.iter().any(|name| one.reads(name)));
 
     // `--variant-output-filtering` wraps the writer here as it does on the other two tools that
     // write a VCF: the traversal reached the record and the writer decides whether it lands.
@@ -23960,6 +24031,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
 
     let mut pending: gatk_tools::select_variants::PendingWriter<Written> =
         gatk_tools::select_variants::PendingWriter::new();
+    use gatk_tools::jexl_match::Names;
     let mut select =
         |reached: std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>| -> Result<(), Thrown> {
             let original = &*reached;
@@ -23977,15 +24049,10 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             }
 
             let mut bridged = crate::variant_bridge::site_to_engine(original);
-            let mut filter_record =
-                crate::variant_bridge::filter_record(original, &bridged, &reads);
-            if genotype_jexl {
-                filter_record.genotype_fields = crate::variant_bridge::genotype_fields(original);
-                filter_record.genotype_objects = crate::variant_bridge::genotype_objects(original);
-            }
+            let names = Names::new(original, None);
             if !gatk_tools::select_variants::passes_variant_filter(
                 &bridged,
-                &filter_record,
+                &names,
                 &filter_arguments,
             ) {
                 return Ok(());
@@ -24004,7 +24071,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             }
             if !gatk_tools::select_variants::keeps_after_tracks(
                 &bridged,
-                &filter_record,
+                &names,
                 &filter_arguments,
                 &selection,
             )
@@ -24021,18 +24088,27 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             // The second round of JEXL sees the record the subset produced, not the one that was read.
             // With no expression to evaluate nothing reads it, so it is not built; one copied through is
             // the record that was read.
-            if jexl_after_subset && !copied {
-                filter_record = crate::variant_bridge::filter_record(original, &subset, &reads);
-                if genotype_jexl {
-                    let subset = crate::variant_bridge::from_engine(original, &subset);
-                    filter_record.genotype_fields = crate::variant_bridge::genotype_fields(&subset);
-                    filter_record.genotype_objects =
-                        crate::variant_bridge::genotype_objects(&subset);
+            let after = (jexl_after_subset && !copied).then(|| {
+                use crate::variant_bridge as bridge;
+                if !genotype_jexl {
+                    return bridge::site_from_engine(original, &subset);
                 }
-            }
+                let mut after = bridge::from_engine(original, &subset);
+                bridge::recount(&mut after, original, &selection, &subset_arguments);
+                after
+            });
+            // Where neither the samples nor the alleles are fewer, GATK goes on with the record read.
+            let subset_names = after.as_ref().map(|after| {
+                let fewer = after.genotypes.len() < original.genotypes.len()
+                    || after.alleles.len() < original.alleles.len();
+                match fewer {
+                    true => Names::of_subset(after),
+                    false => Names::new(after, None),
+                }
+            });
             if !gatk_tools::select_variants::keeps_after_subset(
                 &subset,
-                &filter_record,
+                subset_names.as_ref().unwrap_or(&names),
                 &filter_arguments,
             )
             .map_err(select_error)?
@@ -24065,7 +24141,8 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             // htsjdk writes an untouched context from the text it was read with, so a whole-cohort run
             // keeps the input's `GT:GQ:DP` where a subsetting run recomputes and sorts to `GT:DP:GQ`.
             // The port decodes to decide, so it puts the text back rather than never taking it out.
-            if !filter_record.genotypes_read.get() {
+            let read = |names: &Names| names.genotypes_read();
+            if !read(&names) && !subset_names.as_ref().is_some_and(read) {
                 if let Some(text) = unparsed {
                     vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
                         vc.genotypes.to_vec(),
@@ -24502,10 +24579,10 @@ fn select_variants_families(
 
 /// A `SelectError` as the reference throws it.
 fn select_error(error: gatk_tools::select_variants::SelectError) -> Thrown {
-    // Two of the three are not `UserException`s: an expression that does not compile is an
-    // `IllegalArgumentException` and one that evaluates to the wrong class is the JVM's own
-    // `ClassCastException`, so the handler prints the class and the run ends at three.
-    if error.java_class().starts_with("java.lang.") {
+    // The tool makes a `UserException` of an `IllegalArgumentException` and of nothing else: an
+    // expression that does not compile fails before that, and one that gives another class is the
+    // JVM's own `ClassCastException`.
+    if !error.java_class().ends_with(".UserException") {
         return Thrown::non_user(error.java_class(), error.message());
     }
     Thrown {
