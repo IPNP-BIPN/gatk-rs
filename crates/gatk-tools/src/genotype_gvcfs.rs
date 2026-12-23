@@ -75,8 +75,8 @@ pub struct AnnotationEngine {
     /// `rawAnnotationsToKeep`: the raw keys of the annotations `--keep-specific-combined-raw-
     /// annotation` named.
     pub raw_keys_to_keep: Vec<&'static str>,
-    /// The `--dbsnp` records, when the argument was given.
-    pub dbsnp: Option<Dbsnp>,
+    /// `--dbsnp`, when the argument was given.
+    pub dbsnp: Option<RecordsAt>,
     /// The founders `ExcessHet` and `InbreedingCoeff` count, and the trios.
     pub pedigree: PedigreeArguments,
     /// `--flow-order-for-annotations`.
@@ -92,320 +92,11 @@ const NO_LIKELIHOODS: &str = "Cannot invoke \"org.broadinstitute.hellbender.util
 /// The start and the bases of `[start - 10, end + 10]`, within the contig.
 pub type Window = std::sync::Arc<dyn Fn(&str, i64, i64) -> (i64, Vec<u8>) + Send + Sync>;
 
-/// The `--dbsnp` records by where they start, each site's in file order: every record indexed,
-/// or a cursor over the file that the sites asked about move forward.
-///
-/// The overlap annotator reads a source's contig, start, ID and alleles, never its INFO, so the
-/// records keep none: dbSNP's whole INFO is most of its size.
-pub enum Dbsnp {
-    Index {
-        records: Vec<VariantContext>,
-        by_start: std::collections::HashMap<String, std::collections::HashMap<i64, Vec<usize>>>,
-    },
-    Cursor(Box<std::cell::RefCell<DbsnpCursor>>),
-}
-
-/// A sorted VCF's records in file order, each asked for with a contig and a position on it: those
-/// that start before it are not decoded. An `Err` is a record that could not be read.
-pub type DbsnpRecords = Box<dyn FnMut(&str, i64) -> Option<Result<DbsnpLine, String>> + Send>;
-
-/// What [`DbsnpRecords`] hands out next.
-pub enum DbsnpLine {
-    /// A record of the contig asked for, by its start, which is before the position.
-    Before(i64),
-    Record(Box<VariantContext>),
-}
-
-/// The same records from no later than the first one that starts at or after a position of a
-/// contig, by the file's index: none for a contig without records; `None` when it does not say.
-pub type DbsnpSeek = Box<dyn Fn(&str, i64) -> Option<DbsnpRecords> + Send>;
-
-/// The records of a sorted `--dbsnp` read as the sites asked about advance, holding only the
-/// first record past the last site. Sites must come contig by contig and, on a contig, in
-/// increasing order; a site behind the cursor, or a file whose contigs or positions are out of
-/// that order, is an `Err` (the caller's to answer from the index), never a wrong answer.
-pub struct DbsnpCursor {
-    records: DbsnpRecords,
-    seek: DbsnpSeek,
-    /// The record read past the last site, not yet asked for.
-    ahead: Option<VariantContext>,
-    /// The contig asked about, the last start asked for there, and whether a record of that
-    /// contig has been read.
-    contig: Option<String>,
-    start: i64,
-    reached: bool,
-    /// The last record read: its contig and start, to check the file's order.
-    last: Option<(String, i64)>,
-    /// The answer for the last site, which may be asked about again.
-    found: Vec<VariantContext>,
-    /// The contigs the cursor has gone past, asked about or skipped.
-    passed: std::collections::HashSet<String>,
-    /// Whether the index has moved the cursor, past contigs that `passed` does not name.
-    moved: bool,
-    /// What reading ahead on `contig` met: every later site of it meets it too.
-    failed: Option<String>,
-}
-
-/// The records that start in a stretch of a contig, read ahead of the sites in it.
-#[derive(Debug, Clone, Default)]
-pub struct StartingIn {
-    records: Vec<VariantContext>,
-    /// What reading them met, and the start of the last record before it: a site from there on
-    /// meets it.
-    failure: Option<(i64, String)>,
-}
-
-impl StartingIn {
-    /// [`Dbsnp::starting_at`] for a site of the stretch.
-    pub fn at(&self, start: i64) -> Result<Vec<&VariantContext>, String> {
-        match &self.failure {
-            Some((last, message)) if start >= *last => Err(message.clone()),
-            _ => Ok((self.records.iter())
-                .filter(|record| record.start == start)
-                .collect()),
-        }
-    }
-}
-
-impl DbsnpCursor {
-    fn starting_in(&mut self, contig: &str, from: i64, to: i64) -> StartingIn {
-        if self.contig.as_deref() != Some(contig) {
-            self.failed = None;
-        }
-        let mut stretch = StartingIn::default();
-        let mut last = i64::MIN;
-        let read = (|| -> Result<(), String> {
-            if let Some(message) = self.failed.take() {
-                return Err(message);
-            }
-            stretch.records = self.starting_at(contig, from)?;
-            last = from;
-            while let Some(record) = self.read(contig, from)? {
-                if record.contig != contig || record.start > to {
-                    self.ahead = Some(record);
-                    break;
-                }
-                last = record.start;
-                stretch.records.push(record);
-            }
-            Ok(())
-        })();
-        self.start = to;
-        self.found = (stretch.records.iter())
-            .filter(|record| record.start == to)
-            .cloned()
-            .collect();
-        if let Err(message) = read {
-            self.failed = Some(message.clone());
-            stretch.failure = Some((last, message));
-        }
-        stretch
-    }
-
-    /// The next record, past those of `contig` that start before `from`.
-    fn read(&mut self, contig: &str, from: i64) -> Result<Option<VariantContext>, String> {
-        if let Some(record) = self.ahead.take() {
-            return Ok(Some(record));
-        }
-        while let Some(line) = (self.records)(contig, from) {
-            match line? {
-                DbsnpLine::Before(start) => {
-                    self.follow(contig, start)?;
-                    self.reached = true;
-                }
-                DbsnpLine::Record(mut record) => {
-                    record.attributes = Vec::new();
-                    self.follow(&record.contig, record.start)?;
-                    return Ok(Some(*record));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Checks that a record at `start` of `contig` may follow the last one read.
-    fn follow(&mut self, contig: &str, start: i64) -> Result<(), String> {
-        match &mut self.last {
-            Some((last, at)) if last == contig => {
-                if start < *at {
-                    return Err(format!("--dbsnp is not sorted at {contig}:{start}"));
-                }
-                *at = start;
-            }
-            last => {
-                if self.passed.contains(contig) {
-                    return Err(format!("--dbsnp's {contig} is not in one block"));
-                }
-                if let Some((left, _)) = last.replace((contig.to_string(), start)) {
-                    self.passed.insert(left);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn starting_at(&mut self, contig: &str, start: i64) -> Result<Vec<VariantContext>, String> {
-        let here = self.contig.as_deref() == Some(contig);
-        if here && start == self.start {
-            return Ok(self.found.clone());
-        }
-        if here && start > self.start {
-            // Read on.
-        } else if let Some(records) = (self.seek)(contig, start) {
-            self.records = records;
-            (self.ahead, self.last) = (None, None);
-            self.passed.clear();
-            self.moved = true;
-            self.contig = Some(contig.to_string());
-            self.reached = false;
-        } else if here {
-            return Err(format!(
-                "{contig}:{start} asked about behind the --dbsnp cursor"
-            ));
-        } else {
-            // A contig already gone past may have had records the cursor skipped.
-            if self.moved || self.passed.contains(contig) {
-                return Err(format!(
-                    "{contig} asked about after the --dbsnp cursor left it"
-                ));
-            }
-            if let Some(previous) = self.contig.replace(contig.to_string()) {
-                self.passed.insert(previous);
-            }
-            self.reached = false;
-        }
-        self.start = start;
-        let mut found = Vec::new();
-        while let Some(record) = self.read(contig, start)? {
-            if record.contig != contig {
-                if self.reached {
-                    // The contig's records are over; this one is a later contig's.
-                    self.ahead = Some(record);
-                    break;
-                }
-                // A record skipped: its contig, asked about later, answers `Err`.
-                // shortcut: without an index to seek by, a contig with sites but no records skips
-                // the rest of the file, and a later contig then answers `Err`.
-                self.passed.insert(record.contig);
-                continue;
-            }
-            self.reached = true;
-            if record.start > start {
-                self.ahead = Some(record);
-                break;
-            }
-            if record.start == start {
-                found.push(record);
-            }
-        }
-        self.found = found.clone();
-        Ok(found)
-    }
-}
-
-impl std::fmt::Debug for Dbsnp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Dbsnp::Index { .. } => "Dbsnp::Index",
-            Dbsnp::Cursor(_) => "Dbsnp::Cursor",
-        })
-    }
-}
-
-impl Dbsnp {
-    pub fn new(records: impl IntoIterator<Item = VariantContext>) -> Dbsnp {
-        let mut dbsnp = Dbsnp::Index {
-            records: Vec::new(),
-            by_start: std::collections::HashMap::new(),
-        };
-        for mut record in records {
-            record.attributes = Vec::new();
-            dbsnp.push(record);
-        }
-        dbsnp
-    }
-
-    /// A cursor over `records`, a sorted file's in its order, and over `seek`'s when a site is the
-    /// first of its contig or behind the last one.
-    pub fn cursor(records: DbsnpRecords, seek: DbsnpSeek) -> Dbsnp {
-        Dbsnp::Cursor(Box::new(std::cell::RefCell::new(DbsnpCursor {
-            records,
-            seek,
-            ahead: None,
-            contig: None,
-            start: i64::MIN,
-            reached: false,
-            last: None,
-            found: Vec::new(),
-            passed: std::collections::HashSet::new(),
-            moved: false,
-            failed: None,
-        })))
-    }
-
-    /// One more indexed record, after the others in file order; its INFO is the caller's to
-    /// have dropped.
-    pub fn push(&mut self, record: VariantContext) {
-        let Dbsnp::Index { records, by_start } = self else {
-            panic!("a record pushed to a cursor");
-        };
-        let index = records.len();
-        match by_start.get_mut(&record.contig) {
-            Some(starts) => starts.entry(record.start).or_default().push(index),
-            None => {
-                by_start
-                    .entry(record.contig.clone())
-                    .or_default()
-                    .insert(record.start, vec![index]);
-            }
-        }
-        records.push(record);
-    }
-
-    /// `getValues(dbSNP, start)`: the records starting at `start` on `contig`, in file order.
-    pub fn starting_at(&self, contig: &str, start: i64) -> Result<Vec<VariantContext>, String> {
-        match self {
-            Dbsnp::Index { records, by_start } => Ok(by_start
-                .get(contig)
-                .and_then(|starts| starts.get(&start))
-                .into_iter()
-                .flatten()
-                .map(|index| records[*index].clone())
-                .collect()),
-            Dbsnp::Cursor(cursor) => cursor.borrow_mut().starting_at(contig, start),
-        }
-    }
-
-    /// `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`,
-    /// over the records `getValues(dbSNP, start)` returns: those starting where `vc` does.
-    pub fn annotate(&self, vc: VariantContext) -> Result<VariantContext, EngineError> {
-        let sources =
-            self.starting_at(&vc.contig, vc.start)
-                .map_err(|message| EngineError::Runtime {
-                    class: "java.lang.IllegalStateException".to_string(),
-                    message,
-                })?;
-        let sources: Vec<&VariantContext> = sources.iter().collect();
-        crate::variant_overlap::annotate(&sources, vc).map_err(|message| EngineError::Runtime {
-            class: "java.lang.IllegalArgumentException".to_string(),
-            message,
-        })
-    }
-
-    /// The records starting from `from` to `to`, for the sites there. Stretches come as sites do:
-    /// in increasing order on a contig.
-    pub fn starting_in(&self, contig: &str, from: i64, to: i64) -> StartingIn {
-        match self {
-            Dbsnp::Index { .. } => StartingIn {
-                records: (from..=to)
-                    .flat_map(|start| self.starting_at(contig, start).expect("an index"))
-                    .collect(),
-                failure: None,
-            },
-            Dbsnp::Cursor(cursor) => cursor.borrow_mut().starting_in(contig, from, to),
-        }
-    }
-}
+/// `FeatureContext.getValues(input, start)` of a `FeatureInput<VariantContext>`: of its records over
+/// the context's interval, from a first base to a last, those that start at a position, in the
+/// file's order.
+pub type RecordsAt =
+    std::rc::Rc<dyn Fn(&str, (i64, i64), i64) -> Result<Vec<VariantContext>, EngineError>>;
 
 pub(crate) fn value_of(annotation: AnnotationValue) -> Value {
     match annotation {
@@ -509,7 +200,7 @@ impl AnnotationEngine {
     /// `GenotypeGVCFsEngine::annotationShouldBeSkippedForHomRefSites` as the predicate. The
     /// predicate says which annotations to ADD, whatever its name says, so at a hom-ref site only
     /// the rank sums and the two MQs run, and with no reads they write nothing: that is why a
-    /// forced reference site carries no `AN`.
+    /// forced reference site carries no `AN`. `start` and `end` are the interval of `features`.
     pub fn annotate_context(
         &self,
         mut vc: VariantContext,
@@ -539,10 +230,18 @@ impl AnnotationEngine {
         }
         let mut out = vc;
         out.attributes = attributes;
-        match &self.dbsnp {
-            Some(dbsnp) => dbsnp.annotate(out),
-            None => Ok(out),
+        // `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`.
+        if let Some(dbsnp) = &self.dbsnp {
+            let sources = dbsnp(&out.contig, (start, end), out.start)?;
+            let sources: Vec<&VariantContext> = sources.iter().collect();
+            out = crate::variant_overlap::annotate(&sources, out).map_err(|message| {
+                EngineError::Runtime {
+                    class: "java.lang.IllegalArgumentException".to_string(),
+                    message,
+                }
+            })?;
         }
+        Ok(out)
     }
 }
 
@@ -980,8 +679,8 @@ pub struct Somatic {
 
 /// A record genotyped before the ones ahead of it are.
 pub enum Ahead {
-    /// Its call.
-    Called(Box<VariantContext>),
+    /// Its call, as [`Engine::call_region`] hands it over, and where the record stops.
+    Called(Box<VariantContext>, i64),
     /// The record, whose call hangs on those before it, and the engine they left.
     InTurn(Box<(VariantContext, GenotypingEngine)>),
 }
@@ -1009,7 +708,8 @@ impl Engine<'_> {
             let mut random = untouched.clone();
             // The base is the merger's for a site no record starts at.
             let over = std::slice::from_ref(&record);
-            let called = self.call_region(contig, start, over, b'N', false, &mut random);
+            let called =
+                self.call_region(contig, (start, record.stop), over, b'N', false, &mut random);
             let near = unknown_to.0 == *contig && start <= unknown_to.1;
             let unsure = near || self.genotyping.is_unsure();
             if unsure {
@@ -1023,8 +723,8 @@ impl Engine<'_> {
             if unsure || random != untouched {
                 let so_far = self.genotyping.clone();
                 each(Ahead::InTurn(Box::new((record, so_far))));
-            } else if let Some(call) = called?.filter(|call| !is_spanning_deletion_only(call)) {
-                each(Ahead::Called(Box::new(call)));
+            } else if let Some(call) = called? {
+                each(Ahead::Called(Box::new(call), record.stop));
             }
         }
         Ok(())
@@ -1191,11 +891,12 @@ fn annotation_value_vector(number: &Cardinality, value: &Value, indices: &[usize
 }
 
 impl Engine<'_> {
-    /// `callRegion(loc, variants, ref, ...)`: merge, then re-genotype.
+    /// `callRegion(loc, variants, ref, features, ...)`: merge, then re-genotype. The features are
+    /// asked for from `start` to `end`, the locus or the span of the one record.
     pub fn call_region<V: std::borrow::Borrow<VariantContext>>(
         &mut self,
         contig: &str,
-        start: i64,
+        (start, end): (i64, i64),
         variants: &[V],
         reference_base: u8,
         force_output: bool,
@@ -1230,13 +931,7 @@ impl Engine<'_> {
             .expect("a reference base was given");
         match self.somatic {
             Some(somatic) => self.regenotype_somatic(merged, force_output, somatic),
-            None => {
-                let end = match self.arguments.by_locus {
-                    true => start,
-                    false => (variants.first()).map_or(start, |record| record.borrow().stop),
-                };
-                self.regenotype(merged, (start, end), force_output, random)
-            }
+            None => self.regenotype(merged, (start, end), force_output, random),
         }
     }
 
@@ -1657,17 +1352,19 @@ pub fn walk(
     random: &mut JavaRandom,
 ) -> Result<Vec<VariantContext>, WalkFailure> {
     let mut out = Vec::new();
-    let mut emit = |engine: &mut Engine<'_>,
-                    contig: &str,
-                    start: i64,
-                    overlapping: &[&VariantContext],
-                    random: &mut JavaRandom,
-                    out: &mut Vec<VariantContext>|
-     -> Result<(), WalkFailure> {
-        let force_output = engine.arguments.include_non_variants || forced(contig, start);
-        let base = reference_base(contig, start);
-        let called = engine
-            .call_region(contig, start, overlapping, base, force_output, random)
+    let mut emit =
+        |engine: &mut Engine<'_>,
+         contig: &str,
+         start: i64,
+         overlapping: &[&VariantContext],
+         random: &mut JavaRandom,
+         out: &mut Vec<VariantContext>|
+         -> Result<(), WalkFailure> {
+            let force_output = engine.arguments.include_non_variants || forced(contig, start);
+            let base = reference_base(contig, start);
+            let end = if by_locus { start } else { overlapping[0].stop };
+            let called = engine
+            .call_region(contig, (start, end), overlapping, base, force_output, random)
             .map_err(|error| {
                 let wrapped = matches!(
                     &error,
@@ -1684,13 +1381,13 @@ pub fn walk(
                     error,
                 }
             })?;
-        if let Some(vc) = called {
-            if force_output || !is_spanning_deletion_only(&vc) {
-                out.push(vc);
+            if let Some(vc) = called {
+                if force_output || !is_spanning_deletion_only(&vc) {
+                    out.push(vc);
+                }
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
     if !by_locus {
         for record in records {
             emit(
@@ -1781,180 +1478,6 @@ mod annotation_value_vector_tests {
         assert_eq!(cut(Cardinality::A, "0.1,0.2,0.3"), "[0.2]");
         assert_eq!(cut(Cardinality::R, "16,10"), "[16, .]");
         assert_eq!(cut(Cardinality::Unbounded, "1,2,3"), "[1, 2, 3]");
-    }
-}
-
-#[cfg(test)]
-mod dbsnp_tests {
-    use super::*;
-
-    const DBSNP: &str = "##fileformat=VCFv4.2\n\
-        ##contig=<ID=chr1,length=1000>\n##contig=<ID=chr2,length=1000>\n\
-        ##contig=<ID=chr3,length=1000>\n\
-        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
-        chr1\t10\trs1\tA\tG\t.\t.\tX=1\nchr1\t10\trs2\tAT\tA\t.\t.\t.\n\
-        chr1\t12\trs3\tC\tT\t.\t.\t.\nchr1\t30\trs4\tG\tA\t.\t.\t.\n\
-        chr2\t5\trs5\tT\tC\t.\t.\t.\nchr2\t40\trs6\tT\tC\t.\t.\t.\n\
-        chr3\t7\trs7\tA\tC\t.\t.\t.\n";
-
-    fn records() -> Vec<VariantContext> {
-        htsjdk_vcf::reader::read_vcf(DBSNP)
-            .expect("the VCF")
-            .records
-    }
-
-    /// The records as a file's lines are read: decoded from the position asked for.
-    fn lines<I: Iterator<Item = VariantContext> + Send + 'static>(
-        records: impl IntoIterator<IntoIter = I>,
-    ) -> DbsnpRecords {
-        let mut records = records.into_iter();
-        Box::new(move |contig, from| {
-            records.next().map(|record| {
-                Ok(if record.contig == contig && record.start < from {
-                    DbsnpLine::Before(record.start)
-                } else {
-                    DbsnpLine::Record(Box::new(record))
-                })
-            })
-        })
-    }
-
-    fn ids(found: Result<Vec<VariantContext>, String>) -> Vec<String> {
-        found
-            .expect("an answer")
-            .into_iter()
-            .map(|record| record.id.clone())
-            .collect()
-    }
-
-    /// The cursor answers each site, asked in order, as the index does, INFO dropped.
-    #[test]
-    fn the_cursor_answers_as_the_index_does() {
-        let index = Dbsnp::new(records());
-        let cursor = Dbsnp::cursor(lines(records()), Box::new(|_, _| None));
-        let sites = [
-            ("chr1", 5),
-            ("chr1", 10),
-            ("chr1", 10),
-            ("chr1", 11),
-            ("chr1", 12),
-            ("chr1", 31),
-            ("chr2", 40),
-            ("chr3", 7),
-            ("chr3", 8),
-        ];
-        for (contig, start) in sites {
-            let want = ids(index.starting_at(contig, start));
-            assert_eq!(
-                ids(cursor.starting_at(contig, start)),
-                want,
-                "{contig}:{start}"
-            );
-        }
-        assert_eq!(ids(index.starting_at("chr1", 10)), ["rs1", "rs2"]);
-        let Dbsnp::Cursor(cell) = &cursor else {
-            unreachable!()
-        };
-        assert!(cell.borrow().ahead.is_none());
-    }
-
-    /// With an index to seek by, a contig's first site is found from there: contigs skipped, come
-    /// back to or without a record do not stop it.
-    #[test]
-    fn the_cursor_seeks_a_contigs_first_site() {
-        let index = Dbsnp::new(records());
-        let cursor = Dbsnp::cursor(
-            lines([]),
-            Box::new(|contig, start| {
-                let from = records().into_iter().skip_while({
-                    let contig = contig.to_string();
-                    move |record| record.contig != contig || record.start < start - 3
-                });
-                Some(lines(from))
-            }),
-        );
-        for (contig, start) in [
-            ("chr3", 7),
-            ("chr1", 12),
-            ("chr1", 30),
-            ("chrX", 1),
-            ("chr2", 41),
-            ("chr1", 12),
-            ("chr1", 10),
-        ] {
-            let want = ids(index.starting_at(contig, start));
-            assert_eq!(
-                ids(cursor.starting_at(contig, start)),
-                want,
-                "{contig}:{start}"
-            );
-        }
-    }
-
-    /// A site behind the cursor, or on a contig it has left or skipped, is refused, not answered.
-    #[test]
-    fn a_site_the_cursor_has_passed_is_refused() {
-        let cursor = || Dbsnp::cursor(lines(records()), Box::new(|_, _| None));
-        let behind = cursor();
-        assert_eq!(ids(behind.starting_at("chr1", 12)), ["rs3"]);
-        assert!(behind.starting_at("chr1", 10).is_err());
-        let left = cursor();
-        assert_eq!(ids(left.starting_at("chr2", 5)), ["rs5"]);
-        assert!(left.starting_at("chr1", 10).is_err());
-        // chr2 has no site; chr3's search skips its records.
-        let skipped = cursor();
-        assert_eq!(ids(skipped.starting_at("chr1", 30)), ["rs4"]);
-        assert_eq!(ids(skipped.starting_at("chr3", 7)), ["rs7"]);
-        assert!(skipped.starting_at("chr2", 40).is_err());
-        // A contig with no records reads to the end; every contig skipped is then refused.
-        let absent = cursor();
-        assert!(ids(absent.starting_at("chrX", 1)).is_empty());
-        assert!(absent.starting_at("chr3", 7).is_err());
-        // A file out of order is refused once the cursor meets it.
-        let mut unsorted = records();
-        unsorted.swap(2, 3);
-        let unsorted = Dbsnp::cursor(lines(unsorted), Box::new(|_, _| None));
-        assert!(unsorted.starting_at("chr1", 31).is_err());
-    }
-
-    /// A stretch read ahead answers each of its sites as the cursor would asked there, a refusal
-    /// included, and a refusal met ahead of the sites waits for the first one that meets it.
-    #[test]
-    fn a_stretch_answers_each_site_as_the_cursor_does() {
-        let mut unsorted = records();
-        unsorted.swap(2, 3);
-        for file in [records(), unsorted] {
-            let cursor = || {
-                let file = file.clone();
-                Dbsnp::cursor(lines(file), Box::new(|_, _| None))
-            };
-            let mut refused = 0;
-            for length in [1, 2, 7, 25, 100] {
-                let ahead = cursor();
-                for contig in ["chr1", "chr2", "chr3"] {
-                    for from in (1..=50).step_by(length) {
-                        let to = from + length as i64 - 1;
-                        let stretch = ahead.starting_in(contig, from, to);
-                        for start in from..=to {
-                            let want = cursor().starting_at(contig, start);
-                            let found = stretch.at(start);
-                            assert_eq!(found.is_err(), want.is_err(), "{contig}:{start} {length}");
-                            if let Ok(want) = want {
-                                let found = found.unwrap().into_iter().cloned().collect();
-                                assert_eq!(ids(Ok(found)), ids(Ok(want)), "{contig}:{start}");
-                            } else {
-                                refused += 1;
-                            }
-                        }
-                    }
-                    if refused > 0 {
-                        // The run ends at its first refusal.
-                        break;
-                    }
-                }
-            }
-            assert_eq!(refused > 0, file != records());
-        }
     }
 }
 

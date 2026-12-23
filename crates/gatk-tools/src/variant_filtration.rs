@@ -186,11 +186,13 @@ impl FromIterator<(String, i32, i32)> for Mask {
 }
 
 impl Mask {
-    /// Whether a feature, extended by `extension` both ways, overlaps `record`.
+    /// Whether a feature overlaps `record` extended by `extension` both ways.
     fn overlaps(&self, record: &Record, extension: i32) -> bool {
+        let from = record.start.saturating_sub(extension);
+        let to = record.stop.saturating_add(extension);
         self.0.get(&record.contig).is_some_and(|spans| {
-            let reached = spans.partition_point(|(start, _)| start - extension <= record.stop);
-            reached > 0 && record.start <= spans[reached - 1].1 + extension
+            let reached = spans.partition_point(|(start, _)| *start <= to);
+            reached > 0 && from <= spans[reached - 1].1
         })
     }
 }

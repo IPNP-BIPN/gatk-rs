@@ -55,10 +55,11 @@ through its codecs' rules, with these gaps, of which the last is silent:
   The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
   `PortLimitation`. Pileup `--metadata` reads the same and prints a VCF's records: a feature of
   another format over a locus is a `PortLimitation`.
-- A line its codec refuses ends the run wherever it is in the VCFs that HaplotypeCaller and Mutect2
-  take beside the reads. GATK reads by the index and never meets a line its queries stay short of:
-  HaplotypeCaller `--dbsnp` with a `GT` of `0/7` beside one `ALT` and samples out of order is exit 0
-  there and exit 3 in the port.
+- A line its codec refuses ends the run wherever it is in the side files still read whole: `--variant`
+  of GetPileupSummaries, ASEReadCounter and FastaAlternateReferenceMaker, `--snp-mask`, Pileup
+  `--metadata`, ApplyVQSR `--recal-file`, the resources of VariantRecalibrator and of the
+  VariantAnnotations tools. GATK reads them by the index too and never meets a line its queries stay
+  short of.
 - An unreadable line is refused in GATK's words, but for two details of a run with `-L`: over a plain
   VCF the port names the record before the line in the file ("just after record at: c1:598-598")
   where GATK names the last one of the interval ("at the first queried after c1:1200"), and a `POS`
