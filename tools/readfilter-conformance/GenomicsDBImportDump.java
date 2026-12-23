@@ -240,7 +240,7 @@ public class GenomicsDBImportDump {
         // A block-compressed input, read through its tabix index.
         final ByteArrayOutputStream compressed = new ByteArrayOutputStream();
         try (htsjdk.samtools.util.BlockCompressedOutputStream stream =
-                new htsjdk.samtools.util.BlockCompressedOutputStream(compressed, (java.io.File) null)) {
+                new htsjdk.samtools.util.BlockCompressedOutputStream(compressed, (java.nio.file.Path) null)) {
             stream.write(blocks().getBytes(StandardCharsets.UTF_8));
         }
         inputBytes("bgz.vcf.gz", compressed.toByteArray());

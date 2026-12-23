@@ -107,7 +107,7 @@ public class ReadAnonymizerDump {
     static void buildFixture(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // Every base matches: nothing is replaced and every quality is kept.
             writer.addAlignment(read(header, "exact", 1, "10M", "ACGTACGTAC", 0, 60));
             // One mismatch, so one quality becomes the reference quality and the rest do not.
@@ -191,7 +191,7 @@ public class ReadAnonymizerDump {
         String commandLine = "";
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(output.toFile())) {
+                .open(output)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMProgramRecord record : header.getProgramRecords()) {
                 if (record.getCommandLine() != null) {

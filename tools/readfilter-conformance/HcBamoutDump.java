@@ -90,7 +90,7 @@ public class HcBamoutDump {
         try (htsjdk.samtools.SamReader reader = htsjdk.samtools.SamReaderFactory.makeDefault()
                      .validationStringency(htsjdk.samtools.ValidationStringency.SILENT).open(out);
              htsjdk.samtools.SAMFileWriter writer = new htsjdk.samtools.SAMFileWriterFactory()
-                     .makeSAMWriter(reader.getFileHeader(), true, sam.toFile())) {
+                     .makeSAMWriter(reader.getFileHeader(), true, sam)) {
             for (final htsjdk.samtools.SAMRecord record : reader) {
                 writer.addAlignment(record);
             }

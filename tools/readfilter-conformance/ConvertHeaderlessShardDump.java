@@ -125,9 +125,9 @@ public class ConvertHeaderlessShardDump {
      */
     static void writeShard(final Path donor, final Path shard) throws Exception {
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(donor.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(donor)) {
             final BlockCompressedOutputStream out =
-                    new BlockCompressedOutputStream(shard.toFile());
+                    new BlockCompressedOutputStream(shard.toString());
             final BAMRecordCodec codec = new BAMRecordCodec(reader.getFileHeader());
             codec.setOutputStream(out);
             for (final SAMRecord record : reader) {
@@ -159,7 +159,7 @@ public class ConvertHeaderlessShardDump {
         header.addComment("a donor comment");
 
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().makeBAMWriter(header, true, file.toPath())) {
             for (int i = 0; i < 4; i++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("r" + i);
@@ -204,7 +204,7 @@ public class ConvertHeaderlessShardDump {
                 BlockCompressedOutputStream.getDefaultDeflaterFactory().getClass().getName());
         System.out.printf("output\t%s\t%s%n", label, base64(output));
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(output.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(output)) {
             System.out.printf("outputheader\t%s\t%s%n", label,
                     ReferenceQueryDump.escape(reader.getFileHeader().getSAMString()));
         }
@@ -233,7 +233,7 @@ public class ConvertHeaderlessShardDump {
     static void reads(final Path dir, final String label) throws Exception {
         final Path output = dir.resolve("Converted." + label + ".bam");
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(output.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(output)) {
             for (final SAMRecord record : reader) {
                 System.out.printf("reads\t%s\t%s\t%d\t%s\t%d\t%s%n", label, record.getReadName(),
                         record.getFlags(), record.getReferenceName(), record.getAlignmentStart(),

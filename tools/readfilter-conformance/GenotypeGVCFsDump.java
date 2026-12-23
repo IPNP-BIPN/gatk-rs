@@ -109,8 +109,8 @@ public class GenotypeGVCFsDump {
         sites.add("");
         final String input = String.join("\n", sites);
         final Path inputPath = write(dir, "input.g.vcf", input);
-        htsjdk.tribble.index.IndexFactory.createLinearIndex(inputPath.toFile(),
-                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeatureFile(inputPath.toFile());
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(inputPath,
+                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeaturePath(inputPath);
         System.out.printf("vcf\tinput=%s%n", ReferenceQueryDump.escape(input));
 
         run(dir, "default", inputPath, fasta, List.of());
@@ -168,8 +168,8 @@ public class GenotypeGVCFsDump {
         sites.add("");
         final String input = String.join("\n", sites);
         final Path trio = write(dir, "trio.g.vcf", input);
-        htsjdk.tribble.index.IndexFactory.createLinearIndex(trio.toFile(),
-                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeatureFile(trio.toFile());
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(trio,
+                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeaturePath(trio);
         System.out.printf("vcf\ttrio=%s%n", ReferenceQueryDump.escape(input));
         final String family = "f\tkid\tdad\tmum\t1\t2\nf\tdad\t0\t0\t1\t1\nf\tmum\t0\t0\t2\t1\n";
         write(dir, "trio.ped", family);
