@@ -22937,7 +22937,9 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             let (lines, traversal) =
                 streamed_walk_lines(&input, lines.0, traversal.as_deref()).ok_or_else(stopped)?;
             // The writer's thread names the calls: `--dbsnp` is asked about them alone, in order.
-            let mut dbsnp = engine.annotations.dbsnp.take();
+            // `regenotypeSomaticVC` does not annotate, so a somatic call keeps no name.
+            let dbsnp = engine.annotations.dbsnp.take();
+            let mut dbsnp = dbsnp.filter(|_| somatic.is_none());
             use gatk_tools::in_order::{each_in_order, threads, write_behind, Numbered};
             let pieces = crate::vcf_stream::Pieces::new(lines, traversal, 1 << 18);
             let pieces = Numbered::new(pieces);
