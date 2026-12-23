@@ -19,7 +19,10 @@ pub struct Driving {
     pub path: String,
     /// The file's text, decompressed if it was block compressed.
     pub text: String,
+    /// The file, without its records when `queried` is to have them.
     pub file: htsjdk_vcf::reader::VcfFile,
+    /// The records [`DrivingVariants::reached`] asks for of a file that holds one the codec refuses.
+    queried: Option<std::sync::OnceLock<Vec<VariantContext>>>,
 }
 
 /// `MultiVariantDataSource` once constructed.
@@ -100,15 +103,24 @@ pub fn open_unchecked(
         super::variant_type_refusal(&path)?;
         super::feature_index_refusal(&input.display(), &path)?;
         let (_, text) = super::open_feature_input(&path)?;
-        let file = super::read_driving_vcf(&path, &text, queried).map_err(|bad| match bad {
-            super::BadRecord::Line(thrown) => thrown,
-            super::BadRecord::Genotypes(record, _) => apply_failure(&input, &record),
-        })?;
+        let (file, queried) = match super::read_driving_vcf(&path, &text, None) {
+            Ok(file) => (file, None),
+            // The queries tell whether they meet the record.
+            Err(_) if queried => {
+                let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
+                (
+                    super::parsed_vcf(&path, &text[..end])?,
+                    Some(<_>::default()),
+                )
+            }
+            Err(bad) => return Err(bad_record(&input, bad)),
+        };
         opened.push(Driving {
             input,
             path,
             text,
             file,
+            queried,
         });
     }
     assemble(opened, cross_validate)
@@ -138,6 +150,7 @@ pub fn open_streamed(
             path,
             text,
             file,
+            queried: None,
         });
         readers.push((reader, lines));
     }
@@ -332,20 +345,29 @@ impl DrivingVariants {
                 ));
             }
         }
-        Ok(self
-            .inputs
-            .iter()
+        (self.inputs.iter())
             .map(|driving| {
-                let loci: Vec<Spanned> = (driving.file.records.iter())
+                let records = match &driving.queried {
+                    None => &driving.file.records,
+                    Some(queried) => match queried.get() {
+                        Some(records) => records,
+                        None => {
+                            let read = super::read_driving_vcf(&driving.path, &driving.text, spans)
+                                .map_err(|bad| bad_record(&driving.input, bad))?;
+                            queried.get_or_init(|| read.records)
+                        }
+                    },
+                };
+                let loci: Vec<Spanned> = (records.iter())
                     .filter(|record| super::iterated(&driving.path, record.stop))
                     .map(Spanned)
                     .collect();
-                gatk_engine::variant_source::traverse(&loci, spans)
+                Ok(gatk_engine::variant_source::traverse(&loci, spans)
                     .into_iter()
                     .map(|spanned| spanned.0)
-                    .collect()
+                    .collect())
             })
-            .collect())
+            .collect()
     }
 
     /// Every record the traversal reaches, as `(input, record)`, in the merge's order: the
@@ -460,6 +482,14 @@ impl DrivingVariants {
     /// [`apply_failure`] for a record of the input at `input`.
     pub fn apply_failure(&self, input: usize, record: &VariantContext) -> Thrown {
         apply_failure(&self.inputs[input].input, record)
+    }
+}
+
+/// What the walk over `input` throws at a record it does not get past.
+fn bad_record(input: &FeatureInput, bad: super::BadRecord) -> Thrown {
+    match bad {
+        super::BadRecord::Line(thrown) => thrown,
+        super::BadRecord::Genotypes(record, _) => apply_failure(input, &record),
     }
 }
 

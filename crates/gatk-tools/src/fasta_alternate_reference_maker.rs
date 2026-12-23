@@ -29,7 +29,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 
 use htsjdk_bam::fasta_writer::FastaOutputs;
-use htsjdk_vcf::variant::VariantContext;
+use htsjdk_vcf::genotypes_context::GenotypeError;
+use htsjdk_vcf::variant::{Genotype, VariantContext};
 
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::interval_args::IntervalArguments;
@@ -197,18 +198,17 @@ fn iupac_base(alleles: &[String]) -> Vec<u8> {
 }
 
 /// The genotype of one sample, as this tool reads it.
-fn genotype_alleles(variant: &VariantContext, sample: &str) -> Option<Vec<String>> {
-    variant
-        .genotypes
-        .iter()
-        .find(|genotype| genotype.sample_name == sample)
-        .map(|genotype| {
-            genotype
-                .alleles
-                .iter()
-                .map(|allele| allele.base_string())
-                .collect()
-        })
+fn genotype_alleles(
+    variant: &VariantContext,
+    sample: &str,
+) -> Result<Option<Vec<String>>, GenotypeError> {
+    let genotypes = variant.genotypes.try_get()?;
+    let named = |genotype: &&Genotype| genotype.sample_name == sample;
+    Ok(genotypes.iter().find(named).map(|genotype| {
+        (genotype.alleles.iter())
+            .map(|allele| allele.base_string())
+            .collect()
+    }))
 }
 
 /// The arguments this tool adds to the maker's.
@@ -256,7 +256,8 @@ pub fn run(
     check_arguments(arguments, samples).map_err(AlternateError::Argument)?;
     let mut sites = Sites::default();
     for variant in variants {
-        sites.call(variant, arguments.iupac_sample.as_deref());
+        (sites.call(variant, arguments.iupac_sample.as_deref()))
+            .expect("genotypes parsed with their records");
     }
     for variant in arguments.mask.into_iter().flatten() {
         sites.mask(variant);
@@ -304,19 +305,24 @@ impl Sites {
         contig.entry(variant.start as i32).or_default()
     }
 
-    /// The next record of `--variant`.
-    pub fn call(&mut self, variant: &VariantContext, iupac_sample: Option<&str>) {
+    /// The next record of `--variant`, refused when the genotype it is read for does not parse.
+    pub fn call(
+        &mut self,
+        variant: &VariantContext,
+        iupac_sample: Option<&str>,
+    ) -> Result<(), GenotypeError> {
         if variant.is_filtered() {
-            return;
+            return Ok(());
         }
         let change = if is_simple_deletion(variant) {
             Change::Delete(variant.alleles[0].base_string().len() as i32 - 1)
         } else if is_simple_insertion(variant) || is_snp(variant) {
             // `getGenotype` returning null is a `Utils.nonNull` failure upstream; nothing in a
             // decoded VCF reaches it, because every record carries every sample.
-            let genotype = iupac_sample
-                .filter(|_| !is_simple_insertion(variant))
-                .and_then(|sample| genotype_alleles(variant, sample));
+            let genotype = match iupac_sample.filter(|_| !is_simple_insertion(variant)) {
+                Some(sample) => genotype_alleles(variant, sample)?,
+                None => None,
+            };
             match genotype {
                 Some(alleles) => Change::Genotype(alleles),
                 None => Change::Write(
@@ -325,9 +331,10 @@ impl Sites {
                 ),
             }
         } else {
-            return;
+            return Ok(());
         };
         self.site(variant).change.get_or_insert(change);
+        Ok(())
     }
 
     /// The next record of `--snp-mask`.

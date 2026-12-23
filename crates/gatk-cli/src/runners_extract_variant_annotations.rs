@@ -524,7 +524,7 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
     let prefix = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
 
     let LabelledStart {
         annotations_path,

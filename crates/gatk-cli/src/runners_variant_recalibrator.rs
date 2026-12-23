@@ -741,13 +741,11 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         })
         .unwrap_or_default();
     let mut sites = Sites::new();
-    for input in &driving.inputs {
-        for record in &input.file.records {
-            sites
-                .entry(record.contig.clone())
-                .or_default()
-                .insert(record.start);
-        }
+    for record in driving.reached(intervals.as_deref())?.into_iter().flatten() {
+        sites
+            .entry(record.contig.clone())
+            .or_default()
+            .insert(record.start);
     }
     // A streamed input holds no records yet: its sites come from a first pass over its lines.
     if readers.is_some() {

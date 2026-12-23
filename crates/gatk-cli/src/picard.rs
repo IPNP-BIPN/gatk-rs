@@ -16,6 +16,8 @@
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
 use gatk_tools::output_file::{variant_format, VariantFormat};
+use htsjdk_bgzf::read::is_valid_block_header;
+use std::io::{BufRead, BufReader};
 
 use crate::runners::{flag, java_path_uri, scalar};
 
@@ -395,15 +397,33 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
     let bytes = std::fs::read(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        let inflated = gatk_engine::bgzf::decompress_all(&bytes).map_err(|error| {
+        let refused = |error: String| {
             Thrown::non_user(
                 "htsjdk.tribble.TribbleException",
-                format!("{path}: {error:?}"),
+                format!("{path}: {error}"),
             )
-        })?;
+        };
+        if !is_valid_block_header(&bytes) {
+            return crate::runners::gunzip(&bytes).map_err(|error| refused(error.to_string()));
+        }
+        let inflated = gatk_engine::bgzf::decompress_all(&bytes)
+            .map_err(|error| refused(format!("{error:?}")))?;
         return Ok(String::from_utf8_lossy(&inflated).into_owned());
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The bytes of `file`, inflated when they start with the gzip magic: a block at a time, or, when
+/// they are not in blocks, as the `GZIPInputStream` of a file without a tabix index does.
+fn inflating(mut file: std::io::BufReader<std::fs::File>) -> std::io::Result<Box<dyn BufRead>> {
+    let first = file.fill_buf()?;
+    Ok(if !first.starts_with(&[0x1f, 0x8b]) {
+        Box::new(file)
+    } else if is_valid_block_header(first) {
+        Box::new(BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file)))
+    } else {
+        Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)))
+    })
 }
 
 /// The header of the VCF at `path`, without its records but for a BCF.
@@ -438,22 +458,10 @@ pub(crate) fn read_refusal(inputs: &[String], refusal: Thrown) -> Thrown {
 /// first record has decoded its first two and never sees the rest. A record line is one that does
 /// not start with `#`; an empty one counts, as the codec's line counter does.
 pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
-    let mut file = std::io::BufReader::new(
-        std::fs::File::open(path)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?,
-    );
-    let first = std::io::BufRead::fill_buf(&mut file)
+    let bytes = (std::fs::File::open(path).map(BufReader::new))
+        .and_then(inflating)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-    let mut reader = if first.starts_with(&[0x1f, 0x8b]) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            false,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
+    let mut reader = crate::vcf_stream::LineReader::new(bytes, false);
     let (mut text, mut line, mut seen) = (String::new(), String::new(), 0);
     while seen < records
         && reader.next_line(&mut line).map_err(|error| {
@@ -480,20 +488,12 @@ pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
 /// The lines of the text [`vcf_text`] reads, read as they are needed; `None` when the file
 /// cannot be opened, which the whole-text path then refuses in its own words.
 ///
-/// A file starting with the gzip magic is inflated by the reader `decompress_all` runs serially,
-/// which refuses the same files, and both are decoded lossily, line by line here, which is the
-/// same text because a newline is never part of a multi-byte sequence.
+/// A block compressed file is inflated by the reader `decompress_all` runs serially, which refuses
+/// the same files, and both are decoded lossily, line by line here, which is the same text because
+/// a newline is never part of a multi-byte sequence.
 pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
-    use std::io::BufRead;
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let reader: Box<dyn BufRead> = if file.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]) {
-        Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-            file,
-        )))
-    } else {
-        Box::new(file)
-    };
-    Some(crate::vcf_stream::LineReader::new(reader, false))
+    let bytes = inflating(BufReader::new(std::fs::File::open(path).ok()?)).ok()?;
+    Some(crate::vcf_stream::LineReader::new(bytes, false))
 }
 
 /// The end of a file that `check_termination` looks at: the last block's worth, or all of it.

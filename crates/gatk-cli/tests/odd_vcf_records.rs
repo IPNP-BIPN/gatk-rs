@@ -446,3 +446,182 @@ fn a_record_the_tool_has_no_answer_for_is_refused() {
         "{stderr}"
     );
 }
+
+/// A record of another contig than the one asked for does not parse. GATK never decodes it, so each
+/// tool ends as if it were not there, whether the port streams its records or holds them; a record
+/// that a query meets is refused, and by the tabix reader before the codec when its position is no
+/// number.
+#[test]
+fn a_record_no_query_meets_is_not_refused() {
+    let dir = std::env::temp_dir().join("gatk-cli-odd-vcf-other-contig");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let bases = "A".repeat(1000);
+    for (name, text) in [
+        (
+            "ref.fasta",
+            &format!(">chr1\n{bases}\n>chr2\n{bases}\n")[..],
+        ),
+        (
+            "ref.fasta.fai",
+            "chr1\t1000\t6\t1000\t1001\nchr2\t1000\t1013\t1000\t1001\n",
+        ),
+        (
+            "ref.dict",
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:1000\n",
+        ),
+    ] {
+        std::fs::write(path(name), text).expect("the reference");
+    }
+    let header = HEADER.replace(
+        "length=1000000>",
+        "length=1000>\n##contig=<ID=chr2,length=1000>\n\
+         ##ALT=<ID=NON_REF,Description=\"x\">\n\
+         ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"x\">",
+    );
+    // The index is the one of the file whose lines all parse, each as long as what replaces it.
+    let written = |name: &str, records: &str, (good, bad): (&str, &str)| {
+        let input = path(name);
+        for records in [records, &records.replace(good, bad)] {
+            let text = format!("{header}{records}");
+            let bytes = if name.ends_with(".gz") {
+                let level = gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL;
+                gatk_engine::bgzf::compress(text.as_bytes(), level).expect("compressed")
+            } else {
+                text.into_bytes()
+            };
+            std::fs::write(&input, bytes).expect("the input");
+            if records.contains(good) {
+                let (status, stderr) = run(&["IndexFeatureFile", "-I", &input]);
+                assert_eq!(status, 0, "{stderr}");
+            }
+        }
+        input
+    };
+    let other = "chr2\t100\t.\tA\tC\t51\t.\tDP=5\tGT:DP\t0/1:3\n";
+    let sites = format!("{GOOD}{LATER}{other}");
+    let sites = written("sites.vcf", &sites, ("\t51\t", "\t5x\t"));
+    let block = "chr1\t10\t.\tA\tC,<NON_REF>\t50\t.\tDP=5\tGT:DP:PL\t0/1:3:50,0,50,60,60,99\n";
+    let gvcf = format!("{block}{other}");
+    let gvcf = written("one.g.vcf", &gvcf, ("\t51\t", "\t5x\t"));
+    let (reference, out) = (path("ref.fasta"), path("out.vcf"));
+    let records = |path: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let records = text.lines().filter(|line| !line.starts_with('#'));
+        records.map(str::to_string).collect()
+    };
+
+    let filter = ["VariantFiltration", "-V", &sites, "-O", &out, "-L", "chr1"];
+    let cluster = ["--cluster-size", "2", "--cluster-window-size", "10"];
+    let (status, stderr) = run(&[&filter[..], &cluster].concat());
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(records(&out).len(), 2);
+
+    let fasta = path("out.fasta");
+    let alternate = ["FastaAlternateReferenceMaker", "-R", &reference, "-V"];
+    let (status, stderr) = run(&[&alternate[..], &[&sites, "-O", &fasta, "-L", "chr1"]].concat());
+    assert_eq!(status, 0, "{stderr}");
+    let changed = std::fs::read_to_string(&fasta).expect("the output");
+    assert_eq!(changed.matches('C').count(), 2, "{changed}");
+
+    // In shards the port holds the records; without them it streams.
+    for more in [&["--max-variants-per-shard", "5"][..], &[]] {
+        let combine = ["CombineGVCFs", "-R", &reference, "-V", &gvcf, "-L", "chr1"];
+        let (status, stderr) = run(&[&combine[..], &["-O", &out], more].concat());
+        assert_eq!(status, 0, "{more:?}: {stderr}");
+    }
+
+    // The tool's own refusal is what is said.
+    let genotype = ["GenotypeGVCFs", "-R", &reference, "-V", &sites, "-O", &out];
+    let (status, stderr) = run(&[&genotype[..], &["-L", "chr1"]].concat());
+    assert_eq!(status, 2, "{stderr}");
+    assert!(stderr.contains("must contain <NON_REF>"), "{stderr}");
+
+    for (name, message) in [
+        (
+            "met.vcf",
+            "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing \
+             LineIteratorImpl(SynchronousLineReader) just after record at: chr1:10-10, for input \
+             source: ",
+        ),
+        (
+            "met.vcf.gz",
+            "java.lang.NumberFormatException: For input string: \"9x0\"",
+        ),
+    ] {
+        let met = format!("{GOOD}{LATER}{other}");
+        let met = written(name, &met, ("\t900\t", "\t9x0\t"));
+        let (status, stderr) = run(&["CountVariants", "-V", &met, "-L", "chr1"]);
+        assert_eq!(status, 3, "{name}: {stderr}");
+        assert!(stderr.contains(message), "{name}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `FastaAlternateReferenceMaker` queries its variants at every base, whatever the intervals.
+#[test]
+fn the_alternate_reference_maker_wants_an_index() {
+    let input = vcf("no-index", &[GOOD]);
+    std::fs::remove_file(format!("{input}.idx")).expect("its index");
+    let fasta = input.replace(".vcf", ".fasta");
+    let bases = "A".repeat(40);
+    std::fs::write(&fasta, format!(">chr1\n{bases}\n")).expect("the reference");
+    std::fs::write(format!("{fasta}.fai"), "chr1\t40\t6\t40\t41\n").expect("its index");
+    let dictionary = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:40\n";
+    std::fs::write(input.replace(".vcf", ".dict"), dictionary).expect("its dictionary");
+    let output = input.replace(".vcf", ".out.fasta");
+    let (status, stderr) = run(&[
+        "FastaAlternateReferenceMaker",
+        "-R",
+        &fasta,
+        "-V",
+        &input,
+        "-O",
+        &output,
+        "--disable-sequence-dictionary-validation",
+    ]);
+    assert_eq!(status, 2, "{stderr}");
+    let refusal = format!(
+        "Input {input} must support random access to enable queries by interval. If it's a file, \
+         please index it using the bundled tool IndexFeatureFile"
+    );
+    assert!(stderr.contains(&refusal), "{stderr}");
+}
+
+/// Java's `GZIPInputStream`, by which a Picard tool reads a `.vcf.gz` that has no tabix index,
+/// takes a gzip that is not in blocks.
+#[test]
+fn a_picard_tool_reads_a_plain_gzip() {
+    use std::io::Write;
+    let plain = vcf("gzip", &[GOOD, LATER]);
+    let gz = format!("{plain}.gz");
+    let file = std::fs::File::create(&gz).expect("the gzip");
+    let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    (encoder.write_all(&std::fs::read(&plain).expect("the input"))).expect("compressed");
+    encoder.finish().expect("compressed");
+    let output = |input: &str, name: &str| format!("{input}.{name}");
+    let written = |input: &str| -> Vec<Vec<u8>> {
+        let (sites, list) = (output(input, "sites.vcf"), output(input, "interval_list"));
+        let (snps, indels) = (output(input, "snps.vcf"), output(input, "indels.vcf"));
+        for args in [
+            &["MakeSitesOnlyVcf", "-I", input, "-O", &sites][..],
+            &["VcfToIntervalList", "-I", input, "-O", &list],
+            &[
+                "SplitVcfs",
+                "-I",
+                input,
+                "--SNP_OUTPUT",
+                &snps,
+                "--INDEL_OUTPUT",
+                &indels,
+            ],
+        ] {
+            let (status, stderr) = run(args);
+            assert_eq!(status, 0, "{args:?}: {stderr}");
+        }
+        let read = |path: &String| std::fs::read(path).expect("the output");
+        [sites, list, snps, indels].iter().map(read).collect()
+    };
+    assert_eq!(written(&gz), written(&plain));
+}

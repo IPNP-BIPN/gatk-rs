@@ -1584,14 +1584,12 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     } = variant_walker_startup(parser, "ScoreVariantAnnotations")?;
     let keep = crate::runners::variant_output_filter(parser, intervals.as_deref())?;
     let prefix = require(parser, "output");
-    let mut file = parsed_vcf(&input, &text)?;
+    let mut file = driving_vcf(&input, &text, intervals.as_deref())?;
     // The records are not held while the resources load: each pass reads them again from the
     // text, which this read has already refused if it is malformed.
     let records_read = std::mem::take(&mut file.records).len();
     let read_records = || -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
-        let records = gatk_engine::feature_reader::read_vcf(&text)
-            .map_err(|failure| Thrown::user(failure.error.message()))?
-            .records;
+        let records = driving_vcf(&input, &text, intervals.as_deref())?.records;
         debug_assert_eq!(records.len(), records_read);
         Ok(records)
     };

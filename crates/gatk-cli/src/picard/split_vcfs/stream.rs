@@ -142,11 +142,16 @@ enum Source {
 }
 
 impl Lines {
-    /// `vcf_text`'s choice: block compressed when the file starts as a gzip member does.
+    /// `vcf_text`'s choice: block compressed when the file starts as a gzip member does. `None` for
+    /// a gzip that is not in blocks, which is left to it.
     fn open(path: &str) -> Option<Lines> {
         let mut file = File::open(path).ok()?;
-        let mut magic = [0u8; 2];
-        let compressed = file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
+        let mut first = Vec::new();
+        file.by_ref().take(18).read_to_end(&mut first).ok()?;
+        let compressed = first.starts_with(&[0x1f, 0x8b]);
+        if compressed && !htsjdk_bgzf::read::is_valid_block_header(&first) {
+            return None;
+        }
         let file = File::open(path).ok()?;
         Some(Lines {
             source: if compressed {

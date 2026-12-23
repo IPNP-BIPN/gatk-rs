@@ -1417,7 +1417,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
         intervals,
         ..
     } = variant_walker_startup(parser, "Funcotator")?;
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
 
     // `onTraversalStart`.

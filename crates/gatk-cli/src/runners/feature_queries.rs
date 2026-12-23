@@ -481,6 +481,37 @@ impl VariantInput {
     }
 }
 
+/// The driving VCF at `path` as the queries of a traversal of `intervals` read it: its records
+/// there, once each, or the first that GATK's own readers refuse.
+pub(super) fn queried_vcf(
+    path: &str,
+    intervals: &[gatk_engine::interval::SimpleInterval],
+) -> Result<htsjdk_vcf::reader::VcfFile, BadRecord> {
+    let mut input = VariantInput::open(path).map_err(BadRecord::Line)?;
+    let mut queries = input.queries(Calls::Copied);
+    (queries.lookahead, queries.most) = (0, usize::MAX);
+    let mut records: Vec<VariantContext> = Vec::new();
+    let mut before: Option<&gatk_engine::interval::SimpleInterval> = None;
+    for interval in intervals {
+        let (contig, end) = (&interval.contig[..], interval.end);
+        (queries.query(contig, interval.start, end)).map_err(BadRecord::Line)?;
+        // The query before this one has handed over what overlaps both intervals.
+        let seen = (before.replace(interval))
+            .filter(|before| before.contig == interval.contig)
+            .map_or(0, |before| i64::from(before.end));
+        for record in (queries.found(end.into())).filter(|record| record.start > seen) {
+            if let Err(error) = record.genotypes.try_get() {
+                let thrown = unread_genotypes(record, error);
+                return Err(BadRecord::Genotypes(Box::new(record.clone()), thrown));
+            }
+            records.push(record.clone());
+        }
+    }
+    drop(queries);
+    input.file.records = records;
+    Ok(*input.file)
+}
+
 /// How much text of the records past a driving one is held, whatever the look-ahead covers.
 const HELD_TEXT: usize = 32 << 20;
 

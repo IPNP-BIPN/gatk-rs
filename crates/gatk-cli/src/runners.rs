@@ -2187,13 +2187,13 @@ enum BadRecord {
     Genotypes(Box<htsjdk_vcf::variant::VariantContext>, Thrown),
 }
 
-/// The driving file `input`, read whole, or the first record of it GATK's own readers refuse.
-/// `queried`: by interval, and so, when block compressed, through its tabix index, whose reader
-/// takes POS and `END` as `int`s before the codec has the line.
+/// The driving file `input`, read whole, or the first record of it GATK's own readers refuse. One
+/// that holds such a record is read again, by the queries of a traversal of `intervals`: GATK
+/// decodes no line that none of them meets.
 fn read_driving_vcf(
     input: &str,
     text: &str,
-    queried: bool,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Result<htsjdk_vcf::reader::VcfFile, BadRecord> {
     use gatk_engine::feature_reader::{read_vcf_with, GenotypeParsing, ReadError};
     let failure = match gatk_engine::feature_reader::read_vcf(text) {
@@ -2206,25 +2206,29 @@ fn read_driving_vcf(
     if !of_a_record {
         return Err(BadRecord::Line(thrown));
     }
+    require_feature_index(input, intervals).map_err(BadRecord::Line)?;
+    let a_file = genomicsdb_query_runner::genomicsdb_path(input).is_none();
+    if let Some(intervals) = gatk_engine::variant_source::intervals_for_traversal(intervals)
+        .filter(|_| a_file && !crate::bcf::is_bcf(input))
+    {
+        return feature_queries::queried_vcf(input, intervals);
+    }
     if let Ok(mut file) = read_vcf_with(text, GenotypeParsing::Deferred) {
         let record = Box::new(file.records.swap_remove(at));
         return Err(BadRecord::Genotypes(record, thrown));
     }
-    if queried && has_block_compressed_extension(input) {
-        let line = text.lines().filter(|line| !line.starts_with('#')).nth(at);
-        let fields: Vec<&str> = line.unwrap_or_default().split('\t').collect();
-        let end = (fields.get(7))
-            .and_then(|info| info.split(';').find_map(|field| field.strip_prefix("END=")));
-        let not_an_int = (fields.get(1).copied().into_iter().chain(end))
-            .find(|number| number.parse::<i32>().is_err());
-        if let Some(number) = not_an_int {
-            return Err(BadRecord::Line(Thrown::non_user(
-                "java.lang.NumberFormatException",
-                format!("For input string: \"{number}\""),
-            )));
-        }
-    }
     Err(BadRecord::Line(thrown))
+}
+
+/// [`read_driving_vcf`] for a walker that adds nothing to what a record's genotypes throw.
+pub(crate) fn driving_vcf(
+    input: &str,
+    text: &str,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
+    read_driving_vcf(input, text, intervals).map_err(|bad| match bad {
+        BadRecord::Line(thrown) | BadRecord::Genotypes(_, thrown) => thrown,
+    })
 }
 
 /// `new SimpleInterval(variant)`, which a walker by variant makes of each record it reaches.
@@ -2493,12 +2497,11 @@ pub fn count_variants(parser: &Parser) -> Outcome {
     } = variant_walker_startup(parser, "CountVariants")?;
     let intervals = intervals.as_deref();
     let file = feature_reader::read_vcf_with(&text, feature_reader::GenotypeParsing::Deferred)
-        .map_err(
-            |failure| match read_driving_vcf(&input, &text, intervals.is_some()) {
-                Err(BadRecord::Line(thrown)) => thrown,
-                _ => refused_vcf(&input, &text, failure),
-            },
-        )?;
+        .or_else(|failure| match read_driving_vcf(&input, &text, intervals) {
+            Err(BadRecord::Genotypes(..)) => Err(refused_vcf(&input, &text, failure)),
+            Err(BadRecord::Line(thrown)) => Err(thrown),
+            Ok(file) => Ok(file),
+        })?;
     let count = traversal_indices(&file.records, intervals, &input)?.len() as i64;
 
     let output = argument(parser, "output");
@@ -4935,7 +4938,7 @@ fn calculate_mixing_fractions_run(parser: &Parser, stream: bool) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
 
     // The reads, read once. The reference asks a `ReadsContext` at every site, which is the same
     // set of records for a corpus this size; what it is not is the same WORK, and that difference
@@ -5090,7 +5093,7 @@ fn annotate_vcf_with_expected_allele_fraction_run(parser: &Parser, stream: bool)
         ));
     }
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let fractions =
         expected::fractions_in_sample_order(&table, &file.header.samples).map_err(|error| {
             Thrown {
@@ -5261,7 +5264,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
         Ok(file) => file,
         Err(_) => {
             each_input_read(parser, &resolved, |_, _| {})?;
-            parsed_vcf(&input, &text)?
+            driving_vcf(&input, &text, intervals.as_deref())?
         }
     };
     let mut header = file.header.clone();
@@ -5413,7 +5416,7 @@ fn count_false_positives_run(parser: &Parser, stream: bool) -> Outcome {
         ));
     }
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let resolved = intervals.unwrap_or_default();
     let mut counts = counting::Counts::default();
     if stream && !resolved.is_empty() {
@@ -5473,6 +5476,7 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
         )
     })?;
 
+    concordance_files_refusal(&truth_path, &eval_path)?;
     let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
     let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
     let traversal = truth_input.dictionary();
@@ -5730,7 +5734,7 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         .map(feature_queries::FeatureQueries::open)
         .transpose()?;
 
-    let mut file = parsed_vcf(&input, &text)?;
+    let mut file = driving_vcf(&input, &text, intervals.as_deref())?;
 
     // `onTraversalStart`'s refusals, in its order.
     let bad_value = |name: &str, why: &str| {
@@ -6726,7 +6730,7 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
 
     let arguments = align::Arguments {
         dont_trim_alleles: flag(parser, "dont-trim-alleles"),
@@ -8004,6 +8008,7 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
         Thrown::command_line("Argument summary was missing: Argument 'summary' is required")
     })?;
 
+    concordance_files_refusal(&truth_path, &eval_path)?;
     if !stream {
         // Both readers are opened, codec and all, before either decodes a record.
         for path in [&truth_path, &eval_path] {
@@ -9055,7 +9060,7 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     };
     let skip_family_priors = flag(parser, "skip-family-priors") || db.trios().is_empty();
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     // `onTraversalStart`'s two refusals of the driving header, in its order.
     if file.header.samples.is_empty() {
         return Err(Thrown::user("Bad input: VCF has no genotypes"));
@@ -9454,7 +9459,7 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         }
     }
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
 
     let mut table: Vec<gatk_engine::basic_somatic_short_mutation_validator::BasicValidationResult> =
         Vec::new();
@@ -10470,7 +10475,7 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
         intervals,
     } = variant_walker_startup(parser, "ValidateVariants")?;
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let source = (&input[..], &text[..]);
     validate_variant_records(parser, source, intervals.as_deref(), || {
         let traversed = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
@@ -11136,7 +11141,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         .transpose()?;
     let mut germline = germline.as_mut().map(|input| input.lookup(Calls::Skipped));
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let samples = file.header.samples.clone();
 
     let mut header = htsjdk_vcf::header::VcfHeader::new();
@@ -11716,7 +11721,7 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
         _ => Strategy::OptimalFScore,
     };
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
 
     // `onTraversalStart`'s header: the input's lines less `filtering_status`, a new
     // `filtering_status`, the STRQ and AS_FilterStatus INFO lines, every Mutect FILTER line and the
@@ -13840,17 +13845,12 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
 /// Both of those refusals happen after the writer exists, which is why they leave the same three
 /// empty files a refused traversal does.
 ///
-/// The two feature inputs are read through once rather than queried. htsjdk's `FeatureDataSource`
-/// queries them by interval and therefore wants an index; nothing in this tool's array reaches an
-/// unindexed one, so the refusal that would produce is not modelled here rather than guessed at.
+/// The two feature inputs are asked where the intervals are, and so want an index.
 pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
-    streamed_first(|stream| fasta_alternate_reference_maker_run(parser, stream))
-}
-
-fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::fasta_alternate_reference_maker as alternate;
+    const TOOL: &str = "FastaAlternateReferenceMaker";
 
-    let _ = resolve_read_filters(parser, "FastaAlternateReferenceMaker")?;
+    let _ = resolve_read_filters(parser, TOOL)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -13862,14 +13862,12 @@ fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome
         Thrown::command_line("Argument variant was missing: Argument 'variant' is required")
     })?;
 
-    let open = |path: &str| {
-        VcfInput::open(path, stream, |path| {
-            feature_vcf(path).map(|(_, file)| (String::new(), file))
-        })
-    };
-    let mut variants = open(&variant)?;
-    let mask_path = argument(parser, "snp-mask");
-    let mut mask = mask_path.as_deref().map(open).transpose()?;
+    let variants = SideVariants::open(parser, TOOL, &variant)?;
+    let samples = variants.file().header.samples.clone();
+    let mask = argument(parser, "snp-mask");
+    if let Some(path) = &mask {
+        SideVariants::open(parser, TOOL, path)?;
+    }
 
     let mut source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
@@ -13894,19 +13892,6 @@ fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome
         iupac_sample: argument(parser, "use-iupac-sample"),
     };
     let iupac_sample = arguments.iupac_sample.as_deref();
-    let samples = variants.file.header.samples.clone();
-    let mut sites = alternate::Sites::default();
-    let calls = iupac_sample.map_or(Calls::Skipped, |_| Calls::Read);
-    for record in variants.records(calls) {
-        sites.call(&record?, iupac_sample);
-    }
-    for record in mask
-        .iter_mut()
-        .flat_map(|mask| mask.records(Calls::Skipped))
-    {
-        sites.mask(&record?);
-    }
-
     let intervals = given.unwrap_or_else(|| {
         let sequences = best.sequences.iter();
         sequences
@@ -13918,11 +13903,19 @@ fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome
     });
     let outputs = written_reference(&output, width, |out| {
         alternate::check_arguments(&arguments, &samples)
-            .map_err(alternate::AlternateError::Argument)
-            .and_then(|()| {
-                let priority = arguments.mask_priority;
-                alternate::run_over(&mut source, &intervals, width, &sites, priority, out)
-            })
+            .map_err(|error| alternate_maker_error(alternate::AlternateError::Argument(error)))?;
+        let mut sites = alternate::Sites::default();
+        records_near(parser, TOOL, &variant, &intervals, |record| {
+            (sites.call(record, iupac_sample)).map_err(|error| unread_genotypes(record, error))
+        })?;
+        if let Some(path) = &mask {
+            records_near(parser, TOOL, path, &intervals, |record| {
+                sites.mask(record);
+                Ok(())
+            })?;
+        }
+        let priority = arguments.mask_priority;
+        alternate::run_over(&mut source, &intervals, width, &sites, priority, out)
             .map_err(alternate_maker_error)
     })?;
     write_beside(&output, &outputs)?;
@@ -18547,7 +18540,7 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
     } else {
         variant_walker_startup(parser, "VariantsToTable")?
     };
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let declared = vcf_declarations(&text);
     let mut fields = arguments(parser, "fields");
     let mut genotype_fields = arguments(parser, "genotype-fields");
@@ -19805,16 +19798,6 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
     if let Some(path) = &dbsnp {
         check_feature_input(path)?;
     }
-    let file = match read_driving_vcf(&input, &text, intervals.is_some()) {
-        Ok(file) => file,
-        Err(BadRecord::Line(thrown)) => return Err(thrown),
-        // A site that is not called keeps its genotypes unread, whatever they hold.
-        Err(BadRecord::Genotypes(..)) => gatk_engine::feature_reader::read_vcf_with(
-            &text,
-            gatk_engine::feature_reader::GenotypeParsing::Deferred,
-        )
-        .map_err(|failure| refused_vcf(&input, &text, failure))?,
-    };
 
     // `--only-output-calls-starting-in-intervals` is STARTS_IN by another name.
     let starts_in = flag(parser, "only-output-calls-starting-in-intervals");
@@ -19843,6 +19826,16 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
         } else {
             intervals.clone()
         };
+    let file = match read_driving_vcf(&input, &text, traversal.as_deref()) {
+        Ok(file) => file,
+        Err(BadRecord::Line(thrown)) => return Err(thrown),
+        // A site that is not called keeps its genotypes unread, whatever they hold.
+        Err(BadRecord::Genotypes(..)) => gatk_engine::feature_reader::read_vcf_with(
+            &text,
+            gatk_engine::feature_reader::GenotypeParsing::Deferred,
+        )
+        .map_err(|failure| refused_vcf(&input, &text, failure))?,
+    };
     if streamed.is_some()
         && (argument(parser, "output-database-name").is_some()
             || number_or(parser, "max-variants-per-shard", 0) > 0)
@@ -20867,7 +20860,7 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
              file, please index it using the bundled tool IndexFeatureFile"
         )));
     }
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
 
     // The feature inputs, opened at startup and queried later. `FeatureInput.getName()` is the
     // tag, or the absolute path when there is none.
@@ -21387,12 +21380,6 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         ));
     }
     let by_locus = include_non_variants || !force_output_strings.is_empty();
-    let file =
-        read_driving_vcf(&input, &text, by_locus || intervals.is_some()).map_err(
-            |bad| match bad {
-                BadRecord::Line(thrown) | BadRecord::Genotypes(_, thrown) => thrown,
-            },
-        )?;
     let dictionary = vcf_dictionary(&text);
     let mut force_output: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
     for query in &force_output_strings {
@@ -21478,6 +21465,9 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     if by_locus && intervals.is_none() && !has_feature_index(&input) {
         return Err(feature_queries::unindexed(&input));
     }
+    // shortcut: by locus GATK reads 100 kb past each interval too, and refuses a malformed line
+    // there; widen the intervals when that refusal matters.
+    let file = driving_vcf(&input, &text, traversal.as_deref())?;
     let kept = reached_indices(&file.records, traversal.as_deref(), &input)?;
     let records: Vec<htsjdk_vcf::variant::VariantContext> = kept
         .into_iter()
@@ -21914,7 +21904,7 @@ fn remove_nearby_indels_run(parser: &Parser, stream: bool) -> Outcome {
     // without it however sensible the default looks.
     let spacing = number_or(parser, "min-indel-spacing", 1);
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let records = walk(stream, &input, &file, intervals.as_deref(), Calls::Copied)?;
     let mut header = file.header.clone();
     for line in default_tool_vcf_header_lines(parser, "RemoveNearbyIndels") {
@@ -22152,7 +22142,7 @@ fn update_vcf_sequence_dictionary_run(parser: &Parser, stream: bool) -> Outcome 
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
 
     let refuse = update_vcf_sequence_dictionary_refusal;
 
@@ -24026,7 +24016,7 @@ pub(crate) fn read_recalibration_table(path: &str) -> Result<String, Thrown> {
     String::from_utf8(bytes).map_err(|_| refused())
 }
 
-fn gunzip(bytes: &[u8]) -> std::io::Result<String> {
+pub(crate) fn gunzip(bytes: &[u8]) -> std::io::Result<String> {
     use std::io::Read;
     let mut text = Vec::new();
     flate2::read::MultiGzDecoder::new(bytes).read_to_end(&mut text)?;
@@ -24700,6 +24690,19 @@ fn in_traversal(
             interval.contig == contig && interval.start <= end && start <= interval.end
         })
     })
+}
+
+/// What an `AbstractConcordanceWalker` refuses of its two files before it has a record of either:
+/// each is a `FeatureInput` of its own name.
+fn concordance_files_refusal(truth: &str, eval: &str) -> Result<(), Thrown> {
+    if !std::path::Path::new(truth).exists() {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            format!("Truth variants file {truth} does not exist or is not readable."),
+        ));
+    }
+    feature_index_refusal(&format!("truth:{}", absolute_path(truth)), truth)?;
+    feature_index_refusal(&format!("eval:{}", absolute_path(eval)), eval)
 }
 
 /// `AbstractConcordanceWalker.onStartup`: the truth and the eval are plain paths, so the engine
@@ -26006,7 +26009,7 @@ pub fn numt_filter_tool(parser: &Parser) -> Outcome {
     };
     let illegal = |message: String| Thrown::non_user("java.lang.IllegalArgumentException", message);
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let mut header = file.header.clone();
     if !header.has_filter_line(numt::FILTER_NAME) {
@@ -26099,7 +26102,7 @@ pub fn mt_low_heteroplasmy_filter_tool(parser: &Parser) -> Outcome {
         max_allowed_low_hets: number_or(parser, "max-allowed-low-hets", 3),
     };
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let mut header = file.header.clone();
     if !header.has_filter_line(low_het::FILTER_NAME) {
@@ -26456,7 +26459,7 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
     let annotations = arguments(parser, "summed-annotation-to-divide");
     let refused = |error: average::AverageError| by_class(error.java_class(), error.message());
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let mut header = average::header_with_averages(&file.header, &annotations).map_err(refused)?;
     let keep = variant_output_filter(parser, intervals.as_deref())?;
@@ -26822,7 +26825,7 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
     let indel_tranches =
         tranches::validate_tranches(&doubles("indel-tranche", 99.4)).map_err(refused)?;
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let kept = if stream {
         Vec::new()
     } else {
@@ -28435,6 +28438,7 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
+    concordance_files_refusal(&truth_path, &eval_path)?;
     let (truth_text, truth_file) = feature_vcf(&truth_path)?;
     let (eval_text, eval_file) = feature_vcf(&eval_path)?;
 
@@ -30425,7 +30429,7 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         annotate::AnnotateError::InvalidInterval { .. } => illegal(error.message()),
     };
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let contigs: Vec<String> = sequence_dictionary_of(&file.header)
         .into_iter()
         .map(|(name, _)| name)
@@ -30671,6 +30675,7 @@ fn reference_block_concordance_run(parser: &Parser, stream: bool) -> Outcome {
     let eval_histogram = required("eval-block-histogram")?;
     let concordance_histogram = required("confidence-concordance-histogram")?;
 
+    concordance_files_refusal(&truth_path, &eval_path)?;
     let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
     let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
     let traversal = truth_input.dictionary();
@@ -30960,6 +30965,7 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
     let truth_path = required("truth")?;
     let eval_path = required("evaluation")?;
     let output = required("output")?;
+    concordance_files_refusal(&truth_path, &eval_path)?;
     let (_, truth_file) = feature_vcf(&truth_path)?;
     let (_, eval_file) = feature_vcf(&eval_path)?;
     let truth_dictionary = vcf_dictionary(&truth_file.header.write());
@@ -31213,7 +31219,7 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
         _ => ff::AlleleFrequencySource::Exac,
     };
 
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let description = file.header.lines.iter().find_map(|line| match line {
         HeaderLine::Compound {
             key,
