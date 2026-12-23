@@ -17148,6 +17148,8 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
 /// the run's own DATE, which is why the suite's comparable runs turn it off. The line is built here
 /// because the tool takes the default lines as a parameter for that reason.
 pub fn methylation_type_caller(parser: &Parser) -> Outcome {
+    use gatk_tools::methylation_type_caller as caller;
+
     let ReadWalkerStart {
         source,
         header,
@@ -17181,25 +17183,19 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         });
     }
 
-    let text = gatk_tools::methylation_type_caller::methylation_type_caller(
-        &source,
-        &mut reference,
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        default_lines,
-        flag(parser, "sites-only-vcf-output"),
-        // A command line adds to the tool's default filters and can invert or disable them, and a
-        // row that keeps no read writes a header and nothing else. Measured on row 13 of this
-        // tool's array, where `--inverted-read-filter PrimaryLineReadFilter` keeps only the
-        // non-primary reads and the corpus has none.
-        &read_filter(parser, &filters, &header)?,
-    )
-    .map_err(|error| Thrown::user(error.message()))?;
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
+    // A command line adds to the tool's default filters and can invert or disable them, and a row
+    // that keeps no read writes a header and nothing else. Measured on row 13 of this tool's array,
+    // where `--inverted-read-filter PrimaryLineReadFilter` keeps only the non-primary reads and the
+    // corpus has none.
+    let filter = read_filter(parser, &filters, &header)?;
+    let sites_only = flag(parser, "sites-only-vcf-output");
     // `getBestAvailableSequenceDictionary`, which the index's `DICT:` properties come from: a
     // `--sequence-dictionary` OUTRANKS the reference's own. Measured on row 6 of this tool's
     // array, where `--reference other.fasta` and `--sequence-dictionary matching.dict` disagree
@@ -17218,6 +17214,33 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
     } else {
         None
     };
+
+    // A locus at a time. Anything but a clean run is answered again from the whole traversal below,
+    // which refuses where it always did.
+    let vcf_header = caller::create_methylation_header(&header, default_lines.clone(), sites_only);
+    let mut writer =
+        VariantStreamWriter::create(parser, &output, &vcf_header.write(), dictionary.clone())?;
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&vcf_header);
+    let write = |record| writer.write(&encoder, &record);
+    if let Some(written) = caller::each_record(&source, &mut reference, bounds, &filter, write) {
+        written?;
+        writer.finish(parser)?;
+        return Ok(None);
+    }
+    drop(writer);
+    let text = caller::methylation_type_caller(
+        &source,
+        &mut reference,
+        bounds,
+        default_lines,
+        sites_only,
+        &filter,
+    )
+    .map_err(|error| match error {
+        caller::MethylationError::Reads(error) => reads_traversal_error(error),
+        caller::MethylationError::Loci(error) => locus_traversal_error(error),
+        error => Thrown::user(error.message()),
+    })?;
     write_variant_output_indexed_by(parser, &output, &text, dictionary)?;
     Ok(None)
 }
