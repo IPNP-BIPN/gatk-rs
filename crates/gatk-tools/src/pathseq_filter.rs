@@ -29,7 +29,7 @@ use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 
 use crate::bwa_aligner::Sequences;
 use crate::external_sort::{Placed, Sorted, SortedRead};
-use crate::pathseq_kmers::{kmerize, Kmer};
+use crate::pathseq_kmers::{kmerize, Kmer, KmerError};
 use crate::sv_kmer::fnv_long_64;
 
 /// `ADAPTER_SEQUENCES`, each `IlluminaAdapterPair`'s five and three prime in the reference's order.
@@ -160,7 +160,7 @@ pub enum KmerLibrary {
     },
 }
 
-/// `LongBloomFilter`, read.
+/// `LongBloomFilter`: PathSeqBuildKmers builds and writes one, the filter reads it.
 pub struct LongBloomFilter {
     total_bits: i64,
     num_hashes: i32,
@@ -169,25 +169,124 @@ pub struct LongBloomFilter {
 }
 
 impl LongBloomFilter {
-    fn contains(&self, key: i64) -> bool {
+    /// `new LongBloomFilter(numElements, fpp)`, with nothing added yet.
+    pub fn new(elements: i64, fpp: f64) -> Result<LongBloomFilter, KmerError> {
+        // Primes just above the powers of two.
+        const LEGAL_BIT_SIZES: [i64; 28] = [
+            10007,
+            16411,
+            32771,
+            65537,
+            131101,
+            262147,
+            524309,
+            1048583,
+            2097169,
+            4194319,
+            8388617,
+            16777259,
+            33554467,
+            67108879,
+            134217757,
+            268435459,
+            536870923,
+            1073741827,
+            2147483659,
+            4294967311,
+            8589934609,
+            17179869209,
+            34359738337,
+            68719476767,
+            137438953481,
+            274877906951,
+            549755813881,
+            1099511627791,
+        ];
+        if elements <= 0 {
+            return Err(KmerError::EmptySet);
+        }
+        if !(fpp > 0.0 && fpp < 1.0) {
+            return Err(KmerError::FalsePositiveProbability);
+        }
+        let ln_2 = std::f64::consts::LN_2;
+        let optimal_bits = (-(elements as f64) * fpp.ln() / (ln_2 * ln_2)).ceil() as i64;
+        let total_bits = LEGAL_BIT_SIZES
+            .into_iter()
+            .find(|size| *size > optimal_bits)
+            .expect("k-mers that fit in memory need no more than a terabit");
+        let bucket_array_size = *gatk_engine::hopscotch::LEGAL_SIZES.last().expect("a size");
+        let bytes = (total_bits + 7) / 8;
+        let whole = bytes / i64::from(bucket_array_size);
+        let mut buckets = vec![vec![0; bucket_array_size as usize]; whole as usize];
+        buckets.push(vec![0; (bytes % i64::from(bucket_array_size)) as usize]);
+        Ok(LongBloomFilter {
+            total_bits,
+            num_hashes: ((-fpp.ln() / ln_2).ceil() as i32).max(1),
+            bucket_array_size,
+            buckets,
+        })
+    }
+
+    /// Each bit of a key: its array of buckets, its byte in that array, and its mask in the byte.
+    fn bits(&self, key: i64) -> impl Iterator<Item = (usize, usize, u8)> {
         const HASH_SEED_2: i64 = 0x6cebe6dca7f118a6;
         let hash1 = fnv_long_64(FNV64_DEFAULT_SEED, key);
         let hash2 = fnv_long_64(HASH_SEED_2, key);
-        for i in 0..self.num_hashes {
-            let result = hash1.wrapping_add((i as i64).wrapping_mul(hash2)) % self.total_bits;
-            let bit = if result < 0 {
-                result + self.total_bits
-            } else {
-                result
-            };
-            let byte = (bit as u64 >> 3) as i64;
-            let array = (byte / self.bucket_array_size as i64) as usize;
-            let index = (byte % self.bucket_array_size as i64) as usize;
-            if self.buckets[array][index] & (1u8 << (bit & 7)) == 0 {
-                return false;
-            }
+        let (total_bits, array_size) = (self.total_bits, i64::from(self.bucket_array_size));
+        (0..i64::from(self.num_hashes)).map(move |i| {
+            let bit = hash1
+                .wrapping_add(i.wrapping_mul(hash2))
+                .rem_euclid(total_bits);
+            let byte = bit >> 3;
+            (
+                (byte / array_size) as usize,
+                (byte % array_size) as usize,
+                1u8 << (bit & 7),
+            )
+        })
+    }
+
+    pub fn add(&mut self, key: i64) {
+        for (array, byte, mask) in self.bits(key) {
+            self.buckets[array][byte] |= mask;
         }
-        true
+    }
+
+    pub fn contains(&self, key: i64) -> bool {
+        self.bits(key)
+            .all(|(array, byte, mask)| self.buckets[array][byte] & mask != 0)
+    }
+
+    /// `getTheoreticalFPP(numElements)`.
+    pub fn theoretical_fpp(&self, elements: i64) -> f64 {
+        let hashes = f64::from(self.num_hashes);
+        let unset = 1.0 - 1.0 / self.total_bits as f64;
+        let added = i64::from(self.num_hashes).wrapping_mul(elements) as f64;
+        (1.0 - unset.powf(added)).powf(hashes)
+    }
+
+    /// The whole file `PSKmerUtils.writeKmerBloomFilter` writes for a filter of `elements` k-mers,
+    /// which [`read_kmer_library`] reads: a `PSKmerBloomFilter`, this filter inside it, and its
+    /// theoretical false positive probability last.
+    pub fn kmer_file(&self, kmer_size: i32, kmer_mask: i64, elements: i64) -> Vec<u8> {
+        let mut output = gatk_engine::kryo::Output::new();
+        output.write_object(true, |output| {
+            output.write_int(kmer_size);
+            output.write_long(kmer_mask);
+            output.write_object(true, |output| {
+                output.write_long(self.total_bits);
+                output.write_long((self.total_bits + 7) / 8);
+                output.write_int(self.buckets.len() as i32);
+                output.write_int(self.bucket_array_size);
+                output.write_int(self.buckets.last().map_or(0, Vec::len) as i32);
+                output.write_int(self.num_hashes);
+                for array in &self.buckets {
+                    output.write_bytes(array);
+                }
+            });
+            output.write_long(self.theoretical_fpp(elements).to_bits() as i64);
+        });
+        output.bytes().to_vec()
     }
 }
 

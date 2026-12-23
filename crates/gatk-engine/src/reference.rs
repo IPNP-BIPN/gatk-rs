@@ -49,7 +49,7 @@ pub enum ReferenceError {
 /// An indexed FASTA whatever reader it reads through. `IndexedFasta::open` returns
 /// `IndexedFasta<File>` up to htsjdk-rs#272 and `IndexedFasta<PositionalFile>` from it, so the
 /// source names neither and compiles against either revision.
-trait Fasta: Send + Sync {
+pub trait Fasta: Send + Sync {
     fn index(&self) -> &FastaIndex;
     fn query(&mut self, contig: &str, start: i64, stop: i64) -> Result<Vec<u8>, FastaIndexError>;
 }
@@ -62,6 +62,35 @@ impl<R: Read + Seek + Send + Sync> Fasta for IndexedFasta<R> {
     fn query(&mut self, contig: &str, start: i64, stop: i64) -> Result<Vec<u8>, FastaIndexError> {
         IndexedFasta::query(self, contig, start, stop)
     }
+}
+
+/// Open a FASTA and its `.fai`, whose queries answer the bytes the file holds.
+///
+/// A block-compressed FASTA (`X.fasta.gz` with its `.gzi` beside it) is read through the `.gzi`, as
+/// htsjdk's `BlockCompressedIndexedFastaSequenceFile` reads it: the `.fai`'s offsets are positions
+/// in the uncompressed text. `IndexedFasta::open` refuses such a file.
+pub fn open_fasta(path: &Path) -> Result<Box<dyn Fasta>, String> {
+    let io = |error: std::io::Error| format!("{}: {error}", path.display());
+    let beside = |extension: &str| {
+        path.with_file_name(format!(
+            "{}.{extension}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ))
+    };
+    let gzi = beside("gzi");
+    if !gzi.is_file() {
+        return Ok(Box::new(
+            IndexedFasta::open(path).map_err(|error| error.message())?,
+        ));
+    }
+    let index = FastaIndex::parse(&std::fs::read_to_string(beside("fai")).map_err(io)?)
+        .map_err(|error| error.message())?;
+    let blocks = noodles_bgzf::gzi::fs::read(&gzi).map_err(io)?;
+    let file = std::fs::File::open(path).map_err(io)?;
+    Ok(Box::new(IndexedFasta::new(
+        noodles_bgzf::io::IndexedReader::new(file, blocks),
+        index,
+    )))
 }
 
 /// `ReferenceFileSource`: an indexed FASTA queried by interval.
@@ -77,10 +106,9 @@ pub struct ReferenceFileSource {
 const WINDOW: i32 = 1 << 20;
 
 impl ReferenceFileSource {
-    /// Open a FASTA and its `.fai`.
+    /// Open a FASTA and its `.fai`, plain or block-compressed ([`open_fasta`]).
     pub fn open(path: &Path) -> Result<ReferenceFileSource, ReferenceError> {
-        let reader: Box<dyn Fasta> =
-            Box::new(IndexedFasta::open(path).map_err(|e| ReferenceError::Io(e.message()))?);
+        let reader = open_fasta(path).map_err(ReferenceError::Io)?;
         let lengths = reader
             .index()
             .entries
@@ -135,8 +163,19 @@ impl ReferenceFileSource {
         Ok(bases)
     }
 
+    /// A whole contig upper-cased and with its IUPAC codes kept, as htsjdk's own
+    /// `ReferenceSource` hands it to a CRAM.
+    pub fn contig_bases(&mut self, contig: &str) -> Option<Vec<u8>> {
+        let length = self.length_of(contig)?;
+        let mut bases = self.reader.query(contig, 1, length as i64).ok()?;
+        bases.make_ascii_uppercase();
+        Some(bases)
+    }
+
     /// [`ReferenceFileSource::query`] for a caller whose queries mostly move forward a little at
-    /// a time: each miss reads a mebibase ahead, and the queries inside it are answered from it.
+    /// a time: a miss a little further on than the bases held reads four times as many of them, up
+    /// to a mebibase, and the queries inside them are answered from them. Any other miss reads what
+    /// was asked for, so queries in no order cost no more than `query`.
     /// The flattening is base by base, so a slice of a longer query is the shorter query; a
     /// query `query` refuses, or a read ahead that fails, goes to `query` itself.
     pub fn query_windowed(
@@ -158,7 +197,17 @@ impl ReferenceFileSource {
         if start < 1 || stop < start || stop as usize > length {
             return self.query(contig, start, stop);
         }
-        let end = (stop.max(start.saturating_add(WINDOW - 1)) as usize).min(length) as i32;
+        let ahead = match &self.window {
+            Some((name, first, bases))
+                if name == contig
+                    && (*first..=(first + bases.len() as i32).saturating_add(WINDOW))
+                        .contains(&start) =>
+            {
+                (bases.len() as i32).saturating_mul(4).min(WINDOW)
+            }
+            _ => 1,
+        };
+        let end = (stop.max(start.saturating_add(ahead - 1)) as usize).min(length) as i32;
         match self.query(contig, start, end) {
             Ok(bases) => {
                 let answer = bases[..(stop - start + 1) as usize].to_vec();
@@ -191,6 +240,62 @@ pub fn upper_case_and_flatten_iupac(bases: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GATK's own block-compressed reference reads as its plain twin does.
+    #[test]
+    fn a_block_compressed_fasta_reads_through_its_gzi() {
+        let resources =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../gatk/src/test/resources/large");
+        // b37's chromosomes 20 and 21, uncompressed, against the whole b37 block-compressed.
+        let (plain, packed) = (
+            resources.join("human_g1k_v37.20.21.fasta"),
+            resources.join("Homo_sapiens_assembly19.fasta.gz"),
+        );
+        if !plain.is_file() || !packed.is_file() {
+            return; // the GATK checkout's LFS fixtures are not here
+        }
+        let mut a = ReferenceFileSource::open(&plain).unwrap();
+        let mut b = ReferenceFileSource::open(&packed).unwrap();
+        for (contig, start, stop) in [
+            ("20", 61_050, 66_380),
+            ("20", 10_000_000, 10_000_100),
+            ("21", 9_411_190, 9_412_400),
+        ] {
+            assert_eq!(
+                a.query(contig, start, stop).unwrap(),
+                b.query(contig, start, stop).unwrap()
+            );
+        }
+    }
+
+    /// [`open_fasta`] over one compressed block, which a `.gzi` indexes with no entry.
+    #[test]
+    fn a_small_block_compressed_fasta_answers_its_own_bytes() {
+        let dir = std::env::temp_dir().join(format!("gatk-open-fasta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("r.fasta.gz");
+        let packed = crate::bgzf::compress(b">c\nacgt\nRYn\n", 5).unwrap();
+        std::fs::write(&fasta, packed).unwrap();
+        std::fs::write(dir.join("r.fasta.gz.gzi"), 0u64.to_le_bytes()).unwrap();
+        std::fs::write(dir.join("r.fasta.gz.fai"), "c\t7\t3\t4\t5\n").unwrap();
+        let mut reader = open_fasta(&fasta).unwrap();
+        assert_eq!(reader.query("c", 3, 6).unwrap(), b"gtRY");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_whole_contig_keeps_its_ambiguity_codes() {
+        let dir = std::env::temp_dir().join(format!("gatk-contig-bases-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("r.fasta");
+        std::fs::write(&fasta, ">c\nacgt\nRYn\n").unwrap();
+        std::fs::write(dir.join("r.fasta.fai"), "c\t7\t3\t4\t5\n").unwrap();
+        let mut source = ReferenceFileSource::open(&fasta).unwrap();
+        assert_eq!(source.contig_bases("c").unwrap(), b"ACGTRYN");
+        assert_eq!(source.query("c", 1, 7).unwrap(), b"ACGTNNN");
+        assert_eq!(source.contig_bases("d"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn soft_masking_and_ambiguity_do_not_survive_a_query() {

@@ -79,6 +79,19 @@ fn path(label: &str) -> String {
     format!("<dir>/{}", name(label))
 }
 
+/// The report over one of the golden's files, and what the run refused.
+fn reported(text: &str, label: &str) -> (String, Option<Refusal>) {
+    let mut out = Vec::new();
+    let refused = report(
+        &mut file(text, label).as_slice(),
+        name(label),
+        &path(label),
+        &mut out,
+    )
+    .expect("a report in memory");
+    (String::from_utf8(out).expect("text"), refused)
+}
+
 #[test]
 fn every_report_matches_the_golden() {
     let text = golden();
@@ -90,7 +103,7 @@ fn every_report_matches_the_golden() {
         "premature-twice",
         "terminator-only",
     ] {
-        let (ours, refused) = report(&file(&text, label), name(label), &path(label));
+        let (ours, refused) = reported(&text, label);
         assert_eq!(refused, None, "{label}");
         assert_eq!(ours, expected_report(&text, label), "{label}");
         compared += 1;
@@ -133,11 +146,7 @@ fn a_missing_file_is_refused_by_its_path() {
 #[test]
 fn a_truncated_block_keeps_the_report_it_wrote() {
     let text = golden();
-    let (ours, refused) = report(
-        &file(&text, "truncated"),
-        name("truncated"),
-        &path("truncated"),
-    );
+    let (ours, refused) = reported(&text, "truncated");
     assert_eq!(ours, expected_report(&text, "truncated"));
     let error = refused.expect("the parse failure");
     assert_eq!(

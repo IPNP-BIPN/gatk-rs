@@ -26,10 +26,12 @@
 //! upgrade by routing that tool's records through [`rebuilt`].
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 
 use gatk_engine::java_hash::JavaHashMap;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+use gatk_tools::output_file;
 use htsjdk_tribble::index_write::Feature;
 use htsjdk_vcf::bcf2::codec::read_bcf;
 use htsjdk_vcf::bcf2::decode::{fully_decode, VCF_CODEC_INFO};
@@ -87,7 +89,9 @@ fn keep_noted(kept: &mut HashMap<String, Vec<Kept>>) {
             bytes
         };
         // A file the tool could read is one this parses; one it could not wrote no BCF.
-        let Ok(file) = htsjdk_vcf::reader::read_vcf(&String::from_utf8_lossy(&bytes)) else {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = gatk_engine::vcf3::text(text);
+        let Ok(file) = htsjdk_vcf::reader::read_vcf(&text) else {
             continue;
         };
         let encoder = VcfEncoder::new(&file.header);
@@ -462,7 +466,7 @@ pub(crate) fn write(
     md5: bool,
 ) -> Result<(), Thrown> {
     let refused = |error: htsjdk_vcf::bcf2::Bcf2Error| {
-        let _ = std::fs::write(output, b"");
+        let _ = output_file::write(Path::new(output), b"");
         thrown(error.class, error.message)
     };
     // A refusal names the record's source: VCFCodec's default name, `Unknown`, which the port's
@@ -491,7 +495,7 @@ pub(crate) fn write(
         ));
         bytes.extend(writer.encode(record, *origin).map_err(named(*read_by))?);
     }
-    std::fs::write(output, &bytes).map_err(|error| {
+    output_file::write(Path::new(output), &bytes).map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
     if md5 {

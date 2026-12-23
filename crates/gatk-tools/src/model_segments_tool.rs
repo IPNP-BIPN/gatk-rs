@@ -408,7 +408,7 @@ impl Table {
 }
 
 /// `CopyNumberArgumentValidationUtils.validateIntervals`, given how a record prints itself.
-fn validate_intervals(
+pub fn validate_intervals(
     dictionary: &[SequenceRecord],
     spans: &[Span],
     record: impl Fn(usize) -> String,

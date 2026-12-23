@@ -23,6 +23,7 @@ mod bcf;
 pub mod command_line;
 pub mod definitions;
 pub mod picard;
+mod read_window;
 pub mod remote;
 pub mod runners;
 pub mod variant_bridge;
@@ -210,7 +211,8 @@ pub fn run(args: &[String]) -> Outcome {
     }
 }
 
-/// What a `GATKTool` refuses in `onStartup` before the tool's own work: an unindexed
+/// What a program refuses before the tool's own work: a `--tmp-dir` it cannot use, then what a
+/// `GATKTool` refuses in `onStartup`, an unindexed
 /// block-compressed `FeatureInput` when the `FeatureManager` is built, then the progress meter at
 /// its end, for a tool that declares one.
 ///
@@ -221,11 +223,13 @@ fn startup_refusal(tool: &str, args: &[String]) -> Option<Thrown> {
         .iter()
         .any(|declaration| declaration.long_name == "seconds-between-progress-updates");
     let parser = parsed(tool, args).ok()?;
-    runners::feature_manager_refusal(&parser).or_else(|| {
-        declares
-            .then(|| runners::progress_meter_refusal(&parser))
-            .flatten()
-    })
+    runners::tmp_dir_refusal(&parser)
+        .or_else(|| runners::feature_manager_refusal(&parser))
+        .or_else(|| {
+            declares
+                .then(|| runners::progress_meter_refusal(&parser))
+                .flatten()
+        })
 }
 
 /// Whether this port can hand a tool's command line to the ported Barclay parser at all.

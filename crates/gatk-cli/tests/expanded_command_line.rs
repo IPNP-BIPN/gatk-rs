@@ -178,3 +178,56 @@ fn every_command_line_expands_as_the_reference_expands_it() {
         }
     }
 }
+
+/// GATK 4.7.0.0's own `CL` over a file of inputs: the file is named and not what it holds, a tagged
+/// one by the key Barclay parsed it under.
+#[test]
+fn a_file_of_values_is_named_on_the_line() {
+    let dir = std::env::temp_dir().join(format!("gatk-rs-values-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("x.list").display().to_string();
+    std::fs::write(&list, "/dev/null\n/dev/zero\n").unwrap();
+    for (input, line) in [
+        (vec!["-I", &list], format!("--input {list}")),
+        (vec!["-I:reads", &list], format!("--input I:reads:{list}")),
+        (
+            vec!["-I", "/dev/null", "-I", &list],
+            format!("--input /dev/null --input {list}"),
+        ),
+    ] {
+        let arguments: Vec<String> = [&["-O", "o.bam"], &*input]
+            .concat()
+            .iter()
+            .map(|argument| argument.to_string())
+            .collect();
+        let parser = gatk_cli::parse_for("PrintReads", &arguments).ok().unwrap();
+        let start = format!("PrintReads --output o.bam {line} --interval-set-rule UNION ");
+        let ours = expanded("PrintReads", &parser);
+        assert!(ours.starts_with(&start), "{ours}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// GATK 4.7.0.0's own lines over arguments whose fields are sets.
+#[test]
+fn a_set_prints_its_values_once_and_in_its_own_order() {
+    let line = |tool: &str, arguments: &str| {
+        let arguments: Vec<String> = arguments.split(' ').map(str::to_string).collect();
+        expanded(tool, &gatk_cli::parse_for(tool, &arguments).ok().unwrap())
+    };
+    let reads = line(
+        "PrintReads",
+        "-I i.bam -O o.bam -RF SampleReadFilter --sample s2 --sample s1 --sample gamma \
+         --sample s2 --sample alpha",
+    );
+    let sets = " --sample alpha --sample s1 --sample gamma --sample s2 --interval-set-rule";
+    assert!(reads.contains(sets), "{reads}");
+    let variants = line(
+        "SelectVariants",
+        "-V i.vcf -O s.vcf --keep-ids rs2 --keep-ids rs1 --keep-ids rs10 --keep-ids zz \
+         --keep-ids aa --exclude-ids x9 --exclude-ids x1 --sample-name NA --sample-name NA",
+    );
+    let sets = "--sample-name NA --keep-ids rs2 --keep-ids zz --keep-ids aa --keep-ids rs1 \
+                --keep-ids rs10 --exclude-ids x9 --exclude-ids x1 ";
+    assert!(variants.contains(sets), "{variants}");
+}

@@ -27,7 +27,6 @@
 use crate::condense_depth_evidence::{self as depth, DepthEvidence};
 use crate::print_read_counts::{read_sample_name, PrintError, SimpleCount};
 use crate::sv_feature_codecs::{self as codecs, Encoding};
-use gatk_engine::bgzf::WriterExt as _;
 use htsjdk_bam::header::{SamHeader, SequenceRecord};
 use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator, ZERO_BASED};
 
@@ -276,29 +275,79 @@ pub fn write_block_compressed(
     level: u32,
     index_level: u32,
 ) -> Result<(Vec<u8>, Vec<u8>), BlockError> {
-    use std::io::Write;
+    write_block_compressed_with(
+        sample,
+        records,
+        dictionary,
+        level,
+        index_level,
+        htsjdk_bgzf::Deflater::Jdk,
+    )
+}
+
+/// [`write_block_compressed`] through `deflater`: GATK's own factory (`Gkl`) unless
+/// `--use-jdk-deflater`.
+pub fn write_block_compressed_with(
+    sample: &str,
+    records: &[DepthEvidence],
+    dictionary: &[SequenceRecord],
+    level: u32,
+    index_level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<(Vec<u8>, Vec<u8>), BlockError> {
     let text = write_text(sample, records);
     let mut lines = text.split_inclusive('\n');
-    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-    let mut creator = TabixIndexCreator::new(DEPTH_TABIX);
+    let header = lines.next().unwrap_or_default();
+    let located: Vec<(&str, i32, i32, &str)> = records
+        .iter()
+        .zip(lines)
+        .map(|(record, line)| (record.contig.as_str(), record.start, record.end, line))
+        .collect();
+    write_tabixed(
+        header,
+        &located,
+        DEPTH_TABIX,
+        dictionary,
+        level,
+        index_level,
+        deflater,
+    )
+}
+
+/// `FeatureOutputStream` over a block-compressed path: the header, then each record's line, each
+/// indexed by `TabixIndexCreator` at the offset it starts at; the index is then written through
+/// its own `BlockCompressedOutputStream`. `records` are `(contig, start, end, line)`, the line with
+/// its newline, the coordinates one-based and closed, as the features' own.
+pub fn write_tabixed(
+    header: &str,
+    records: &[(&str, i32, i32, &str)],
+    format: TabixFormat,
+    dictionary: &[SequenceRecord],
+    level: u32,
+    index_level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<(Vec<u8>, Vec<u8>), BlockError> {
+    use std::io::Write;
+    let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+    let mut creator = TabixIndexCreator::new(format);
     writer
-        .write_all(lines.next().unwrap_or_default().as_bytes())
+        .write_all(header.as_bytes())
         .map_err(BlockError::Deflate)?;
-    for (record, line) in records.iter().zip(lines) {
-        let description = format!("{}:{}-{}", record.contig, record.start, record.end);
+    for &(contig, start, end, line) in records {
+        let description = format!("{contig}:{start}-{end}");
         // shortcut: a contig the dictionary lacks is a NullPointerException in the reference;
         // here it indexes with no length, upgrade if a golden ever reaches it.
         let sequence_length = dictionary
             .iter()
-            .find(|sequence| sequence.name == record.contig)
+            .find(|sequence| sequence.name == contig)
             .map_or(0, |sequence| sequence.length);
         let offset = writer.file_pointer().map_err(BlockError::Deflate)? as i64;
         creator
             .add_feature(
                 FeatureRef {
-                    contig: &record.contig,
-                    start: record.start,
-                    end: record.end,
+                    contig,
+                    start,
+                    end,
                     description: &description,
                     sequence_length,
                 },
@@ -309,13 +358,14 @@ pub fn write_block_compressed(
             .write_all(line.as_bytes())
             .map_err(BlockError::Deflate)?;
     }
-    let data = writer.finish().map_err(BlockError::Deflate)?;
+    let data = writer.into_inner().map_err(BlockError::Deflate)?;
     let end = ((data.len() - gatk_engine::bgzf::EOF_BLOCK.len()) as i64) << 16;
     let index = creator.finish(end).map_err(BlockError::Tabix)?;
-    // `TabixIndex.write` is the body through a `BlockCompressedOutputStream` at the static level.
-    let mut framed = gatk_engine::bgzf::writer(Vec::new(), index_level);
+    // `TabixIndex.write` is the body through a `BlockCompressedOutputStream` at the static level,
+    // from the same deflater factory.
+    let mut framed = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), index_level, deflater);
     framed
         .write_all(&index.write_body())
         .map_err(BlockError::Deflate)?;
-    Ok((data, framed.finish().map_err(BlockError::Deflate)?))
+    Ok((data, framed.into_inner().map_err(BlockError::Deflate)?))
 }

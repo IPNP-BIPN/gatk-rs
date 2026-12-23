@@ -28,8 +28,8 @@ fn section(text: &str, kind: &str, name: &str) -> String {
     )
 }
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-mutect2-permutect");
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-mutect2-permutect-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -73,10 +73,28 @@ fn write_bam(dir: &std::path::Path, sam: &str, name: &str) -> String {
         .to_string()
 }
 
+/// Each datum of a dataset: its reference reads, its alternate reads, and its other lines.
+fn data(text: &str) -> Vec<[Vec<&str>; 3]> {
+    let mut lines = text.lines();
+    let mut data = Vec::new();
+    while let Some(label) = lines.next() {
+        let mut said = vec![label];
+        said.extend(lines.by_ref().take(3));
+        let counts: Vec<usize> = (lines.next().expect("the counts").split(' '))
+            .map(|count| count.parse().expect("a count"))
+            .collect();
+        let refs = lines.by_ref().take(counts[0]).collect();
+        let alts = lines.by_ref().take(counts[1]).collect();
+        said.extend(lines.by_ref().take(3));
+        data.push([refs, alts, said]);
+    }
+    data
+}
+
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
-    let dir = scratch();
+    let dir = scratch("golden");
     let contigs = vec![("chr1", section(&text, "fasta", "chr1"))];
     let reference = write_reference(&dir, &contigs);
     let paired = write_bam(&dir, &section(&text, "sam", "paired"), "paired");
@@ -222,4 +240,132 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             assert_eq!(written, unescape(content), "{case}: {name}");
         }
     }
+
+    // Above a downsampling count GATK draws the reads it keeps without a seed, so no golden can hold
+    // them: the port keeps as many, the same ones at every run, and its calls do not move.
+    let cut = |name: &str| {
+        let (output, dataset) = (dir.join(format!("{name}.vcf")), dir.join(name));
+        let (called, reads) = (output.display().to_string(), dataset.display().to_string());
+        let args = [
+            &["Mutect2", "-I", &paired, "-R", &reference, "-O", &called][..],
+            &["--permutect-test-dataset", &reads],
+            &[
+                "--permutect-ref-downsample",
+                "3",
+                "--permutect-alt-downsample",
+                "2",
+            ],
+        ];
+        let outcome = gatk_cli::run(
+            &args
+                .concat()
+                .iter()
+                .map(|arg| arg.to_string())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+        let calls = std::fs::read_to_string(output).expect("the calls");
+        let golden = section(&text, "out", "test");
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>(),
+            golden
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>()
+        );
+        std::fs::read_to_string(dataset).expect("the dataset")
+    };
+    let whole = std::fs::read_to_string(dir.join("test").join("test.dataset")).expect("the reads");
+    let (first, second) = (cut("cut-1"), cut("cut-2"));
+    assert_eq!(first, second);
+    assert_ne!(data(&whole), data(&first));
+    assert_eq!(data(&whole).len(), data(&first).len());
+    for (all, kept) in data(&whole).iter().zip(&data(&first)) {
+        assert_eq!(all[2], kept[2]);
+        for (set, count) in [(0, 3), (1, 2)] {
+            assert_eq!(kept[set].len(), all[set].len().min(count));
+            assert!(kept[set].iter().all(|read| all[set].contains(read)));
+        }
+    }
+}
+
+/// A contig is written by its number in the reference, whose reads may name fewer contigs, and a
+/// label's thresholds are natural logarithms where `TLOD` is a decimal one: GATK 4.7.0.0's labels
+/// of `Mutect2IntegrationTest.testPermutectDataset` need both.
+#[test]
+fn a_datum_counts_contigs_in_the_reference_and_labels_by_natural_log_odds() {
+    let text = golden();
+    let dir = scratch("labels");
+    let contigs = [
+        ("chr0", "ACGTTGCA".repeat(100)),
+        ("chr1", section(&text, "fasta", "chr1")),
+    ];
+    let reference = write_reference(&dir, &contigs);
+    // Without two of the reads that carry it the call at 1180 has a TLOD between 6 / ln 10 and 6.
+    let sam: String = section(&text, "sam", "paired")
+        .lines()
+        .filter(|line| !line.starts_with("r294\t") && !line.starts_with("r290\t115\t"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let bam = write_bam(&dir, &sam, "fewer");
+    let (output, dataset) = (dir.join("out.vcf"), dir.join("training"));
+    let (calls, data) = (output.display().to_string(), dataset.display().to_string());
+    let args = [
+        "Mutect2",
+        "-I",
+        &bam,
+        "-R",
+        &reference,
+        "-O",
+        &calls,
+        "--permutect-training-dataset",
+        &data,
+    ];
+    let outcome = gatk_cli::run(&args.map(str::to_string));
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+    let written = std::fs::read_to_string(&dataset).expect("the dataset");
+    let calls = std::fs::read_to_string(&output).expect("the calls");
+    let call = calls.lines().find(|line| line.starts_with("chr1\t1180\t"));
+    let odds = call
+        .and_then(|line| line.split_once("TLOD="))
+        .expect("a call")
+        .1;
+    let odds: f64 = (odds.split(['\t', ';']).next().unwrap().parse()).expect("a number");
+    assert!((3.0..6.0).contains(&odds), "{odds}");
+    assert!(written.starts_with("ARTIFACT\n1:1180,T->A\n"), "{written}");
+}
+
+/// `SomaticGenotypingEngine` draws a site for `--genotype-germline-sites-fraction` without a seed,
+/// but only a call with a normal looks at the draw.
+#[test]
+fn a_fraction_of_germline_sites_is_refused_only_with_a_normal() {
+    let text = golden();
+    let dir = scratch("fraction");
+    let reference = write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]);
+    let bam = write_bam(&dir, &section(&text, "sam", "paired-both"), "both");
+    let run = |fraction: &str, normal: &[&str]| {
+        let output = dir.join("out.vcf").display().to_string();
+        let args = [
+            &["Mutect2", "-I", &bam, "-R", &reference, "-O", &output][..],
+            &["--genotype-germline-sites"],
+            &["--genotype-germline-sites-fraction", fraction],
+            normal,
+        ];
+        let args: Vec<String> = args.concat().iter().map(|arg| arg.to_string()).collect();
+        let outcome = gatk_cli::run(&args);
+        let written = std::fs::read_to_string(&output).unwrap_or_default();
+        let _ = std::fs::remove_file(&output);
+        let calls = written.lines().filter(|line| !line.starts_with('#'));
+        (
+            outcome.status,
+            calls.map(str::to_string).collect::<Vec<_>>(),
+        )
+    };
+    let whole = run("1.0", &[]);
+    assert!(whole.0 == 0 && !whole.1.is_empty());
+    assert_eq!(run("0.5", &[]), whole);
+    assert_eq!(run("0.5", &["--normal-sample", "s2"]), (3, Vec::new()));
 }

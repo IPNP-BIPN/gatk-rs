@@ -1583,7 +1583,7 @@ impl Run {
     ///
     /// A failure anywhere in the pass is wrapped with the count of reads the census holds at that
     /// moment and the name of the read the tool was holding as `read1`.
-    pub fn traverse(&mut self, reads: Vec<BamRecord>) -> Result<(), AsmError> {
+    pub fn traverse(&mut self, reads: impl IntoIterator<Item = BamRecord>) -> Result<(), AsmError> {
         let mut held_name = String::new();
         let result = self.traverse_inner(reads, &mut held_name);
         result.map_err(|_cause| {
@@ -1597,7 +1597,7 @@ impl Run {
 
     fn traverse_inner(
         &mut self,
-        reads: Vec<BamRecord>,
+        reads: impl IntoIterator<Item = BamRecord>,
         held_name: &mut String,
     ) -> Result<(), AsmError> {
         let primary = reads.into_iter().filter(|read| {

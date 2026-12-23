@@ -159,6 +159,16 @@ pub struct PedigreeArguments {
 }
 
 impl Engine {
+    /// Whether an annotation answers from what earlier calls left: see `pseudo_depth`.
+    pub fn remembers(&self) -> bool {
+        self.resolved.iter().any(|e| e.name == "AllelePseudoDepth")
+    }
+
+    /// Whether an annotation may draw from the generator, as a `QD` too high does.
+    pub fn draws(&self) -> bool {
+        (self.resolved.iter()).any(|e| matches!(e.name, "QualByDepth" | "AS_QualByDepth"))
+    }
+
     fn info(&self) -> impl Iterator<Item = &'static Entry> + '_ {
         self.resolved
             .iter()
@@ -774,6 +784,10 @@ fn annotate_info(
             pedigree.parent_gq_threshold,
             pedigree.depth_threshold,
         )
+        .ok_or_else(|| EngineError::Runtime {
+            class: "java.lang.IndexOutOfBoundsException".to_string(),
+            message: "Index 1 out of bounds for length 1".to_string(),
+        })?
         .into_iter()
         .map(|(key, ids)| (key, Value::List(ids.into_iter().map(Value::Str).collect())))
         .collect(),

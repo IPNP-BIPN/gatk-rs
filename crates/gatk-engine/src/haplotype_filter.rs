@@ -48,6 +48,8 @@
 //! `vc.getGenotypes().stream().filter(isTumor).max(...).get()` has no guard: a record with no
 //! tumour sample is a `NoSuchElementException` out of a filter, not a skip.
 
+use std::collections::HashMap;
+
 use crate::error_probabilities::ErrorType;
 use crate::mutect_engine::round_finite_precision_errors;
 
@@ -151,12 +153,15 @@ impl HaplotypeFilterError {
 ///
 /// The reference's maps are `HashMap`s whose iteration order is never observed: every read is a
 /// lookup by key. They are kept here as association lists in insertion order, which makes the
-/// accumulation order visible where the reference's would not be, and changes no answer.
+/// accumulation order visible where the reference's would not be, and changes no answer; each has
+/// a key-to-position index beside it, so a lookup is not a scan of every phasing string.
 #[derive(Debug, Clone)]
 pub struct FilteredHaplotypeFilter {
     max_intra_haplotype_distance: i32,
     accumulating: Vec<(String, Vec<(i32, f64)>)>,
+    accumulating_index: HashMap<String, usize>,
     learned: Vec<(String, Vec<(i32, f64)>)>,
+    learned_index: HashMap<String, usize>,
 }
 
 impl FilteredHaplotypeFilter {
@@ -164,7 +169,9 @@ impl FilteredHaplotypeFilter {
         Self {
             max_intra_haplotype_distance,
             accumulating: Vec::new(),
+            accumulating_index: HashMap::new(),
             learned: Vec::new(),
+            learned_index: HashMap::new(),
         }
     }
 
@@ -219,10 +226,9 @@ impl FilteredHaplotypeFilter {
             return Ok(0.0);
         };
         let Some(phased) = self
-            .learned
-            .iter()
-            .find(|(key, _)| *key == phasing)
-            .map(|(_, values)| values)
+            .learned_index
+            .get(&phasing)
+            .map(|&index| &self.learned[index].1)
         else {
             return Ok(0.0);
         };
@@ -283,15 +289,16 @@ impl FilteredHaplotypeFilter {
             let Some(phasing) = genotype.phasing_string() else {
                 continue;
             };
-            match self
-                .accumulating
-                .iter_mut()
-                .find(|(key, _)| *key == phasing)
-            {
-                Some((_, values)) => values.push((start, artifact_probability)),
-                None => self
-                    .accumulating
-                    .push((phasing, vec![(start, artifact_probability)])),
+            match self.accumulating_index.get(&phasing) {
+                Some(&index) => self.accumulating[index]
+                    .1
+                    .push((start, artifact_probability)),
+                None => {
+                    self.accumulating_index
+                        .insert(phasing.clone(), self.accumulating.len());
+                    self.accumulating
+                        .push((phasing, vec![(start, artifact_probability)]));
+                }
             }
         }
     }
@@ -299,6 +306,7 @@ impl FilteredHaplotypeFilter {
     /// `clearAccumulatedData`, which replaces the map rather than emptying it.
     pub fn clear_accumulated_data(&mut self) {
         self.accumulating = Vec::new();
+        self.accumulating_index = HashMap::new();
     }
 
     /// `learnParameters`, which moves the accumulating map to the learned one.
@@ -307,12 +315,14 @@ impl FilteredHaplotypeFilter {
     /// accumulating map the two names point at one object. Nothing reads it in between.
     pub fn learn_parameters(&mut self) {
         self.learned = self.accumulating.clone();
+        self.learned_index = self.accumulating_index.clone();
     }
 
     /// `learnParametersAndClearAccumulatedData`, in that order.
     pub fn learn_parameters_and_clear_accumulated_data(&mut self) {
-        self.learn_parameters();
-        self.clear_accumulated_data();
+        // The learned map becomes the accumulated one and the accumulated one a new map: a move.
+        self.learned = std::mem::take(&mut self.accumulating);
+        self.learned_index = std::mem::take(&mut self.accumulating_index);
     }
 }
 

@@ -325,7 +325,8 @@ fn a_walker_with_no_arguments_is_refused_by_the_parser() {
     // path that is not a BAM is refused by the reader rather than by the port's own gap message.
     // `count_reads_plumbing.rs` is where the counts and the written file are compared.
     assert!(gatk_cli::runner("CountReads").is_some());
-    let accepted = gatk_cli::run(&args(&["CountReads", "--input", "/dev/null"]));
+    // Not `/dev/null`: an empty stream is SAM text with no reads to htsjdk, and GATK counts 0.
+    let accepted = gatk_cli::run(&args(&["CountReads", "--input", "/nonexistent/reads.bam"]));
     assert!(
         !accepted.stderr.contains("this port does not carry yet"),
         "{}",

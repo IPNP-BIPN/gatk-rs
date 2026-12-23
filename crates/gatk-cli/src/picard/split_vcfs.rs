@@ -18,7 +18,7 @@ use super::vcf_format_converter::output_type;
 use super::{
     assert_readable, record_features, thrown, vcf_text, virtual_offsets, write_vcf, TabixChecks,
 };
-use crate::runners::{argument, dictionary_from_any, flag, output_compression, write_variant_file};
+use crate::runners::{argument, flag, output_compression, sam_file_dictionary, write_variant_file};
 
 fn block(path: &str) -> bool {
     path.ends_with(".vcf.gz") || path.ends_with(".vcf.bgz")
@@ -52,7 +52,7 @@ fn exact(
     let given: Option<Vec<(String, i32)>> = match argument(parser, "SEQUENCE_DICTIONARY") {
         None => None,
         Some(path) => Some(
-            dictionary_from_any(&path)?
+            sam_file_dictionary(&path)?
                 .into_iter()
                 .map(|record| (record.name.clone(), record.length))
                 .collect(),

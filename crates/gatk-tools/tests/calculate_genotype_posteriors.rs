@@ -581,8 +581,148 @@ fn an_uninformative_hom_ref_is_a_no_call() {
         0,
         &options,
     )
+    .expect("counts")
     .genotypes[0];
     let no_call = gatk_tools::calculate_genotype_posteriors::NO_CALL;
     assert_eq!(called.alleles, vec![no_call, no_call]);
     assert_eq!(called.posteriors, Some(vec![0, 0, 0]));
+}
+
+/// GATK 4.7.0.0 on the 1000 Genomes phase 1 callset, whose multiallelic records carry one AC:
+/// `Variant does not contain the same number of MLE allele counts as alternate alleles for record
+/// at chr20:367522`.
+#[test]
+fn a_resource_with_one_count_for_two_alternates_is_refused() {
+    let allele = |bases: &str, is_ref| Allele {
+        bases: bases.to_string(),
+        is_ref,
+    };
+    let record = Record {
+        id: ".".to_string(),
+        start: 367522,
+        alleles: vec![allele("C", true), allele("G", false), allele("T", false)],
+        attributes: [
+            ("AC".to_string(), "3".to_string()),
+            ("AN".to_string(), "10".to_string()),
+        ]
+        .into(),
+        genotypes: Vec::new(),
+    };
+    let refusal = gatk_tools::calculate_genotype_posteriors::calculate_posterior_probs(
+        &record,
+        std::slice::from_ref(&record),
+        0,
+        &Options::default(),
+    )
+    .expect_err("one count for two alternates");
+    assert_eq!(
+        refusal.message("chr20"),
+        "Variant does not contain the same number of MLE allele counts as alternate alleles for \
+         record at chr20:367522"
+    );
+}
+
+/// What a callset's record may carry for counts, and the exception of what it may not, as GATK
+/// 4.7.0.0 answers it: HaplotypeCaller in the hc-resources golden, and CalculateGenotypePosteriors
+/// asked the same.
+#[test]
+fn a_callsets_counts_are_read_or_refused_as_gatk_does() {
+    let user = "org.broadinstitute.hellbender.exceptions.UserException: Variant does not contain \
+                the same number of MLE allele counts as alternate alleles for record at chr20:100";
+    let number = |text| format!("java.lang.NumberFormatException: For input string: \"{text}\"");
+    let cast = |class| {
+        format!(
+            "java.lang.ClassCastException: class {class} cannot be cast to class \
+             java.lang.String ({class} and java.lang.String are in module java.base of loader \
+             'bootstrap')"
+        )
+    };
+    let codec = |info: &str, alternates: &str| {
+        let vcf = format!(
+            "##fileformat=VCFv4.2\n##INFO=<ID=AC,Number=A,Type=Integer,Description=\"\">\n\
+             ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"\">\n\
+             ##contig=<ID=chr20,length=1000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             chr20\t100\t.\tA\t{alternates}\t.\t.\t{info}\n"
+        );
+        let file = htsjdk_vcf::reader::read_vcf(&vcf).expect("a callset");
+        gatk_tools::calculate_genotype_posteriors::record_from_vc(&file.records[0])
+    };
+    // The counts the record adds: of the reference, and of G.
+    for (info, alternates, expected) in [
+        ("AC=4,2;AN=40", "G,T", Ok((34, 4))),
+        ("AC=4;AN=40", "G", Ok((36, 4))),
+        ("MLEAC=5;AC=4;AN=40", "G", Ok((35, 5))),
+        ("AC=4;AN=0", "G", Ok((0, 4))),
+        ("AC=4;AN", "G", Ok((0, 4))),
+        ("AC=4", "G", Ok((0, 4))),
+        ("AN=40", "G", Ok((40, 0))),
+        ("AF=0.1", "G", Ok((0, 0))),
+        (".", "G", Ok((0, 0))),
+        ("AC=4;AN=40", "G,T", Err(user.to_string())),
+        ("AC=4,2;AN=40", "G", Err(user.to_string())),
+        ("AC=4;AN=40", ".", Err(user.to_string())),
+        ("MLEAC=4,2;AC=4;AN=40", "G", Err(user.to_string())),
+        ("AC=.;AN=40", "G", Err(number("."))),
+        ("AC;AN=40", "G", Err(number("."))),
+        ("AC=4,.;AN=40", "G,T", Err(number("."))),
+        ("AC=4.0;AN=40", "G", Err(number("4.0"))),
+        ("AC=4;AN=.", "G", Err(number("."))),
+        ("AC=4;AN=40,41", "G", Err(cast("java.util.ArrayList"))),
+        (
+            "MLEAC;AC=4;AN=40",
+            "G",
+            Err(
+                "java.lang.IllegalArgumentException: VCF does not have properly formatted \
+                 MLEAC or AC."
+                    .to_string(),
+            ),
+        ),
+    ] {
+        let record = codec(info, alternates);
+        let mut counts = BTreeMap::new();
+        let added = gatk_tools::calculate_genotype_posteriors::add_allele_counts(
+            &mut counts,
+            &record,
+            &record.alleles,
+            false,
+        );
+        let count = |index: usize| counts[&record.alleles[index]];
+        assert_eq!(
+            added
+                .map(|()| (count(0), count(1)))
+                .map_err(|refusal| format!("{}: {}", refusal.class(), refusal.message("chr20"))),
+            expected,
+            "{info} for {alternates}"
+        );
+    }
+}
+
+/// GATK 4.7.0.0 on a supporting record of the same start and another reference base: an
+/// `IllegalStateException`, the callset's reference named first.
+#[test]
+fn a_resource_whose_reference_disagrees_is_refused() {
+    let record = |reference: &str| Record {
+        id: ".".to_string(),
+        start: 100,
+        alleles: [(reference, true), ("G", false)]
+            .map(|(bases, is_ref)| Allele {
+                bases: bases.to_string(),
+                is_ref,
+            })
+            .into(),
+        attributes: BTreeMap::new(),
+        genotypes: Vec::new(),
+    };
+    let refusal = gatk_tools::calculate_genotype_posteriors::calculate_posterior_probs(
+        &record("A"),
+        &[record("C")],
+        0,
+        &Options::default(),
+    )
+    .expect_err("two references");
+    assert_eq!(
+        refusal.message("chr20"),
+        "The provided variant file(s) have inconsistent references for the same position(s) at \
+         chr20:100, C* vs. A*"
+    );
 }

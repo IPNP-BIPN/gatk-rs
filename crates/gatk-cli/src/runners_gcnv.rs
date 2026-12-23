@@ -154,26 +154,6 @@ fn advi_arguments(parser: &Parser, defaults: &[f64; 19]) -> Vec<String> {
     arguments
 }
 
-/// `IOUtils.assertFileIsReadable(IOUtils.getPath(path))`.
-fn assert_file_is_readable(path: &str) -> Result<(), Thrown> {
-    let refuse = |why: &str| {
-        Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: {why}",
-            java_absolute_path(path)
-        ))
-    };
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Err(refuse("It doesn't exist."));
-    };
-    if !metadata.is_file() {
-        return Err(refuse("It isn't a regular file"));
-    }
-    if std::fs::File::open(path).is_err() {
-        return Err(refuse("It is not readable, check the file permissions"));
-    }
-    Ok(())
-}
-
 /// `CopyNumberArgumentValidationUtils.validateInputs(File...)`: a file must be readable, and
 /// anything else is let through.
 fn validate_input(path: Option<&str>) -> Result<(), Thrown> {
@@ -195,7 +175,7 @@ fn validate_paths(
         return Err(illegal(duplicates));
     }
     for path in &inputs {
-        assert_file_is_readable(path)?;
+        feature_file_refusal(path)?;
     }
     for path in files {
         validate_input(path.as_deref())?;
@@ -267,7 +247,7 @@ fn resolve_intervals(
     parser: &Parser,
     first: &str,
 ) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
-    assert_file_is_readable(first)?;
+    feature_file_refusal(first)?;
     let specified = intervals_specified(parser);
     if specified {
         validate_copy_number_intervals(parser)?;
@@ -290,10 +270,6 @@ fn resolve_intervals(
         None => counts.records.into_iter().map(|(span, _)| span).collect(),
     };
     Ok((counts.dictionary, intervals))
-}
-
-fn intervals_specified(parser: &Parser) -> bool {
-    !arguments(parser, "intervals").is_empty() || !arguments(parser, "exclude-intervals").is_empty()
 }
 
 fn key(span: &Span) -> (String, i32, i32) {

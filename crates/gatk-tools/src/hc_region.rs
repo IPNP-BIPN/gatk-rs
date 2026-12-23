@@ -35,7 +35,8 @@ use crate::reference_confidence_model::{calculate_ref_confidence_records, RefRec
 
 use crate::genotyping_engine::GenotypingEngine;
 use crate::hc_genotyping::{
-    assign_genotype_likelihoods_full, CallAnnotator, HcGenotypingArguments,
+    assign_genotype_likelihoods_full, BamoutTags, CallAnnotator, HcGenotypingArguments,
+    RegionResources,
 };
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
@@ -175,12 +176,8 @@ pub fn call_region(
     engine: &mut GenotypingEngine,
     annotator: Option<CallAnnotator<'_>>,
 ) -> Result<Vec<VariantContext>, RegionAssemblyError> {
-    Ok(
-        genotype_region(prepare_region(region, context)?, context, engine, annotator)?
-            .into_iter()
-            .map(RefRecord::into_variant_context)
-            .collect(),
-    )
+    let prepared = prepare_region(region, context)?;
+    genotype_region(prepared, context, engine, annotator).map(RefRecord::build)
 }
 
 /// What `callRegion` has once the likelihoods are in hand: the calls already, when it stopped
@@ -1084,29 +1081,72 @@ pub fn genotype_region(
         Prepared::Done(calls) => return Ok(calls),
         Prepared::Genotype(g) => g,
     };
-    finish_region(
-        g.region,
-        context,
-        engine,
-        annotator,
-        &mut g.haplotypes,
-        &g.likelihoods,
-        &g.assembly,
-        &g.ref_loc,
-        &g.reference_haplotype,
-        &g.genotyping_region,
-        &g.filtered,
-        &g.trimmed,
-        g.ramp_flanks,
-        &g.suspicious,
-        // The ramped engine hands `assignGenotypeLikelihoods` its filtered `readLikelihoods` as the
-        // pre-filtering matrix too, so its annotations see the kept haplotypes and no filtered count.
-        g.pre_filtering
-            .as_ref()
-            .filter(|_| !context.genotyping.ramped_engine)
-            .map(|(l, h)| (l, h.as_slice())),
-        &g.given,
-    )
+    let mut tags = context.bamout.map(|_| BamoutTags::default());
+    let calls = region_calls(&mut g, context, engine, annotator, tags.as_mut())?;
+    // `writeReadsAlignedToHaplotypes`, with the called haplotypes and the read tags genotyping
+    // left.
+    if let (Some(writer), Some(tags)) = (context.bamout, &tags) {
+        let called: Vec<Haplotype> = (tags.called.iter())
+            .map(|&h| g.haplotypes[h].clone())
+            .collect();
+        let reference = if context.disable_optimizations {
+            g.assembly.reference_haplotype()
+        } else {
+            None
+        };
+        writer
+            .lock()
+            .expect("a sink")
+            .write_region(
+                &g.haplotypes,
+                &g.ref_loc,
+                &called,
+                reference,
+                &g.likelihoods,
+                g.genotyping_region.span(),
+                &|sample, index| tags.supported_for(sample, index).map(str::to_string),
+            )
+            .map_err(RegionAssemblyError::Calling)?;
+    }
+    finish_region(*g, context, calls)
+}
+
+/// A region genotyped before the ones ahead of it are.
+pub enum Ahead {
+    /// Its records, and the engine they left.
+    Called(Vec<RefRecord>, Box<GenotypingEngine>),
+    /// Its calls hang on the regions before it, which [`genotype_region`] has to have seen.
+    InTurn(Prepared),
+}
+
+/// [`genotype_region`] on any thread, for a region whose calls hang on nothing before it: they
+/// draw from no generator and drop no `*` an earlier deletion may cover. Not for a bamout, whose
+/// regions are written in order.
+pub fn genotype_ahead(
+    prepared: Prepared,
+    context: &CallRegionContext<'_>,
+    engine: &GenotypingEngine,
+    annotator: &crate::variant_annotator_engine::Engine,
+    resources: &RegionResources,
+) -> Result<Ahead, RegionAssemblyError> {
+    let mut g = match prepared {
+        Prepared::Genotype(g) => g,
+        done => return Ok(Ahead::InTurn(done)),
+    };
+    let mut engine = engine.apart();
+    let untouched = gatk_engine::java_random::JavaRandom::new(0);
+    let mut random = untouched.clone();
+    let annotator = CallAnnotator {
+        engine: annotator,
+        resources,
+        random: &mut random,
+    };
+    let calls = region_calls(&mut g, context, &mut engine, Some(annotator), None);
+    if engine.is_unsure() || random != untouched {
+        return Ok(Ahead::InTurn(Prepared::Genotype(g)));
+    }
+    let calls = finish_region(*g, context, calls?)?;
+    Ok(Ahead::Called(calls, Box::new(engine)))
 }
 
 /// `--flow-assembly-collapse-hmer-size` as given (`raw`) and as `assembleReads` resolves -1
@@ -1147,32 +1187,19 @@ pub(crate) fn uncollapse(
     Ok(())
 }
 
-/// The genotyping and, in reference-confidence mode, the flanks and the per-base records: what
-/// `callRegion` does once the likelihoods are in hand, whether computed or read from an on ramp.
-#[allow(clippy::too_many_arguments)]
-fn finish_region(
-    region: AssemblyRegion,
+/// The genotyping: what `callRegion` does first once the likelihoods are in hand, whether computed
+/// or read from an on ramp. It leaves `g` as it found it but for the event maps it builds again.
+fn region_calls(
+    g: &mut ToGenotype,
     context: &CallRegionContext<'_>,
     engine: &mut GenotypingEngine,
     annotator: Option<CallAnnotator<'_>>,
-    haplotypes: &mut [Haplotype],
-    likelihoods: &AlleleLikelihoods<BamRecord, Haplotype>,
-    assembly: &AssemblyResultSet,
-    ref_loc: &SimpleInterval,
-    reference_haplotype: &Haplotype,
-    genotyping_region: &AssemblyRegion,
-    filtered: &[Vec<BamRecord>],
-    trimmed: &TrimResult,
-    ramp_flanks: Option<(Option<AssemblyRegion>, Option<AssemblyRegion>)>,
-    suspicious: &std::collections::BTreeSet<i32>,
-    pre_filtering: Option<(&AlleleLikelihoods<BamRecord, Haplotype>, &[Haplotype])>,
-    given: &[gatk_engine::event_map::Event],
-) -> Result<Vec<RefRecord>, RegionAssemblyError> {
-    let calling = |e: String| RegionAssemblyError::Calling(e);
+    bamout_tags: Option<&mut BamoutTags>,
+) -> Result<Vec<VariantContext>, RegionAssemblyError> {
     // `genotype()`'s `filterNonPassingReads`, in the ramped engine: after the likelihoods.
     use gatk_engine::genotyper_debug as debugger;
     if context.genotyping.ramped_engine && debugger::is_enabled() {
-        for read in genotyping_region.reads() {
+        for read in g.genotyping_region.reads() {
             if fails_genotyping_filters(read, context.mapping_quality_threshold, context.keep_rg) {
                 debugger::println(&format!(
                     "Filtered before assembly the read: {}",
@@ -1181,51 +1208,37 @@ fn finish_region(
             }
         }
     }
-    let contig_length = context.contig_bases.len() as i32;
-    let mut bamout_tags = context
-        .bamout
-        .map(|_| crate::hc_genotyping::BamoutTags::default());
-    let calls = assign_genotype_likelihoods_full(
+    assign_genotype_likelihoods_full(
         engine,
         context.genotyping,
-        haplotypes,
-        likelihoods,
+        &mut g.haplotypes,
+        &g.likelihoods,
         context.samples,
-        assembly.full_reference_with_padding(),
-        ref_loc,
-        genotyping_region.span(),
-        contig_length,
+        g.assembly.full_reference_with_padding(),
+        &g.ref_loc,
+        g.genotyping_region.span(),
+        context.contig_bases.len() as i32,
         annotator,
-        filtered,
-        suspicious,
-        pre_filtering,
-        given,
-        bamout_tags.as_mut(),
+        &g.filtered,
+        &g.suspicious,
+        // The ramped engine hands `assignGenotypeLikelihoods` its filtered `readLikelihoods` as the
+        // pre-filtering matrix too, so its annotations see the kept haplotypes and no filtered count.
+        (g.pre_filtering.as_ref())
+            .filter(|_| !context.genotyping.ramped_engine)
+            .map(|(l, h)| (l, h.as_slice())),
+        &g.given,
+        bamout_tags,
     )
-    .map_err(|e| calling(format!("{e:?}")))?;
-    // `writeReadsAlignedToHaplotypes`, with the called haplotypes and the read tags genotyping
-    // left.
-    if let (Some(writer), Some(tags)) = (context.bamout, &bamout_tags) {
-        let called: Vec<Haplotype> = tags.called.iter().map(|&h| haplotypes[h].clone()).collect();
-        let reference = if context.disable_optimizations {
-            assembly.reference_haplotype()
-        } else {
-            None
-        };
-        writer
-            .lock()
-            .expect("a sink")
-            .write_region(
-                haplotypes,
-                ref_loc,
-                &called,
-                reference,
-                likelihoods,
-                genotyping_region.span(),
-                &|read| tags.supported_for(read).map(str::to_string),
-            )
-            .map_err(calling)?;
-    }
+    .map_err(|e| RegionAssemblyError::Calling(format!("{e:?}")))
+}
+
+/// In reference-confidence mode, the flanks and the per-base records around the calls.
+fn finish_region(
+    g: ToGenotype,
+    context: &CallRegionContext<'_>,
+    calls: Vec<VariantContext>,
+) -> Result<Vec<RefRecord>, RegionAssemblyError> {
+    let calling = |e: String| RegionAssemblyError::Calling(e);
     if !context.genotyping.emit_reference_confidence {
         return Ok(calls.into_iter().map(RefRecord::Call).collect());
     }
@@ -1237,20 +1250,20 @@ fn finish_region(
             .any(|g| g.alleles.iter().any(|a| !a.is_no_call()))
     });
     if !contains_calls {
-        return reference_model_for_no_variation(region, false, context);
+        return reference_model_for_no_variation(g.region, false, context);
     }
     // The left flank, the genotyping region base by base with its calls, then the right flank.
     let mut result = Vec::new();
-    let (left, right) = match ramp_flanks {
+    let (left, right) = match g.ramp_flanks {
         Some(flanks) => flanks,
         None => (
             context
                 .trimmer
-                .non_variant_left_flank_region(trimmed, &region, context.header)
+                .non_variant_left_flank_region(&g.trimmed, &g.region, context.header)
                 .map_err(|e| calling(format!("{e:?}")))?,
             context
                 .trimmer
-                .non_variant_right_flank_region(trimmed, &region, context.header)
+                .non_variant_right_flank_region(&g.trimmed, &g.region, context.header)
                 .map_err(|e| calling(format!("{e:?}")))?,
         ),
     };
@@ -1260,17 +1273,17 @@ fn finish_region(
     let sample = &context.samples[0];
     // `Utils.nonNull(refHaplotype, message)`, an `IllegalArgumentException`: a set of partially
     // determined haplotypes has none.
-    if assembly.reference_haplotype().is_none() {
+    if g.assembly.reference_haplotype().is_none() {
         return Err(calling(
             "java.lang.IllegalArgumentException: refHaplotype cannot be null".to_string(),
         ));
     }
     result.extend(
         calculate_ref_confidence_records(
-            &reference_haplotype.bases(),
-            genotyping_region.span(),
-            genotyping_region.padded_span().start,
-            likelihoods
+            &g.reference_haplotype.bases(),
+            g.genotyping_region.span(),
+            g.genotyping_region.padded_span().start,
+            g.likelihoods
                 .sample_evidence(0)
                 .unwrap_or(&[])
                 .iter()
@@ -1278,9 +1291,7 @@ fn finish_region(
             sample,
             context.genotyping.sample_ploidy,
             &calls,
-            context.header,
             &context.genotyping.ref_confidence,
-            None,
             context.genotyping.population.as_ref(),
         )
         .map_err(engine_failure)?,
@@ -1344,9 +1355,7 @@ fn reference_model_for_no_variation(
         sample,
         context.genotyping.sample_ploidy,
         &[],
-        context.header,
         &context.genotyping.ref_confidence,
-        None,
         context.genotyping.population.as_ref(),
     )
     .map_err(engine_failure)

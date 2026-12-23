@@ -6,9 +6,10 @@
 //! reports. Every multi-input tool opens its inputs through [`open`] and walks them through
 //! [`DrivingVariants::merged`].
 
+use crate::vcf_stream::{Body, LineReader, Records, Traversal};
 use gatk_barclay::{Parser, Value};
 use gatk_tools::main_entry::{Failure, Thrown};
-use gatk_tools::multi_variant::{self as engine, FeatureInput, Merged, Refusal};
+use gatk_tools::multi_variant::{self as engine, FeatureInput, Located, Merged, Refusal};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_vcf::variant::VariantContext;
 
@@ -78,9 +79,14 @@ pub fn feature_inputs(parser: &Parser) -> Vec<FeatureInput> {
 
 /// `initializeDrivingVariants` and the data source's constructor: the inputs checked for
 /// repeats, opened, their dictionaries cross-checked unless `cross_validate` is off, and merged.
-pub fn open(inputs: Vec<FeatureInput>, cross_validate: bool) -> Result<DrivingVariants, Thrown> {
+/// `queried`: the traversal will query them by interval.
+pub fn open(
+    inputs: Vec<FeatureInput>,
+    cross_validate: bool,
+    queried: bool,
+) -> Result<DrivingVariants, Thrown> {
     engine::require_unique(&inputs).map_err(thrown)?;
-    open_unchecked(inputs, cross_validate)
+    open_unchecked(inputs, cross_validate, queried)
 }
 
 /// [`open`] without the repeat check, which a tool that fills the driving inputs itself instead of
@@ -88,16 +94,16 @@ pub fn open(inputs: Vec<FeatureInput>, cross_validate: bool) -> Result<DrivingVa
 pub fn open_unchecked(
     inputs: Vec<FeatureInput>,
     cross_validate: bool,
+    queried: bool,
 ) -> Result<DrivingVariants, Thrown> {
     let mut opened = Vec::with_capacity(inputs.len());
     for input in inputs {
         let path = input.raw.clone();
         super::feature_index_refusal(&input.display(), &path)?;
         let (codec, text) = super::open_feature_input(&path)?;
-        let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-            failure: Failure::User,
-            exception: "htsjdk.tribble.TribbleException",
-            message: Some(failure.error.message()),
+        let file = super::read_driving_vcf(&path, &text, queried).map_err(|bad| match bad {
+            super::BadRecord::Line(thrown) => thrown,
+            super::BadRecord::Genotypes(record, _) => apply_failure(&input, &record),
         })?;
         opened.push(Driving {
             input,
@@ -141,41 +147,58 @@ pub fn open_streamed(
     Some((assemble(opened, cross_validate).ok()?, readers))
 }
 
-/// The records of the VCF at `path` that a traversal of `intervals` reaches, `lines` being its
-/// reader past the header and `file` that header: read from where the index puts the first
-/// interval, to the last. `None` when there is no index to query or the intervals are out of order,
-/// which the whole read answers.
-pub(super) fn reached_records<'a>(
+/// The lines of the VCF at `path` that a traversal of `intervals` reaches, some before the first
+/// interval's among them, `lines` being its reader past the header, and the traversal their records
+/// go through: read from where the index puts the first interval. `None` when there is no index to
+/// query or the file has the contigs in another order, which the whole read answers.
+pub(super) fn reached_lines(
     path: &str,
-    (mut lines, header_lines): (crate::vcf_stream::LineReader, usize),
-    file: &'a htsjdk_vcf::reader::VcfFile,
+    mut lines: LineReader,
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
-) -> Option<crate::vcf_stream::Records<'a>> {
+) -> Option<(LineReader, Option<Traversal>)> {
+    let mut blocks = Vec::new();
     if let Some(spans) = gatk_engine::variant_source::intervals_for_traversal(intervals) {
-        if !super::has_feature_index(path) {
+        if !super::follows(path, spans.iter().map(|span| span.contig.as_str())) {
             return None;
         }
-        // With an interval on a contig the file holds before the first interval's, the file is read
-        // from its start.
-        let first = &spans[0];
-        let contigs = super::genomicsdb_import_runner::linear_index(&format!("{path}.tbi"))
-            .unwrap_or_default();
-        let place = |contig: &str| contigs.iter().position(|(name, _)| name == contig);
-        if let Some(at) = place(&first.contig) {
-            if spans
-                .iter()
-                .all(|span| place(&span.contig).is_none_or(|p| p >= at))
-            {
-                if let Some(seeked) =
-                    super::genomicsdb_import_runner::open_at(path, &contigs[at].1, first.start)
-                {
-                    lines = seeked;
-                }
-            }
+        let (first, index) = (&spans[0], format!("{path}.tbi"));
+        if let Some(seeked) =
+            super::genomicsdb_import_runner::seek_to(path, &index, &first.contig, first.start)
+        {
+            lines = seeked;
         }
+        blocks = queried_blocks(path, spans);
     }
-    crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(lines), file, header_lines)
-        .within(intervals)
+    let traversal = Traversal::of(intervals)?.map(|traversal| traversal.queried(blocks));
+    Some((lines, traversal))
+}
+
+/// The records of [`reached_lines`], `file` being the header: to the last interval.
+pub(super) fn reached_records<'a>(
+    path: &str,
+    (lines, header_lines): (LineReader, usize),
+    file: &'a htsjdk_vcf::reader::VcfFile,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Option<Records<'a>> {
+    let (lines, traversal) = reached_lines(path, lines, intervals)?;
+    Some(Records::new(Body::Stream(lines), file, header_lines).through(traversal))
+}
+
+/// The bytes of the plain VCF at `path` that htsjdk reads for a query of each of `spans`, by its
+/// Tribble index; none for a block compressed one, whose reader decodes no line outside a query.
+fn queried_blocks(path: &str, spans: &[gatk_engine::interval::SimpleInterval]) -> Vec<(u64, u64)> {
+    let index = super::index_feature_file::default_output(path);
+    let bytes = std::fs::read(&index).unwrap_or_default();
+    let Ok(index) = htsjdk_tribble::index::TribbleIndex::read(&bytes) else {
+        return Vec::new();
+    };
+    let of = |span: &gatk_engine::interval::SimpleInterval| {
+        let blocks = (index.blocks(&span.contig, span.start - 1, span.end)).unwrap_or_default();
+        let from = blocks.first().map_or(0, |first| first.start);
+        let to = blocks.last().map_or(0, |last| last.start + last.size);
+        (from as u64, to as u64)
+    };
+    spans.iter().map(of).collect()
 }
 
 /// The opened inputs' dictionaries cross-checked unless `cross_validate` is off, and merged.
@@ -245,7 +268,7 @@ pub fn open_from(parser: &Parser, tool_cross_validates: bool) -> Result<DrivingV
     }
     let cross_validate =
         tool_cross_validates && !super::flag(parser, "disable-sequence-dictionary-validation");
-    open(inputs, cross_validate)
+    open(inputs, cross_validate, super::intervals_specified(parser))
 }
 
 impl DrivingVariants {
@@ -273,6 +296,19 @@ impl DrivingVariants {
             }
         }
         header
+    }
+
+    /// The dictionary an output's `.idx` lists, unless it was made from an index and has no length:
+    /// the merged one whole, where the written header lacks a contig at the index of an earlier one.
+    pub(super) fn index_contigs(&self) -> Option<Vec<(String, i32)>> {
+        let contigs = self.merged.dictionary.iter().flatten();
+        let contigs: Vec<(String, i32)> = contigs
+            .map(|contig| (contig.name.clone(), contig.length as i32))
+            .collect();
+        contigs
+            .iter()
+            .any(|(_, length)| *length != 0)
+            .then_some(contigs)
     }
 
     /// A variant walker's startup validation over the merged inputs: the first input stands for
@@ -327,7 +363,10 @@ impl DrivingVariants {
             .inputs
             .iter()
             .map(|driving| {
-                let loci: Vec<Spanned> = driving.file.records.iter().map(Spanned).collect();
+                let loci: Vec<Spanned> = (driving.file.records.iter())
+                    .filter(|record| super::iterated(&driving.path, record.stop))
+                    .map(Spanned)
+                    .collect();
                 gatk_engine::variant_source::traverse(&loci, spans)
                     .into_iter()
                     .map(|spanned| spanned.0)
@@ -356,18 +395,25 @@ impl DrivingVariants {
             })
             .collect();
         let merge = engine::merging_order(&keys);
-        let order = merge
+        let mut order: Vec<(usize, &VariantContext)> = merge
             .order
             .into_iter()
             .map(|(input, index)| (input, reached[input][index]))
             .collect();
+        // `traverse` makes each record's interval before it applies it.
+        let refused = (order.iter().enumerate())
+            .find_map(|(at, (_, record))| Some((at, super::check_variant_interval(record).err()?)));
+        if let Some((at, refused)) = refused {
+            order.truncate(at);
+            return Ok((order, Some(refused)));
+        }
         Ok((order, merge.failure.map(thrown)))
     }
 
     /// [`merged`](Self::merged) over inputs opened by [`open_streamed`]: each record read when the
     /// merge needs it. A reader's refusal is `MergeStop::Input`, which the whole open would have
     /// made before the traversal: the caller starts again from [`open`], as it does on `None`,
-    /// where [`reached_records`] leaves `-L` to the whole read.
+    /// where [`reached_lines`] leaves `-L` to the whole read.
     pub fn stream<'a>(
         &'a self,
         readers: Vec<(crate::vcf_stream::LineReader, usize)>,
@@ -380,37 +426,110 @@ impl DrivingVariants {
                 >,
             > + 'a,
     > {
-        let contigs = self.merged.contigs();
-        let inputs: Vec<_> = readers
-            .into_iter()
-            .zip(&self.inputs)
-            .map(|(lines, driving)| {
-                let contigs = contigs.clone();
-                let records = reached_records(&driving.path, lines, &driving.file, intervals)?;
-                Some(records.map(move |record| {
-                    record.map(|record| {
-                        (
-                            engine::key_of(&contigs, &record.contig, record.start),
-                            record,
-                        )
-                    })
-                }))
-            })
-            .collect::<Option<_>>()?;
-        Some(engine::Merging::new(inputs))
+        self.merging(readers, intervals, false)
     }
 
-    /// `MultiVariantWalker.traverse`'s wrapper around a failure inside `apply`.
-    pub fn apply_failure(&self, input: usize, record: &VariantContext) -> Thrown {
-        Thrown::non_user(
-            "org.broadinstitute.hellbender.exceptions.GATKException",
-            engine::apply_failure_message(
-                &record.contig,
-                record.start,
-                &super::java_variant_context_string(record, self.inputs[input].input.name()),
-            ),
-        )
+    /// [`stream`](Self::stream) for a tool that writes the genotypes as the files have them, which
+    /// the reference then never parses.
+    pub fn stream_copied<'a>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    ) -> Option<
+        impl Iterator<
+                Item = Result<
+                    (usize, VariantContext),
+                    engine::MergeStop<crate::vcf_stream::Failure>,
+                >,
+            > + 'a,
+    > {
+        self.merging(readers, intervals, true)
     }
+
+    fn merging<'a>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+        copied: bool,
+    ) -> Option<
+        impl Iterator<
+                Item = Result<
+                    (usize, VariantContext),
+                    engine::MergeStop<crate::vcf_stream::Failure>,
+                >,
+            > + 'a,
+    > {
+        let inputs = readers.into_iter().zip(&self.inputs);
+        let inputs: Vec<_> = inputs
+            .map(|(lines, driving)| {
+                let records = reached_records(&driving.path, lines, &driving.file, intervals)?;
+                Some(if copied {
+                    records.deferring(&driving.file)
+                } else {
+                    records
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(self.merge(inputs.into_iter()))
+    }
+
+    /// [`reached_lines`] of each input.
+    pub fn reached_readers(
+        &self,
+        readers: Vec<(LineReader, usize)>,
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    ) -> Option<Vec<(LineReader, Option<Traversal>)>> {
+        let inputs = readers.into_iter().zip(&self.inputs);
+        inputs
+            .map(|((lines, _), input)| reached_lines(&input.path, lines, intervals))
+            .collect()
+    }
+
+    /// The inputs' records in the merged order, each with the number of its input.
+    pub fn merge<'a, R, I>(
+        &self,
+        inputs: impl Iterator<Item = I>,
+    ) -> impl Iterator<Item = Result<(usize, R), engine::MergeStop<crate::vcf_stream::Failure>>> + 'a
+    where
+        R: Located + 'a,
+        I: Iterator<Item = Result<R, crate::vcf_stream::Failure>> + 'a,
+    {
+        let contigs: std::sync::Arc<[String]> = self.merged.contigs().into();
+        let keyed = inputs.map(|records| {
+            let contigs = contigs.clone();
+            // The last record's contig, and its place in the dictionary.
+            let (mut contig, mut place) = (String::new(), None);
+            records.map(move |record| {
+                let record = record?;
+                if record.contig() != contig {
+                    contig = record.contig().to_string();
+                    place = engine::key_of(&contigs, &contig, 0).0;
+                }
+                super::check_interval(&contig, record.start(), record.end()).map_err(|_| {
+                    crate::vcf_stream::Failure::Read(std::io::Error::other("no interval"))
+                })?;
+                Ok(((place, record.start()), record))
+            })
+        });
+        engine::Merging::new(keyed.collect())
+    }
+
+    /// [`apply_failure`] for a record of the input at `input`.
+    pub fn apply_failure(&self, input: usize, record: &VariantContext) -> Thrown {
+        apply_failure(&self.inputs[input].input, record)
+    }
+}
+
+/// `MultiVariantWalker.traverse`'s wrapper around a failure inside `apply`.
+fn apply_failure(input: &FeatureInput, record: &VariantContext) -> Thrown {
+    Thrown::non_user(
+        "org.broadinstitute.hellbender.exceptions.GATKException",
+        engine::apply_failure_message(
+            &record.contig,
+            record.start,
+            &super::java_variant_context_string(record, input.name()),
+        ),
+    )
 }
 
 /// A record as the per-input traversal sees it: its span, `END` included.
@@ -465,8 +584,10 @@ mod tests {
             let (_, mut reader) = crate::runners::open_feature_stream(&path).ok().unwrap();
             let (header, lines) = reader.read_header().ok().unwrap();
             let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
-            super::reached_records(&path, (reader, lines), &file, Some(&intervals))
-                .expect("a streamed file")
+            let mut records =
+                super::reached_records(&path, (reader, lines), &file, Some(&intervals))?;
+            records
+                .by_ref()
                 .map(|record| record.ok().map(|record| (record.contig, record.start)))
                 .collect()
         };

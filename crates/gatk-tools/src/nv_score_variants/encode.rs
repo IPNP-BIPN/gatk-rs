@@ -153,8 +153,12 @@ pub fn annotations(
         ["MQ", "DP", "SOR", "FS", "QD", "MQRankSum", "ReadPosRankSum"];
     let mut out = [0f32; 7];
     for (slot, key) in out.iter_mut().zip(BEST_PRACTICES) {
+        let definition = definitions.get(key);
         if let Some(entry) = record.info.iter().find(|e| e.key == key) {
-            *slot = annotation(entry, definitions.get(key))? as f32;
+            *slot = annotation(entry, definition)? as f32;
+        } else if definition.is_none() {
+            // `VariantRecordInfo.get`, whose default is for a key the header has.
+            return Err("ValueError: Invalid header".to_string());
         }
     }
     Ok(out)
@@ -658,6 +662,7 @@ pub fn overlaps(read: &BamRecord, begin: i64, end: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::vcf::Header;
     use super::*;
     use sha2::{Digest, Sha256};
 
@@ -703,6 +708,30 @@ mod tests {
         assert_eq!(
             digest,
             "eb86654aff4bb3bcfe0ce8957efb16ef21d264805585ba47771b8fb6608e2df9"
+        );
+    }
+
+    /// GATK 4.7.0.0 on calls whose header lacks `MQ`: `ValueError: Invalid header`, where a record
+    /// without an annotation its header does define reads as zero.
+    #[test]
+    fn an_annotation_the_header_does_not_define_is_refused() {
+        let all = ["MQ", "DP", "SOR", "FS", "QD", "MQRankSum", "ReadPosRankSum"];
+        let lines: Vec<String> = all
+            .iter()
+            .map(|id| format!("##INFO=<ID={id},Number=1,Type=Float,Description=\"x\">"))
+            .chain(["##contig=<ID=chr20>".to_string()])
+            .collect();
+        let of = |lines: &[String]| {
+            let meta: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let header = Header::parse(&meta, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO");
+            let record =
+                Record::parse(&header, "chr20\t10\t.\tA\tC\t50\tPASS\tDP=7").expect("a record");
+            annotations(&record, &header.info)
+        };
+        assert_eq!(of(&lines), Ok([0.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(
+            of(&lines[1..]),
+            Err("ValueError: Invalid header".to_string())
         );
     }
 

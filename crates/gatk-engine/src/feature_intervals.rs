@@ -235,7 +235,7 @@ impl FeatureIntervals for RegisteredCodecs {
             let Ok(bytes) = std::fs::read(path) else {
                 return None;
             };
-            if !vcf::can_decode(&bytes) {
+            if !vcf::can_decode(&bytes) && !crate::vcf3::can_decode(&bytes) {
                 return None;
             }
             Claimed::Vcf
@@ -262,7 +262,7 @@ impl FeatureIntervals for RegisteredCodecs {
         Some(match claimed {
             Claimed::Bed => self.bed_intervals(&text, header, &name),
             Claimed::IntervalList => self.interval_list_intervals(&text, header),
-            Claimed::Vcf => self.vcf_intervals(&text, header, &name),
+            Claimed::Vcf => self.vcf_intervals(&crate::vcf3::text(text), header, &name),
         })
     }
 }
@@ -271,7 +271,7 @@ impl FeatureIntervals for RegisteredCodecs {
 /// `BlockCompressedInputStream` when the path carries one of `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`,
 /// and as it is otherwise. `None` for a file that cannot be read, or one the extension calls
 /// block compressed and that is not BGZF.
-fn read_feature_text(path: &Path, name: &str) -> Option<String> {
+pub fn read_feature_text(path: &Path, name: &str) -> Option<String> {
     if !has_block_compressed_extension(name) {
         return std::fs::read_to_string(path).ok();
     }
