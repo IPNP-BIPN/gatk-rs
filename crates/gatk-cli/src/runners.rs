@@ -307,9 +307,7 @@ fn decode(bytes: &[u8], path: &str) -> Result<String, Refusal> {
     } else {
         bytes.to_vec()
     };
-    String::from_utf8(raw).map_err(|_| Refusal::NoSuitableCodecs {
-        path: path.to_string(),
-    })
+    Ok(index_feature_file::text_in_place(raw))
 }
 
 /// `File.lastModified()` in milliseconds, which the index header carries.
@@ -2157,15 +2155,9 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     let text = if crate::bcf::is_bcf(input) {
         crate::bcf::read_as_text(input)?
     } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{input} is not a block compressed file"),
-                )
-            })?
+        let bytes =
+            gatk_engine::bgzf::decompress_all(&bytes).map_err(|_| not_block_compressed(input))?;
+        String::from_utf8_lossy(&bytes).into_owned()
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
@@ -2472,7 +2464,7 @@ fn open_feature_stream(
     Ok((codec, reader.of(input)))
 }
 
-/// What [`open_feature_input`] says of a block compressed file it cannot decompress as UTF-8.
+/// What [`open_feature_input`] says of a block compressed file it cannot decompress.
 fn not_block_compressed(input: &str) -> Thrown {
     Thrown::non_user(
         gatk_tools::read_walker_refusal::SAM_FORMAT,
@@ -2996,7 +2988,8 @@ impl OnTheFlyIndex {
                 }
             }
         }
-        self.at += line.len() as i64;
+        // [`written`](gatk_engine::vcf_text::written) makes a byte of each character.
+        self.at += line.chars().count() as i64;
     }
 
     /// `close()`: the index of every line added, closed at the end of the last one.
@@ -3070,12 +3063,6 @@ pub(crate) fn tribble_on_the_fly(
 /// at no more, as `getHeader` and the validation's first records do, so the rest is never inflated.
 fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Shard, Thrown> {
     let unreadable = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(name, false));
-    let not_bgzf = || {
-        Thrown::non_user(
-            gatk_tools::read_walker_refusal::SAM_FORMAT,
-            format!("{name} is not a block compressed file"),
-        )
-    };
     let text = if crate::bcf::is_bcf(name) {
         // A BCF is decoded whole, never read as text a block at a time.
         crate::bcf::read_as_text(name)?
@@ -3084,7 +3071,8 @@ fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Sh
         let mut reader = gatk_engine::bgzf::Reader::new(std::io::BufReader::new(file));
         let mut text = Vec::new();
         loop {
-            let block = std::io::BufRead::fill_buf(&mut reader).map_err(|_| not_bgzf())?;
+            let block =
+                std::io::BufRead::fill_buf(&mut reader).map_err(|_| not_block_compressed(name))?;
             if block.is_empty() {
                 break;
             }
@@ -3096,14 +3084,13 @@ fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Sh
                 break;
             }
         }
-        String::from_utf8(text).map_err(|_| not_bgzf())?
+        String::from_utf8_lossy(&text).into_owned()
     } else {
         let bytes = std::fs::read(name).map_err(|_| unreadable())?;
         if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(not_bgzf)?
+            let bytes = gatk_engine::bgzf::decompress_all(&bytes)
+                .map_err(|_| not_block_compressed(name))?;
+            String::from_utf8_lossy(&bytes).into_owned()
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
         }
@@ -17845,8 +17832,8 @@ fn pileup_summaries_streamed(
     if !gatk_tools::locus_walker::streams(&options) || walk.source.traverses_unmapped() {
         return None;
     }
-    // The whole run's two readings: a gzip file through the codec as BGZF, anything else as text,
-    // both UTF-8 strictly. Only a gzip file that is BGZF on its face is streamed.
+    // The whole run's two readings: a gzip file through the codec as BGZF, anything else as text.
+    // Only a gzip file that is BGZF on its face is streamed.
     let mut file = std::io::BufReader::new(std::fs::File::open(variants).ok()?);
     let first = std::io::BufRead::fill_buf(&mut file).ok()?;
     let block = gatk_tools::read_walker_refusal::is_block_compressed(first);
@@ -17862,7 +17849,7 @@ fn pileup_summaries_streamed(
             true,
         )
     } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), true)
+        crate::vcf_stream::LineReader::new(Box::new(file), false)
     };
     let mut lines = lines.of(variants);
     let (header_text, header_lines) = lines.read_header().ok()?;
@@ -24312,8 +24299,9 @@ impl StreamedVcf {
 
     /// Whole lines of the output, in order.
     pub(crate) fn write(&mut self, text: &str) -> std::io::Result<()> {
-        std::io::Write::write_all(&mut self.file, text.as_bytes())?;
-        self.size += text.len() as i64;
+        let bytes = gatk_engine::vcf_text::written(text);
+        std::io::Write::write_all(&mut self.file, &bytes)?;
+        self.size += bytes.len() as i64;
         if self.index.is_none() {
             return Ok(());
         }
@@ -24390,13 +24378,13 @@ pub(crate) fn write_variant_file(
     let bytes = if format == Some(VariantFormat::BlockCompressed) {
         let (level, _) = output_compression(parser);
         let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-        std::io::Write::write_all(&mut writer, text.as_bytes())
+        std::io::Write::write_all(&mut writer, &gatk_engine::vcf_text::written(text))
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
         writer
             .finish()
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?
     } else {
-        text.as_bytes().to_vec()
+        gatk_engine::vcf_text::written(text).into_owned()
     };
     output_file::write(std::path::Path::new(output), &bytes).map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
@@ -24639,9 +24627,10 @@ impl VariantStreamWriter {
         if let Some((index, _)) = &mut self.tribble {
             index.add_text(text);
         }
+        let bytes = gatk_engine::vcf_text::written(text);
         let written = match &mut self.sink {
-            VariantSink::Plain(_, file) => std::io::Write::write_all(file, text.as_bytes()),
-            VariantSink::Bgzf(_, writer) => writer.write_all(text.as_bytes()),
+            VariantSink::Plain(_, file) => std::io::Write::write_all(file, &bytes),
+            VariantSink::Bgzf(_, writer) => writer.write_all(&bytes),
             VariantSink::Text(whole) => {
                 whole.push_str(text);
                 Ok(())
@@ -24765,14 +24754,12 @@ impl VariantStreamWriter {
             .map_err(failed)?;
         if let Some(bytes) = whole {
             let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-                String::from_utf8_lossy(
-                    &gatk_engine::bgzf::decompress_all(&bytes)
-                        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?,
-                )
-                .into_owned()
+                let inflated = gatk_engine::bgzf::decompress_all(&bytes);
+                &inflated.map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?
             } else {
-                String::from_utf8_lossy(&bytes).into_owned()
+                &bytes
             };
+            let text = gatk_engine::vcf_text::latin1(text);
             write_variant_companions(
                 parser,
                 output,
@@ -33395,7 +33382,7 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
         .collect();
     std::fs::write(
         &output,
-        svd::write_vcf(&variants, &dictionary, &default_lines),
+        gatk_engine::vcf_text::written(&svd::write_vcf(&variants, &dictionary, &default_lines)),
     )
     .map_err(|_| {
         Thrown::non_user(

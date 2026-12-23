@@ -34,12 +34,14 @@ pub fn header_end(text: &str) -> Option<usize> {
 
 /// A file's lines as `str::lines` splits them, read as they are needed.
 ///
-/// A block compressed file is UTF-8 or refused, as `decompress_all` and `String::from_utf8` are
-/// over the whole of it; a plain one is read lossily, line by line, which is the same text because
-/// a newline is never part of a multi-byte sequence.
+/// They are UTF-8, a byte that is not standing as `\u{fffd}`, but for those `TabixReader` hands over
+/// for a query: it makes a character of each byte.
 pub struct LineReader {
     reader: Box<dyn std::io::BufRead + Send>,
-    strict: bool,
+    /// The file is block compressed, so that its queries are `TabixReader`'s.
+    block_compressed: bool,
+    /// Each byte is a character.
+    latin1: bool,
     /// The lines are a VCF 3.3's, handed over as a VCF 4's.
     vcf3: bool,
     bytes: Vec<u8>,
@@ -48,10 +50,11 @@ pub struct LineReader {
 }
 
 impl LineReader {
-    pub fn new(reader: Box<dyn std::io::BufRead + Send>, strict: bool) -> Self {
+    pub fn new(reader: Box<dyn std::io::BufRead + Send>, block_compressed: bool) -> Self {
         LineReader {
             reader,
-            strict,
+            block_compressed,
+            latin1: false,
             vcf3: false,
             bytes: Vec::new(),
             offset: 0,
@@ -62,6 +65,19 @@ impl LineReader {
     pub fn of(mut self, path: &str) -> Self {
         self.vcf3 = gatk_tools::feature_codec::is_vcf3(path);
         self
+    }
+
+    /// The lines from here on are what a query of the file reads.
+    fn query(&mut self) {
+        self.latin1 = self.block_compressed;
+    }
+
+    fn text<'b>(&self, bytes: &'b [u8]) -> std::borrow::Cow<'b, str> {
+        if self.latin1 {
+            gatk_engine::vcf_text::latin1(bytes)
+        } else {
+            String::from_utf8_lossy(bytes)
+        }
     }
 
     /// The next line into `line`, without its `\n` or `\r\n`; `false` at the end.
@@ -79,13 +95,7 @@ impl LineReader {
             }
         }
         line.clear();
-        if self.strict {
-            let text = std::str::from_utf8(&self.bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-            line.push_str(text);
-        } else {
-            line.push_str(&String::from_utf8_lossy(&self.bytes));
-        }
+        line.push_str(&self.text(&self.bytes));
         if self.vcf3 {
             *line = gatk_engine::vcf3::line(line).into_owned();
         }
@@ -106,12 +116,7 @@ impl LineReader {
         }
         self.reader.read_until(b'\n', &mut bytes)?;
         self.offset += bytes.len() as u64;
-        let text = if self.strict {
-            String::from_utf8(bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
+        let text = self.text(&bytes).into_owned();
         Ok(match self.vcf3 {
             true => gatk_engine::vcf3::lines(&text),
             false => text,
@@ -294,13 +299,16 @@ impl<'a> Records<'a> {
     /// is sorted without overlaps are those overlapping one, once each and in the file's order.
     /// `None` for another list; a file that goes back is [`Failure::Read`] where it does. The lines
     /// after the last interval are not read.
-    pub fn within(mut self, intervals: Option<&[SimpleInterval]>) -> Option<Self> {
-        self.traversal = Traversal::of(intervals)?;
-        Some(self)
+    pub fn within(self, intervals: Option<&[SimpleInterval]>) -> Option<Self> {
+        let traversal = Traversal::of(intervals)?;
+        Some(self.through(traversal))
     }
 
     /// The records within the intervals of a [`Traversal`] no line has been through yet.
     pub fn through(mut self, traversal: Option<Traversal>) -> Self {
+        if let (Some(_), Body::Stream(lines)) = (&traversal, &mut self.body) {
+            lines.query();
+        }
         self.traversal = traversal;
         self
     }
@@ -370,7 +378,7 @@ impl Records<'_> {
             let mut unsure = false;
             if let Some(traversal) = &mut self.traversal {
                 // `TabixReader`'s query passes over an empty line as over a `#` one.
-                let tabix = matches!(&self.body, Body::Stream(lines) if lines.strict);
+                let tabix = matches!(&self.body, Body::Stream(lines) if lines.block_compressed);
                 if self.line.starts_with('#') || (tabix && self.line.is_empty()) {
                     continue;
                 }
@@ -526,7 +534,10 @@ pub struct Piece {
 }
 
 impl Pieces {
-    pub fn new(reader: LineReader, traversal: Option<Traversal>, size: usize) -> Self {
+    pub fn new(mut reader: LineReader, traversal: Option<Traversal>, size: usize) -> Self {
+        if traversal.is_some() {
+            reader.query();
+        }
         Pieces {
             reader,
             traversal,

@@ -334,9 +334,9 @@ impl FeatureIntervals for RegisteredCodecs {
 /// block compressed and that is not BGZF.
 pub fn read_feature_text(path: &Path, name: &str) -> Option<String> {
     if !has_block_compressed_extension(name) {
-        return std::fs::read_to_string(path).ok();
+        return Some(String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned());
     }
     let bytes = std::fs::read(path).ok()?;
     let inflated = htsjdk_bgzf::read::decompress_all(&bytes).ok()?;
-    String::from_utf8(inflated).ok()
+    Some(String::from_utf8_lossy(&inflated).into_owned())
 }

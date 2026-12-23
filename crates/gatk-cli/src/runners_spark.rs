@@ -2528,7 +2528,7 @@ fn write_sv_vcf(
         text.push('\n');
     }
     let text = gatk_engine::vcf_text::fill_text(&text);
-    create_file(output, text.as_bytes())
+    create_file(output, &gatk_engine::vcf_text::written(&text))
 }
 
 /// `DiscoverVariantsFromContigAlignmentsArgumentCollection.validate`.

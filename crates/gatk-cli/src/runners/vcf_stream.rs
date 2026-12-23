@@ -235,12 +235,13 @@ impl VcfStream {
             return;
         };
         let line = &*self.lists.line(line);
+        let bytes = gatk_engine::vcf_text::written(line);
         let written = match body {
             Body::Plain(counted) => {
                 if let Index::Tribble(index) = &mut self.index {
                     index.add_line(line);
                 }
-                counted.write_all(line.as_bytes())
+                counted.write_all(&bytes)
             }
             Body::Block(writer) => {
                 if !matches!(self.index, Index::None) {
@@ -251,7 +252,7 @@ impl VcfStream {
                     }
                     self.index.add(writer.placed());
                 }
-                writer.write_all(line.as_bytes())
+                writer.write_all(&bytes)
             }
             Body::Bcf { text, .. } => {
                 text.push_str(line);

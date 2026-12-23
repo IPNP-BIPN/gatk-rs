@@ -115,9 +115,42 @@ pub fn fill_text(text: &str) -> Cow<'_, str> {
     ListFiller::new(text).text(text)
 }
 
+/// The bytes of a VCF's text as htsjdk writes it: `VCFEncoder.VCF_CHARSET` is ISO-8859-1, a byte a
+/// character, with `?` for one that has none there, which is what is read of a byte that is not UTF-8.
+pub fn written(text: &str) -> Cow<'_, [u8]> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text.as_bytes());
+    }
+    let byte = |character: char| u8::try_from(u32::from(character)).unwrap_or(b'?');
+    Cow::Owned(text.chars().map(byte).collect())
+}
+
+/// Text whose every byte is a character, as `TabixReader.readLine` makes it: [`written`] gives the
+/// bytes back.
+pub fn latin1(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if text.is_ascii() => Cow::Borrowed(text),
+        _ => Cow::Owned(bytes.iter().map(|&byte| char::from(byte)).collect()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+
+    #[test]
+    fn a_character_is_written_as_one_byte() {
+        let read = String::from_utf8_lossy(b"\xe9");
+        for (text, bytes) in [
+            ("d\u{e9}c", &b"d\xe9c"[..]),
+            ("a\u{2192}b\u{1f600}", b"a?b?"),
+            (&read, b"?"),
+        ] {
+            assert_eq!(&*super::written(text), bytes);
+        }
+        let utf8 = "\u{2192}".as_bytes();
+        assert_eq!(&*super::written(&super::latin1(utf8)), utf8);
+    }
 
     fn fill(line: &str) -> Cow<'_, str> {
         super::fill_empty_list_elements(line, |key| key != "t0")

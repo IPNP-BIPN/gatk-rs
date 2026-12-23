@@ -285,7 +285,7 @@ impl Index {
                         }
                         _ => unread(error.message()),
                     })?;
-                    if !take(0, &String::from_utf8_lossy(&line))? {
+                    if !take(0, &gatk_engine::vcf_text::latin1(&line))? {
                         break;
                     }
                 }
