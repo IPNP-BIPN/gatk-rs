@@ -142,7 +142,22 @@ pub enum AsSiteStatisticError {
     },
 }
 
+/// What the user is shown of each refusal: the Java class and the message it was made with.
+///
+/// No refusal here is a `UserException`, so each ends the run with status 3. `AS_QualByDepth` writes the
+/// two about the number of values itself:
+///
+/// ```java
+/// throw new IllegalStateException("Number of AS_QUAL values doesn't match the number of alternate alleles.");
+/// throw new IllegalStateException("Number of AS_QUALapprox values doesn't match the number of alleles in the variant context.");
+/// ```
+///
+/// The others are the JDK's, from `Integer.parseInt`, `Double.parseDouble` and `List.get`.
 impl AsSiteStatisticError {
+    /// The class depends on the list for an index past the end: `Arrays.asList` reads its array and lets
+    /// the array's exception out, where an `ArrayList` checks the index and throws the general one. The
+    /// depths are the first kind when they are counted from the genotypes and the second when they are
+    /// read from `AS_VarDP`.
     pub fn class(&self) -> &'static str {
         match self {
             AsSiteStatisticError::QualCountMismatch { .. }
@@ -177,6 +192,9 @@ impl AsSiteStatisticError {
 }
 
 /// `Integer.parseInt`.
+/// It takes digits after an optional sign and nothing else: no space around them, no `1e3`, no
+/// `_`. Rust's `parse::<i32>` accepts the same strings, a leading `+` included, and refuses the
+/// same ones, a value past 2^31 - 1 included, so only the wording is made here.
 fn parse_int(text: &str) -> Result<i32, AsSiteStatisticError> {
     let raw = || text.to_string();
     text.parse()
@@ -184,6 +202,13 @@ fn parse_int(text: &str) -> Result<i32, AsSiteStatisticError> {
 }
 
 /// `String.split(regex)` without a limit, which drops the empty slots at the end.
+/// ```java
+/// rawDataString.split(AnnotationUtils.ALLELE_SPECIFIC_SPLIT_REGEX)
+/// ```
+///
+/// A trailing empty slot is an allele without data that nobody mentions: it keeps the `null` it
+/// started with. Java also gives a string without any delimiter back whole, an empty one included,
+/// where this gives no slot at all; the callers skip an empty slot, so the two are the same to them.
 fn slots(raw: &str) -> Vec<&str> {
     let mut tokens: Vec<&str> = raw.split(RAW_DELIM).collect();
     while tokens.last().is_some_and(|token| token.is_empty()) {
@@ -340,6 +365,8 @@ pub fn as_qual_by_depth(
     };
     let quals = parse_qual_list(vc.alleles.len(), as_qual, as_raw_qual_approx)?;
 
+    // `standardDepth.get(0)` and `standardDepth.get(alleleIndex)`: the list is as long as whoever made it
+    // left it, and is not compared with the alleles before it is read.
     let depth = |index: usize| {
         (depths.get(index).map(|depth| f64::from(*depth))).ok_or(
             AsSiteStatisticError::IndexOutOfBounds {
@@ -446,7 +473,18 @@ pub fn as_rms_raw_string(alleles: &[Allele], per_allele: &[(Allele, Option<f64>)
 ///
 /// Every allele starts present with a null value, the `AlleleSpecificAnnotationData` constructor's
 /// `attributeMap.put(a, null)`. More tokens than alleles is an index exception from
-/// `myData.getAlleles().get(i)`.
+/// `myData.getAlleles().get(i)`, thrown when the loop comes to the first token too many and so after
+/// the tokens before it were parsed:
+///
+/// ```java
+/// if (alleleData.isEmpty()) {
+///     myData.putAttribute(myData.getAlleles().get(i), null);
+/// } else {
+///     myData.putAttribute(myData.getAlleles().get(i), Double.parseDouble(alleleData));
+/// }
+/// ```
+///
+/// An empty token past the alleles is refused as well: `get(i)` is evaluated in both branches.
 pub fn as_rms_parse_raw(
     alleles: &[Allele],
     raw: &str,

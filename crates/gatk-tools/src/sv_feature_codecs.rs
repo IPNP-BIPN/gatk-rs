@@ -69,6 +69,12 @@ const BCI: [(&str, &str); 5] = [
     (".sr.bci", "SplitReadEvidence"),
 ];
 
+// `IOUtil.hasBlockCompressedExtension(String)`, by the last extension and in any case: `.gz`, `.gzip`,
+// `.bgz` and `.bgzf`. The feature readers ask the same question of the same names, so it is answered
+// where they are.
+//
+// htsjdk first takes the query string off a name that begins with `http://` or `https://`; that is not
+// ported, since the port opens no such address.
 pub use gatk_engine::feature_reader::has_block_compressed_extension;
 
 /// `FeatureOutputCodecFinder.find`, short of its refusal: `None` is the

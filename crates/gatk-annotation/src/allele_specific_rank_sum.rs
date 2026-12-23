@@ -150,6 +150,16 @@ pub enum AsRankSumError {
     Histogram(HistogramError),
 }
 
+/// What the user is shown of each refusal: the Java class and the message it was made with.
+///
+/// None of these is a `UserException`, so the run ends with status 3 and a stack trace whichever it is.
+/// Three are written in GATK and three are thrown by the JDK under it:
+///
+/// - `AS_RankSumTest.calculateRawData` throws `IllegalStateException` for a call of several samples;
+/// - `AlleleSpecificAnnotationData.checkRefAlleles` throws `IllegalArgumentException`;
+/// - `Histogram.add` throws `GATKException`;
+/// - `myData.getAlleles().get(i)`, `rawListEntriesAsStringVector[j + 1]`, `Double.parseDouble` and
+///   `Integer.parseInt` throw their own, and nothing between them and `Main` catches it.
 impl AsRankSumError {
     pub fn class(&self) -> &'static str {
         match self {
@@ -164,6 +174,16 @@ impl AsRankSumError {
         }
     }
 
+    /// `getMessage()`. For the three of the JDK it is the runtime's wording (Java 17's):
+    ///
+    /// ```java
+    /// Index 3 out of bounds for length 3   // both a List and an array
+    /// For input string: "1x"               // Double.parseDouble and Integer.parseInt
+    /// ```
+    ///
+    /// An index past the end is always the first one past it, because the loops go up by one from a slot
+    /// that exists, which is why the length alone says both numbers of a [`Self::TooManyAlleleSlots`] and
+    /// the index alone both numbers of a [`Self::MissingCount`].
     pub fn message(&self) -> String {
         match self {
             AsRankSumError::NotExactlyOneSample { .. } => {
@@ -185,6 +205,17 @@ impl AsRankSumError {
 }
 
 /// `AlleleSpecificAnnotationData.checkRefAlleles`.
+/// ```java
+/// if (refCount > 1) {
+///     throw new IllegalArgumentException("ERROR: multiple reference alleles found in annotation data\n");
+/// }
+/// if (refCount == 0) {
+///     throw new IllegalArgumentException("ERROR: no reference alleles found in annotation data\n");
+/// }
+/// ```
+///
+/// The line break at the end is the Java's and is printed. The strand bias annotations are built over
+/// the same class, so their refusal is this one too.
 pub(crate) fn reference_allele_count(found: usize) -> String {
     let count = if found == 0 { "no" } else { "multiple" };
     format!("ERROR: {count} reference alleles found in annotation data\n")
@@ -463,6 +494,18 @@ pub fn annotate_raw_data(
 ///
 /// Java's `parseRawDataString` takes an `AlleleSpecificAnnotationData` whose constructor has
 /// already checked the reference allele; the port takes the allele list and runs that check first.
+/// The Java's loop, whose order decides which of two faults in one string is reported:
+///
+/// ```java
+/// for (int j=0; j<rawListEntriesAsStringVector.length; j+=2) {
+///     if (!rawListEntriesAsStringVector[j].isEmpty()) {
+///         Double value = Double.parseDouble(rawListEntriesAsStringVector[j].trim());
+///         if (!value.isNaN() && (!rawListEntriesAsStringVector[j + 1].isEmpty())) {
+///             int count = Integer.parseInt(rawListEntriesAsStringVector[j + 1].trim());
+/// ```
+///
+/// The bin is parsed before the count is looked for, and a `NaN` bin hides a missing or malformed
+/// count, since `&&` does not evaluate its right side then.
 pub fn parse_raw_data_string(
     alleles: &[Allele],
     raw: &str,

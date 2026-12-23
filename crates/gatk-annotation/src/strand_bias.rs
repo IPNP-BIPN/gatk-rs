@@ -173,6 +173,10 @@ fn passes_minimum_threshold(data: &[i32; 4], min_count: i32) -> bool {
 
 /// What `getStrandCounts` throws at an `SB` that is not four counts. Nothing catches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// An attribute of another type is the one GATK words itself, `GATKException` with "Unexpected SB type".
+/// The others come from the JDK while the text or the list is taken apart: `Integer.parseInt` for a
+/// count that is no number, `StringTokenizer.nextToken` for a String of fewer than four counts (an
+/// exception without a message), and the array for a list of more than four.
 pub struct StrandBiasError {
     class: &'static str,
     message: String,
@@ -192,6 +196,12 @@ impl StrandBiasError {
 /// `StrandBiasTest.getTableFromSamples`, which reads the per-sample `SB` fields.
 ///
 /// `None` is the reference's null: no genotype carried `SB`.
+/// The samples are added up only where the counts pass `minCount`, but a sample whose counts do not
+/// still makes the table one that was found: it is then a table of zeros and not a `null`, and the
+/// annotation is written.
+///
+/// An `Err` is an exception of the Java's own loop, met in the order of the samples, so the first
+/// sample whose field cannot be read decides what is reported.
 fn table_from_samples(
     vc: &VariantContext,
     min_count: i32,
@@ -215,6 +225,16 @@ fn table_from_samples(
 
 /// `getStrandCounts`: the `SB` field, which the reference accepts as a String or as a list of
 /// Integers (a BCF's), and refuses as anything else.
+/// ```java
+/// if ( g.getAnyAttribute(GATKVCFConstants.STRAND_BIAS_BY_SAMPLE_KEY).getClass().equals(String.class)) {
+///     final String sbbsString = (String)g.getAnyAttribute(GATKVCFConstants.STRAND_BIAS_BY_SAMPLE_KEY);
+///     data = encodeSBBS(sbbsString);
+/// } else if (g.getAnyAttribute(GATKVCFConstants.STRAND_BIAS_BY_SAMPLE_KEY).getClass().equals(ArrayList.class)) {
+///    if (((ArrayList<Object>)g.getAnyAttribute(GATKVCFConstants.STRAND_BIAS_BY_SAMPLE_KEY)).get(0) instanceof Integer) {
+/// ```
+///
+/// A String goes through a `StringTokenizer`, which has no empty token: `1,,2,3,4` is four counts. What
+/// follows the fourth is not looked at.
 fn strand_counts(
     genotype: &htsjdk_vcf::variant::Genotype,
 ) -> Result<Option<[i32; 4]>, StrandBiasError> {

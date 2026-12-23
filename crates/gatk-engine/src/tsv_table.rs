@@ -91,6 +91,8 @@ pub enum TableError {
     /// counts the lines read before the end.
     NoHeader { source: String, line: u64 },
     /// A column line that names a column twice (`TableColumnCollection.checkNames`).
+    /// It is thrown while the header is read, by a constructor given `IllegalArgumentException::new`, so
+    /// it names neither the file nor the line where every other refusal of the reader does.
     RepeatedColumn(String),
 }
 
@@ -201,6 +203,11 @@ impl Table {
                 continue;
             }
             // `isHeaderLine`: the column line again is not a row.
+            // ```java
+            // protected boolean isHeaderLine(final String[] line) { return columns.matchesExactly(line); }
+            // ```
+            //
+            // Tables that were put end to end carry the line again, and it is passed over without a word.
             if values == table.columns {
                 continue;
             }
@@ -275,6 +282,9 @@ impl Table {
     ///
     /// The line is copied into the double getter, so a malformed frequency is reported as a bad
     /// integer. It reaches the user, so the port says the same thing.
+    /// What is a number is `Double.parseDouble`'s to say: spaces around it, `NaN`, `Infinity`, `1d` and a
+    /// hexadecimal float are, `inf` is not. Rust's own `parse::<f64>` draws that line elsewhere, hence
+    /// `parse_java_double`.
     pub fn get_double(
         &self,
         row: &[String],
@@ -295,6 +305,17 @@ impl Table {
 }
 
 /// `TableColumnCollection.checkNames`: a column line that names a column twice is refused.
+/// ```java
+/// for (int i = 0; i < columnNames.length; i++) {
+///     if (!columnNameSet.add(columnName)) {
+///         throw exceptionFactory.apply("more than one column have the same name: " + columnNames[i]);
+///     }
+/// }
+/// ```
+///
+/// The name reported is the first that repeats one before it. The Java's two other refusals do not
+/// arise from a file: a line is split into one field at least, and a line that begins with the comment
+/// prefix is no column line.
 pub fn check_names(columns: &[String]) -> Result<(), TableError> {
     match (1..columns.len()).find(|&at| columns[..at].contains(&columns[at])) {
         Some(at) => Err(TableError::RepeatedColumn(columns[at].clone())),
@@ -408,6 +429,12 @@ pub fn quote_if_needed(value: &str) -> String {
 }
 
 /// The fields of one line of a table, copied only where a quote makes [`split_line`] rebuild them.
+/// opencsv is a state machine over the characters, and only a quote changes its state: without one, a
+/// line is what stands between its tabs. That is nearly every line of a table, and none of its
+/// fields is copied until somebody keeps it.
+///
+/// `Cow` is "borrowed or owned": a field that is a stretch of the line points into it, and a field that
+/// had to be rebuilt holds its own text. Whoever reads it does not see which.
 pub fn fields(line: &str) -> Vec<Cow<'_, str>> {
     if line.contains('"') {
         split_line(line).into_iter().map(Cow::Owned).collect()

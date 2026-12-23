@@ -140,6 +140,21 @@ pub enum AsStrandBiasError {
     ReferenceAlleleCount { found: usize },
 }
 
+/// What the user is shown of each refusal: the Java class and the message it was made with.
+///
+/// The first is `AS_StrandBiasTest.parseRawDataString`'s own check, made before any count is read, so
+/// it wins over a malformed count in the same string:
+///
+/// ```java
+/// if (values.size() != myData.getAlleles().size()) {
+///     throw new IllegalStateException("Number of alleles and number of allele-specific entries do not match.  " +
+///             "Allele-specific annotations should have an entry for each allele including the reference.");
+/// }
+/// ```
+///
+/// The count is `Integer.parseInt(s.trim())`, which quotes the text it was given, so without the space
+/// around it. The reference allele is `AlleleSpecificAnnotationData.checkRefAlleles`, which the rank
+/// sum annotations go through as well. None is a `UserException`: the run ends with status 3.
 impl AsStrandBiasError {
     pub fn class(&self) -> &'static str {
         match self {
@@ -644,6 +659,9 @@ pub fn calculate_reduced_data(
 /// The delimiter is written **before** the lookup, so a missing alternate after the first written
 /// value still leaves an empty slot (`1.721,,0.000` for a missing middle alternate, a trailing
 /// `1.721,` for a missing last one); only missing alternates before any value vanish.
+/// An empty slot is what GATK 4.7.0.0 writes there. A reader that asks for a number in every slot of the
+/// list refuses such a line, and a file written that way is what the writer's own list filling
+/// (`gatk_engine::vcf_text`) then turns into `.`.
 pub fn make_reduced_annotation_string(
     alternates: &[Allele],
     per_allele: &[(Allele, Option<f64>)],

@@ -106,6 +106,8 @@ pub enum GenotypeIndexError {
     /// A binomial too large for the reference's `int`, which it refuses rather than wraps.
     TooManyGenotypes { ploidy: usize, alleles: usize },
     /// htsjdk's `GenotypeLikelihoods.numLikelihoods` of a call without alleles.
+    /// It keeps its table by the number of alleles and the ploidy and asks for both to be above zero
+    /// before it looks there, so the refusal is htsjdk's and not that of the binomial coefficient.
     NoPloidy { alleles: usize },
     /// `Integer.parseInt` over one strand count of a genotype's `SAC`. The attribute is a `String`
     /// when the genotype was read from a file, and `getSACs` splits it at its commas; a missing value
@@ -114,6 +116,8 @@ pub enum GenotypeIndexError {
     /// An `AD` or a `SAC` with fewer values than its record's alleles ask for. `makeNewSACs` reads
     /// two counts for each allele kept without looking at the array's length: too short an array is
     /// refused when an allele past its end is kept, and passes otherwise.
+    /// The array is the one `String.split` or `int[]` gave, as long as the file made it, and the runtime
+    /// names the first index past its end.
     IndexOutOfBounds { index: usize, length: usize },
 }
 
@@ -121,6 +125,7 @@ impl GenotypeIndexError {
     /// The reference's message text. For `TooManyGenotypes` it stops where the Java's format
     /// string goes on to `: approx. %.0f` (a `CombinatoricsUtils.binomialCoefficientDouble`
     /// estimate, `GenotypeIndexCalculator.genotypeCount`), so that tail is not reproduced.
+    /// The words of the exception, whose numbers are the ones the Java computed and not the file's.
     pub fn message(&self) -> String {
         // `match` is Java's `switch` over the variants; the compiler rejects it if one is missing.
         match self {
@@ -143,6 +148,11 @@ impl GenotypeIndexError {
 
     /// The refusals of the index are `Utils.validateArg`, which throws `IllegalArgumentException`, as
     /// htsjdk does of a call without alleles; the others are thrown by the Java library itself.
+    /// None of the four classes is a `UserException`, so a genotype whose numbers do not fit its alleles
+    /// ends a tool with status 3, as a defect of the tool would, whatever the file it came from.
+    ///
+    /// An `ArrayIndexOutOfBoundsException` is a kind of `IndexOutOfBoundsException`; the exact class is
+    /// kept because it is printed.
     pub fn java_class(&self) -> &'static str {
         match self {
             GenotypeIndexError::OddLengthCounts

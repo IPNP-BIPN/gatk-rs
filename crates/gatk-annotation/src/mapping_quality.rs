@@ -89,6 +89,16 @@ pub enum RawMqError {
     Malformed { raw: String },
 }
 
+/// What the user is shown. Both are `UserException.BadInput`, status 2, the malformed number too,
+/// because the Java catches it to say which annotation it was in:
+///
+/// ```java
+/// } catch (final NumberFormatException e) {
+///     throw new UserException.BadInput("malformed " + GATKVCFConstants.RAW_MAPPING_QUALITY_WITH_DEPTH_KEY + " annotation: " + rawDataString);
+/// }
+/// ```
+///
+/// `BadInput`'s constructor puts `Bad input: ` in front of what it is given.
 impl RawMqError {
     pub fn class(&self) -> &'static str {
         "org.broadinstitute.hellbender.exceptions.UserException$BadInput"

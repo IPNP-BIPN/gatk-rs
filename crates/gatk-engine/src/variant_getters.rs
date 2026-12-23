@@ -84,6 +84,13 @@ pub struct NonNumericValue {
     pub kind: &'static str,
 }
 
+/// ```java
+/// throw new GATKException(String.format("INFO annotation '%s' contains a non-int value '%s'", key, s), ex);
+/// throw new GATKException(String.format("INFO annotation '%s' contains a non-double value '%s'", key, s), ex);
+/// ```
+///
+/// One type for both, because the two converters differ in that word alone. `GATKException` is no
+/// `UserException`, so the run ends with status 3.
 impl NonNumericValue {
     pub fn class(&self) -> &'static str {
         "org.broadinstitute.hellbender.exceptions.GATKException"
@@ -203,6 +210,23 @@ pub fn attribute_value_to_double_array(
 
 /// `attributeValueToIntArray`: the same, but for a field that is trimmed before it is compared
 /// with `.`, so that one inside a list is missing too.
+/// ```java
+/// final String s = String.valueOf(o).trim();
+/// if (s.equals(VCFConstants.MISSING_VALUE_v4)) {
+///     return missingValue;
+/// } else {
+///     try {
+///         return Integer.parseInt(s);
+///     } catch (final NumberFormatException ex) {
+///         throw new GATKException(String.format("INFO annotation '%s' contains a non-int value '%s'", key, s), ex);
+/// ```
+///
+/// The `trim()` is what the double converter lacks. A list is printed `[1, ., 3]`, so after the split
+/// every element but the first begins with a space: here ` .` is missing, and in
+/// [`attribute_value_to_double_array`] it is a refusal.
+///
+/// The value refused is quoted after the `trim()`. `None` is `defaultResult.get()`, left to the caller
+/// as there.
 pub fn attribute_value_to_int_array(
     value: Option<&Value>,
     key: &str,
@@ -227,6 +251,12 @@ pub fn attribute_value_to_int_array(
 
 /// The text both arrays are split from. The Iterable branch is unreachable, so a list takes the
 /// same path as a scalar: rendered with `String.valueOf`, stripped of brackets.
+/// ```java
+/// Stream.of(String.valueOf(value).trim().replaceAll("\\[|\\]", "").split(VCFConstants.INFO_FIELD_ARRAY_SEPARATOR))
+/// ```
+///
+/// The branch above it in the Java asks `value.getClass().isAssignableFrom(Iterable.class)`, the test
+/// the wrong way round: it is true of `Object` and `Iterable` themselves and of no list there is.
 fn unbracketed(value: &Value) -> String {
     let rendered = java_string_of(value);
     // Java's `String.trim()`, which cuts every char up to and including the space (control
@@ -275,6 +305,9 @@ pub fn get_attribute_as_double_array(
 }
 
 /// `vc.getAttribute(key)`.
+/// `None` is a key the record does not have; a key without a value is the flag `Value::Bool`, and `.`
+/// is `Value::Missing`, so a present but empty annotation is told from an absent one as in the Java.
+/// The attributes are kept in the file's order and there are few of them, so they are looked through.
 pub fn attribute<'a>(vc: &'a VariantContext, key: &str) -> Option<&'a Value> {
     (vc.attributes.iter())
         .find(|(name, _)| name == key)
@@ -282,6 +315,20 @@ pub fn attribute<'a>(vc: &'a VariantContext, key: &str) -> Option<&'a Value> {
 }
 
 /// `Double.parseDouble(text)`, whose refusal quotes the text without the space around it.
+/// `FloatingDecimal.readJavaFormatString` trims first and speaks of what is left:
+///
+/// ```java
+/// in = in.trim(); // don't fool around with white space.
+/// int len = in.length();
+/// if ( len == 0 ) {
+///     throw new NumberFormatException("empty String");
+/// }
+/// ...
+/// throw new NumberFormatException("For input string: \"" + in + "\"");
+/// ```
+///
+/// `Integer.parseInt` does neither, so the same helper would be wrong for an `int`: it refuses the
+/// space, and says `For input string: ""` of an empty text.
 pub fn java_double(text: &str) -> Result<f64, AttributeError> {
     parse_java_double(text).ok_or_else(|| {
         AttributeError::NumberFormat(match text.trim_matches(|c: char| c <= ' ') {
@@ -293,6 +340,9 @@ pub fn java_double(text: &str) -> Result<f64, AttributeError> {
 
 /// `Double.parseDouble((String) vc.getAttribute(key))`, which some tools write in place of
 /// `getAttributeAsDouble`: only Java's own spellings of infinity and of no number are taken.
+/// htsjdk's `getAttributeAsDouble` goes through `VCFUtils.parseVcfDouble`, which takes `inf`, `nan` and
+/// their other spellings as well; a tool that casts and parses for itself refuses them. A list or a
+/// flag fails at the cast and not at the parse, which is a `ClassCastException`.
 pub fn string_as_double(value: &Value) -> Result<f64, AttributeError> {
     match value {
         Value::Str(_) | Value::Missing => java_double(&as_string(Some(value), "")),
@@ -305,6 +355,20 @@ pub fn string_as_double(value: &Value) -> Result<f64, AttributeError> {
 ///
 /// That reads `getExtendedAttribute` only, so an inline field such as `GQ` is never found and
 /// answers the default.
+/// ```java
+/// final Object value = genotype.getExtendedAttribute(key);
+/// if (value == null) {
+///     return defaultValue;
+/// } else {
+///     try {
+///         return Integer.parseInt(String.valueOf(value));
+///     } catch (final NumberFormatException ex) {
+///         throw new NumberFormatException(String.format("attribute '%s' does not have a valid integer value: '%s'", key, String.valueOf(value)));
+/// ```
+///
+/// The exception is caught to be thrown again with the key in it, and stays a `NumberFormatException`:
+/// the class is not wrapped as the arrays' is. A `.` is not looked for, so a missing value written out
+/// in the file is refused, where one left off the end of the sample's column is the default.
 pub fn genotype_int(genotype: &Genotype, key: &str, default: i32) -> Result<i32, AttributeError> {
     match genotype.extended.iter().find(|(name, _)| name == key) {
         None => Ok(default),

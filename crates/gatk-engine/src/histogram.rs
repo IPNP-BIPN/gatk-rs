@@ -74,11 +74,25 @@ pub enum HistogramError {
     MismatchedBinSize,
 }
 
+/// How a refusal reads. All three are `GATKException`, which `Main` reports with status 3:
+///
+/// ```java
+/// throw new GATKException("Histogram values are suspiciously extreme.  Failed to add " + d + " to the Histogram.");
+/// throw new GATKException("Cannot add non-positive counts to Histogram.");
+/// throw new GATKException("Histogram bin sizes are mismatched -- cannot add bin size " + this.binSize + " to " + h.binSize);
+/// ```
+///
+/// The third is said without its two sizes here: every histogram of a tool is made with one size, so no
+/// command reaches it.
 impl HistogramError {
+    /// The refusal of `value`, which Java's string concatenation prints as `Double.toString` does:
+    /// `1.0E300`, where Rust's own formatting would write three hundred digits. The text is made at once
+    /// because the error is compared and cloned, which a `NaN` inside it would spoil.
     fn too_extreme(value: f64) -> Self {
         HistogramError::ValueTooExtreme(crate::tsv_table::java_double_to_string(value))
     }
 
+    /// `getMessage()`, the two spaces after the full stop included.
     pub fn message(&self) -> String {
         match self {
             HistogramError::ValueTooExtreme(value) => format!(
