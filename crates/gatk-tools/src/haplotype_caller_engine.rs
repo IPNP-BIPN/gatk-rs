@@ -16,7 +16,6 @@
 //!
 //! The force-calling and pileup-detection branches are not ported.
 
-use gatk_engine::alignment_state::MalformedRead;
 use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::locus_iterator::{pieces_of, AlignmentContext, Piece};
@@ -237,53 +236,82 @@ impl ActiveRegionEvaluator {
         Ok(state)
     }
 
-    /// [`Self::is_active`] of each locus of `interval`, `None` where no read covers it, for a run
-    /// of one sample: what its pileups add up to, added up one read after the other
-    /// ([`pieces_of`]).
+    /// [`Self::is_active`] of each locus of `interval`, `None` where no read covers it: what its
+    /// pileups add up to, added up one read after the other ([`pieces_of`]).
     ///
-    /// `reads`, in the order of the pileups, hold all those over the interval, and `bases` are the
-    /// contig's.
+    /// `reads` hold, sample by sample and in the order of the pileups, all those over the interval,
+    /// and `bases` are the contig's.
     pub fn are_active(
         &mut self,
-        reads: &[&BamRecord],
+        reads: &[Vec<&BamRecord>],
         interval: &SimpleInterval,
         bases: &[u8],
-    ) -> Result<Vec<Option<ActivityState>>, MalformedRead> {
+    ) -> Result<Vec<Option<ActivityState>>, EngineError> {
         let count = (interval.start..=interval.end).count();
         let width = self.terms.width;
-        // Of each locus: whether a read covers it, its sums, and its soft clips.
-        let (mut covered, mut sums) = (vec![false; count], vec![0.0; count * width]);
+        // Of each sample, at each locus: whether a read of it is there, and its sums. The one sample
+        // takes every read.
+        let one = self.samples.len() == 1;
+        let of_none = || (vec![false; count], vec![0.0; count * width]);
+        let mut of_samples = vec![of_none(); if one { 1 } else { reads.len() }];
         let mut soft_clips = vec![RunningAverage::default(); count];
-        for read in reads {
-            pieces_of(read, (interval.start, interval.end), |piece| match piece {
-                Piece::Run(run) => {
-                    let at = (run.locus - interval.start) as usize;
-                    let ref_bases = &bases[run.locus as usize - 1..][..run.bases.len()];
-                    covered[at..at + run.bases.len()].fill(true);
-                    (self.terms).add_run(&mut sums[at * width..], &run, ref_bases);
-                }
-                Piece::One(position, element) => {
-                    let at = (position - interval.start) as usize;
-                    covered[at] = true;
-                    self.add(
-                        &element,
-                        bases[position as usize - 1],
-                        &mut sums[at * width..(at + 1) * width],
-                        &mut soft_clips[at],
-                    );
-                }
-            })?;
+        for (sample, reads) in reads.iter().enumerate() {
+            let (covered, sums) = &mut of_samples[if one { 0 } else { sample }];
+            for read in reads {
+                pieces_of(read, (interval.start, interval.end), |piece| match piece {
+                    Piece::Run(run) => {
+                        let at = (run.locus - interval.start) as usize;
+                        let ref_bases = &bases[run.locus as usize - 1..][..run.bases.len()];
+                        covered[at..at + run.bases.len()].fill(true);
+                        (self.terms).add_run(&mut sums[at * width..], &run, ref_bases);
+                    }
+                    Piece::One(position, element) => {
+                        let at = (position - interval.start) as usize;
+                        covered[at] = true;
+                        self.add(
+                            &element,
+                            bases[position as usize - 1],
+                            &mut sums[at * width..(at + 1) * width],
+                            &mut soft_clips[at],
+                        );
+                    }
+                })
+                .map_err(|error| EngineError::Runtime {
+                    class: "IllegalStateException".to_string(),
+                    message: format!("{error:?}"),
+                })?;
+            }
         }
-        let loci = covered.into_iter().zip(sums.chunks_exact_mut(width));
-        let states = loci.zip(&soft_clips).map(|((covered, sums), soft_clips)| {
-            covered.then(|| {
+        let mut states = Vec::with_capacity(count);
+        for (at, soft_clips) in soft_clips.iter().enumerate() {
+            let there = of_samples.iter_mut().enumerate();
+            let mut there = there.filter(|(_, (covered, _))| covered[at]);
+            let mut likelihoods = || {
+                let (sample, (_, sums)) = there.next()?;
+                let sums = &mut sums[at * width..(at + 1) * width];
                 self.terms.take_ploidy_off(sums);
-                let likelihoods = &mut sums[..=self.ploidy];
-                let prob = self.only_sample_prob(likelihoods);
-                activity_state(prob, likelihoods, soft_clips)
-            })
-        });
-        Ok(states.collect())
+                Some((sample, &mut sums[..=self.ploidy]))
+            };
+            let Some((first, first_gls)) = likelihoods() else {
+                states.push(None);
+                continue;
+            };
+            let mut genotypes = Vec::new();
+            while let Some((sample, likelihoods)) = likelihoods() {
+                if genotypes.is_empty() {
+                    genotypes.push(self.genotype(&self.samples[first], first_gls));
+                }
+                genotypes.push(self.genotype(&self.samples[sample], likelihoods));
+            }
+            let prob = if genotypes.is_empty() {
+                self.only_sample_prob(first_gls)
+            } else {
+                pls_as_gls_in_place(first_gls);
+                self.prob_of_samples(&interval.contig, interval.start + at as i32, genotypes)?
+            };
+            states.push(Some(activity_state(prob, first_gls, soft_clips)));
+        }
+        Ok(states)
     }
 
     /// The active probability of the one sample, whose genotype is read back only for its
@@ -320,9 +348,7 @@ impl ActiveRegionEvaluator {
         let mut genotypes = Vec::with_capacity(split.len());
         for (sample, pileup) in &split {
             let likelihoods = self.ref_vs_any_likelihoods(pileup, ref_base, soft_clips);
-            let mut genotype = Genotype::new(sample, vec![Allele::no_call(); self.ploidy]);
-            genotype.pl = Some(gls_to_pls(&likelihoods));
-            genotypes.push(genotype);
+            genotypes.push(self.genotype(sample, &likelihoods));
         }
 
         // What `genotypes.get(0).getLikelihoods().getAsVector()` gives back: the PLs over -10.
@@ -331,18 +357,35 @@ impl ActiveRegionEvaluator {
             self.calculator
                 .calculate_single_sample_biallelic_non_ref_posterior(&first_gls, true)
         } else {
-            let alleles = vec![
-                Allele::create(b"N", true).expect("the fake reference"),
-                Allele::create(b"<FAKE_ALT>", false).expect("the fake alternate"),
-            ];
-            let mut vc = VariantContext::new(&context.contig, i64::from(context.position), alleles);
-            vc.genotypes = GenotypesContext::new(genotypes.clone());
-            match self.engine.calculate_genotypes(&vc)? {
-                None => 0.0,
-                Some(out) => qual_to_prob(-10.0 * out.log10_p_error),
-            }
+            self.prob_of_samples(&context.contig, context.position, genotypes)?
         };
         Ok((prob, first_gls))
+    }
+
+    /// The genotype `isActive` gives a sample.
+    fn genotype(&self, sample: &str, likelihoods: &[f64]) -> Genotype {
+        let mut genotype = Genotype::new(sample, vec![Allele::no_call(); self.ploidy]);
+        genotype.pl = Some(gls_to_pls(likelihoods));
+        genotype
+    }
+
+    /// The active probability at a locus where several samples have reads.
+    fn prob_of_samples(
+        &mut self,
+        contig: &str,
+        position: i32,
+        genotypes: Vec<Genotype>,
+    ) -> Result<f64, EngineError> {
+        let alleles = vec![
+            Allele::create(b"N", true).expect("the fake reference"),
+            Allele::create(b"<FAKE_ALT>", false).expect("the fake alternate"),
+        ];
+        let mut vc = VariantContext::new(contig, i64::from(position), alleles);
+        vc.genotypes = GenotypesContext::new(genotypes);
+        Ok(match self.engine.calculate_genotypes(&vc)? {
+            None => 0.0,
+            Some(out) => qual_to_prob(-10.0 * out.log10_p_error),
+        })
     }
 
     /// `calcGenotypeLikelihoodsOfRefVsAny(ploidy, pileup, refBase, minBaseQual, hqSoftClips,

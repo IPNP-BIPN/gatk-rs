@@ -385,6 +385,7 @@ fn call_variants_with(
             };
             let reads = by_read.then(|| window.reads_as_piled_up(&partition, header));
             let answers = reads.flatten().and_then(|reads| {
+                let reads = reads.concat();
                 let (mut answers, mut callable_sites, mut f1r2) = (Vec::new(), 0, collector());
                 for interval in window.loci() {
                     let loci = activities(

@@ -584,8 +584,7 @@ fn call_variants_into<T: Send>(
             (state.prob, state.result_value.filter(|_| soft_clips))
         };
         // Only the activity looks at the pileups, and by one evaluator: no pileup is made.
-        let by_read = samples.len() == 1
-            && arguments.ploidy_regions.is_empty()
+        let by_read = arguments.ploidy_regions.is_empty()
             && without_reads.is_empty()
             && !detection.use_pileup_detection;
         let look = |window: Window| {
@@ -610,7 +609,7 @@ fn call_variants_into<T: Send>(
             let answers = reads.flatten().and_then(|reads| {
                 let mut answers = Vec::new();
                 for interval in window.loci() {
-                    // The walk below stops where a read is malformed.
+                    // The walk below stops where a read is malformed, or tells what else fails.
                     let states = evaluator.are_active(&reads, interval, bases).ok()?;
                     answers.extend((interval.start..).zip(states).map(|(position, state)| {
                         let answer = if forced(&interval.contig, position) {

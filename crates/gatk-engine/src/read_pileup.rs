@@ -164,23 +164,28 @@ impl<'a> ReadPileup<'a> {
         header: &SamHeader,
         unknown_sample_name: Option<&str>,
     ) -> Result<Vec<(String, ReadPileup<'a>)>, String> {
-        let mut split = Vec::new();
-        for sample in self.samples(header) {
-            let pileup = self.pileup_for_sample(sample.as_deref(), header);
-            match (&sample, unknown_sample_name) {
-                (Some(name), _) => split.push((name.clone(), pileup)),
-                (None, Some(unknown)) => split.push((unknown.to_string(), pileup)),
-                (None, None) => {
-                    let name = pileup
-                        .elements
-                        .first()
-                        .map(|e| e.read.read_name.clone())
-                        .unwrap_or_default();
-                    return Err(format!("Read {name} is missing a read group"));
-                }
+        // A read's sample is looked up once.
+        let mut split: Vec<(Option<&str>, Vec<PileupElement<'a>>)> = Vec::new();
+        for element in &self.elements {
+            let sample = read_group::attribute(element.read, header, "SM");
+            match split.iter_mut().find(|(other, _)| *other == sample) {
+                Some((_, elements)) => elements.push(element.clone()),
+                None => split.push((sample, vec![element.clone()])),
             }
         }
-        Ok(split)
+        let named = split.into_iter().map(|(sample, elements)| {
+            let name = sample.or(unknown_sample_name).ok_or_else(|| {
+                let name = &elements[0].read.read_name;
+                format!("Read {name} is missing a read group")
+            })?;
+            let pileup = ReadPileup {
+                contig: self.contig.clone(),
+                start: self.start,
+                elements,
+            };
+            Ok((name.to_string(), pileup))
+        });
+        named.collect()
     }
 
     /// `getPileupString`: the samtools-like line a tool prints.

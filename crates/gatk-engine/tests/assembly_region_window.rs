@@ -100,7 +100,7 @@ fn names_over(window: &Window, samples: &[Option<String>], header: &SamHeader) -
     for interval in window.loci() {
         let first = names.len();
         names.resize_with(first + interval.size() as usize, Vec::new);
-        for read in &reads {
+        for read in reads.iter().flatten() {
             elements_of(read, (interval.start, interval.end), |position, _| {
                 names[first + (position - interval.start) as usize].push(read.read_name.clone());
             })

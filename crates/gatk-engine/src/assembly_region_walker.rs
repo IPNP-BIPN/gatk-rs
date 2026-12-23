@@ -374,8 +374,8 @@ impl Window {
         &self.loci
     }
 
-    /// The reads in the order a pileup holds them, one of the samples after the other: at each
-    /// locus it has what [`locus_iterator::elements_of`] gives of each.
+    /// The reads of each of the samples. A pileup holds them in this order, one of the samples after
+    /// the other: at each locus it has what [`locus_iterator::elements_of`] gives of each.
     ///
     /// `None` if they are not in the order of their starts, or one is of none of the samples or lacks
     /// its bases or qualities: only [`Self::walk`] tells what becomes of these.
@@ -383,7 +383,7 @@ impl Window {
         &self,
         samples: &[Option<String>],
         header: &SamHeader,
-    ) -> Option<Vec<&BamRecord>> {
+    ) -> Option<Vec<Vec<&BamRecord>>> {
         let start = |read: &BamRecord| (read.reference_index, read.alignment_start);
         if !self.reads.is_sorted_by_key(start) {
             return None;
@@ -397,7 +397,7 @@ impl Window {
             let index = samples.iter().position(|s| s.as_deref() == sample)?;
             by_sample[index].push(read);
         }
-        Some(by_sample.concat())
+        Some(by_sample)
     }
 
     /// The window as [`Self::walk`] leaves it, for a tool that worked out itself, of each locus in
