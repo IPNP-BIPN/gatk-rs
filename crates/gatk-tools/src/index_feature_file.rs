@@ -127,14 +127,11 @@ impl Refusal {
 
     /// Whether `handleUserException` is the handler this reaches, which decides the status.
     ///
-    /// All but two are a `UserException`. `SAMFormatException` is not, so a stream that promised
-    /// to be block compressed and was not exits three rather than two, and neither is a malformed
-    /// number.
+    /// `SAMFormatException` is no `UserException`, so a stream that promised to be block compressed
+    /// and was not exits three rather than two, and neither is a malformed number.
     pub fn is_user(&self) -> bool {
-        !matches!(
-            self,
-            Refusal::NotBlockCompressed { .. } | Refusal::Thrown { .. }
-        )
+        self.java_class()
+            .starts_with(crate::main_entry::USER_EXCEPTION)
     }
 
     pub fn message(&self) -> String {
@@ -190,10 +187,7 @@ impl Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndexCodec {
     Walker(Codec),
-    /// `GencodeGtfCodec` and `EnsemblGtfCodec`, which takes any `.gtf` the first does not: one
-    /// feature a gene, whose transcripts, exons and the rest are read into it.
-    // shortcut: the lines under a gene are not checked, so a malformed one is indexed over where
-    // GATK refuses the file, upgrade when a replay meets one.
+    /// [`crate::gtf_codec`]: one feature a gene, with the lines under it.
     Gtf,
     /// `SAMPileupCodec`: one feature a line, of one base. Its `decodeLoc` reads the locus alone, so
     /// bases and qualities that disagree are indexed, and refused by whoever reads the line.
@@ -226,19 +220,6 @@ impl IndexCodec {
             IndexCodec::Gtf | IndexCodec::Pileup => TabixFormat::new(0, 1, 2, 0, b'#', 0),
         }
     }
-}
-
-/// The feature of a [`IndexCodec::Gtf`] line.
-fn gene(line: &str) -> Option<Feature> {
-    let columns: Vec<&str> = line.split('\t').take(5).collect();
-    if line.starts_with('#') || columns.get(2) != Some(&"gene") {
-        return None;
-    }
-    Some(Feature {
-        contig: columns[0].to_string(),
-        start: columns.get(3)?.parse().ok()?,
-        end: columns.get(4)?.parse().ok()?,
-    })
 }
 
 /// The feature of a [`IndexCodec::Pileup`] line.
@@ -312,7 +293,7 @@ impl<'a> LineFeatures<'a> {
                         end: feature.end,
                     })
             }
-            IndexCodec::Gtf => return Ok(gene(line).map(|feature| (feature, offset))),
+            IndexCodec::Gtf => unreachable!("[`genes`] reads a `.gtf`, which is never compressed"),
             IndexCodec::Pileup => return Ok(locus(line).map(|feature| (feature, offset))),
         };
         let position = *self.position.get_or_insert(offset);
@@ -320,6 +301,15 @@ impl<'a> LineFeatures<'a> {
             self.position = None;
             (feature, position)
         }))
+    }
+
+    fn read(mut self, text: &str, found: &mut Vec<(Feature, i64)>) -> Result<(), Refusal> {
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            found.extend(self.feature(line, offset)?);
+            offset += line.len() as i64;
+        }
+        self.finish()
     }
 
     /// After the last line: a VCF may have ended in its header.
@@ -349,6 +339,36 @@ impl<'a> LineFeatures<'a> {
     }
 }
 
+/// [`read_features`] of a `.gtf`: each gene at the line after the gene before it, which is the first
+/// one of a gene that a comment lost.
+fn genes(
+    text: &str,
+    path: &str,
+    found: &mut Vec<(Feature, i64)>,
+) -> Result<(), crate::main_entry::Thrown> {
+    let mut codec = crate::gtf_codec::GtfCodec::open(path, text)?;
+    let lines = text.split_inclusive('\n');
+    let mut position: usize = lines.clone().take(codec.header).map(str::len).sum();
+    // Where the last line read begins and ends: a gene is read when the next one's line is.
+    let read = std::cell::Cell::new((position, position));
+    let lines = lines.skip(codec.header).map(|line| {
+        let (_, end) = read.get();
+        read.set((end, end + line.len()));
+        line.trim_end_matches(['\n', '\r'])
+    });
+    for gene in codec.genes(lines) {
+        let line = gene?.line;
+        let feature = Feature {
+            contig: line.contig.to_string(),
+            start: line.start,
+            end: line.end,
+        };
+        found.push((feature, position as i64));
+        position = read.get().0;
+    }
+    Ok(())
+}
+
 /// The features of the whole text and the positions they are indexed at. Where the codec refuses a
 /// line, `check` is first asked for what the indexer refused before it.
 fn read_features(
@@ -357,20 +377,15 @@ fn read_features(
     path: &str,
     check: impl FnOnce(&[(Feature, i64)]) -> Result<(), Refusal>,
 ) -> Result<Vec<(Feature, i64)>, Refusal> {
-    let mut lines = LineFeatures::new(codec, path);
     let mut found = Vec::new();
-    let (mut offset, mut refused) = (0, None);
-    for line in text.split_inclusive('\n') {
-        match lines.feature(line, offset) {
-            Ok(feature) => found.extend(feature),
-            Err(refusal) => {
-                refused = Some(refusal);
-                break;
-            }
-        }
-        offset += line.len() as i64;
-    }
-    if let Some(refusal) = refused.or_else(|| lines.finish().err()) {
+    let read = match codec {
+        IndexCodec::Gtf => genes(text, path, &mut found).map_err(|refused| Refusal::Thrown {
+            class: refused.exception,
+            message: refused.message.unwrap_or_default(),
+        }),
+        _ => LineFeatures::new(codec, path).read(text, &mut found),
+    };
+    if let Err(refusal) = read {
         // The iterator reads a feature ahead: the last one was not checked yet.
         found.pop();
         check(&found)?;

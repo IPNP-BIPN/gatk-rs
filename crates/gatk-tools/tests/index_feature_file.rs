@@ -248,19 +248,27 @@ fn an_unsorted_file_is_refused_by_the_ordering_check() {
 }
 
 /// GATK's replayed tests index an Ensembl GTF, a Gencode one and a SAM pileup: a gene is one
-/// feature with everything under it, and a pileup line is one base.
+/// feature with everything under it, a comment loses the one it is in, and a pileup line is one base.
 #[test]
 fn a_gtf_is_indexed_by_gene_and_a_pileup_by_line() {
-    let gtf = "#!genome-build ASM584v2\n\
-        chr1\tena\tgene\t190\t255\t.\t+\t.\tgene_id \"b0001\";\n\
-        chr1\tena\texon\t190\t200\t.\t+\t.\tgene_id \"b0001\";\n\
-        chr1\tena\tgene\t337\t2799\t.\t+\t.\tgene_id \"b0002\";\n";
+    let gene = |span: &str| {
+        let line = |kind: &str| {
+            format!("chr1\tena\t{kind}\t{span}\t.\t+\t.\tgene_id b; gene_biotype c; gene_name d;\n")
+        };
+        ["gene", "transcript", "exon"].map(line).concat()
+    };
+    let gtf = format!(
+        "#!genome-build ASM584v2\n{}{}#!a comment\n{}",
+        gene("190\t255"),
+        gene("300\t310"),
+        gene("337\t2799")
+    );
     let pileup = "chr1\t10\tA\t1\t.\tI\nchr1 12 C 2 .. II\n";
     for (name, text, features) in [
         (
             "genes.gtf",
-            gtf,
-            [(190, 255, "gene\t190"), (337, 2799, "gene\t337")],
+            &gtf[..],
+            [(190, 255, "gene\t190"), (337, 2799, "gene\t300")],
         ),
         (
             "reads.pileup",

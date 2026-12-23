@@ -7494,6 +7494,24 @@ pub(crate) fn unread_vcf(
     )
 }
 
+/// The text of the feature file at `path`, for a tool that iterates over the whole of it.
+fn feature_text(path: &str) -> Result<String, Thrown> {
+    feature_file_refusal(path)?;
+    if feature_queries::other_features(path).is_none() {
+        feature_input_codec(path)?;
+    }
+    let absolute = java_absolute_path(path);
+    let unread = |_| unread_feature_header(&absolute);
+    let mut lines = feature_queries::lines_of(path).map_err(unread)?;
+    let (mut text, mut line) = (String::new(), String::new());
+    while lines.next_line(&mut line).map_err(unread)? {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    feature_index_refusal(&absolute, path)?;
+    Ok(text)
+}
+
 /// Every feature of the BED `text` read from `path`, for a tool that iterates over the whole file.
 fn bed_features(path: &str, text: &str) -> Result<Vec<htsjdk_tribble::bed::BedFeature>, Thrown> {
     let mut features: Vec<htsjdk_tribble::bed::BedFeature> = Vec::new();
@@ -10221,16 +10239,9 @@ fn sv_sites(vcf: &str) -> Result<Vec<gatk_tools::collect_sv_evidence::Site>, Thr
 ///
 /// Both codecs give one-based and closed features, and GATK writes and counts their starts as BED's
 /// (measured on chr20 bins: an `.interval_list`'s `60001` is written `60000`).
-// shortcut: BED and Picard interval lists only; a `.list`/`.intervals` file is read as BED.
+// shortcut: BED and Picard interval lists only; another codec's file is read as BED.
 fn sv_depth_intervals(list: &str) -> Result<Vec<(String, i32, i32)>, Thrown> {
-    let text = std::fs::read_to_string(list).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: list.to_string(),
-            }
-            .message(),
-        )
-    })?;
+    let text = feature_text(list)?;
     let mut parsed: Vec<(String, i32, i32)> = Vec::new();
     if htsjdk_tribble::interval_list::can_decode(list) {
         let dictionary = htsjdk_bam::reader::parse_header_text(&text);
@@ -17457,8 +17468,12 @@ pub fn gtf_to_bed(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let text = std::fs::read_to_string(&input)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
+    driving_features(&input, &["GencodeGtfFeature"])?;
+    let unread = || unread_feature_header(&input);
+    let text = std::fs::read(&input).map_err(|_| unread())?;
+    let text = String::from_utf8_lossy(&text);
+    let mut codec = gatk_tools::gtf_codec::GtfCodec::open(&input, &text).map_err(|_| unread())?;
+    let index = feature_queries::Index::beside(&input)?;
     // `validateSequenceDictionaries` runs at STARTUP, before a line of the annotation is read: a
     // master dictionary and a `--reference` that disagree are refused there, and the two messages
     // are the dictionary comparison's own -- "No overlapping contigs found" for two that share
@@ -17477,34 +17492,50 @@ pub fn gtf_to_bed(parser: &Parser) -> Outcome {
         ),
         None => None,
     };
-    let mut features = gatk_tools::gtf_to_bed::parse_features(&text);
-    // The codec's feature is the whole GENE, so a gene line the traversal reaches keeps its
-    // transcripts, however far they reach past it.
-    let reached: std::collections::HashSet<String> = features
-        .iter()
-        .filter(|feature| feature.kind == gatk_tools::gtf_to_bed::EntryType::Gene)
-        .filter(|gene| in_traversal(intervals.as_deref(), &gene.contig, gene.start, gene.end))
-        .map(|gene| gene.gene_id.clone())
-        .collect();
-    features.retain(|feature| reached.contains(&feature.gene_id));
-    let bed = gatk_tools::gtf_to_bed::run(
-        &features,
-        dictionary.as_deref(),
-        flag(parser, "sort-by-transcript"),
-        // `--use-basic-transcript`, singular. The plural spelling is not an argument at all, so a
-        // runner that asked for it read false on every row and answered with the transcripts the
-        // reference had dropped.
-        flag(parser, "use-basic-transcript"),
-    )
-    .map_err(|error| match error {
-        // The comparator's refusal is an `IllegalArgumentException` and not the tool's own: it
-        // reaches the handler as a bug rather than a user error, so the class is printed and the
-        // run ends at three.
-        gatk_tools::gtf_to_bed::GtfError::UnknownContig { .. } => {
-            Thrown::non_user("java.lang.IllegalArgumentException", error.message())
+    let dictionary = dictionary.ok_or_else(gatk_tools::gtf_to_bed::no_dictionary)?;
+    // `--use-basic-transcript`, singular. The plural spelling is not an argument at all, so a
+    // runner that asked for it read false on every row and answered with the transcripts the
+    // reference had dropped.
+    let basic = flag(parser, "use-basic-transcript");
+    let mut rows = gatk_tools::gtf_to_bed::Rows::default();
+    let intervals = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
+    match (intervals, index) {
+        (Some(intervals), Some(mut index)) => {
+            let mut before = None;
+            for interval in intervals {
+                let asked = (&interval.contig[..], interval.start, interval.end);
+                let mut blocks: Vec<String> = Vec::new();
+                index.read(&input, asked, &mut |number, line| {
+                    blocks.resize(blocks.len().max(number + 1), String::new());
+                    blocks[number].push_str(line);
+                    blocks[number].push('\n');
+                    Ok(true)
+                })?;
+                // The codec's feature is the whole GENE, so a gene line the traversal reaches keeps
+                // its transcripts, however far they reach past it.
+                let reaches = |gene: &gatk_tools::gtf_codec::GtfLine| {
+                    let overlaps = |interval: &gatk_engine::interval::SimpleInterval| {
+                        interval.overlaps(gene.contig, gene.start, gene.end)
+                    };
+                    overlaps(interval) && !before.is_some_and(overlaps)
+                };
+                for block in &blocks {
+                    let genes = codec.genes(block.lines()).take_while(|gene| {
+                        gene.as_ref().map_or(true, |gene| {
+                            gene.line.contig == interval.contig && gene.line.start <= interval.end
+                        })
+                    });
+                    let reached = |gene: &Result<gatk_tools::gtf_codec::Gene, Thrown>| {
+                        gene.as_ref().map_or(true, |gene| reaches(&gene.line))
+                    };
+                    rows.walk(genes.filter(reached), basic)?;
+                }
+                before = Some(interval);
+            }
         }
-        other => Thrown::user(other.message()),
-    })?;
+        _ => rows.walk(codec.genes(text.lines()), basic)?,
+    }
+    let bed = rows.bed(&dictionary, flag(parser, "sort-by-transcript"))?;
     std::fs::write(&output, bed).map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
@@ -30680,19 +30711,14 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         .collect();
 
     // `onTraversalStart`: the GTF, then the BED, then the writer.
-    let read = |path: &str| {
-        std::fs::read_to_string(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: java_absolute_path(path),
-                }
-                .message(),
-            )
-        })
-    };
     let gtf = argument(parser, "protein-coding-gtf");
     let transcripts = match &gtf {
-        Some(path) => annotate::transcripts_from_gtf(&read(path)?, &contigs),
+        Some(path) => {
+            let text = feature_text(path)?;
+            let unread = |_| unread_feature_header(&java_absolute_path(path));
+            let mut codec = gatk_tools::gtf_codec::GtfCodec::open(path, &text).map_err(unread)?;
+            annotate::transcripts_from_gtf(codec.genes(text.lines()), &contigs)?
+        }
         None => Vec::new(),
     };
     for transcript in &transcripts {
@@ -30700,7 +30726,10 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
     }
     let bed = argument(parser, "non-coding-bed");
     let non_coding = match &bed {
-        Some(path) => annotate::non_coding_from_bed(&read(path)?, &contigs).map_err(refused)?,
+        Some(path) => {
+            let features = bed_features(&java_absolute_path(path), &feature_text(path)?)?;
+            annotate::non_coding_from_bed(features, &contigs)
+        }
         None => Vec::new(),
     };
 

@@ -1,5 +1,5 @@
-//! Tables whose numbers, rows or columns their reader refuses, through one tool of each reader. The
-//! messages and the exit codes are GATK 4.7.0.0's by its source.
+//! Tables and annotations whose numbers, rows or columns their reader refuses, through one tool of
+//! each reader. The messages and the exit codes are GATK 4.7.0.0's by its source.
 
 use std::io::Write;
 
@@ -177,5 +177,68 @@ fn a_malformed_table_is_refused_by_its_reader() {
         std::fs::read_to_string(&out).expect("the merged table")
     };
     assert_eq!(read("e.stats.gz"), read("d.stats"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The codec of a GTF is one for the three tools, which refuse what it refuses, and only where they
+/// read it.
+#[test]
+fn a_malformed_gtf_is_refused_where_it_is_read() {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-malformed-gtf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(name).display().to_string();
+    let write = |name: &str, text: &str| std::fs::write(at(name), text).expect("an input");
+    let gene = |contig: &str| {
+        let line = |kind: &str| {
+            format!(
+                "{contig}\tena\t{kind}\t10\t90\t.\t+\t.\tgene_id {contig}; transcript_id t{contig}; \
+                 gene_type c; gene_name {contig};\n"
+            )
+        };
+        ["gene", "transcript", "exon"].map(line).concat()
+    };
+    let good = gene("chr1") + &gene("chr2");
+    write("genes.gtf", &good);
+    let contigs = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:1000\n";
+    write("genes.dict", contigs);
+    write(
+        "sv.vcf",
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+    );
+    let gtf = at("genes.gtf");
+    let index = format!("IndexFeatureFile -I {gtf}");
+    let bed = format!(
+        "GtfToBed --gtf-path {gtf} --sequence-dictionary {} -O {}",
+        at("genes.dict"),
+        at("out.bed")
+    );
+    let annotate = format!(
+        "SVAnnotate -V {} --protein-coding-gtf {gtf} -O {}",
+        at("sv.vcf"),
+        at("out.vcf")
+    );
+    for line in [&index, &bed, &annotate] {
+        let (status, stderr) = run(line);
+        assert_eq!(status, 0, "{line}: {stderr}");
+    }
+
+    // The last line is an exon of chr2.
+    let end = good.rfind("90").expect("the end of the last line");
+    write(
+        "genes.gtf",
+        &(good[..end].to_string() + "9o" + &good[end + 2..]),
+    );
+    for line in [&index, &bed, &annotate, &format!("{bed} -L chr2")] {
+        let (status, stderr) = run(line);
+        assert_eq!(status, 2, "{line}: {stderr}");
+        let refusal =
+            "Unknown file is malformed: Cannot read integer value for start/end position!";
+        assert!(stderr.contains(refusal), "{line}: {stderr}");
+    }
+    let (status, stderr) = run(&format!("{bed} -L chr1"));
+    assert_eq!(status, 0, "{stderr}");
+    let rows = std::fs::read_to_string(at("out.bed")).expect("the rows");
+    assert_eq!(rows, "chr1\t10\t90\tchr1\n");
     std::fs::remove_dir_all(&dir).ok();
 }

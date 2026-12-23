@@ -42,7 +42,7 @@ struct Unread(&'static str, String, String);
 /// Where a feature is, or why its line does not say.
 type Locus = Result<(String, i32, i32), Unread>;
 
-enum Index {
+pub(super) enum Index {
     Text(TribbleIndex, File),
     BlockCompressed(Box<TabixReader<BufReader<File>>>),
     /// A BCF's features are all in [`FeatureQueries::found`].
@@ -51,9 +51,33 @@ enum Index {
 }
 
 impl Index {
+    /// The index of the file at `path`, where there is one.
+    pub(super) fn beside(path: &str) -> Result<Option<Index>, Thrown> {
+        let refused = || unread_feature_header(path);
+        let index_path = index_feature_file::default_output(path);
+        let Ok(bytes) = std::fs::read(&index_path) else {
+            return Ok(None);
+        };
+        let file = File::open(path).map_err(|_| refused())?;
+        if !has_block_compressed_extension(path) {
+            let index = TribbleIndex::read(&bytes).map_err(|_| unread_index(&bytes))?;
+            return Ok(Some(Index::Text(index, file)));
+        }
+        let text = htsjdk_bgzf::read::BgzfReader::new(BufReader::new(file));
+        let reader = TabixReader::new(text, &bytes).map_err(|error| match error {
+            // The one refusal GATK does not wrap: no `TribbleException`.
+            TabixReadError::Io(error) if breaks_off(&error) => Thrown::non_user(
+                "htsjdk.samtools.FileTruncatedException",
+                format!("Premature end of file: {}", java_absolute_path(&index_path)),
+            ),
+            _ => refused(),
+        })?;
+        Ok(Some(Index::BlockCompressed(Box::new(reader))))
+    }
+
     /// The lines a query of `contig:start-end` decodes, each with its block's number, until `take`
     /// answers `false`, which ends that block.
-    fn read(
+    pub(super) fn read(
         &mut self,
         path: &str,
         (contig, start, end): (&str, i32, i32),
@@ -172,12 +196,7 @@ impl FeatureQueries {
     /// The file opened, its header read, as `FeatureManager` opens each feature input of a variant
     /// walker at startup.
     pub(super) fn open(path: &str) -> Result<Self, Thrown> {
-        let refused = || {
-            Thrown::non_user(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                format!("Error initializing feature reader for path {path}"),
-            )
-        };
+        let refused = || unread_feature_header(path);
         feature_file_refusal(path)?;
         let open = || File::open(path).map_err(|_| refused());
         let compressed = has_block_compressed_extension(path);
@@ -232,29 +251,9 @@ impl FeatureQueries {
                 index_feature_file::Refusal::NoSuitableCodecs { path }.message(),
             ));
         };
-        let index_path = index_feature_file::default_output(path);
-        let index = match std::fs::read(&index_path) {
-            Err(_) => None,
-            Ok(bytes) if compressed => {
-                let text = htsjdk_bgzf::read::BgzfReader::new(BufReader::new(open()?));
-                let reader = TabixReader::new(text, &bytes).map_err(|error| match error {
-                    // The one refusal GATK does not wrap: no `TribbleException`.
-                    TabixReadError::Io(error) if breaks_off(&error) => Thrown::non_user(
-                        "htsjdk.samtools.FileTruncatedException",
-                        format!("Premature end of file: {}", java_absolute_path(&index_path)),
-                    ),
-                    _ => refused(),
-                })?;
-                Some(Index::BlockCompressed(Box::new(reader)))
-            }
-            Ok(bytes) => {
-                let index = TribbleIndex::read(&bytes).map_err(|_| unread_index(&bytes))?;
-                Some(Index::Text(index, open()?))
-            }
-        };
         Ok(FeatureQueries {
             lines: read,
-            ..Self::new(path, codec, index, Vec::new())
+            ..Self::new(path, codec, Index::beside(path)?, Vec::new())
         })
     }
 
@@ -805,7 +804,7 @@ fn table_locus(line: &str) -> Result<Option<(String, i32, i32)>, Unread> {
 }
 
 /// The lines of a feature file, inflated when its name says that it is block compressed.
-fn lines_of(path: &str) -> std::io::Result<LineReader> {
+pub(super) fn lines_of(path: &str) -> std::io::Result<LineReader> {
     let file = BufReader::new(File::open(path)?);
     if !has_block_compressed_extension(path) {
         return Ok(LineReader::new(Box::new(file), false));
