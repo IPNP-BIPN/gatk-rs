@@ -111,16 +111,15 @@ pub type Fractions = Result<Option<Vec<f64>>, NonNumericValue>;
 
 /// `isSiteLowHeteroplasmy`, which reads EVERY genotype and therefore throws on one without `AF`.
 pub fn is_site_low_heteroplasmy(record: &Record) -> Result<bool, LowHetError> {
+    let mut low = false;
     for genotype in &record.allele_fractions {
         let fractions = (genotype.as_ref())
             .map_err(|error| LowHetError::Value(error.clone()))?
             .as_ref()
             .ok_or(LowHetError::NoAlleleFraction)?;
-        if fractions.iter().any(|one| *one < LOW_HET_THRESHOLD) {
-            return Ok(true);
-        }
+        low |= fractions.iter().any(|one| *one < LOW_HET_THRESHOLD);
     }
-    Ok(false)
+    Ok(low)
 }
 
 /// `variant.isNotFiltered()`: the filter SET being empty, which `PASS` also is.
@@ -149,43 +148,46 @@ pub fn alleles_are_artifacts(record: &Record) -> Result<Vec<bool>, LowHetError> 
         .collect())
 }
 
+/// Whether the first pass counts the record.
+pub fn is_counted(record: &Record) -> Result<bool, LowHetError> {
+    Ok(is_not_filtered(record) && is_site_low_heteroplasmy(record)?)
+}
+
+/// The second pass over a record of a file that has more of those than the allowance.
+pub fn filtered(record: &Record) -> Result<Record, LowHetError> {
+    let mut out = record.clone();
+    let applied = alleles_are_artifacts(record)?;
+    if !applied.contains(&false) {
+        // A record whose filter column was PASS loses it, since the filter set gains a member and
+        // PASS is only ever the empty set.
+        out.filters.retain(|filter| filter != "PASS");
+        out.filters.push(FILTER_NAME.to_string());
+    }
+    if applied.contains(&true) {
+        let filter_record = FilterRecord {
+            alleles: std::iter::once(String::new())
+                .chain(record.alternates.iter().cloned())
+                .collect(),
+            allele_depths: Vec::new(),
+            filters: record.filters.clone(),
+            as_filter_status: record.as_filter_status.clone(),
+        };
+        out.as_filter_status = Some(
+            merged_as_filter_string(&filter_record, &applied, FILTER_NAME)
+                .map_err(LowHetError::Filter)?,
+        );
+    }
+    Ok(out)
+}
+
 /// Both passes over a whole file: count, decide, then filter.
 pub fn run(records: &[Record], arguments: &Arguments) -> Result<Vec<Record>, LowHetError> {
-    let mut unfiltered_low_hets = 0;
+    let mut counted = 0;
     for record in records {
-        if is_not_filtered(record) && is_site_low_heteroplasmy(record)? {
-            unfiltered_low_hets += 1;
-        }
+        counted += i32::from(is_counted(record)?);
     }
-    let failed_low_het = unfiltered_low_hets > arguments.max_allowed_low_hets;
-
-    let mut written = Vec::with_capacity(records.len());
-    for record in records {
-        let mut out = record.clone();
-        if failed_low_het {
-            let applied = alleles_are_artifacts(record)?;
-            if !applied.contains(&false) {
-                // A record whose filter column was PASS loses it, since the filter set gains a
-                // member and PASS is only ever the empty set.
-                out.filters.retain(|filter| filter != "PASS");
-                out.filters.push(FILTER_NAME.to_string());
-            }
-            if applied.contains(&true) {
-                let filter_record = FilterRecord {
-                    alleles: std::iter::once(String::new())
-                        .chain(record.alternates.iter().cloned())
-                        .collect(),
-                    allele_depths: Vec::new(),
-                    filters: record.filters.clone(),
-                    as_filter_status: record.as_filter_status.clone(),
-                };
-                out.as_filter_status = Some(
-                    merged_as_filter_string(&filter_record, &applied, FILTER_NAME)
-                        .map_err(LowHetError::Filter)?,
-                );
-            }
-        }
-        written.push(out);
+    if counted > arguments.max_allowed_low_hets {
+        return records.iter().map(filtered).collect();
     }
-    Ok(written)
+    Ok(records.to_vec())
 }

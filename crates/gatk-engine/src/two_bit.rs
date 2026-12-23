@@ -23,11 +23,30 @@ pub struct TwoBitReference {
     sequences: Vec<Sequence>,
 }
 
+/// Why GATK refuses a `.2bit`.
+#[derive(Debug)]
+pub enum TwoBitError {
+    /// A `UserException`, with its message.
+    User(String),
+    /// `java.nio.BufferUnderflowException`: the file ends before its own fields do.
+    Short,
+}
+
 impl TwoBitReference {
-    pub fn open(path: &Path) -> Result<TwoBitReference, String> {
-        let io = |error: std::io::Error| format!("{}: {error}", path.display());
-        let malformed = |reason: String| format!("File {} is malformed: {reason}", path.display());
-        let mut input = BufReader::new(File::open(path).map_err(io)?);
+    pub fn open(path: &Path) -> Result<TwoBitReference, TwoBitError> {
+        let name = path.display();
+        let unread = |reason: &str| {
+            TwoBitError::User(format!("Couldn't read file {name}. Error was: {reason}"))
+        };
+        let malformed =
+            |reason: String| TwoBitError::User(format!("File {name} is malformed: {reason}"));
+        let io = |error: std::io::Error| match error.kind() {
+            std::io::ErrorKind::UnexpectedEof => TwoBitError::Short,
+            _ => unread("Unable to load bytes from 2bit input file"),
+        };
+        let file = File::open(path)
+            .map_err(|_| unread("Error while checking the size of the 2bit reference file"))?;
+        let mut input = BufReader::new(file);
         let mut word = [0u8; 4];
         input.read_exact(&mut word).map_err(io)?;
         let big_endian = match (u32::from_le_bytes(word), u32::from_be_bytes(word)) {
@@ -42,7 +61,7 @@ impl TwoBitReference {
         let number = |input: &mut BufReader<File>| {
             let mut word = [0u8; 4];
             input.read_exact(&mut word).map_err(io)?;
-            Ok::<u32, String>(if big_endian {
+            Ok::<u32, TwoBitError>(if big_endian {
                 u32::from_be_bytes(word)
             } else {
                 u32::from_le_bytes(word)
@@ -50,13 +69,19 @@ impl TwoBitReference {
         };
         let version = number(&mut input)?;
         if version != 0 {
-            return Err(format!(
-                "{}: File is version {version}, but we only support version 0",
-                path.display()
-            ));
+            return Err(unread(&format!(
+                "File is version {}, but we only support version 0",
+                version as i32
+            )));
         }
         let count = number(&mut input)?;
-        number(&mut input)?; // reserved
+        let reserved = number(&mut input)?;
+        if reserved != 0 {
+            return Err(malformed(format!(
+                "Reserved header value must be 0 according to the 2bit spec, but found {}",
+                reserved as i32
+            )));
+        }
         let mut index = Vec::new();
         for _ in 0..count {
             let mut length = [0u8; 1];
@@ -77,10 +102,10 @@ impl TwoBitReference {
                 let mut column = || {
                     (0..count)
                         .map(|_| number(&mut input))
-                        .collect::<Result<Vec<u32>, String>>()
+                        .collect::<Result<Vec<u32>, TwoBitError>>()
                 };
                 let (starts, sizes) = (column()?, column()?);
-                Ok::<Vec<(u32, u32)>, String>(
+                Ok::<Vec<(u32, u32)>, TwoBitError>(
                     starts
                         .into_iter()
                         .zip(sizes)
@@ -90,7 +115,11 @@ impl TwoBitReference {
             };
             let n_blocks = blocks()?;
             blocks()?; // the soft-masked runs, which come back upper-cased
-            number(&mut input)?; // reserved
+            if number(&mut input)? != 0 {
+                return Err(malformed(format!(
+                    "Reserved value for sequence {name} must be zero, but is non-zero"
+                )));
+            }
             let bases = input.stream_position().map_err(io)?;
             sequences.push(Sequence {
                 name,
@@ -103,6 +132,11 @@ impl TwoBitReference {
             file: input.into_inner(),
             sequences,
         })
+    }
+
+    /// `getSequenceDictionary`: each sequence's name and length, in the file's order.
+    pub fn sequences(&self) -> impl Iterator<Item = (&str, u32)> {
+        (self.sequences.iter()).map(|sequence| (&sequence.name[..], sequence.size))
     }
 
     /// `ReferenceTwoBitSparkSource.getReferenceBases`: the bases of `[start, end]`, 1-based and

@@ -40,8 +40,12 @@
 //! mapped, and alignment agrees with the header. Six of the seven are what `WellformedReadFilter`
 //! itself is made of, listed separately.
 
+use gatk_engine::interval::SimpleInterval;
+use gatk_engine::java_exception::{at, throw};
+use gatk_engine::read::set_base_qualities;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 use crate::sam_output::{header_for_sam_writer, write_records, Options};
@@ -71,6 +75,23 @@ impl Default for AnonymizerArguments {
     }
 }
 
+/// `new SimpleInterval(read.getContig(), read.getStart(), read.getEnd())`.
+fn interval_of(read: &BamRecord, header: &SamHeader) -> SimpleInterval {
+    crate::read_walker::read_interval(read, header).unwrap_or_else(|| {
+        let contig = header.sequences.get(read.reference_index as usize);
+        let (contig, start, end) = match contig {
+            Some(contig) if !gatk_engine::read::is_unmapped(read) => {
+                (&contig.name[..], read.alignment_start, read.alignment_end())
+            }
+            _ => ("null", 0, 0),
+        };
+        throw(
+            "java.lang.IllegalArgumentException",
+            format!("Invalid interval. Contig:{contig} start:{start} end:{end}"),
+        )
+    })
+}
+
 /// `anonymizeRead(read, referenceContext)`.
 ///
 /// `reference_bases` is the read's own span, which is what `referenceContext.getBases(readInterval)`
@@ -96,6 +117,10 @@ pub fn anonymize_read(
     // nothing at all.
     let mut current_op: Option<Op> = None;
     let mut current_count: u32 = 0;
+    // Each asked for where the reference's loops ask, so that the first one missing is theirs.
+    let base = |i: usize| at(&record.read_bases, i as i32);
+    let quality = |i: usize| at(&record.base_qualities, i as i32);
+    let reference = |i: usize| at(reference_bases, i as i32);
 
     for element in &record.cigar.elements {
         let length = element.length as usize;
@@ -104,31 +129,29 @@ pub fn anonymize_read(
             Op::H | Op::N | Op::P => (Some(element.op), element.length),
             // Kept as they are, bases and qualities both.
             Op::S | Op::Eq => {
+                new_quals.extend((read_index..read_index + length).map(|i| {
+                    base(i);
+                    quality(i)
+                }));
                 new_bases.extend_from_slice(&record.read_bases[read_index..][..length]);
-                new_quals.extend_from_slice(&record.base_qualities[read_index..][..length]);
                 (Some(element.op), element.length)
             }
             Op::M => {
-                let theirs = &reference_bases[ref_index..][..length];
-                let bases = &record.read_bases[read_index..][..length];
-                let quals = &record.base_qualities[read_index..][..length];
-                new_bases.extend_from_slice(theirs);
                 // A base that already agreed keeps its own quality; one that was replaced takes
                 // the reference quality.
-                new_quals.extend(theirs.iter().zip(bases).zip(quals).map(
-                    |((theirs, base), qual)| {
-                        if theirs == base {
-                            *qual
-                        } else {
-                            arguments.ref_base_quality
-                        }
-                    },
-                ));
+                new_quals.extend((0..length).map(|i| {
+                    if reference(ref_index + i) == base(read_index + i) {
+                        quality(read_index + i)
+                    } else {
+                        arguments.ref_base_quality
+                    }
+                }));
+                new_bases.extend_from_slice(&reference_bases[ref_index..][..length]);
                 (Some(replacement), element.length)
             }
             // A deletion's reference bases are put INTO the read, so it grows.
             Op::X | Op::D => {
-                new_bases.extend_from_slice(&reference_bases[ref_index..][..length]);
+                new_bases.extend((ref_index..ref_index + length).map(reference));
                 new_quals.resize(new_quals.len() + length, arguments.ref_base_quality);
                 (Some(replacement), element.length)
             }
@@ -167,7 +190,7 @@ pub fn anonymize_read(
 
     record.cigar = Cigar::new(new_cigar);
     record.read_bases = new_bases;
-    record.base_qualities = new_quals;
+    set_base_qualities(&mut record, new_quals);
 
     // `clearAttributes()` then `setReadGroup(readGroup)`: everything else goes.
     let read_group = htsjdk_bam::tag::Tag::new(b"RG");
@@ -191,7 +214,7 @@ pub fn read_anonymizer(
     filter: &dyn Fn(&BamRecord) -> bool,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), ReadsError> {
     let records = crate::read_walker::traverse(source, &options.intervals, filter)?;
-    let anonymised: Vec<BamRecord> = records
+    let mut anonymised: Vec<BamRecord> = records
         .into_iter()
         .map(|record| {
             let start = gatk_engine::read_utils::start(&record).max(1) as usize - 1;
@@ -200,6 +223,7 @@ pub fn read_anonymizer(
         })
         .collect();
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    crate::sam_output::sort_as_written(&header, &mut anonymised);
     write_records(&header, &anonymised, options.create_output_bam_index)
 }
 
@@ -228,6 +252,7 @@ pub fn read_anonymizer_with(
     )?;
     let mut anonymised = Vec::with_capacity(applied.len());
     for mut entry in applied {
+        interval_of(&entry.read, source.header());
         let bases = entry
             .context
             .bases(reference)
@@ -239,13 +264,8 @@ pub fn read_anonymizer_with(
             })?;
         anonymised.push(anonymize_read(entry.read, &bases, arguments));
     }
-    // `createSAMWriter(output, false)`: htsjdk puts the reads in the header's order.
-    match source.header().attributes.get("SO") {
-        Some("coordinate") => anonymised.sort_by(htsjdk_bam::coordinate::compare),
-        Some("queryname") => anonymised.sort_by(htsjdk_bam::query_name::compare),
-        _ => {}
-    }
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    crate::sam_output::sort_as_written(&header, &mut anonymised);
     crate::sam_output::write_records_with(
         &header,
         &anonymised,
@@ -253,55 +273,6 @@ pub fn read_anonymizer_with(
         level,
         deflater,
     )
-}
-
-/// `createSAMWriter(output, false)`: htsjdk puts the reads in the order the header names, stably.
-/// shortcut: reads that a coordinate header lies about are only ordered among those of one start;
-/// sort them all if such a file ever has to be read.
-fn in_writer_order<'a>(
-    reads: impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a,
-    header: &htsjdk_bam::header::SamHeader,
-    tmp_dir: &std::path::Path,
-) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>, ReadsError> {
-    let unspilled = |error: std::io::Error| ReadsError::Io(error.to_string());
-    match header.attributes.get("SO") {
-        Some("coordinate") => {
-            let place = |read: &BamRecord| (read.reference_index, read.alignment_start);
-            let mut reads = reads.peekable();
-            let mut tied = Vec::new().into_iter();
-            Ok(Box::new(std::iter::from_fn(move || {
-                if let Some(read) = tied.next() {
-                    return Some(Ok(read));
-                }
-                let mut run = match reads.next()? {
-                    Ok(first) => vec![first],
-                    refused => return Some(refused),
-                };
-                let at = place(&run[0]);
-                let beside = |read: &_| matches!(read, Ok(read) if place(read) == at);
-                while let Some(Ok(read)) = reads.next_if(beside) {
-                    run.push(read);
-                }
-                run.sort_by(htsjdk_bam::coordinate::compare);
-                tied = run.into_iter();
-                tied.next().map(Ok)
-            })))
-        }
-        Some("queryname") => {
-            let by_name = htsjdk_bam::query_name::compare;
-            let mut sorter = crate::external_sort::ExternalSorter::new(
-                by_name,
-                crate::print_distant_mates::SORT_BUDGET,
-                tmp_dir,
-            );
-            for read in reads {
-                sorter.push(read?).map_err(unspilled)?;
-            }
-            let sorted = sorter.finish().map_err(unspilled)?;
-            Ok(Box::new(sorted.map(move |read| read.map_err(unspilled))))
-        }
-        _ => Ok(Box::new(reads)),
-    }
 }
 
 /// [`read_anonymizer_with`] written to `path` as the reads come, holding neither the traversal
@@ -314,17 +285,17 @@ pub fn read_anonymizer_to(
     arguments: &AnonymizerArguments,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
-    tmp_dir: &std::path::Path,
 ) -> Result<Result<crate::sam_output::Written, std::io::Error>, ReadsError> {
     let source_header = source.header();
     let traversed = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)?;
     let anonymised = traversed.map(|record| {
         let read = record?;
         // `traverse_with_reference`'s windowless context: the read's own span.
-        let interval = crate::read_walker::read_interval(&read, source_header);
+        let interval = Some(interval_of(&read, source_header));
         let context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
             .unwrap_or_else(|_| gatk_engine::context::ReferenceContext::empty());
         let bases = context
@@ -338,10 +309,12 @@ pub fn read_anonymizer_to(
         Ok(anonymize_read(read, &bases, arguments))
     });
     let header = header_for_sam_writer(source_header, TOOL_NAME, options);
+    // `createSAMWriter(output, false)`: reads at one place change order.
+    let sorted = crate::sam_output::sorted_as_written(&header, anonymised, tmp_dir)?;
     crate::sam_output::write_bam_file(
         path,
         &header,
-        in_writer_order(anonymised, source_header, tmp_dir)?,
+        sorted,
         options.create_output_bam_index,
         level,
         deflater,
@@ -372,30 +345,6 @@ mod tests {
             mapping_quality: 60,
             ..BamRecord::default()
         }
-    }
-
-    #[test]
-    fn the_writer_orders_the_reads_of_one_start() {
-        let names = |order: &str| -> Vec<String> {
-            let mut header = htsjdk_bam::header::SamHeader::default();
-            header.set_sort_order(order);
-            let reads = [("c", 1), ("a", 1), ("d", 2), ("b", 2), ("a", 3)].map(|(name, start)| {
-                Ok(BamRecord {
-                    read_name: name.to_string(),
-                    alignment_start: start,
-                    ..read(&[(4, Op::M)], b"ACGT")
-                })
-            });
-            let ordered = in_writer_order(reads.into_iter(), &header, &std::env::temp_dir());
-            let names = ordered.expect("an order").map(|read| {
-                let read = read.expect("a read");
-                format!("{}{}", read.read_name, read.alignment_start)
-            });
-            names.collect()
-        };
-        assert_eq!(names("coordinate"), ["a1", "c1", "b2", "d2", "a3"]);
-        assert_eq!(names("queryname"), ["a1", "a3", "b2", "c1", "d2"]);
-        assert_eq!(names("unsorted"), ["c1", "a1", "d2", "b2", "a3"]);
     }
 
     #[test]

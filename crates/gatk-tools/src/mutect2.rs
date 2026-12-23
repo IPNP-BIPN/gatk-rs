@@ -30,6 +30,7 @@
 
 use std::collections::HashMap;
 
+use gatk_engine::alignment_state::MalformedRead;
 use gatk_engine::alignment_utils::{normalize_alleles, IndexRange};
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::allele_mapping::{
@@ -39,10 +40,12 @@ use gatk_engine::assembly_based_caller_utils::{
     clean_overlapping_read_pairs_with_indels, finalize_region, FinalizeArguments,
 };
 use gatk_engine::assembly_region::AssemblyRegion;
-use gatk_engine::assembly_region_iterator::{group_intervals_by_contig, AssemblyRegionArgs};
+use gatk_engine::assembly_region_iterator::{
+    group_intervals_by_contig, AssemblyRegionArgs, TraversedRegion,
+};
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArguments};
 use gatk_engine::assembly_region_walker::{
-    make_read_shards, Downsampler, ShardWalk, WalkerError, WalkerReads,
+    make_read_shards, Downsampler, RegionWalk, WalkerError, WalkerReads, Window, WINDOW,
 };
 use gatk_engine::downsampling::mutect_downsample;
 use gatk_engine::event_map::{build_event_maps_for_haplotypes, event_start_positions, Event};
@@ -50,10 +53,11 @@ use gatk_engine::fragment::Fragment;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
-use gatk_engine::locus_iterator::AlignmentContext;
+use gatk_engine::locus_iterator::{elements_of, AlignmentContext};
 use gatk_engine::mutect_engine::log_likelihood_ratio;
 use gatk_engine::natural_log_utils::{log_sum_exp, normalize_from_log_to_linear_space, posteriors};
 use gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineArguments;
+use gatk_engine::pileup::PileupElement;
 use gatk_engine::read_pileup::sample_name;
 use gatk_engine::read_realignment::realign_reads_to_their_best_haplotype;
 use gatk_engine::read_threading_assembler::ReadThreadingAssembler;
@@ -73,7 +77,8 @@ use crate::hc_genotyping::phase_calls;
 use crate::hc_region::{
     assemble_reads, assembler_from, AssemblerArguments, RegionAssemblyArguments,
 };
-use crate::reference_confidence_model::{calculate_ref_confidence, RefConfidenceArguments};
+use crate::in_order::{call_regions, threads, Stages};
+use crate::reference_confidence_model::calculate_somatic_ref_confidence;
 use crate::variant_annotator_engine::{Engine as AnnotatorEngine, Site};
 
 /// `Mutect2Engine.MAX_ALT_FRACTION_IN_NORMAL`.
@@ -169,6 +174,24 @@ pub struct Resources {
     pub panel_of_normals: Resource,
 }
 
+/// The [`Resources`]' records overlapping a region, for its calls.
+struct RegionRecords {
+    germline: Vec<VariantContext>,
+    panel_of_normals: Vec<VariantContext>,
+}
+
+impl Resources {
+    fn of(&self, span: &SimpleInterval) -> Result<RegionRecords, Mutect2Error> {
+        let records = |resource: &Resource| {
+            resource.overlapping(Asker::Genotyping, &span.contig, span.start, span.end)
+        };
+        Ok(RegionRecords {
+            germline: records(&self.germline)?,
+            panel_of_normals: records(&self.panel_of_normals)?,
+        })
+    }
+}
+
 /// The class of the failure that says a resource could not be read near the loci asked about: the
 /// run is to start again with the resource held.
 pub const RESOURCE_UNREAD: &str = "gatk_rs::ResourceUnread";
@@ -202,7 +225,7 @@ fn samples_of(header: &SamHeader) -> Vec<String> {
 }
 
 /// Hands out a contig's bases; shared, so a request does not copy the contig.
-pub type ContigBases<'a> = dyn FnMut(&str) -> Result<std::rc::Rc<Vec<u8>>, String> + 'a;
+pub type ContigBases<'a> = dyn FnMut(&str) -> Result<std::sync::Arc<Vec<u8>>, String> + 'a;
 
 /// The run: `reads` already filtered and in coordinate order.
 #[allow(clippy::too_many_arguments)]
@@ -288,18 +311,17 @@ fn call_variants_with(
         &arguments.flow_hmm,
     )
     .map_err(|(class, message)| failure(&class, message))?;
-    let mut tumor_buffer = PileupQualBuffer::default();
-    let mut normal_buffer = PileupQualBuffer::default();
     let mut callable_sites = 0u64;
     // `new F1R2CountsCollector(f1r2Args, header, f1r2TarGz, tumorSamples)`.
-    let mut f1r2 = arguments.f1r2.map(|args| {
+    let collector = || {
         let tumor: Vec<String> = samples
             .iter()
             .filter(|s| !arguments.normal_samples.contains(s))
             .cloned()
             .collect();
-        crate::collect_f1r2_counts::Collector::new(args, &tumor)
-    });
+        (arguments.f1r2).map(|args| crate::collect_f1r2_counts::Collector::new(args, &tumor))
+    };
+    let mut f1r2 = collector();
     // `MutectDownsampler` starts over at a new contig or a stride past the first read.
     let new_batch = |first: &BamRecord, _: &BamRecord, next: &BamRecord| {
         next.reference_index != first.reference_index
@@ -321,12 +343,93 @@ fn call_variants_with(
     for group in group_intervals_by_contig(intervals) {
         let contig = group[0].contig.clone();
         let bases = contig_bases(&contig).map_err(|message| failure("UserException", message))?;
+        let bases = bases.as_slice();
         // `region.getAlignmentData()`, kept only with pileup detection. Mutect2's `isActive` never
         // sets an original active probability, so every locus scores zero.
         let detection = &arguments.pileup_detection;
-        let mut loci: Vec<crate::pileup_based_alleles::LocusSummary> = Vec::new();
+        let loci: std::cell::RefCell<Vec<crate::pileup_based_alleles::LocusSummary>> =
+            Default::default();
         // The reads `isActive` gives `MZ`: every read of a non-empty pileup it examines.
-        let mut seen = crate::pileup_based_alleles::SeenReads::default();
+        let seen: std::cell::RefCell<crate::pileup_based_alleles::SeenReads> = Default::default();
+        /// What a window's loci leave behind beside their activity.
+        struct Looked {
+            loci: Vec<crate::pileup_based_alleles::LocusSummary>,
+            seen: crate::pileup_based_alleles::SeenReads,
+            callable_sites: u64,
+            f1r2: Option<crate::collect_f1r2_counts::Collector>,
+        }
+        // A locus a usable given record overlaps is active, and nothing else is counted.
+        let forced = |contig: &str, position: i32| {
+            (arguments.given_alleles.as_ref())
+                .is_some_and(|alleles| alleles.forced_at(contig, position))
+        };
+        // Only the activity and the counts of one sample look at the pileups: none is made.
+        let by_read = !detection.use_pileup_detection
+            && f1r2.as_ref().is_none_or(|f1r2| f1r2.samples().len() == 1);
+        let look = |window: Window| {
+            let (mut tumor, mut normal) =
+                (PileupQualBuffer::default(), PileupQualBuffer::default());
+            let mut looked = Looked {
+                loci: Vec::new(),
+                seen: Default::default(),
+                callable_sites: 0,
+                f1r2: collector(),
+            };
+            let reads = by_read.then(|| window.reads_as_piled_up(&partition, header));
+            let answers = reads.flatten().and_then(|reads| {
+                let (mut answers, mut callable_sites, mut f1r2) = (Vec::new(), 0, collector());
+                for interval in window.loci() {
+                    let loci = activities(
+                        &reads,
+                        interval,
+                        bases,
+                        header,
+                        arguments,
+                        forced,
+                        (&mut tumor, &mut normal),
+                        &mut callable_sites,
+                        f1r2.as_mut(),
+                    );
+                    // The walk below stops where a read is malformed.
+                    answers.extend(loci.ok()?);
+                }
+                (looked.callable_sites, looked.f1r2) = (callable_sites, f1r2);
+                Some(answers)
+            });
+            if let Some(answers) = answers {
+                return (window.answered(answers), looked);
+            }
+            let walked = window.walk(&partition, header, &mut |locus, context| {
+                let ref_base = bases[locus.start as usize - 1];
+                if let Some(context) = context.filter(|_| detection.use_pileup_detection) {
+                    (looked.loci).extend(crate::pileup_based_alleles::LocusSummary::new(
+                        context,
+                        0.0,
+                        ref_base,
+                        bases,
+                        i32::from(arguments.assembly.min_base_quality_score),
+                        detection,
+                    ));
+                }
+                if forced(&locus.contig, locus.start) {
+                    return Activity::Known(1.0);
+                }
+                if let Some(context) = context.filter(|_| detection.use_pileup_detection) {
+                    looked.seen.see(context);
+                }
+                activity(
+                    context,
+                    ref_base,
+                    header,
+                    arguments,
+                    &mut tumor,
+                    &mut normal,
+                    &mut looked.callable_sites,
+                    looked.f1r2.as_mut().map(|collector| (collector, bases)),
+                )
+            });
+            (walked, looked)
+        };
         // A windowed walk the clipper's order breaks is undone, `isActive`'s counts with it, and
         // the shard walked whole, as the reference's lazy iterator takes the reads.
         let windowed = WalkerReads {
@@ -341,13 +444,14 @@ fn call_variants_with(
         };
         let before = (
             random.clone(),
-            f1r2.as_mut().map(|f1r2| f1r2.mark()),
+            f1r2.as_ref().map(|f1r2| f1r2.mark()),
             callable_sites,
         );
         let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.len() as i32)
             .map_err(|e| failure("IllegalArgumentException", format!("{e:?}")))?;
         // A region's preparation runs on every core unless it writes to the assembly variants'
-        // queue or a debug stream; its genotyping, which draws from `random`, stays here in order.
+        // queue or a debug stream, and its genotyping with it unless a call hangs on those before
+        // it: by a draw, an annotation's memory, the bamout or the datasets.
         let sequential = assembly_variants.is_some()
             || detection.debug_stdout
             || arguments.assembler.graph_output.is_some()
@@ -358,167 +462,187 @@ fn call_variants_with(
                 .filter_alleles
                 .as_ref()
                 .is_some_and(|filter| filter.write_filtering_graphs);
-        let threads = if sequential {
-            1
-        } else {
-            crate::in_order::threads()
+        let threads = if sequential { 1 } else { threads() };
+        let ahead = threads > 1
+            && bamout.is_none()
+            && arguments.permutect.is_none()
+            && !annotator.remembers()
+            && !annotator.draws();
+        let context = RegionContext {
+            header,
+            samples: &samples,
+            contig_bases: bases,
+            arguments,
+            assembler: &assembler,
+            trimmer: &trimmer,
+            likelihood_engine: &likelihood_engine,
+            annotator,
+            pileup_loci: &[],
+            bamout,
+            assembly_variants,
         };
-        // With pileup detection the walk stops where HaplotypeCaller's does, so that the loci and
-        // the reads behind the regions called can go.
-        // shortcut: not with a sink that regions called twice would write to twice. Those runs hold
-        // the contig's; give the sinks a place to go back to if one is ever too large.
-        let in_parts =
-            detection.use_pileup_detection && bamout.is_none() && assembly_variants.is_none();
-        let shard = make_read_shards(&group, arguments.region.assembly_region_padding, header)
-            .and_then(|mut shards| shards.pop())
-            .expect("one contig, and a padding validate() has already accepted");
+        // A region called before the walk was undone writes nothing the second time.
+        let again = RegionContext {
+            bamout: None,
+            assembly_variants: None,
+            ..context
+        };
+        // An inactive region is read only for its reference model, its rows or its pileups.
+        let needs_reads = |active: bool| {
+            active
+                || arguments.emit_reference_confidence
+                || region_out.is_some()
+                || detection.use_pileup_detection
+        };
+        let padding = arguments.region.assembly_region_padding;
+        let shards = make_read_shards(&group, padding, header)
+            .expect("a padding validate() has already accepted");
         // The regions called before a walk was undone are the first of the one that replaces it.
         let mut called = 0;
-        let mut attempt = &windowed;
-        'attempt: loop {
-            loci.clear();
-            seen.clear();
-            let mut place = 0;
-            let mut walk = ShardWalk::new(
+        // The whole shard is one window, which a draw must not cut: they all come first.
+        for (attempt, stop_at_draws) in [(&windowed, true), (&whole, false)] {
+            let done = called;
+            loci.borrow_mut().clear();
+            seen.borrow_mut().clear();
+            let (mut handed_out, mut place) = (0, 0);
+            let mut walk = RegionWalk::new(
                 attempt,
-                shard.clone(),
-                &partition,
+                shards.clone(),
                 &arguments.region,
                 header,
                 downsampler,
-                in_parts,
-                random,
+                stop_at_draws,
             );
-            loop {
-                let mut active_error = None;
-                let walked = walk.advance(
-                    random,
-                    &mut |locus, context| {
-                        // A locus a usable given record overlaps is active, and nothing else is counted.
-                        let forced = arguments
-                            .given_alleles
-                            .as_ref()
-                            .is_some_and(|alleles| alleles.forced_at(&locus.contig, locus.start));
-                        if detection.use_pileup_detection {
-                            let ref_base = bases[locus.start as usize - 1];
-                            loci.extend(context.and_then(|context| {
-                                crate::pileup_based_alleles::LocusSummary::new(
-                                    context,
-                                    0.0,
-                                    ref_base,
-                                    &bases,
-                                    i32::from(arguments.assembly.min_base_quality_score),
-                                    detection,
-                                )
-                            }));
+            let outcome = call_regions(
+                &mut walk,
+                threads,
+                random,
+                Stages {
+                    look: &look,
+                    take_back: |walk: &mut RegionWalk<'_, '_>, walked, looked: Looked| {
+                        callable_sites += looked.callable_sites;
+                        if let (Some(f1r2), Some(looked)) = (&mut f1r2, looked.f1r2) {
+                            f1r2.append(looked);
                         }
-                        if forced {
-                            return (1.0, None);
-                        }
-                        if let Some(context) = context.filter(|_| detection.use_pileup_detection) {
-                            seen.see(context);
-                        }
-                        if active_error.is_some() {
-                            return (0.0, None);
-                        }
-                        let prob = match is_active(
-                            context,
-                            bases[locus.start as usize - 1],
-                            header,
-                            arguments,
-                            resources,
-                            &mut tumor_buffer,
-                            &mut normal_buffer,
-                            &mut callable_sites,
-                            f1r2.as_mut().map(|collector| (collector, &bases[..])),
-                        ) {
-                            Ok(prob) => prob,
-                            Err(error) => {
-                                active_error = Some(error);
-                                0.0
-                            }
+                        loci.borrow_mut().extend(looked.loci);
+                        seen.borrow_mut().append(looked.seen);
+                        let mut error = None;
+                        walk.take_back(walked, &mut |position, activity| {
+                            let prob = match activity {
+                                Activity::Known(prob) => prob,
+                                // `isActive`'s throw ends the traversal there.
+                                Activity::Unless(_) if error.is_some() => 0.0,
+                                Activity::Unless(found) => found
+                                    .prob(&contig, position, arguments, resources)
+                                    .inspect(|prob| {
+                                        callable_sites += u64::from(*prob > 0.0 && found.shallow);
+                                    })
+                                    .unwrap_or_else(|refusal| {
+                                        error = Some(refusal);
+                                        0.0
+                                    }),
+                            };
+                            (prob, None)
+                        })?;
+                        error.map_or(Ok(()), |error| Err(Stopped::Failed(error)))
+                    },
+                    next: |walk: &mut RegionWalk<'_, '_>| {
+                        let mut traversed = match walk.next_region(&needs_reads)? {
+                            Ok(traversed) => traversed,
+                            Err(error) => return Some(Err(Stopped::from(error))),
                         };
-                        (prob, None)
-                    },
-                    // An inactive region is read only for its reference model, its rows or its pileups.
-                    &|active| {
-                        active
-                            || arguments.emit_reference_confidence
-                            || region_out.is_some()
-                            || detection.use_pileup_detection
-                    },
-                );
-                let more = match walked {
-                    Err(WalkerError::Unsorted) => {
-                        (*random, callable_sites) = (before.0.clone(), before.2);
-                        if let (Some(f1r2), Some(mark)) = (&mut f1r2, &before.1) {
-                            f1r2.undo_to(mark);
+                        // A thread fills it, unless its reads are looked at here.
+                        if detection.use_pileup_detection || region_out.is_some() {
+                            if let Err(error) = traversed.fill(header) {
+                                return Some(Err(WalkerError::from(error).into()));
+                            }
                         }
-                        attempt = &whole;
-                        continue 'attempt;
-                    }
-                    walked => walked.map_err(|error| failure(error.class(), error.message()))?,
-                };
-                // `isActive`'s throw ends the traversal there.
-                if let Some(error) = active_error {
-                    return Err(error);
-                }
-                let context = RegionContext {
-                    header,
-                    samples: &samples,
-                    contig_bases: &bases,
-                    arguments,
-                    assembler: &assembler,
-                    trimmer: &trimmer,
-                    likelihood_engine: &likelihood_engine,
-                    annotator,
-                    pileup_loci: &loci,
-                    bamout,
-                    assembly_variants,
-                };
-                let mut called_to = 0;
-                let items = std::iter::from_fn(|| walk.next_region()).map(|traversed| {
-                    let mut traversed =
-                        traversed.map_err(|error| failure(error.class(), error.message()))?;
-                    called_to = traversed.region.span().end;
-                    if detection.use_pileup_detection {
-                        crate::pileup_based_alleles::tag_mismatch_percentage(
-                            &mut traversed.region,
-                            &seen,
-                            &bases,
-                        );
-                    }
-                    // Written when the region's turn comes.
-                    let rows = region_out
-                        .map(|_| crate::hc_region::assembly_region_rows(&traversed.region));
-                    Ok((traversed.region, rows))
-                });
-                crate::in_order::map_in_order(
-                    items,
-                    threads,
-                    |(region, rows)| (prepare_region(region, &context), rows),
-                    |(prepared, rows)| {
-                        let calls =
-                            |random| genotype_region(prepared?, &context, resources, random);
+                        let region = &mut traversed.region;
+                        let mut region_loci = Vec::new();
+                        if detection.use_pileup_detection {
+                            let (mut loci, mut seen) = (loci.borrow_mut(), seen.borrow_mut());
+                            crate::pileup_based_alleles::tag_mismatch_percentage(
+                                region, &seen, bases,
+                            );
+                            region_loci =
+                                crate::pileup_based_alleles::region_loci(&loci, region).to_vec();
+                            // The next region starts after this one, its reads up to a padding
+                            // before.
+                            let end = region.span().end;
+                            let done = loci.partition_point(|locus| locus.position <= end);
+                            if done >= WINDOW as usize {
+                                loci.drain(..done);
+                                seen.forget_before(end - padding);
+                            }
+                        }
+                        // Written when the region's turn comes.
+                        let rows =
+                            region_out.map(|_| crate::hc_region::assembly_region_rows(region));
+                        handed_out += 1;
+                        let records = match resources.of(region.span()) {
+                            Ok(records) => records,
+                            Err(error) => return Some(Err(Stopped::Failed(error))),
+                        };
+                        Some(Ok((
+                            traversed,
+                            region_loci,
+                            handed_out <= done,
+                            records,
+                            rows,
+                        )))
+                    },
+                    prepare: |(mut traversed, region_loci, replayed, records, rows): (
+                        TraversedRegion,
+                        Vec<_>,
+                        bool,
+                        _,
+                        _,
+                    )| {
+                        let context = RegionContext {
+                            pileup_loci: &region_loci,
+                            ..if replayed { again } else { context }
+                        };
+                        let filled = traversed.fill(header).map_err(WalkerError::from);
+                        let mut prepared = filled
+                            .map_err(|error| failure(error.class(), error.message()))
+                            .and_then(|()| prepare_region(traversed.region, &context));
+                        if ahead {
+                            let mut none = JavaRandom::new(0);
+                            prepared = prepared
+                                .and_then(|g| genotype_region(g, &context, &records, &mut none))
+                                .map(Prepared::Done);
+                            assert_eq!(none, JavaRandom::new(0), "a draw out of its turn");
+                        }
+                        (prepared, records, rows)
+                    },
+                    finish: |(prepared, records, rows): (Result<_, _>, _, Option<String>),
+                             random: &mut JavaRandom| {
                         place += 1;
-                        if place <= called {
-                            return calls(random).map(drop);
+                        let replayed = place <= done;
+                        let context = if replayed { again } else { context };
+                        let calls =
+                            prepared.and_then(|g| genotype_region(g, &context, &records, random));
+                        if replayed {
+                            return calls.map(drop).map_err(Stopped::Failed);
                         }
                         called = place;
                         if let (Some(out), Some(rows)) = (region_out, rows) {
                             out.lock().expect("a sink").push_str(&rows);
                         }
-                        emit(calls(random)?);
+                        emit(calls.map_err(Stopped::Failed)?);
                         Ok(())
                     },
-                )?;
-                if !more {
-                    break 'attempt;
+                },
+            );
+            match outcome {
+                Ok(()) => break,
+                Err(Stopped::Failed(error)) => return Err(error),
+                Err(Stopped::Unsorted) => {
+                    (*random, callable_sites) = (before.0.clone(), before.2);
+                    if let (Some(f1r2), Some(mark)) = (&mut f1r2, &before.1) {
+                        f1r2.undo_to(mark);
+                    }
                 }
-                // The next region starts after those called, its reads up to a padding before.
-                let done = loci.partition_point(|locus| locus.position <= called_to);
-                loci.drain(..done);
-                seen.forget_before(called_to - arguments.region.assembly_region_padding);
             }
         }
     }
@@ -542,53 +666,26 @@ impl PileupQualBuffer {
     /// `accumulateQuals(pileup, refBase, pcrErrorQual)`, and the size of that pileup.
     fn accumulate<'e, 'r: 'e>(
         &mut self,
-        elements: impl Iterator<Item = &'e gatk_engine::pileup::PileupElement<'r>>,
+        elements: impl Iterator<Item = &'e PileupElement<'r>>,
         position: i32,
         ref_base: u8,
-        pcr_error_qual: i32,
-        correction: f64,
+        arguments: &Mutect2Arguments,
     ) -> usize {
-        for buffer in &mut self.buffers {
-            buffer.clear();
-        }
+        self.clear();
         let mut size = 0;
         for pe in elements {
             size += 1;
-            let inside = pe.is_inside_current_cigar();
-            let indel_length = if pe.is_deletion() {
-                pe.current_cigar_element.length as i32
-            } else if inside {
-                0
-            } else {
-                pe.length_of_immediately_following_indel() as i32
-            };
-            if indel_length > 0 {
-                self.buffers[INDEL].push(indel_qual(indel_length));
-            } else if !inside && is_next_to_useful_soft_clip(pe) {
-                self.buffers[INDEL].push(indel_qual(1));
-            } else if pe.base() != ref_base && pe.qual() > MINIMUM_BASE_QUALITY {
-                let read = pe.read;
-                let mate_start = if !read::is_proper_pair(read) || read::mate_is_unmapped(read) {
-                    i32::MAX
-                } else {
-                    read_utils::mate_start(read)
-                };
-                let overlaps_mate = mate_start <= position
-                    && i64::from(position) < i64::from(mate_start) + read.read_bases.len() as i64;
-                let qual = if overlaps_mate {
-                    (pe.qual() as i32).min(pcr_error_qual / 2) as i8
-                } else {
-                    pe.qual() as i8
-                };
-                match simple_base_index(pe.base()) {
-                    Some(index) => {
-                        self.buffers[index].push((f64::from(qual) + correction).min(MAX_QUAL) as i8)
-                    }
-                    None => self.buffers[OTHER_SUBSTITUTION].push(qual),
-                }
+            if let Some((kind, qual)) = alternate(pe, position, ref_base, arguments) {
+                self.buffers[kind].push(qual);
             }
         }
         size
+    }
+
+    fn clear(&mut self) {
+        for buffer in &mut self.buffers {
+            buffer.clear();
+        }
     }
 
     /// `likeliestIndexAndQuals`: the first kind with the largest positive quality sum, or the
@@ -611,6 +708,51 @@ impl PileupQualBuffer {
     }
 }
 
+/// What `accumulateQuals` makes of one element: the buffer it goes to, if any, and its quality there.
+#[inline]
+fn alternate(
+    pe: &PileupElement<'_>,
+    position: i32,
+    ref_base: u8,
+    arguments: &Mutect2Arguments,
+) -> Option<(usize, i8)> {
+    let inside = pe.is_inside_current_cigar();
+    let indel_length = if pe.is_deletion() {
+        pe.current_cigar_element.length as i32
+    } else if inside {
+        0
+    } else {
+        pe.length_of_immediately_following_indel() as i32
+    };
+    if indel_length > 0 {
+        return Some((INDEL, indel_qual(indel_length)));
+    }
+    if !inside && is_next_to_useful_soft_clip(pe) {
+        return Some((INDEL, indel_qual(1)));
+    }
+    if pe.base() == ref_base || pe.qual() <= MINIMUM_BASE_QUALITY {
+        return None;
+    }
+    let read = pe.read;
+    let mate_start = if !read::is_proper_pair(read) || read::mate_is_unmapped(read) {
+        i32::MAX
+    } else {
+        read_utils::mate_start(read)
+    };
+    let overlaps_mate = mate_start <= position
+        && i64::from(position) < i64::from(mate_start) + read.read_bases.len() as i64;
+    let qual = if overlaps_mate {
+        (pe.qual() as i32).min(arguments.pcr_snv_qual / 2) as i8
+    } else {
+        pe.qual() as i8
+    };
+    let correction = arguments.multiple_substitution_base_qual_correction;
+    Some(match simple_base_index(pe.base()) {
+        Some(index) => (index, (f64::from(qual) + correction).min(MAX_QUAL) as i8),
+        None => (OTHER_SUBSTITUTION, qual),
+    })
+}
+
 /// `BaseUtils.simpleBaseToBaseIndex`.
 fn simple_base_index(base: u8) -> Option<usize> {
     match base {
@@ -628,7 +770,7 @@ fn indel_qual(length: i32) -> i8 {
 }
 
 /// `isNextToUsefulSoftClip`: a soft clip beside the base whose own neighbour is of some quality.
-fn is_next_to_useful_soft_clip(pe: &gatk_engine::pileup::PileupElement<'_>) -> bool {
+fn is_next_to_useful_soft_clip(pe: &PileupElement<'_>) -> bool {
     let offset = pe.offset;
     let quality_at = |i: i32| {
         usize::try_from(i)
@@ -642,38 +784,64 @@ fn is_next_to_useful_soft_clip(pe: &gatk_engine::pileup::PileupElement<'_>) -> b
             || (pe.is_after_soft_clip() && quality_at(offset - 1) > MINIMUM_BASE_QUALITY))
 }
 
-/// `Mutect2Engine.isActive` for a locus, counting the callable sites as it goes.
+/// What ends a walk: a failure, or reads a window cannot walk as the whole shard does.
+enum Stopped {
+    Unsorted,
+    Failed(Mutect2Error),
+}
+
+impl From<WalkerError> for Stopped {
+    fn from(error: WalkerError) -> Stopped {
+        match error {
+            WalkerError::Unsorted => Stopped::Unsorted,
+            error => Stopped::Failed(failure(error.class(), error.message())),
+        }
+    }
+}
+
+/// What a locus's pileup says of its activity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Activity {
+    Known(f64),
+    /// Active unless a resource knows the locus.
+    Unless(Found),
+}
+
+/// A tumour allele found at a locus, for the resources to be asked about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Found {
+    /// The likeliest allele, in [`PileupQualBuffer`]'s order.
+    allele: usize,
+    /// Whether the germline resource is asked: in tumour-only calling.
+    germline: bool,
+    /// The pileup is under the callable depth: the locus is callable if it is active.
+    shallow: bool,
+}
+
+/// `Mutect2Engine.isActive` for a locus, up to the resources, counting the callable sites as it
+/// goes.
 #[allow(clippy::too_many_arguments)]
-fn is_active(
+fn activity(
     context: Option<&AlignmentContext<'_>>,
     ref_base: u8,
     header: &SamHeader,
     arguments: &Mutect2Arguments,
-    resources: &Resources,
     tumor: &mut PileupQualBuffer,
     normal: &mut PileupQualBuffer,
     callable_sites: &mut u64,
     f1r2: Option<(&mut crate::collect_f1r2_counts::Collector, &[u8])>,
-) -> Result<f64, Mutect2Error> {
+) -> Activity {
     let Some(context) = context.filter(|c| !c.pileup.elements.is_empty()) else {
-        return Ok(0.0);
+        return Activity::Known(0.0);
     };
     let pileup = &context.pileup.elements;
     if pileup.len() >= arguments.callable_depth {
         *callable_sites += 1;
     }
-    // Without a normal sample no read's sample is looked up: all of them are the tumour's.
-    let is_normal = |pe: &&gatk_engine::pileup::PileupElement<'_>| {
-        !arguments.normal_samples.is_empty()
-            && gatk_engine::read_group::attribute(pe.read, header, "SM")
-                .is_some_and(|sample| arguments.normal_samples.iter().any(|s| s == sample))
-    };
-    // `f1R2CountsCollector.process(tumorPileup, ref)`, with `getKmerAround(position, 1)`: no k-mer
-    // where the contig's end cuts the window short.
+    let is_normal = |pe: &&PileupElement<'_>| is_normal(pe.read, header, arguments);
+    // `f1R2CountsCollector.process(tumorPileup, ref)`.
     if let Some((collector, bases)) = f1r2 {
-        let position = context.position as usize;
-        let kmer = (position >= 2 && position < bases.len())
-            .then(|| String::from_utf8_lossy(&bases[position - 2..=position]).to_ascii_uppercase());
+        let kmer = kmer_around(bases, context.position);
         let elements: Vec<crate::collect_f1r2_counts::Element> = pileup
             .iter()
             .filter(|pe| !is_normal(pe))
@@ -684,21 +852,138 @@ fn is_active(
                 )
             })
             .collect();
-        collector.process(&elements, kmer.as_deref());
+        let kmer = kmer
+            .as_ref()
+            .and_then(|kmer| std::str::from_utf8(kmer).ok());
+        collector.process(&elements, kmer);
     }
     let tumor_depth = tumor.accumulate(
         pileup.iter().filter(|pe| !is_normal(pe)),
         context.position,
         ref_base,
-        arguments.pcr_snv_qual,
-        arguments.multiple_substitution_base_qual_correction,
+        arguments,
     );
+    activity_of(
+        pileup.len(),
+        (tumor, tumor_depth),
+        || {
+            let elements = pileup.iter().filter(|pe| is_normal(pe));
+            let depth = normal.accumulate(elements, context.position, ref_base, arguments);
+            (&*normal, depth)
+        },
+        arguments,
+    )
+}
+
+/// `getKmerAround(position, 1)`: none where the contig's end cuts it short.
+fn kmer_around(bases: &[u8], position: i32) -> Option<crate::collect_f1r2_counts::Context> {
+    let first = usize::try_from(position - 2).ok()?;
+    let kmer = bases.get(first..first + 3)?;
+    Some(std::array::from_fn(|i| kmer[i].to_ascii_uppercase()))
+}
+
+/// Whether a read is the normal's. Without a normal sample no read's sample is looked up: all of
+/// them are the tumour's.
+fn is_normal(read: &BamRecord, header: &SamHeader, arguments: &Mutect2Arguments) -> bool {
+    !arguments.normal_samples.is_empty()
+        && gatk_engine::read_group::attribute(read, header, "SM")
+            .is_some_and(|sample| arguments.normal_samples.iter().any(|s| s == sample))
+}
+
+/// [`activity`] of each locus of `interval`, and whether a read covers it: what its pileups add up
+/// to, added up one read after the other ([`elements_of`]).
+///
+/// `reads`, in the order of the pileups, hold all those over the interval, `bases` are the
+/// contig's, `forced` says where a usable given record is, and `f1r2` counts for the only tumour
+/// sample there is.
+#[allow(clippy::too_many_arguments)]
+fn activities(
+    reads: &[&BamRecord],
+    interval: &SimpleInterval,
+    bases: &[u8],
+    header: &SamHeader,
+    arguments: &Mutect2Arguments,
+    forced: impl Fn(&str, i32) -> bool,
+    (tumor, normal): (&mut PileupQualBuffer, &mut PileupQualBuffer),
+    callable_sites: &mut u64,
+    mut f1r2: Option<&mut crate::collect_f1r2_counts::Collector>,
+) -> Result<Vec<(bool, Activity)>, MalformedRead> {
+    use crate::collect_f1r2_counts::{Element, Site};
+    let loci = (interval.start..=interval.end).count();
+    // The tumour's reads over each locus, and the normal's.
+    let mut depths = vec![[0usize; 2]; loci];
+    // What the tumour's elements add up to for its F1R2 counts.
+    let mut sites = vec![Site::EMPTY; arguments.f1r2.map_or(0, |_| loci)];
+    // How far into the interval each alternate is, whether it is the normal's, and what it is.
+    let mut alternates: Vec<(usize, bool, usize, i8)> = Vec::new();
+    for read in reads {
+        let of_normal = is_normal(read, header, arguments);
+        elements_of(read, (interval.start, interval.end), |position, element| {
+            let at = (position - interval.start) as usize;
+            depths[at][usize::from(of_normal)] += 1;
+            let ref_base = bases[position as usize - 1];
+            if let Some((kind, qual)) = alternate(&element, position, ref_base, arguments) {
+                alternates.push((at, of_normal, kind, qual));
+            }
+            if let (Some(args), false) = (&arguments.f1r2, of_normal) {
+                sites[at].add(&Element::from_pileup(&element, None), args);
+            }
+        })?;
+    }
+    // Stable: at each locus they stay in the pileup's order.
+    alternates.sort_by_key(|&(at, ..)| at);
+    let mut alternates = alternates.into_iter().peekable();
+    let answers = depths.into_iter().enumerate().map(|(at, depths)| {
+        tumor.clear();
+        normal.clear();
+        while let Some((_, of_normal, kind, qual)) = alternates.next_if(|next| next.0 == at) {
+            let buffer = if of_normal { &mut *normal } else { &mut *tumor };
+            buffer.buffers[kind].push(qual);
+        }
+        let [tumor_depth, normal_depth] = depths;
+        let depth = tumor_depth + normal_depth;
+        let position = interval.start + at as i32;
+        if forced(&interval.contig, position) {
+            return (depth > 0, Activity::Known(1.0));
+        }
+        if depth == 0 {
+            return (false, Activity::Known(0.0));
+        }
+        if depth >= arguments.callable_depth {
+            *callable_sites += 1;
+        }
+        if let Some(f1r2) = &mut f1r2 {
+            f1r2.process_site(0, &sites[at], kmer_around(bases, position));
+        }
+        let answer = activity_of(
+            depth,
+            (tumor, tumor_depth),
+            || (&*normal, normal_depth),
+            arguments,
+        );
+        (true, answer)
+    });
+    Ok(answers.collect())
+}
+
+/// The rest of [`activity`]: `depth` reads cover the locus, and the tumour's and the normal's are
+/// each told by their alternates and how many they are; the normal's only if it comes to that.
+fn activity_of<'n>(
+    depth: usize,
+    (tumor, tumor_depth): (&PileupQualBuffer, usize),
+    normal: impl FnOnce() -> (&'n PileupQualBuffer, usize),
+    arguments: &Mutect2Arguments,
+) -> Activity {
+    // With no alternate the log odds are minus the logarithm of one more than the depth.
+    if arguments.initial_log_odds > 0.0 && tumor.buffers.iter().all(Vec::is_empty) {
+        return Activity::Known(0.0);
+    }
     let best_tumor = tumor.likeliest();
     let alt_quals: Vec<u8> = tumor.buffers[best_tumor].iter().map(|&q| q as u8).collect();
     let tumor_log_odds =
         log_likelihood_ratio((tumor_depth - alt_quals.len()) as i32, &alt_quals, 1);
     if tumor_log_odds < arguments.initial_log_odds {
-        return Ok(0.0);
+        return Activity::Known(0.0);
     }
     // A training dataset wants every candidate, germline and panel sites included.
     if arguments
@@ -706,16 +991,10 @@ fn is_active(
         .as_ref()
         .is_some_and(|p| p.lock().expect("a sink").engines.iter().any(|e| e.training))
     {
-        return Ok(1.0);
+        return Activity::Known(1.0);
     }
     if !arguments.normal_samples.is_empty() && !arguments.genotype_germline_sites {
-        let normal_depth = normal.accumulate(
-            pileup.iter().filter(|pe| is_normal(pe)),
-            context.position,
-            ref_base,
-            arguments.pcr_snv_qual,
-            arguments.multiple_substitution_base_qual_correction,
-        );
+        let (normal, normal_depth) = normal();
         let best_normal = normal.likeliest();
         if best_normal == best_tumor {
             let normal_alt_count = normal.buffers[best_normal].len();
@@ -723,19 +1002,37 @@ fn is_active(
             if normal_alt_count as f64 > normal_depth as f64 * MAX_ALT_FRACTION_IN_NORMAL
                 && normal_qual_sum > MAX_NORMAL_QUAL_SUM
             {
-                return Ok(0.0);
+                return Activity::Known(0.0);
             }
         }
-    } else if !arguments.genotype_germline_sites {
+    }
+    Activity::Unless(Found {
+        allele: best_tumor,
+        germline: arguments.normal_samples.is_empty() && !arguments.genotype_germline_sites,
+        shallow: depth < arguments.callable_depth,
+    })
+}
+
+impl Found {
+    /// The rest of `Mutect2Engine.isActive`: 0 where a resource knows the locus. The resources are
+    /// read as the loci advance, so they are asked in their order.
+    fn prob(
+        self,
+        contig: &str,
+        position: i32,
+        arguments: &Mutect2Arguments,
+        resources: &Resources,
+    ) -> Result<f64, Mutect2Error> {
         // Tumour-only: a germline allele at least `--max-population-af` common leaves the locus
         // inactive if it is an indel and the likeliest tumour allele is one, or if it is a
         // substitution and the likeliest tumour base is the germline REFERENCE's first base, which
         // is what the reference compares.
-        for germline in
-            resources
-                .germline
-                .overlapping(&context.contig, context.position, context.position)?
-        {
+        let found = if self.germline {
+            (resources.germline).overlapping(Asker::Activity, contig, position, position)?
+        } else {
+            Vec::new()
+        };
+        for germline in found {
             let frequencies = attribute_as_double_list(&germline, "AF", 0.0)
                 .map_err(|error| failure(error.class(), error.message()))?;
             let germline_ref = &germline.alleles[0];
@@ -754,39 +1051,41 @@ fn is_active(
                         ),
                     ));
                 };
-                let indel = best_tumor == INDEL && germline_alt.len() != germline_ref.len();
-                let substitution = best_tumor < OTHER_SUBSTITUTION
+                let indel = self.allele == INDEL && germline_alt.len() != germline_ref.len();
+                let substitution = self.allele < OTHER_SUBSTITUTION
                     && germline_alt.len() == germline_ref.len()
-                    && Some(&b"ACGT"[best_tumor])
+                    && Some(&b"ACGT"[self.allele])
                         == germline_ref.display_string().as_bytes().first();
                 if indel || substitution {
                     return Ok(0.0);
                 }
             }
         }
+        let on_panel = !arguments.genotype_pon_sites
+            && !resources
+                .panel_of_normals
+                .overlapping(Asker::Activity, contig, position, position)?
+                .is_empty();
+        Ok(if on_panel { 0.0 } else { 1.0 })
     }
-    if !arguments.genotype_pon_sites
-        && !resources
-            .panel_of_normals
-            .overlapping(&context.contig, context.position, context.position)?
-            .is_empty()
-    {
-        return Ok(0.0);
-    }
-    if pileup.len() < arguments.callable_depth {
-        *callable_sites += 1;
-    }
-    Ok(1.0)
 }
 
 /// A feature input, asked about by locus.
 pub enum Resource {
     /// Every record, by locus.
     Held(Held),
-    /// The records near the last locus asked about, from a file read as the loci advance.
-    Near(Box<std::cell::RefCell<Near>>),
+    /// The records near the last locus each asker asked about, from a file each reads as its loci
+    /// advance.
+    Near(Box<[std::cell::RefCell<Near>; 2]>),
     /// A file without an index, and what the first query of it throws.
     Unindexed(String),
+}
+
+/// Who asks a [`Resource`]: `isActive` runs ahead of genotyping.
+#[derive(Clone, Copy)]
+enum Asker {
+    Activity,
+    Genotyping,
 }
 
 impl Default for Resource {
@@ -886,16 +1185,18 @@ pub fn slim(mut vc: VariantContext) -> VariantContext {
 }
 
 impl Resource {
-    /// The records of a sorted, indexed file, few of them held at a time.
-    pub fn near(source: Box<dyn IndexedRecords>) -> Self {
-        Resource::Near(Box::new(std::cell::RefCell::new(Near {
-            source,
-            contig: None,
-            floor: 0,
-            records: Default::default(),
-            read: 0,
-            asked: 0,
-            over: false,
+    /// The records of a sorted, indexed file opened twice, few of them held at a time.
+    pub fn near(sources: [Box<dyn IndexedRecords>; 2]) -> Self {
+        Resource::Near(Box::new(sources.map(|source| {
+            std::cell::RefCell::new(Near {
+                source,
+                contig: None,
+                floor: 0,
+                records: Default::default(),
+                read: 0,
+                asked: 0,
+                over: false,
+            })
         })))
     }
 
@@ -918,6 +1219,7 @@ impl Resource {
     /// file's order.
     fn overlapping(
         &self,
+        asker: Asker,
         contig: &str,
         start: i32,
         end: i32,
@@ -927,7 +1229,7 @@ impl Resource {
             Resource::Unindexed(message) => {
                 Err(failure(crate::main_entry::USER_EXCEPTION, message.clone()))
             }
-            Resource::Near(near) => near
+            Resource::Near(near) => near[asker as usize]
                 .borrow_mut()
                 .overlapping(contig, start, end)
                 .map_err(|message| failure(RESOURCE_UNREAD, message)),
@@ -1092,6 +1394,7 @@ fn germline_alt_allele_frequencies(
 }
 
 /// What every region of a contig is called with.
+#[derive(Clone, Copy)]
 struct RegionContext<'a> {
     header: &'a SamHeader,
     samples: &'a [String],
@@ -1101,7 +1404,7 @@ struct RegionContext<'a> {
     trimmer: &'a AssemblyRegionTrimmer,
     likelihood_engine: &'a crate::flow_likelihood_engine::ReadLikelihoodEngine,
     annotator: &'a AnnotatorEngine,
-    /// The loci walked, with pileup detection.
+    /// The region's own loci, with pileup detection.
     pileup_loci: &'a [crate::pileup_based_alleles::LocusSummary],
     /// `--bam-output`.
     bamout: Option<&'a std::sync::Mutex<crate::haplotype_bam_writer::HaplotypeBamWriter>>,
@@ -1182,21 +1485,14 @@ fn somatic_ref_confidence(
             ),
         ));
     }
-    calculate_ref_confidence(
+    calculate_somatic_ref_confidence(
         ref_bases,
         span,
         padded_start,
         evidence.iter().collect(),
         &context.samples[0],
-        2,
         calls,
-        context.header,
-        &RefConfidenceArguments {
-            flow_based_model: context.likelihood_engine.is_flow_based(),
-            ..RefConfidenceArguments::default()
-        },
-        Some(&context.arguments.somatic_ref_confidence),
-        None,
+        &context.arguments.somatic_ref_confidence,
     )
     .map_err(|e| match e {
         EngineError::Limitation(what) => failure("PortLimitation", what),
@@ -1476,7 +1772,7 @@ fn prepare_region(
 fn genotype_region(
     prepared: Prepared,
     context: &RegionContext<'_>,
-    resources: &Resources,
+    records: &RegionRecords,
     random: &mut JavaRandom,
 ) -> Result<Vec<VariantContext>, Mutect2Error> {
     let ToGenotype {
@@ -1521,7 +1817,7 @@ fn genotype_region(
         genotyping_region.span(),
         window,
         context,
-        resources,
+        records,
         random,
         &given,
         bamout_tags.as_mut().map(|(tags, _)| tags),
@@ -1649,7 +1945,7 @@ fn call_mutations(
     window: &SimpleInterval,
     reference_window: (i64, &[u8]),
     context: &RegionContext<'_>,
-    resources: &Resources,
+    records: &RegionRecords,
     random: &mut JavaRandom,
     given: &[Event],
     mut bamout: Option<&mut crate::hc_genotyping::BamoutTags>,
@@ -1813,12 +2109,7 @@ fn call_mutations(
             |values: Vec<f64>| Value::List(values.into_iter().map(Value::Double).collect());
         // `getNegativeLogPopulationAFAnnotation`, from `featureContext.getValues(germline, loc)`:
         // the region's records that START at the call, not every one overlapping it.
-        let germline =
-            resources
-                .germline
-                .overlapping(&merged.contig, merged.start, merged.start)?;
-        let germline: Vec<&VariantContext> = germline
-            .iter()
+        let germline: Vec<&VariantContext> = (records.germline.iter())
             .filter(|vc| vc.start == i64::from(merged.start))
             .collect();
         let frequencies =
@@ -1862,12 +2153,7 @@ fn call_mutations(
             ));
         }
         // `featureContext.getValues(pon, mergedVC.getStart())`: a panel record STARTING there.
-        if resources
-            .panel_of_normals
-            .overlapping(&merged.contig, merged.start, merged.start)?
-            .iter()
-            .any(|vc| vc.start == i64::from(merged.start))
-        {
+        if (records.panel_of_normals.iter()).any(|vc| vc.start == i64::from(merged.start)) {
             vc.attributes.push(("PON".to_string(), Value::Bool(true)));
         }
         vc.genotypes = GenotypesContext::new(genotypes(
@@ -1924,12 +2210,6 @@ fn call_mutations(
             })?;
         // `permutectTrainingDatasetEngines` then `permutectTestDatasetEngines`, `addData`.
         if let Some(permutect) = &arguments.permutect {
-            let contig_index = context
-                .header
-                .sequences
-                .iter()
-                .position(|s| s.name == annotated.contig)
-                .unwrap_or(0);
             let haplotype_refs: Vec<&Haplotype> = haplotypes.iter().collect();
             permutect
                 .lock()
@@ -1941,16 +2221,8 @@ fn call_mutations(
                     &trimmed_reads,
                     &fragments,
                     &haplotype_refs,
-                    contig_index,
                 )
-                .map_err(|e| match e {
-                    crate::permutect_dataset::DatasetError::Limitation(what) => {
-                        failure("PortLimitation", what)
-                    }
-                    crate::permutect_dataset::DatasetError::Runtime { class, message } => {
-                        failure(&class, message)
-                    }
-                })?;
+                .map_err(|e| failure(&e.class, e.message))?;
         }
         // `annotateReadLikelihoodsWithSupportedAlleles(trimmedCall, trimmedLikelihoods,
         // Fragment::getReads)`, for the bamout.
@@ -2470,11 +2742,14 @@ mod resource_tests {
             }
         }
         let held = Resource::held(records.clone());
-        let near = Resource::near(Box::new(Listed {
-            records,
-            contig: String::new(),
-            at: 0,
-        }));
+        let listed = || -> Box<dyn IndexedRecords> {
+            Box::new(Listed {
+                records: records.clone(),
+                contig: String::new(),
+                at: 0,
+            })
+        };
+        let near = Resource::near([listed(), listed()]);
         let mut found = 0;
         // Two passes over the first contig, as `isActive` and genotyping make, a contig without
         // records, then the second contig.
@@ -2489,9 +2764,12 @@ mod resource_tests {
                 };
                 start = start.max(1);
                 let end = start + random.next_int_bound(3);
-                let expected = held.overlapping(contig, start, end).unwrap();
+                let expected = held
+                    .overlapping(Asker::Activity, contig, start, end)
+                    .unwrap();
                 assert_eq!(
-                    near.overlapping(contig, start, end).unwrap(),
+                    near.overlapping(Asker::Activity, contig, start, end)
+                        .unwrap(),
                     expected,
                     "{contig}:{start}-{end}"
                 );
@@ -2536,5 +2814,147 @@ mod remove_unmarked_duplicates_tests {
         assert_eq!(left(&["a", "b"]), ["a"]);
         assert_eq!(left(&["a", "b", "b"]), ["a"]);
         assert!(left(&["a", "a"]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collect_f1r2_counts::{Args, Collector};
+    use crate::reference_confidence_model::tests::{header, pileups, random_bases, random_reads};
+    use crate::reference_confidence_model::SomaticRefConfidence;
+
+    /// The tool's defaults, but for what `isActive` reads.
+    fn arguments(
+        normal_samples: &[&str],
+        initial_log_odds: f64,
+        genotype_germline_sites: bool,
+    ) -> Mutect2Arguments {
+        Mutect2Arguments {
+            region: Default::default(),
+            pileup_detection: Default::default(),
+            given_alleles: None,
+            bamout: None,
+            assembly_region_out: None,
+            trimmer: Default::default(),
+            assembly: Default::default(),
+            likelihoods: Default::default(),
+            flow_engine: None,
+            flow_hmm: None,
+            normal_samples: normal_samples.iter().map(|s| s.to_string()).collect(),
+            initial_log_odds,
+            emission_log_odds: 3.0,
+            normal_log_odds: 2.2,
+            pcr_snv_qual: 40,
+            pcr_indel_qual: 40,
+            multiple_substitution_base_qual_correction: 5.0,
+            callable_depth: 10,
+            genotype_germline_sites,
+            consider_germline_active: genotype_germline_sites,
+            min_af: 0.0,
+            flow_collapse_hmer_size: 0,
+            flow_collapse_partial_mode: false,
+            filter_alleles: None,
+            default_af: 5e-8,
+            max_population_af: 0.01,
+            genotype_pon_sites: false,
+            f1r2: None,
+            permutect: None,
+            informative_read_overlap_margin: 2,
+            max_mnp_distance: 1,
+            phred_scaled_global_read_mismapping_rate: 45.0,
+            max_suspicious_reads_per_alignment_start: 0,
+            downsampling_stride: 1,
+            assembler: Default::default(),
+            independent_mates: false,
+            emit_reference_confidence: false,
+            somatic_ref_confidence: SomaticRefConfidence::from_min_af(0.0),
+        }
+    }
+
+    /// Asked of the reads one after the other, every locus has the activity its pileup gives it,
+    /// and the F1R2 counts are those of the pileups.
+    #[test]
+    fn the_reads_tell_the_activity_their_pileups_do() {
+        let mut random = JavaRandom::new(5);
+        let samples = ["n", "t1", "t2"];
+        let header = header(&samples);
+        let (mut active, mut inactive, mut alt_sites) = (0, 0, 0);
+        for round in 0..36 {
+            let reference = random_bases(&mut random, 400);
+            let reads = random_reads(&mut random, &reference, &samples, 20 + 6 * round);
+            let normal: &[&str] = match round % 3 {
+                0 => &[],
+                1 => &["n"],
+                _ => &["n", "t2"],
+            };
+            let log_odds = [4.6, 0.5, -1.0, f64::NEG_INFINITY][round % 4];
+            let mut arguments = arguments(normal, log_odds, round % 5 == 4);
+            // The F1R2 counts need the tumour to be one sample.
+            arguments.f1r2 = (round % 3 == 2).then(|| Args {
+                min_base_quality: 10,
+                ..Args::default()
+            });
+            let collector = || (arguments.f1r2).map(|args| Collector::new(args, &["t1".into()]));
+            let (mut f1r2, mut expected_f1r2) = (collector(), collector());
+            // As the pileups have them, one sample's after the other's.
+            let of = |sample: &'static str| {
+                let header = &header;
+                (reads.iter()).filter(move |r| sample_name(r, header).as_deref() == Some(sample))
+            };
+            let in_order: Vec<&BamRecord> = samples.into_iter().flat_map(of).collect();
+            let interval = SimpleInterval::new("chr1", 11, 390).unwrap();
+            let forced = |_: &str, position: i32| position % 97 == 0;
+            let (mut tumor, mut normal) =
+                (PileupQualBuffer::default(), PileupQualBuffer::default());
+            let (mut callable, mut expected_callable) = (0, 0);
+            let answers = activities(
+                &in_order,
+                &interval,
+                &reference,
+                &header,
+                &arguments,
+                forced,
+                (&mut tumor, &mut normal),
+                &mut callable,
+                f1r2.as_mut(),
+            )
+            .unwrap();
+            assert_eq!(answers.len(), 380);
+
+            let pileups = pileups(&reads, &samples, &header);
+            for (position, answer) in (interval.start..).zip(answers) {
+                let context = pileups.get(&position);
+                let expected = if forced("chr1", position) {
+                    Activity::Known(1.0)
+                } else {
+                    activity(
+                        context,
+                        reference[position as usize - 1],
+                        &header,
+                        &arguments,
+                        &mut tumor,
+                        &mut normal,
+                        &mut expected_callable,
+                        expected_f1r2.as_mut().map(|f1r2| (f1r2, &reference[..])),
+                    )
+                };
+                assert_eq!(
+                    answer,
+                    (context.is_some(), expected),
+                    "round {round}, position {position}"
+                );
+                match expected {
+                    Activity::Known(_) => inactive += 1,
+                    Activity::Unless(_) => active += 1,
+                }
+            }
+            assert_eq!(callable, expected_callable, "round {round}");
+            let files = |f1r2: &Option<Collector>| f1r2.as_ref().map(|f1r2| f1r2.files(true));
+            assert_eq!(files(&f1r2), files(&expected_f1r2), "round {round}");
+            alt_sites += f1r2.map_or(0, |f1r2| f1r2.alt_table("t1").len());
+        }
+        assert!(active > 1000 && inactive > 1000, "{active} {inactive}");
+        assert!(alt_sites > 100, "{alt_sites}");
     }
 }

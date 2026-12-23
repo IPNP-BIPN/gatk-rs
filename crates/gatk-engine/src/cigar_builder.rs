@@ -19,13 +19,32 @@ use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 /// What the reference throws rather than returning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CigarError {
-    /// `advanceSectionAndValidateCigarOrder`: a soft clip after the right hard clip, or an aligned
-    /// element after a right clip.
-    SectionOutOfOrder,
+    /// `advanceSectionAndValidateCigarOrder`: a soft clip after the right hard clip.
+    PastRightHardClip,
+    /// `advanceSectionAndValidateCigarOrder`: an aligned element after a right clip.
+    PastRightClip,
     /// `make`: the cigar consists of a single soft clip.
     CompletelySoftClipped,
     /// `make(false)`: nothing left after removing flanking deletions.
     Empty,
+}
+
+impl CigarError {
+    /// `Utils.validate`.
+    pub fn java_class(&self) -> &'static str {
+        "java.lang.IllegalStateException"
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            CigarError::PastRightHardClip => "cigar has already reached its right hard clip",
+            CigarError::PastRightClip => "cigar has already reached right clip",
+            CigarError::CompletelySoftClipped => "cigar is completely soft-clipped",
+            CigarError::Empty => {
+                "No cigar elements left after removing leading and trailing deletions."
+            }
+        }
+    }
 }
 
 /// `CigarBuilder.Section`: the order a cigar's parts must appear in.
@@ -208,7 +227,7 @@ impl CigarBuilder {
             }
             Op::S => {
                 if self.section == Section::RightHardClip {
-                    return Err(CigarError::SectionOutOfOrder);
+                    return Err(CigarError::PastRightHardClip);
                 }
                 if self.section == Section::LeftHardClip {
                     self.section = Section::LeftSoftClip;
@@ -221,7 +240,7 @@ impl CigarBuilder {
                     self.section,
                     Section::RightSoftClip | Section::RightHardClip
                 ) {
-                    return Err(CigarError::SectionOutOfOrder);
+                    return Err(CigarError::PastRightClip);
                 }
                 if matches!(self.section, Section::LeftHardClip | Section::LeftSoftClip) {
                     self.section = Section::Middle;
@@ -296,7 +315,7 @@ mod tests {
     fn a_soft_clip_in_the_middle_is_refused() {
         assert_eq!(
             build(&[(5, Op::M), (3, Op::S), (5, Op::M)]),
-            Err(CigarError::SectionOutOfOrder)
+            Err(CigarError::PastRightClip)
         );
     }
 }

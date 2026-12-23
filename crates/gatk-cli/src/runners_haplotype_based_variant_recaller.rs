@@ -5,6 +5,7 @@
 //! file and the reads and haplotypes each record reaches.
 use super::*;
 use gatk_engine::haplotype::Haplotype;
+use gatk_engine::pair_hmm_likelihood_engine::PairHmmImplementation;
 
 /// A read's unclipped start and end, soft and hard clips both counted.
 fn unclipped_span(read: &BamRecord) -> (i32, i32) {
@@ -81,28 +82,14 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
 
     // traverse(): the engine first.
     let threshold = number_or(parser, "base-quality-score-threshold", 18);
-    if scalar(parser, "likelihood-calculation-engine").is_none_or(|name| name == "PairHMM") {
-        match scalar(parser, "pair-hmm-implementation").as_deref() {
-            // FASTEST_AVAILABLE stays on the Java kernel, as in HaplotypeCaller.
-            None
-            | Some("LOGLESS_CACHING")
-            | Some("FASTEST_AVAILABLE")
-            | Some("AVX_LOGLESS_CACHING")
-            | Some("AVX_LOGLESS_CACHING_OMP") => {}
-            Some(other) => {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!("the {other} PairHMM is not ported. This message is the port's own and not GATK's."),
-                ))
-            }
-        }
-        if threshold < 6 {
-            return Err(Thrown::non_user(
-                "java.lang.IllegalArgumentException",
-                "baseQualityScoreThreshold must be greater than or equal to 6 (QualityUtils.MIN_USABLE_Q_SCORE)"
-                    .to_string(),
-            ));
-        }
+    if scalar(parser, "likelihood-calculation-engine").is_none_or(|name| name == "PairHMM")
+        && threshold < 6
+    {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "baseQualityScoreThreshold must be greater than or equal to 6 (QualityUtils.MIN_USABLE_Q_SCORE)"
+                .to_string(),
+        ));
     }
     let dragstr_params = if flag(parser, "dont-use-dragstr-pair-hmm-scores") {
         None
@@ -147,7 +134,11 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             modify_soft_clipped_bases: false,
             dragstr_params: dragstr_params.clone(),
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
-            native_pair_hmm: haplotype_caller::native_pair_hmm(parser),
+            // fgkl leaves the reads no haplotype explains without their likelihoods: here they are kept.
+            pair_hmm: match haplotype_caller::pair_hmm_implementation(parser) {
+                PairHmmImplementation::Fastest => PairHmmImplementation::Logless,
+                named => named,
+            },
         },
         &flow_engine_arguments(parser),
         &flow_hmm_arguments(parser, pcr_error_model, dragstr_params),
@@ -169,13 +160,16 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
     let alleles_path = scalar(parser, "alleles-file-vcf").unwrap_or_default();
     let (variants, _) = feature_variants(&alleles_path)?;
     let haplotypes_path = scalar(parser, "haplotypes-file-bam").unwrap_or_default();
+    let haplotypes_are_text = reads_input::is_sam_text(std::path::Path::new(&haplotypes_path));
     let haplotype_source = {
         let path = std::path::Path::new(&haplotypes_path);
-        match htsjdk_bam::sam_files::find_index(path) {
-            Some(index) => ReadsDataSource::open(path, &index),
-            None => ReadsDataSource::open_unindexed(path),
-        }
-        .map_err(|error| Thrown::user(format!("{error:?}")))?
+        // `SamReaderFactory.makeDefault()`, whatever `--read-validation-stringency` says.
+        reads_input::open_reads_at(
+            parser,
+            path,
+            gatk_engine::reads::find_index(path).as_deref(),
+            htsjdk_bam::text_parse::ValidationStringency::Strict,
+        )?
     };
     // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
     let intervals: Vec<SimpleInterval> = if intervals.is_empty() && !source.traverses_unmapped() {
@@ -198,7 +192,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
         readers.push(source);
     } else {
         for (at, input) in inputs.iter().enumerate() {
-            readers.extend(open_reads(parser, input, at, inputs.len(), false, false)?.0);
+            readers.extend(open_walker_reads(parser, input, at, inputs.len(), false, false)?.0);
         }
     }
     let filter = read_filter(
@@ -241,7 +235,14 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
                 && vc.stop as i32 >= region.start
         }) {
             let vc_loc = hbvr::Span::new(&vc.contig, vc.start as i32, vc.stop as i32);
-            // forBest: the haplotype records over the variant, grouped by span.
+            // forBest: the haplotype records over the variant, grouped by span. The walker's own
+            // `SamReader.query` is what refuses SAM text, at the first variant.
+            if haplotypes_are_text {
+                return Err(Thrown::non_user(
+                    "java.lang.UnsupportedOperationException",
+                    "Cannot query SAM text files",
+                ));
+            }
             let records = haplotype_source
                 .query(&[SimpleInterval {
                     contig: vc_loc.contig.clone(),

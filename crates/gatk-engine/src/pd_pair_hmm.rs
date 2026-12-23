@@ -313,9 +313,10 @@ fn checked(total: f64, haplotype: &[u8], read: &[u8]) -> Result<f64, String> {
     if result > 0.0 {
         return Err(format!(
             "java.lang.IllegalStateException: PairHMM Log Probability cannot be greater than 0: \
-             haplotype: {}, read: {}, result: {result:.6}, PairHMM: LoglessPDPairHMM",
+             haplotype: {}, read: {}, result: {}, PairHMM: LoglessPDPairHMM",
             String::from_utf8_lossy(haplotype),
             String::from_utf8_lossy(read),
+            crate::java_format::format_decimals(result, 6),
         ));
     }
     if result.is_nan() {

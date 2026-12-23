@@ -14,7 +14,7 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::mutect_gathers::{
-    gather_normal_artifact_data, gather_pileup_summaries, merge_stats, read_normal_artifacts,
+    gather_pileup_summaries, merge_stats, normal_artifact_header, normal_artifact_records,
     read_stats, GatherError, MutectStat,
 };
 
@@ -139,10 +139,10 @@ fn every_gather_writes_what_the_reference_writes() {
     }
 
     for label in ["two-shards", "reversed", "empty-shard"] {
-        let records: Vec<Vec<String>> = (artifact_run(label).iter())
-            .flat_map(|shard| read_normal_artifacts(shard, "x").expect("a table"))
-            .collect();
-        let ours = gather_normal_artifact_data(&records);
+        let mut ours = normal_artifact_header();
+        for shard in artifact_run(label) {
+            ours += &normal_artifact_records(shard, label).expect("a shard's records");
+        }
         assert_eq!(ours, value(&text, "artifact", label), "artifact/{label}");
         compared += 1;
     }
@@ -170,5 +170,22 @@ fn the_refusals_carry_the_references_messages() {
     assert_eq!(
         format!("{}:{}", samples.java_class(), samples.message()),
         refusal(&text, "pileup-two-samples")
+    );
+}
+
+/// A shard no GATK tool wrote: the records are read by column name and written afresh.
+#[test]
+fn a_normal_artifact_shard_is_read_and_written_as_records() {
+    let shard = "#a comment\ntype\tnormal_alt\tnormal_dp\ttumor_alt\ttumor_dp\tdownsampling\n\
+                 SNV\t01\t20\t5\t30\t0.760\n";
+    assert_eq!(
+        normal_artifact_records(shard, "shard").expect("a shard's records"),
+        "1\t20\t5\t30\t0.76\tSNV\n"
+    );
+    let refused = normal_artifact_records(&shard.replace("\t5\t", "\tfive\t"), "shard");
+    assert_eq!(
+        refused.expect_err("a count that is no number").message(),
+        "Bad input: format error in 'shard' at line 3: expected int value for column tumor_alt but \
+         found five"
     );
 }

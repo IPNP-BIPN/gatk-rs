@@ -181,6 +181,10 @@ mod tests {
         );
         assert_eq!(role("PrintReads", Some("O"), "gs://b/y.bam"), Role::Output);
         assert_eq!(
+            role("HtsgetReader", Some("url"), "https://host/"),
+            Role::Remote
+        );
+        assert_eq!(
             role("HaplotypeCaller", Some("bam-output"), "gs://b/y.bam"),
             Role::Output
         );

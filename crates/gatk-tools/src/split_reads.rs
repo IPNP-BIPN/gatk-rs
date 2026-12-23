@@ -329,9 +329,9 @@ pub fn split_reads_with(
 pub type SplitFile = (std::path::PathBuf, Option<Vec<u8>>);
 
 /// [`split_reads_with`] into `directory` as the reads come, holding neither the reads nor the
-/// files: each file waits in a scratch file, put in place once every read is written. The first
-/// refusal, the traversal's or a key's, leaves `directory` as it was. Returns each file in the
-/// order the files were opened.
+/// files, all of them BAM: each file waits in a scratch file, put in place once every read is
+/// written. The first refusal, the traversal's or a key's, leaves `directory` as it was. Returns
+/// each file in the order the files were opened.
 #[allow(clippy::too_many_arguments)]
 pub fn split_reads_to(
     directory: &std::path::Path,
@@ -345,7 +345,7 @@ pub fn split_reads_to(
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<Vec<SplitFile>, crate::sam_output::RewriteError<SplitError>> {
     use crate::output_file::Scratch;
-    use crate::sam_output::RewriteError;
+    use crate::sam_output::{RewriteError, SortCheck};
     type Writer = htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>;
     let input_header = source.header();
     let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
@@ -367,25 +367,28 @@ pub fn split_reads_to(
     }
 
     let mut files: Vec<(std::path::PathBuf, Scratch, bool)> = Vec::new();
-    let mut writers: Vec<Writer> = Vec::new();
+    let mut writers: Vec<(Writer, SortCheck)> = Vec::new();
     let open = |key: &str,
                 header: &SamHeader,
                 files: &mut Vec<(std::path::PathBuf, Scratch, bool)>,
-                writers: &mut Vec<Writer>|
+                writers: &mut Vec<(Writer, SortCheck)>|
      -> std::io::Result<()> {
         let path = directory.join(file_name(base_name, key, extension));
         let (scratch, file) = Scratch::create(&path)?;
         let file = std::io::BufWriter::with_capacity(1 << 20, file);
+        let order = SortCheck::new(header, &path);
         files.push((path, scratch, false));
         let writer =
             htsjdk_bam::writer::BamWriter::with_compression(file, header, level, deflater)?;
         let index = options.create_output_bam_index && crate::sam_output::indexes(header);
         files.last_mut().expect("just pushed").2 = index;
-        writers.push(if index { writer.with_index() } else { writer });
+        let writer = if index { writer.with_index() } else { writer };
+        writers.push((writer, order));
         Ok(())
     };
 
-    let write = |writer: &mut Writer, record: &BamRecord| {
+    let write = |(writer, order): &mut (Writer, SortCheck), record: &BamRecord| {
+        order.check(record).map_err(RewriteError::Traversal)?;
         writer
             .write(record)
             .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))
@@ -415,6 +418,11 @@ pub fn split_reads_to(
                     if key != format!(".{UNKNOWN_OUT_PREFIX}") {
                         return Err(RewriteError::Refusal(SplitError::UnrecognizedKey(key)));
                     }
+                    // A CRAM reader's traversal of the whole file reads the header again, so it is
+                    // without the lines the writers above added; a BAM reader's header has them.
+                    if extension == ".cram" && options.intervals.is_empty() {
+                        growing = input_header.clone();
+                    }
                     growing = header_for_sam_writer(&growing, TOOL_NAME, options);
                     open(&key, &growing, &mut files, &mut writers).map_err(RewriteError::Io)?;
                     keys.push(key);
@@ -430,7 +438,7 @@ pub fn split_reads_to(
     };
     run()?;
     let mut done = Vec::with_capacity(files.len());
-    for (writer, (path, scratch, index)) in writers.into_iter().zip(files) {
+    for ((writer, _), (path, scratch, index)) in writers.into_iter().zip(files) {
         let (out, bai) = if index {
             let (out, bai) = writer.finish_with_index().map_err(RewriteError::Io)?;
             (out, Some(bai))

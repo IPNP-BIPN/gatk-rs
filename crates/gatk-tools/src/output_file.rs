@@ -81,14 +81,15 @@ pub fn variant_format(output: &str) -> Option<VariantFormat> {
 }
 
 /// `output` opened as the reference opens it: made when it is not there, emptied when it is.
-pub fn open(output: &Path) -> io::Result<Box<dyn Write>> {
+pub fn open(output: &Path) -> io::Result<Box<dyn Write + Send>> {
     let special = special(output);
-    let opened: Box<dyn Write> = if names(output).any(|name| name == Path::new("/dev/stdout")) {
-        // Not opened again: on Linux that would start over what is already in the file.
-        Box::new(io::stdout())
-    } else {
-        Box::new(File::create(output)?)
-    };
+    let opened: Box<dyn Write + Send> =
+        if names(output).any(|name| name == Path::new("/dev/stdout")) {
+            // Not opened again: on Linux that would start over what is already in the file.
+            Box::new(io::stdout())
+        } else {
+            Box::new(File::create(output)?)
+        };
     if special {
         FILLED.set(FILLED.get() + 1);
     }
@@ -154,6 +155,16 @@ impl Scratch {
         let mut to = open(output)?;
         io::copy(&mut from, &mut to)?;
         to.flush()
+    }
+
+    /// The finished file takes `output`'s name, as the one that Disq joins from its parts does:
+    /// what a link of that name leads to, or the file under another name, is left alone.
+    pub fn take_name(self, output: &Path) -> io::Result<()> {
+        if special(output) || std::fs::rename(&self.0, output).is_err() {
+            return self.put_in_place(output);
+        }
+        FILLED.set(FILLED.get() + 1);
+        Ok(())
     }
 
     /// Whether nothing is lost when this file takes `output`'s name: nothing has it, or a plain
@@ -273,6 +284,21 @@ mod tests {
         fill(&path("group"), "kept").unwrap();
         let kept = std::fs::metadata(path("group")).unwrap().permissions();
         assert_eq!((kept.mode() & 0o777, read("group")), (0o660, "kept".into()));
+
+        for (name, old, kept) in [
+            ("link", "target", "linked"),
+            ("dangling", "made", "made"),
+            ("one", "other", "both"),
+        ] {
+            let (scratch, mut file) = Scratch::create(&path(name)).unwrap();
+            file.write_all(b"in its place").unwrap();
+            scratch.take_name(&path(name)).unwrap();
+            assert!(!path(name).is_symlink());
+            assert_eq!(
+                (read(name), read(old)),
+                ("in its place".into(), kept.into())
+            );
+        }
 
         // A scratch file that is dropped leaves the output alone.
         drop(Scratch::create(&path("group")).unwrap());

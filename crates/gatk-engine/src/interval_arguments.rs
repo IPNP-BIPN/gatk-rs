@@ -324,7 +324,11 @@ fn resolve_query(
     header: &SamHeader,
 ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
     let path = std::path::Path::new(query);
-    if path.exists() || crate::interval_args::has_gatk_interval_file_extension(query) {
+    // The removed `a;b` is refused there before anything is opened.
+    if query.contains(';')
+        || path.exists()
+        || crate::interval_args::has_gatk_interval_file_extension(query)
+    {
         return crate::interval_args::parse_interval_arguments(
             query,
             header,

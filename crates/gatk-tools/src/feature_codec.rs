@@ -40,6 +40,11 @@ pub enum Codec {
 /// `VCFCodec.VCF4_MAGIC_HEADER`, which `canDecode` compares the file's first bytes with.
 pub const VCF4_MAGIC_HEADER: &str = "##fileformat=VCFv4";
 
+/// Whether `VCF3Codec` is the codec of the file at `path`.
+pub fn is_vcf3(path: &str) -> bool {
+    file_head(path).is_some_and(|head| gatk_engine::vcf3::can_decode(&head))
+}
+
 /// `FeatureManager.getCodecForFile`, for the two formats this port reads.
 ///
 /// `VCFCodec.canDecode` reads the file's first bytes, plain or through BGZF, whatever it is called,
@@ -66,7 +71,7 @@ pub fn codec_for(path: &str) -> Option<Codec> {
 // shortcut: a VCF named `.bed` takes the VCF codec where GATK refuses it as claimed by two
 // codecs, upgrade if that refusal is ever needed.
 pub fn codec_of(head: &[u8], file_name: &str) -> Option<Codec> {
-    if head.starts_with(VCF4_MAGIC_HEADER.as_bytes()) {
+    if head.starts_with(VCF4_MAGIC_HEADER.as_bytes()) || gatk_engine::vcf3::can_decode(head) {
         Some(Codec::Vcf)
     } else if codec_by_name(file_name) == Some(Codec::Bed) {
         Some(Codec::Bed)
@@ -168,6 +173,33 @@ fn end_attribute(info: &str) -> Option<i32> {
     info.split(';')
         .find_map(|field| field.strip_prefix("END="))
         .and_then(|value| value.parse().ok())
+}
+
+/// `VCFHeader.checkForDeprecatedGenotypeLikelihoodsKey`: a header that declares `GL` and no `PL`
+/// declares `PL` last, the key htsjdk holds a genotype's likelihoods under.
+///
+/// Here and not in htsjdk-rs's reader, where decision 0056 stops new work.
+///
+/// shortcut: a malformed record of a text read whole is then said to be one line further; count the
+/// added line out of the message if a refusal is ever compared to the line number.
+pub fn declare_pl(mut text: String) -> String {
+    let (mut end, mut gl, mut pl) = (0, false, false);
+    for line in text
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with("##"))
+    {
+        end += line.len();
+        gl |= line.starts_with("##FORMAT=<ID=GL,");
+        pl |= line.starts_with("##FORMAT=<ID=PL,");
+    }
+    if gl && !pl {
+        text.insert_str(
+            end,
+            "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized, Phred-scaled \
+             likelihoods for genotypes as defined in the VCF specification\">\n",
+        );
+    }
+    text
 }
 
 #[cfg(test)]

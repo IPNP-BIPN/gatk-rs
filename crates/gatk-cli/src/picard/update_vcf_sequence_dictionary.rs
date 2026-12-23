@@ -7,13 +7,15 @@
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::Thrown;
-use gatk_tools::picard_update_vcf_dictionary::{read_dictionary, update, updated_header, Sequence};
+use gatk_tools::picard_update_vcf_dictionary::{update, updated_header, Sequence};
+use htsjdk_bam::header::SequenceRecord;
 
 use super::{
-    assert_readable, assert_writable, index_needs_dictionary, output_type, read_refusal, thrown,
-    vcf_header, vcf_lines, vcf_text, write_vcf, VcfStream,
+    assert_readable, assert_writable, header_as_read, index_needs_dictionary, output_type,
+    read_refusal, thrown, vcf_lines, vcf_text, write_vcf, VcfStream,
 };
-use crate::runners::{argument, flag, java_path_uri, unread_vcf};
+use crate::runners::reads_input::stringency;
+use crate::runners::{argument, extracted_dictionary, flag};
 use crate::vcf_stream::{Body, Records};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -23,8 +25,15 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     assert_readable(&input)?;
     assert_readable(&source)?;
     assert_writable(&output)?;
+    header_as_read(&input, &[&output])?;
 
-    let dictionary = extract_dictionary(&source)?;
+    let sequence = |record: SequenceRecord| Sequence {
+        length: record.length.into(),
+        assembly: record.attributes.get("AS").map(str::to_string),
+        name: record.name,
+    };
+    let dictionary: Option<Vec<Sequence>> = extracted_dictionary(&source, stringency(parser))?
+        .map(|sequences| sequences.into_iter().map(sequence).collect());
     if let Some(sequences) = &dictionary {
         if streamed(parser, &input, &output, sequences).is_some() {
             return Ok(0);
@@ -69,37 +78,4 @@ fn streamed(parser: &Parser, input: &str, output: &str, dictionary: &[Sequence])
         out.write(&record.ok()?)?;
     }
     out.finish(parser)
-}
-
-/// `SAMSequenceDictionaryExtractor.extractDictionary`, `None` for a VCF with no contig lines.
-fn extract_dictionary(path: &str) -> Result<Option<Vec<Sequence>>, Thrown> {
-    let read = |path: &str| {
-        std::fs::read_to_string(path)
-            .map_err(|error| thrown("java.io.UncheckedIOException", format!("{path}: {error}")))
-    };
-    let lower = path.to_lowercase();
-    for extension in [".fasta", ".fa", ".fna"] {
-        if let Some(stem) = lower.strip_suffix(extension) {
-            let beside = format!("{}.dict", &path[..stem.len()]);
-            return Ok(Some(read_dictionary(&read(&beside)?)));
-        }
-    }
-    if lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") {
-        let header = vcf_header(path)?;
-        let file = gatk_engine::feature_reader::read_vcf(&header)
-            .map_err(|failure| unread_vcf(&java_path_uri(path), &header, failure))?;
-        return Ok(
-            gatk_tools::vcf_to_interval_list::dictionary(&file.header).map(|sequences| {
-                sequences
-                    .into_iter()
-                    .map(|sequence| Sequence {
-                        name: sequence.name,
-                        length: sequence.length,
-                        assembly: sequence.assembly,
-                    })
-                    .collect()
-            }),
-        );
-    }
-    Ok(Some(read_dictionary(&read(path)?)))
 }

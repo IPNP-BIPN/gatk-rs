@@ -22,6 +22,7 @@
 //!  * **the indel qualities are Q45 by default.** A read without `BI`/`BD` tags gets a flat
 //!    array, so a pileup can report an insertion quality for a read that never had one.
 
+use crate::java_exception::at;
 use crate::read_utils;
 use htsjdk_bam::cigar::{CigarElement, Op};
 use htsjdk_bam::record::BamRecord;
@@ -115,7 +116,7 @@ impl<'a> PileupElement<'a> {
         if self.is_deletion() {
             DELETION_BASE
         } else {
-            self.read.read_bases[self.offset as usize]
+            at(&self.read.read_bases, self.offset)
         }
     }
 
@@ -123,7 +124,7 @@ impl<'a> PileupElement<'a> {
         if self.is_deletion() {
             DELETION_QUAL
         } else {
-            self.read.base_qualities[self.offset as usize]
+            at(&self.read.base_qualities, self.offset)
         }
     }
 

@@ -94,7 +94,9 @@
 //!   Java's `IntStream.range(..).map(..).sum()`;
 //! - a function's last expression is its return value; `return` is only written for early exits.
 
-/// What the combinatorics and the subsetting that calls it refuse, in the reference's classes.
+/// What the combinatorics refuses, as the reference's `IllegalArgumentException`s, and what
+/// `AlleleSubsettingUtils.subsetSACAlleles` meets in a genotype's strand counts, which it does not
+/// check: the exceptions of the Java it is written with, which stop the run as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenotypeIndexError {
     /// `Utils.validateArg((alleleCountArray.length & 1) == 0, ...)`. Of the reference's checks in
@@ -105,10 +107,14 @@ pub enum GenotypeIndexError {
     TooManyGenotypes { ploidy: usize, alleles: usize },
     /// htsjdk's `GenotypeLikelihoods.numLikelihoods` of a call without alleles.
     NoPloidy { alleles: usize },
-    /// An `AD` or a `SAC` with fewer values than the alleles of its record ask for.
-    IndexOutOfBounds { index: usize, length: usize },
-    /// `Integer.parseInt` of a `SAC` value.
+    /// `Integer.parseInt` over one strand count of a genotype's `SAC`. The attribute is a `String`
+    /// when the genotype was read from a file, and `getSACs` splits it at its commas; a missing value
+    /// among the counts (`3,.,0,1`) is no integer.
     NotAnInteger(String),
+    /// An `AD` or a `SAC` with fewer values than its record's alleles ask for. `makeNewSACs` reads
+    /// two counts for each allele kept without looking at the array's length: too short an array is
+    /// refused when an allele past its end is kept, and passes otherwise.
+    IndexOutOfBounds { index: usize, length: usize },
 }
 
 impl GenotypeIndexError {
@@ -135,8 +141,8 @@ impl GenotypeIndexError {
         }
     }
 
-    /// The first two are `Utils.validateArg`, which throws `IllegalArgumentException`, as htsjdk
-    /// does for the third.
+    /// The refusals of the index are `Utils.validateArg`, which throws `IllegalArgumentException`, as
+    /// htsjdk does of a call without alleles; the others are thrown by the Java library itself.
     pub fn java_class(&self) -> &'static str {
         match self {
             GenotypeIndexError::OddLengthCounts

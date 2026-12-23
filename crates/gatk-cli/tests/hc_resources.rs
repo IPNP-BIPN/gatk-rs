@@ -5,9 +5,10 @@
 //! and resource VCFs written from a first plain run's calls: `--dbsnp` alone, beside comparisons
 //! (untagged, tagged, the dbSNP file itself, and tagged `DB`, which is refused), in GVCF mode, and
 //! `--population-callset` in VCF, GVCF and base-pair-resolution mode, with and without reference
-//! samples assumed, and RampedHaplotypeCaller with all three. Each output is compared from its
-//! ##INFO and ##FORMAT lines to its last record; an untagged comparison is named by its absolute
-//! path, so the oracle's directory is read as this test's.
+//! samples assumed, and RampedHaplotypeCaller with all three. Then a callset of one record at a
+//! time, its AC, MLEAC and AN in every shape the priors read or refuse (4.7.0.0). Each output is
+//! compared from its ##INFO and ##FORMAT lines to its last record; an untagged comparison is named
+//! by its absolute path, so the oracle's directory is read as this test's.
 
 use gatk_corpus as corpus;
 
@@ -105,7 +106,7 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     let (db, co, po) = (resource("dbsnp"), resource("comp"), resource("population"));
     let (db, co, po) = (db.as_str(), co.as_str(), po.as_str());
     let gvcf = ["-ERC", "GVCF", "--sample-name", "s1", "-L", "chr1"];
-    let runs: Vec<Run<'_>> = vec![
+    let mut runs: Vec<Run<'_>> = vec![
         ("hc-plain", "HaplotypeCaller", e2e, vec![]),
         ("hc-dbsnp", "HaplotypeCaller", e2e, vec!["--dbsnp", db]),
         (
@@ -194,6 +195,17 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             .concat(),
         ),
     ];
+    let callsets: Vec<(String, String)> = (text.lines())
+        .filter_map(|line| Some(line.strip_prefix("vcf\t")?.split_once('=')?.0))
+        .filter(|name| !["dbsnp", "comp", "population"].contains(name))
+        .map(|name| (format!("hc-population-{name}"), resource(name)))
+        .collect();
+    assert_eq!(callsets.len(), 18);
+    for (label, path) in &callsets {
+        let extra = "-ERC BP_RESOLUTION --sample-name s1 -L chr1:299-301".split(' ');
+        let extra = ["--population-callset", path].into_iter().chain(extra);
+        runs.push((label, "HaplotypeCaller", e2e, extra.collect()));
+    }
     let oracle_dir = "/work/hc-resources-dump/";
     let our_dir = format!("{}/", dir.to_string_lossy());
     for (case, tool, (bam, reference), extra) in runs {
@@ -216,8 +228,9 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             .lines()
             .find_map(|line| line.strip_prefix(&format!("error\t{case}\t")));
         if let Some(refusal) = refusal {
-            let message = refusal.split_once(':').expect("a class and a message").1;
-            assert_ne!(outcome.status, 0, "{case} should be refused");
+            let (class, message) = refusal.split_once(':').expect("a class and a message");
+            let user = class == "org.broadinstitute.hellbender.exceptions.UserException";
+            assert_eq!(outcome.status, if user { 2 } else { 3 }, "{case}");
             assert!(
                 outcome.stderr.contains(message),
                 "{case}: {}",

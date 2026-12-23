@@ -41,10 +41,9 @@ use htsjdk_vcf::encoder::VcfEncoder;
 use htsjdk_vcf::header::HeaderLine;
 
 use super::super::output_type;
-use super::block;
+use super::{block, given};
 use crate::runners::{
-    argument, dictionary_from_any, flag, header_dictionary, java_absolute_path, modified_millis,
-    output_compression, OnTheFlyIndex,
+    flag, header_dictionary, java_absolute_path, modified_millis, output_compression, OnTheFlyIndex,
 };
 use crate::vcf_stream::{Body, Records};
 
@@ -69,16 +68,7 @@ pub(super) fn split(parser: &Parser, input: &str, snp_output: &str, indel_output
 fn run(parser: &Parser, input: &str, outputs: [&str; 2], create_index: bool) -> Option<()> {
     output_type(outputs[0]).ok()?;
     output_type(outputs[1]).ok()?;
-    let given: Option<Vec<(String, i32)>> = match argument(parser, "SEQUENCE_DICTIONARY") {
-        None => None,
-        Some(path) => Some(
-            dictionary_from_any(&path)
-                .ok()?
-                .into_iter()
-                .map(|record| (record.name.clone(), record.length))
-                .collect(),
-        ),
-    };
+    let given = given(parser).ok()?;
     let strict = flag(parser, "STRICT");
 
     let mut lines = Lines::open(input)?;

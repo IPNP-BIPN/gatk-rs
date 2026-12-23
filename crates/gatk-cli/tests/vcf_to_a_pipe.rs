@@ -1,7 +1,9 @@
 //! A VCF written to a named pipe or to standard output arrives whole and once, whichever writer the
 //! tool uses. Measured in GATK 4.7.0.0: every record reaches a pipe, then the index is refused (exit
 //! 3), unless `--create-output-variant-index false`. Of any output GATK opens and empties what is
-//! there, so a link stays a link and a file keeps its mode and its other names.
+//! there, so a link stays a link and a file keeps its mode and its other names. A Spark tool's is
+//! joined from its parts, and takes the name from what had it; a pipe too, whose reader gets nothing,
+//! where the port writes into the pipe.
 #![cfg(unix)]
 
 use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
@@ -227,26 +229,35 @@ fn an_output_stays_what_it_was() {
         run(&output("new"));
         let expected = read("new");
         assert!(!expected.is_empty(), "{tool} wrote nothing");
+        let opened = !tool.ends_with("Spark");
 
         let old = "old\n".repeat(10_000);
         std::fs::write(output("target"), &old).expect("a target");
         symlink(output("target"), output("link")).expect("a link");
         run(&output("link"));
         let kind = std::fs::symlink_metadata(output("link")).expect("the link");
-        assert!(kind.is_symlink(), "{tool} replaced the link");
-        assert_eq!(read("target"), expected, "{tool} through a link");
+        assert_eq!(kind.is_symlink(), opened, "{tool} replaced the link");
+        assert_eq!(read("link"), expected, "{tool} in a link's place");
+        assert_eq!(read("target") == expected, opened, "{tool} through a link");
 
         std::fs::write(output("one"), &old).expect("a file");
         std::fs::hard_link(output("one"), output("other")).expect("its other name");
         run(&output("one"));
-        assert_eq!(read("other"), expected, "{tool} under the other name");
+        assert_eq!(read("one"), expected, "{tool} over a name");
+        assert_eq!(
+            read("other") == expected,
+            opened,
+            "{tool} under the other name"
+        );
 
         std::fs::write(output("shared"), &old).expect("a file");
         let shared = std::fs::Permissions::from_mode(0o660);
         std::fs::set_permissions(output("shared"), shared).expect("its mode");
         run(&output("shared"));
         let kept = std::fs::metadata(output("shared")).expect("the output");
-        assert_eq!(kept.mode() & 0o777, 0o660, "{tool} changed the mode");
+        let new = std::fs::metadata(output("new")).expect("a new file");
+        let mode = if opened { 0o660 } else { new.mode() & 0o777 };
+        assert_eq!(kept.mode() & 0o777, mode, "{tool} over a file's mode");
         assert_eq!(read("shared"), expected, "{tool} over a file");
 
         let made = Command::new("mkfifo").arg(output("pipe")).status();

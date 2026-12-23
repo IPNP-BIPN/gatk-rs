@@ -650,7 +650,9 @@ pub fn allele_specific_filtering_with<T: RecalRecord + AllelicRecalRecord>(
             best_lod = lod;
         }
         annotations.filter_status.push(cut.filter(lod));
-        annotations.vqslod.push(format!("{lod:.4}"));
+        annotations
+            .vqslod
+            .push(gatk_engine::java_format::format_decimals(lod, 4));
         annotations
             .culprit
             .push(recal.culprit().unwrap_or_else(|| ".".to_string()));

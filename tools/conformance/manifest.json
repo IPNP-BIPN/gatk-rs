@@ -1341,7 +1341,7 @@
         {
           "dump": "JexlFilterDump",
           "golden": "crates/gatk-readfilter/tests/data/jexl_filter.txt.gz",
-          "why": "From the pinned container on a real x86-64 runner: 186 evaluations and 186 filter decisions over 6 reads. It corrected the port on the sharpest point: an absent tag does not evaluate to null. Interpreter.visit(ASTIdentifier) throws JexlException.Variable when the value is null and context.has(name) is false, and setLenient(false) makes the engine strict, so even ZZ == null throws rather than answering true. An absent tag can never be tested for."
+          "why": "From the pinned container on a real x86-64 runner: 186 evaluations and 186 filter decisions over 6 reads. It corrected the port on the sharpest point: an absent tag does not evaluate to null. Interpreter.visit(ASTIdentifier) throws JexlException.Variable when the value is null and context.has(name) is false, and setLenient(false) makes the engine strict, so even ZZ == null throws rather than answering true. An absent tag can never be tested for. Since 2026-12-23 the dump also runs the engine by itself: 3,449 expressions over sixteen typed values, 443 of them written out and 3,006 drawn from the grammar, each with its value and class or the message of its exception. That corrected the port on and, or, not and the other operators in words, which it refused, on % of a negative integer, on the truth of a text, and on chained comparisons, which JEXL does not parse."
         }
       ]
     },
@@ -5915,7 +5915,7 @@
         {
           "dump": "FilterAlignmentArtifactsDump",
           "golden": "crates/gatk-tools/tests/data/filter_alignment_artifacts.txt.gz",
-          "why": "Fifteen read-and-variant pairs through `supportsVariant` and thirteen sets of constructed alignments through `findJointAlignments`, both of them public and both decidable without an aligner. The realignment itself is not measured here: it is BWA's, and the assembly that produces the unitigs is the Mutect2 assembler's. What is measured is the two rules the tool owns. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 33029059438, and byte for byte what this laptop produced."
+          "why": "Fifteen read-and-variant pairs through `supportsVariant` and thirteen sets of constructed alignments through `findJointAlignments`, both of them public and both decidable without an aligner. The realignment itself is not measured here: the unitigs are the consensus of the supporting reads' pileups, BWA aligns them, and the tool's covering array and GATK's own test of it run both. What is measured is two rules the tool owns. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 33029059438, and byte for byte what this laptop produced."
         }
       ]
     },
@@ -6155,7 +6155,7 @@
         {
           "dump": "GenotypeGVCFsDump",
           "golden": "crates/gatk-tools/tests/data/genotype_gvcfs.txt.gz",
-          "why": "A five-base reference block and five variants covering a confident heterozygote, a confident homozygote, a site whose best likelihood is the reference, a marginal site three points from one, and a site with an alternate no sample carries, run six ways: the default, all sites, two calling thresholds either side of the marginal site's quality, the raw annotations kept, and a ploidy of one. The block is five bases because --include-non-variant-sites expands it one record per base. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 33066147023, and byte for byte what this laptop produced."
+          "why": "A five-base reference block and five variants covering a confident heterozygote, a confident homozygote, a site whose best likelihood is the reference, a marginal site three points from one, and a site with an alternate no sample carries, run six ways: the default, all sites, two calling thresholds either side of the marginal site's quality, the raw annotations kept, and a ploidy of one. The block is five bases because --include-non-variant-sites expands it one record per base. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 33066147023, and byte for byte what this laptop produced. Then a trio whose records reach both ends of the contig, with one repeated unit lost and gained and a SNP under a deletion, run nine ways with the annotations -A takes and no reads: those of the site, the flow ones with and without a flow order and past the window, those that need reads and write nothing, and the two that throw."
         }
       ]
     },
@@ -8127,20 +8127,21 @@
         "HaplotypeCaller",
         "RampedHaplotypeCaller"
       ],
-      "why": "--dbsnp, --comparison and --population-callset (G3.2o, #1349). The overlap annotator is the comparisons under their tags (an untagged one under its absolute path), then dbSNP under DB, a comparison naming the dbSNP file itself being renamed DB and one tagged DB refused; at each call the records starting where it does give the rsID (the ID column) and the flags, with a standard header line for DB and a membership flag otherwise. --population-callset turns the reference-confidence model's posteriors on for every block and every call it emits, the priors from the callset's records that start there or from --num-reference-samples-if-no-call, with the model's fixed options: a call gains PP, PG and recomputed AC, AF and AN, its genotype and GQ from the posteriors, and a hom-ref block gains PP, which the GVCF block combiner keeps as an element-wise minimum and from which it takes GQ. VCF mode only gains the header lines. Resources written from a first plain run's calls over HcEndToEndDump's reads; HaplotypeCaller in VCF, GVCF and base-pair-resolution mode and RampedHaplotypeCaller.",
+      "why": "--dbsnp, --comparison and --population-callset (G3.2o, #1349). The overlap annotator is the comparisons under their tags (an untagged one under its absolute path), then dbSNP under DB, a comparison naming the dbSNP file itself being renamed DB and one tagged DB refused; at each call the records starting where it does give the rsID (the ID column) and the flags, with a standard header line for DB and a membership flag otherwise. --population-callset turns the reference-confidence model's posteriors on for every block and every call it emits, the priors from the callset's records that start there or from --num-reference-samples-if-no-call, with the model's fixed options: a call gains PP, PG and recomputed AC, AF and AN, its genotype and GQ from the posteriors, and a hom-ref block gains PP, which the GVCF block combiner keeps as an element-wise minimum and from which it takes GQ. VCF mode only gains the header lines. Resources written from a first plain run's calls over HcEndToEndDump's reads; HaplotypeCaller in VCF, GVCF and base-pair-resolution mode and RampedHaplotypeCaller. Then 18 callsets of one record, whose MLEAC or AC and AN are read, defaulted or refused: another number of counts than alternates is a UserException, a value that is no integer a NumberFormatException, a list for AN a ClassCastException, another reference an IllegalStateException.",
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 17,
+      "expect_rows": 53,
       "expect_contains": [
         "error\thc-comp-tagged-db\torg.broadinstitute.hellbender.exceptions.GATKException:The map of overlaps must not contain DB",
+        "error\thc-population-one-count-for-two\torg.broadinstitute.hellbender.exceptions.UserException:Variant does not contain the same number of MLE allele counts as alternate alleles for record at chr1:300",
         "GT:DP:GQ:MIN_DP:PL:PP"
       ],
       "cases": [
         {
           "dump": "HcResourcesDump",
           "golden": "crates/gatk-tools/tests/data/hc_resources.txt.gz",
-          "why": "From the pinned container on a real x86-64 runner, the candidate artefact of run 38542209638, byte for byte the local dump."
+          "why": "The first 17 rows are from the pinned container on a real x86-64 runner, the candidate artefact of run 38542209638, byte for byte the local dump. The callsets of one record are from the local dump under GATK 4.7.0.0, which left those 17 as they were: pending their first x86-64 run."
         }
       ]
     },
@@ -8230,11 +8231,11 @@
         "ClipReads",
         "CountReads"
       ],
-      "why": "ReadsPathDataSource with several inputs: SamFileHeaderMerger's header (a fresh @HD with GO:none, read groups and programs sorted by id, a colliding id renamed .1, an identical one collapsed, a PP following its program's new id, every input's comments) and MergingSamRecordIterator's records (coordinate order across inputs, each input's unmapped reads last, a tie between equal records broken as its priority queue breaks it, and with a collision every record's RG and PG set again, an undeclared read group dropped so the wellformed filter drops the read). Both input orders, an interval, CountReads, and a program whose PP names no program refused.",
+      "why": "ReadsPathDataSource with several inputs: SamFileHeaderMerger's header (a fresh @HD with GO:none, read groups and programs sorted by id, a colliding id renamed .1, an identical one collapsed, a PP following its program's new id, every input's comments) and MergingSamRecordIterator's records (coordinate order across inputs, each input's unmapped reads last, a tie between equal records broken as its priority queue breaks it, and with a collision every record's RG and PG set again, an undeclared read group dropped so the wellformed filter drops the read). Both input orders, an interval, CountReads, and a program whose PP names no program refused. Inputs whose dictionaries differ too: merged, ordered by the merged dictionary's places, asked only for the intervals within their own contigs, and refused where two contigs change places; and inputs in no common order, which are counted, SO:unknown refused.",
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 9,
+      "expect_rows": 32,
       "expect_contains": [
         "out\tab=",
         "count\tab\t11"
@@ -8882,6 +8883,113 @@
       ]
     },
     {
+      "id": "read-inputs",
+      "status": "oracle-backed",
+      "title": "reads and reads files at the edges of the formats",
+      "harness": "tools/argument-conformance",
+      "tools": [
+        "AddFlowBaseQuality",
+        "AddFlowSNVQuality",
+        "AnalyzeCovariates",
+        "ApplyBQSR",
+        "BaseRecalibrator",
+        "CRAMIssue8768Detector",
+        "CheckPileup",
+        "ClipReads",
+        "CompareBaseQualities",
+        "CountBases",
+        "CountReads",
+        "CountReadsSpark",
+        "FixMisencodedBaseQualityReads",
+        "FlagStat",
+        "HaplotypeCaller",
+        "LeftAlignIndels",
+        "Pileup",
+        "PostProcessReadsForRSEM",
+        "PrintDistantMates",
+        "PrintFileDiagnostics",
+        "PrintReads",
+        "PrintReadsHeader",
+        "PrintReadsSpark",
+        "ReadAnonymizer",
+        "SplitCRAM",
+        "SplitNCigarReads",
+        "SplitReads",
+        "UnmarkDuplicates",
+        "UpdateVCFSequenceDictionary",
+        "UpdateVcfSequenceDictionary"
+      ],
+      "compare": {
+        "mode": "lines"
+      },
+      "why": "What GATK answers for a reads file or a read that is damaged, unusual or out of the tool's range: which refusal, with which class and words, or which records. The inputs are the files of tools/argument-conformance/read_inputs and the cases its cases.txt, one command line each; the port's test reads the same files.",
+      "cases": [
+        {
+          "dump": "ReadInputsDump",
+          "golden": "crates/gatk-cli/tests/data/read_inputs.txt.gz",
+          "why": "One command line per case, with the refusal or the text files it left. From GATK 4.7.0.0 locally."
+        }
+      ],
+      "java_props": [
+        "-Duser.language=en",
+        "-Duser.country=US",
+        "-Dsamjdk.use_libdeflate=false",
+        "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED",
+        "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED",
+        "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",
+        "--add-opens=java.base/java.io=ALL-UNNAMED",
+        "--add-opens=java.base/java.net=ALL-UNNAMED",
+        "--add-opens=java.base/java.nio=ALL-UNNAMED",
+        "--add-opens=java.base/java.util=ALL-UNNAMED",
+        "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED",
+        "--add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED",
+        "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
+        "--add-opens=java.base/sun.nio.cs=ALL-UNNAMED",
+        "--add-opens=java.base/sun.security.action=ALL-UNNAMED",
+        "--add-opens=java.base/sun.util.calendar=ALL-UNNAMED",
+        "--add-opens=java.base/sun.nio.fs=ALL-UNNAMED",
+        "--add-opens=java.base/java.nio.channels.spi=ALL-UNNAMED",
+        "--add-opens=java.base/jdk.internal.ref=ALL-UNNAMED",
+        "--add-opens=java.base/java.lang.ref=ALL-UNNAMED",
+        "--add-opens=java.base/java.util.zip=ALL-UNNAMED",
+        "--add-opens=java.base/java.util.jar=ALL-UNNAMED",
+        "--add-opens=java.base/java.nio.file.attribute=ALL-UNNAMED",
+        "--add-opens=java.base/jdk.internal.loader=ALL-UNNAMED",
+        "--add-opens=java.base/sun.net.www.protocol.jar=ALL-UNNAMED",
+        "--add-opens=java.base/sun.invoke.util=ALL-UNNAMED",
+        "--add-opens=java.base/java.util.concurrent.locks=ALL-UNNAMED",
+        "--add-opens=java.base/java.security=ALL-UNNAMED",
+        "--add-opens=java.base/sun.reflect.annotation=ALL-UNNAMED",
+        "--add-opens=java.base/java.text=ALL-UNNAMED",
+        "--add-opens=java.base/java.nio.charset=ALL-UNNAMED",
+        "--add-opens=java.base/sun.reflect.generics.reflectiveObjects=ALL-UNNAMED",
+        "--add-opens=java.management/com.sun.jmx.mbeanserver=ALL-UNNAMED",
+        "--add-opens=java.management/javax.management=ALL-UNNAMED",
+        "--add-opens=java.base/java.util.regex=ALL-UNNAMED",
+        "--add-opens=java.base/sun.util.locale=ALL-UNNAMED",
+        "--add-opens=java.base/jdk.internal.math=ALL-UNNAMED",
+        "--add-opens=java.xml/com.sun.xml.internal.stream.util=ALL-UNNAMED",
+        "--add-opens=java.base/java.time=ALL-UNNAMED",
+        "--add-opens=java.base/sun.reflect.generics.factory=ALL-UNNAMED",
+        "--add-opens=java.base/java.nio.channels=ALL-UNNAMED",
+        "--add-opens=java.base/sun.security.util=ALL-UNNAMED",
+        "--add-opens=java.base/java.time.zone=ALL-UNNAMED",
+        "--add-opens=java.base/sun.reflect.generics.scope=ALL-UNNAMED",
+        "--add-opens=java.base/sun.reflect.generics.tree=ALL-UNNAMED",
+        "--add-opens=java.management/com.sun.jmx.interceptor=ALL-UNNAMED",
+        "--add-opens=java.management/javax.management.openmbean=ALL-UNNAMED",
+        "--add-opens=java.management/sun.management=ALL-UNNAMED",
+        "--add-opens=jdk.management/com.sun.management.internal=ALL-UNNAMED",
+        "--add-opens=jdk.management.jfr/jdk.management.jfr=ALL-UNNAMED",
+        "--add-opens=jdk.jfr/jdk.jfr.internal.management=ALL-UNNAMED",
+        "--add-opens=java.base/jdk.internal.module=ALL-UNNAMED",
+        "--add-opens=java.base/java.lang.module=ALL-UNNAMED",
+        "--add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED",
+        "-XX:-OmitStackTraceInFastThrow"
+      ]
+    },
+    {
       "id": "port-limitations",
       "status": "oracle-backed",
       "needs_fixtures": true,
@@ -8992,6 +9100,30 @@
           "dump": "GcnvPloidyPathsDump",
           "golden": "crates/gatk-tools/tests/data/gcnv_ploidy_paths.txt.gz",
           "why": "Made under amd64 emulation, and compared here with what a real x86-64 runner computes."
+        }
+      ]
+    },
+    {
+      "id": "jexl-variants",
+      "title": "JEXL expressions over records and genotypes, through the two tools that take them",
+      "status": "oracle-backed",
+      "harness": "tools/readfilter-conformance",
+      "tools": [
+        "VariantFiltration",
+        "SelectVariants"
+      ],
+      "why": "The names of a VariantContext answer with the types htsjdk holds (a count is an Integer, an INFO field a String, a field of several values an ArrayList, a flag a Boolean, vc and g objects whose methods are called), so the same expression that reads a tag of a read behaves otherwise here. The two tools also treat the engine's exceptions differently: SelectVariants makes a user error of them, VariantFiltration has silenced the engine and counts a missing value, and what the engine does not wrap ends both. A dotted name is looked up a step at a time and then whole, which is how an INFO field with a dot in its name is read. Several expressions are evaluated in the order of a HashMap of their names, which decides which one is reported when two fail.",
+      "java_props": [
+        "-XX:-OmitStackTraceInFastThrow"
+      ],
+      "compare": {
+        "mode": "lines"
+      },
+      "cases": [
+        {
+          "dump": "JexlVariantsDump",
+          "golden": "crates/gatk-cli/tests/data/jexl_variants.txt.gz",
+          "why": "281 expressions over 24 records of two samples, each through SelectVariants (record, genotype, record after a subset) and VariantFiltration (record, genotype), and ten command lines with several expressions."
         }
       ]
     }

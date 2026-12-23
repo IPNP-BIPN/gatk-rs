@@ -15,10 +15,14 @@
 //!    source is bounded before the traversal starts, and unplaced unmapped reads are excluded
 //!    unless the user asked for them by name.
 
+use std::borrow::Borrow;
+use std::rc::Rc;
+
 use gatk_engine::context::ReferenceContext;
 use gatk_engine::interval::SimpleInterval;
+use gatk_engine::lean_record::{AsRead, Fields, Lean};
 use gatk_engine::read;
-use gatk_engine::reads::{ReadsDataSource, ReadsError};
+use gatk_engine::reads::{ReadsDataSource, ReadsError, Records};
 use gatk_engine::reference::ReferenceFileSource;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -103,48 +107,114 @@ pub fn traverse_iter<'a, F>(
     source: &'a ReadsDataSource,
     intervals: &[SimpleInterval],
     traverse_unmapped: bool,
-    mut filter: F,
+    filter: F,
 ) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a, ReadsError>
 where
     F: FnMut(&BamRecord) -> bool + 'a,
 {
-    let traverse_unmapped = traverse_unmapped || source.traverses_unmapped();
-    let bounded = !intervals.is_empty() || traverse_unmapped;
-    let first = if !bounded {
-        Some(source.records_all()?)
-    } else if intervals.is_empty() {
-        None
-    } else {
-        Some(source.query_iter(intervals)?)
+    traverse_as(
+        source,
+        intervals,
+        traverse_unmapped,
+        |records| records,
+        filter,
+    )
+}
+
+/// [`traverse_iter`], the reads as [`Records::lean`] gives them. `filter` looks at `fields` too.
+pub fn traverse_lean<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    fields: Fields,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<Rc<BamRecord>, ReadsError>> + 'a, ReadsError> {
+    let lean = move |records: Records<'a>| records.lean(fields);
+    traverse_as(source, intervals, false, lean, filter)
+}
+
+/// [`traverse_iter`], the reads as [`Records::next_as_read`] gives them. `filter` looks at
+/// `fields`.
+pub fn traverse_as_read<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    fields: Fields,
+    rewrite: impl Fn(&[u8], &BamRecord) -> Option<Box<[u8]>> + Clone + 'a,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<AsRead, ReadsError>> + 'a, ReadsError> {
+    let as_read = move |mut records: Records<'a>| {
+        let (mut lean, rewrite) = (Lean::new(fields), rewrite.clone());
+        std::iter::from_fn(move || records.next_as_read(&mut lean, &rewrite))
     };
-    let mut unmapped = (bounded && traverse_unmapped).then_some(());
-    let mut current = first;
+    traverse_as(source, intervals, false, as_read, filter)
+}
+
+/// [`traverse_iter`], the reads as [`Records::with_ordered_tags`] gives them.
+pub fn traverse_with_ordered_tags<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    changed: bool,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a, ReadsError> {
+    let ordered = move |records: Records<'a>| records.with_ordered_tags(changed);
+    traverse_as(source, intervals, false, ordered, filter)
+}
+
+/// [`traverse_iter`], the reads as `read` takes them from the file's records.
+pub fn traverse_as<'a, T, R>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    traverse_unmapped: bool,
+    read: impl Fn(Records<'a>) -> R + 'a,
+    mut filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<T, ReadsError>> + 'a, ReadsError>
+where
+    T: Borrow<BamRecord> + 'a,
+    R: Iterator<Item = Result<T, ReadsError>> + 'a,
+{
+    let mut parts = parts(source, intervals, traverse_unmapped)?;
+    let mut current: Option<R> = None;
+    let mut refused = false;
     let records = std::iter::from_fn(move || loop {
-        if let Some(records) = &mut current {
-            if let Some(record) = records.next() {
-                if record.is_err() {
-                    // A refusal ends the traversal: the tail is not opened after it.
-                    unmapped = None;
-                    current = None;
-                }
-                return Some(record);
-            }
-            current = None;
+        if refused {
+            // A refusal ends the traversal: the tail is not opened after it.
+            return None;
         }
-        unmapped.take()?;
-        match source.query_unmapped_iter() {
-            Ok(records) => current = Some(records),
+        if let Some(record) = current.as_mut().and_then(Iterator::next) {
+            refused = record.is_err();
+            return Some(record);
+        }
+        match parts.next()? {
+            Ok(records) => current = Some(read(records)),
             Err(error) => return Some(Err(error)),
         }
-        // `unmapped` is spent, so the next pass that finds `current` empty ends the traversal.
     });
     // map(pre).filter(f).map(post): both transformers are the identity for a tool that declares
     // none, which is every tool measured here. The order is kept because a tool that declares one
     // changes what the filter sees, not only what apply sees.
     Ok(records.filter(move |read| match read {
-        Ok(read) => filter(read),
+        Ok(read) => filter(read.borrow()),
         Err(_) => true,
     }))
+}
+
+/// What a traversal reads one after the other: the intervals or the whole file, then the unplaced
+/// reads where they are asked for, opened only once what is before them has run out.
+pub(crate) fn parts<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    traverse_unmapped: bool,
+) -> Result<impl Iterator<Item = Result<Records<'a>, ReadsError>> + 'a, ReadsError> {
+    let unmapped = traverse_unmapped || source.traverses_unmapped();
+    // One pass over a source that scans gives the unplaced reads too.
+    let scans = unmapped && source.scans();
+    let first = match intervals.is_empty() && !scans {
+        false => Some(source.query_iter(intervals)?),
+        true if unmapped => None,
+        true => Some(source.records_all()?),
+    };
+    let tail = (unmapped && !scans).then_some(()).into_iter();
+    let tail = tail.map(move |()| source.query_unmapped_iter());
+    Ok(first.map(Ok).into_iter().chain(tail))
 }
 
 /// The traversal with its reference contexts, which is what `apply` actually receives.

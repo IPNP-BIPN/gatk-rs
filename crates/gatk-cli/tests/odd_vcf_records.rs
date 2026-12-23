@@ -700,3 +700,70 @@ fn a_picard_tool_reads_a_plain_gzip() {
     };
     assert_eq!(written(&gz), written(&plain));
 }
+
+/// Where the features of a `-L` file lie is checked as a typed interval is, and the `a;b` of GATK 3
+/// is refused before a file is looked for.
+#[test]
+fn an_interval_off_its_contig_or_in_the_legacy_syntax_is_refused() {
+    let input = vcf("intervals-driving", &[GOOD, LATER]);
+    let past = vcf(
+        "intervals-past",
+        &[GOOD, &GOOD.replace("\t10\t", "\t2000000\t")],
+    );
+    for (intervals, expected, what) in [
+        (
+            past.as_str(),
+            2,
+            "Badly formed genome unclippedLoc: Parameters to GenomeLocParser are incorrect:The \
+             genome loc coordinates 2000000-2000000 exceed the contig size (1000000)",
+        ),
+        (
+            "chr1:1-10;chr1:20-30",
+            1,
+            "Argument -L chr1:1-10;chr1:20-30 has a bad value: The legacy -L",
+        ),
+    ] {
+        let (status, stderr) = run(&["CountVariants", "-V", &input, "-L", intervals]);
+        assert_eq!(status, expected, "{stderr}");
+        assert!(stderr.contains(what), "{stderr}");
+    }
+}
+
+/// `UpdateVCFSequenceDictionary` compares the input with the dictionary it is to write, `--replace`
+/// or not.
+#[test]
+fn a_dictionary_that_is_not_the_records_does_not_replace_theirs() {
+    let input = vcf("another-dictionary", &[GOOD]);
+    let dictionary = format!("{input}.dict");
+    std::fs::write(&dictionary, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:500\n").expect("a dictionary");
+    let output = format!("{input}.out.vcf");
+    let update = [
+        "--source-dictionary",
+        &dictionary,
+        "--replace",
+        "-O",
+        &output,
+    ];
+    let (status, stderr) = run(&line("UpdateVCFSequenceDictionary", "-V", &input, &update));
+    assert_eq!(status, 2, "{stderr}");
+    let refusal =
+        "Input files best available and features have incompatible contigs: Found contigs \
+                   with the same name but different lengths";
+    assert!(stderr.contains(refusal), "{stderr}");
+}
+
+/// Three Picard tools give the writer the header their reader made, which knows the file's version.
+#[test]
+fn picard_does_not_write_the_header_of_a_vcf_4_3() {
+    let input = vcf("version-4-3", &[GOOD]);
+    let text = std::fs::read_to_string(&input).expect("the input");
+    std::fs::write(&input, text.replace("VCFv4.2", "VCFv4.3")).expect("the input");
+    let output = format!("{input}.out.vcf");
+    let (status, stderr) = run(&["FilterVcf", "-I", &input, "-O", &output]);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal =
+        "java.lang.IllegalArgumentException: Writing VCF version VCF4_3 is not implemented";
+    assert!(stderr.contains(refusal), "{stderr}");
+    let (status, stderr) = run(&["SortVcf", "-I", &input, "-O", &output]);
+    assert_eq!(status, 0, "{stderr}");
+}

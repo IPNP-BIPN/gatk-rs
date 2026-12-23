@@ -343,6 +343,8 @@ where
             None,
         )?);
     }
+    let mut line_number = header_text.lines().count();
+    let header_text = crate::feature_codec::declare_pl(header_text);
     let file = read_vcf(&header_text).map_err(|failure| read_error(&failure.error))?;
     let VcfFile {
         header: read_header,
@@ -363,7 +365,6 @@ where
         .samples
         .windows(2)
         .all(|pair| compare_sample_names(&pair[0], &pair[1]) != std::cmp::Ordering::Greater);
-    let mut line_number = header_text.lines().count();
     // `decode_line` builds this map for every line; built once, as the reader's own loop does.
     let info_types = InfoTypes::new(&read_header);
     let mut out = String::new();

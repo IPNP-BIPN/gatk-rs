@@ -72,6 +72,22 @@ pub struct AllelicCount {
     pub alternate_nucleotide: u8,
 }
 
+/// The count's row in the file, its line end aside.
+impl std::fmt::Display for AllelicCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            self.contig,
+            self.position,
+            self.reference_count,
+            self.alternate_count,
+            self.reference_nucleotide as char,
+            self.alternate_nucleotide as char
+        )
+    }
+}
+
 /// `collectAtLocus`, or nothing when the locus is skipped.
 ///
 /// `None` is the reference base not being one of `ACGT`, which is a warning and a return upstream,
@@ -88,10 +104,11 @@ pub fn collect_at_locus(
     }
 
     // Deletions first, then the quality threshold: both are per element, and an `N` survives both
-    // and is then not counted by either total.
+    // and is then not counted by either total. A quality is a signed byte.
     let mut counts = [0i32; 4];
+    let minimum = i32::from(minimum_base_quality);
     for element in &pileup.elements {
-        if element.is_deletion() || element.qual() < minimum_base_quality {
+        if element.is_deletion() || i32::from(element.qual() as i8) < minimum {
             continue;
         }
         if let Some(index) = BASES.iter().position(|base| *base == element.base()) {
@@ -151,15 +168,7 @@ pub fn write(
 ) -> String {
     let mut text = header(sequences, sample);
     for count in counts {
-        text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
-            count.contig,
-            count.position,
-            count.reference_count,
-            count.alternate_count,
-            count.reference_nucleotide as char,
-            count.alternate_nucleotide as char
-        ));
+        text.push_str(&format!("{count}\n"));
     }
     text
 }

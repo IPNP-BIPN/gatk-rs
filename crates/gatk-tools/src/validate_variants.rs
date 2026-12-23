@@ -487,7 +487,7 @@ fn rendered(record: &Record) -> String {
         format!("{}:{}-{end}", record.contig, record.start)
     };
     let quality = match record.qual {
-        Some(qual) => format!("{qual:.2}"),
+        Some(qual) => gatk_engine::java_format::format_decimals(qual, 2),
         None => ".".to_string(),
     };
     format!(

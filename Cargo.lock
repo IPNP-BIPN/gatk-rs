@@ -899,6 +899,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fgkl-pairhmm"
+version = "0.2.0"
+source = "git+https://github.com/fulcrumgenomics/fgkl?rev=b31732cf33220231f2cdf3eea6b99cb40258045c#b31732cf33220231f2cdf3eea6b99cb40258045c"
+
+[[package]]
 name = "fgkl-smithwaterman"
 version = "0.2.0"
 source = "git+https://github.com/fulcrumgenomics/fgkl?rev=b31732cf33220231f2cdf3eea6b99cb40258045c#b31732cf33220231f2cdf3eea6b99cb40258045c"
@@ -1118,10 +1123,16 @@ dependencies = [
  "libc",
  "md-5",
  "mimalloc",
+ "noodles-core",
+ "noodles-cram",
+ "noodles-fasta",
+ "noodles-sam",
+ "rayon",
  "rcgen",
  "rustls",
  "sha2",
  "tar",
+ "tempfile",
  "ureq",
  "zip",
 ]
@@ -1143,6 +1154,7 @@ name = "gatk-engine"
 version = "0.1.0"
 dependencies = [
  "cudarc",
+ "fgkl-pairhmm",
  "fgkl-smithwaterman",
  "flate2",
  "gatk-corpus",
@@ -1153,8 +1165,10 @@ dependencies = [
  "htsjdk-tribble",
  "htsjdk-vcf",
  "jmath",
+ "memchr",
  "metal",
  "noodles-bgzf",
+ "regex",
  "smallvec",
 ]
 
@@ -1189,6 +1203,7 @@ dependencies = [
  "gatk-corpus",
  "gatk-engine",
  "htsjdk-bam",
+ "jmath",
 ]
 
 [[package]]
@@ -1969,6 +1984,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2127,6 +2151,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "noodles-cram"
+version = "0.105.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e750e5de14311afaf800926c16a212e848feebf02ad951de176f8279c0fa7b9"
+dependencies = [
+ "bitflags",
+ "bstr",
+ "bzip2",
+ "flate2",
+ "indexmap",
+ "lexical-core",
+ "lzma-rust2",
+ "md-5",
+ "noodles-bam",
+ "noodles-core",
+ "noodles-fasta",
+ "noodles-sam",
+]
+
+[[package]]
 name = "noodles-csi"
 version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2135,6 +2179,18 @@ dependencies = [
  "bit-vec 0.10.2",
  "bstr",
  "indexmap",
+ "noodles-bgzf",
+ "noodles-core",
+]
+
+[[package]]
+name = "noodles-fasta"
+version = "0.71.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8460e75dc8d6f47c359368ffd3765a4f2292aafd231a982c015bde8093f79e73"
+dependencies = [
+ "bstr",
+ "memchr",
  "noodles-bgzf",
  "noodles-core",
 ]

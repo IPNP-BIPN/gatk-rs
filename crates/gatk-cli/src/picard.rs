@@ -19,7 +19,7 @@ use gatk_tools::output_file::{variant_format, VariantFormat};
 use htsjdk_bgzf::read::is_valid_block_header;
 use std::io::{BufRead, BufReader};
 
-use crate::runners::{flag, java_path_uri, scalar};
+use crate::runners::{argument, flag, java_path_uri, scalar};
 
 mod add_comments_to_bam;
 mod build_bam_index;
@@ -118,7 +118,15 @@ pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
         status,
     };
     Some(
-        match std::process::Command::new(&program).args(args).status() {
+        match std::process::Command::new(&program)
+            .args(args)
+            // The level Picard's tools default to in GATK's JVM, where picard.jar's own is 5.
+            .env(
+                gatk_tools::gatk_config::COMPRESSION_LEVEL,
+                crate::runners::configured_level().to_string(),
+            )
+            .status()
+        {
             Ok(status) if status.success() => outcome(String::new(), 0),
             Ok(_) => outcome(
                 String::new(),
@@ -179,15 +187,13 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             ))
         }
         Ok(parser) => {
-            let _ = gatk_tools::tool_stdout::take();
-            let result = work(&parser, &mut stderr);
+            let result = crate::run_capturing(|| work(&parser, &mut stderr), &mut stdout);
             // `instanceMain`'s `finally`: a non-zero return earns the FAQ link, the run's last line.
             if matches!(result, Ok(code) if code != 0) && !flag(&parser, "QUIET") {
                 stderr.push_str(
                     "To get help, see http://broadinstitute.github.io/picard/index.html#GettingHelp\n",
                 );
             }
-            stdout.push_str(&gatk_tools::tool_stdout::take());
             result
         }
     };
@@ -390,6 +396,10 @@ pub(crate) fn assert_writable(path: &str) -> Result<(), Thrown> {
 
 /// A VCF's whole text, block-compressed or not, as `VCFFileReader` reads it.
 pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
+    whole_text(path).map(gatk_tools::feature_codec::declare_pl)
+}
+
+fn whole_text(path: &str) -> Result<String, Thrown> {
     if crate::bcf::is_bcf(path) {
         return crate::bcf::read_as_text(path);
     }
@@ -415,7 +425,9 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
 
 /// The bytes of `file`, inflated when they start with the gzip magic: a block at a time, or, when
 /// they are not in blocks, as the `GZIPInputStream` of a file without a tabix index does.
-fn inflating(mut file: std::io::BufReader<std::fs::File>) -> std::io::Result<Box<dyn BufRead>> {
+fn inflating(
+    mut file: std::io::BufReader<std::fs::File>,
+) -> std::io::Result<Box<dyn BufRead + Send>> {
     let first = file.fill_buf()?;
     Ok(if !first.starts_with(&[0x1f, 0x8b]) {
         Box::new(file)
@@ -434,6 +446,27 @@ pub(crate) fn vcf_header(path: &str) -> Result<String, Thrown> {
         }
     }
     vcf_text(path)
+}
+
+/// `VCFWriter.rejectVCFV43Headers`, of a tool that hands the writer of the VCFs `outputs` the header
+/// as the reader of `input` gave it. A header made of another one's lines knows no version.
+/// shortcut: a pipe is not read twice, so its version is not looked at.
+pub(crate) fn header_as_read(input: &str, outputs: &[&str]) -> Result<(), Thrown> {
+    if outputs
+        .iter()
+        .all(|output| variant_format(output) == Some(VariantFormat::Bcf))
+        || crate::bcf::is_bcf(input)
+        || gatk_tools::output_file::special(std::path::Path::new(input))
+    {
+        return Ok(());
+    }
+    match vcf_header(input) {
+        Ok(header) if header.starts_with("##fileformat=VCFv4.3") => Err(thrown(
+            "java.lang.IllegalArgumentException",
+            "Writing VCF version VCF4_3 is not implemented".to_string(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// `refusal` as `VCFFileReader` words it: where the codec refused one of the `inputs`, the reader
@@ -600,6 +633,20 @@ impl<'a> VcfStream<'a> {
     pub(crate) fn finish_or_refuse(self, parser: &Parser) -> Result<(), Thrown> {
         self.writer.finish(parser)
     }
+}
+
+/// `SamReaderFactory.makeDefault().getFileHeader(SEQUENCE_DICTIONARY).getSequenceDictionary()`: a
+/// BAM's, a CRAM's or SAM text's, whatever the file's name. Any other file, a VCF or a FASTA, is text
+/// without a header, whose dictionary is empty.
+pub(crate) fn given_dictionary(
+    parser: &Parser,
+) -> Result<Option<Vec<htsjdk_bam::header::SequenceRecord>>, Thrown> {
+    use crate::runners::reads_input::{file_header, stringency};
+    let Some(path) = argument(parser, "SEQUENCE_DICTIONARY") else {
+        return Ok(None);
+    };
+    let header = file_header(absolute(&path).as_ref(), stringency(parser))?;
+    Ok(Some(header.sequences))
 }
 
 /// `VCFHeader.setSequenceDictionary` on a header that has no contig lines: the dictionary's, in

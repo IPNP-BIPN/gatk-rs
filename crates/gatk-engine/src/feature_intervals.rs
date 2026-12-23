@@ -71,22 +71,11 @@ impl RegisteredCodecs {
         header: &SamHeader,
         path_hint: &str,
     ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
-        let mut intervals: Vec<SimpleInterval> = Vec::new();
-        for line in text.lines() {
-            let decoded = bed::decode(line, StartOffset::One).map_err(|error| {
-                refused(path_hint, line, error.class(), &error.message(), &intervals)
-            })?;
-            let Some(feature) = decoded else {
-                continue;
-            };
-            // `createGenomeLoc(feature, true)` validates against the dictionary, so a contig the
-            // header does not hold is refused here and not silently kept.
-            intervals.push(crate::interval::parse_interval(
-                &format!("{}:{}-{}", feature.contig, feature.start, feature.end),
-                header,
-            )?);
-        }
-        Ok(intervals)
+        located(path_hint, header, text.lines(), |line| {
+            let feature = bed::decode(line, StartOffset::One)
+                .map_err(|error| (error.class(), error.message().to_string()))?;
+            Ok(feature.map(|one| (one.contig, one.start.into(), one.end.into())))
+        })
     }
 
     /// The same over an `.interval_list`, whose codec carries a dictionary of its own.
@@ -101,25 +90,16 @@ impl RegisteredCodecs {
         path_hint: &str,
     ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
         let file_dictionary = htsjdk_bam::reader::parse_header_text(text);
-        let mut intervals: Vec<SimpleInterval> = Vec::new();
-        for line in text.lines() {
-            let decoded = interval_list::decode(line, Some(&file_dictionary)).map_err(|error| {
-                refused(path_hint, line, error.class(), &error.message(), &intervals)
-            })?;
-            let Some(record) = decoded else {
-                continue;
-            };
-            intervals.push(crate::interval::parse_interval(
-                &format!("{}:{}-{}", record.contig, record.start, record.end),
-                reference,
-            )?);
-        }
-        Ok(intervals)
+        located(path_hint, reference, text.lines(), |line| {
+            let record = interval_list::decode(line, Some(&file_dictionary))
+                .map_err(|error| (error.class(), error.message().to_string()))?;
+            Ok(record.map(|one| (one.contig, one.start.into(), one.end.into())))
+        })
     }
 }
 
 /// What `featureFileToIntervals` throws of the feature file `path` where its codec refuses `line`
-/// with `class` and `message`, after the features `read`.
+/// with `class` and `message`, after the feature `last`.
 ///
 /// ```java
 /// catch (final IllegalArgumentException e) { throw new UserException.MalformedFile(...); }
@@ -135,9 +115,9 @@ fn refused(
     line: &str,
     class: &'static str,
     message: &str,
-    read: &[SimpleInterval],
+    last: Option<&Place>,
 ) -> IntervalArgumentError {
-    let last = (read.last()).map(|last| (&last.contig[..], last.start.into(), last.end.into()));
+    let last = last.map(|(contig, start, stop)| (&contig[..], *start, *stop));
     let place = feature_reader::place_after(last);
     let (class, message) = feature_reader::unread(Some(path), line, class, message, &place);
     if class == "java.lang.IllegalArgumentException" {
@@ -207,17 +187,17 @@ impl RegisteredCodecs {
             htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
                 == std::cmp::Ordering::Greater
         });
-        let mut intervals: Vec<SimpleInterval> = Vec::new();
         // Built once rather than by `decode_line` for every line.
         let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header);
         let mut number = text[..end].lines().count();
-        for line in text[end..].lines() {
+        located(path_hint, reference, text[end..].lines(), |line| {
             let decoded =
                 feature_reader::decode_line_with(line, header, &info_types, number, version);
             let decoded = decoded.and_then(|decoded| {
                 let Some(decoded) = decoded else {
                     return Ok(None);
                 };
+                number += 1;
                 let variant = decoded.variant;
                 if let Some(block) = decoded.genotype_block.filter(|_| parsed) {
                     let context = GenotypeContext {
@@ -226,26 +206,79 @@ impl RegisteredCodecs {
                         version,
                         contig: &variant.contig,
                         pos: variant.start,
-                        line_number: number + 1,
+                        line_number: number,
                     };
                     parse_genotypes(&block, &variant.alleles, &context)?;
                 }
-                Ok(Some(variant))
+                Ok(Some((variant.contig, variant.start, variant.stop)))
             });
-            let Some(variant) = decoded.map_err(|error| {
-                refused(path_hint, line, error.class(), error.message(), &intervals)
-            })?
-            else {
-                continue;
-            };
-            number += 1;
-            intervals.push(crate::interval::parse_interval(
-                &format!("{}:{}-{}", variant.contig, variant.start, variant.stop),
-                reference,
-            )?);
-        }
-        Ok(intervals)
+            decoded.map_err(|error| (error.class(), error.message().to_string()))
+        })
     }
+}
+
+/// Where a feature is.
+type Place = (String, i64, i64);
+
+/// The intervals of the features `decode` finds in the `lines` of the file at `path`. Tribble's
+/// iterator reads each before it hands over the one before, which is the one that
+/// `GenomeLocParser.createGenomeLoc(feature, true)` may refuse.
+fn located<'l>(
+    path: &str,
+    reference: &SamHeader,
+    lines: impl Iterator<Item = &'l str>,
+    mut decode: impl FnMut(&str) -> Result<Option<Place>, (&'static str, String)>,
+) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
+    let (mut intervals, mut read) = (Vec::new(), None::<Place>);
+    for line in lines {
+        let next = decode(line)
+            .map_err(|(class, message)| refused(path, line, class, &message, read.as_ref()))?;
+        if let Some(before) = next.and_then(|next| read.replace(next)) {
+            intervals.push(on_reference(before, reference)?);
+        }
+    }
+    if let Some(last) = read {
+        intervals.push(on_reference(last, reference)?);
+    }
+    Ok(intervals)
+}
+
+/// `GenomeLocParser.validateGenomeLoc` of a feature that must be on the reference.
+fn on_reference(
+    (contig, start, stop): Place,
+    reference: &SamHeader,
+) -> Result<SimpleInterval, IntervalArgumentError> {
+    let malformed = |detail| Err(IntervalArgumentError::MalformedGenomeLoc(detail));
+    let known = reference.sequences.iter().find(|one| one.name == contig);
+    let Some(known) = known else {
+        return Err(IntervalArgumentError::FeatureCodecRefused {
+            class: "org.broadinstitute.hellbender.exceptions.UserException$MalformedGenomeLoc",
+            message: format!(
+                "Badly formed genome unclippedLoc: Contig {contig} given as location, but this \
+                 contig isn't present in the Fasta sequence dictionary"
+            ),
+        });
+    };
+    if stop < start {
+        return malformed(format!(
+            "The stop position {stop} is less than start {start} in contig {contig}"
+        ));
+    }
+    if start < 1 {
+        return malformed(format!("The start position {start} is less than 1"));
+    }
+    let length = i64::from(known.length);
+    // A dictionary made of an index knows no lengths.
+    if length != 0 && stop > length {
+        return malformed(format!(
+            "The genome loc coordinates {start}-{stop} exceed the contig size ({length})"
+        ));
+    }
+    Ok(SimpleInterval {
+        contig,
+        start: start as i32,
+        end: stop as i32,
+    })
 }
 
 impl FeatureIntervals for RegisteredCodecs {
@@ -269,7 +302,7 @@ impl FeatureIntervals for RegisteredCodecs {
             let Ok(bytes) = std::fs::read(path) else {
                 return None;
             };
-            if !vcf::can_decode(&bytes) {
+            if !vcf::can_decode(&bytes) && !crate::vcf3::can_decode(&bytes) {
                 return None;
             }
             Claimed::Vcf
@@ -290,7 +323,7 @@ impl FeatureIntervals for RegisteredCodecs {
         Some(match claimed {
             Claimed::Bed => self.bed_intervals(&text, header, &name),
             Claimed::IntervalList => self.interval_list_intervals(&text, header, &name),
-            Claimed::Vcf => self.vcf_intervals(&text, header, &name),
+            Claimed::Vcf => self.vcf_intervals(&crate::vcf3::text(text), header, &name),
         })
     }
 }
@@ -299,7 +332,7 @@ impl FeatureIntervals for RegisteredCodecs {
 /// `BlockCompressedInputStream` when the path carries one of `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`,
 /// and as it is otherwise. `None` for a file that cannot be read, or one the extension calls
 /// block compressed and that is not BGZF.
-fn read_feature_text(path: &Path, name: &str) -> Option<String> {
+pub fn read_feature_text(path: &Path, name: &str) -> Option<String> {
     if !has_block_compressed_extension(name) {
         return std::fs::read_to_string(path).ok();
     }

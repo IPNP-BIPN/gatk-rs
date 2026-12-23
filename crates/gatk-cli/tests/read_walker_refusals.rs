@@ -196,6 +196,27 @@ fn the_statuses_are_the_reference_ones() {
         run.stderr
     );
 
+    // SAM text given a `--read-index` is refused as it is opened, before the interval that no
+    // dictionary holds and before the index, which is not one.
+    let sam = dir.join("reads.sam");
+    std::fs::write(&sam, "@SQ\tSN:chr1\tLN:1000\n").expect("the fixture");
+    let run = gatk_cli::run(&[
+        "CountReads".to_string(),
+        "--input".to_string(),
+        sam.to_string_lossy().to_string(),
+        "--read-index".to_string(),
+        plain.to_string_lossy().to_string(),
+        "-L".to_string(),
+        "chr2:1-1000".to_string(),
+    ]);
+    assert_eq!(run.status, main_entry::exit_status(Failure::Other));
+    assert!(
+        run.stderr
+            .contains("java.lang.RuntimeException: Cannot use index file with textual SAM file"),
+        "{}",
+        run.stderr
+    );
+
     // A path that does not exist is the user's, which is status two.
     let run = gatk_cli::run(&[
         "CountReads".to_string(),
@@ -275,4 +296,71 @@ fn reads_of_two_samples_are_refused_or_put_in_order() {
         assert_eq!(names, ["b", "c", "a", "d"], "{output}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A CRAM's reference must hold every contig of the reads, which is asked with the other
+/// dictionaries: after the master's, and after the intervals. The answers are GATK 4.7.0.0's over
+/// the same files.
+#[test]
+fn a_crams_reference_is_checked_where_gatk_checks_it() {
+    let dir = scratch("cram-dictionaries");
+    for (name, contigs) in [
+        ("both", &["chr1", "chr2"][..]),
+        ("one", &["chr1"]),
+        ("other", &["chr3"]),
+    ] {
+        let mut files = [String::new(), String::new(), "@HD\tVN:1.6\n".to_string()];
+        for contig in contigs {
+            files[0] += &format!(">{contig}\n");
+            files[1] += &format!("{contig}\t100\t{}\t100\t101\n", files[0].len());
+            files[0] += &format!("{}\n", "ACGT".repeat(25));
+            files[2] += &format!("@SQ\tSN:{contig}\tLN:100\n");
+        }
+        for (extension, text) in ["fasta", "fasta.fai", "dict"].iter().zip(files) {
+            std::fs::write(dir.join(format!("{name}.{extension}")), text).expect("the fixture");
+        }
+    }
+    std::fs::write(
+        dir.join("reads.sam"),
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:100\n@SQ\tSN:chr2\tLN:100\n@RG\tID:g\tSM:s\n\
+         r\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:g\n",
+    )
+    .expect("the fixture");
+    let run = |line: &str| {
+        let words = line.split(' ').map(|word| match word.contains('.') {
+            true => dir.join(word).to_string_lossy().to_string(),
+            false => word.to_string(),
+        });
+        gatk_cli::run(&words.collect::<Vec<_>>())
+    };
+    let made = run("PrintReads -I reads.sam -R both.fasta -O reads.cram");
+    assert_eq!(made.status, 0, "{}", made.stderr);
+
+    let missing =
+        "Input files reference and reads have incompatible contigs: Dictionary reference is \
+                   missing contigs found in dictionary reads.  Missing contigs: \n chr2 \n";
+    let interval =
+        "Badly formed genome unclippedLoc: Query interval \"chr1:1-10\" is not valid for \
+                    this input.";
+    for (line, refusal) in [
+        (
+            "CountReads -I reads.cram -R other.fasta --sequence-dictionary both.dict",
+            "Input files master sequence dictionary and reference have incompatible contigs: No \
+             overlapping contigs found.",
+        ),
+        (
+            "CountReads -I reads.cram -R other.fasta -L chr1:1-10",
+            interval,
+        ),
+        ("CountReads -I reads.cram -R one.fasta", missing),
+        (
+            "CountReadsSpark -I reads.cram -R other.fasta -L chr1:1-10",
+            interval,
+        ),
+        ("CountReadsSpark -I reads.cram -R one.fasta", missing),
+    ] {
+        let run = run(line);
+        assert_eq!(run.status, main_entry::exit_status(Failure::User), "{line}");
+        assert!(run.stderr.contains(refusal), "{line}: {}", run.stderr);
+    }
 }

@@ -8,7 +8,8 @@
 //!  * **the bgzipped file gives the table the plain one gives**, which is the table the oracle
 //!    corpus checks for the plain VCF;
 //!  * **the sites are actually read**: no sites at all gives another table;
-//!  * **a bgzipped file with no `.tbi` is refused in GATK's words**, as GATK refuses it;
+//!  * **a bgzipped file with no `.tbi` is refused in GATK's words**, as GATK refuses it, and so is a
+//!    file with no index by `BaseRecalibratorSpark`, whose task it stops;
 //!  * **and a line the codec refuses ends the run where a query reads it, and nowhere else**, as in
 //!    the other tools that ask a track by query (Pileup, VariantEval).
 
@@ -145,9 +146,13 @@ fn bgzip(text: &str) -> Vec<u8> {
 
 /// The run's exit status, and its table, or what it printed when it failed.
 fn recalibrate(dir: &std::path::Path, name: &str, sites: &str) -> (i32, String) {
+    run(dir, "BaseRecalibrator", name, sites)
+}
+
+fn run(dir: &std::path::Path, tool: &str, name: &str, sites: &str) -> (i32, String) {
     let output = dir.join(format!("{name}.table"));
     let argv: Vec<String> = [
-        "BaseRecalibrator",
+        tool,
         "-R",
         &dir.join("reference.fasta").to_string_lossy(),
         "-I",
@@ -177,15 +182,18 @@ fn a_bgzipped_known_sites_file_gives_the_plain_files_table() {
     let gz = dir.join("sites.vcf.gz");
     let compressed = bgzip(&sites_vcf(true));
     std::fs::write(&gz, &compressed).expect("the bgzipped sites");
-    let index = gatk_cli::run(&[
-        "IndexFeatureFile".to_string(),
-        "-I".to_string(),
-        gz.to_string_lossy().to_string(),
-    ]);
-    assert_eq!(index.status, 0, "{}", index.stderr);
-    assert!(dir.join("sites.vcf.gz.tbi").exists());
     let empty = dir.join("none.vcf");
     std::fs::write(&empty, sites_vcf(false)).expect("no sites");
+    // Known sites are queried, a plain file's too.
+    for file in [&plain, &gz, &empty] {
+        let index = gatk_cli::run(&[
+            "IndexFeatureFile".to_string(),
+            "-I".to_string(),
+            file.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(index.status, 0, "{}", index.stderr);
+    }
+    assert!(dir.join("sites.vcf.gz.tbi").exists());
 
     let (status, from_plain) = recalibrate(&dir, "plain", &plain.to_string_lossy());
     assert_eq!(status, 0, "{from_plain}");
@@ -208,6 +216,14 @@ fn a_bgzipped_known_sites_file_gives_the_plain_files_table() {
         message.contains("An index is required but was not found for file"),
         "{message}"
     );
+
+    let bare = dir.join("bare.vcf");
+    std::fs::write(&bare, sites_vcf(true)).expect("the unindexed sites");
+    let spark = "BaseRecalibratorSpark";
+    let (status, message) = run(&dir, spark, "bare", &bare.to_string_lossy());
+    assert_eq!(status, main_entry::exit_status(Failure::Other));
+    let refusal = "failed 1 times: org.broadinstitute.hellbender.exceptions.UserException: Input ";
+    assert!(message.contains(refusal), "{message}");
 
     // A line of a BED that `BEDCodec` refuses ends the run and is not one site less.
     let bed = dir.join("sites.bed").to_string_lossy().to_string();
@@ -307,7 +323,11 @@ fn a_malformed_line_is_refused_where_a_query_reads_it() {
     }
 
     // `0/7` beside one ALT: nothing asks a known site for its genotypes.
-    std::fs::write(path("sound.vcf"), vcf.1).expect("the track");
+    for name in ["sound.vcf", "spoilt.vcf"] {
+        std::fs::write(path(name), vcf.1).expect("the track");
+        let index = ["IndexFeatureFile", "-I", &path(name)].map(str::to_string);
+        assert_eq!(gatk_cli::run(&index).status, 0, "{name}");
+    }
     std::fs::write(path("spoilt.vcf"), vcf.1.replace("0/1", "0/7")).expect("the track");
     let sound = recalibrate(&dir, "sound", &path("sound.vcf"));
     assert_eq!(sound.0, 0, "{}", sound.1);

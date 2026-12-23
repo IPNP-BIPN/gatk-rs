@@ -19,7 +19,8 @@
 //!
 //! # A collection is one pair per element
 //!
-//! Two `-I` become two `--input` pairs rather than one with a list after it.
+//! Two `-I` become two `--input` pairs rather than one with a list after it. A file of values is
+//! named, not what it holds: `-I bams.list` comes back as `--input bams.list`.
 //!
 //! # A plugin's own argument is not a default
 //!
@@ -49,6 +50,30 @@ pub fn set_staged_paths(paths: Vec<(String, String)>) {
 
 /// `NULL_ARGUMENT_STRING`, which is what a default has to differ from to be printed.
 pub const NULL_ARGUMENT_STRING: &str = "null";
+
+/// The arguments GATK keeps in a `HashSet`: a value given twice prints once, and the values print
+/// in the order of their hash codes.
+const HASH_SETS: [&str; 7] = [
+    "columns-of-interest",
+    "exclude-field",
+    "exclude-ids",
+    "expression",
+    "keep-ids",
+    "sample",
+    "transcript-list",
+];
+
+/// Those it keeps in a `LinkedHashSet`: a value given twice prints once, where it first came.
+const LINKED_SETS: [&str; 8] = [
+    "black-listed-lanes",
+    "exclude-sample-expressions",
+    "exclude-sample-name",
+    "library",
+    "platform-filter-name",
+    "read-name",
+    "sample-expressions",
+    "sample-name",
+];
 
 /// The values one argument contributes, each of which becomes its own `--name value` pair.
 fn display_values(value: &Value) -> Vec<String> {
@@ -112,6 +137,20 @@ fn definition_values(definition: &gatk_barclay::Definition) -> Vec<String> {
                 .filter(|constant| asked.iter().any(|level| level == *constant))
                 .map(|constant| constant.to_string())
                 .collect()
+        }
+        (_, Value::List(_)) if HASH_SETS.contains(&definition.long_name()) => {
+            let values = display_values(&definition.value);
+            // shortcut: a bucket of eight or more prints as given, until java_hash.rs orders one
+            gatk_engine::java_hash::hash_set_order(&values).unwrap_or(values)
+        }
+        (_, Value::List(_)) if LINKED_SETS.contains(&definition.long_name()) => {
+            let mut values: Vec<String> = Vec::new();
+            for value in display_values(&definition.value) {
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+            values
         }
         (_, value) => display_values(value),
     }
@@ -190,8 +229,8 @@ pub fn expanded(class_name: &str, parser: &Parser) -> String {
     };
 
     for definition in parser.definitions_as_parsed() {
-        if let Some(typed) = definition.original_values() {
-            push(&mut line, definition.long_name(), typed.to_vec());
+        if let Some(values) = definition.original_values() {
+            push(&mut line, definition.long_name(), values.to_vec());
             continue;
         }
         if definition.has_been_set() && has_tag(&definition.value) {

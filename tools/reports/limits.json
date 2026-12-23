@@ -2,7 +2,8 @@
   "$why": [
     "The ROADMAP's bit-identical bar demands zero quarantined fields. A field a suite sets aside is",
     "lifted only by a fix in the port, or written down here with the proof that the reference",
-    "itself does not reproduce it, or with the decision that keeps it. tools/reports/generate.py",
+    "itself does not reproduce it, or with the decision that keeps it, marked `decision`: a tool under",
+    "one reads `yes, same calls` in docs/VALIDATION.md, never `yes`. tools/reports/generate.py",
     "renders each entry into docs/VALIDATION.md, links it from the tools it names, and stops",
     "reporting a compare rule as quarantined once an entry for that tool covers it. An entry whose",
     "rule no suite of its tools declares any more is refused, so a lifted quarantine cannot leave",
@@ -139,7 +140,7 @@
       "tools": [
         "GenomicsDBImport"
       ],
-      "verdict": "byte-identical outside the fragment and metadata names, the header's `Date` and the schema's absolute path, which the dump numbers or masks",
+      "verdict": "identical outside the fragment and metadata names, the header's `Date` and the schema's absolute path, which the dump numbers or masks; the tiles are compared as what they inflate to",
       "proof": [
         "Two reference runs on the same input wrote 134 files of which 133 are identical; what",
         "differs is the fragment and `genomicsdb_meta` file names (a UUID, a thread id and the wall",
@@ -168,43 +169,90 @@
       "id": "array-wall-clock",
       "title": "The covering arrays' outputs and refusals carry the wall clock",
       "tools": [
+        "AnnotateVcfWithBamDepth",
+        "ApplyVQSR",
         "BQSRPipelineSpark",
         "BwaSpark",
+        "CalculateGenotypePosteriors",
         "CollectAllelicCountsSpark",
         "CollectBaseDistributionByCycleSpark",
         "CollectInsertSizeMetricsSpark",
         "CollectMultipleMetricsSpark",
         "CollectQualityYieldMetricsSpark",
+        "CombineGVCFs",
+        "Concordance",
         "CpxVariantReInterpreterSpark",
+        "CreateSomaticPanelOfNormals",
         "DiscoverVariantsFromContigAlignmentsSAMSpark",
         "ExtractSVEvidenceSpark",
+        "ExtractVariantAnnotations",
+        "FilterAlignmentArtifacts",
+        "FilterMutectCalls",
+        "FilterVariantTranches",
+        "FilterVcf",
+        "FixVcfHeader",
+        "FlowFeatureMapper",
+        "FuncotateSegments",
+        "Funcotator",
+        "GatherVcfs",
+        "GenotypeGVCFs",
+        "GnarlyGenotyper",
         "HaplotypeCaller",
         "HaplotypeCallerSpark",
+        "JointGermlineCNVSegmentation",
+        "LeftAlignAndTrimVariants",
+        "MakeSitesOnlyVcf",
         "MarkDuplicatesSpark",
         "MeanQualityByCycleSpark",
+        "MergeMutect2CallsWithMC3",
+        "MergeVcfs",
+        "MethylationTypeCaller",
         "Mutect2",
         "PathSeqFilterSpark",
         "PathSeqPipelineSpark",
         "PathSeqScoreSpark",
         "PileupSpark",
+        "PostprocessGermlineCNVCalls",
         "PrintVariantsSpark",
         "QualityScoreDistributionSpark",
+        "RampedHaplotypeCaller",
         "ReadsPipelineSpark",
+        "ReblockGVCF",
         "ReferenceBlockConcordance",
-        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
+        "RemoveNearbyIndels",
+        "RenameSampleInVcf",
+        "RevertSamSpark",
+        "ScoreVariantAnnotations",
+        "SelectVariants",
+        "SortVcf",
+        "SplitVcfs",
+        "StructuralVariantDiscoverer",
+        "StructuralVariationDiscoveryPipelineSpark",
+        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark",
+        "UpdateVCFSequenceDictionary",
+        "UpdateVcfSequenceDictionary",
+        "ValidateBasicSomaticShortMutations",
+        "VariantFiltration",
+        "VariantRecalibrator",
+        "VcfFormatConverter"
       ],
       "rules": [
         "run_array:start-time",
+        "run_array:assembly-seconds",
         "run_array:error-log-time",
         "run_array:tribble-mtime"
       ],
-      "verdict": "byte-identical outside a metrics file's `# Started on` value, a log line's time of day and a Tribble index's record of when the file the row wrote was last modified",
+      "verdict": "byte-identical outside a metrics file's `# Started on` value, a MAF or segment file's `Date`, that of a `GATKCommandLine` header line, a log line's date and time of day, the seconds a local assembly took and a Tribble index's record of when the file the row wrote was last modified",
       "proof": [
-        "`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`, log4j heads a",
-        "line with `%d{HH:mm:ss.SSS}`, and a Tribble index records `File.lastModified()` of the",
-        "file it indexes, which the row has just written. Each witness row below is the",
-        "reference run twice in the pinned image by `tools/reports/prove_limits.py`: what it",
-        "wrote differs, and what the array compares does not."
+        "`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`,",
+        "`MafOutputRenderer.writeHeader` stamps `new Date()` after `| Date`, the `GATKCommandLine` line of a",
+        "VCF's or a MAF's header ends in `Date=` and `ZonedDateTime.now()`, log4j heads a line with",
+        "`%d{HH:mm:ss.SSS}` and htsjdk's `Log` with `yyyy-MM-dd HH:mm:ss`, and a Tribble index records",
+        "`Files.getLastModifiedTime` of the file it indexes, which the row has just written. Each witness",
+        "row below is the reference run twice in the pinned image by `tools/reports/prove_limits.py`: what",
+        "it wrote differs, and what the array compares does not. The `source` and `GATKCommandLine` lines of",
+        "a MAF change places with that date, and no mask hides it: the array computes the order GATK's",
+        "`HashSet` gives them from their own texts and refuses the other (`maf-header-order`)."
       ],
       "witness": [
         {
@@ -217,6 +265,22 @@
         },
         {
           "tool": "HaplotypeCaller",
+          "row": 8
+        },
+        {
+          "tool": "FuncotateSegments",
+          "row": 13
+        },
+        {
+          "tool": "Funcotator",
+          "row": 0
+        },
+        {
+          "tool": "GatherVcfs",
+          "row": 0
+        },
+        {
+          "tool": "GatherVcfs",
           "row": 3
         }
       ]
@@ -236,6 +300,7 @@
         "PileupSpark",
         "PrintVariantsSpark",
         "ReadsPipelineSpark",
+        "RevertSamSpark",
         "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
       ],
       "rules": [
@@ -296,6 +361,24 @@
       ]
     },
     {
+      "id": "gene-coverage-order",
+      "title": "DepthOfCoverage writes the transcripts of one gene in an order identity hashes decide",
+      "tools": [
+        "DepthOfCoverage"
+      ],
+      "verdict": "the same rows, with the transcripts of a gene that end together in another order; nothing is masked, so the replay of `testGeneListAllGenesCompletelyCoveredByIntervals` stays a difference",
+      "proof": [
+        "The genes being covered are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode`, so the",
+        "map's order is that of `System.identityHashCode`. Measured 2026-12-23 with the 4.7.0.0 jar on native",
+        "arm64 (Java 17.0.21.1): the command of `DepthOfCoverageIntegrationTest`'s",
+        "`testGeneListAllGenesCompletelyCoveredByIntervals`, run seven times, as it is, twice, and with",
+        "`-XX:+UnlockExperimentalVMOptions -XX:hashCode=N` for N = 5 (the default), 0, 2, 3 and 1. The first",
+        "three give one order of `sample_gene_summary` and each of the other four an order of its own: gene",
+        "SLC35E2B's 1425331 comes before its 1530856, and after it with N = 1. Sorted, the rows of all seven",
+        "are the same. The same jar on x86-64 gives another order again, of the same rows."
+      ]
+    },
+    {
       "id": "array-scorer-pickle",
       "title": "A trained scorer's pickle holds its frames and a temporary file's name",
       "tools": [
@@ -320,7 +403,10 @@
     {
       "id": "as-mq-missing-element",
       "title": "gatk-rs writes a missing AS_MQ element as `.`, where GATK leaves it empty",
-      "tools": [],
+      "decision": true,
+      "tools": [
+        "Mutect2"
+      ],
       "rules": [
         "run_array:as-mq-missing-element"
       ],
@@ -337,7 +423,55 @@
     {
       "id": "bgzf-deflate",
       "title": "gatk-rs deflates BGZF with flate2, so a digest of compressed bytes is not GATK's",
-      "tools": [],
+      "decision": true,
+      "tools": [
+        "AddCommentsToBam",
+        "AddFlowBaseQuality",
+        "AddFlowSNVQuality",
+        "AddOriginalAlignmentTags",
+        "ApplyBQSR",
+        "ApplyVQSR",
+        "CalculateAverageCombinedAnnotations",
+        "ClipReads",
+        "CreateSomaticPanelOfNormals",
+        "DownsampleByDuplicateSet",
+        "ExtractVariantAnnotations",
+        "FilterAlignmentArtifacts",
+        "FilterFuncotations",
+        "FilterMutectCalls",
+        "FilterVariantTranches",
+        "FixMisencodedBaseQualityReads",
+        "Funcotator",
+        "GatherBamFiles",
+        "GroupedSVCluster",
+        "HaplotypeCaller",
+        "JointGermlineCNVSegmentation",
+        "LeftAlignIndels",
+        "MTLowHeteroplasmyFilterTool",
+        "MergeMutect2CallsWithMC3",
+        "Mutect2",
+        "NuMTFilterTool",
+        "PostProcessReadsForRSEM",
+        "PostprocessGermlineCNVCalls",
+        "PrintDistantMates",
+        "PrintReads",
+        "RampedHaplotypeCaller",
+        "ReadAnonymizer",
+        "RevertBaseQualityScores",
+        "SVAnnotate",
+        "SVCluster",
+        "SVConcordance",
+        "SVStratify",
+        "SetNmAndUqTags",
+        "SetNmMdAndUqTags",
+        "SplitNCigarReads",
+        "SplitReads",
+        "TransferReadTags",
+        "UnmarkDuplicates",
+        "VariantAnnotator",
+        "VariantFiltration",
+        "VariantRecalibrator"
+      ],
       "rules": [
         "run_array:md5-of-compressed"
       ],
@@ -348,7 +482,43 @@
         "JDK. The inflated bytes are GATK's; the compressed bytes, and any digest of them",
         "(`--create-output-variant-md5`, `--create-output-bam-md5`), are not. On run 49658985117",
         "every `.vcf.gz.md5` written through `VcfStream` differed and every other line of those rows",
-        "matched; the BAM writers still on htsjdk's deflater matched theirs."
+        "matched; the BAM writers still on htsjdk's deflater matched theirs.",
+        "The reference's own compressed bytes follow the machine too: SelectVariants and PrintReads of",
+        "one input write 2,317 and 237,287 bytes where Intel's library loads (x86-64), 2,335 and 239,297",
+        "where it does not (arm64, or x86-64 without it), with two `.md5` each and one content. The",
+        "witness runs the reference as it is and with that library out of reach (`USE_LIBRARY_PATH=1`)."
+      ],
+      "witness": [
+        {
+          "tool": "AddFlowBaseQuality",
+          "row": 2,
+          "env": [
+            "",
+            "USE_LIBRARY_PATH=1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "array-r-plots",
+      "title": "The plots are drawn by gatk-rs's own R scripts",
+      "decision": true,
+      "tools": [
+        "AlleleFrequencyQC",
+        "PlotDenoisedCopyRatios",
+        "PlotModeledSegments"
+      ],
+      "rules": [
+        "run_array:png-shape",
+        "run_array:r-exports-skipped"
+      ],
+      "verdict": "a decision, not an instability: a PNG is compared by its pixel size and resolution and not by its pixels, and the `.data.rds`, `.ggplot.rds` and `.af_combined.png` files the scripts add are left out; every other file, every refusal and every exit status is compared as written",
+      "proof": [
+        "GATK hands these plots to R scripts and keeps their exit status. #807 decided that gatk-rs's",
+        "scripts are rewritten on ggplot2 and export the data they draw, so the pixels are not GATK's and",
+        "no claim is made on them (`docs/plots.md`). What the pictures show is measured apart: suite",
+        "`r-plots` compares the exported numbers with those GATK 4.7.0.0's own scripts hand to their",
+        "graphics calls, and the files around the pictures and the exit statuses (run 50961907086)."
       ]
     },
     {
@@ -370,19 +540,6 @@
         "the same jar on arm64 (eclipse-temurin:17-jre, 17.0.21.1, native) writes -16.521042908945844,",
         "which is the port's, and the two Java runs differ on no other line of the matrix's 104.",
         "The reference does not reproduce itself across CPUs, so no port can match both."
-      ]
-    },
-    {
-      "id": "jexl-read-filter",
-      "title": "--read-filter JexlExpressionReadTagValueFilter is refused",
-      "tools": [],
-      "verdict": "a refusal, not a divergence: every tool that takes --read-filter exits 3 (PortLimitation) on this one filter rather than answer differently",
-      "proof": [
-        "The filter is ported over a JEXL context, but building that context from a read",
-        "(`getAttributeAsString` of every tag) is not, and GATK throws mid-traversal on a read that",
-        "lacks a tag the expression names (`JexlException$Variable`), which the port's infallible read",
-        "filter cannot report (#1392). The other 55 filters and every argument they declare count what",
-        "GATK counts: suite `read-filter-arguments`, which lists this filter as the one refused."
       ]
     }
   ],
@@ -442,23 +599,15 @@
       "tools": "GroundTruthReadsBuilder",
       "arguments": "--subsampling-ratio strictly between 0 and 1",
       "reason": "no-stable-bytes",
-      "why": "new Random() is seeded from the clock."
+      "why": "new Random() is seeded from the clock. GATK 4.7.0.0 run twice on GroundTruthReadsBuilderIntegrationTest#testBasic with a ratio of 0.5 wrote 11,682 and 11,702 lines."
     },
     {
       "file": "crates/gatk-cli/src/runners/mutect2.rs",
       "match": "draws from an unseeded generator",
       "tools": "Mutect2",
-      "arguments": "--genotype-germline-sites-fraction strictly between 0 and 1",
+      "arguments": "--genotype-germline-sites-fraction strictly between 0 and 1, with a normal sample",
       "reason": "no-stable-bytes",
-      "why": "The germline sites are sampled by an unseeded generator."
-    },
-    {
-      "file": "crates/gatk-tools/src/permutect_dataset.rs",
-      "match": "cut by Collections.shuffle without a generator",
-      "tools": "Mutect2",
-      "arguments": "--permutect-training-dataset or --permutect-test-dataset with a read set above its downsampling count",
-      "reason": "no-stable-bytes",
-      "why": "Collections.shuffle without a Random draws from a clock-seeded one."
+      "why": "The germline sites are sampled by an unseeded generator. GATK 4.7.0.0 run twice with 0.5 on DREAM tumor_2 and normal_2, chromosome 20, wrote 174 and 162 records; with 1.0, twice the same 244. Without a normal the port answers: SomaticGenotypingEngine.java draws once a site (line 175) and reads the draw once (line 178), after `!hasNormal ||`, and its generator (line 60) serves nothing else."
     },
     {
       "file": "crates/gatk-tools/src/sv_breakpoints.rs",
@@ -499,6 +648,30 @@
       "arguments": "an MI tag that is a numeric array",
       "reason": "no-stable-bytes",
       "why": "getAttributeAsString falls through to Object.toString, whose identity hash is the JVM's."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners.rs",
+      "match": "is read in no set order when they are not all coordinate",
+      "tools": "the walkers over loci, assembly regions and variants, and the read walkers that look at more than one read",
+      "arguments": "several --input that are neither all coordinate nor all queryname sorted",
+      "reason": "no-stable-bytes",
+      "why": "MergingSamRecordIterator orders the records of such inputs by System.identityHashCode, so what a pileup or a region holds is the JVM's choice."
+    },
+    {
+     "file": "crates/gatk-cli/src/runners.rs",
+     "match": "over reads out of coordinate order",
+     "tools": "CalibrateDragstrModel",
+     "arguments": "several --input whose headers are not all coordinate sorted",
+     "reason": "no-stable-bytes",
+     "why": "An indexed file gives its reads in coordinate order, so they come out of order only from several inputs merged as unsorted, and GATK then takes them in the order of System.identityHashCode, another one at each run."
+    },
+    {
+     "file": "crates/gatk-cli/src/runners.rs",
+     "match": "GATK writes the address of an array",
+     "tools": "FlowFeatureMapper",
+     "arguments": "--copy-attr of a tag that is an array of anything but bytes",
+     "reason": "no-stable-bytes",
+     "why": "GATK writes Object.toString of the array, [S@ and an identity hash, another one at each run."
     }
   ]
 }

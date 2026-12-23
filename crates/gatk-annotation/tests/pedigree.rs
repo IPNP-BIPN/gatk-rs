@@ -263,7 +263,9 @@ fn every_mendelian_violation_matches_the_reference() {
         let father = genotype("dad", kinds[1], Some(50), Some(30));
         let child = genotype("kid", kinds[2], Some(50), Some(30));
         assert_eq!(
-            is_violation(&mother, &father, &child).to_string(),
+            is_violation(&mother, &father, &child)
+                .expect("a diploid child")
+                .to_string(),
             expected,
             "violation of {label}"
         );
@@ -288,7 +290,8 @@ fn every_de_novo_call_matches_the_reference() {
         let vc = de_novo_context(label);
         let trio_count = if label == "two-trios" { 2 } else { 1 };
         // The defaults: a parent GQ threshold of twenty and a depth threshold of zero.
-        let ours = rendered(&possible_de_novo(&vc, &trios(trio_count), 20, 0));
+        let calls = possible_de_novo(&vc, &trios(trio_count), 20, 0);
+        let ours = rendered(&calls.expect("a diploid child"));
         assert_eq!(ours, expected, "de novo on {label}");
         count += 1;
     }

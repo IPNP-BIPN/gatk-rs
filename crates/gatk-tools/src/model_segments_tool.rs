@@ -275,24 +275,10 @@ fn read_table(path: &str) -> Result<Table, Thrown> {
     table_from_text(path, read_text(path)?)
 }
 
-/// `IOUtils.makeReaderMaybeGzipped`: the text of the file `path`, gunzipped when the name ends in
-/// `.gz`.
-pub fn read_maybe_gzipped(path: &str) -> std::io::Result<String> {
-    let mut bytes = std::fs::read(path)?;
-    if path.ends_with(".gz") {
-        let mut text = Vec::new();
-        let mut reader = flate2::read::MultiGzDecoder::new(&bytes[..]);
-        std::io::Read::read_to_end(&mut reader, &mut text)?;
-        bytes = text;
-    }
-    Ok(String::from_utf8(bytes)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
-}
-
 /// The text of a file `IOUtils.canReadFile` lets through.
 pub fn read_text(path: &str) -> Result<String, Thrown> {
     can_read_file(path)?;
-    read_maybe_gzipped(path).map_err(|_| {
+    crate::text_input::read_text(path).map_err(|_| {
         Thrown::user(format!(
             "Couldn't read file {}. Error was: The input file cannot be read.  Check the \
              permissions.",

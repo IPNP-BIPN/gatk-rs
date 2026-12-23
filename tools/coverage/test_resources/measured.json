@@ -1003,9 +1003,9 @@
    "diverged": []
   },
   "GetSampleName": {
-   "extracted": 12,
-   "replayed": 12,
-   "matched": 12,
+   "extracted": 14,
+   "replayed": 14,
+   "matched": 14,
    "excluded": 0,
    "unextracted": 1,
    "inapplicable": 0,

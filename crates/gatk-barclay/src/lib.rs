@@ -573,6 +573,7 @@ pub struct Definition {
     default_value_as_string: String,
     /// `hasBeenSet`.
     has_been_set: bool,
+    /// `originalCommandLineValues`: what the command line gave, when a file of values was among it.
     original_values: Option<Vec<String>>,
 }
 
@@ -649,8 +650,8 @@ impl Definition {
         self.has_been_set
     }
 
-    /// `getOriginalCommandLineValues()`: the values as typed, once an expansion file stood for one
-    /// of them. A recorded command line has these and not the file's lines.
+    /// `getOriginalCommandLineValues()`, which `getCommandLine` prints in place of the values a
+    /// file gave.
     pub fn original_values(&self) -> Option<&[String]> {
         self.original_values.as_deref()
     }

@@ -204,7 +204,7 @@ jobs:
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --release ${{ needs.changes.outputs.packages }}
+      - run: cargo test --release --no-fail-fast ${{ needs.changes.outputs.packages }}
 
       - name: Which PairHMM kernels this runner held to the single pair, and what each costs
         if: contains(needs.changes.outputs.packages, 'gatk-engine') || needs.changes.outputs.packages == '--workspace'
@@ -287,7 +287,7 @@ jobs:
           sudo locale-gen fr_FR.UTF-8 || true
           LC_ALL=fr_FR.UTF-8 LANG=fr_FR.UTF-8 TZ=Asia/Kolkata \
             TMPDIR=/tmp/gatk-rs-elsewhere RUST_TEST_THREADS=1 \
-            cargo test --workspace --release
+            cargo test --workspace --release --no-fail-fast
 
       - name: Two clean builds of the same source are the same bytes
         # A port whose own build is not reproducible cannot support a claim that its output is.
@@ -712,12 +712,12 @@ jobs:
             suites: "htsget-reader interpreter-tools genomicsdb-import genomicsdb-query sv-evidence"
           - group: oracle-backed
             index: "74/75"
-            slug: "sv-partitions-gcnv-frozen-nvscorevariants-vets-isolation-forest-port-limitations"
-            suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest port-limitations"
+            slug: "sv-partitions-gcnv-frozen-nvscorevariants-vets-isolation-forest-read-inputs"
+            suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest read-inputs"
           - group: oracle-backed
             index: "75/75"
-            slug: "gcnv-ploidy-paths"
-            suites: "gcnv-ploidy-paths"
+            slug: "port-limitations-gcnv-ploidy-paths-jexl-variants"
+            suites: "port-limitations gcnv-ploidy-paths jexl-variants"
     steps:
       - uses: actions/checkout@v7
 
@@ -1157,6 +1157,9 @@ jobs:
       - name: Build the port binary, in the shipped profile (as in `argument-coverage`)
         run: cargo build --profile dist -p gatk-cli
 
+      - name: Room for the Broad's image, which the replay of a tool that needs no python pulls
+        run: sudo rm -rf /usr/local/lib/android
+
       - name: Fuzz the reference and replay against the port
         run: |
           python3 tools/fuzz/run_fuzz.py --shard ${{ matrix.shard }}/8 --iterations 30 \
@@ -1440,6 +1443,40 @@ jobs:
         timeout-minutes: 60
         run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --threads 4
 
+  hc-m2-threads:
+    name: HaplotypeCaller and Mutect2 at 1, 2, 4 and every core are the same bytes
+    needs: changes
+    # The window's inputs are assets of the draft release `validation-data-v1`, which only a token
+    # with `contents: write` can read (tools/validation/fetch-data.sh); a fork's token cannot.
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The token that can write is for the download below only.
+          persist-credentials: false
+
+      - name: nasm, which is what makes GKL's igzip exact rather than merely valid
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq nasm
+          nasm -v
+
+      - name: Build the port binary, in the shipped profile
+        run: cargo build --profile dist -p gatk-cli
+
+      - name: Fetch the chr20 window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/validation/fetch-data.sh "$RUNNER_TEMP/window"
+
+      - name: The window at each thread count
+        # docs/hc-m2-threads.md: a parallel path has to be proved byte-equal, not concordant.
+        timeout-minutes: 60
+        run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --window "$RUNNER_TEMP/window"
+
   oracle-with-r:
     name: "Oracle with R: the plots around their images"
     needs: changes
@@ -1642,6 +1679,12 @@ jobs:
         # set of masks a tool's 100% is judged against stays closed.
         run: python3 tools/coverage/check_normalisations.py
 
+      - name: The covering arrays are made from the fixtures
+        # An array generated without its fixtures has rows with nothing to read, which match.
+        run: |
+          python3 tools/coverage/check_arrays.py
+          python3 tools/coverage/compare_measured.py --self-test
+
       - name: ROADMAP.md's counts are generated, not written
         run: python3 tools/reports/roadmap_counts.py --check
 
@@ -1716,6 +1759,7 @@ jobs:
       - limit-proofs
       - nvscorevariants
       - spark-threads
+      - hc-m2-threads
       - oracle-with-r
       - pure-rust
       - inventory

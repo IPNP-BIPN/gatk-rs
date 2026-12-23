@@ -468,6 +468,32 @@ pub const EVALUATOR_NAMES: &[(&str, bool)] = &[
     ("VariantSummary", true),
 ];
 
+/// What `--list` logs: the names in the order of the two `HashMap`s, the ones always or usually
+/// used with a star.
+pub fn module_list() -> String {
+    let section = |kind: &str, names: Vec<(&str, bool)>| {
+        let known: Vec<String> = names.iter().map(|(name, _)| name.to_string()).collect();
+        let order = gatk_engine::java_hash::hash_set_order(&known).unwrap_or(known);
+        let mut out = format!("Available {kind} modules:\n(Standard modules are starred)\n");
+        for name in order {
+            let star = if names.contains(&(&name, true)) {
+                "*"
+            } else {
+                ""
+            };
+            out += &format!("\t{name}{star}\n");
+        }
+        out + "\n"
+    };
+    let stratifiers = STRATIFIER_NAMES.iter();
+    section(
+        "stratification",
+        stratifiers
+            .map(|(name, standard, required)| (*name, *standard || *required))
+            .collect(),
+    ) + &section("evaluation", EVALUATOR_NAMES.to_vec())
+}
+
 /// One named JEXL select expression.
 pub struct SelectExpression {
     pub name: String,
@@ -1098,76 +1124,26 @@ fn bases_are_repeated(long: &[u8], short: &[u8], reference: &[u8], matches: usiz
 
 /// `VariantContextUtils.match(eval, exp)` with the default treatment of a missing value: false.
 fn jexl_matches(vc: &VariantContext, select: &SelectExpression) -> Result<bool, EvalError> {
-    use gatk_engine::jexl::{JexlError, Value as JexlValue};
-    let mut context = gatk_engine::jexl::Context::new();
-    context.insert("CHROM".to_string(), JexlValue::Str(vc.contig.clone()));
-    context.insert("POS".to_string(), JexlValue::Int(vc.start as i32));
-    context.insert(
-        "TYPE".to_string(),
-        JexlValue::Str(vc_type(vc).name().to_string()),
-    );
-    context.insert(
-        "QUAL".to_string(),
-        JexlValue::Double(-10.0 * vc.log10_p_error),
-    );
-    context.insert(
-        "N_ALLELES".to_string(),
-        JexlValue::Int(vc.alleles.len() as i32),
-    );
-    context.insert(
-        "FILTER".to_string(),
-        JexlValue::Str(if is_filtered(vc) { "1" } else { "0" }.to_string()),
-    );
-    for (key, value) in &vc.attributes {
-        let converted = match value {
-            Value::Int(number) => JexlValue::Int(*number as i32),
-            Value::Double(number) => JexlValue::Double(*number),
-            Value::Bool(flag) => JexlValue::Bool(*flag),
-            other => match other.format() {
-                Some(text) => JexlValue::Str(text),
-                None => continue,
-            },
+    use crate::jexl_match::{matches, Names, Refusal};
+    let names = Names::new(vc, None);
+    matches(&select.expression, &names, false, false).map_err(|refusal| {
+        let (class, message) = match refusal {
+            Refusal::Thrown { class, message } => (class, message),
+            Refusal::NotPorted(what) => (
+                "gatk_rs::PortLimitation",
+                format!("JEXL construct not ported: {what}"),
+            ),
+            Refusal::Invalid => (
+                "java.lang.IllegalArgumentException",
+                format!("Invalid JEXL expression detected for {}", select.name),
+            ),
         };
-        context.insert(key.clone(), converted);
-    }
-    for filter in vc.filters.iter().flatten() {
-        context
-            .entry(filter.clone())
-            .or_insert_with(|| JexlValue::Str("1".to_string()));
-    }
-    // `JEXLMap.evaluateExpression`: `(Boolean) exp.evaluate(context)`, a null or an unknown name
-    // is `TREAT_AS_MISMATCH`, and any other engine complaint becomes an IllegalArgumentException.
-    match select.expression.evaluate(&context) {
-        Ok(JexlValue::Bool(value)) => Ok(value),
-        Ok(JexlValue::Null) | Err(JexlError::UndefinedVariable(_)) => Ok(false),
-        Ok(other) => {
-            let class = match other {
-                JexlValue::Int(_) => "java.lang.Integer",
-                JexlValue::Long(_) => "java.lang.Long",
-                JexlValue::Float(_) => "java.lang.Float",
-                JexlValue::Double(_) => "java.lang.Double",
-                _ => "java.lang.String",
-            };
-            Err(EvalError {
-                class: "java.lang.ClassCastException",
-                message: format!(
-                    "class {class} cannot be cast to class java.lang.Boolean ({class} and \
-                     java.lang.Boolean are in module java.base of loader 'bootstrap')"
-                ),
-                user: false,
-            })
+        EvalError {
+            class,
+            message,
+            user: false,
         }
-        Err(JexlError::Unsupported(what)) => Err(EvalError {
-            class: "gatk_rs::PortLimitation",
-            message: format!("JEXL construct not ported: {what}"),
-            user: false,
-        }),
-        Err(_) => Err(EvalError {
-            class: "java.lang.IllegalArgumentException",
-            message: format!("Invalid JEXL expression detected for {}", select.name),
-            user: false,
-        }),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1662,7 +1638,7 @@ impl Evaluator {
                         &arguments.sample_db,
                         vc,
                         arguments.mendelian_violation_qual_threshold,
-                    ));
+                    )?);
                 }
             }
             Evaluator::GenotypeFilterSummary {
@@ -2623,31 +2599,33 @@ struct FamilyViolations {
 }
 
 /// `MendelianViolation.isViolation(gMom, gDad, gChild)`. A parent that is not called makes it a
-/// parent/child pair, judged on homozygotes only.
+/// parent/child pair, judged on homozygotes only. `None` is the `IndexOutOfBoundsException` of a
+/// haploid child's `getAlleles().get(1)`.
 fn is_mendelian_violation(
     mom: &htsjdk_vcf::variant::Genotype,
     dad: &htsjdk_vcf::variant::Genotype,
     kid: &htsjdk_vcf::variant::Genotype,
-) -> bool {
+) -> Option<bool> {
     if kid.is_no_call() {
-        return false;
+        return Some(false);
     }
     if mom.is_hom_ref() && dad.is_hom_ref() && kid.is_hom_ref() {
-        return false;
+        return Some(false);
     }
+    let opposite = |parent: &htsjdk_vcf::variant::Genotype| {
+        parent.is_hom_ref() && kid.is_hom_var() || parent.is_hom_var() && kid.is_hom_ref()
+    };
     if !mom.is_called() {
-        return dad.is_hom_ref() && kid.is_hom_var() || dad.is_hom_var() && kid.is_hom_ref();
+        return Some(opposite(dad));
     }
     if !dad.is_called() {
-        return mom.is_hom_ref() && kid.is_hom_var() || mom.is_hom_var() && kid.is_hom_ref();
+        return Some(opposite(mom));
     }
-    // shortcut: a haploid child is an IndexOutOfBoundsException in the reference and no
-    // violation here; no fixture has one.
-    let (Some(first), Some(second)) = (kid.alleles.first(), kid.alleles.get(1)) else {
-        return false;
-    };
-    !(mom.alleles.contains(first) && dad.alleles.contains(second)
-        || mom.alleles.contains(second) && dad.alleles.contains(first))
+    let (first, second) = (kid.alleles.first()?, kid.alleles.get(1)?);
+    Some(
+        !(mom.alleles.contains(first) && dad.alleles.contains(second)
+            || mom.alleles.contains(second) && dad.alleles.contains(first)),
+    )
 }
 
 /// `new MendelianViolation(threshold, false, false).countFamilyViolations(db, null, vc)`: every
@@ -2661,7 +2639,7 @@ fn count_family_violations(
     db: &gatk_engine::sample_db::SampleDb,
     vc: &VariantContext,
     min_genotype_quality: f64,
-) -> FamilyViolations {
+) -> Result<FamilyViolations, EvalError> {
     let mut out = FamilyViolations::default();
     for (_, family) in db.families(None) {
         for sample in family {
@@ -2691,7 +2669,12 @@ fn count_family_violations(
                 if !(mom.is_hom_ref() && dad.is_hom_ref() && kid.is_hom_ref()) {
                     out.var_family_called += 1;
                 }
-                if is_mendelian_violation(mom, dad, kid) {
+                let violation = is_mendelian_violation(mom, dad, kid).ok_or_else(|| EvalError {
+                    class: "java.lang.IndexOutOfBoundsException",
+                    message: "Index 1 out of bounds for length 1".to_string(),
+                    user: false,
+                })?;
+                if violation {
                     out.violations += 1;
                 }
                 out.inheritance[type_index(mom.genotype_type())]
@@ -2699,7 +2682,7 @@ fn count_family_violations(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 impl MendelianViolations {

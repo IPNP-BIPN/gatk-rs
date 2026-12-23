@@ -147,21 +147,12 @@ pub mod cigar {
 
     /// `CigarUtils.startsOrEndsWithDeletionIgnoringClips`.
     fn starts_or_ends_with_deletion_ignoring_clips(elements: &[CigarElement]) -> bool {
-        for from_left in [true, false] {
-            let iter: Box<dyn Iterator<Item = &CigarElement>> = if from_left {
-                Box::new(elements.iter())
-            } else {
-                Box::new(elements.iter().rev())
-            };
-            for element in iter {
-                if element.op == Op::D {
-                    return true;
-                } else if !is_clipping(element.op) {
-                    break;
-                }
-            }
-        }
-        false
+        let aligned = |element: &&CigarElement| !is_clipping(element.op);
+        let ends = [
+            elements.iter().find(aligned),
+            elements.iter().rfind(aligned),
+        ];
+        ends.iter().flatten().any(|element| element.op == Op::D)
     }
 
     /// `CigarUtils.isGood`.
@@ -283,7 +274,7 @@ pub fn mate_different_strand(read: &BamRecord) -> bool {
 pub fn mate_on_same_contig_or_no_mapped_mate(read: &BamRecord) -> bool {
     !read::is_paired(read)
         || read::mate_is_unmapped(read)
-        || read.mate_reference_index == read.reference_index
+        || (!read::is_unmapped(read) && read.mate_reference_index == read.reference_index)
 }
 
 /// `ReadFilterLibrary.CigarContainsNoNOperator`.
@@ -357,10 +348,8 @@ pub fn mate_unmapped_and_unmapped(read: &BamRecord) -> bool {
 ///
 /// A read missing either tag passes.
 pub fn non_chimeric_original_alignment(read: &BamRecord) -> bool {
-    let oa = read.tags.iter().find(|(t, _)| t.name() == *b"OA");
-    let mate_contig = read.tags.iter().find(|(t, _)| t.name() == *b"XM");
-    match (oa, mate_contig) {
-        (Some((_, oa_value)), Some((_, mate_value))) => {
+    match (tag_value(read, b"OA"), tag_value(read, b"XM")) {
+        (Some(oa_value), Some(mate_value)) => {
             // AddOriginalAlignmentTags.getOAContig takes the first comma-separated field of OA.
             let oa_text = tag_text(oa_value);
             let contig = oa_text.split(',').next().unwrap_or("");
@@ -376,13 +365,14 @@ pub fn non_chimeric_original_alignment(read: &BamRecord) -> bool {
 /// `getAttributeAsFloat`, both of which fall back to `toString()` on whatever the record holds, so
 /// text is the common denominator rather than a simplification.
 fn tag_string<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a str> {
-    read.tags
-        .iter()
-        .find(|(tag, _)| tag.name() == *name)
-        .map(|(_, value)| tag_text(value))
+    tag_value(read, name).map(tag_text)
 }
 
 fn tag_value<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a htsjdk_bam::tag::TagValue> {
+    // Few reads have what a filter asks for, and to list the tags of the others is to parse them.
+    if !read.tags.contains(htsjdk_bam::tag::Tag::new(name)) {
+        return None;
+    }
     read.tags
         .iter()
         .find(|(tag, _)| tag.name() == *name)
@@ -394,7 +384,7 @@ fn tag_value<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a htsjdk_bam::
 /// `Integer.parseInt(value.toString())`, which a `Long` overflows, a `Float`'s point refuses and an
 /// array's identity string never parses. A BAM's integer tags decode to `Integer` except an `I`
 /// above `Integer.MAX_VALUE`, which is a `Long`.
-fn attribute_as_integer(read: &BamRecord, name: &[u8; 2]) -> Option<Option<i32>> {
+pub fn attribute_as_integer(read: &BamRecord, name: &[u8; 2]) -> Option<Option<i32>> {
     use htsjdk_bam::tag::TagValue;
     Some(match tag_value(read, name)? {
         TagValue::Int(value) => i32::try_from(*value).ok(),
@@ -405,15 +395,29 @@ fn attribute_as_integer(read: &BamRecord, name: &[u8; 2]) -> Option<Option<i32>>
 }
 
 /// `getAttributeAsFloat`: a `Float` is itself, anything else `Float.parseFloat(value.toString())`.
-fn attribute_as_float(read: &BamRecord, name: &[u8; 2]) -> Option<Option<f32>> {
+pub fn attribute_as_float(read: &BamRecord, name: &[u8; 2]) -> Option<Option<f32>> {
     use htsjdk_bam::tag::TagValue;
     Some(match tag_value(read, name)? {
         TagValue::Float(value) => Some(*value),
         TagValue::Int(value) => value.to_string().parse().ok(),
-        TagValue::Char(c) => (*c as char).to_string().parse().ok(),
-        TagValue::Str(text) => text.parse().ok(),
+        TagValue::Char(c) => parse_java_float(&(*c as char).to_string()),
+        TagValue::Str(text) => parse_java_float(text),
         _ => None,
     })
+}
+
+/// `Float.parseFloat`: blanks around and a type letter after are taken, `inf` is not.
+///
+/// shortcut: a hexadecimal value (`0x1p3`) is refused where Java reads it; port it when a tag has one.
+fn parse_java_float(text: &str) -> Option<f32> {
+    let text = text.trim_matches(|c: char| c <= ' ');
+    let unsigned = text.trim_start_matches(['+', '-']);
+    if matches!(unsigned, "NaN" | "Infinity") {
+        return text.parse().ok();
+    }
+    let number = text.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(text);
+    let digits = |c: char| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-');
+    number.chars().all(digits).then(|| number.parse().ok())?
 }
 
 fn tag_text(value: &htsjdk_bam::tag::TagValue) -> &str {
@@ -1292,6 +1296,10 @@ mod tests {
 
         read.mate_reference_index = 0;
         assert!(super::mate_on_same_contig_or_no_mapped_mate(&read));
+
+        // An unmapped read placed beside its mapped mate.
+        read.flags |= flags::READ_UNMAPPED;
+        assert!(!super::mate_on_same_contig_or_no_mapped_mate(&read));
     }
 
     fn with_cigar(text: &str) -> BamRecord {
@@ -1505,9 +1513,7 @@ mod tests {
 /// Expressions are ANDed, and the reference evaluates them in order, so the first one to throw is
 /// the one that surfaces.
 ///
-/// Only the decision over a context is here. Building that context from a read
-/// (`getAttributeAsString`) is not ported: no runner wires this filter, and the rendering that
-/// was here diverged from the adapter's on array tags and went untested (#1392).
+/// The attributes come from the caller, which holds the reads.
 pub mod jexl_filter {
     use gatk_engine::jexl::{Context, Expression, JexlError, Value};
 
@@ -1518,22 +1524,44 @@ pub mod jexl_filter {
         Drop,
         /// The expression evaluated to null and `v.equals(Boolean.TRUE)` dereferenced it.
         NullResult,
-        /// The engine refused: a parse error, an arithmetic error, or a coercion that threw.
-        Failed(JexlError),
+        /// The engine refused, on the expression at this index: an arithmetic error, or a coercion
+        /// that threw.
+        Failed(usize, JexlError),
     }
 
-    /// `test`, over the context the reference built. The conformance suite feeds it the strings
-    /// the reference's context handed over, which travel in its golden.
+    /// `test`, over the attributes a read has. `missing` answers for a name it has not.
     pub fn test_context(
         context: &Context,
         expressions: &[Expression],
-        _names: &[String],
+        missing: &dyn Fn(&str) -> JexlError,
     ) -> Decision {
-        for expression in expressions {
-            match expression.evaluate(context) {
-                Err(error) => return Decision::Failed(error),
+        // A dotted name is looked up a step at a time and then whole: no attribute has a dot.
+        let methods = |name: &str, chain: &[(String, Vec<Value>)]| {
+            let steps: Option<Vec<&str>> = (chain.iter())
+                .map(|(step, _)| step.strip_prefix('.'))
+                .collect();
+            let known = |step: &&str| context.contains_key(*step);
+            match (missing(name), steps, chain.first()) {
+                (JexlError::UndefinedVariable(_), Some(steps), _) if !steps.iter().any(known) => {
+                    Err(missing(&[&[name], steps.as_slice()].concat().join(".")))
+                }
+                (error @ JexlError::UndefinedVariable(_), _, Some((method, arguments))) => {
+                    match method.chars().next() {
+                        Some('[') => Err(error),
+                        Some('.' | '=') => Err(JexlError::Unsupported(format!(
+                            "a member of {name}, or a value given to it"
+                        ))),
+                        _ => gatk_engine::jexl::call(&Value::Null, method, arguments),
+                    }
+                }
+                (error, ..) => Err(error),
+            }
+        };
+        for (index, expression) in expressions.iter().enumerate() {
+            match expression.evaluate_with(context, &methods) {
+                Err(error) => return Decision::Failed(index, error),
                 // `v.equals(Boolean.TRUE)` on a null `v` is a NullPointerException, not a false.
-                // Only the `null` literal can reach this: an absent tag throws in the engine.
+                // An absent tag does not reach this: it throws in the engine.
                 Ok(Value::Null) => return Decision::NullResult,
                 Ok(Value::Bool(true)) => continue,
                 Ok(_) => return Decision::Drop,

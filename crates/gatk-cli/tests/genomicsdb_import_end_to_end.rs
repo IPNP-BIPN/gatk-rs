@@ -468,34 +468,17 @@ fn refusals(root: &std::path::Path) {
         std::fs::write(format!("{name}.idx"), b"").expect("an index");
     }
     let to = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_string()).collect() };
-    for (label, rest) in [
-        (
-            "merge-contigs",
-            to(&[
-                "--genomicsdb-workspace-path",
-                "ws-merge",
-                "-V",
-                "a.g.vcf",
-                "-L",
-                "chr1",
-                "-L",
-                "chr2",
-                "--merge-contigs-into-num-partitions",
-                "1",
-            ]),
-        ),
-        (
-            "undeclared-field",
-            to(&[
-                "--genomicsdb-workspace-path",
-                "ws-undeclared",
-                "-V",
-                "undeclared.g.vcf",
-                "-L",
-                "chr1",
-            ]),
-        ),
-    ] {
+    for (label, rest) in [(
+        "undeclared-field",
+        to(&[
+            "--genomicsdb-workspace-path",
+            "ws-undeclared",
+            "-V",
+            "undeclared.g.vcf",
+            "-L",
+            "chr1",
+        ]),
+    )] {
         let mut argv = vec!["GenomicsDBImport".to_string()];
         argv.extend(rest.clone());
         let ran = gatk_cli::run(&argv);

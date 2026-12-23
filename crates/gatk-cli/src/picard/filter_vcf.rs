@@ -11,8 +11,8 @@ use gatk_tools::output_file::{variant_format, VariantFormat};
 use htsjdk_vcf::bcf2::writer::Origin;
 
 use super::{
-    assert_readable, assert_writable, line_writer, read_refusal, thrown, vcf_lines, vcf_text,
-    write_vcf,
+    assert_readable, assert_writable, header_as_read, line_writer, read_refusal, thrown, vcf_lines,
+    vcf_text, write_vcf,
 };
 use crate::runners::{argument, flag, scalar, StreamedVcf};
 
@@ -21,6 +21,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let output = argument(parser, "OUTPUT").unwrap_or_default();
     assert_readable(&input)?;
     assert_writable(&output)?;
+    header_as_read(&input, &[&output])?;
     let defaults = Thresholds::default();
     let number = |name: &str, default: f64| {
         scalar(parser, name)

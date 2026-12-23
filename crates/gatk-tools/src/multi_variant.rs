@@ -622,6 +622,34 @@ pub trait Located {
     fn end(&self) -> i64;
 }
 
+impl Located for htsjdk_vcf::variant::VariantContext {
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+
+    fn start(&self) -> i64 {
+        self.start
+    }
+
+    fn end(&self) -> i64 {
+        self.stop
+    }
+}
+
+impl<T: Located> Located for std::sync::Arc<T> {
+    fn contig(&self) -> &str {
+        (**self).contig()
+    }
+
+    fn start(&self) -> i64 {
+        (**self).start()
+    }
+
+    fn end(&self) -> i64 {
+        (**self).end()
+    }
+}
+
 /// `isWithinInterval` over a one-base interval at the start: true with no intervals at all.
 pub fn starts_within(intervals: Option<&[(String, i64, i64)]>, contig: &str, start: i64) -> bool {
     intervals.is_none_or(|list| {

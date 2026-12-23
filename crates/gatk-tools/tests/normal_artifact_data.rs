@@ -15,15 +15,21 @@
 //! which loci become rows.
 
 use gatk_corpus as corpus;
+use gatk_engine::interval::{parse_interval, SimpleInterval};
 use gatk_engine::java_random::JavaRandom;
 use gatk_engine::pileup::PileupElement;
+use gatk_engine::read_group;
 use gatk_engine::read_pileup::ReadPileup;
 use gatk_tools::get_normal_artifact_data::{
-    self, NormalArtifactRecord, Outcome, DEFAULT_ERROR_PROBABILITY, MIN_READ_LENGTH,
-    STANDARD_MUTECT2_READ_FILTERS,
+    self, Counted, NormalArtifactRecord, Outcome, Window, DEFAULT_ERROR_PROBABILITY,
+    MIN_READ_LENGTH, STANDARD_MUTECT2_READ_FILTERS,
 };
+use gatk_tools::locus_walker;
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::sam_file::read_sam;
+use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::text_parse::parse_cigar;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -242,4 +248,142 @@ fn the_filter_list_is_twelve_and_holds_a_read_length() {
     assert_eq!(STANDARD_MUTECT2_READ_FILTERS.len(), 12);
     assert!(STANDARD_MUTECT2_READ_FILTERS.contains(&"ReadLengthReadFilter"));
     assert_eq!(MIN_READ_LENGTH, 30);
+}
+
+/// The counts taken a read at a time are those of the pileups, at each locus whose normal has an
+/// alternate: through every cigar operator, short fragments whose adaptor is left out, and a base
+/// or two that differ from the reference, on all loci and on requested ones.
+#[test]
+fn the_counts_by_read_are_those_of_the_pileups() {
+    let mut random = JavaRandom::gatk();
+    let mut below = |bound: i32| random.next_int_bound(bound);
+    let base_at = |position: i32| b"ACGTNacgtTGCA"[(position * position % 13) as usize];
+    let mut sam = String::from(
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:4000\n@SQ\tSN:chr2\tLN:4000\n\
+         @RG\tID:a\tSM:tumor\n@RG\tID:b\tSM:normal\n@RG\tID:c\n",
+    );
+    let cigars = [
+        "40M",
+        "4M2D36M",
+        "3S37M",
+        "18M3I22M",
+        "20M20N20M2S",
+        "17M1I2D20M",
+        "2H3S14M1P16=2X",
+        "3I35M",
+        "5N16M3N4D20M",
+        "2S3N33M2I",
+        "6S",
+        "20M0D3M",
+        "1M1I1M1D1M",
+    ];
+    for index in 0..1_200 {
+        let contig = if index < 800 { "chr1" } else { "chr2" };
+        let start = 100 + index % 800 * 3 / 2 + below(2);
+        let cigar = cigars[below(cigars.len() as i32) as usize];
+        let (mut position, mut bases) = (start, Vec::new());
+        for element in &parse_cigar(cigar).unwrap().elements {
+            let length = element.length as i32;
+            let of_reference = element.op.consumes_reference_bases();
+            if element.op.consumes_read_bases() {
+                bases.extend((position..).take(length as usize).map(base_at));
+            }
+            position += if of_reference { length } else { 0 };
+        }
+        for _ in 0..below(3) {
+            let at = below(bases.len() as i32) as usize;
+            bases[at] = b"ACGTNacgt"[below(9) as usize];
+        }
+        let (flags, next, mate, insert) = match below(5) {
+            0 => (1 | 32, "=", start - 3, 12),
+            1 => (1 | 16, "=", start + 2, -18),
+            2 => (1 | 32, "=", start + 200, 210),
+            _ => (0, "*", 0, 0),
+        };
+        let group = if below(3) == 0 { "b" } else { "a" };
+        let length = bases.len();
+        let (bases, qualities) = (String::from_utf8(bases).unwrap(), "I".repeat(length));
+        sam.push_str(&format!(
+            "r{index}\t{flags}\t{contig}\t{start}\t60\t{cigar}\t{next}\t{mate}\t{insert}\t\
+             {bases}\t{qualities}\tRG:Z:{group}\n",
+        ));
+    }
+    let (header, mut reads) = read_sam(&sam).expect("the SAM parses");
+    reads.sort_by_key(|read| (read.reference_index, read.alignment_start));
+    let normal_samples = ["normal".to_string()];
+    let is_normal = |element: &&PileupElement| {
+        read_group::attribute(element.read, &header, "SM") == Some("normal")
+    };
+    let intervals = |texts: &[&str]| -> Vec<SimpleInterval> {
+        let parsed = texts.iter().map(|text| parse_interval(text, &header));
+        parsed.collect::<Result<_, _>>().unwrap()
+    };
+    let requested = intervals(&[
+        "chr1:90-425",
+        "chr1:440-460",
+        "chr1:461-461",
+        "chr2:166-300",
+    ]);
+    let mut alternates = 0;
+    for intervals in [None, Some(&requested[..])] {
+        let mut expected = Vec::new();
+        locus_walker::for_each_streamed(
+            reads.iter().cloned().map(Ok::<_, ()>),
+            &header,
+            intervals,
+            Default::default(),
+            &|_| true,
+            |one| {
+                let elements = &one.context.pileup.elements;
+                let base = base_at(one.context.position);
+                let counted = |normal: bool| {
+                    let own = || elements.iter().filter(|one| is_normal(one) == normal);
+                    Counted {
+                        counts: get_normal_artifact_data::counts_of(own(), base),
+                        size: own().count() as i32,
+                    }
+                };
+                if counted(true).counts != [0.0; 6] {
+                    expected.push((counted(true), counted(false)));
+                }
+                true
+            },
+        )
+        .unwrap();
+        let mut counted = Vec::new();
+        let mut visit = |normal: &Counted, tumor: &Counted| counted.push((*normal, *tumor));
+        let mut window = Window::new(&header, intervals, &normal_samples).unwrap();
+        for read in &reads {
+            let span = read.alignment_start..read.alignment_end() + 1;
+            let bases: Vec<u8> = span.map(base_at).collect();
+            window.add(read, &bases, &mut visit).unwrap();
+        }
+        window.finish(&mut visit);
+        assert_eq!(counted, expected, "{intervals:?}");
+        alternates += counted.len();
+    }
+    assert!(alternates > 400, "{alternates}");
+
+    // What the traversal refuses, or a pileup alone can answer.
+    let adds = |line: &str| {
+        let sam = format!("{}\n{line}\tACGT\tIIII\tRG:Z:b\n", sam.trim_end());
+        let read = read_sam(&sam).unwrap().1.pop().unwrap();
+        let mut window = Window::new(&header, None, &normal_samples).unwrap();
+        let mut visit = |_: &Counted, _: &Counted| ();
+        window.add(&reads[200], &[b'N'; 60], &mut visit).unwrap();
+        window.add(&read, &[b'N'; 60], &mut visit).is_some()
+    };
+    assert!(adds("r\t0\tchr1\t900\t60\t4M\t*\t0\t0"));
+    assert!(!adds("r\t0\tchr1\t9\t60\t4M\t*\t0\t0"));
+    assert!(!adds("r\t0\tchr1\t900\t60\t2D4M\t*\t0\t0"));
+    assert!(!adds("r\t0\tchr1\t900\t60\t4M2D\t*\t0\t0"));
+    let no_sample = |read: &BamRecord| {
+        let mut read = read.clone();
+        read.tags.insert(Tag::new(b"RG"), TagValue::Str("c".into()));
+        let mut window = Window::new(&header, None, &normal_samples).unwrap();
+        window.add(&read, &[b'N'; 60], &mut |_, _| ()).is_none()
+    };
+    assert!(no_sample(&reads[0]));
+    let backwards = intervals(&["chr2:1-5", "chr1:1-5"]);
+    assert!(Window::new(&header, Some(&backwards), &normal_samples).is_none());
 }

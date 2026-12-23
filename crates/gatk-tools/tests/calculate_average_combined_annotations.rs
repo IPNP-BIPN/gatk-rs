@@ -65,7 +65,7 @@ fn run(text: &str, label: &str, annotations: &[&str]) -> Result<String, AverageE
     let header = header_with_averages(&file.header, &annotations)?;
     let mut records = Vec::new();
     for record in &file.records {
-        records.push(apply(record, &annotations)?);
+        records.push(apply(record.clone(), &annotations)?);
     }
     Ok(write_vcf(&header, &records).expect("a file the writer accepts"))
 }
@@ -147,4 +147,54 @@ fn a_record_with_no_counts_is_refused_by_its_site() {
         1
     );
     assert!(partial.contains("AVERAGE_SUMMED=10.00"));
+}
+
+/// What GATK 4.7.0.0 was seen to do with these INFO columns, its class and message or the averages.
+#[test]
+fn what_is_no_number_stops_the_run() {
+    let header = "##fileformat=VCFv4.2\n\
+                  ##INFO=<ID=RAW_GT_COUNT,Number=3,Type=Integer,Description=\"counts\">\n\
+                  ##INFO=<ID=SUM,Number=1,Type=Float,Description=\"a sum\">\n\
+                  ##INFO=<ID=MANY,Number=A,Type=Float,Description=\"m\">\n\
+                  ##INFO=<ID=TXT,Number=1,Type=String,Description=\"t\">\n\
+                  ##INFO=<ID=AVERAGE_SUM,Number=1,Type=Float,Description=\"was here\">\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    let annotations: Vec<String> = ["SUM", "MANY", "TXT"].map(str::to_string).into();
+    let line = |info: &str| {
+        let file = read_vcf(&format!("{header}chr1\t100\t.\tA\tC\t50\tPASS\t{info}\n"));
+        let file = file.expect("a vcf the reader accepts");
+        let out = header_with_averages(&file.header, &annotations)?;
+        let record = apply(file.records[0].clone(), &annotations)?;
+        Ok(write_vcf(&out, &[record]).expect("a file the writer accepts"))
+    };
+    let refusal = |info: &str| {
+        let error: AverageError = line(info).expect_err("a refusal");
+        format!("{}: {}", error.java_class(), error.message())
+    };
+    assert_eq!(
+        refusal("RAW_GT_COUNT=1,1,1;MANY=1,2"),
+        "java.lang.ClassCastException: class java.util.ArrayList cannot be cast to class \
+         java.lang.String (java.util.ArrayList and java.lang.String are in module java.base of \
+         loader 'bootstrap')"
+    );
+    assert_eq!(
+        refusal("RAW_GT_COUNT=1,1,1;TXT=abc"),
+        "java.lang.NumberFormatException: For input string: \"abc\""
+    );
+    assert_eq!(
+        refusal("RAW_GT_COUNT=1"),
+        "java.lang.IndexOutOfBoundsException: Index 1 out of bounds for length 1"
+    );
+    assert_eq!(
+        refusal("RAW_GT_COUNT=1,x,2;SUM=5"),
+        "java.lang.NumberFormatException: For input string: \"x\""
+    );
+    // An average the input has already is replaced, and its declaration kept.
+    let written = line("RAW_GT_COUNT=1,1,1;SUM=3;AVERAGE_SUM=77").expect("an average");
+    assert!(written.ends_with("\tAVERAGE_SUM=1.50;RAW_GT_COUNT=1,1,1;SUM=3\n"));
+    let declared: Vec<&str> = (written.lines())
+        .filter(|line| line.contains("ID=AVERAGE_SUM"))
+        .collect();
+    assert_eq!(declared.len(), 1);
+    assert!(declared[0].ends_with("Description=\"was here\">"));
 }

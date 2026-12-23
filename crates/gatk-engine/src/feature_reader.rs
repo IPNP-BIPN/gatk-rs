@@ -19,6 +19,16 @@ pub fn read_vcf(text: &str) -> Result<VcfFile, ReadFailure> {
 pub fn read_vcf_with(text: &str, parsing: GenotypeParsing) -> Result<VcfFile, ReadFailure> {
     let text = &*samples_named_once(text);
     let mut read = htsjdk_vcf::reader::read_vcf_with(text, parsing);
+    if read.is_err() {
+        let lines = text.split_inclusive('\n');
+        let plain: Vec<_> = lines.map(|line| plainly_spelt(line).ok_or(line)).collect();
+        if plain.iter().any(Result::is_ok) {
+            let plain: String = (plain.iter())
+                .map(|line| line.as_deref().unwrap_or_else(|line| line))
+                .collect();
+            read = htsjdk_vcf::reader::read_vcf_with(&plain, parsing);
+        }
+    }
     let records = match &mut read {
         Ok(file) => &mut file.records,
         Err(failure) => &mut failure.records,
@@ -72,12 +82,45 @@ pub fn decode_line_with(
     line_number: usize,
     version: VcfVersion,
 ) -> Result<Option<DecodedRecord>, RecordError> {
-    let mut decoded =
-        record_parse::decode_line_with(line, header, info_types, line_number, version)?;
+    let decode =
+        |line: &str| record_parse::decode_line_with(line, header, info_types, line_number, version);
+    let mut decoded = decode(line).or_else(|error| match plainly_spelt(line) {
+        Some(line) => decode(&line),
+        None => Err(error),
+    })?;
     if let Some(decoded) = &mut decoded {
         settle(&mut decoded.variant).map_err(|message| malformed(line_number + 1, &message))?;
     }
     Ok(decoded)
+}
+
+/// A record line that `htsjdk_vcf` refuses for a spelling that Java takes, in one that both take:
+/// the empty alleles that end its ALT, which `String.split` drops, and a QUAL that
+/// `Double.parseDouble` reads. `None` for a line without.
+fn plainly_spelt(line: &str) -> Option<String> {
+    let mut fields: Vec<&str> = line.split('\t').collect();
+    if line.starts_with('#') || fields.len() < 6 {
+        return None;
+    }
+    let mut plain = false;
+    if let Some(alternates) = fields[4].strip_suffix(',') {
+        let alternates = alternates.trim_end_matches(',');
+        fields[4] = if alternates.is_empty() {
+            "."
+        } else {
+            alternates
+        };
+        plain = true;
+    }
+    let quality = Some(fields[5])
+        .filter(|quality| quality.parse::<f64>().is_err())
+        .and_then(htsjdk_vcf::genotype_likelihoods::parse_java_double)
+        .map(|quality| quality.to_string());
+    if let Some(quality) = &quality {
+        fields[5] = quality;
+        plain = true;
+    }
+    plain.then(|| fields.join("\t"))
 }
 
 /// `AbstractVCFCodec.decodeLoc` over the lines after a header: where each record is, refused where
@@ -346,6 +389,39 @@ mod tests {
             refused("1\t9\t.\tA\tC\t-5\t.\t."),
             format!("{at}BUG: log10PError cannot be > 0 : 1.0")
         );
+    }
+
+    #[test]
+    fn a_line_spelt_as_java_allows_is_read() {
+        let read = |alternates: &str, quality: &str| {
+            let line = format!("1\t9\t.\tA\t{alternates}\t{quality}\t.\t.");
+            let whole = read_vcf(&format!("{HEADER}{line}\n"))
+                .unwrap()
+                .records
+                .remove(0);
+            let header = read_vcf(HEADER).unwrap();
+            let types = InfoTypes::new(&header.header);
+            let one = decode_line_with(&line, &header.header, &types, 2, header.codec_version);
+            let one = one.unwrap().unwrap().variant;
+            let seen = |record: &VariantContext| {
+                let alleles = record
+                    .alternate_alleles()
+                    .iter()
+                    .map(|a| a.display_string());
+                (alleles.collect::<Vec<_>>(), record.log10_p_error * -10.0)
+            };
+            assert_eq!(seen(&whole), seen(&one));
+            seen(&whole)
+        };
+        let of =
+            |alleles: &[&str]| -> Vec<String> { alleles.iter().map(|a| a.to_string()).collect() };
+        for quality in ["50f", "50d", " 50 ", "0x1.9p5"] {
+            assert_eq!(read("C", quality), (of(&["C"]), 50.0), "{quality}");
+        }
+        assert_eq!(read("C,", "50"), (of(&["C"]), 50.0));
+        assert_eq!(read("C,G,,", "50f"), (of(&["C", "G"]), 50.0));
+        assert_eq!(read(",", "50"), (of(&[]), 50.0));
+        assert!(read_vcf(&format!("{HEADER}1\t9\t.\tA\tC\tx\t.\t.\n")).is_err());
     }
 
     #[test]

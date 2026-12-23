@@ -127,14 +127,14 @@ impl AlignmentError {
                 "Non-null, non-empty sequences are required for the Smith-Waterman calculation"
                     .to_string()
             }
-            AlignmentError::Builder(error) => format!("{error:?}"),
+            AlignmentError::Builder(error) => error.message().to_string(),
             AlignmentError::Java(_, message) => message.clone(),
         }
     }
 
     pub fn class(&self) -> &'static str {
         match self {
-            AlignmentError::Builder(_) => "java.lang.IllegalStateException",
+            AlignmentError::Builder(error) => error.java_class(),
             AlignmentError::Java(class, _) => class,
             _ => "java.lang.IllegalArgumentException",
         }
@@ -293,6 +293,12 @@ pub fn left_align_indels(
             }
             result_right_to_left.push(cigar_element(new_match_on_left, Op::M));
             result_right_to_left.push(cigar_element(remaining_on_left, element.op));
+        }
+        // `IndexRange.validate`, with which every shift ends: a cigar of more bases than the read's.
+        if read_indel.start < 0 {
+            return Err(AlignmentError::BadAlleleRanges(
+                "the range cannot contain negative indices",
+            ));
         }
     }
 

@@ -619,6 +619,81 @@ fn a_resource_with_one_count_for_two_alternates_is_refused() {
     );
 }
 
+/// What a callset's record may carry for counts, and the exception of what it may not, as GATK
+/// 4.7.0.0 answers it: HaplotypeCaller in the hc-resources golden, and CalculateGenotypePosteriors
+/// asked the same.
+#[test]
+fn a_callsets_counts_are_read_or_refused_as_gatk_does() {
+    let user = "org.broadinstitute.hellbender.exceptions.UserException: Variant does not contain \
+                the same number of MLE allele counts as alternate alleles for record at chr20:100";
+    let number = |text| format!("java.lang.NumberFormatException: For input string: \"{text}\"");
+    let cast = |class| {
+        format!(
+            "java.lang.ClassCastException: class {class} cannot be cast to class \
+             java.lang.String ({class} and java.lang.String are in module java.base of loader \
+             'bootstrap')"
+        )
+    };
+    let codec = |info: &str, alternates: &str| {
+        let vcf = format!(
+            "##fileformat=VCFv4.2\n##INFO=<ID=AC,Number=A,Type=Integer,Description=\"\">\n\
+             ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"\">\n\
+             ##contig=<ID=chr20,length=1000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             chr20\t100\t.\tA\t{alternates}\t.\t.\t{info}\n"
+        );
+        let file = htsjdk_vcf::reader::read_vcf(&vcf).expect("a callset");
+        gatk_tools::calculate_genotype_posteriors::record_from_vc(&file.records[0])
+    };
+    // The counts the record adds: of the reference, and of G.
+    for (info, alternates, expected) in [
+        ("AC=4,2;AN=40", "G,T", Ok((34, 4))),
+        ("AC=4;AN=40", "G", Ok((36, 4))),
+        ("MLEAC=5;AC=4;AN=40", "G", Ok((35, 5))),
+        ("AC=4;AN=0", "G", Ok((0, 4))),
+        ("AC=4;AN", "G", Ok((0, 4))),
+        ("AC=4", "G", Ok((0, 4))),
+        ("AN=40", "G", Ok((40, 0))),
+        ("AF=0.1", "G", Ok((0, 0))),
+        (".", "G", Ok((0, 0))),
+        ("AC=4;AN=40", "G,T", Err(user.to_string())),
+        ("AC=4,2;AN=40", "G", Err(user.to_string())),
+        ("AC=4;AN=40", ".", Err(user.to_string())),
+        ("MLEAC=4,2;AC=4;AN=40", "G", Err(user.to_string())),
+        ("AC=.;AN=40", "G", Err(number("."))),
+        ("AC;AN=40", "G", Err(number("."))),
+        ("AC=4,.;AN=40", "G,T", Err(number("."))),
+        ("AC=4.0;AN=40", "G", Err(number("4.0"))),
+        ("AC=4;AN=.", "G", Err(number("."))),
+        ("AC=4;AN=40,41", "G", Err(cast("java.util.ArrayList"))),
+        (
+            "MLEAC;AC=4;AN=40",
+            "G",
+            Err(
+                "java.lang.IllegalArgumentException: VCF does not have properly formatted \
+                 MLEAC or AC."
+                    .to_string(),
+            ),
+        ),
+    ] {
+        let record = codec(info, alternates).expect("a record");
+        let mut counts = BTreeMap::new();
+        let added = gatk_tools::calculate_genotype_posteriors::add_allele_counts(
+            &mut counts,
+            &record,
+            &record.alleles,
+            false,
+        );
+        let count = |index: usize| counts[&record.alleles[index]];
+        assert_eq!(
+            added
+                .map(|()| (count(0), count(1)))
+                .map_err(|refusal| format!("{}: {}", refusal.class(), refusal.message("chr20"))),
+            expected,
+            "{info} for {alternates}"
+        );
+    }
+}
+
 /// GATK 4.7.0.0 on a supporting record of the same start and another reference base: an
 /// `IllegalStateException`, the callset's reference named first.
 #[test]

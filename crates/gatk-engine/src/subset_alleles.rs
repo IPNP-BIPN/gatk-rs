@@ -108,29 +108,28 @@ pub fn values_at(
     indices.into_iter().map(at).collect()
 }
 
-/// `Integer.parseInt` of each value of a comma-separated annotation.
+/// `Integer.parseInt` of each value of a comma-separated annotation; `String.split` drops the empty
+/// ones that end it.
 pub fn parse_counts(text: &str) -> Result<Vec<i32>, GenotypeIndexError> {
     let parse = |count: &str| {
         (count.parse()).map_err(|_| GenotypeIndexError::NotAnInteger(count.to_string()))
     };
-    text.split(',').map(parse).collect()
+    text.trim_end_matches(',').split(',').map(parse).collect()
 }
 
-/// `subsetSACAlleles`: two strands per allele, in the record's allele order.
-pub fn subset_sac_alleles(
+/// `subsetSACAlleles`: two strand counts for each allele kept, in the original list's order.
+pub fn subset_sac(
     sac: &str,
     original_allele_count: usize,
     kept: &[usize],
 ) -> Result<Vec<i32>, GenotypeIndexError> {
-    let old = parse_counts(sac)?;
+    let counts = parse_counts(sac)?;
     if kept.len() == original_allele_count {
-        return Ok(old);
+        return Ok(counts);
     }
     let alleles = (0..original_allele_count).filter(|allele| kept.contains(allele));
-    values_at(
-        &old,
-        alleles.flat_map(|allele| [2 * allele, 2 * allele + 1]),
-    )
+    let strands = alleles.flat_map(|allele| [2 * allele, 2 * allele + 1]);
+    values_at(&counts, strands)
 }
 
 fn subset_one(
@@ -221,11 +220,8 @@ fn subset_one(
     // `subsetSACAlleles`, read off the ORIGINAL genotype, so even the no-data branch that
     // cleared the attributes gets it back.
     if let Some((_, sac)) = genotype.attributes.iter().find(|(key, _)| key == "SAC") {
-        let value = subset_sac_alleles(sac, original_allele_count, kept)?
-            .iter()
-            .map(|count| count.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
+        let counts = subset_sac(sac, original_allele_count, kept)?;
+        let value = (counts.iter().map(i32::to_string).collect::<Vec<_>>()).join(",");
         match result.attributes.iter_mut().find(|(key, _)| key == "SAC") {
             Some((_, slot)) => *slot = value,
             None => result.attributes.push(("SAC".to_string(), value)),

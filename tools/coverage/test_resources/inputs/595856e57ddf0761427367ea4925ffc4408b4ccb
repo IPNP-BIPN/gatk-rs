@@ -1,0 +1,5 @@
+READ_GROUP_ID	OUTPUT
+0	/work/out/testOutputByReadGroupWithOutputMap2/my_rg0.sam
+2	/work/out/testOutputByReadGroupWithOutputMap2/my_rg2.bam
+1	/work/out/testOutputByReadGroupWithOutputMap2/rg1.sam
+3	/work/out/testOutputByReadGroupWithOutputMap2/my_rg3.sam

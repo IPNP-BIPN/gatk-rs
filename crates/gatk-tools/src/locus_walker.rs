@@ -66,6 +66,8 @@ impl Default for Options {
 pub enum LocusWalkerError {
     /// `CommandLineException.BadArgumentValue` on a negative `--max-depth-per-sample`.
     NegativeMaxDepth(i32),
+    /// `new LocusIteratorByState` over a header without a read group.
+    NoSamples,
     /// `Utils.nonEmpty` inside `IntervalOverlappingIterator`: intervals were given as an empty
     /// list and empty loci were not asked for.
     EmptyIntervalList,
@@ -162,6 +164,10 @@ pub fn traverse<'a>(
     options: Options,
     filter: &dyn Fn(&BamRecord) -> bool,
 ) -> Result<Vec<Applied<'a>>, LocusWalkerError> {
+    options.downsampling_info()?;
+    if header.read_groups.is_empty() {
+        return Err(LocusWalkerError::NoSamples);
+    }
     let route = context_iterator::route(options.emit_empty_loci, intervals);
     if route == Route::RejectedEmptyIntervalList {
         return Err(LocusWalkerError::EmptyIntervalList);
@@ -304,7 +310,8 @@ impl Held {
             .iter()
             .find(|element| element.length > 0 && !matches!(element.op, Op::H | Op::P | Op::N));
         if first.is_some_and(|element| element.op == Op::D) {
-            return Err(ReadStateError::Malformed(MalformedRead::StartsWithDeletion));
+            let error = MalformedRead::StartsWithDeletion;
+            return Err(ReadStateError::malformed(&error, &read, header));
         }
         let span = read.cigar.reference_length() as i32;
         if span == 0 {
@@ -416,6 +423,7 @@ struct Walk<'h> {
     span: usize,
     position: i32,
     options: Options,
+    header: &'h SamHeader,
     samples: &'h [Option<String>],
     /// By sample, then in the order they came: the pileup's order. All on one contig.
     held: Vec<Held>,
@@ -431,8 +439,9 @@ impl Walk<'_> {
             return Ok(());
         }
         let refused = |held: &Held| held.end <= position && held.ends_with_deletion();
-        if self.held.iter().any(refused) {
-            return Err(ReadStateError::Malformed(MalformedRead::EndsWithDeletion));
+        if let Some(held) = self.held.iter().find(|held| refused(held)) {
+            let error = MalformedRead::EndsWithDeletion;
+            return Err(ReadStateError::malformed(&error, &held.read, self.header));
         }
         self.held.retain(|held| held.end >= position);
         self.settled = i32::MAX;
@@ -550,6 +559,9 @@ pub fn for_each_locus<E>(
     mut visit: impl FnMut(Locus<'_>) -> bool,
 ) -> Result<(), Stopped<E>> {
     assert!(streams(&options), "options for_each_locus reproduces");
+    if header.read_groups.is_empty() {
+        return Err(Stopped::Locus(LocusWalkerError::NoSamples));
+    }
     let route = context_iterator::route(options.emit_empty_loci, intervals);
     let spans = match (route, intervals) {
         (Route::RejectedEmptyIntervalList, _) => {
@@ -587,6 +599,7 @@ pub fn for_each_locus<E>(
         position: spans.first().map_or(0, |span| span.2),
         spans,
         options,
+        header,
         samples: &samples,
         held: Vec::new(),
         contig: -1,

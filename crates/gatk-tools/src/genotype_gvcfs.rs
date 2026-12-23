@@ -41,10 +41,11 @@ use crate::genotyping_engine::{
     NUMBER_OF_DISCOVERED_ALLELES_KEY,
 };
 use crate::reference_confidence_merger::{MergeNotes, Merger};
-use crate::variant_annotator_engine::to_values;
+use crate::variant_annotator_engine::{to_values, PedigreeArguments};
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_annotation::info_annotation::{AnnotationValue, InfoFieldAnnotation};
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
+use gatk_engine::allele_list::{AlleleList, SampleList};
 use gatk_engine::java_random::JavaRandom;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::Allele;
@@ -78,11 +79,20 @@ pub struct AnnotationEngine {
     pub raw_keys_to_keep: Vec<&'static str>,
     /// `--dbsnp`, when the argument was given.
     pub dbsnp: Option<RecordsAt>,
-    /// The founders `ExcessHet` and `InbreedingCoeff` count: `--founder-id`'s, then the pedigree's.
-    pub founder_ids: Vec<String>,
+    /// The founders `ExcessHet` and `InbreedingCoeff` count, and the trios.
+    pub pedigree: PedigreeArguments,
+    /// `--flow-order-for-annotations`.
+    pub flow_order: Option<String>,
+    /// `ref.getWindow()` and its bases around a locus, for the annotations that read them.
+    pub window: Option<Window>,
     /// `--allow-old-rms-mapping-quality-annotation-data`: finalize the deprecated `RAW_MQ`.
     pub allow_old_rms: bool,
 }
+
+const NO_LIKELIHOODS: &str = "Cannot invoke \"org.broadinstitute.hellbender.utils.genotyper.AlleleLikelihoods.bestAllelesBreakingTies()\" because \"likelihoods\" is null";
+
+/// The start and the bases of `[start - 10, end + 10]`, within the contig.
+pub type Window = std::sync::Arc<dyn Fn(&str, i64, i64) -> (i64, Vec<u8>) + Send + Sync>;
 
 /// `FeatureContext.getValues(input, start)` of a `FeatureInput<VariantContext>`: of its records over
 /// the context's interval, from a first base to a last, those that start at a position, in the
@@ -225,27 +235,38 @@ impl AnnotationEngine {
         Ok(out)
     }
 
-    /// `annotateContext(vc, features, ref, null, addAnnot)`, with the genotype annotations a
-    /// no-op because every one the catalogue carries needs reads.
+    /// `annotateContext(vc, features, ref, null, addAnnot)`, where `ref` is the site `start` to `end`.
+    /// Of the genotype annotations only `AlleleFraction` writes without reads, from `AD`.
     ///
     /// `hom_ref_site` is the monomorphic branch, which passes
     /// `GenotypeGVCFsEngine::annotationShouldBeSkippedForHomRefSites` as the predicate. The
     /// predicate says which annotations to ADD, whatever its name says, so at a hom-ref site only
     /// the rank sums and the two MQs run, and with no reads they write nothing: that is why a
-    /// forced reference site carries no `AN`. `over` is the interval of `features`.
+    /// forced reference site carries no `AN`. `start` and `end` are the interval of `features`.
     pub fn annotate_context(
         &self,
-        vc: VariantContext,
-        over: (i64, i64),
+        mut vc: VariantContext,
+        (start, end): (i64, i64),
         hom_ref_site: bool,
         random: &mut JavaRandom,
     ) -> Result<VariantContext, EngineError> {
+        if !hom_ref_site && self.resolved.iter().any(|e| e.name == "AlleleFraction") {
+            let mut genotypes: Vec<Genotype> = vc.genotypes.iter().cloned().collect();
+            for genotype in &mut genotypes {
+                allele_fraction(&vc, genotype);
+            }
+            vc.genotypes = GenotypesContext::new(genotypes);
+        }
+        let window = match &self.window {
+            Some(window) if !hom_ref_site => window(&vc.contig, start, end),
+            _ => (vc.start, Vec::new()),
+        };
         let mut attributes = vc.attributes.clone();
         for entry in self.info_annotations() {
             if hom_ref_site && !annotation_should_be_skipped_for_hom_ref_sites(entry) {
                 continue;
             }
-            for (key, value) in annotate(entry, &vc, random, &self.founder_ids)? {
+            for (key, value) in self.annotate(entry, &vc, (window.0, &window.1), random)? {
                 put(&mut attributes, &key, value);
             }
         }
@@ -253,7 +274,7 @@ impl AnnotationEngine {
         out.attributes = attributes;
         // `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`.
         if let Some(dbsnp) = &self.dbsnp {
-            let sources = dbsnp(&out.contig, over, out.start)?;
+            let sources = dbsnp(&out.contig, (start, end), out.start)?;
             let sources: Vec<&VariantContext> = sources.iter().collect();
             out = crate::variant_overlap::annotate(&sources, out).map_err(|message| {
                 EngineError::Runtime {
@@ -469,81 +490,126 @@ fn num_of_reads_without_likelihoods(vc: &VariantContext) -> Result<i64, EngineEr
     Ok(if reads <= 0 { -1 } else { reads })
 }
 
-/// One info annotation's `annotate(ref, vc, null)`.
-fn annotate(
-    entry: &Entry,
-    vc: &VariantContext,
-    random: &mut JavaRandom,
-    founder_ids: &[String],
-) -> Result<Vec<(String, Value)>, EngineError> {
-    use gatk_annotation as a;
-    // `PedigreeAnnotation.getFounderGenotypes`: every genotype, or only the founders' when any.
-    let founders = || {
-        if founder_ids.is_empty() {
-            return std::borrow::Cow::Borrowed(vc);
-        }
-        let mut subset = vc.clone();
-        subset.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::new(
-            vc.genotypes
-                .iter()
-                .filter(|g| founder_ids.contains(&g.sample_name))
-                .cloned()
+/// `AlleleFraction.annotate` with no reads.
+fn allele_fraction(vc: &VariantContext, genotype: &mut Genotype) {
+    let called = genotype.alleles.iter().any(|allele| !allele.is_no_call());
+    if genotype.extended.iter().any(|(key, _)| key == "AF") {
+        return;
+    }
+    let (depths, sample) = (genotype.ad.as_deref(), genotype.sample_name.as_str());
+    let fractions =
+        gatk_annotation::depth_per_allele::allele_fractions(vc, depths, None, sample, called);
+    if let Some(fractions) = fractions {
+        let fractions = Value::List(fractions.into_iter().map(Value::Double).collect());
+        genotype.extended.push(("AF".to_string(), fractions));
+    }
+}
+
+impl AnnotationEngine {
+    /// One info annotation's `annotate(ref, vc, null)`.
+    fn annotate(
+        &self,
+        entry: &Entry,
+        vc: &VariantContext,
+        window: (i64, &[u8]),
+        random: &mut JavaRandom,
+    ) -> Result<Vec<(String, Value)>, EngineError> {
+        use gatk_annotation as a;
+        let runtime = |class: &str, message: &str| EngineError::Runtime {
+            class: class.to_string(),
+            message: message.to_string(),
+        };
+        let from_trait =
+            |annotation: &dyn InfoFieldAnnotation| to_values(annotation.annotate(None, vc, None));
+        Ok(match entry.name {
+            "ChromosomeCounts" => from_trait(&a::chromosome_counts::ChromosomeCounts),
+            "Coverage" => from_trait(&a::coverage::Coverage),
+            "FisherStrand" => to_values(a::strand_bias::FisherStrand.annotate(vc, None)?),
+            "StrandOddsRatio" => to_values(a::strand_bias::StrandOddsRatio.annotate(vc, None)?),
+            "RMSMappingQuality" => from_trait(&a::mapping_quality::RmsMappingQuality),
+            "BaseQualityRankSumTest" => from_trait(&a::rank_sum::BaseQualityRankSumTest),
+            "MappingQualityRankSumTest" => from_trait(&a::rank_sum::MappingQualityRankSumTest),
+            "ReadPosRankSumTest" => from_trait(&a::rank_sum::ReadPosRankSumTest),
+            "ExcessHet" => a::heterozygosity::excess_het(&self.pedigree.founders(vc))?
+                .map(|value| vec![("ExcessHet".to_string(), Value::Str(value))])
+                .unwrap_or_default(),
+            "InbreedingCoeff" => a::heterozygosity::inbreeding_coeff(&self.pedigree.founders(vc))?
+                .map(|value| vec![("InbreedingCoeff".to_string(), Value::Str(value))])
+                .unwrap_or_default(),
+            "AS_QualByDepth" => finalize_as_qual_by_depth(vc, vc, random)?
+                .into_iter()
+                .filter(|(key, _)| key == "AS_QD")
                 .collect(),
-        );
-        std::borrow::Cow::Owned(subset)
-    };
-    let from_trait =
-        |annotation: &dyn InfoFieldAnnotation| to_values(annotation.annotate(None, vc, None));
-    Ok(match entry.name {
-        "ChromosomeCounts" => from_trait(&a::chromosome_counts::ChromosomeCounts),
-        "Coverage" => from_trait(&a::coverage::Coverage),
-        "FisherStrand" => to_values(a::strand_bias::FisherStrand.annotate(vc, None)?),
-        "StrandOddsRatio" => to_values(a::strand_bias::StrandOddsRatio.annotate(vc, None)?),
-        "RMSMappingQuality" => from_trait(&a::mapping_quality::RmsMappingQuality),
-        "BaseQualityRankSumTest" => from_trait(&a::rank_sum::BaseQualityRankSumTest),
-        "MappingQualityRankSumTest" => from_trait(&a::rank_sum::MappingQualityRankSumTest),
-        "ReadPosRankSumTest" => from_trait(&a::rank_sum::ReadPosRankSumTest),
-        "ExcessHet" => a::heterozygosity::excess_het(&founders())?
-            .map(|value| vec![("ExcessHet".to_string(), Value::Str(value))])
-            .unwrap_or_default(),
-        "InbreedingCoeff" => a::heterozygosity::inbreeding_coeff(&founders())?
-            .map(|value| vec![("InbreedingCoeff".to_string(), Value::Str(value))])
-            .unwrap_or_default(),
-        "AS_QualByDepth" => finalize_as_qual_by_depth(vc, vc, random)?
-            .into_iter()
-            .filter(|(key, _)| key == "AS_QD")
-            .collect(),
-        "AS_InbreedingCoeff" => a::allele_specific_site_statistics::as_inbreeding_coefficient(vc)?
-            .map(|value| vec![("AS_InbreedingCoeff".to_string(), Value::Str(value))])
-            .unwrap_or_default(),
-        "AS_FisherStrand" => to_values(a::allele_specific_strand_bias::annotate_direct(
-            a::allele_specific_strand_bias::AsStrandBias::Fisher,
-            vc,
-            None,
-        )),
-        "AS_StrandOddsRatio" => to_values(a::allele_specific_strand_bias::annotate_direct(
-            a::allele_specific_strand_bias::AsStrandBias::OddsRatio,
-            vc,
-            None,
-        )),
-        // With no reads, these write nothing: `RankSumTest.annotate` has no element to rank, and
-        // `RawGtCount.annotate` is null with or without them.
-        "ClippingRankSumTest"
-        | "LikelihoodRankSumTest"
-        | "RawGtCount"
-        | "AS_BaseQualityRankSumTest"
-        | "AS_MappingQualityRankSumTest"
-        | "AS_ReadPosRankSumTest"
-        | "AS_RMSMappingQuality" => Vec::new(),
-        "QualByDepth" => qual_by_depth(vc, None, random)?
-            .map(|value| vec![("QD".to_string(), Value::Str(value))])
-            .unwrap_or_default(),
-        name => {
-            return Err(limitation(format!(
-                "the {name} annotation is not ported for GenotypeGVCFs yet."
-            )))
-        }
-    })
+            "AS_InbreedingCoeff" => {
+                a::allele_specific_site_statistics::as_inbreeding_coefficient(vc)?
+                    .map(|value| vec![("AS_InbreedingCoeff".to_string(), Value::Str(value))])
+                    .unwrap_or_default()
+            }
+            "AS_FisherStrand" => to_values(a::allele_specific_strand_bias::annotate_direct(
+                a::allele_specific_strand_bias::AsStrandBias::Fisher,
+                vc,
+                None,
+            )),
+            "AS_StrandOddsRatio" => to_values(a::allele_specific_strand_bias::annotate_direct(
+                a::allele_specific_strand_bias::AsStrandBias::OddsRatio,
+                vc,
+                None,
+            )),
+            // With no reads, these write nothing: `RankSumTest.annotate` has no element to rank, and
+            // `RawGtCount.annotate` is null with or without them.
+            "AS_StrandBiasMutectAnnotation"
+            | "BaseQuality"
+            | "BaseQualityHistogram"
+            | "CountNs"
+            | "FragmentLength"
+            | "MappingQuality"
+            | "MappingQualityZero"
+            | "ReadPosition"
+            | "ClippingRankSumTest"
+            | "LikelihoodRankSumTest"
+            | "RawGtCount"
+            | "AS_BaseQualityRankSumTest"
+            | "AS_MappingQualityRankSumTest"
+            | "AS_ReadPosRankSumTest"
+            | "AS_RMSMappingQuality" => Vec::new(),
+            "QualByDepth" => {
+                let value = qual_by_depth(vc, None, random)?;
+                (value.map(|value| vec![("QD".to_string(), Value::Str(value))])).unwrap_or_default()
+            }
+            // The two that read the likelihoods without looking whether there are any.
+            "OriginalAlignment" => {
+                let class = "java.lang.IllegalArgumentException";
+                return Err(runtime(class, "Null object is not allowed here."));
+            }
+            "UniqueAltReadCount" => {
+                let class = "java.lang.NullPointerException";
+                return Err(runtime(class, NO_LIKELIHOODS));
+            }
+            // The others read the record, the reference and the pedigree alone.
+            _ => {
+                let samples = SampleList::new(&[]);
+                let alleles = AlleleList::new(&vc.alleles);
+                let likelihoods = AlleleLikelihoods::new(samples, alleles, Vec::new(), Vec::new());
+                let site = crate::variant_annotator_engine::Site {
+                    likelihoods: &likelihoods.expect("no sample"),
+                    window,
+                    overlaps: Vec::new(),
+                    dbsnp: None,
+                    resources: Vec::new(),
+                    haplotypes: None,
+                };
+                let flow_order = self.flow_order.as_deref();
+                crate::variant_annotator_engine::annotate_info(
+                    entry,
+                    vc,
+                    &site,
+                    random,
+                    &self.pedigree,
+                    flow_order,
+                )?
+            }
+        })
+    }
 }
 
 /// The walker's arguments that reach the engine.
@@ -553,6 +619,8 @@ pub struct Arguments {
     pub include_non_variants: bool,
     /// Whether `StrandBiasBySample` was resolved, which keeps `SB` in the output.
     pub keep_sb: bool,
+    /// Whether a site is one base, and not the whole of the record that starts there.
+    pub by_locus: bool,
 }
 
 /// `GenotypeGVCFsEngine`.
@@ -563,7 +631,7 @@ pub struct Engine<'a> {
     pub annotations: AnnotationEngine,
     pub arguments: Arguments,
     /// The output header's FORMAT lines, which type the allele-specific genotype fields.
-    pub output_header: VcfHeader,
+    pub output_header: &'a VcfHeader,
     pub notes: MergeNotes,
     /// `--input-is-somatic`, with its thresholds.
     pub somatic: Option<Somatic>,
@@ -578,6 +646,60 @@ pub struct Somatic {
     pub sq_threshold: f64,
     /// `--allele-fraction-error`.
     pub af_tolerance: f64,
+}
+
+/// A record genotyped before the ones ahead of it are.
+pub enum Ahead {
+    /// Its call, as [`Engine::call_region`] hands it over, and where the record stops.
+    Called(Box<VariantContext>, i64),
+    /// The record, whose call hangs on those before it, and the engine they left.
+    InTurn(Box<(VariantContext, GenotypingEngine)>),
+}
+
+impl Engine<'_> {
+    /// `records`, a sorted file's in its order, each called alone at its own start by an engine that
+    /// saw none of the records before the first. `each` is handed the answers in order, none for a
+    /// record that makes no call. An engine handed out with one, and `genotyping` at the end, are
+    /// for [`GenotypingEngine::follow`].
+    ///
+    /// Two things tie a call to the ones before it: the generator, drawn from for some annotations,
+    /// and the deletions emitted upstream, which keep a `*`. A record is left for its turn when it
+    /// draws or has a `*` no deletion met here covers. What such a `*` decides may change the
+    /// deletions of that record, so the records these could reach are left for their turn as well.
+    pub fn call_ahead<E: From<EngineError>>(
+        &mut self,
+        records: impl Iterator<Item = Result<VariantContext, E>>,
+        mut each: impl FnMut(Ahead),
+    ) -> Result<(), E> {
+        let untouched = JavaRandom::new(0);
+        let mut unknown_to = (String::new(), 0);
+        for record in records {
+            let record = record?;
+            let (contig, start) = (&record.contig, record.start);
+            let mut random = untouched.clone();
+            // The base is the merger's for a site no record starts at.
+            let over = std::slice::from_ref(&record);
+            let called =
+                self.call_region(contig, (start, record.stop), over, b'N', false, &mut random);
+            let near = unknown_to.0 == *contig && start <= unknown_to.1;
+            let unsure = near || self.genotyping.is_unsure();
+            if unsure {
+                self.genotyping.forget(contig, start);
+                let reaches = start + record.reference().len() as i64;
+                unknown_to = match near {
+                    true => (unknown_to.0, unknown_to.1.max(reaches)),
+                    false => (contig.clone(), reaches),
+                };
+            }
+            if unsure || random != untouched {
+                let so_far = self.genotyping.clone();
+                each(Ahead::InTurn(Box::new((record, so_far))));
+            } else if let Some(call) = called? {
+                each(Ahead::Called(Box::new(call), record.stop));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `getVariantSubsetToProcess`: with non-variants included, a record starting at the locus wins.
@@ -995,7 +1117,7 @@ impl Engine<'_> {
     fn regenotype(
         &mut self,
         original: VariantContext,
-        over: (i64, i64),
+        site: (i64, i64),
         include_non_variants: bool,
         random: &mut JavaRandom,
     ) -> Result<Option<VariantContext>, EngineError> {
@@ -1047,7 +1169,7 @@ impl Engine<'_> {
                 GenotypesContext::new(assign_no_calls_annotation_excluded(&result.genotypes));
             let mut prepared = result;
             prepared.genotypes = genotypes;
-            let annotated = (self.annotations).annotate_context(prepared, over, false, random)?;
+            let annotated = (self.annotations).annotate_context(prepared, site, false, random)?;
             let cleaned = cleanup_genotype_annotations(&annotated, false, self.arguments.keep_sb)?;
             let mut out = annotated;
             out.genotypes = GenotypesContext::new(cleaned);
@@ -1059,7 +1181,7 @@ impl Engine<'_> {
             preannotated.genotypes = genotypes;
             Ok(Some(self.annotations.annotate_context(
                 preannotated,
-                over,
+                site,
                 true,
                 random,
             )?))
@@ -1392,7 +1514,9 @@ mod tests {
                 keep_combined: false,
                 raw_keys_to_keep: keep,
                 dbsnp: None,
-                founder_ids: Vec::new(),
+                pedigree: PedigreeArguments::default(),
+                flow_order: None,
+                window: None,
                 allow_old_rms: false,
             };
             let mut random = JavaRandom::new(1);
