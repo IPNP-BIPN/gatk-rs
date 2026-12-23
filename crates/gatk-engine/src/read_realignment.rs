@@ -79,37 +79,37 @@ pub fn realign_reads_to_their_best_haplotype(
             haplotype_alignment_tiebreaking_priority(likelihoods.get_allele(a).expect("an allele"))
         })
         .collect();
-    let best = likelihoods.best_alleles_breaking_ties(Some(&priorities));
     let ref_bases = ref_haplotype.bases();
-    for allele in best {
-        let sample = likelihoods
-            .index_of_sample(&allele.sample)
-            .expect("a sample of the matrix");
-        let original =
-            &likelihoods.sample_evidence(sample).expect("a sample")[allele.evidence_index];
-        let haplotype = allele
-            .allele
-            .as_ref()
-            .ok_or_else(|| RealignmentError::Illegal("no best haplotype for a read".to_string()))?;
-        let realigned = align_to_ref(
-            original,
-            haplotype,
-            &ref_bases,
-            padded_reference_start,
-            aligner,
-            parameters,
-        )?;
-        let Some((start, cigar)) = realigned else {
-            continue;
-        };
-        let read = likelihoods.evidence_mut(sample, allele.evidence_index);
-        read.alignment_start = start;
-        read.cigar = cigar;
-        if allele.is_informative() {
-            read.tags.insert(
-                Tag::new(HAPLOTYPE_TAG),
-                TagValue::Int(i64::from(haplotype.java_hash_code())),
-            );
+    // The bases and the hash code of the haplotypes some read is best explained by.
+    let mut chosen: Vec<Option<(Vec<u8>, i32)>> = vec![None; priorities.len()];
+    for sample in 0..likelihoods.number_of_samples() {
+        for evidence in 0..likelihoods.sample_evidence_count(sample) {
+            let best = likelihoods.search_best(sample, evidence, true, Some(&priorities));
+            let index = best.allele.ok_or_else(|| {
+                RealignmentError::Illegal("no best haplotype for a read".to_string())
+            })?;
+            let haplotype = likelihoods.get_allele(index).expect("an allele");
+            let (bases, hash_code) = &*chosen[index]
+                .get_or_insert_with(|| (haplotype.bases(), haplotype.java_hash_code()));
+            let realigned = align_to_ref(
+                &likelihoods.sample_evidence(sample).expect("a sample")[evidence],
+                haplotype,
+                bases,
+                &ref_bases,
+                padded_reference_start,
+                aligner,
+                parameters,
+            )?;
+            let Some((start, cigar)) = realigned else {
+                continue;
+            };
+            let read = likelihoods.evidence_mut(sample, evidence);
+            read.alignment_start = start;
+            read.cigar = cigar;
+            if best.is_informative() {
+                let hash_code = TagValue::Int(i64::from(*hash_code));
+                read.tags.insert(Tag::new(HAPLOTYPE_TAG), hash_code);
+            }
         }
     }
     Ok(())
@@ -121,6 +121,7 @@ pub fn realign_reads_to_their_best_haplotype(
 fn align_to_ref(
     original: &BamRecord,
     haplotype: &Haplotype,
+    haplotype_bases: &[u8],
     ref_bases: &[u8],
     reference_start: i32,
     aligner: &dyn SmithWatermanAligner,
@@ -138,7 +139,7 @@ fn align_to_ref(
         hard_clip_soft_clipped_bases_cow(original, None, 0).map_err(RealignmentError::Clip)?;
     let soft_clipped_bases = original.read_bases.len() - minus_soft_clips.read_bases.len();
     let alignment = aligner.align(
-        &haplotype.bases(),
+        haplotype_bases,
         &minus_soft_clips.read_bases,
         parameters,
         SwOverhangStrategy::SoftClip,

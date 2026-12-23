@@ -28,6 +28,7 @@
 //!   forward unit backwards over the whole prefix.
 
 use htsjdk_bam::record::BamRecord;
+use std::borrow::Cow;
 
 use crate::allele_likelihoods::{AlleleLikelihoods, LikelihoodsError};
 use crate::allele_list::{AlleleList, SampleList};
@@ -103,8 +104,8 @@ pub enum LikelihoodEngineError {
 
 /// A read as the PairHMM sees it: `createQualityModifiedRead`'s bases and three quality arrays.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ProcessedRead {
-    pub bases: Vec<u8>,
+pub struct ProcessedRead<'a> {
+    pub bases: Cow<'a, [u8]>,
     pub qualities: Vec<u8>,
     pub insertion_qualities: Vec<u8>,
     pub deletion_qualities: Vec<u8>,
@@ -207,27 +208,31 @@ impl PairHmmLikelihoodEngine {
 
     /// `modifyReadQualities`: the prepared copies, in order. The base qualities of each are what
     /// the reference stores on the original read as `HMMQuals`.
-    pub fn modify_read_qualities(
+    pub fn modify_read_qualities<'a>(
         &self,
-        reads: &[BamRecord],
-    ) -> Result<Vec<ProcessedRead>, LikelihoodEngineError> {
+        reads: &'a [BamRecord],
+    ) -> Result<Vec<ProcessedRead<'a>>, LikelihoodEngineError> {
         let mut result = Vec::with_capacity(reads.len());
         for read in reads {
-            let clipped;
             let maybe_unclipped = if self.arguments.modify_soft_clipped_bases {
-                read
+                Cow::Borrowed(read)
             } else {
-                clipped = hard_clip_soft_clipped_bases_cow(read, None, 0)
-                    .map_err(LikelihoodEngineError::Clip)?;
-                &*clipped
+                hard_clip_soft_clipped_bases_cow(read, None, 0)
+                    .map_err(LikelihoodEngineError::Clip)?
             };
-            let bases = maybe_unclipped.read_bases.clone();
-            let mut qualities = maybe_unclipped.base_qualities.clone();
-            let mut insertion = base_insertion_qualities(maybe_unclipped);
-            let mut deletion = base_deletion_qualities(maybe_unclipped);
+            let mapping_quality = maybe_unclipped.mapping_quality;
+            let mut insertion = base_insertion_qualities(&maybe_unclipped);
+            let mut deletion = base_deletion_qualities(&maybe_unclipped);
+            let (bases, mut qualities) = match maybe_unclipped {
+                Cow::Borrowed(read) => (
+                    Cow::Borrowed(&read.read_bases[..]),
+                    read.base_qualities.clone(),
+                ),
+                Cow::Owned(read) => (Cow::Owned(read.read_bases), read.base_qualities),
+            };
             self.apply_pcr_error_model(&bases, &mut insertion, &mut deletion);
             self.cap_minimum_read_qualities(
-                maybe_unclipped.mapping_quality,
+                mapping_quality,
                 &mut qualities,
                 &mut insertion,
                 &mut deletion,
@@ -548,7 +553,11 @@ impl PairHmmLikelihoodEngine {
 
     /// The `--debug-genotyper-output` lines for each processed read: as the reference prints a
     /// read it rebuilt from bases and qualities, unplaced and without a CIGAR.
-    fn print_processed(processed: &[ProcessedRead], names: &[BamRecord], pd_range: Option<i32>) {
+    fn print_processed(
+        processed: &[ProcessedRead<'_>],
+        names: &[BamRecord],
+        pd_range: Option<i32>,
+    ) {
         if !crate::genotyper_debug::is_enabled() {
             return;
         }
@@ -580,7 +589,7 @@ type Imputed = (Vec<u8>, Vec<u8>, Vec<u8>);
 impl PairHmmLikelihoodEngine {
     /// `inputScoreImputator.impute(read)`: the read's own indel qualities and a constant
     /// continuation penalty, or the DRAGstr penalties of its sequence.
-    fn impute(&self, read: &ProcessedRead) -> Result<Imputed, LikelihoodEngineError> {
+    fn impute(&self, read: &ProcessedRead<'_>) -> Result<Imputed, LikelihoodEngineError> {
         Ok(match &self.arguments.dragstr_params {
             Some(params) => {
                 let (gop, gcp) =

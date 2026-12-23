@@ -147,6 +147,31 @@ impl<A: AlleleType> BestAllele<A> {
     }
 }
 
+/// A [`BestAllele`] by the indices of its alleles: `None` is the reference's `MISSING_INDEX`.
+pub(crate) struct BestIndex {
+    pub(crate) allele: Option<usize>,
+    likelihood: f64,
+    second_best_allele: Option<usize>,
+    second_best_likelihood: f64,
+}
+
+impl BestIndex {
+    /// What the private `BestAllele` constructor computes from the two likelihoods.
+    fn confidence(&self) -> f64 {
+        // The guard's real job is the pair of negative infinities, whose difference is NaN.
+        if self.likelihood == self.second_best_likelihood {
+            0.0
+        } else {
+            self.likelihood - self.second_best_likelihood
+        }
+    }
+
+    /// [`BestAllele::is_informative`].
+    pub(crate) fn is_informative(&self) -> bool {
+        self.confidence() > LOG_10_INFORMATIVE_THRESHOLD
+    }
+}
+
 /// What the constructor and the mutators refuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LikelihoodsError {
@@ -447,7 +472,7 @@ impl<E: Clone + PartialEq, A: AlleleType> AlleleLikelihoods<E, A> {
         }
         for sample in 0..self.values.len() {
             for evidence in 0..self.evidence_by_sample[sample].len() {
-                let best = self.search_best_allele(sample, evidence, symmetric, None);
+                let best = self.search_best(sample, evidence, symmetric, None);
                 let worst = best.likelihood + cap;
                 for row in self.values[sample].iter_mut() {
                     if row[evidence] < worst {
@@ -655,18 +680,41 @@ impl<E: Clone + PartialEq, A: AlleleType> AlleleLikelihoods<E, A> {
         can_be_reference: bool,
         priorities: Option<&[f64]>,
     ) -> BestAllele<A> {
+        let best = self.search_best(sample_index, evidence_index, can_be_reference, priorities);
+        let sample = self.samples.get_sample(sample_index).cloned();
+        BestAllele {
+            sample: sample.unwrap_or_default(),
+            evidence_index,
+            // `.and_then(..)` maps a `Some(index)` to the allele there and leaves `None` alone.
+            allele: best
+                .allele
+                .and_then(|i| self.alleles.get_allele(i).cloned()),
+            second_best_allele: (best.second_best_allele)
+                .and_then(|i| self.alleles.get_allele(i).cloned()),
+            likelihood: best.likelihood,
+            second_best_likelihood: best.second_best_likelihood,
+            confidence: best.confidence(),
+        }
+    }
+
+    /// [`Self::search_best_allele`], with the alleles' indices in place of copies of them.
+    pub(crate) fn search_best(
+        &self,
+        sample_index: usize,
+        evidence_index: usize,
+        can_be_reference: bool,
+        priorities: Option<&[f64]>,
+    ) -> BestIndex {
         let allele_count = self.alleles.number_of_alleles();
         let reference_is_first = self.reference_allele_index == Some(0);
 
         if allele_count == 0 || (allele_count == 1 && reference_is_first && !can_be_reference) {
-            return self.best_allele(
-                sample_index,
-                evidence_index,
-                None,
-                f64::NEG_INFINITY,
-                None,
-                f64::NEG_INFINITY,
-            );
+            return BestIndex {
+                allele: None,
+                likelihood: f64::NEG_INFINITY,
+                second_best_allele: None,
+                second_best_likelihood: f64::NEG_INFINITY,
+            };
         }
 
         let sample_values = &self.values[sample_index];
@@ -740,47 +788,11 @@ impl<E: Clone + PartialEq, A: AlleleType> AlleleLikelihoods<E, A> {
             f64::NEG_INFINITY
         };
 
-        self.best_allele(
-            sample_index,
-            evidence_index,
-            Some(best_allele_index),
-            best,
-            Some(second_best_index),
-            second_best,
-        )
-    }
-
-    /// The private `BestAllele` constructor: an index of `None` (the reference's `MISSING_INDEX`)
-    /// gives a `None` allele, where the reference stores null, and the confidence is computed
-    /// here, from the two likelihoods it is handed.
-    fn best_allele(
-        &self,
-        sample_index: usize,
-        evidence_index: usize,
-        best_allele_index: Option<usize>,
-        likelihood: f64,
-        second_best_allele_index: Option<usize>,
-        second_best_likelihood: f64,
-    ) -> BestAllele<A> {
-        BestAllele {
-            sample: self
-                .samples
-                .get_sample(sample_index)
-                .cloned()
-                .unwrap_or_default(),
-            evidence_index,
-            // `.and_then(..)` maps a `Some(index)` to the allele there and leaves `None` alone.
-            allele: best_allele_index.and_then(|i| self.alleles.get_allele(i).cloned()),
-            second_best_allele: second_best_allele_index
-                .and_then(|i| self.alleles.get_allele(i).cloned()),
-            likelihood,
-            second_best_likelihood,
-            // The guard's real job is the pair of negative infinities, whose difference is NaN.
-            confidence: if likelihood == second_best_likelihood {
-                0.0
-            } else {
-                likelihood - second_best_likelihood
-            },
+        BestIndex {
+            allele: Some(best_allele_index),
+            likelihood: best,
+            second_best_allele: Some(second_best_index),
+            second_best_likelihood: second_best,
         }
     }
 
@@ -1117,7 +1129,7 @@ impl<E: Clone + PartialEq> AlleleLikelihoods<E, Allele> {
         for s in 0..self.values.len() {
             let evidence = self.evidence_by_sample[s].len();
             for r in 0..evidence {
-                let best = self.search_best_allele(s, r, true, None).likelihood;
+                let best = self.search_best(s, r, true, None).likelihood;
                 let mut qualified: Vec<f64> = Vec::with_capacity(concrete);
                 for a in 0..allele_count {
                     let likelihood = self.values[s][a][r];
