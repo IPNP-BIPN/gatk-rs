@@ -153,11 +153,12 @@ def time_tool(tool, row, workdir, port, classes, reps, iterations, timeout):
     spec_dir.mkdir(exist_ok=True)
     binary = Path(port).resolve()
     java = f"java {run_array.JAVA_OPENS}"
-    # A tool that runs python runs both sides in the Broad image, as its array does; the steady
-    # loop is compiled against the pinned image's classpath, so there it is not measured.
-    python = run_array.past_the_interpreter(tool) == "python"
-    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if python else ""
-    iterations = 0 if python else iterations
+    # A tool that runs python runs both sides in the Broad image, and one that runs R runs the port in
+    # an image of its own, as their arrays do. The steady loop is compiled against the pinned image's
+    # classpath, so there it is not measured.
+    past = run_array.past_the_interpreter(tool)
+    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if past == "python" else ""
+    iterations = 0 if past else iterations
     spec = {
         "reps": reps,
         "timeout": timeout,
@@ -170,38 +171,45 @@ def time_tool(tool, row, workdir, port, classes, reps, iterations, timeout):
             else None
         ),
     }
-    (spec_dir / "spec.json").write_text(json.dumps(spec))
     out_dir = workdir / "out"
     out_dir.mkdir(exist_ok=True)
     fixtures = run_array.fixtures_of(workdir)
     timer = "python3 /harness/timer.py /work/spec/spec.json"
-    image = [run_array.IMAGE, timer]
-    if python:
-        image = [
+    containers = [([run_array.IMAGE, timer], ["oracle", "port"])]
+    if past:
+        broad = [
             "-v", f"{run_array.port_glibc(workdir)}:/work/glibc:ro",
             "-e", f"ORACLE_CP={run_array.BROAD['classpath']}",
             "-e", f"NPY_DISABLE_CPU_FEATURES={run_array.NUMPY_WITHOUT_AVX512}",
             "--entrypoint", "sh", run_array.BROAD["image"], "-c",
             f"{run_array.ENVIRONMENT if run_array.environment(tool) else ''}{timer}",
         ]
-    result = subprocess.run(
-        [
-            "docker", "run", "--rm", "--platform", run_array.PLATFORM,
-            "-v", f"{fixtures}:/work/fixtures:ro",
-            "-v", f"{out_dir}:/work/out",
-            "-v", f"{binary.parent}:/work/port-binary:ro",
-            "-v", f"{classes}:/work/steady:ro",
-            "-v", f"{spec_dir}:/work/spec:ro",
-            "-v", f"{SPEED}:/harness:ro",
-            *run_array.frozen_environment(run_array.environment(tool), fixtures),
-            "-w", "/work", *image,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        return None, f"timer failed: {(result.stderr or result.stdout).strip()[-300:]}"
-    raw = json.loads(result.stdout.strip().splitlines()[-1])
+        containers = [(broad, ["oracle", "port"])]
+        if past == "Rscript":
+            containers = [(broad, ["oracle"]), ([run_array.PORT_WITH_R, timer], ["port"])]
+    raw = None
+    for image, sides in containers:
+        (spec_dir / "spec.json").write_text(json.dumps(spec | {"sides": sides}))
+        result = subprocess.run(
+            [
+                "docker", "run", "--rm", "--platform", run_array.PLATFORM,
+                "-v", f"{fixtures}:/work/fixtures:ro",
+                "-v", f"{out_dir}:/work/out",
+                "-v", f"{binary.parent}:/work/port-binary:ro",
+                "-v", f"{classes}:/work/steady:ro",
+                "-v", f"{spec_dir}:/work/spec:ro",
+                "-v", f"{SPEED}:/harness:ro",
+                *run_array.frozen_environment(run_array.environment(tool), fixtures),
+                "-w", "/work", *image,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            return None, f"timer failed: {(result.stderr or result.stdout).strip()[-300:]}"
+        part = json.loads(result.stdout.strip().splitlines()[-1])
+        raw = raw or part
+        raw["cold"].update({side: part["cold"][side] for side in sides})
     return summarise(raw), None
 
 
@@ -1034,6 +1042,8 @@ def main(argv):
                 run_array.build_fixtures(workdir)
             if any(run_array.uses_gcnv(tool) for tool in tools):
                 run_array.build_gcnv(run_array.fixtures_of(workdir))
+            if any(run_array.past_the_interpreter(tool) == "Rscript" for tool in tools):
+                run_array.build_port_with_r()
             (workdir / "tmp").mkdir(exist_ok=True)
             classes = compile_steady(workdir) if options.iterations else workdir
             document["container_overhead"] = container_overhead(5)
