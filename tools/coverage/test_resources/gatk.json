@@ -31987,17 +31987,17 @@
     "--annotated-intervals",
     "/work/out/annotated-intervals2.tsv",
     "--minimum-gc-content",
-    "0",
+    "0.0",
     "--maximum-gc-content",
-    "1",
+    "1.0",
     "--minimum-mappability",
-    "0",
+    "0.0",
     "--maximum-mappability",
-    "1",
+    "1.0",
     "--minimum-segmental-duplication-content",
-    "0",
+    "0.0",
     "--maximum-segmental-duplication-content",
-    "1",
+    "1.0",
     "--low-count-filter-count-threshold",
     "5",
     "--low-count-filter-percentage-of-samples",
@@ -38674,250 +38674,6 @@
    ]
   },
   {
-   "id": "FuncotatorIntegrationTest#testFuncotatorWithoutValidatingResults[8]",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/snpTest_chr3_hg19.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out7.seg",
-    "--reference",
-    "/work/out/funcotatorTmpFolder5/GRCh37.p13.chr3.fasta",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--disable-sequence-dictionary-validation",
-    "true"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out7.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#testFuncotatorWithoutValidatingResults[9]",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/snpTest_chr19_hg19.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out7.seg",
-    "--reference",
-    "/work/out/funcotatorTmpFolder6/GRCh37.p13.chr19.fasta",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--disable-sequence-dictionary-validation",
-    "true"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out7.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#testFuncotatorWithoutValidatingResults[10]",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/snpTest_chr3_hg19.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out7.seg",
-    "--reference",
-    "/work/out/funcotatorTmpFolder5/GRCh37.p13.chr3.fasta",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--disable-sequence-dictionary-validation",
-    "true"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out7.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#testFuncotatorWithoutValidatingResults[11]",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/snpTest_chr19_hg19.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out7.seg",
-    "--reference",
-    "/work/out/funcotatorTmpFolder6/GRCh37.p13.chr19.fasta",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--disable-sequence-dictionary-validation",
-    "true"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out7.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
    "id": "FuncotatorIntegrationTest#nonTrivialLargeDataValidationTest[0].0",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
    "tool": "Funcotator",
@@ -38999,67 +38755,6 @@
    "touch": [
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator7.vcf",
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator8.maf"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#nonTrivialLargeDataValidationTest[0].2",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/validationTestData/regressionTestVariantSet1.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator9.seg",
-    "--reference",
-    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator7.vcf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator8.maf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator9.seg"
    ],
    "mkdir": [
     "/work/out/funcotatorTmpFolder1",
@@ -39217,67 +38912,6 @@
    ]
   },
   {
-   "id": "FuncotatorIntegrationTest#nonTrivialLargeDataValidationTest[1].2",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/validationTestData/regressionTestVariantSet2.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet2.vcf.funcotator9.seg",
-    "--reference",
-    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet2.vcf.funcotator7.vcf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet2.vcf.funcotator8.maf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet2.vcf.funcotator9.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
    "id": "FuncotatorIntegrationTest#nonTrivialLargeDataValidationTest[2].0",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
    "tool": "Funcotator",
@@ -39359,67 +38993,6 @@
    "touch": [
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_hashSetOrderingIssue.vcf.funcotator7.vcf",
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_hashSetOrderingIssue.vcf.funcotator8.maf"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#nonTrivialLargeDataValidationTest[2].2",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/validationTestData/hashSetOrderingIssue.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_hashSetOrderingIssue.vcf.funcotator9.seg",
-    "--reference",
-    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_hashSetOrderingIssue.vcf.funcotator7.vcf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_hashSetOrderingIssue.vcf.funcotator8.maf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_hashSetOrderingIssue.vcf.funcotator9.seg"
    ],
    "mkdir": [
     "/work/out/funcotatorTmpFolder1",
@@ -39577,67 +39150,6 @@
    ]
   },
   {
-   "id": "FuncotatorIntegrationTest#nonTrivialLargeDataValidationTest[3].2",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/validationTestData/regressionTestVariantSetHG38.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSetHG38.vcf.funcotator9.seg",
-    "--reference",
-    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly38.fasta.gz",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg38",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSetHG38.vcf.funcotator7.vcf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSetHG38.vcf.funcotator8.maf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSetHG38.vcf.funcotator9.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
    "id": "FuncotatorIntegrationTest#nonTrivialLargeDataValidationTest[4].0",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
    "tool": "Funcotator",
@@ -39723,69 +39235,6 @@
    "touch": [
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestHg19Large.vcf.funcotator7.vcf",
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestHg19Large.vcf.funcotator8.maf"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#nonTrivialLargeDataValidationTest[4].2",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/validationTestData/regressionTestHg19Large.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestHg19Large.vcf.funcotator9.seg",
-    "--reference",
-    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--reannotate-vcf",
-    "true"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestHg19Large.vcf.funcotator7.vcf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestHg19Large.vcf.funcotator8.maf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestHg19Large.vcf.funcotator9.seg"
    ],
    "mkdir": [
     "/work/out/funcotatorTmpFolder1",
@@ -40345,286 +39794,6 @@
    ],
    "touch": [
     "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out_TRANSCRIPT_ID_ENST00000397910.47.maf"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6",
-    "/work/out/nonExistentFileHolder8"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#exhaustiveArgumentTest[8]",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/snpTest_chr3_hg19.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out_GENE_NAME_ENST00000263967.37.seg",
-    "--reference",
-    "/work/out/funcotatorTmpFolder5/GRCh37.p13.chr3.fasta",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--disable-sequence-dictionary-validation",
-    "true",
-    "--transcript-selection-mode",
-    "BEST_EFFECT",
-    "--transcript-list",
-    "/work/out/nonExistentFileHolder8/TranscriptIdFile.txt",
-    "--annotation-default",
-    "GARBAGEDAY:SPUMONI",
-    "--annotation-override",
-    "Oreganno_Build:BUILDED_GOOD_REAL_BIG"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out_GENE_NAME_ENST00000263967.37.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6",
-    "/work/out/nonExistentFileHolder8"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#exhaustiveArgumentTest[9]",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/snpTest_chr19_hg19.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out_GENE_NAME_ENST00000397910.47.seg",
-    "--reference",
-    "/work/out/funcotatorTmpFolder6/GRCh37.p13.chr19.fasta",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--disable-sequence-dictionary-validation",
-    "true",
-    "--transcript-selection-mode",
-    "BEST_EFFECT",
-    "--transcript-list",
-    "/work/out/nonExistentFileHolder8/TranscriptIdFile.txt",
-    "--annotation-default",
-    "GARBAGEDAY:SPUMONI",
-    "--annotation-override",
-    "Oreganno_Build:BUILDED_GOOD_REAL_BIG"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out_GENE_NAME_ENST00000397910.47.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6",
-    "/work/out/nonExistentFileHolder8"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#exhaustiveArgumentTest[10]",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/snpTest_chr3_hg19.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out_TRANSCRIPT_ID_ENST00000263967.37.seg",
-    "--reference",
-    "/work/out/funcotatorTmpFolder5/GRCh37.p13.chr3.fasta",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--disable-sequence-dictionary-validation",
-    "true",
-    "--transcript-selection-mode",
-    "BEST_EFFECT",
-    "--transcript-list",
-    "/work/out/nonExistentFileHolder8/TranscriptIdFile.txt",
-    "--annotation-default",
-    "GARBAGEDAY:SPUMONI",
-    "--annotation-override",
-    "Oreganno_Build:BUILDED_GOOD_REAL_BIG"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out_TRANSCRIPT_ID_ENST00000263967.37.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6",
-    "/work/out/nonExistentFileHolder8"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#exhaustiveArgumentTest[11]",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/snpTest_chr19_hg19.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out_TRANSCRIPT_ID_ENST00000397910.47.seg",
-    "--reference",
-    "/work/out/funcotatorTmpFolder6/GRCh37.p13.chr19.fasta",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--disable-sequence-dictionary-validation",
-    "true",
-    "--transcript-selection-mode",
-    "BEST_EFFECT",
-    "--transcript-list",
-    "/work/out/nonExistentFileHolder8/TranscriptIdFile.txt",
-    "--annotation-default",
-    "GARBAGEDAY:SPUMONI",
-    "--annotation-override",
-    "Oreganno_Build:BUILDED_GOOD_REAL_BIG"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1_funcotator_tmp_out_TRANSCRIPT_ID_ENST00000397910.47.seg"
    ],
    "mkdir": [
     "/work/out/funcotatorTmpFolder1",
@@ -43203,69 +42372,6 @@
    ]
   },
   {
-   "id": "FuncotatorIntegrationTest#testUnannotatedInputWithOverrideArgument[0].2",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/validationTestData/regressionTestVariantSet1.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator9.seg",
-    "--reference",
-    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--reannotate-vcf",
-    "true"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator7.vcf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator8.maf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1.vcf.funcotator9.seg"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
    "id": "FuncotatorIntegrationTest#testAlreadyAnnotatedInputWithoutOverrideArgument[0].0",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
    "tool": "Funcotator",
@@ -43322,7 +42428,8 @@
      "/work/out/funcotatorTmpFolder6",
      "untar"
     ]
-   ]
+   ],
+   "expect": "either"
   },
   {
    "id": "FuncotatorIntegrationTest#testAlreadyAnnotatedInputWithoutOverrideArgument[0].1",
@@ -43347,67 +42454,6 @@
    "touch": [
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator7.vcf",
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator8.maf"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#testAlreadyAnnotatedInputWithoutOverrideArgument[0].2",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/validationTestData/regressionTestVariantSet1_expected.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator9.seg",
-    "--reference",
-    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator7.vcf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator8.maf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator9.seg"
    ],
    "mkdir": [
     "/work/out/funcotatorTmpFolder1",
@@ -43532,69 +42578,6 @@
    "touch": [
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator7.vcf",
     "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator8.maf"
-   ],
-   "mkdir": [
-    "/work/out/funcotatorTmpFolder1",
-    "/work/out/funcotatorTmpFolder2",
-    "/work/out/funcotatorTmpFolder3",
-    "/work/out/funcotatorTmpFolder4",
-    "/work/out/funcotatorTmpFolder5",
-    "/work/out/funcotatorTmpFolder6"
-   ],
-   "copy": [
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/hg38.3.tar.gz",
-     "/work/out/funcotatorTmpFolder2",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.3.tar.gz",
-     "/work/out/funcotatorTmpFolder3",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/b37.2.tar.gz",
-     "/work/out/funcotatorTmpFolder4",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr3.tar.gz",
-     "/work/out/funcotatorTmpFolder5",
-     "untar"
-    ],
-    [
-     "/work/fixtures/src/test/resources/large/funcotator/GRCh37.p13.chr19.tar.gz",
-     "/work/out/funcotatorTmpFolder6",
-     "untar"
-    ]
-   ]
-  },
-  {
-   "id": "FuncotatorIntegrationTest#testAlreadyAnnotatedInputWithOverrideArgument[0].2",
-   "source": "src/test/java/org/broadinstitute/hellbender/tools/funcotator/FuncotatorIntegrationTest.java",
-   "tool": "Funcotator",
-   "args": [
-    "--variant",
-    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/funcotator/validationTestData/regressionTestVariantSet1_expected.vcf",
-    "--output",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator9.seg",
-    "--reference",
-    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
-    "--data-sources-path",
-    "/work/fixtures/src/test/resources/large/funcotator/funcotator_dataSources/",
-    "--ref-version",
-    "hg19",
-    "--output-file-format",
-    "SEG",
-    "--verbosity",
-    "INFO",
-    "--reannotate-vcf",
-    "true"
-   ],
-   "touch": [
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator7.vcf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator8.maf",
-    "/work/out/_work_out_funcotatorTmpFolder1__work_fixtures_src_test_resources_org_broadinstitute_hellbender_tools_funcotator_validationTestData_regressionTestVariantSet1_expected.vcf.funcotator9.seg"
    ],
    "mkdir": [
     "/work/out/funcotatorTmpFolder1",
@@ -47786,7 +46769,8 @@
    "touch": [],
    "mkdir": [
     "/work/out/genomicsdb-tests-1"
-   ]
+   ],
+   "expect": "either"
   },
   {
    "id": "GenomicsDBImportIntegrationTest#testGenomicsDbImportThrowsOnMnp.1",
@@ -51714,7 +50698,8 @@
    "touch": [],
    "mkdir": [
     "/work/out/genomicsdb-misc-options-nooverwrite1"
-   ]
+   ],
+   "expect": "either"
   },
   {
    "id": "GenomicsDBImportIntegrationTest#testWithMiscOptionsNoOverwrite.1",
@@ -59955,9 +58940,9 @@
     "--target-link-file",
     "/work/out/forNew1/targetLinks.bedpe",
     "--min-evidence-coverage-ratio",
-    "1",
+    "1.5",
     "--min-coherent-evidence-coverage-ratio",
-    "0",
+    "0.7",
     "--verbosity",
     "ERROR"
    ],
@@ -81345,7 +80330,7 @@
     "--reference",
     "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/mutect/mito/Homo_sapiens_assembly38.mt_only.fasta",
     "--autosomal-coverage",
-    "30",
+    "30.0",
     "--max-numt-autosomal-copies",
     "4.0",
     "--verbosity",

@@ -92,6 +92,10 @@ class Thrown(Exception):
     """A `throw` reached: the test method ends there."""
 
 
+class Jump(Exception):
+    """A `continue` or a `break`, up to the loop it is in."""
+
+
 class Poison:
     """A variable whose value could not be computed; reading it is what fails, not binding it."""
 
@@ -229,6 +233,13 @@ def jdouble(value):
     digits = shortest.replace("-", "").split("e")[0].replace(".", "").lstrip("0").rstrip("0") or "0"
     sign = "-" if value < 0 else ""
     return f"{sign}{digits[0]}.{digits[1:] or '0'}E{int(exponent)}"
+
+
+def widened(declaration, value):
+    """An int given to what `declaration` types as a floating-point number is one from there on."""
+    declared = declaration.child_by_field_name("type")
+    floating = declared is not None and declared.text in (b"float", b"double")
+    return float(value) if floating and type(value) is int else value
 
 
 def jstr(value):
@@ -629,7 +640,7 @@ class Interpreter:
                             return self.run.instance[key]
                     raise Unresolved(f"field {owner.name}.{name} has no initializer")
                 try:
-                    value = Interpreter(self.run, owner).eval(value_node, {"scopes": []})
+                    value = widened(declaration, Interpreter(self.run, owner).eval(value_node, {"scopes": []}))
                 except (Unresolved, Return, Thrown, ArithmeticError, LookupError, TypeError, ValueError, AttributeError) as error:
                     value = Poison(str(error))
                 self.run.instance[key] = value
@@ -667,6 +678,8 @@ class Interpreter:
         for param in kids(params) if params is not None else ():
             if param.type == "formal_parameter":
                 names.append((param.child_by_field_name("name").text.decode(), False))
+                if len(names) <= len(args):
+                    args = [*args[:len(names) - 1], widened(param, args[len(names) - 1]), *args[len(names):]]
             elif param.type == "spread_parameter":
                 names.append((kids(param)[-1].child_by_field_name("name").text.decode(), True))
         for i, (name, spread) in enumerate(names):
@@ -769,7 +782,7 @@ class Interpreter:
                 name = declarator.child_by_field_name("name").text.decode()
                 value = declarator.child_by_field_name("value")
                 try:
-                    self.bind(env, name, None if value is None else self.eval(value, env))
+                    self.bind(env, name, None if value is None else widened(node, self.eval(value, env)))
                 except EVALUATION_ERRORS as error:
                     self.bind(env, name, Poison(str(error) or type(error).__name__))
                     if self.runs_the_tool(value):
@@ -807,6 +820,9 @@ class Interpreter:
                 env["scopes"].append({name: item})
                 try:
                     self.statement(node.child_by_field_name("body"), env)
+                except Jump as jump:
+                    if str(jump) == "break_statement":
+                        break
                 finally:
                     env["scopes"].pop()
             return
@@ -821,7 +837,11 @@ class Interpreter:
                         if turn == 0:
                             self.run.passed.append(node)
                         break
-                    self.statement(node.child_by_field_name("body"), env)
+                    try:
+                        self.statement(node.child_by_field_name("body"), env)
+                    except Jump as jump:
+                        if str(jump) == "break_statement":
+                            break
                     for update in node.children_by_field_name("update"):
                         self.eval(update, env)
             except Unresolved as error:
@@ -865,6 +885,8 @@ class Interpreter:
             if self.run.unsure and self.run.unsure[-1]:
                 raise Unresolved("a return before this throw")
             raise Thrown()
+        if kind in ("break_statement", "continue_statement") and not kids(node):
+            raise Jump(kind)
         if kind in ("while_statement", "do_statement", "switch_expression", "switch_statement",
                     "synchronized_statement", "yield_statement", "break_statement", "continue_statement"):
             return self.poison(node, env, f"{kind} is not evaluated")
@@ -896,7 +918,8 @@ class Interpreter:
                 raise Unresolved(value.reason)
             return value
         if kind in ("parenthesized_expression", "cast_expression"):
-            return self.eval(kids(node)[-1] if kind == "cast_expression" else kids(node)[0], env)
+            value = self.eval(kids(node)[-1] if kind == "cast_expression" else kids(node)[0], env)
+            return widened(node, value) if kind == "cast_expression" else value
         if kind == "class_literal":
             name = kids(node)[0].text.decode().split(".")[-1].split("<")[0]
             return ClassRef(name, self.sources.resolve(name, self.this))
@@ -1803,8 +1826,13 @@ def extract_class(sources, info, relative):
             if unreached is not None:
                 lost = "not reached: " + " ".join(unreached.text.decode().split())[:120]
             if "expectedExceptions" in merged and run.invocations and not lost:
-                # The annotation says the test throws, which is its last command's doing.
-                run.invocations[-1]["expect"] = "failure"
+                # The annotation says the test throws, which is its last command's doing unless the
+                # same tool refuses before it: Java then never reaches the rest of a loop.
+                last = run.invocations[-1]
+                for earlier in run.invocations[:-1]:
+                    if earlier["tool"] == last["tool"]:
+                        earlier.setdefault("expect", "either")
+                last["expect"] = "failure"
             single = len(run.invocations) + bool(lost) == 1
             for k, invocation in enumerate(run.invocations):
                 invocations.append({"id": test_id if single else f"{test_id}.{k}", "source": relative, **invocation})
@@ -1840,12 +1868,20 @@ def evaluator_check():
                 @Test void cut() { ArgumentsBuilder a = new ArgumentsBuilder(); unknown().forEach(a::addInput); runCommandLine(a); }
                 @Test void either() { run(Arrays.asList(early())); }
                 @Test void hidden() { unknown(x -> { runCommandLine(x); }); }
+                void ratio(float of) { run(Arrays.asList("" + 7 / of)); }
+                @Test void divided() { ratio(10); }
+                @Test void skips() {
+                    for (String s : Arrays.asList("a", "b", "c")) { if (s.equals("a")) { continue; } runCommandLine(Arrays.asList(s)); }
+                }
+                @Test(expectedExceptions = IllegalStateException.class) void throwing() { run(Arrays.asList("a")); run(Arrays.asList("b")); }
                 @Test void ends() { throw new IllegalStateException(); run(Arrays.asList("d")); }
             }""")
         sources = Sources([tmp])
         read, unread = extract_class(sources, sources.classes["SortSamIntegrationTest"], "")
-    inputs = {i["id"].split("#")[1]: [a for a in i["args"] if len(a) == 1] for i in read}
-    assert inputs == {"read": ["a", "b"], "after": ["c"]}, inputs
+    inputs = {i["id"].split("#")[1]: [a for a in i["args"] if a in ("a", "b", "c", "0", "0.7")] for i in read}
+    assert inputs == {"read": ["a", "b"], "after": ["c"], "divided": ["0.7"], "skips.0": ["b"], "skips.1": ["c"],
+                      "throwing.0": ["a"], "throwing.1": ["b"]}, inputs
+    assert [i.get("expect") for i in read if "throwing" in i["id"]] == ["either", "failure"], read
     assert [u["id"].split("#")[1] for u in unread] == ["cut", "either", "hidden", "ends"], unread
 
 
@@ -1981,10 +2017,11 @@ def exclusions():
 def setup_command(invocation):
     """What the test does before its command. Failing, it leaves both sides nothing to read, and
     two refusals of a missing file are no match: 125 is what `run_array.container_ran` stops on."""
-    words = [f"mkdir -p {d}" for d in invocation["mkdir"]] + [f"touch {f}" for f in invocation["touch"]]
+    # A file of arguments may name its files from the checkout, where the test runs.
+    words = [f"ln -sfn {ROOT}/src /work/src"] + [f"mkdir -p {d}" for d in invocation["mkdir"]] + [f"touch {f}" for f in invocation["touch"]]
     words += [f"tar xzf {step[0]} -C {step[1]}" if step[2:] == ["untar"] else f"cp -r {step[0]} {step[1]}"
               for step in invocation.get("copy", [])]
-    return f"({' && '.join(words)}) || exit 125; " if words else ""
+    return f"({' && '.join(words)}) || exit 125; "
 
 
 OUTPUT_PATH = re.compile(rf"{OUT}/[^\s,:;]+")
@@ -2051,7 +2088,7 @@ def verdict(result, invocation):
     """`matched`: both sides ran alike, or refused in the same words what the test expects refused.
     `refused`: the reference refuses what its own test expects an answer to, so the replay lacks
     something the test has and says nothing of the port, whatever the port did. Else `diverged`."""
-    if result["reference_exit"] in (1, 2, 3, STEP_FAILED) and invocation.get("expect") != "failure":
+    if result["reference_exit"] in (1, 2, 3, STEP_FAILED) and not invocation.get("expect"):
         return "refused"
     return "matched" if result["matched"] else "diverged"
 
@@ -2327,10 +2364,10 @@ def self_check():
     # A recorded command reads what lies beside a path an earlier one names.
     assert earlier_steps({"id": "T#t.2", "args": [], "reads": [f"{OUT}/x.vcf.stats"]}, {"T#t": chain}) == [chain[1]]
     assert chained([{"tool": "A", "args": []}], "gatk").startswith("gatk A  >/dev/null 2>/work/tmp/step || {")
-    assert setup_command({"mkdir": ["/d"], "touch": []}) == "(mkdir -p /d) || exit 125; "
-    assert setup_command({"mkdir": [], "touch": []}) == ""
+    assert setup_command({"mkdir": ["/d"], "touch": []}) == \
+        "(ln -sfn /work/fixtures/src /work/src && mkdir -p /d) || exit 125; "
     ran, refused = {"reference_exit": 0, "matched": True}, {"reference_exit": 2, "matched": True}
-    assert [verdict(*r) for r in ((ran, {}), (refused, {"expect": "failure"}), (refused, {}), ({**ran, "matched": False}, {}))] \
+    assert [verdict(*r) for r in ((ran, {}), (refused, {"expect": "either"}), (refused, {}), ({**ran, "matched": False}, {}))] \
         == ["matched", "matched", "refused", "diverged"]
     assert stem("a.b/c.vcf.gz") == "a.b/c"
     with tempfile.TemporaryDirectory() as tmp:
