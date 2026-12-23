@@ -32224,7 +32224,7 @@ fn htsget_write_blocks(
                 let Some(block) = blocks.get(at) else {
                     return;
                 };
-                let answer = htsget_temp_file(tmp_dir, at).and_then(|mut temp| {
+                let answer = htsget_temp_file(tmp_dir).and_then(|mut temp| {
                     htsget_block(agent, block, &mut temp).ok()?;
                     temp.rewind().ok()?;
                     Some(temp)
@@ -32244,14 +32244,11 @@ fn htsget_write_blocks(
 }
 
 /// `IOUtils.createTempPath("htsget-temp", "")`, unlinked at once so nothing outlives the run.
-fn htsget_temp_file(tmp_dir: &std::path::Path, index: usize) -> Option<std::fs::File> {
-    let path = tmp_dir.join(format!("htsget-temp{}-{index}", std::process::id()));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .ok()?;
+fn htsget_temp_file(tmp_dir: &std::path::Path) -> Option<std::fs::File> {
+    let (path, file) = gatk_engine::temporary::make_in(tmp_dir, "htsget-temp", "", |path| {
+        std::fs::File::create_new(path)
+    })
+    .ok()?;
     let _ = std::fs::remove_file(&path);
     Some(file)
 }

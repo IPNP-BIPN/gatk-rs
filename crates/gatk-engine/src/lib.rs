@@ -132,6 +132,7 @@ pub mod strand_artifact_filter;
 pub mod stream_sum;
 pub mod subset_alleles;
 pub mod tandem_repeat_units;
+pub mod temporary;
 pub mod threshold_calculator;
 pub mod tranches;
 pub mod tsv_table;

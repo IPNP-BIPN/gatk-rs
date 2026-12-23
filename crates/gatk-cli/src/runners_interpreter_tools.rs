@@ -42,6 +42,7 @@ use super::extract_variant_annotations_runner::{
     labelled_walker_start, matrix, metadata, reduced, validate_output_files, LabelledStart,
 };
 use super::*;
+use gatk_engine::temporary::make_in;
 use gatk_tools::empirical_distribution::EmpiricalDistribution;
 use gatk_tools::extract_variant_annotations as extract;
 use gatk_tools::h5py_scores;
@@ -374,15 +375,11 @@ impl ScriptDirectory {
 
     /// `IOUtils.createTempDir(prefix)`, in `tmp_dir`.
     pub(super) fn under(tmp_dir: &str, prefix: &str) -> Result<Self, Thrown> {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let directory = std::path::Path::new(tmp_dir).join(format!(
-            "{prefix}{}.{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&directory)
-            .map_err(|error| Thrown::non_user(GATK_EXCEPTION, error.to_string()))?;
-        Ok(Self(directory))
+        let tmp_dir = std::path::Path::new(tmp_dir);
+        std::fs::create_dir_all(tmp_dir)
+            .and_then(|()| make_in(tmp_dir, prefix, "", |path| std::fs::create_dir(path)))
+            .map(|(directory, ())| Self(directory))
+            .map_err(|error| Thrown::non_user(GATK_EXCEPTION, error.to_string()))
     }
 }
 
@@ -542,15 +539,12 @@ struct TempFile(String);
 
 impl TempFile {
     fn new(tmp_dir: &str, prefix: &str, suffix: &str) -> Result<Self, Thrown> {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let path = format!(
-            "{}/{prefix}{}{}{suffix}",
-            tmp_dir.trim_end_matches('/'),
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        write_file(&path, b"")?;
-        Ok(Self(path))
+        let directory = std::path::Path::new(tmp_dir);
+        make_in(directory, prefix, suffix, |path| {
+            std::fs::File::create_new(path)
+        })
+        .map(|(path, _)| Self(path.display().to_string()))
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{tmp_dir}: {error}")))
     }
 }
 
@@ -1889,4 +1883,26 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     encoded.map_err(|error| Thrown::user(format!("{error:?}")))?;
     write_variant_output(parser, &vcf_path, &vcf)?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory that a run beside this one is using, whose process id is the same in its own
+    /// container, is left to it.
+    #[test]
+    fn a_script_directory_takes_no_name_in_use() {
+        let id = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("gatk-script-directories-{id}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for n in 0..64 {
+            std::fs::create_dir_all(tmp.join(format!("x.{id}.{n}/used"))).expect("a directory");
+        }
+        let made = ScriptDirectory::under(&tmp.display().to_string(), "x.").expect("a directory");
+        assert_eq!(std::fs::read_dir(&made.0).expect("it is there").count(), 0);
+        drop(made);
+        assert_eq!(std::fs::read_dir(&tmp).expect("it is there").count(), 64);
+        std::fs::remove_dir_all(&tmp).expect("it is there");
+    }
 }

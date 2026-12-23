@@ -827,14 +827,14 @@ impl ReadsDataSource {
     /// to the temporary directory and unlinked once open, so the source holds a descriptor and the
     /// file is gone when the source is.
     pub fn from_bam_bytes(path: &Path, bam: &[u8]) -> Result<ReadsDataSource, ReadsError> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let io = |error: std::io::Error| ReadsError::Io(error.to_string());
-        let scratch = std::env::temp_dir().join(format!(
-            ".gatk-rs-transcoded.{}.{}.bam",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::write(&scratch, bam).map_err(io)?;
+        let directory = std::env::temp_dir();
+        let (scratch, mut file) =
+            crate::temporary::make_in(&directory, ".gatk-rs-transcoded.", ".bam", |path| {
+                std::fs::File::create_new(path)
+            })
+            .map_err(io)?;
+        std::io::Write::write_all(&mut file, bam).map_err(io)?;
         let opened = CompressedFile::open(&scratch);
         let _ = std::fs::remove_file(&scratch);
         let compressed = opened?;
@@ -2475,6 +2475,23 @@ mod tests {
             }
         }
         assert!(passed > 1000, "{passed}");
+    }
+
+    /// The file of a run beside this one, whose process id is the same in its own container, is
+    /// left to it.
+    #[test]
+    fn a_transcoded_file_takes_no_name_in_use() {
+        let id = std::process::id();
+        let name = |n| std::env::temp_dir().join(format!(".gatk-rs-transcoded.{id}.{n}.bam"));
+        for n in 0..64 {
+            std::fs::write(name(n), "another's").unwrap();
+        }
+        let bam = htsjdk_bam::writer::BamWriter::new(Vec::new(), &SamHeader::default()).unwrap();
+        ReadsDataSource::from_bam_bytes(Path::new("x.sam"), &bam.finish().unwrap()).unwrap();
+        for n in 0..64 {
+            assert_eq!(std::fs::read_to_string(name(n)).unwrap(), "another's");
+            std::fs::remove_file(name(n)).unwrap();
+        }
     }
 
     /// Records cut across blocks at awkward places come back as they went in, whether a record
