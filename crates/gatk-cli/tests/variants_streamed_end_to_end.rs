@@ -213,6 +213,79 @@ fn sample_columns_nothing_reads_are_copied_unparsed() {
     let _ = std::fs::remove_dir_all(at(""));
 }
 
+/// FilterFuncotations asks for the genotypes of a variant only when its gene is one of the
+/// autosomal recessive ones, so those records alone are written with their FORMAT sorted, and refused when
+/// malformed. The columns expected are GATK 4.7.0.0's, which finds no pair of hets under a reference
+/// of several bases: it compares those as objects.
+#[test]
+fn filter_funcotations_reads_the_genotypes_of_recessive_genes_alone() {
+    let at = scratch("recessive");
+    let header = "##fileformat=VCFv4.2\n\
+         ##INFO=<ID=FUNCOTATION,Number=A,Type=String,Description=\"Functional annotation from the \
+         Funcotator tool.  Funcotation fields are: Gencode_19_hugoSymbol|\
+         Gencode_19_annotationTranscript|Gencode_19_variantClassification\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+         ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n\
+         ##contig=<ID=chr1,length=100000>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\n";
+    let run = |name: &str, records: &[(&str, &str, &str)]| {
+        let mut calls = String::from(header);
+        for (index, (alleles, gene, samples)) in records.iter().enumerate() {
+            calls += &format!(
+                "chr1\t{}\t.\t{alleles}\t50\tPASS\tFUNCOTATION=[{gene}|TX|MISSENSE]\t{samples}\n",
+                100 * (index + 1)
+            );
+        }
+        std::fs::write(at(name), calls).expect("an input");
+        let arguments = format!(
+            "FilterFuncotations --ref-version b37 --allele-frequency-data-source exac -V {} -O {}",
+            at(name),
+            at("out.vcf")
+        );
+        let arguments: Vec<String> = arguments.split_whitespace().map(str::to_string).collect();
+        gatk_cli::run(&arguments)
+    };
+    let hets = "GT:GQ:AD\t0/1:9:1,2\t0/1:08:3,4";
+    let sorted = "GT:AD:GQ\t0/1:1,2:9\t0/1:3,4:8";
+    let malformed = "GT:GQ:AD\t0/1:x:1,2\t1/1:07:3";
+    let done = run(
+        "calls.vcf",
+        &[
+            ("AC\tA", "MUTYH", hets),
+            ("AG\tA", "MUTYH", hets),
+            ("A\tAT", "MUTYH", hets),
+            ("A\tC", "G", hets),
+            ("A\tC", "ATP7B", "GT:GQ:AD\t0/1:9:1,2\t1/1:07:3,4"),
+            ("A\tC", "G", malformed),
+        ],
+    );
+    assert_eq!(done.status, 0, "{}", done.stderr);
+    let written = std::fs::read_to_string(at("out.vcf")).expect("an output");
+    let found: Vec<(bool, &str)> = (written.lines())
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let samples = line.splitn(9, '\t').nth(8).expect("sample columns");
+            (line.contains("CLINSIG=AR;"), samples)
+        })
+        .collect();
+    let expected = [
+        (false, sorted),
+        (false, sorted),
+        (true, sorted),
+        (false, hets),
+        (true, "GT:AD:GQ\t0/1:1,2:9\t1/1:3,4:7"),
+        (false, malformed),
+    ];
+    assert_eq!(found, expected);
+
+    let refused = run("refused.vcf", &[("A\tC", "MUTYH", malformed)]);
+    assert_eq!(refused.status, 3);
+    let message = "java.lang.NumberFormatException: For input string: \"x\"";
+    assert!(refused.stderr.contains(message), "{}", refused.stderr);
+    let _ = std::fs::remove_dir_all(at(""));
+}
+
 /// A run that starts again with its input read whole, the comparison at a record out of order and
 /// the annotation where no data source is found, has its warnings in the log already.
 #[test]

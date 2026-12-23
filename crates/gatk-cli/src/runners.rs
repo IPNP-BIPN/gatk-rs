@@ -32770,16 +32770,17 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
         let (header, filters) = FuncotationFilters::start(parser, &input.file.header).ok()?;
         let mut hets = ff::CompoundHets::new(filters.reference);
         input.each(|record| {
+            let transcripts = filters.transcripts_of(&record).ok()?;
             hets.add(
-                &FuncotationFilters::variant_of(&record),
-                &filters.transcripts_of(&record).ok()?,
+                &filters.variant_of(&record, &transcripts).ok()?,
+                &transcripts,
             );
             Some(())
         })?;
         let compound = hets.variants();
         Some((header, move |record| {
-            let variant = FuncotationFilters::variant_of(&record);
             let transcripts = filters.transcripts_of(&record).ok()?;
+            let variant = filters.variant_of(&record, &transcripts).ok()?;
             let out = filters.apply(record, &variant, &transcripts, &compound);
             out.ok().map(Some)
         }))
@@ -32810,10 +32811,12 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
     // The first pass: every record's transcripts, for the compound het rule.
     let mut first_pass: Vec<(ff::Variant, Vec<ff::Funcotations>)> = Vec::new();
     for record in &kept {
-        match filters.transcripts_of(record) {
-            Ok(transcripts) => {
-                first_pass.push((FuncotationFilters::variant_of(record), transcripts))
-            }
+        let read = filters.transcripts_of(record).and_then(|transcripts| {
+            let variant = filters.variant_of(record, &transcripts)?;
+            Ok((variant, transcripts))
+        });
+        match read {
+            Ok(read) => first_pass.push(read),
             Err(error) => {
                 finish(&[])?;
                 return Err(error);
@@ -32972,9 +32975,21 @@ impl FuncotationFilters {
         Ok(transcripts)
     }
 
+    /// The record as the rules see it. Its genotypes are read only for a gene the `AR` rules ask
+    /// about: a record whose genotypes were read is written with its FORMAT sorted anew, and any
+    /// other as the file has it.
     fn variant_of(
+        &self,
         record: &htsjdk_vcf::variant::VariantContext,
-    ) -> gatk_tools::filter_funcotations::Variant {
+        transcripts: &[gatk_tools::filter_funcotations::Funcotations],
+    ) -> Result<gatk_tools::filter_funcotations::Variant, Thrown> {
+        use gatk_tools::filter_funcotations as ff;
+        let genotypes = if ff::names_recessive_gene(transcripts, self.reference) {
+            (record.genotypes.try_get())
+                .map_err(|error| Thrown::of_class(error.class, error.message))?
+        } else {
+            &[]
+        };
         let het = |g: &htsjdk_vcf::variant::Genotype| {
             g.alleles.len() > 1
                 && g.alleles.iter().all(|a| !a.is_no_call())
@@ -32987,7 +33002,7 @@ impl FuncotationFilters {
                     .all(|a| !a.is_no_call() && !a.is_reference())
                 && g.alleles.iter().all(|a| *a == g.alleles[0])
         };
-        gatk_tools::filter_funcotations::Variant {
+        Ok(ff::Variant {
             contig: record.contig.clone(),
             start: record.start as i32,
             end: record.stop as i32,
@@ -32997,9 +33012,9 @@ impl FuncotationFilters {
                 .iter()
                 .map(|a| a.display_string())
                 .collect(),
-            het_count: record.genotypes.iter().filter(|g| het(g)).count() as i32,
-            hom_var_count: record.genotypes.iter().filter(|g| hom_var(g)).count() as i32,
-        }
+            het_count: genotypes.iter().filter(|g| het(g)).count() as i32,
+            hom_var_count: genotypes.iter().filter(|g| hom_var(g)).count() as i32,
+        })
     }
 
     /// The second pass over a record, whose `CLINSIG` and filter are the rules it matches.
