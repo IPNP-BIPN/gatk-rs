@@ -13,13 +13,23 @@ const BASES: &str = "ACGTTGCA";
 const SHORT: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n\
                      @RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n";
 
+/// A path that no other call was given: the tests run side by side, and two can name a case alike.
+fn scratch(case: &str) -> std::path::PathBuf {
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "gatk-cli-reads-{case}-{}-{call}",
+        std::process::id()
+    ))
+}
+
 /// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{bam}`, `{sam}`,
 /// `{cram}` and `{vcf}` for one of that name, `{ref}`, `{wide}` and `{turned}` for a reference of
 /// chr1, of chr1 and chr2, and of chr2 and chr1, `{sites}` and `{unindexed}` for no known site, with
 /// an index and without, and `{spoilt}` for one at chr2:5000 whose line the codec refuses: the exit
 /// status, the standard error and the output, empty where there is none.
 fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
-    let dir = std::env::temp_dir().join(format!("gatk-cli-reads-{case}-{}", std::process::id()));
+    let dir = scratch(case);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let path = |name: &str| dir.join(name).to_string_lossy().to_string();
@@ -116,7 +126,7 @@ fn run_bam(
         writer.write(record).expect("a record");
     }
     let (bytes, index) = writer.finish_with_index().expect("the BAM");
-    let bam = std::env::temp_dir().join(format!("gatk-cli-{case}-{}.bam", std::process::id()));
+    let bam = scratch(case).with_extension("bam");
     let bam = bam.to_string_lossy().to_string();
     let bai = format!("{bam}.bai");
     std::fs::write(&bam, bytes).expect("the BAM file");
