@@ -1538,26 +1538,21 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     // the refusal it met cannot be piled up.
     let misread = |shuffle: bool| -> Option<Thrown> {
         use super::spark_runners::reads_per_shard;
-        use gatk_engine::{alignment_state::AlignmentStateMachine, read_states::ReadStateError};
-        let reads = load().ok()?;
-        for shard in reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads) {
+        use gatk_engine::locus_iterator::{Contexts, LocusIteratorOptions};
+        use gatk_engine::read_states::{DownsamplingInfo, ReadStateError, ReadStateManager};
+        let samples: Vec<_> = (hc::samples_from_header(&header).into_iter().map(Some)).collect();
+        for shard in reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, load().ok()?) {
             let (shard, reads) = shard.ok()?;
-            for read in reads
-                .iter()
-                .filter(|read| read.alignment_start <= shard.end)
-            {
-                let mut machine = AlignmentStateMachine::new(read);
-                let error = loop {
-                    match machine.step_forward_on_genome() {
-                        Ok(Some(_)) if machine.genome_position() <= shard.end => {}
-                        Ok(_) => break None,
-                        Err(error) => break Some(error),
-                    }
-                };
-                if let Some(error) = error {
-                    let error = WalkerError::from(ReadStateError::malformed(&error, read, &header));
-                    return Some(malformed_in_a_task(!pipeline, &error.message()));
-                }
+            let states = ReadStateManager::new(samples.clone(), DownsamplingInfo::NONE).ok()?;
+            let options = LocusIteratorOptions::default();
+            // The activity takes loci in up to the shard's last one, or the first after it.
+            let error = Contexts::new(&reads, samples.clone(), &header, options, states, &|_| true)
+                .find(|locus| !matches!(locus, Ok(locus) if locus.position < shard.end))
+                .and_then(Result::err);
+            if let Some(error) = error {
+                let malformed = matches!(error, ReadStateError::Malformed(_));
+                let message = WalkerError::from(error).message();
+                return malformed.then(|| malformed_in_a_task(!pipeline, &message));
             }
         }
         None
