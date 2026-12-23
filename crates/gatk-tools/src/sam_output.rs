@@ -31,17 +31,18 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use gatk_engine::lean_record::{place, Fields, Lean};
-use gatk_engine::reads::{decoded, ReadsDataSource, ReadsError};
+use gatk_engine::reads::{ask_for_contigs, decoded, ReadsDataSource, ReadsError};
 use htsjdk_bam::bin;
 use htsjdk_bam::header::{ProgramRecord, SamHeader};
 use htsjdk_bam::index::{BamIndexer, Chunk};
-use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::record::{BamRecord, MAX_CIGAR_ELEMENT_LENGTH, MAX_CIGAR_OPERATORS};
 use htsjdk_bam::writer::{BamWriter, WriteError};
 use htsjdk_bgzf::BgzfWriter;
 
 use gatk_engine::interval::SimpleInterval;
 
 use crate::external_sort::{ExternalSorter, SortedRead};
+use crate::output_file::Scratch;
 use crate::read_walker::{parts, traverse_iter};
 
 /// The arguments a read-writing tool has in common. Only those that change the output bytes.
@@ -135,21 +136,33 @@ pub fn sort_as_written(header: &SamHeader, records: &mut [BamRecord]) {
     }
 }
 
-/// [`sort_as_written`] over reads that are not held: runs of them go to the temporary directory.
-pub fn sorted_as_written(
+type Compare = fn(&SortedRead, &SortedRead) -> Ordering;
+
+/// [`sort_as_written`] over reads that are not held: runs of them go to `directory`. A header of
+/// no order gives them back as they came.
+pub fn sorter_as_written(
     header: &SamHeader,
-    mut records: impl Iterator<Item = Result<BamRecord, ReadsError>>,
-) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>>>, ReadsError> {
+    directory: &std::path::Path,
+) -> ExternalSorter<SortedRead, Compare> {
+    let sorter = |compare: Compare| ExternalSorter::new(compare, SORT_BUDGET, directory);
+    match header.attributes.get("SO") {
+        Some("coordinate") => sorter(SortedRead::by_coordinate),
+        Some("queryname") => sorter(SortedRead::by_query_name).with_keys(SortedRead::name_keys),
+        _ => sorter(|_, _| Ordering::Equal),
+    }
+}
+
+/// The reads in the order [`sorter_as_written`] gives them.
+pub fn sorted_as_written<'a>(
+    header: &SamHeader,
+    mut records: impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a,
+    directory: &std::path::Path,
+) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>, ReadsError> {
     let io = |error: std::io::Error| ReadsError::Io(error.to_string());
-    let compare: fn(&SortedRead, &SortedRead) -> Ordering = match header.attributes.get("SO") {
-        Some("coordinate") => SortedRead::by_coordinate,
-        Some("queryname") => SortedRead::by_query_name,
-        _ => {
-            let records: Vec<BamRecord> = records.collect::<Result<_, _>>()?;
-            return Ok(Box::new(records.into_iter().map(Ok)));
-        }
-    };
-    let mut sorter = ExternalSorter::new(compare, SORT_BUDGET, std::env::temp_dir());
+    if sort_order(header).is_none() {
+        return Ok(Box::new(records));
+    }
+    let mut sorter = sorter_as_written(header, directory);
     records.try_for_each(|record| sorter.push(SortedRead::new(record?)).map_err(io))?;
     let sorted = sorter.finish().map_err(io)?;
     Ok(Box::new(sorted.map(move |read| {
@@ -160,8 +173,8 @@ pub fn sorted_as_written(
 /// What a sort of reads holds in memory.
 const SORT_BUDGET: usize = 128 << 20;
 
-/// `SAMSortOrderChecker` over the reads a writer is told are sorted, which refuses the first that
-/// comes before the one it follows.
+/// `SAMFileWriterImpl.addAlignment` up to the writing, for reads it is told are sorted: it refuses
+/// one on a contig its header lacks, and the first that comes before the one it follows.
 pub struct SortCheck {
     header: SamHeader,
     /// The output's name in the refusal, `null` for SAM text, whose writer has none.
@@ -195,6 +208,7 @@ impl SortCheck {
     }
 
     pub fn check(&mut self, record: &BamRecord) -> Result<(), ReadsError> {
+        ask_for_contigs([record.reference_index, record.mate_reference_index])?;
         let (order, key) = match &mut self.previous {
             Previous::Unchecked => return Ok(()),
             Previous::Coordinate(reference, start) => {
@@ -303,7 +317,14 @@ pub fn write_stream<W: std::io::Write + Send>(
             }
             while let Some(batch) = batches.next() {
                 for record in batch {
-                    writer.write(record).map_err(not_written)?;
+                    let (contig, first) = (record.reference_index, record.alignment_start);
+                    if create_index && past_index(header, contig, first, || record.alignment_end())
+                    {
+                        return Err(not_indexed(header, record));
+                    }
+                    writer
+                        .write(record)
+                        .map_err(|error| not_written(header, record, create_index, error))?;
                 }
             }
             if create_index {
@@ -340,9 +361,97 @@ pub fn write_stream<W: std::io::Write + Send>(
     )
 }
 
-/// What [`BamWriter`] refused.
-fn not_written(error: WriteError) -> ReadsError {
-    ReadsError::Malformed(format!("{error:?}"))
+/// What `BAMFileWriter.writeAlignment` throws at a read it cannot write: the codec's exception, or
+/// its own while it makes an index.
+pub fn not_written(
+    header: &SamHeader,
+    read: &BamRecord,
+    indexing: bool,
+    error: WriteError,
+) -> ReadsError {
+    use htsjdk_bam::{bases::BadBase, record::EncodeError, tag::TagError};
+    const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
+    const ILLEGAL_STATE: &str = "java.lang.IllegalStateException";
+    let error = match error {
+        WriteError::Io(error) => return ReadsError::Io(error.to_string()),
+        WriteError::Encode(error) if !indexing => error,
+        _ => return not_indexed(header, read),
+    };
+    let name = &read.read_name;
+    let (class, message) = match error {
+        EncodeError::QualityLengthMismatch { read_length, quals } => (
+            "java.lang.RuntimeException",
+            format!(
+                "Mismatch between read length and quals length writing read {name}; \
+                 read length: {read_length}; quals length: {quals}"
+            ),
+        ),
+        EncodeError::ReadNameTooLong(length) => (
+            ILLEGAL_ARGUMENT,
+            format!("Value ({}) to large to be written as ubyte.", length + 1),
+        ),
+        EncodeError::CigarTooLongToDisplace { read, .. } => (
+            ILLEGAL_ARGUMENT,
+            match read > MAX_CIGAR_ELEMENT_LENGTH {
+                true => {
+                    "Cannot encode (to BAM) a record with more than 65535 cigar operations and a \
+                     read-length greater than 268435455."
+                }
+                false => {
+                    "Cannot encode (to BAM) a record that has than 65535 cigar operations and spans \
+                     more than 268435455 bases on the reference."
+                }
+            }
+            .into(),
+        ),
+        EncodeError::BadBase(BadBase { base, index }) => (
+            ILLEGAL_STATE,
+            format!(
+                "Bad base passed to charToCompressedBase{}: {}({}) in read: {name}",
+                ["High", "Low"][index % 2],
+                base as char,
+                base as i8
+            ),
+        ),
+        EncodeError::Tag(TagError::IntegerTooLarge(_)) => (
+            ILLEGAL_ARGUMENT,
+            "Integer attribute value too large to be encoded in BAM".into(),
+        ),
+        EncodeError::Tag(TagError::IntegerTooNegative(_)) => (
+            ILLEGAL_ARGUMENT,
+            "Integer attribute value too negative to be encoded in BAM".into(),
+        ),
+        EncodeError::Bin(_) => (
+            ILLEGAL_STATE,
+            "Read position too high for BAI bin indexing.".into(),
+        ),
+    };
+    ReadsError::Thrown { class, message }
+}
+
+/// Whether `BAMIndexer` has no bin for a read: it has a start and no contig, which is refused as an
+/// unexpected reference, or there is a bin for each window of the contig and it starts past them all.
+/// Java overruns its array there, where `BamIndexer` would panic.
+fn past_index(header: &SamHeader, contig: i32, first: i32, last: impl FnOnce() -> i32) -> bool {
+    let Ok(contig) = usize::try_from(contig) else {
+        return first != bin::NO_ALIGNMENT_START;
+    };
+    let contig = header.sequences.get(contig);
+    let length = contig.map_or(0, |contig| contig.length);
+    let bins = bin::LEVEL_STARTS[5] + (length >> 14);
+    length > 0
+        && first >> 14 > length >> 14
+        && bin::compute_indexing_bin(first, last()).is_ok_and(|bin| bin > bins)
+}
+
+/// `BAMFileWriter.writeAlignment`'s refusal of a read that has no place in the index.
+fn not_indexed(header: &SamHeader, read: &BamRecord) -> ReadsError {
+    let names = header.sequences.iter().map(|contig| contig.name.clone());
+    let read = htsjdk_bam::text::sam_string(read, &names.collect::<Vec<_>>());
+    ReadsError::Thrown {
+        class: "htsjdk.samtools.SAMException",
+        message: format!("Exception when processing alignment for BAM index {read}"),
+    }
 }
 
 /// What one thread makes and another writes, a batch at a time. `make` hands a batch over for an
@@ -405,7 +514,7 @@ pub fn write_text<W: std::io::Write>(
         htsjdk_bam::header::VERSION_TAG,
         htsjdk_bam::header::CURRENT_VERSION,
     );
-    out.write_all(header.encode().as_bytes()).map_err(io)?;
+    out.write_all(&ascii(&header.encode())).map_err(io)?;
     let name_of = |index: i32| {
         usize::try_from(index)
             .ok()
@@ -424,11 +533,40 @@ pub fn write_text<W: std::io::Write>(
             &mut line,
         )
         .ok_or_else(|| ReadsError::Malformed(format!("{} has no SAM text", record.read_name)))?;
+        ask_for_tag_names(&record, &line)?;
         line.push('\n');
-        out.write_all(line.as_bytes()).map_err(io)?;
+        out.write_all(&ascii(&line)).map_err(io)?;
     }
     Ok(out)
 }
+
+/// `SAMTag.makeStringTag`, asked for the name of each tag of `record`, whose text is `line`: it looks
+/// them up in an array of `Short.MAX_VALUE`, by a number that a byte past ASCII makes negative.
+pub fn ask_for_tag_names(record: &BamRecord, line: &str) -> Result<(), ReadsError> {
+    if line.is_ascii() {
+        return Ok(());
+    }
+    let tags = record.tags.decoded();
+    match tags.iter().find(|(tag, _)| !(0..i16::MAX).contains(&tag.0)) {
+        Some((tag, _)) => Err(ReadsError::Thrown {
+            class: "java.lang.ArrayIndexOutOfBoundsException",
+            message: format!("Index {} out of bounds for length {}", tag.0, i16::MAX),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// What `AsciiWriter` makes of `text`: the low byte of each character. Those of a BAM's text are its
+/// bytes, so UTF-8 in one comes out as it went in.
+pub fn ascii(text: &str) -> std::borrow::Cow<'_, [u8]> {
+    match text.is_ascii() {
+        true => text.as_bytes().into(),
+        false => text.chars().map(|each| each as u32 as u8).collect(),
+    }
+}
+
+/// Reads on their way to a writer, one at a time.
+pub type Reads<'a> = dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a;
 
 /// The records handed to the writing thread at once: this many, or fewer of this many bases.
 const BATCH: usize = 1024;
@@ -441,9 +579,9 @@ pub struct Written {
     pub md5: Option<String>,
 }
 
-/// [`write_stream`] to `path`, through a scratch file beside it that is renamed over `path` only
-/// once everything is written: a refusal partway leaves `path` as it was, which is what writing
-/// the bytes only after the traversal had finished did. A read out of the header's order is refused.
+/// [`write_stream`] to `path`, through a scratch file put in place only once everything is written:
+/// a refusal partway leaves `path` as it was, which is what writing the bytes only after the
+/// traversal had finished did. A read out of the header's order is refused.
 /// For a `.sam` name it is [`write_text`], as `SAMFileWriterFactory.makeWriter` chooses.
 pub fn write_bam_file(
     path: &std::path::Path,
@@ -506,6 +644,7 @@ pub fn copy_to<E>(
         );
     }
     let parts = parts(source, intervals, false).map_err(RewriteError::Traversal)?;
+    let create_index = create_index && indexes(header);
     let mut lean = lean.map(|tags| Lean::new(Fields { bases: false, tags }));
     let mut order = SortCheck::new(header, path);
     let mut refusal = None;
@@ -521,7 +660,9 @@ pub fn copy_to<E>(
             }
             _ => Ok(0),
         };
-        if let (Some(flags), Ok(bin)) = (as_is(read), bin) {
+        // A cigar of too many operations for its place has htsjdk write the record again.
+        let flags = as_is(read).filter(|_| read.cigar.num_elements() <= MAX_CIGAR_OPERATORS);
+        if let (Some(flags), Ok(bin)) = (flags, bin) {
             order.check(read)?;
             batch[at + 14..at + 16].copy_from_slice(&(bin as u16).to_le_bytes());
             batch[at + 18..at + 20].copy_from_slice(&flags.to_le_bytes());
@@ -538,7 +679,7 @@ pub fn copy_to<E>(
             true => read.encode_with_bin_into(0, batch),
             false => read.encode_into(batch),
         };
-        encoded.map_err(|error| not_written(WriteError::Encode(error)))
+        encoded.map_err(|error| not_written(header, &read, create_index, WriteError::Encode(error)))
     };
     let make = |hand_over: &mut dyn FnMut(Vec<u8>) -> Option<Vec<u8>>| {
         let mut batch = Vec::new();
@@ -607,7 +748,6 @@ pub fn copy_to<E>(
         hand_over(batch);
         stopped
     };
-    let create_index = create_index && indexes(header);
     let written = write_hashed(path, md5, |out| {
         let write = |batches| write_encoded(out, header, batches, create_index, level, deflater);
         on_two_threads(write, make)
@@ -626,7 +766,6 @@ fn write_encoded<W: std::io::Write + Send>(
 ) -> Result<(W, Option<Vec<u8>>), ReadsError> {
     use std::io::Write;
     let io = |error: std::io::Error| ReadsError::Io(error.to_string());
-    let written = |error| not_written(WriteError::Io(error));
     // Only a whole file gives what `BamWriter` writes for the header.
     let empty = BamWriter::new(Vec::new(), header).and_then(BamWriter::finish);
     let start = gatk_engine::bgzf::decompress_all(&empty.map_err(io)?);
@@ -640,21 +779,19 @@ fn write_encoded<W: std::io::Write + Send>(
             let (read, rest) = batch.split_at(4 + u32::from_le_bytes(*length) as usize);
             batch = rest;
             let Some(indexer) = &mut indexer else {
-                bgzf.write_all(read).map_err(written)?;
+                bgzf.write_all(read).map_err(io)?;
                 continue;
             };
-            let start = bgzf.logical_file_pointer().map_err(written)?;
-            bgzf.write_all(read).map_err(written)?;
-            let end = bgzf.logical_file_pointer().map_err(written)?;
+            let start = bgzf.logical_file_pointer().map_err(io)?;
+            bgzf.write_all(read).map_err(io)?;
+            let end = bgzf.logical_file_pointer().map_err(io)?;
             let (reference, first, last, unmapped) = place(read).expect("a read decoded before");
             let chunk = Chunk { start, end };
-            let indexed = indexer.process(reference, first, last, unmapped, chunk);
-            if indexed.is_err() {
-                // `BamWriter` refuses it too, and has the words.
+            if past_index(header, reference, first, || last)
+                || (indexer.process(reference, first, last, unmapped, chunk)).is_err()
+            {
                 let read = decoded(read)?.expect("a read decoded before");
-                let writer = BamWriter::new(Vec::new(), header).map_err(io)?;
-                let refused = writer.with_index().write(&read);
-                return Err(not_written(refused.expect_err("a read refused before")));
+                return Err(not_indexed(header, &read));
             }
         }
     }
@@ -677,7 +814,7 @@ fn write_hashed(
     md5: bool,
     write: impl FnOnce(Out<'_>) -> Result<(Out<'_>, Option<Vec<u8>>), ReadsError>,
 ) -> Result<Result<Written, std::io::Error>, ReadsError> {
-    let written = write_file(path, |out| {
+    let written = write_file(path, Scratch::put_in_place, |out| {
         let (out, index) = write(Md5Writer {
             inner: out,
             // Hashing every byte costs as much as a tenth of the deflate, so only when asked.
@@ -694,48 +831,32 @@ fn write_hashed(
     Ok(written.map(|(index, md5)| Written { index, md5 }))
 }
 
-/// `write` given a stream to `path` through a scratch file beside it, renamed over `path` only
-/// once `write` has succeeded. A refusal from `write` leaves `path` as it was; an error of the
-/// file's own is the inner one.
+/// `write` given a stream to `path` through a scratch file, given to `place` only once `write` has
+/// succeeded. A refusal from `write` leaves `path` as it was; an error of the file's own is the
+/// inner one. A device or a pipe has nothing to keep, and is written as the bytes come.
 pub fn write_file<T, E>(
     path: &std::path::Path,
+    place: fn(Scratch, &std::path::Path) -> std::io::Result<()>,
     write: impl FnOnce(&mut (dyn std::io::Write + Send)) -> Result<T, E>,
 ) -> Result<Result<T, std::io::Error>, E> {
-    // A link is written through, as `Files.newOutputStream` does, where a rename would replace it.
-    let target = std::fs::canonicalize(path);
-    let path = target.as_deref().unwrap_or(path);
-    // A device, a pipe or a directory is written, or refused, where it is: there is nothing to
-    // rename over it.
-    let in_place = std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file());
-    let scratch = if in_place {
-        path.to_path_buf()
+    use crate::output_file::{open, special};
+    let made = if special(path) {
+        open(path).map(|out| (None, out))
     } else {
-        scratch_beside(path)
+        Scratch::create(path).map(|(scratch, file)| {
+            let out: Box<dyn std::io::Write + Send> = Box::new(file);
+            (Some(scratch), out)
+        })
     };
-    let file = match std::fs::File::create(&scratch) {
-        Ok(file) => file,
+    let (scratch, out) = match made {
+        Ok(made) => made,
         Err(error) => return Ok(Err(error)),
     };
-    let partial = (!in_place).then(|| PartialFile(scratch));
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, out);
     let value = write(&mut out)?;
-    let finished = out
-        .into_inner()
-        .map_err(|error| error.into_error())
-        .and_then(|_| match &partial {
-            Some(partial) => std::fs::rename(&partial.0, path),
-            None => Ok(()),
-        });
+    let finished = std::io::Write::flush(&mut out)
+        .and_then(|()| scratch.map_or(Ok(()), |scratch| place(scratch, path)));
     Ok(finished.map(|()| value))
-}
-
-/// A file removed when it is dropped, which after the rename onto the output is a no-op.
-pub struct PartialFile(pub std::path::PathBuf);
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 /// A read walker whose `apply` rewrites a read and hands it to the writer: each read of `records`
@@ -832,15 +953,6 @@ pub fn indexes(header: &SamHeader) -> bool {
     header.attributes.get("SO") == Some("coordinate")
 }
 
-/// A name in `path`'s directory that no other writer uses.
-pub fn scratch_beside(path: &std::path::Path) -> std::path::PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    path.with_file_name(format!(".{name}.{}.partial", std::process::id()))
-}
-
 /// The bytes on their way to the file, hashed as they pass.
 struct Md5Writer<W> {
     inner: W,
@@ -873,6 +985,40 @@ mod tests {
                 ..BamRecord::default()
             })
             .collect()
+    }
+
+    /// The reads that tie are told apart by their length, which no order looks at.
+    #[test]
+    fn a_sort_to_disk_is_the_one_in_memory_whatever_the_header_says() {
+        let places = [("b", 5), ("a", 9), ("b", 5), ("a", 5), ("c", 1), ("a", 9)];
+        let reads: Vec<BamRecord> = (1..)
+            .zip(places)
+            .map(|(length, (name, start))| BamRecord {
+                read_name: name.to_string(),
+                reference_index: 0,
+                alignment_start: start,
+                read_bases: vec![b'A'; length],
+                base_qualities: vec![30; length],
+                ..BamRecord::default()
+            })
+            .collect();
+        let lengths = |reads: Vec<BamRecord>| -> Vec<usize> {
+            reads.iter().map(|read| read.read_bases.len()).collect()
+        };
+        for (order, expected) in [
+            ("coordinate", [5, 4, 1, 3, 2, 6]),
+            ("queryname", [2, 4, 6, 1, 3, 5]),
+            ("unsorted", [1, 2, 3, 4, 5, 6]),
+        ] {
+            let mut header = SamHeader::default();
+            header.set_sort_order(order);
+            let mut held = reads.clone();
+            sort_as_written(&header, &mut held);
+            assert_eq!(lengths(held), expected, "{order}");
+            let given = reads.iter().cloned().map(Ok);
+            let sorted = sorted_as_written(&header, given, &std::env::temp_dir()).unwrap();
+            assert_eq!(lengths(sorted.map(Result::unwrap).collect()), expected);
+        }
     }
 
     #[test]
@@ -1003,7 +1149,8 @@ mod tests {
             records.resize(1 + after, BamRecord::default());
             assert!(matches!(
                 refuses_last(records),
-                Err(RewriteError::Traversal(ReadsError::Malformed(error))) if error.contains("ReadNameTooLong")
+                Err(RewriteError::Traversal(ReadsError::Thrown { message, .. }))
+                    if message == "Value (301) to large to be written as ubyte."
             ));
         }
     }
@@ -1109,8 +1256,8 @@ mod tests {
                     Ok(())
                 }
             };
-            let written = if copied {
-                copy_to(
+            let write = || match copied {
+                true => copy_to(
                     &path,
                     header,
                     source,
@@ -1123,9 +1270,8 @@ mod tests {
                     1,
                     deflater,
                     true,
-                )
-            } else {
-                traverse_iter(source, intervals, false, &filter)
+                ),
+                false => traverse_iter(source, intervals, false, &filter)
                     .map_err(RewriteError::Traversal)
                     .and_then(|reads| {
                         rewrite_to(
@@ -1138,8 +1284,11 @@ mod tests {
                             deflater,
                             true,
                         )
-                    })
+                    }),
             };
+            // What unwinds as `java_exception::throw` does is a refusal as well.
+            let written = crate::main_entry::Thrown::catch(|| Ok(write()));
+            let written = written.map_err(|thrown| format!("{thrown:?}"))?;
             let written = written.map_err(|error| format!("{error:?}"))?;
             let bam = std::fs::read(&path).unwrap();
             assert_eq!(written.md5, Some(crate::gather_bam_files::md5_file(&bam)));
@@ -1210,14 +1359,14 @@ mod tests {
     #[test]
     fn a_read_that_cannot_be_copied_is_refused_as_one_written() {
         let far = 536_870_913;
-        for (place, words) in [
+        let not_indexed = "Exception when processing alignment for BAM index";
+        for (place, indexed, words) in [
             // Before the read that it follows, too far for the bin of a record, and for an index.
-            ((0, 1), "Alignments added out of order"),
-            ((1, far), "Encode"),
-            (
-                (2, far),
-                "Exception when processing alignment for BAM index",
-            ),
+            ((0, 1), true, "Alignments added out of order"),
+            ((1, far), false, "Read position too high for BAI bin"),
+            ((1, far), true, not_indexed),
+            ((2, far), true, not_indexed),
+            ((1, 200_000), true, not_indexed),
         ] {
             for at in [40, 6_000] {
                 let mut reads: Vec<Vec<u8>> = (0..at).map(|i| read(i, 0, 5 + i as i32)).collect();
@@ -1234,7 +1383,7 @@ mod tests {
                     let source = ReadsDataSource::from_bam_bytes(path, &bam(&reads)).unwrap();
                     for lean in [false, true] {
                         let [written, copied] =
-                            written_and_copied(&source, &[], lean, true, refused);
+                            written_and_copied(&source, &[], lean, indexed, refused);
                         assert_eq!(written, copied, "{place:?} {at} {after:?} {lean}");
                         // The reader has not handed it out when it refuses the one after it.
                         let error = written.unwrap_err();

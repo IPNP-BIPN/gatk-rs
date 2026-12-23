@@ -51,7 +51,6 @@ import htsjdk.samtools.util.BlockCompressedOutputStream;
 import htsjdk.samtools.util.zip.DeflaterFactory;
 import picard.sam.GatherBamFiles;
 
-import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -164,7 +163,7 @@ public class GatherBamFilesDump {
         final StringBuilder text = new StringBuilder();
         try (SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(new File(bam.toString()))) {
+                .open(bam)) {
             text.append(reader.getFileHeader().getSAMString());
             for (final SAMRecord record : reader) {
                 text.append(PrintReadsDump.samLine(record));
@@ -194,7 +193,7 @@ public class GatherBamFilesDump {
                          final String contig) {
         final SAMFileHeader header = header(readGroup);
         try (SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeBAMWriter(header, true, file.toFile())) {
+                     new SAMFileWriterFactory().makeBAMWriter(header, true, file)) {
             for (final SAMRecord record : records(header, readGroup, starts, contig)) {
                 writer.addAlignment(record);
             }
@@ -205,7 +204,7 @@ public class GatherBamFilesDump {
                          final String contig) {
         final SAMFileHeader header = header(readGroup);
         try (SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeSAMWriter(header, true, file.toFile())) {
+                     new SAMFileWriterFactory().makeSAMWriter(header, true, file)) {
             for (final SAMRecord record : records(header, readGroup, starts, contig)) {
                 writer.addAlignment(record);
             }

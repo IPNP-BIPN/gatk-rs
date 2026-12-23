@@ -40,8 +40,8 @@
 //! they do not, and this port follows the Java on both branches. The golden does not pin that
 //! difference down: its unsorted records do not overlap.
 
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::variant::{Value, VariantContext};
 
 /// One sequence of the dictionary, as far as an `@SQ` line reads it. `VCFContigHeaderLine`
@@ -232,6 +232,7 @@ pub struct Merger {
     /// the least start, and the names as a `LinkedHashSet`.
     least_start: i64,
     names: Vec<String>,
+    seen: std::collections::HashSet<String>,
 }
 
 impl Merger {
@@ -241,12 +242,13 @@ impl Merger {
             current: None,
             least_start: 0,
             names: Vec::new(),
+            seen: Default::default(),
         }
     }
 
     fn add_name(&mut self, name: Option<String>) {
         if let Some(name) = name {
-            if !self.names.contains(&name) {
+            if self.seen.insert(name.clone()) {
                 self.names.push(name);
             }
         }
@@ -264,6 +266,7 @@ impl Merger {
                 Some(self.names.join("|"))
             };
             self.names.clear();
+            self.seen.clear();
         }
         held
     }

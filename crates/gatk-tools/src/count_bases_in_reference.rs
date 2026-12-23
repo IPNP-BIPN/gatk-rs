@@ -62,9 +62,9 @@ pub fn run(
     reference: &mut ReferenceFileSource,
     arguments: &IntervalArguments,
 ) -> Result<BaseCounts, TraversalError> {
-    let applied =
-        reference_walker::traverse(reference, arguments, |locus: &SimpleInterval| locus.clone())?;
-    Ok(count(&applied))
+    let dictionary = reference_walker::dictionary(reference);
+    let intervals = reference_walker::traversal_intervals(arguments, &dictionary)?;
+    run_over(reference, &intervals)
 }
 
 /// The same count over a traversal somebody else drove.
@@ -77,25 +77,16 @@ pub fn run_over(
     intervals: &[SimpleInterval],
 ) -> Result<BaseCounts, TraversalError> {
     let mut counts = BaseCounts::default();
-    reference_walker::for_each_applied(
+    reference_walker::for_each_run(
         reference,
         intervals,
-        |locus| locus.clone(),
-        |error| error,
-        |call| {
-            // `getBase()` is the first byte of the window, which at the default window is its only one.
-            counts.counts[call.bases[0] as usize] += 1;
+        TraversalError::Reference,
+        |_, _, bases| {
+            for base in bases {
+                counts.counts[*base as usize] += 1;
+            }
             Ok(())
         },
     )?;
     Ok(counts)
-}
-
-fn count(applied: &[reference_walker::Applied]) -> BaseCounts {
-    let mut counts = BaseCounts::default();
-    for call in applied {
-        // `getBase()` is the first byte of the window, which at the default window is its only one.
-        counts.counts[call.bases[0] as usize] += 1;
-    }
-    counts
 }

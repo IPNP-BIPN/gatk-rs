@@ -37,7 +37,6 @@ import htsjdk.samtools.util.BlockCompressedStreamConstants;
 import picard.sam.CheckTerminatorBlock;
 
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -85,7 +84,7 @@ public class CheckTerminatorBlockDump {
     /** htsjdk's own bgzip writer, so the bytes are the ones a BAM would carry. */
     static byte[] bgzip(final String text) throws Exception {
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (BlockCompressedOutputStream out = new BlockCompressedOutputStream(bytes, (File) null)) {
+        try (BlockCompressedOutputStream out = new BlockCompressedOutputStream(bytes, (java.nio.file.Path) null)) {
             out.write(text.getBytes());
         }
         return bytes.toByteArray();

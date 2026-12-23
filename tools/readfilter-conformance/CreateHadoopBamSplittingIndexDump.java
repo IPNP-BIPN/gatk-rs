@@ -197,7 +197,7 @@ public class CreateHadoopBamSplittingIndexDump {
     static void buildBam(final Path file, final SAMFileHeader.SortOrder order) {
         final SAMFileHeader header = header(order);
         try (SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeBAMWriter(header, true, file.toFile())) {
+                     new SAMFileWriterFactory().makeBAMWriter(header, true, file)) {
             for (final int start : new int[]{100, 300, 500}) {
                 writer.addAlignment(read(header, "r" + start, "chr1", start));
             }
@@ -208,7 +208,7 @@ public class CreateHadoopBamSplittingIndexDump {
 
     static void buildEmptyBam(final Path file) {
         try (SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(header(SAMFileHeader.SortOrder.coordinate), true, file.toFile())) {
+                .makeBAMWriter(header(SAMFileHeader.SortOrder.coordinate), true, file)) {
             // The header alone is the file.
             assert writer != null;
         }
@@ -217,7 +217,7 @@ public class CreateHadoopBamSplittingIndexDump {
     static void buildSam(final Path file) {
         final SAMFileHeader header = header(SAMFileHeader.SortOrder.coordinate);
         try (SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeSAMWriter(header, true, file.toFile())) {
+                     new SAMFileWriterFactory().makeSAMWriter(header, true, file)) {
             writer.addAlignment(read(header, "r0", "chr1", 100));
         }
     }

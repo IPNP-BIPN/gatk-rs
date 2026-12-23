@@ -276,13 +276,13 @@ impl LongHopscotchSet {
         }
     }
 
-    fn find_empty_bucket(&self, mut index: i32) -> i32 {
-        loop {
-            index = self.index_at(index, 1);
-            if is_unused(self.buckets[index as usize]) {
-                return index;
-            }
-        }
+    /// The first empty bucket after `index`, wrapping.
+    fn find_empty_bucket(&self, index: i32) -> i32 {
+        let after = index as usize + 1;
+        first_unused(&self.buckets[after..])
+            .map(|at| after + at)
+            .or_else(|| first_unused(&self.buckets))
+            .expect("add resizes a full table") as i32
     }
 
     /// `hopscotch`: pull an empty bucket closer by moving an entry into it.
@@ -291,19 +291,40 @@ impl LongHopscotchSet {
     /// resizing and trying again, so the failure is a control-flow step rather than an error.
     fn hopscotch(&mut self, from_index: i32, empty: i32) -> Result<i32, Hopscotch> {
         let from_to_empty = self.index_diff(from_index, empty);
-        let mut offset_to_empty = i32::from(i8::MAX);
-        while offset_to_empty > 1 {
-            let bucket_index = self.index_at(empty, -offset_to_empty);
-            let offset_in_bucket = self.offset(bucket_index);
-            if offset_in_bucket != 0
-                && offset_in_bucket < offset_to_empty
-                && offset_to_empty - offset_in_bucket < from_to_empty
-            {
-                let to_move = self.index_at(bucket_index, offset_in_bucket);
+        // The buckets 127 to 2 before the empty one, whose chain's next entry could move there.
+        const REACH: usize = i8::MAX as usize;
+        let mut wrapped = [0i8; REACH - 1];
+        let window: &[i8] = match (empty as usize).checked_sub(REACH) {
+            Some(first) => &self.status[first..first + REACH - 1],
+            None => {
+                for (at, status) in wrapped.iter_mut().enumerate() {
+                    *status = self.status[self.index_at(empty, at as i32 - REACH as i32) as usize];
+                }
+                &wrapped
+            }
+        };
+        let within = from_to_empty.min(REACH as i32) as u8;
+        let movable = |at: usize, status: i8| {
+            let to_empty = REACH as u8 - at as u8;
+            let offset = (status & i8::MAX) as u8;
+            (offset != 0) & (offset < to_empty) & (to_empty.wrapping_sub(offset) < within)
+        };
+        // A chunk without a branch, then the first of it: most of the window has nothing to move.
+        for (chunk, statuses) in window.chunks(16).enumerate() {
+            let first = chunk * 16;
+            let any = (statuses.iter().enumerate()).fold(false, |any, (at, status)| {
+                any | movable(first + at, *status)
+            });
+            if any {
+                let at = (first..)
+                    .zip(statuses)
+                    .find_map(|(at, status)| movable(at, *status).then_some(at))
+                    .expect("one of the chunk is movable");
+                let bucket_index = self.index_at(empty, at as i32 - REACH as i32);
+                let to_move = self.index_at(bucket_index, self.offset(bucket_index));
                 self.move_entry(bucket_index, to_move, empty);
                 return Ok(to_move);
             }
-            offset_to_empty -= 1;
         }
         Err(Hopscotch::Failed)
     }
@@ -410,6 +431,21 @@ impl LongHopscotchSet {
     }
 }
 
+/// The first empty bucket: sixteen looked at together, since a full table has long runs without one.
+fn first_unused(buckets: &[i64]) -> Option<usize> {
+    let mut at = 0;
+    for chunk in buckets.chunks(16) {
+        if is_unused(chunk.iter().fold(-1, |all, bucket| all & bucket)) {
+            return chunk
+                .iter()
+                .position(|bucket| is_unused(*bucket))
+                .map(|within| at + within);
+        }
+        at += chunk.len();
+    }
+    None
+}
+
 /// `SetSizeUtils.getLegalSizeBelow(maxElements)`, which is what decides a partition count.
 ///
 /// It refuses anything at or below the smallest legal size, and `LargeLongHopscotchSet` answers
@@ -424,6 +460,34 @@ pub fn legal_size_below(max_elements: i64) -> Option<i32> {
         }
     }
     Some(LEGAL_SIZES[LEGAL_SIZES.len() - 1])
+}
+
+/// See [`LargeLongHopscotchSet::batched`].
+pub struct BatchedAdds<'a> {
+    sets: &'a mut [LongHopscotchSet],
+    batches: Vec<Vec<i64>>,
+}
+
+const BATCH: usize = 128;
+
+impl BatchedAdds<'_> {
+    pub fn add(&mut self, value: i64) {
+        let index = (long_hash(value) as u32 % self.sets.len() as u32) as usize;
+        self.batches[index].push(value);
+        if self.batches[index].len() == BATCH {
+            for value in self.batches[index].drain(..) {
+                self.sets[index].add(value);
+            }
+        }
+    }
+
+    pub fn finish(self) {
+        for (set, batch) in self.sets.iter_mut().zip(self.batches) {
+            for value in batch {
+                set.add(value);
+            }
+        }
+    }
 }
 
 /// `LargeLongHopscotchSet`: one hopscotch table per partition, chosen by the hash.
@@ -457,6 +521,16 @@ impl LargeLongHopscotchSet {
         let hash = long_hash(value);
         let index = (hash as u32 % self.sets.len() as u32) as usize;
         self.sets[index].add(value)
+    }
+
+    /// [`add`](Self::add) for many values. A partition's table depends only on the order of its OWN
+    /// values, so they are handed over a batch per partition, which keeps each table in cache.
+    /// The last ones are added by [`BatchedAdds::finish`].
+    pub fn batched(&mut self) -> BatchedAdds<'_> {
+        BatchedAdds {
+            batches: vec![Vec::with_capacity(BATCH); self.sets.len()],
+            sets: &mut self.sets,
+        }
     }
 
     pub fn contains(&self, value: i64) -> bool {
@@ -493,6 +567,26 @@ fn is_unused(entry: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_adds_build_the_same_tables() {
+        // Enough values for several partitions, with repeats, and fewer expected than given so
+        // that tables resize.
+        let values = || (0..400_000i64).map(|i| (i * 2_654_435_761) % 300_007 + 1);
+        let mut one_by_one = LargeLongHopscotchSet::new(200_000);
+        for value in values() {
+            one_by_one.add(value);
+        }
+        let mut batched = LargeLongHopscotchSet::new(200_000);
+        let mut adds = batched.batched();
+        values().for_each(|value| adds.add(value));
+        adds.finish();
+        assert!(batched.sets().len() > 1);
+        for (left, right) in one_by_one.sets().iter().zip(batched.sets()) {
+            assert_eq!(left.capacity(), right.capacity());
+            assert_eq!(left.serialized_entries(), right.serialized_entries());
+        }
+    }
 
     #[test]
     fn a_legal_size_is_strictly_above_the_request() {

@@ -602,13 +602,13 @@ pub struct Clipped {
 /// the copy, and the clipper is constructed from that copy last. The two are the same because no op
 /// depends on a tag and no representation reads one: the tags decide the ops, never the reverse.
 pub fn clip_one(
-    read: &BamRecord,
+    read: BamRecord,
     header: Option<&SamHeader>,
     sequences: &[SeqToClip],
     cycles: Option<&Vec<(i32, i32)>>,
     arguments: &ClipArguments,
 ) -> Result<Clipped, ClipReadsError> {
-    let mut working = read.clone();
+    let mut working = read;
     if matches!(
         arguments.clipping_representation,
         ClippingRepresentation::HardclipBases | ClippingRepresentation::RevertSoftclippedBases
@@ -632,7 +632,14 @@ pub fn clip_one(
     }
 
     let examined_bases = working.read_bases.len() as i32;
-    let was_clipped = !ops.is_empty();
+    if ops.is_empty() {
+        return Ok(Clipped {
+            read: working,
+            data,
+            was_clipped: false,
+            examined_bases,
+        });
+    }
     let mut clipper = ReadClipper::new(&working, header);
     for op in ops {
         clipper.add_op(op);
@@ -641,7 +648,7 @@ pub fn clip_one(
     Ok(Clipped {
         read: clipped,
         data,
-        was_clipped,
+        was_clipped: true,
         examined_bases,
     })
 }
@@ -697,7 +704,7 @@ pub fn clip_reads_with(
 
     let mut accumulator = ClippingData::new(&sequences);
     let mut records = Vec::with_capacity(traversed.len());
-    for record in &traversed {
+    for record in traversed {
         if let Some(name) = &arguments.only_do_read {
             if &record.read_name != name {
                 continue;
@@ -752,6 +759,7 @@ pub fn clip_reads_to(
     options: &Options,
     arguments: &ClipArguments,
     filter: &dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
@@ -777,7 +785,7 @@ pub fn clip_reads_to(
             return None;
         }
         let clipped = match clip_one(
-            &record,
+            record,
             Some(source_header),
             &sequences,
             cycles.as_ref(),
@@ -804,7 +812,7 @@ pub fn clip_reads_to(
     let written = if presorted(arguments.clipping_representation) {
         crate::sam_output::write_bam_file(path, &header, clipped, index, level, deflater, md5)
     } else {
-        crate::sam_output::sorted_as_written(&header, clipped).and_then(|records| {
+        crate::sam_output::sorted_as_written(&header, clipped, tmp_dir).and_then(|records| {
             crate::sam_output::write_bam_file(path, &header, records, index, level, deflater, md5)
         })
     };
@@ -841,7 +849,7 @@ mod tests {
     fn clip(record: &BamRecord, arguments: &ClipArguments) -> Clipped {
         let sequences = arguments.sequences_to_clip();
         let cycles = arguments.cycles().unwrap();
-        clip_one(record, None, &sequences, cycles.as_ref(), arguments).unwrap()
+        clip_one(record.clone(), None, &sequences, cycles.as_ref(), arguments).unwrap()
     }
 
     #[test]

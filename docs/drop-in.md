@@ -126,37 +126,35 @@ The first two are bugs, reported for fixing; they are listed here until they are
 **Read and variant callers (HaplotypeCaller, HaplotypeCallerSpark, RampedHaplotypeCaller, Mutect2).**
 - An argument outside the set the port carries is refused by name ("`--x` is a HaplotypeCaller
   argument this port does not carry yet").
-- `--pair-hmm-implementation` takes only `LOGLESS_CACHING` and `FASTEST_AVAILABLE`, which resolve
-  to the same Java kernel. `AVX_LOGLESS_CACHING` and the others are refused.
+- `--pair-hmm-implementation FASTEST_AVAILABLE`, the default, gives the calls of the Java
+  `LOGLESS_CACHING` kernel (docs/fgkl-and-lorikeet.md); GATK takes GKL's when the CPU has AVX and the
+  library loads. Named outright, all of them are carried.
 - `--dragen-pd-pair-hmm-implementation` and `--likelihood-calculation-engine` beyond `PairHMM` and
   `FlowBased` are refused.
-- More than one `-I` is refused, so Mutect2 tumor-normal mode is not available. Tumor-only is not
-  refused.
-- Mutect2: `--genotype-germline-sites-fraction` below 1, which draws from an unseeded generator.
+- More than one `-I` is refused where the files have no common order (see the read walkers below).
+- Mutect2: `--genotype-germline-sites-fraction` below 1 with a normal sample, which draws from an unseeded generator.
 
-**Read walkers (PrintReads, ApplyBQSR, and others that share their start-up).** More than one
-`--input` is refused.
+**Read walkers (PrintReads, ApplyBQSR, and others that share their start-up).** Several `--input` are
+merged as GATK merges them, whether or not their dictionaries are the same. Where they are not all
+coordinate or all queryname sorted, GATK reads them in an order the Java machine draws. A tool that
+looks at each read by itself then reads one file after the other, and a tool that piles reads up
+refuses them.
 
 **Joint calling.**
-- GenomicsDBImport refuses 19 options, among them `--bypass-feature-reader` and
+- GenomicsDBImport refuses 18 options, among them
   `--merge-contigs-into-num-partitions`, `--consolidate` over an update, and remote workspaces.
   `--genomicsdb-update-workspace-path` adds samples to a workspace this port or GATK wrote.
-- GenotypeGVCFs refuses annotations it does not finalize yet, by name, and the deprecated `RAW_MQ`
-  key in the cases where GATK refuses or reformats it.
-- ReblockGVCF refuses pedigree annotations and `--population-callset`; GnarlyGenotyper refuses
-  `--population-callset`.
-- CalculateGenotypePosteriors refuses `--pedigree` family priors.
 
 **Annotation and evaluation.**
-- VariantAnnotator refuses pedigree and flow annotations, and more than one `--input`.
-- VariantEval refuses `--pedigree` and `--list`.
-- VariantEval refuses a JEXL construct (`--select`) the port does not evaluate, by name.
+- VariantAnnotator refuses more than one `--input` in no common order.
+- An expression (`--filter-expression`, `--select`, `--read-filter-expression`) is refused by name
+  where it holds a map, `if`, `for`, `while`, `new`, or a literal only a BigInteger or a BigDecimal
+  holds (`1h`, `1.5b`), or calls a method of `vc`, `g` or an allele that the port lacks.
 
 **Formats.**
 - BCF in VcfFormatConverter, FilterVcf and SplitVcfs.
 - CRAM in Picard-origin and Spark tools.
 - HDF5 read counts and panels of normals.
-- Block-compressed and `.bci` SV evidence (PrintSVEvidence, SiteDepthtoBAF).
 
 **Plots, scripts and Python.**
 - `--chart`, `--produce-plot` and AnalyzeCovariates `--plots-report-file` draw with R, ggplot2 and

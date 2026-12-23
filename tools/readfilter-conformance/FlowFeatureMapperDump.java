@@ -130,7 +130,7 @@ public class FlowFeatureMapperDump {
         final SAMFileHeader header = readHeader();
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(true)
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             final List<Read> reads = List.of(
                     // Three well-separated mismatches.
                     new Read("r-three", 1000, "40M", new int[] {10, 20, 30}, false),
@@ -213,7 +213,7 @@ public class FlowFeatureMapperDump {
     static String asSam(final Path bam) throws Exception {
         final StringBuilder text = new StringBuilder();
         try (final htsjdk.samtools.SamReader reader =
-                     htsjdk.samtools.SamReaderFactory.makeDefault().open(bam.toFile())) {
+                     htsjdk.samtools.SamReaderFactory.makeDefault().open(bam)) {
             for (final SAMRecord record : reader) {
                 text.append(PrintReadsDump.samLine(record));
             }

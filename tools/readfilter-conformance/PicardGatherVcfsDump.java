@@ -164,7 +164,7 @@ public class PicardGatherVcfsDump {
     static Path writeCompressed(final Path dir, final String label, final String text)
             throws Exception {
         final Path file = dir.resolve(label + ".vcf.gz");
-        try (BlockCompressedOutputStream out = new BlockCompressedOutputStream(file.toFile())) {
+        try (BlockCompressedOutputStream out = new BlockCompressedOutputStream(file.toString())) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
         }
         return file;

@@ -227,7 +227,7 @@ pub fn mismatch_percentage(read: &BamRecord, contig_bases: &[u8]) -> i32 {
 pub struct SeenReads {
     reads: HashMap<String, Vec<(u16, i32, i32)>>,
     /// The last pileup seen: its position, and where its reads keep their names.
-    last: (i32, Vec<*const u8>),
+    last: (i32, Vec<usize>),
 }
 
 impl SeenReads {
@@ -239,7 +239,7 @@ impl SeenReads {
         for read in elements.iter().map(|element| element.read) {
             // A name's address is its read's own while the read lives, and one freed since goes to
             // a read that starts later.
-            let name = read.read_name.as_ptr();
+            let name = read.read_name.as_ptr().addr();
             if read.alignment_start <= last_position && !read.read_name.is_empty() {
                 if let Some(at) = last.iter().position(|&before| before == name) {
                     last = &last[at + 1..];
@@ -250,7 +250,7 @@ impl SeenReads {
         }
         let names = elements
             .iter()
-            .map(|element| element.read.read_name.as_ptr());
+            .map(|element| element.read.read_name.as_ptr().addr());
         self.last = (context.position, names.collect());
     }
 
@@ -273,6 +273,18 @@ impl SeenReads {
             (reads.iter())
                 .any(|&(flags, start, _)| (flags, start) == (read.flags, read.alignment_start))
         })
+    }
+
+    /// The reads `later` saw too.
+    pub fn append(&mut self, later: SeenReads) {
+        for (name, reads) in later.reads {
+            let known = self.reads.entry(name).or_default();
+            for read in reads {
+                if !known.contains(&read) {
+                    known.push(read);
+                }
+            }
+        }
     }
 
     /// Drops the reads that end before `position`.

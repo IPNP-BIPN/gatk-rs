@@ -26,8 +26,10 @@
 
 use gatk_engine::accumulate_data::{accumulate_data, action_after_pass, AfterPassAction};
 use gatk_engine::apply_filters::{apply_filters, AppliedRecord};
-use gatk_engine::error_probabilities::{by_type, combined, kept, ErrorType};
-use gatk_engine::filtering_engine::{error_probabilities_by_filter, EngineArguments, Record};
+use gatk_engine::error_probabilities::{by_type, combined, kept, ErrorType, RaggedLists};
+use gatk_engine::filtering_engine::{
+    error_probabilities_by_filter, EngineArguments, EngineError, Record,
+};
 use gatk_engine::filtering_stats::{write_summary, FilterStats};
 use gatk_engine::haplotype_filter::{
     FilterAnswer as HaplotypeAnswer, FilterIdentity, FilteredHaplotypeFilter,
@@ -39,6 +41,8 @@ use gatk_engine::mutect_filter_list::{
 use gatk_engine::somatic_clustering_model::{PriorArguments, SomaticClusteringModel};
 use gatk_engine::strand_artifact_filter::{self as strand, EStep, LearnedParameters};
 use gatk_engine::threshold_calculator::{Strategy, ThresholdCalculator};
+use gatk_engine::variant_getters::attribute_value_to_int_array;
+use htsjdk_vcf::variant::Value;
 
 /// `FilterMutectCalls.NUMBER_OF_LEARNING_PASSES`.
 pub const NUMBER_OF_LEARNING_PASSES: i32 = 2;
@@ -180,6 +184,18 @@ impl RunError {
     }
 }
 
+impl From<EngineError> for RunError {
+    fn from(EngineError::Filter { class, message }: EngineError) -> Self {
+        RunError { class, message }
+    }
+}
+
+impl From<RaggedLists> for RunError {
+    fn from(error: RaggedLists) -> Self {
+        RunError::new(error.class(), error.message())
+    }
+}
+
 /// `FilterMutectCalls` end to end: four passes over the records, then the two outputs.
 pub fn run(records: &[Record], arguments: &ToolArguments) -> Result<Output, RunError> {
     // `new SomaticClusteringModel(MTFAC, ...)`: the two priors as given, so the mitochondrial
@@ -226,12 +242,7 @@ pub fn run(records: &[Record], arguments: &ToolArguments) -> Result<Output, RunE
                     &strand_learned,
                     &arguments.engine,
                     record,
-                )
-                .map_err(|error| match error {
-                    gatk_engine::filtering_engine::EngineError::Filter { class, message } => {
-                        RunError::new(class, message)
-                    }
-                })?,
+                )?,
             };
             if pass <= NUMBER_OF_LEARNING_PASSES {
                 accumulate(
@@ -242,11 +253,11 @@ pub fn run(records: &[Record], arguments: &ToolArguments) -> Result<Output, RunE
                     &mut strand_steps,
                     &strand_learned,
                     &mut threshold,
-                );
+                )?;
             } else {
                 let result = apply(&answers, record, threshold.threshold())
                     .map_err(|error| RunError::new(error.class(), error.message()))?;
-                statistics.record(&answers, &result, threshold.threshold());
+                statistics.record(&answers, &result, threshold.threshold())?;
                 applied.push(result);
             }
         }
@@ -289,18 +300,16 @@ fn accumulate(
     strand_steps: &mut Vec<EStep>,
     strand_learned: &LearnedParameters,
     threshold: &mut ThresholdCalculator,
-) {
+) -> Result<(), RunError> {
     let all: Vec<_> = answers
         .engine
         .iter()
         .map(|answer| answer.as_error_probability())
         .collect();
     let applied_answers = kept(&all);
-    let artifact =
-        by_type(&applied_answers, ErrorType::Artifact).expect("the lists are rectangular");
-    let non_somatic =
-        by_type(&applied_answers, ErrorType::NonSomatic).expect("the lists are rectangular");
-    let combined_probabilities = combined(&all).expect("the lists are rectangular");
+    let artifact = by_type(&applied_answers, ErrorType::Artifact)?;
+    let non_somatic = by_type(&applied_answers, ErrorType::NonSomatic)?;
+    let combined_probabilities = combined(&all)?;
 
     // `filters.forEach(f -> f.accumulateDataForLearning(vc, errorProbabilities, this))`.
     haplotype.accumulate_data_for_learning(
@@ -308,32 +317,13 @@ fn accumulate(
         &record.phased_genotypes(),
         record.start,
     );
-    if let Some(table) = &record.strand_bias_table {
-        if let Ok(parsed) = strand::parse_strand_bias_table(table) {
-            let sizes: Vec<i32> = record
-                .alternates
-                .iter()
-                .map(|alternate| strand::indel_size(record.reference_length, alternate.allele))
-                .collect();
-            // The filter's current fields, as `calculateArtifactProbabilities` reads them: what the
-            // previous pass learned, not the initial values.
-            if let Ok(steps) = strand::calculate_artifact_probabilities(
-                &parsed,
-                &sizes,
-                strand_learned.strand_artifact_prior,
-                strand_learned.alpha_strand,
-                strand_learned.beta_strand,
-            ) {
-                strand_steps.extend(steps);
-            }
-        }
-    }
+    // The filter's current fields, as `calculateArtifactProbabilities` reads them: what the
+    // previous pass learned, not the initial values.
+    strand_steps.extend(record.strand_artifact_steps(strand_learned)?);
 
-    let mut depths = record
-        .tumour_allele_depths()
-        .expect("the golden's records carry tumour depths");
+    let mut depths = record.tumour_allele_depths().map_err(EngineError::from)?;
     let mut accumulated = Vec::new();
-    let _ = accumulate_data(
+    accumulate_data(
         model,
         &mut accumulated,
         &record.alternates,
@@ -343,8 +333,10 @@ fn accumulate(
         &non_somatic,
         &combined_probabilities,
         record.reference_length,
-    );
+    )
+    .map_err(|error| RunError::new(error.class(), error.message()))?;
     threshold.add(&accumulated);
+    Ok(())
 }
 
 /// `applyFiltersAndAccumulateOutputStats`, without the statistics.
@@ -410,13 +402,18 @@ struct Statistics {
 }
 
 impl Statistics {
-    fn record(&mut self, answers: &Answers, _applied: &AppliedRecord, threshold: f64) {
+    fn record(
+        &mut self,
+        answers: &Answers,
+        _applied: &AppliedRecord,
+        threshold: f64,
+    ) -> Result<(), RaggedLists> {
         let all: Vec<_> = answers
             .engine
             .iter()
             .map(|answer| answer.as_error_probability())
             .collect();
-        let per_allele = combined(&all).expect("the lists are rectangular");
+        let per_allele = combined(&all)?;
         let threshold = threshold - gatk_engine::apply_filters::EPSILON;
         let is_filtered: Vec<bool> = per_allele.iter().map(|p| *p > threshold).collect();
         for probability in &per_allele {
@@ -441,6 +438,7 @@ impl Statistics {
                 }
             }
         }
+        Ok(())
     }
 
     fn entry(&mut self, name: &str) -> &mut (String, f64, f64) {
@@ -499,39 +497,50 @@ pub struct ArtifactPriors {
 }
 
 /// `ArtifactPriorCollection.readArtifactPriors`: the canonical contexts' rows, each set with its
-/// reverse complement; a row for any other context is read and never used.
-pub fn read_artifact_priors(text: &str, source: &str) -> Result<ArtifactPriors, RunError> {
+/// reverse complement; a row for any other context is decoded like the others and never used.
+pub fn read_artifact_priors(
+    text: &str,
+    source: &str,
+) -> Result<ArtifactPriors, crate::main_entry::Thrown> {
     use crate::learn_read_orientation_model::{canonical_kmers, reverse_complement, State};
-    let table = gatk_engine::tsv_table::Table::parse(text, source)
-        .map_err(|error| RunError::new(error.java_class(), error.message()))?;
+    use crate::main_entry::{Failure, Thrown};
+    let table = gatk_engine::tsv_table::Table::parse(text, source)?;
+    // The reader calls `Double.valueOf` and `Integer.parseInt` itself, not the line's own getters.
+    let malformed = |value: &str| {
+        Thrown::non_user(
+            "java.lang.NumberFormatException",
+            format!("For input string: \"{value}\""),
+        )
+    };
+    let mut rows = Vec::with_capacity(table.rows.len());
+    for row in &table.rows {
+        let context = table.get(row, "context")?;
+        let mut pi = [0.0; crate::learn_read_orientation_model::NUM_STATES];
+        for state in State::all() {
+            let value = table.get(row, &state.name().to_lowercase())?;
+            pi[state.index()] = htsjdk_vcf::genotype_likelihoods::parse_java_double(value)
+                .ok_or_else(|| malformed(value))?;
+        }
+        for column in ["num_examples", "num_alt_examples"] {
+            let value = table.get(row, column)?;
+            value.parse::<i32>().map_err(|_| malformed(value))?;
+        }
+        rows.push((context, pi));
+    }
     let mut by_context = std::collections::HashMap::new();
     for context in canonical_kmers() {
         // `priors.stream().filter(...).findAny()`, which the sequential stream answers first.
-        let row = table
-            .rows
-            .iter()
-            .find(|row| table.get(row, "context").ok() == Some(context.as_str()))
-            .ok_or_else(|| {
-                RunError::new(
-                    "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-                    format!(
-                        "Bad input: ArtifactPrior object isn't present for reference context \
-                         {context}in file {source}"
-                    ),
-                )
+        let pi = (rows.iter())
+            .find(|(name, _)| *name == context)
+            .map(|(_, pi)| *pi)
+            .ok_or_else(|| Thrown {
+                failure: Failure::User,
+                exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                message: Some(format!(
+                    "Bad input: ArtifactPrior object isn't present for reference context \
+                     {context}in file {source}"
+                )),
             })?;
-        let mut pi = [0.0; crate::learn_read_orientation_model::NUM_STATES];
-        for state in State::all() {
-            let value = table
-                .get(row, &state.name().to_lowercase())
-                .map_err(|error| RunError::new(error.java_class(), error.message()))?;
-            pi[state.index()] = value.parse::<f64>().map_err(|_| {
-                RunError::new(
-                    "java.lang.NumberFormatException",
-                    format!("For input string: \"{value}\""),
-                )
-            })?;
-        }
         let mut reverse = [0.0; crate::learn_read_orientation_model::NUM_STATES];
         for state in State::all() {
             reverse[state.index()] = pi[state.reverse_complement().index()];
@@ -548,8 +557,8 @@ pub fn read_artifact_priors(text: &str, source: &str) -> Result<ArtifactPriors, 
 /// One tumour genotype as `ReadOrientationFilter.artifactProbability` reads it.
 pub struct OrientationGenotype<'a> {
     pub hom_ref: bool,
-    pub f1r2: Option<&'a [i32]>,
-    pub f2r1: Option<&'a [i32]>,
+    pub f1r2: Option<&'a Value>,
+    pub f2r1: Option<&'a Value>,
 }
 
 /// `ReadOrientationFilter.artifactProbability(referenceContext, vc, g)` for a SNP or an MNP whose
@@ -570,11 +579,20 @@ pub fn orientation_artifact_probability(
     if genotype.hom_ref {
         return Ok(0.0);
     }
-    let odds =
-        tumor_log_10_odds.ok_or_else(|| RunError::new("java.lang.NullPointerException", ""))?;
+    let illegal = |message| RunError::new("java.lang.IllegalArgumentException", message);
+    let odds = tumor_log_10_odds.ok_or_else(|| illegal("Null object is not allowed here."))?;
+    if odds.is_empty() {
+        return Err(illegal("array may not be empty"));
+    }
     let best = gatk_engine::math_utils::max_element_index(odds, 0, odds.len());
+    // `getAlternateAllele(best)`, the element after it in the list that starts with the reference.
+    let alternate = alternate_bases.get(best).ok_or_else(|| {
+        let (index, length) = (best + 1, alternate_bases.len() + 1);
+        let message = format!("Index {index} out of bounds for length {length}");
+        RunError::new("java.lang.IndexOutOfBoundsException", message)
+    })?;
     let mut answer: Option<f64> = None;
-    for (n, byte) in alternate_bases[best].iter().enumerate() {
+    for (n, byte) in alternate.iter().enumerate() {
         let alt = Base::from_byte(*byte).ok_or_else(|| {
             RunError::new(
                 "org.broadinstitute.hellbender.exceptions.UserException",
@@ -592,9 +610,18 @@ pub fn orientation_artifact_probability(
                 break 'base 0.0;
             }
             let reference = Base::from_byte(context.as_bytes()[1]).expect("an ACGT context");
-            let (Some(f1r2), Some(f2r1)) = (genotype.f1r2, genotype.f2r1) else {
+            if genotype.f1r2.is_none() || genotype.f2r1.is_none() {
                 break 'base 0.0;
+            }
+            let counts = |value, key| {
+                attribute_value_to_int_array(value, key, 0)
+                    .map(Option::unwrap_or_default)
+                    .map_err(|error| RunError::new(error.class(), error.message()))
             };
+            let (f1r2, f2r1) = (
+                counts(genotype.f1r2, "F1R2")?,
+                counts(genotype.f2r1, "F2R1")?,
+            );
             let index = |values: &[i32], at: usize| {
                 values.get(at).copied().ok_or_else(|| {
                     RunError::new(
@@ -603,9 +630,9 @@ pub fn orientation_artifact_probability(
                     )
                 })
             };
-            let ref_count = index(f1r2, 0)? + index(f2r1, 0)?;
-            let alt_f1r2 = index(f1r2, best + 1)?;
-            let alt_count = alt_f1r2 + index(f2r1, best + 1)?;
+            let ref_count = index(&f1r2, 0)? + index(&f2r1, 0)?;
+            let alt_f1r2 = index(&f1r2, best + 1)?;
+            let alt_count = alt_f1r2 + index(&f2r1, best + 1)?;
             let Some(pi) = priors.by_context.get(&context) else {
                 break 'base 0.0;
             };

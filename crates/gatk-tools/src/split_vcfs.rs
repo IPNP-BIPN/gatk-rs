@@ -29,9 +29,9 @@
 //! Samples and all, however few records they end up holding. `CREATE_INDEX` is on by default, so an
 //! input whose header declares no contigs is a refusal before either file is opened.
 
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::header::HeaderLine;
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
 
@@ -188,10 +188,8 @@ pub fn split_stream(input: &str, strict: bool, create_index: bool) -> Result<Spl
 
     let encode = |records: &[VariantContext]| {
         write_vcf(&file.header, records).map_err(|error| {
-            SplitError::Vcf(
-                "java.lang.IllegalStateException".to_string(),
-                format!("{error:?}"),
-            )
+            let (class, message) = crate::main_entry::encode_refusal(error);
+            SplitError::Vcf(class.to_string(), message)
         })
     };
     Ok(Split {

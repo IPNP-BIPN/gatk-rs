@@ -99,6 +99,8 @@ pub enum BaqError {
     TagBelowZero { read: String },
     /// `UserException.MisencodedQualityScoresRead`: a quality too far above its BAQ.
     MisencodedQuality { read: String, quality: i8, baq: i8 },
+    /// `calcEpsilon`: a quality its table has no cell for, 128 and more being negative to Java.
+    NoSuchQuality(i8),
 }
 
 impl BaqError {
@@ -106,6 +108,7 @@ impl BaqError {
     pub fn java_class(&self) -> &'static str {
         match self {
             BaqError::MissingTag(_) => "java.lang.IllegalStateException",
+            BaqError::NoSuchQuality(_) => "java.lang.ArrayIndexOutOfBoundsException",
             BaqError::BaqLargerThanQuality { .. } => {
                 "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead"
             }
@@ -142,6 +145,10 @@ impl BaqError {
                 "Read {read} is malformed: Read is using the wrong encoding for quality scores: we \
                  encountered an extremely high quality score ({quality}) with BAQ correction factor \
                  of {baq}"
+            ),
+            BaqError::NoSuchQuality(quality) => format!(
+                "Index {quality} out of bounds for length {}",
+                MAX_PHRED_SCORE + 1
             ),
         }
     }
@@ -272,6 +279,10 @@ impl Baq {
         }
         if qstart < 0 {
             return Err(BaqError::NegativeQueryStart(qstart));
+        }
+        let mut asked = iqual.iter().skip(qstart as usize).take(l_query as usize);
+        if let Some(&quality) = asked.find(|&&quality| usize::from(quality) > MAX_PHRED_SCORE) {
+            return Err(BaqError::NoSuchQuality(quality as i8));
         }
 
         let l_ref = reference.len() as i32;
@@ -702,6 +713,18 @@ mod tests {
                 .expect("a BAQ");
             assert_eq!((&state[..], &q[..]), (states, expected), "{query}");
         }
+    }
+
+    /// `new BAQ(0.2, 0.4, 3, 4)`'s answer, with gaps so likely that the band's edges weigh.
+    #[test]
+    fn nothing_lies_beyond_the_band() {
+        let (mut state, mut q) = ([0; 13], [0; 13]);
+        let (reference, query) = (b"TGGTGACC", b"GACCTACGTTAGA");
+        Baq::with_parameters(0.2, 0.4, 3, 4)
+            .hmm_glocal(reference, query, 0, 13, &[30; 13], &mut state, &mut q)
+            .expect("a BAQ");
+        assert_eq!(state, [16, 20, 24, 28, 29, 29, 29, 29, 29, 29, 29, 29, 29]);
+        assert_eq!(q, [11, 15, 7, 4, 4, 4, 4, 27, 28, 28, 29, 30, 32]);
     }
 
     #[test]

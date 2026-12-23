@@ -922,43 +922,39 @@ pub const MAX_NUMBER_OF_VALUES_PER_HDF5_MATRIX: i64 = i32::MAX as i64 / 8;
 pub const DEFAULT_MAXIMUM_CHUNK_SIZE: i64 = MAX_NUMBER_OF_VALUES_PER_HDF5_MATRIX / 16;
 
 /// One genomic interval, one-based and closed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Interval {
-    pub contig: String,
-    pub start: i32,
-    pub end: i32,
-}
+pub type Interval = crate::model_segments_models::Span;
+
+/// `HDF5Utils.MAX_NUMBER_OF_VALUES_PER_HDF5_MATRIX`, divided by the 16 of every tool that writes a
+/// chunked matrix.
+pub const MAXIMUM_CHUNK_SIZE: i64 = i32::MAX as i64 / 8 / 16;
 
 /// `HDF5Utils.writeChunkedDoubleMatrix`: the row and column counts, the number of chunks, and the
 /// rows in chunks of as many whole rows as `maximum_chunk_size` values hold, the last one partial.
-/// A matrix of fewer rows than one chunk holds is a single partial chunk.
+/// `values` holds the rows one after another.
 pub fn write_chunked_matrix(
     file: &mut crate::hdf5_writer::Hdf5File,
     path: &str,
-    rows: &[Vec<f64>],
+    columns: usize,
+    mut values: Vec<f64>,
     maximum_chunk_size: i64,
 ) {
-    let row_count = rows.len();
-    let columns = rows.first().map_or(0, Vec::len);
-    let per_chunk = (maximum_chunk_size / columns as i64) as usize;
-    let filled = row_count.checked_div(per_chunk).unwrap_or(0);
-    let partial = filled == 0 || !row_count.is_multiple_of(per_chunk);
-    file.double_array(&format!("{path}/num_rows"), &[row_count as f64]);
-    file.double_array(&format!("{path}/num_columns"), &[columns as f64]);
+    let per_chunk = maximum_chunk_size as usize / columns * columns;
+    let chunks = values.len().div_ceil(per_chunk);
     file.double_array(
-        &format!("{path}/num_chunks"),
-        &[(if partial { filled + 1 } else { filled }) as f64],
+        &format!("{path}/num_rows"),
+        &[(values.len() / columns) as f64],
     );
-    for chunk in 0..filled {
-        file.double_matrix(
+    file.double_array(&format!("{path}/num_columns"), &[columns as f64]);
+    file.double_array(&format!("{path}/num_chunks"), &[chunks as f64]);
+    for chunk in (0..chunks).rev() {
+        let values = match chunk {
+            0 => std::mem::take(&mut values),
+            _ => values.split_off(chunk * per_chunk),
+        };
+        let shape = vec![(values.len() / columns) as u64, columns as u64];
+        file.dataset(
             &format!("{path}/chunk_{chunk}"),
-            &rows[chunk * per_chunk..(chunk + 1) * per_chunk],
-        );
-    }
-    if partial {
-        file.double_matrix(
-            &format!("{path}/chunk_{filled}"),
-            &rows[filled * per_chunk..],
+            crate::hdf5_writer::Data::Doubles { shape, values },
         );
     }
 }
@@ -1058,13 +1054,11 @@ pub fn write_panel(panel: &Panel) -> crate::hdf5_writer::Hdf5File {
         "/sequence_dictionary/value",
         &[panel.sequence_dictionary.to_string()],
     );
-    let original: Vec<Vec<f64>> = (0..panel.original_counts.samples)
-        .map(|sample| panel.original_counts.row(sample).to_vec())
-        .collect();
     write_chunked_matrix(
         &mut file,
         "/original_data/read_counts_samples_by_intervals",
-        &original,
+        panel.original_counts.intervals,
+        panel.original_counts.values.clone(),
         panel.maximum_chunk_size,
     );
     file.string_array("/original_data/sample_filenames", panel.sample_filenames);
@@ -1092,19 +1086,14 @@ pub fn write_panel(panel: &Panel) -> crate::hdf5_writer::Hdf5File {
     );
     if let Some(decomposition) = panel.decomposition {
         file.double_array("/panel/singular_values", &decomposition.singular_values);
-        let transposed: Vec<Vec<f64>> = (0..decomposition.singular_values.len())
-            .map(|column| {
-                decomposition
-                    .eigensample_vectors
-                    .iter()
-                    .map(|row| row[column])
-                    .collect()
-            })
-            .collect();
+        let vectors = &decomposition.eigensample_vectors;
         write_chunked_matrix(
             &mut file,
             "/panel/transposed_eigensamples_samples_by_intervals",
-            &transposed,
+            vectors.len(),
+            (0..decomposition.singular_values.len())
+                .flat_map(|column| vectors.iter().map(move |row| row[column]))
+                .collect(),
             panel.maximum_chunk_size,
         );
     }

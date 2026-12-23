@@ -76,7 +76,8 @@ pub struct Site {
 impl Site {
     /// `BAFSiteIterator.advance`: a SNP, biallelic, and at a locus after the last one taken.
     fn usable(&self, last: Option<&Site>) -> bool {
-        let snp = self.reference.len() == 1 && self.alternate.len() == 1;
+        // A record with no ALT is no variation, not a SNP.
+        let snp = self.reference.len() == 1 && self.alternate.len() == 1 && self.alternate != b".";
         match last {
             _ if !snp => false,
             None => true,
@@ -288,38 +289,66 @@ pub fn process_locus(
         .collect())
 }
 
-/// The whole traversal: depth records grouped by locus, each group against the next usable site.
+/// The tool's walk: the depths of one locus buffered until the next locus, then answered against
+/// the next usable site.
+pub struct BafWalk<S> {
+    sites: S,
+    last: Option<Site>,
+    buffer: Vec<SiteDepth>,
+    arguments: Arguments,
+}
+
+impl<S: Iterator<Item = Site>> BafWalk<S> {
+    pub fn new(sites: S, arguments: Arguments) -> Self {
+        BafWalk {
+            sites,
+            last: None,
+            buffer: Vec::new(),
+            arguments,
+        }
+    }
+
+    /// `apply`: what the locus this depth ends sends to the sink.
+    pub fn apply(&mut self, depth: SiteDepth) -> Result<Vec<BafEvidence>, BafError> {
+        let same = self
+            .buffer
+            .first()
+            .is_none_or(|held| held.position == depth.position && held.contig == depth.contig);
+        let written = if same { Vec::new() } else { self.finish()? };
+        self.buffer.push(depth);
+        Ok(written)
+    }
+
+    /// `onTraversalSuccess`: the last locus, and nothing after a walk that handed none over.
+    pub fn finish(&mut self) -> Result<Vec<BafEvidence>, BafError> {
+        if self.buffer.is_empty() {
+            return Ok(Vec::new());
+        }
+        // `BAFSiteIterator`: the next SNP past the last one handed out.
+        let last = self.last.take();
+        let site = self
+            .sites
+            .find(|site| site.usable(last.as_ref()))
+            .ok_or(BafError::SitesExhausted)?;
+        let written = process_locus(&self.buffer, &site, &self.arguments)?;
+        self.last = Some(site);
+        self.buffer.clear();
+        Ok(written)
+    }
+}
+
+/// [`BafWalk`] over every depth.
 pub fn run(
     depths: &[SiteDepth],
     sites: &[Site],
     arguments: &Arguments,
 ) -> Result<Vec<BafEvidence>, BafError> {
+    let mut walk = BafWalk::new(sites.iter().cloned(), *arguments);
     let mut written = Vec::new();
-    let mut buffer: Vec<SiteDepth> = Vec::new();
-    let mut remaining = sites.iter();
-    let mut last: Option<Site> = None;
-    let mut next_site = |last: &mut Option<Site>| -> Result<Site, BafError> {
-        for site in remaining.by_ref() {
-            if site.usable(last.as_ref()) {
-                *last = Some(site.clone());
-                return Ok(site.clone());
-            }
-        }
-        Err(BafError::SitesExhausted)
-    };
     for depth in depths {
-        let same = buffer
-            .first()
-            .is_none_or(|held| held.position == depth.position && held.contig == depth.contig);
-        if !same {
-            written.extend(process_locus(&buffer, &next_site(&mut last)?, arguments)?);
-            buffer.clear();
-        }
-        buffer.push(depth.clone());
+        written.extend(walk.apply(depth.clone())?);
     }
-    if !buffer.is_empty() {
-        written.extend(process_locus(&buffer, &next_site(&mut last)?, arguments)?);
-    }
+    written.extend(walk.finish()?);
     Ok(written)
 }
 
@@ -327,17 +356,16 @@ pub fn run(
 ///
 /// Two decimals always, and no integer digit when the integer part is zero, so a half comes out
 /// `.50` rather than `0.50`. Ties go to even, which is `DecimalFormat`'s default and not
-/// `String.format`'s.
+/// `String.format`'s, and it is the exact value that is rounded: 2.675 is a little less than that
+/// and gives `2.67`, where `String.format` gives `2.68`.
 pub fn format_baf(value: f64) -> String {
-    let scaled = value * 100.0;
-    let floor = scaled.floor();
-    let rounded = match (scaled - floor).partial_cmp(&0.5) {
-        Some(std::cmp::Ordering::Greater) => floor + 1.0,
-        Some(std::cmp::Ordering::Less) => floor,
-        _ if (floor as i64) % 2 == 0 => floor,
-        _ => floor + 1.0,
-    } / 100.0;
-    let text = format!("{rounded:.2}");
+    let text = if value.abs() < 9e15 {
+        // Rust rounds the exact value, a tie to even, as well.
+        format!("{value:.2}")
+    } else {
+        // Past 2^53 Java prints the digits that tell the value from others, and then zeros.
+        crate::analyze_saturation_mutagenesis_engine::decimal_format(value, 2)
+    };
     // `#` before the point means the zero is not printed at all.
     if let Some(stripped) = text.strip_prefix("0.") {
         return format!(".{stripped}");
@@ -385,18 +413,21 @@ pub fn read_depths(text: &str) -> Vec<SiteDepth> {
         .collect()
 }
 
-/// The sites VCF, reduced to the four fields the tool reads.
+/// One line of the sites VCF; `None` for a header line.
+pub fn site(line: &str) -> Option<Site> {
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let columns: Vec<&str> = line.split('\t').collect();
+    Some(Site {
+        contig: columns[0].to_string(),
+        position: columns[1].parse().expect("a position"),
+        reference: columns[3].as_bytes().to_vec(),
+        alternate: columns[4].as_bytes().to_vec(),
+    })
+}
+
+/// The sites VCF, read as the walk needs it: contig, position and the two alleles.
 pub fn read_sites(text: &str) -> Vec<Site> {
-    text.lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| {
-            let columns: Vec<&str> = line.split('\t').collect();
-            Site {
-                contig: columns[0].to_string(),
-                position: columns[1].parse().expect("a position"),
-                reference: columns[3].as_bytes().to_vec(),
-                alternate: columns[4].as_bytes().to_vec(),
-            }
-        })
-        .collect()
+    text.lines().filter_map(site).collect()
 }

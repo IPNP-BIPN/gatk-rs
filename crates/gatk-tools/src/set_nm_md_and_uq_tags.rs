@@ -29,6 +29,7 @@
 //! `fixRecord` checks `getReadUnmappedFlag()` first, so a wrong NM, MD or UQ on an unmapped read
 //! survives the run.
 
+use gatk_engine::java_exception::{at, throw};
 use htsjdk_bam::alignment_block::alignment_blocks;
 use htsjdk_bam::md_nm::calculate_md_and_nm;
 use htsjdk_bam::record::BamRecord;
@@ -83,8 +84,29 @@ pub fn fix_record(record: &mut BamRecord, reference_bases: &[u8], arguments: &Ar
     fix_uq(record, reference_bases, arguments.is_bisulfite_sequence);
 }
 
+/// What Java's arrays refuse as a read is compared with its contig: a base the read does not have,
+/// or, unless the comparison `stops` there, one past the contig's end.
+fn ask_for_bases(record: &BamRecord, reference_bases: &[u8], stops: bool) {
+    let contig = reference_bases.len() as i32;
+    let covered = record.cigar.read_length() as usize <= record.read_bases.len();
+    if covered && record.alignment_start > 0 && record.alignment_end() <= contig {
+        return;
+    }
+    for block in alignment_blocks(&record.cigar, record.alignment_start) {
+        for offset in 0..block.length {
+            let position = block.reference_start - 1 + offset;
+            if stops && position >= contig {
+                return;
+            }
+            at(&record.read_bases, block.read_start - 1 + offset);
+            at(reference_bases, position);
+        }
+    }
+}
+
 /// `AbstractAlignmentMerger.fixNmMdAndUq`, minus the `fixUq` it ends with.
 fn fix_nm_md(record: &mut BamRecord, reference_bases: &[u8], is_bisulfite_sequence: bool) {
+    ask_for_bases(record, reference_bases, true);
     // `calculateMdAndNmTags(record, ref, true, !isBisulfiteSequence)`: the NM this walk produces
     // is only kept when the read is not bisulfite treated.
     let (md, nm) = calculate_md_and_nm(
@@ -96,6 +118,9 @@ fn fix_nm_md(record: &mut BamRecord, reference_bases: &[u8], is_bisulfite_sequen
     record.tags.insert(Tag::new(b"MD"), TagValue::Str(md));
     if is_bisulfite_sequence {
         // The second function, which forgives the conversion and disagrees with the MD above.
+        // shortcut: what it refuses comes out as the array's exception, where htsjdk wraps it in one
+        // that describes the read. To do if a bisulfite run ever ends there.
+        ask_for_bases(record, reference_bases, false);
         let blocks = alignment_blocks(&record.cigar, record.alignment_start);
         let nm = calculate_sam_nm_tag(
             &record.read_bases,
@@ -122,6 +147,9 @@ fn fix_uq(record: &mut BamRecord, reference_bases: &[u8], is_bisulfite_sequence:
     if record.base_qualities.is_empty() {
         return;
     }
+    if record.alignment_start > 0 {
+        ask_for_bases(record, reference_bases, false);
+    }
     let blocks = alignment_blocks(&record.cigar, record.alignment_start);
     let qualities = sum_qualities_of_mismatches(
         &record.read_bases,
@@ -133,7 +161,7 @@ fn fix_uq(record: &mut BamRecord, reference_bases: &[u8], is_bisulfite_sequence:
         record.flags & READ_REVERSE_STRAND != 0,
         is_bisulfite_sequence,
     )
-    .expect("the offset is zero and an alignment start is at least one");
+    .unwrap_or_else(|error| throw(error.class(), error.message()));
     record
         .tags
         .insert(Tag::new(b"UQ"), TagValue::Int(i64::from(qualities)));

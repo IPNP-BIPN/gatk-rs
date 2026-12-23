@@ -31,17 +31,12 @@
 
 use std::collections::BTreeSet;
 
+use crate::sv_evidence_text::{Kind, MergeError, Record, SortMerger};
+
 /// `DepthEvidence.MISSING_DATA`.
 pub const MISSING_DATA: i32 = -1;
 
-/// One depth-evidence record, one-based and closed as the codec holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DepthEvidence {
-    pub contig: String,
-    pub start: i32,
-    pub end: i32,
-    pub counts: Vec<i32>,
-}
+pub use crate::condense_depth_evidence::DepthEvidence;
 
 /// One input file: its header's sample names, and its records.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,55 +131,46 @@ pub fn check_types(output_path: &str, inputs: &[String]) -> Result<(), PrintErro
 ///
 /// The union is a `TreeSet`, so it is alphabetical whatever order the files were given in. An
 /// empty result turns sample filtering off entirely rather than dropping every record.
-pub fn sample_names(requested: &[String], files: &[EvidenceFile]) -> Vec<String> {
+pub fn sample_names(requested: &[String], headers: &[Vec<String>]) -> Vec<String> {
     if !requested.is_empty() {
         return requested.to_vec();
     }
-    let union: BTreeSet<&String> = files.iter().flat_map(|file| &file.samples).collect();
+    let union: BTreeSet<&String> = headers.iter().flatten().collect();
     union.into_iter().cloned().collect()
 }
 
-/// `DepthEvidence.extractSamples`: one column per requested name, `-1` where the file has none.
-///
-/// `SVFeaturesHeader.getSampleIndex` is a `HashMap` filled in header order, so a name the header
-/// repeats answers with its LAST column.
-pub fn extract_samples(
-    record: &DepthEvidence,
-    file_samples: &[String],
-    wanted: &[String],
-) -> DepthEvidence {
-    DepthEvidence {
-        contig: record.contig.clone(),
-        start: record.start,
-        end: record.end,
-        counts: wanted
-            .iter()
-            .map(
-                |name| match file_samples.iter().rposition(|own| own == name) {
-                    Some(index) => record.counts[index],
-                    None => MISSING_DATA,
-                },
-            )
-            .collect(),
-    }
+/// Where a file of `file_samples` holds each wanted sample's counts. A header that repeats a name
+/// answers with its LAST column.
+pub fn sample_columns(file_samples: &[String], wanted: &[String]) -> Vec<Option<usize>> {
+    wanted
+        .iter()
+        .map(|name| file_samples.iter().rposition(|own| own == name))
+        .collect()
+}
+
+/// `DepthEvidence.extractSamples`: the counts of those columns, a sample the file lacks missing.
+pub fn extract_samples(counts: &[i32], columns: &[Option<usize>]) -> Vec<i32> {
+    columns
+        .iter()
+        .map(|column| column.map_or(MISSING_DATA, |index| counts[index]))
+        .collect()
 }
 
 /// `DepthEvidenceSortMerger.merge`: only a missing column is filled.
-fn merge(held: &mut DepthEvidence, incoming: &DepthEvidence) -> Result<(), PrintError> {
-    for (index, count) in incoming.counts.iter().enumerate() {
+pub fn merge_counts(held: &mut [i32], counts: &[i32], at: &Record) -> Result<(), PrintError> {
+    for (index, (held, count)) in held.iter_mut().zip(counts).enumerate() {
         if *count == MISSING_DATA {
             continue;
         }
-        if held.counts[index] != MISSING_DATA {
+        if *held != MISSING_DATA {
             return Err(PrintError::MultipleSources {
-                // One-based, as the message writes it.
                 sample: index + 1,
-                contig: incoming.contig.clone(),
-                start: incoming.start,
-                end: incoming.end,
+                contig: at.contig.clone(),
+                start: at.start,
+                end: at.end,
             });
         }
-        held.counts[index] = *count;
+        *held = *count;
     }
     Ok(())
 }
@@ -197,36 +183,35 @@ pub fn run(
     files: &[EvidenceFile],
     merged: &[(usize, DepthEvidence)],
     requested: &[String],
-) -> Result<(Vec<String>, Vec<DepthEvidence>), PrintError> {
-    let samples = sample_names(requested, files);
+) -> Result<(Vec<String>, Vec<DepthEvidence>), MergeError> {
+    let headers: Vec<_> = files.iter().map(|file| file.samples.clone()).collect();
+    let samples = sample_names(requested, &headers);
     let no_sample_filtering = samples.is_empty();
 
+    let columns: Vec<_> = headers
+        .iter()
+        .map(|own| sample_columns(own, &samples))
+        .collect();
+    let contigs = merged.iter().map(|(_, record)| record.contig.as_str());
+    let mut merger = SortMerger::new(Kind::Depth, contigs);
     let mut written = Vec::new();
-    let mut held: Option<DepthEvidence> = None;
+    let mut write = |record: Record| {
+        written.extend(record.into_depth());
+        Ok(())
+    };
     for (file, record) in merged {
-        let rewritten = if no_sample_filtering {
-            record.clone()
+        let counts = if no_sample_filtering {
+            record.counts.clone()
         } else {
-            extract_samples(record, &files[*file].samples, &samples)
+            extract_samples(&record.counts, &columns[*file])
         };
-        match held.as_mut() {
-            None => held = Some(rewritten),
-            Some(current) => {
-                if current.contig == rewritten.contig
-                    && current.start == rewritten.start
-                    && current.end == rewritten.end
-                {
-                    merge(current, &rewritten)?;
-                } else {
-                    written.push(current.clone());
-                    held = Some(rewritten);
-                }
-            }
-        }
+        let record = DepthEvidence {
+            counts,
+            ..record.clone()
+        };
+        merger.write(record.into(), &mut write)?;
     }
-    if let Some(current) = held {
-        written.push(current);
-    }
+    merger.resolve(&mut write)?;
     Ok((samples, written))
 }
 
