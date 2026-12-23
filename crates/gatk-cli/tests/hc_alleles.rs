@@ -94,7 +94,11 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     let given = |name: &str| {
         let path = dir.join(name).join("given.vcf");
         std::fs::write(&path, section(&text, "vcf", name)).expect("the given alleles");
-        path.to_string_lossy().to_string()
+        let path = path.to_string_lossy().to_string();
+        // The dump writes the index the queries need too.
+        let indexed = gatk_cli::run(&["IndexFeatureFile".into(), "-I".into(), path.clone()]);
+        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+        path
     };
     let e2e_given = given("e2e");
     let paired_given = given("paired");
