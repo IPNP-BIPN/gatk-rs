@@ -278,7 +278,7 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
         exception: "org.broadinstitute.hellbender.exceptions.UserException",
         message: Some(format!("{error:?}")),
     })?;
-    write_variant_output(parser, &output, &rendered)?;
+    write_variant_output_indexed_by(parser, &output, &rendered, driving.index_contigs())?;
     traversal?;
     // `onTraversalSuccess` returns "SUCCESS", which `Main` prints.
     Ok(Some("SUCCESS".to_string()))

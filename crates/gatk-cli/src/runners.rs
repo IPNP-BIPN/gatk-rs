@@ -20085,7 +20085,7 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
-    write_variant_output(parser, &output, &text)?;
+    write_variant_output_indexed_by(parser, &output, &text, driving.index_contigs())?;
     Ok(None)
 }
 
@@ -20140,6 +20140,9 @@ fn walk_streamed<R: gatk_tools::multi_variant::Located + Send, S: Send, M: Send>
     let most = 2 * threads;
     let ahead = most.div_ceil(inputs.len().max(1));
     let out = sink.out.as_mut().expect("an unfinished file");
+    if let Some(contigs) = driving.index_contigs() {
+        out.index_by(contigs);
+    }
     let write_lines = |lines: String| {
         for line in lines.split_inclusive('\n') {
             out.write_line(line);
@@ -20690,7 +20693,7 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
-    write_variant_output(parser, &output, &text)?;
+    write_variant_output_indexed_by(parser, &output, &text, driving.index_contigs())?;
     match failure {
         Some(thrown) => Err(thrown),
         None => Ok(None),
@@ -29329,7 +29332,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
         apply_sites_only(parser, &mut header, &mut written);
         let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        write_variant_output(parser, &output, &out)
+        write_variant_output_indexed_by(parser, &output, &out, driving.index_contigs())
     };
     // One record's `apply`: what it writes, if anything, or what it throws.
     let streamed = readers.is_some();
@@ -29526,6 +29529,9 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
             )
         }
     };
+    if let (Some(sink), Some(contigs)) = (&mut sink, driving.index_contigs()) {
+        sink.index_by(contigs);
+    }
     let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
     let mut line = String::new();
     for item in records {
@@ -29731,7 +29737,7 @@ fn sv_stratify_run(parser: &Parser, stream: bool) -> Outcome {
             apply_sites_only(parser, &mut header, &mut records);
             let out = htsjdk_vcf::vcf_file::write_vcf(&header, &records)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            write_variant_output(parser, path, &out)?;
+            write_variant_output_indexed_by(parser, path, &out, driving.index_contigs())?;
         }
         Ok::<(), Thrown>(())
     };
@@ -29782,7 +29788,14 @@ fn sv_stratify_run(parser: &Parser, stream: bool) -> Outcome {
         }
         let mut sinks: Vec<(&String, RecordSink)> = writers
             .iter()
-            .map(|(stratum, path, _)| (stratum, RecordSink::open(parser, path, &header)))
+            .map(|(stratum, path, _)| {
+                let mut sink = RecordSink::open(parser, path, &header);
+                let out = sink.out.as_mut().expect("an unfinished file");
+                if let Some(contigs) = driving.index_contigs() {
+                    out.index_by(contigs);
+                }
+                (stratum, sink)
+            })
             .collect();
         let records = driving.stream(readers, intervals.as_deref());
         for item in records.ok_or_else(streamed_run_restart)? {

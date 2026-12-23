@@ -298,6 +298,19 @@ impl DrivingVariants {
         header
     }
 
+    /// The dictionary an output's `.idx` lists, unless it was made from an index and has no length:
+    /// the merged one whole, where the written header lacks a contig at the index of an earlier one.
+    pub(super) fn index_contigs(&self) -> Option<Vec<(String, i32)>> {
+        let contigs = self.merged.dictionary.iter().flatten();
+        let contigs: Vec<(String, i32)> = contigs
+            .map(|contig| (contig.name.clone(), contig.length as i32))
+            .collect();
+        contigs
+            .iter()
+            .any(|(_, length)| *length != 0)
+            .then_some(contigs)
+    }
+
     /// A variant walker's startup validation over the merged inputs: the first input stands for
     /// the driving file and the merged dictionary for its dictionary.
     pub(super) fn startup(&self, parser: &Parser) -> Result<super::VariantWalkerStart, Thrown> {

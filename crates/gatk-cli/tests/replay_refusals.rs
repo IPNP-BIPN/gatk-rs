@@ -619,3 +619,47 @@ fn an_inputs_command_line_is_kept_where_htsjdk_keeps_it() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Two inputs whose dictionaries share an index: htsjdk writes one contig line of the two and the
+/// `.idx` lists both, as in `CombineGVCFsIntegrationTest.compareToExpectedResults[14]`.
+#[test]
+fn an_index_lists_the_contigs_the_merged_header_drops() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/calibrate_dragstr_parallel");
+    let fasta = data.join("reference.fasta").display().to_string();
+    let dir = std::env::temp_dir().join(format!("replay-merged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.g.vcf").display().to_string();
+    let mut args = vec![
+        "CombineGVCFs".to_string(),
+        "-R".into(),
+        fasta,
+        "-O".into(),
+        out.clone(),
+    ];
+    for (sample, contigs) in [("a", ["chr1"].as_slice()), ("b", &["other", "chr1"])] {
+        let lines: String = (contigs.iter())
+            .map(|contig| format!("##contig=<ID={contig},length=18000>\n"))
+            .collect();
+        let text = format!(
+            "##fileformat=VCFv4.2\n##ALT=<ID=NON_REF,Description=\"d\">\n{lines}\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\n\
+             chr1\t10\t.\tN\t<NON_REF>\t.\t.\tEND=20\tGT\t0/0\n"
+        );
+        let path = dir.join(format!("{sample}.g.vcf")).display().to_string();
+        std::fs::write(&path, text).unwrap();
+        args.extend(["-V".to_string(), path]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(refusal(&args), (0, String::new()));
+    let written = std::fs::read_to_string(&out).unwrap();
+    let index = std::fs::read(format!("{out}.idx")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(written.matches("##contig=").count(), 1, "{written}");
+    let index = String::from_utf8_lossy(&index).replace('\0', " ");
+    assert!(
+        index.contains("DICT:chr1 18000 DICT:other 18000 "),
+        "{index}"
+    );
+}
