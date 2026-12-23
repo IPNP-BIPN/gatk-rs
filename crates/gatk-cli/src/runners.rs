@@ -22247,13 +22247,26 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             },
         )?;
     let dictionary = vcf_dictionary(&text);
-    let mut force_output: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
-    for query in &force_output_strings {
-        force_output.push(
-            gatk_engine::interval::parse_interval(query, &dictionary)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        );
-    }
+    // `IntervalUtils.loadIntervals`, so a file of intervals is read as one.
+    let force_output = if force_output_strings.is_empty() {
+        Vec::new()
+    } else {
+        gatk_engine::interval_arguments::traversal_parameters(
+            &force_output_strings,
+            &[],
+            &dictionary,
+            SetRule::Union,
+            MergingRule::All,
+            0,
+            0,
+        )
+        .map_err(|error| Thrown {
+            failure: Failure::User,
+            exception: error.java_class(),
+            message: Some(error.message()),
+        })?
+        .intervals
+    };
     let keep_specified = arguments(parser, "keep-specific-combined-raw-annotation");
     let mut raw_keys_to_keep: Vec<&'static str> = Vec::new();
     for name in &keep_specified {

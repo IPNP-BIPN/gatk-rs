@@ -139,6 +139,29 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
         annotated += 1;
     }
     assert_eq!(annotated, 9);
+
+    // After the golden's runs, so that the generator's stream has moved for none of them: the
+    // positions alone are compared, since `QD` is drawn again by each run.
+    let bed = dir.join("forced.bed").to_string_lossy().to_string();
+    std::fs::write(&bed, "chr1\t999\t1003\nchr1\t1299\t1301\n").expect("the intervals");
+    let positions = |forced: &[&str]| -> Vec<String> {
+        let forced = forced.iter().flat_map(|i| ["--force-output-intervals", i]);
+        genotype(
+            &dir,
+            &input,
+            &reference,
+            "forced",
+            &forced.collect::<Vec<_>>(),
+        )
+        .expect("the calls")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').take(5).collect::<Vec<_>>().join(" "))
+        .collect()
+    };
+    let from_file = positions(&[&bed]);
+    assert_eq!(from_file, positions(&["chr1:1000-1003", "chr1:1300-1301"]));
+    assert!(from_file.len() > positions(&[]).len(), "{from_file:?}");
 }
 
 /// One run's records and column line, or what it said when it failed.
