@@ -53,6 +53,96 @@ pub fn decode_line_with(
     Ok(decoded)
 }
 
+/// `AbstractVCFCodec.decodeLoc` over the lines after a header: where each record is, refused where
+/// the codec refuses it. Its genotypes are never parsed.
+pub struct Sites {
+    file: VcfFile,
+    info_types: InfoTypes,
+    line_number: usize,
+}
+
+impl Sites {
+    pub fn after(header: &str) -> Result<Sites, ReadError> {
+        let file = read_vcf(header).map_err(|failure| failure.error)?;
+        Ok(Sites {
+            info_types: InfoTypes::new(&file.header),
+            line_number: header.lines().count(),
+            file,
+        })
+    }
+
+    /// The contig, start and stop of a line's record; `None` for a `#` line.
+    pub fn span<'l>(&mut self, line: &'l str) -> Result<Option<(&'l str, i64, i64)>, RecordError> {
+        if line.starts_with('#') {
+            return Ok(None);
+        }
+        let header = &self.file.header;
+        if let Some((contig, start, Some(stop))) = line_span(line) {
+            if ordinary(line, !header.samples.is_empty()) {
+                self.line_number += 1;
+                return Ok(Some((contig, start, stop)));
+            }
+        }
+        let version = self.file.codec_version;
+        let decoded = decode_line_with(line, header, &self.info_types, self.line_number, version)?;
+        self.line_number += 1;
+        let contig = line.split('\t').next().unwrap_or(line);
+        Ok(decoded.map(|decoded| (contig, decoded.variant.start, decoded.variant.stop)))
+    }
+}
+
+/// A record line's contig, start and, unless only decoding it tells, stop.
+pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
+    let mut fields = line.split('\t');
+    let contig = fields.next()?;
+    let start: i32 = fields.next()?.parse().ok()?;
+    let start = i64::from(start);
+    let reference = fields.nth(1)?;
+    let info = fields.nth(3)?;
+    let mut ends = info.split(';').filter(|field| field.starts_with("END"));
+    let stop = match (ends.next(), ends.next()) {
+        (None, _) => Some(start + reference.len() as i64 - 1),
+        (Some(end), None) => (end.strip_prefix("END="))
+            .and_then(|end| end.parse::<i32>().ok())
+            .map(i64::from)
+            .filter(|end| *end >= start),
+        _ => None,
+    };
+    Some((contig, start, stop))
+}
+
+/// Whether a record line with a [`line_span`] to its stop is one the codec decodes, whatever its
+/// genotypes: the shapes nearly every line has. `false` only means that decoding it will tell.
+pub fn ordinary(line: &str, genotypes: bool) -> bool {
+    let bases = |allele: &str| {
+        let plain =
+            |base: u8| matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N');
+        !allele.is_empty() && allele.bytes().all(plain)
+    };
+    let named = |allele: &str| {
+        allele == "*" || (allele.len() > 2 && allele.starts_with('<') && allele.ends_with('>'))
+    };
+    let mut fields = line.split('\t');
+    let mut next = || fields.next().unwrap_or("");
+    let (contig, start, id, reference) = (next(), next(), next(), next());
+    let (alternates, quality, filter, info) = (next(), next(), next(), next());
+    !contig.is_empty()
+        && start.parse::<i32>().is_ok()
+        && !id.is_empty()
+        && bases(reference)
+        && (alternates == "."
+            || alternates.split(',').enumerate().all(|(index, allele)| {
+                let mut before = alternates.split(',').take(index).chain([reference]);
+                (bases(allele) || named(allele))
+                    && !before.any(|other| other.eq_ignore_ascii_case(allele))
+            }))
+        && (quality == "." || quality.parse::<f64>().is_ok_and(|quality| quality >= 0.0))
+        && !matches!(filter, "" | "0")
+        && !info.is_empty()
+        && !info.contains(' ')
+        && fields.next().is_some() == genotypes
+}
+
 /// What htsjdk's codec does with a record that `htsjdk_vcf` has taken: its refusal, or the filters
 /// it leaves.
 fn settle(record: &mut VariantContext) -> Result<(), String> {
@@ -191,6 +281,9 @@ mod tests {
         let types = InfoTypes::new(&header.header);
         let line = decode_line_with(record, &header.header, &types, 3, header.codec_version);
         assert_eq!(line.unwrap_err(), error, "{record}");
+        let mut sites = Sites::after(HEADER).unwrap();
+        assert_eq!(sites.span(GOOD.trim_end()), Ok(Some(("1", 5, 5))));
+        assert_eq!(sites.span(record), Err(error.clone()), "{record}");
         error.message().to_string()
     }
 

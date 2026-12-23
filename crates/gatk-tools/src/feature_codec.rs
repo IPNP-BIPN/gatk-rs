@@ -12,11 +12,11 @@
 //! position it does not contain. For a BED it is the interval's own end, and the START is
 //! one-based where the file's is zero-based.
 //!
-//! # A line that cannot be read is skipped, not refused
+//! # A line that cannot be read is skipped here, where htsjdk refuses it
 //!
-//! A header, a blank line, a `track` line, a row with too few columns and a position that is not a
-//! number all produce no feature and no error. The codec's own `decodeLoc` returns null for them
-//! and Tribble asks for the next line.
+//! A header, a blank line and a `track` line hold no feature. A row with too few columns or a
+//! position that is not a number holds none either here, which is for records the port wrote
+//! itself; [`crate::index_feature_file`] reads a file as the codecs do, refusals included.
 //!
 //! # Where this belongs
 //!
@@ -112,17 +112,12 @@ fn file_head(path: &str) -> Option<Vec<u8>> {
 /// Every feature of the file with the byte offset its line starts at, which is what the creators
 /// index against.
 pub fn features(text: &str, codec: Codec) -> Vec<(Feature, i64)> {
-    features_by(text, |line| feature_of_line(line, codec))
-}
-
-/// [`features`] with the line's decoding handed in.
-pub fn features_by(text: &str, decode: impl Fn(&str) -> Option<Feature>) -> Vec<(Feature, i64)> {
     let mut found = Vec::new();
     let mut offset: i64 = 0;
     for line in text.split_inclusive('\n') {
         let start_of_line = offset;
         offset += line.len() as i64;
-        if let Some(feature) = decode(line) {
+        if let Some(feature) = feature_of_line(line, codec) {
             found.push((feature, start_of_line));
         }
     }

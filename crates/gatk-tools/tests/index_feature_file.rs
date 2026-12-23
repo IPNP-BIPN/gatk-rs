@@ -284,3 +284,96 @@ fn a_gtf_is_indexed_by_gene_and_a_pileup_by_line() {
         );
     }
 }
+
+/// `decodeLoc` makes every check of a site, and the tool wraps a `TribbleException` alone. The
+/// iterator reads a feature ahead, so the order of the last good one is not looked at.
+#[test]
+fn a_line_the_codec_refuses_is_refused() {
+    let vcf = |records: &[&str]| {
+        let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let record = |record: &&str| match record.contains('\t') {
+            true => format!("chr1\t{record}\t.\t.\n"),
+            false => format!("{record}\n"),
+        };
+        header.to_string() + &records.iter().map(record).collect::<String>()
+    };
+    let [first, back, next] = ["20\t.\tA\tC\t.", "10\t.\tA\tC\t.", "30\t.\tA\tC\t."];
+    let bad = "x\t.\tA\tC\t.";
+    let position = |line: usize| {
+        format!(
+            "TribbleException: The provided VCF file is malformed at approximately line number \
+             {line}: x is not a valid start position in the VCF format"
+        )
+    };
+    let number = |text: &str| Err(format!("For input string: \"{text}\""));
+    for (name, text, message) in [
+        ("a.vcf", vcf(&[first, bad]), Ok(position(4))),
+        (
+            "a.vcf",
+            vcf(&[first, "chr1"]),
+            Ok(
+                "TribbleException: Line 3: there aren't enough columns for line chr1 (we expected \
+                9 tokens, and saw 1 )"
+                    .to_string(),
+            ),
+        ),
+        (
+            "a.vcf",
+            "##fileformat=VCFv4.2\n".to_string(),
+            Ok(
+                "TribbleException.InvalidHeader: Your input file has a malformed header: We never \
+                saw the required CHROM header line (starting with one #) for the input VCF file"
+                    .to_string(),
+            ),
+        ),
+        ("a.vcf", vcf(&["10\t.\tA\tC\t50x"]), number("50x")),
+        ("a.bed", "chr1\t1x\t9\n".to_string(), number("1x")),
+        (
+            "a.vcf",
+            vcf(&[first, back, next, bad]),
+            Ok(
+                "TribbleException.MalformedFeatureFile: Input file is not sorted by start \
+                position. \nWe saw a record with a start of chr1:10 after a record with a start \
+                of chr1:20, for input source: a"
+                    .to_string(),
+            ),
+        ),
+        ("a.vcf", vcf(&[first, back, bad]), Ok(position(5))),
+    ] {
+        let expected = match &message {
+            Ok(tribble) => format!(
+                "Error while trying to create index for a. Error was: htsjdk.tribble.{tribble}"
+            ),
+            Err(raw) => raw.clone(),
+        };
+        let source = Source::new("a");
+        let mut compressed = gatk_engine::bgzf::writer(Vec::new(), 2);
+        std::io::Write::write_all(&mut compressed, text.as_bytes()).expect("a vector");
+        let compressed = compressed.finish().expect("a vector");
+        let packed = format!("{name}.gz");
+        assert_eq!(
+            build_tabix_streamed(&compressed, &source, &packed, 2),
+            None,
+            "{expected}"
+        );
+        for refusal in [
+            build(&text, &source, name).unwrap_err(),
+            build_tabix(&compressed, &source, &packed, 2).unwrap_err(),
+        ] {
+            assert_eq!(refusal.message(), expected);
+            assert_eq!(refusal.is_user(), message.is_ok(), "{expected}");
+        }
+    }
+}
+
+/// `FeatureIterator` takes a feature's position before it reads what comes ahead of it.
+#[test]
+fn a_line_without_a_feature_counts_with_the_next() {
+    let bed = "#a\ntrack b\nchr1\t0\t5\n\ntrack c\nchr2\t0\t5\n";
+    let index = build(bed, &Source::new("a.bed"), "a.bed").expect("the index");
+    let index = htsjdk_tribble::index::TribbleIndex::read(&index).expect("an index");
+    for (contig, line) in [("chr1", "chr1"), ("chr2", "\ntrack c")] {
+        let blocks = index.blocks(contig, 1, 5).expect("the contig");
+        assert_eq!(blocks[0].start, bed.find(line).unwrap() as i64, "{contig}");
+    }
+}

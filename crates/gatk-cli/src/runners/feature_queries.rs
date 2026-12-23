@@ -3,7 +3,8 @@
 //! What the codec refuses is refused when a query reads it, and not before.
 
 use super::*;
-use crate::vcf_stream::{line_span, Body, Failure, LineReader, Met, Records};
+use crate::vcf_stream::{Body, Failure, LineReader, Met, Records};
+use gatk_engine::feature_reader::line_span;
 use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
 use gatk_tools::variant_filtration::Mask;
 use htsjdk_tribble::index::{self, TribbleIndex};

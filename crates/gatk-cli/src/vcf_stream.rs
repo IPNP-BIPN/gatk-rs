@@ -5,7 +5,7 @@
 //! (the `Eager` branch of `read_vcf_with`) as an iterator: the same counter, the same `#` lines
 //! skipped without a count, and the same lazy genotype context over the line's own text.
 
-use gatk_engine::feature_reader::decode_line_with;
+use gatk_engine::feature_reader::{decode_line_with, line_span, ordinary};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::variant_source::intervals_for_traversal;
 use htsjdk_vcf::genotype_parse::{
@@ -454,46 +454,6 @@ impl Records<'_> {
     }
 }
 
-/// A record line's contig, start and, when no `END` can move it, stop.
-pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
-    let mut fields = line.split('\t');
-    let contig = fields.next()?;
-    let start: i32 = fields.next()?.parse().ok()?;
-    let start = i64::from(start);
-    let reference = fields.nth(1)?;
-    let info = fields.nth(3)?;
-    let has_end = info.split(';').any(|field| field.starts_with("END"));
-    let stop = (!has_end).then(|| start + reference.len() as i64 - 1);
-    Some((contig, start, stop))
-}
-
-/// Whether a record line without an `END` is one the codec decodes, whatever its genotypes: the
-/// shapes nearly every line has. `false` only means that decoding it will tell.
-fn ordinary(line: &str, genotypes: bool) -> bool {
-    let bases = |allele: &str| {
-        let plain =
-            |base: u8| matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T' | b'N');
-        !allele.is_empty() && allele.bytes().all(plain)
-    };
-    let mut fields = line.split('\t');
-    let mut next = || fields.next().unwrap_or("");
-    let (contig, start, id, reference) = (next(), next(), next(), next());
-    let (alternates, quality, filter, info) = (next(), next(), next(), next());
-    !contig.is_empty()
-        && start.parse::<i32>().is_ok()
-        && !id.is_empty()
-        && bases(reference)
-        && alternates.split(',').enumerate().all(|(index, allele)| {
-            let mut before = alternates.split(',').take(index).chain([reference]);
-            bases(allele) && !before.any(|other| other.eq_ignore_ascii_case(allele))
-        })
-        && (quality == "." || quality.parse::<f64>().is_ok_and(|quality| quality >= 0.0))
-        && !matches!(filter, "" | "0")
-        && !info.is_empty()
-        && !info.contains(' ')
-        && fields.next().is_some() == genotypes
-}
-
 /// Where [`Records::within`] is in its intervals.
 struct Traversal {
     /// The intervals' starts and ends, and the part of them each contig has until the file reaches
@@ -691,6 +651,9 @@ mod tests {
             ".\tA\tC\t.\t.\t.",
             "rs1\tac\tT,<DEL>,*\t50.1\tq10;q20\tDP=1;AF=0.1,0.2",
             ".\tN\t.\t-1\tPASS\tEND=70",
+            ".\tA\t<NON_REF>\t.\t.\tEND=60",
+            ".\tA\tC,*,<NON_REF>\t.\t.\tEND=50",
+            ".\tA\t.\t.\t.\tEND=x;END=70",
             ".\tA\tA[2:7[\t1e3\tPASS\tDB",
         ];
         let bad = [
@@ -710,6 +673,9 @@ mod tests {
             ".\tA\tC\t.\t.\t",
             ".\tA\tC\t.\t.\tA B",
             ".\tA\tC\t.\t.\tEND=x",
+            ".\tA\t*,*\t.\t.\t.",
+            ".\tA\t<\t.\t.\t.",
+            ".\t*\tC\t.\t.\t.",
             ".\tA\tC\t.\t.\t.\tGT\t0/1",
         ];
         for rest in good {
