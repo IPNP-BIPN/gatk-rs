@@ -109,6 +109,8 @@ NORMALISATIONS = {
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
     "md5-of-compressed": ("mask", "a block-compressed file's .md5 checked against that file's own bytes "
                                   "rather than compared, the file itself compared inflated"),
+    "md5-of-dated": ("mask", "the .md5 of a VCF whose header holds the wall clock, checked against that file's own "
+                             "bytes and then read as the digest of its text with the date masked"),
     "r-missing-skipped": ("mask", "a refusal for a missing Rscript after the outputs, read as the skipped plot (#1732)"),
     "pairhmm-log10-ulp": ("mask", "HaplotypeBasedVariantRecaller's likelihood matrix rounded to 12 decimals: "
                                   "x86-64 Java's Math.log10 and the port's (arm64 Java's fdlibm) differ by an ulp"),
@@ -546,6 +548,9 @@ def read_output(out_dir, row_args=()):
         if name == likelihood_matrix(row_args) and note("pairhmm-log10-ulp"):
             parts.append(f"{name}: {log10_ulp_rounded(raw.decode('utf-8'))}")
             continue
+        if name.endswith(".md5") and md5_of_dated(path, raw) is not None and note("md5-of-dated"):
+            parts.append(f"{name}: {md5_of_dated(path, raw)}")
+            continue
         if name.endswith(".md5") and as_mq_md5(path, raw) is not None and note("as-mq-missing-element"):
             parts.append(f"{name}: {as_mq_md5(path, raw)}")
             continue
@@ -605,6 +610,28 @@ def as_mq_md5(path, raw):
     if filled == body or raw[:32] != hashlib.md5(body).hexdigest().encode():
         return None
     return hashlib.md5(filled).hexdigest() + raw[32:].decode("utf-8", "replace")
+
+
+def md5_of_dated(path, raw):
+    """The `.md5` of a plain VCF whose header holds a command line's date, as the digest of what
+    `start-time` leaves of that VCF, or None.
+
+    So two of them agree where the files beside them do. None too for a VCF without a date, and for
+    what is not the digest of the file beside it, a fault on either side: both are compared as written.
+    """
+    hashed = path.with_name(path.name[: -len(".md5")])
+    if not hashed.is_file():
+        return None
+    body = hashed.read_bytes()
+    if not body.startswith(b"##fileformat=VCF") or raw[:32] != hashlib.md5(body).hexdigest().encode():
+        return None
+    if not COMMAND_LINE_DATE.search(body.decode("utf-8", "replace")):
+        return None
+    if as_mq_filled(body) != body and note("as-mq-missing-element"):
+        body = as_mq_filled(body)
+    text = body.decode("utf-8", "replace")
+    digest = hashlib.md5(COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", text).encode()).hexdigest()
+    return f"{digest}{raw[32:].decode('utf-8', 'replace')} (command line date masked)"
 
 
 BGZF_MAGIC = b"\x1f\x8b\x08\x04"
