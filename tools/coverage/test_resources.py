@@ -2140,6 +2140,13 @@ def chained(steps, program):
         for s in steps)
 
 
+def run_reference(invocation, workdir, steps):
+    """What the test asks of GATK, run in its container: `run_array.run_oracle`'s answer."""
+    oracle = f'java {run_array.JAVA_OPENS} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
+    setup = setup_command(invocation) + chained(earlier_steps(invocation, steps), oracle)
+    return run_array.run_oracle(invocation["tool"], [], workdir, invocation["args"], setup=setup, image=invocation.get("image"))
+
+
 def replay(invocation, port, gatk, steps=None):
     with tempfile.TemporaryDirectory(prefix="gatk-test-resources-", ignore_cleanup_errors=True) as tmp:
         workdir = Path(tmp)
@@ -2148,9 +2155,7 @@ def replay(invocation, port, gatk, steps=None):
         try:
             setup = setup_command(invocation)
             before = earlier_steps(invocation, steps or {})
-            oracle = f'java {run_array.JAVA_OPENS} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
-            code, text, error = run_array.run_oracle(invocation["tool"], [], workdir, invocation["args"],
-                                                     setup=setup + chained(before, oracle), image=invocation.get("image"))
+            code, text, error = run_reference(invocation, workdir, steps or {})
             reference = run_array.outcome(code, text, error)
             ours_program = run_array.port_program(port, invocation["tool"])
             port_code, port_text, port_error = run_array.run_port(port, invocation["tool"], [], workdir, invocation["args"],
@@ -2529,6 +2534,7 @@ def main(argv):
     four = commands.add_parser("lfs-include")
     four.add_argument("--shard", default="0/1")
     four.add_argument("--tool", action="append")
+    four.add_argument("--only", help="a file of invocation ids, one per line: these alone")
     options = parser.parse_args(argv)
     self_check()
     return {"record": record, "extract": extract, "run": run, "merge": merge, "compare": compare, "check": check,
