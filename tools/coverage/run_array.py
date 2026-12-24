@@ -1489,14 +1489,19 @@ def error_line_masked(line, picard=False):
     return line
 
 
-def port_program(binary, tool):
+def in_the_broads_image(tool, image=None):
+    """Whether the port's side runs in the Broad's image, as the reference's does."""
+    return past_the_interpreter(tool) == "python" or image == "broad"
+
+
+def port_program(binary, tool, image=None):
     """How the port is called in the container `run_port` gives the tool: the Broad's glibc is older
     than the one the binary is linked against, so there the pinned image's loader starts it."""
-    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if past_the_interpreter(tool) == "python" else ""
+    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if in_the_broads_image(tool, image) else ""
     return f"{loader}/work/port-binary/{Path(binary).name}"
 
 
-def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
+def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=(), setup="", image=None):
     """Run the port binary on the same row, IN THE CONTAINER, at the same paths.
 
     Not on the host, and the reason is the output itself: a Tribble index records the file it was
@@ -1517,10 +1522,10 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     binary = Path(binary).resolve()
     copies, row_args = writable_copies(tool, row_args)
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
-    python = past_the_interpreter(tool) == "python"
-    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{port_program(binary, tool)} {tool} {cli}"
+    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{port_program(binary, tool, image)} {tool} {cli}"
+    in_broad = in_the_broads_image(tool, image)
     broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else IMAGE, command]
-    if python:
+    if in_broad:
         broad = [
             "-v", f"{port_glibc(workdir)}:/work/glibc:ro",
             "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}", "--entrypoint", "sh",

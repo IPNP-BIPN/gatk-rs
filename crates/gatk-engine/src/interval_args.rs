@@ -405,8 +405,8 @@ pub fn parse_interval_arguments(
     Ok(vec![parsed])
 }
 
-/// `GenomeLocParser.validateGenomeLoc` with `mustBeOnReference` true, reduced to the check the
-/// dictionary can make: the stop is on the contig.
+/// `GenomeLocParser.validateGenomeLoc` with `mustBeOnReference` true, reduced to the checks the
+/// dictionary can make: the stop is on the contig, and an open one is not before the start.
 ///
 /// The start is already at least one, because `SimpleInterval::is_valid` refused anything else
 /// before this is reached.
@@ -414,6 +414,12 @@ pub(crate) fn validate_on_reference(
     interval: &SimpleInterval,
     header: &SamHeader,
 ) -> Result<(), IntervalArgumentError> {
+    if interval.end < interval.start {
+        return Err(IntervalArgumentError::MalformedGenomeLoc(format!(
+            "The stop position {} is less than start {} in contig {}",
+            interval.end, interval.start, interval.contig
+        )));
+    }
     match contig_length(header, &interval.contig) {
         // `UNKNOWN_SEQUENCE_LENGTH`, which a dictionary synthesized from an index carries, is
         // not a length the stop is checked against.

@@ -950,7 +950,8 @@ fn is_tiledb_directory(path: &Path, marker: &str) -> bool {
     path.is_dir() && path.join(marker).is_file()
 }
 
-/// What `FeatureDataSource` refuses when it opens an input without an index.
+/// What `FeatureDataSource` refuses when it opens an input without an index: the one the sample map
+/// names, or the one beside the input.
 fn assert_index_exists(sample: &Sample) -> Result<(), Thrown> {
     let has = |ending: &str| Path::new(&format!("{}{ending}", sample.path)).exists();
     let indexed = if sample.path.ends_with(".gz") {
@@ -958,18 +959,8 @@ fn assert_index_exists(sample: &Sample) -> Result<(), Thrown> {
     } else {
         has(".idx")
     };
-    if !indexed
-        && sample
-            .index
-            .as_deref()
-            .is_some_and(|index| Path::new(index).exists())
-    {
-        return Err(limitation(
-            "An input read through an index named in the sample map, with none beside it, has \
-             not been measured.",
-        ));
-    }
-    if !indexed {
+    let named = |index: &String| Path::new(index).exists();
+    if !indexed && !sample.index.as_ref().is_some_and(named) {
         let source = format!("file://{}", java_absolute_path(&sample.path));
         return Err(Thrown::user(format!(
             "Failed to create reader from {source} because of the following error:\n\tAn index is \

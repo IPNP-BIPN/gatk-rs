@@ -38,6 +38,7 @@ not what a later command of the same test sees in GATK's own suite, where one JV
 
 import argparse
 import concurrent.futures
+import datetime
 import glob
 import gzip
 import hashlib
@@ -74,7 +75,7 @@ CLOUD_GROUPS = {"cloud", "bucket", "gcs", "spark_cloud", "cloud_requester_pays"}
 RELATIVE_RESOURCE = re.compile(r"(?<![\w/.])src/(test|main)/resources/")
 RESOURCE = re.compile(rf"{ROOT}/+(src/(?:test|main)/resources/[^\s,:;]+)")
 # The random part of a temporary name (`File.createTempFile`, `Files.createTempDirectory`).
-RANDOM = re.compile(r"\d{12,20}")
+RANDOM = re.compile(r"\d{12,}")
 POINTER = b"version https://git-lfs.github.com/spec/"
 
 
@@ -1867,6 +1868,7 @@ def prepared(sources, info, method, values, test_id):
 
 def evaluator_check():
     """Nothing a test runs may go missing: what the evaluator cannot follow is unread, not cut."""
+    assert RANDOM.sub("", "sample-131234567890123456789.tsv") == "sample-.tsv", "part of a long number is left to collide"
     kept = in_paths(lambda path: RANDOM.sub("1", path), f"1.0790144389894030E+00 {OUT}/a123456789012345.vcf")
     assert kept == f"1.0790144389894030E+00 {OUT}/a1.vcf", kept
     assert without_paths(kept) != without_paths(kept.replace("0790144389894030", "1")), "a cut decimal passes"
@@ -1938,6 +1940,11 @@ def extract(options):
             one["why"] = "it reads what the test it depends on (`after`) left in a directory the two share"
         else:
             one.pop("after", None)
+        args = one["args"]
+        if one["tool"] == "IndexFeatureFile" and args[0] == "-I" and args[1].startswith(f"{ROOT}/") and "-O" not in args:
+            # The index goes beside the input, in a checkout the replay cannot write: this one reads a copy.
+            beside = f"{OUT}/{posixpath.basename(args[1])}"
+            one["args"], one["copy"] = ["-I", beside, *args[2:]], [*one.get("copy", []), [args[1], beside]]
         if NEEDS_GOMP & set(one["args"]):
             one["image"] = "gomp"
             one["why"] = "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
@@ -2118,13 +2125,15 @@ def earlier_steps(invocation, steps):
     before = [s for t in invocation.get("after", []) for s in steps.get(t, [])]
     if index.isdigit() and test:
         before += [s for s in steps.get(test, []) if int(s["id"].rpartition(".")[2]) < int(index)]
-    needed, wanted = [], set(OUTPUT_PATH.findall(" ".join(invocation["args"]))) | set(invocation.get("reads", []))
+    reads = set(invocation.get("reads", []))
+    needed, wanted = [], set(OUTPUT_PATH.findall(" ".join(invocation["args"]))) | reads
     for step in reversed(before):
         named = set(OUTPUT_PATH.findall(" ".join(step["args"])))
         # A recorded command says what it reads, which may lie under or beside a path an earlier one names.
-        if wanted & named or any(p.startswith((f"{n}/", f"{n}.")) for p in invocation.get("reads", []) for n in named):
+        if wanted & named or any(p.startswith((f"{n}/", f"{n}.")) for p in reads for n in named):
             needed.insert(0, step)
-            wanted |= named | set(step.get("reads", []))
+            reads |= set(step.get("reads", []))
+            wanted |= named | reads
     return needed
 
 
@@ -2147,7 +2156,26 @@ def run_reference(invocation, workdir, steps):
     return run_array.run_oracle(invocation["tool"], [], workdir, invocation["args"], setup=setup, image=invocation.get("image"))
 
 
+def printed_date():
+    """How many characters the date of a `##GATKCommandLine` line takes now: `12:59:58 AM` is one
+    longer than `1:00:02 AM`, and a Tribble index holds the offsets of what follows it."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return len(f"{now:%B} {now.day}, {now.year} at {now.hour % 12 or 12}")
+
+
 def replay(invocation, port, gatk, steps=None):
+    """Both sides, once more if the clock's date changed length while they ran: that is decided
+    before anything is compared, and the result says it."""
+    result, lengths = replayed(invocation, port, gatk, steps)
+    if len(lengths) > 1:
+        result, _ = replayed(invocation, port, gatk, steps)
+        result["replayed"] = "the date changed length during the first replay"
+    return result
+
+
+def replayed(invocation, port, gatk, steps):
+    """What one replay gives, and each length `printed_date` had before, between and after its sides."""
+    lengths, image = {printed_date()}, invocation.get("image")
     with tempfile.TemporaryDirectory(prefix="gatk-test-resources-", ignore_cleanup_errors=True) as tmp:
         workdir = Path(tmp)
         (workdir / "tmp").mkdir()
@@ -2157,9 +2185,11 @@ def replay(invocation, port, gatk, steps=None):
             before = earlier_steps(invocation, steps or {})
             code, text, error = run_reference(invocation, workdir, steps or {})
             reference = run_array.outcome(code, text, error)
-            ours_program = run_array.port_program(port, invocation["tool"])
+            lengths.add(printed_date())
+            ours_program = run_array.port_program(port, invocation["tool"], image)
             port_code, port_text, port_error = run_array.run_port(port, invocation["tool"], [], workdir, invocation["args"],
-                                                                  setup=setup + chained(before, ours_program))
+                                                                  setup=setup + chained(before, ours_program), image=image)
+            lengths.add(printed_date())
             ours = run_array.outcome(port_code, port_text, port_error)
         finally:
             run_array.empty_output_in_container(workdir)
@@ -2168,7 +2198,7 @@ def replay(invocation, port, gatk, steps=None):
               "reference": reference[:4000], "port": ours[:4000]}
     if ours != reference:
         result["first_difference"] = first_difference(reference, ours)
-    return result
+    return result, lengths
 
 
 def verdict(result, invocation):
@@ -2284,7 +2314,8 @@ def run(options):
                 continue
             said = verdict(result, invocation)
             told = {"matched": "match", "diverged": "DIFFERS", "refused": "REFERENCE REFUSES"}[said]
-            print(f"{result['id']}: {told} (reference exit {result['reference_exit']})", flush=True)
+            again = f", replayed once more: {result['replayed']}" if "replayed" in result else ""
+            print(f"{result['id']}: {told} (reference exit {result['reference_exit']}{again})", flush=True)
             if said != "matched":
                 why = result["first_difference"] if said == "diverged" else result["reference"]
                 print(f"  {json.dumps(why)[:1500]}", flush=True)
@@ -2450,6 +2481,19 @@ def lfs_include(options):
     return 0
 
 
+def clock_check():
+    """A second replay is the clock's to decide, whether or not the sides agreed in the first."""
+    genuine, ran = replayed, []
+    try:
+        for lengths, times in (({30}, 1), ({30, 31}, 2)):
+            for matched in (True, False):
+                ran.clear()
+                globals()["replayed"] = lambda *_: (ran.append(1), ({"matched": matched}, lengths))[1]
+                assert ("replayed" in replay({}, None, None)) == (times == 2) and len(ran) == times
+    finally:
+        globals()["replayed"] = genuine
+
+
 def self_check():
     assert jdouble(0.5) == "0.5" and jdouble(1e-5) == "1.0E-5" and jdouble(3.0) == "3.0" and jdouble(1.5e7) == "1.5E7"
     assert jformat("-O %s -x %d%% %03d%3d", ["/a", 3, 7, 7]) == "-O /a -x 3% 007  7"
@@ -2472,6 +2516,10 @@ def self_check():
     assert earlier_steps(left, {"T#s": [{"id": "T#s", "args": [f"{OUT}/d"]}]}) == [{"id": "T#s", "args": [f"{OUT}/d"]}]
     # A recorded command reads what lies beside a path an earlier one names.
     assert earlier_steps({"id": "T#t.2", "args": [], "reads": [f"{OUT}/x.vcf.stats"]}, {"T#t": chain}) == [chain[1]]
+    split = [{"id": "T#t.0", "args": ["-O", f"{OUT}/parts"]},
+             {"id": "T#t.1", "args": ["-L", f"{OUT}/parts/0.list", "-O", f"{OUT}/0.tsv"], "reads": [f"{OUT}/parts/0.list"]}]
+    assert earlier_steps({"id": "T#t.2", "args": [], "reads": [f"{OUT}/0.tsv"]}, {"T#t": split}) == split
+    clock_check()
     assert chained([{"tool": "A", "args": []}], "gatk").startswith("gatk A  >/dev/null 2>/work/tmp/step || {")
     assert setup_command({"mkdir": ["/d"], "touch": []}) == \
         "(ln -sfn /work/fixtures/src /work/src && mkdir -p /d) || exit 125; "

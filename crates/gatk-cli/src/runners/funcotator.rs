@@ -1973,12 +1973,7 @@ impl FuncotatorRun {
                 &variants.sequences,
                 true,
                 false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })?;
+            )?;
         }
         let format = scalar(parser, "output-file-format").unwrap_or_default();
         if format == "SEG" {

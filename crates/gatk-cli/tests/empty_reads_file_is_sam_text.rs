@@ -72,3 +72,43 @@ fn a_spark_tool_reads_an_empty_file_by_its_extension() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `.dict` that names no contig leaves the reference without a dictionary: what each engine says
+/// of it (all on GATK 4.7.0.0).
+#[test]
+fn a_reference_whose_dictionary_is_empty_has_none() {
+    let dir = std::env::temp_dir().join(format!("empty-dictionary-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ref.fasta"), b">1\nACGTACGTAC\n").unwrap();
+    std::fs::write(dir.join("ref.fasta.fai"), b"1\t10\t3\t10\t11\n").unwrap();
+    std::fs::write(dir.join("ref.dict"), b"").unwrap();
+    std::fs::write(dir.join("in.sam"), b"@HD\tVN:1.6\n@SQ\tSN:1\tLN:10\n").unwrap();
+    let undetected = "java.lang.IllegalArgumentException: Something went wrong with sequence \
+                      dictionary detection, check that reference has a valid sequence dictionary";
+    let unchecked = "--disable-sequence-dictionary-validation";
+    for (tool, more, status, message) in [
+        ("CountReads", &[][..], 3, undetected),
+        ("CountReads", &[unchecked], 0, ""),
+        (
+            "CountReads",
+            &["-L", "1"],
+            2,
+            "We require a sequence dictionary from a reference",
+        ),
+        (
+            "CountReadsSpark",
+            &[],
+            2,
+            "Fasta dict file for reference ref.fasta does not exist.",
+        ),
+    ] {
+        let run = run(
+            &dir,
+            &[&[tool, "-R", "ref.fasta", "-I", "in.sam"], more].concat(),
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(status), "{tool} {more:?}: {stderr}");
+        assert!(stderr.contains(message), "{tool} {more:?}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
