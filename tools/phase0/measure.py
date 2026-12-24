@@ -197,6 +197,25 @@ for a, x in DBG.items():
     for n in "123":
         c(f"R4.B4.parts.{a}.{n}", "HaplotypeCallerSpark", *BAM, "-L", "20:10000000-10060000", *J, "-O", "o.vcf", *x, "--bam-partition-size", "1000000", sides="g")
 
+# Fifth pass (R5)
+# A5, the port's side: its weights are extracted from the jar by the workflow
+for ext in ("vcf", "vcf.gz", "bcf"):
+    c("R5.A5.out." + ext, *nv(V20, "o." + ext), image="broad", sides="p")
+c("R5.A5.in.bcf21", *nv("in.bcf", "o.vcf"), image="broad", prep=["SelectVariants", "-V", V20, "-O", "in.bcf"])
+c("R5.A5.in.bcf22", *nv(I + "/v22.bcf", "o.vcf"), image="broad")
+# B1: the documented gaps over several partitions; GATK twice where its own answer may move
+SMALL = ["--bam-partition-size", "100000"]
+PS = T + "/spark/pathseq/PathSeqFilterSpark/basic_input.bam"
+c("R5.B1.pathseq", "PathSeqFilterSpark", "--input", PS, "--paired-output", "pe.bam", "--unpaired-output", "se.bam", "--filter-metrics", "m.txt", *SMALL)
+c("R5.B1.pathseq.again", "PathSeqFilterSpark", "--input", PS, "--paired-output", "pe.bam", "--unpaired-output", "se.bam", "--filter-metrics", "m.txt", *SMALL, sides="g")
+c("R5.B1.pileup", "PileupSpark", "-I", I + "/sorted.bam", "-R", I + "/hg19mini.fasta", "-O", "o.pileup", "--bam-partition-size", "2000")
+c("R5.B1.sharded-dup", "PrintReadsSpark", "-I", I + "/dup.bam", "-O", "shards", "--sharded-output", "true", "--bam-partition-size", "2000")
+c("R5.B1.ungrouped", "MarkDuplicatesSpark", "-I", PS, "-O", "o.bam", "--treat-unsorted-as-querygroup-ordered", "true", *SMALL)
+for shuffle in ([], ["--shuffle"]):
+    for n in "12":
+        c(f"R5.B1.strict{''.join(shuffle)}.{n}", "HaplotypeCallerSpark", *BAM, "-L", "20:10000000-10100000", "-O", "o.g.vcf", "-ERC", "GVCF", "--strict", *shuffle,
+          "--bam-partition-size", "1000000", sides="gp" if n == "1" else "g")
+
 ASIDE = re.compile(rb"##(GATKCommandLine|source)|# |@PG|#.*(Started|Date)")
 
 

@@ -58,7 +58,10 @@ jobs:
           o = pysam.VariantFile(\"work/in/v22.bcf\", \"wb\", header=i.header)
           [o.write(r) for r in i]
           o.close()"'
-          ONLY='R4\.' python3 tools/phase0/measure.py gatk-src target/release/gatk-rs work 2>&1 | tee work/summary.txt
+          mkdir weights && chmod 777 weights
+          docker run --rm --platform linux/amd64 -v "$PWD/tools/nvscorevariants:/tool:ro" -v "$PWD/weights:/out" --entrypoint bash "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')" -lc 'python3 /tool/extract_weights.py /out'
+          export GATK_RS_NVSCORE_WEIGHTS="$PWD/weights"
+          ONLY='R5\.' python3 tools/phase0/measure.py gatk-src target/release/gatk-rs work 2>&1 | tee work/summary.txt
       - name: Pack the answers
         if: always()
         run: |
