@@ -46,7 +46,7 @@
 
 use jmath::gamma;
 
-use crate::natural_log_utils::{posteriors, NonFiniteSum};
+use crate::natural_log_utils::{posteriors_in_place, NonFiniteSum};
 
 /// `SomaticLikelihoodsEngine.CONVERGENCE_THRESHOLD`.
 pub const CONVERGENCE_THRESHOLD: f64 = 0.001;
@@ -148,24 +148,26 @@ pub fn effective_counts(
     }
 
     let mut total: Option<Vec<f64>> = None;
+    // One read's, written over for the next.
+    let mut unweighted = vec![0.0; log_likelihoods.len()];
     for read in 0..read_count {
-        let column: Vec<f64> = log_likelihoods.iter().map(|row| row[read]).collect();
-        let mut unweighted = posteriors(&effective_log_weights, &column)?;
+        for (slot, row) in unweighted.iter_mut().zip(log_likelihoods) {
+            *slot = row[read];
+        }
+        posteriors_in_place(&effective_log_weights, &mut unweighted)?;
         if let Some(weights) = weights {
             // `applyToArrayInPlace(unweighted, d -> d * weights[read])`.
             for value in unweighted.iter_mut() {
                 *value *= weights[read];
             }
         }
-        total = Some(match total {
-            None => unweighted,
-            Some(mut running) => {
-                for (slot, value) in running.iter_mut().zip(&unweighted) {
-                    *slot += value;
-                }
-                running
+        if let Some(running) = &mut total {
+            for (slot, value) in running.iter_mut().zip(&unweighted) {
+                *slot += value;
             }
-        });
+        } else {
+            total = Some(unweighted.clone());
+        }
     }
     total
 }

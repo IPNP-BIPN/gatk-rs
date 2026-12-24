@@ -28,9 +28,11 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -83,6 +85,8 @@ NORMALISATIONS = {
     "tar-members": ("decode", "a tar.gz compared as its members by name; entry times and order dropped"),
     "zip-members": ("decode", "a zip compared as its members by name; entry times, order and level dropped"),
     "hdf5-tree": ("decode", "an HDF5 file compared as its groups and datasets; object-header times dropped"),
+    "genomicsdb-tiles": ("decode", "a GenomicsDB fragment's tile files compared as the tiles they inflate to, "
+                                   "its book-keeping's offsets as the number of the stream each points at"),
     "genomicsdb-names": ("mask", "GenomicsDB fragment and metadata names, the header's Date, the schema's directory"),
     "panel-solver": ("mask", "the panel of normals' singular values and eigensamples beyond their column count"),
     "histogram-columns": ("mask", "a metrics histogram's columns put in label order"),
@@ -94,7 +98,10 @@ NORMALISATIONS = {
     "match-type-order": ("mask", "the order of CompareDuplicatesSpark's MatchType counts, a HashSet of enums"),
     "scorer-pickle": ("mask", "a scorer pickle's frames and its script's temporary-file digits"),
     "bwa-image-addresses": ("mask", "a BWA-MEM index image's pointers and structure padding"),
-    "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's ##GATKCommandLine Date"),
+    "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's or a MAF's GATKCommandLine Date"),
+    "assembly-seconds": ("mask", "how many seconds each local assembly took, in FindBreakpointEvidenceSpark's intervals"),
+    "maf-header-order": ("decode", "a MAF's `source` and `GATKCommandLine` lines put in one order when they stand as "
+                                   "their hash codes say"),
     "identity-hashes": ("mask", "JVM identity hashes in HaplotypeCaller's debug files, and their line order"),
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
     "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
@@ -149,6 +156,9 @@ UNSET = "<unset>"
 # mounted READ-ONLY into every container, so one copy serves any number of runs, concurrent ones
 # included; `None` builds a corpus of this run's own.
 FIXTURES_DIR = None
+
+# What else `test_resources.py` mounts into both sides' containers.
+MOUNTS = []
 
 
 def fixtures_of(workdir):
@@ -400,6 +410,7 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setu
             "docker", "run", "--rm", "--platform", PLATFORM,
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
+            *MOUNTS,
             *frozen_environment(environment(tool), fixtures_of(workdir)),
             *(SERVER or []),
             "-w", "/work", *image,
@@ -418,7 +429,8 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setu
 
 
 def container_ran(result):
-    """Refuse a row whose container never started, rather than measure docker's refusal.
+    """Refuse a row whose container never started, or a replay whose set-up failed in it, rather
+    than measure docker's refusal or a missing file's.
 
     `docker run` exits 125 when docker itself fails (an image it cannot pull, a disk with no room
     for it, a bad flag), and its last line, `Run 'docker run --help'`, then became the row's answer
@@ -426,7 +438,7 @@ def container_ran(result):
     and counted a match where the port's container failed alike. No tool exits 125.
     """
     if result.returncode == 125:
-        raise SystemExit(f"docker could not run the container:\n{(result.stderr or result.stdout)[-2000:]}")
+        raise SystemExit(f"the container did not reach the tool:\n{(result.stderr or result.stdout)[-2000:]}")
 
 
 def read_output(out_dir, row_args=()):
@@ -440,7 +452,7 @@ def read_output(out_dir, row_args=()):
     produced = sorted(p for p in out_dir.rglob("*") if p.is_file())
     if not produced:
         return ""
-    fragments = genomicsdb_names(produced, out_dir)
+    fragments = genomicsdb_tiles(genomicsdb_names(produced, out_dir))
     # A fragment's name is a random uuid, so the order is the stable name's, not the file's.
     produced.sort(key=lambda p: Path(fragments[p][1]) if p in fragments else p.relative_to(out_dir))
     parts = []
@@ -749,6 +761,98 @@ def genomicsdb_names(produced, out_dir):
     return found
 
 
+def zlib_streams(raw):
+    """A tile file's zlib streams, in order, each as (start, inflated); None when it is anything else."""
+    found, at, view = [], 0, memoryview(raw)
+    while at < len(raw):
+        stream, tile, end = zlib.decompressobj(), b"", at
+        try:
+            while not stream.eof and end < len(raw):
+                tile += stream.decompress(view[end : end + 65536])
+                end = min(end + 65536, len(raw))
+        except zlib.error:
+            return None
+        if not stream.eof:
+            return None
+        found.append((at, tile))
+        at = end - len(stream.unused_data)
+    return found
+
+
+def book_keeping_numbered(raw, tiles):
+    """`__book_keeping.tdb.gz` inflated, each offset into a tile file as the number of the stream there.
+
+    Its tail, as the writer lays it out: a list of tile offsets per attribute and one for the
+    coordinates, a list of var-tile offsets and one of var-tile sizes per attribute (empty for a
+    fixed one), then the last tile's cell count. `tiles` is each tile file's stream starts and its
+    length, by name, which gives how long that tail is. A list belongs to a file all of whose
+    streams it names. None when it belongs to none, or when a file is left that no list names.
+    """
+    import gzip
+
+    if "__coords.tdb" not in tiles:
+        return None
+    try:
+        plain = gzip.decompress(raw)
+    except (OSError, EOFError, zlib.error):
+        return None
+    var = [tiles[leaf] for leaf in sorted(tiles) if leaf.endswith("_var.tdb")]
+    fixed = [tiles[leaf] for leaf in sorted(tiles) if not leaf.endswith("_var.tdb")]
+    count = len(tiles["__coords.tdb"][0])
+    words = len(fixed) * (1 + count) + 2 * (len(fixed) - 1) + 2 * len(var) * count + 1
+    head = len(plain) - 8 * words
+    if head < 0:
+        return None
+    values, at = list(struct.unpack(f"<{words}q", plain[head:])), 0
+    for files, lists in ((fixed, len(fixed)), (var, len(fixed) - 1)):
+        named = [False] * len(files)
+        for _ in range(lists):
+            if at >= words or not 0 <= values[at] < words - at:
+                return None
+            offsets = values[at + 1 : at + 1 + values[at]]
+            numbers = None
+            for index, (starts, length) in enumerate(files):
+                number = {length: len(starts), **{start: stream for stream, start in enumerate(starts)}}
+                if set(starts) <= set(offsets) <= set(number) and (files is var or len(offsets) == len(starts)):
+                    # The same numbers whichever file takes the list.
+                    numbers, named[index] = [number[o] for o in offsets], True
+            if numbers is None and offsets:
+                return None
+            values[at + 1 : at + 1 + len(offsets)] = numbers or []
+            at += 1 + len(offsets)
+        if not all(named):
+            return None
+    return plain[:head] + struct.pack(f"<{words}q", *values)
+
+
+def genomicsdb_tiles(found):
+    """The files `genomicsdb_names` found, each fragment's tiles as what they inflate to.
+
+    Decision 0056 compares what a file holds, not how its deflate chose matches: the port writes
+    tiles through zlib-rs and the reference through C zlib. A tile file becomes its inflated tiles,
+    each after its length, and the book-keeping's offsets, the one other thing a different deflate
+    moves, become stream numbers. A file that does not read so stays as it was written, and so
+    differs. `genomicsdb_import_end_to_end.rs` compares the suite's workspaces the same way.
+    """
+    fragments = {}
+    for path, (_, name) in found.items():
+        if Path(name).parent.name.startswith("fragment-"):
+            fragments.setdefault(path.parent, {})[path.name] = path
+    for files in fragments.values():
+        tiles = {}
+        for leaf, path in files.items():
+            raw, name = found[path]
+            streams = zlib_streams(raw) if leaf.endswith(".tdb") and leaf != "__tiledb_fragment.tdb" else None
+            if streams is not None and note("genomicsdb-tiles"):
+                tiles[leaf] = ([start for start, _ in streams], len(raw))
+                found[path] = (b"".join(struct.pack("<q", len(tile)) + tile for _, tile in streams), name)
+        path = files.get("__book_keeping.tdb.gz")
+        numbered = path and book_keeping_numbered(found[path][0], tiles)
+        if numbered:
+            found[path] = (numbered, found[path][1])
+    return found
+
+
 def tribble_index_masked(raw):
     """A Tribble index with the indexed file's last-modified time zeroed.
 
@@ -876,11 +980,15 @@ def traversals_unordered(raw):
 
 
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)
-# `##GATKCommandLine=<...,Date="<now>">`, which every VCF written with its command line carries.
-COMMAND_LINE_DATE = re.compile(r'^(##GATKCommandLine=<.*?Date=")[^"]*(")', re.MULTILINE)
+# `##GATKCommandLine=<...,Date="<now>">`, which every VCF written with its command line carries, and
+# every MAF, with a space after the `##`.
+COMMAND_LINE_DATE = re.compile(r'^(## ?GATKCommandLine=<.*?Date=")[^"]*(")', re.MULTILINE)
 # `MafOutputRenderer.writeHeader` stamps the header with `new Date()` through the pattern
 # `yyyymmdd'T'hhmmss`, which is the wall clock again (the `mm` is minutes, not the month).
 MAF_DATE = re.compile(r"^(##  Funcotator \S+ \| Date )\d{8}T\d{6}( \| )", re.MULTILINE)
+# The two lines a MAF's header takes from the tool itself, which stand last before that one.
+MAF_TOOL_LINES = re.compile(r"^(## .*\n)(## .*\n)(?=##  Funcotator )", re.MULTILINE)
+MAF_COMMAND_LINE = re.compile(r'## GATKCommandLine=<ID=(.*?),CommandLine=(.*),Version="(.*?)",Date="(.*?)">\n')
 
 
 def tar_gz_members(raw):
@@ -940,7 +1048,11 @@ def zip_members(raw):
         try:
             text = without_start_time(content.decode("utf-8"))
         except UnicodeDecodeError:
-            text = f"BINARY sha256={hashlib.sha256(content).hexdigest()} bytes={len(content)}"
+            # A BAM or its index is judged by what it holds, as it is outside an archive.
+            with tempfile.TemporaryDirectory() as folder:
+                archive.extractall(folder)
+                text = bgzf_content(Path(folder) / name, content)
+            text = text or f"BINARY sha256={hashlib.sha256(content).hexdigest()} bytes={len(content)}"
         rendered.append(f"[{name}: {text}]")
     return "ZIP " + " ".join(rendered)
 
@@ -1237,6 +1349,49 @@ def histogram_columns_sorted(text):
     return "\n".join(lines)
 
 
+def java_hash(text):
+    """`String.hashCode` by its Javadoc's formula, as an unsigned number."""
+    units, value = text.encode("utf-16-be"), 0
+    for at in range(0, len(units), 2):
+        value = 31 * value + int.from_bytes(units[at:at + 2], "big") & 0xFFFFFFFF
+    return value
+
+
+def maf_tool_lines(text):
+    """A MAF whose `source` and `GATKCommandLine` lines stand as their hash codes say, with the two in
+    one order and a line that says so; any other text as it is.
+
+    `MafOutputRenderer` takes them out of a `HashSet` of sixteen buckets, so which comes first follows
+    from their texts, the date in one of them included, and the reference's own order changes from run
+    to run. Two lines the other way round stay as written, which differs from both sides' right order.
+    """
+    def one_order(match):
+        command, source = sorted(match.groups())
+        fields = MAF_COMMAND_LINE.fullmatch(command)
+        if not fields or not source.startswith("## source="):
+            return match[0]
+        name, line, version, date = fields.groups()
+        if line.startswith('"'):
+            line = line[1:-1].replace('\\"', '"')
+        # `VCFHeaderLine.hashCode` and `VCFSimpleHeaderLine.hashCode` (htsjdk 5.0.0).
+        values = {"ID": name, "CommandLine": line, "Version": version, "Date": date}
+        codes = (31 * java_hash("source") + java_hash(source[len("## source="):-1]),
+                 31 ** 3 * java_hash("GATKCommandLine") + 31 * java_hash(name)
+                 + sum(java_hash(key) ^ java_hash(value) for key, value in values.items()))
+        source_bucket, command_bucket = ((code ^ (code & 0xFFFFFFFF) >> 16) & 15 for code in codes)
+        # `source` is added first, so it comes first in a bucket the two share.
+        if match.groups() != ((source, command) if source_bucket <= command_bucket else (command, source)):
+            return match[0]
+        note("maf-header-order")
+        return f"{source}{command}## (as their hash codes say)\n"
+
+    return MAF_TOOL_LINES.sub(one_order, text)
+
+
+# `AlignedAssemblyOrExcuse.writeIntervalFile`'s line of `--breakpoint-intervals`: how long an assembly took.
+ASSEMBLY_SECONDS = re.compile(r"(\tproduced \d+ contigs in )\d+( secs\.)$", re.MULTILINE)
+
+
 def without_start_time(text):
     """A metrics file with its wall-clock line taken out, and a MAF's and a VCF header's dates.
 
@@ -1245,12 +1400,17 @@ def without_start_time(text):
     its value replaced, which still measures that both sides write it, where, and that everything
     around it is the same; only the time of day is not compared.
     """
+    # First, since the order of a MAF's lines follows from the date the rest takes out.
+    text = maf_tool_lines(text)
     masked = STARTED_ON.sub("# Started on: <start time>", text)
     masked = COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", masked)
     masked = MAF_DATE.sub(r"\g<1><date>\g<2>", masked)
     if masked != text:
         note("start-time")
-    return masked
+    timed = ASSEMBLY_SECONDS.sub(r"\1<seconds>\2", masked)
+    if timed != masked:
+        note("assembly-seconds")
+    return timed
 
 
 # log4j's `%d{HH:mm:ss.SSS}` at the head of a GATK log line.
@@ -1347,6 +1507,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
             "-v", f"{binary.parent}:/work/port-binary:ro",
+            *MOUNTS,
             *frozen_environment(environment(tool), fixtures_of(workdir)),
             *broad,
             *(SERVER or []),
@@ -1547,6 +1708,21 @@ def array_file(tool, t):
         if folder.is_dir() and name in os.listdir(folder):
             return folder / name
     return None
+
+
+def array_digest(tool, t):
+    """The rows a measurement of the tool's committed array is made on, hashed by their arguments."""
+    array = json.loads(array_file(tool, t).read_text())
+    rows = [row_arguments(row, array.get("excluded", [])) for row in array["array"]]
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:16]
+
+
+def on_an_older_array(tool, entry):
+    """Whether `entry`, the tool's in measured.json, was measured on other rows than the committed
+    array has. An entry written before it held the rows' digest is told by their number."""
+    if "array" in entry:
+        return entry["array"] != array_digest(tool, entry["t"])
+    return entry["rows"] != len(json.loads(array_file(tool, entry["t"]).read_text())["array"])
 
 
 def writable_copies(tool, row_args):

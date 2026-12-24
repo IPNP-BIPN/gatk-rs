@@ -19,7 +19,10 @@
 //! a read *is*.
 
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::Tag;
+use htsjdk_bam::tag::{Tag, TagValue};
+
+use crate::java_exception::throw;
+use crate::read_pileup::MAX_SAM_QUAL_SCORE;
 
 /// The SAM flag bits, as `SAMFlag` defines them.
 pub mod flags {
@@ -125,6 +128,29 @@ pub fn base_quality_count(read: &BamRecord) -> usize {
     read.base_qualities.len()
 }
 
+/// `GATKRead.setBaseQualities()`, which refuses what a Java byte makes negative.
+pub fn set_base_qualities(read: &mut BamRecord, qualities: Vec<u8>) {
+    if let Some(&quality) = qualities.iter().find(|quality| !quality.is_ascii()) {
+        throw(
+            "java.lang.IllegalArgumentException",
+            format!("Base quality score {} is invalid", quality as i8),
+        );
+    }
+    read.base_qualities = qualities;
+}
+
+/// `SAMRecord.getBaseQualityString()` for a line of SAM text, which has no character for a quality
+/// above 93.
+pub fn ask_for_quality_string(read: &BamRecord) {
+    let mut qualities = read.base_qualities.iter();
+    if let Some(quality) = qualities.find(|quality| **quality > MAX_SAM_QUAL_SCORE) {
+        throw(
+            "java.lang.IllegalArgumentException",
+            format!("Cannot encode phred score: {quality}"),
+        );
+    }
+}
+
 pub fn mapping_quality(read: &BamRecord) -> u8 {
     read.mapping_quality
 }
@@ -138,6 +164,36 @@ pub fn mapping_quality(read: &BamRecord) -> u8 {
 /// `RG` is `rg_absent` passes `HasReadGroupReadFilter` on a header that has never heard of it.
 /// The conformance corpus now carries exactly that record, and the reference keeps it.
 pub fn has_read_group(read: &BamRecord) -> bool {
+    read_group(read, |_| ()).is_some()
+}
+
+/// `f` of `SAMRecordToGATKReadAdapter.getReadGroup`, or `None` for a read that names none. Java casts
+/// the attribute to a string, and throws where it is anything else.
+pub fn read_group<T>(read: &BamRecord, f: impl FnOnce(&str) -> T) -> Option<T> {
+    let tag = Tag::new(b"RG");
     // Asked of the block itself: iterating would parse every tag of every read.
-    read.tags.contains(Tag::new(b"RG"))
+    let group = read.tags.with_str(tag, |id| id.map(f));
+    group.or_else(|| read.tags.get(tag).map(|value| not_a_string(value)))
+}
+
+#[cold]
+fn not_a_string(value: &TagValue) -> ! {
+    let class = match value {
+        TagValue::Char(_) => "java.lang.Character",
+        TagValue::Int(value) if i32::try_from(*value).is_ok() => "java.lang.Integer",
+        TagValue::Int(_) => "java.lang.Long",
+        TagValue::Float(_) => "java.lang.Float",
+        TagValue::Str(_) => "java.lang.String",
+        TagValue::ByteArray { .. } => "[B",
+        TagValue::ShortArray { .. } => "[S",
+        TagValue::IntArray { .. } => "[I",
+        TagValue::FloatArray(_) => "[F",
+    };
+    throw(
+        "java.lang.ClassCastException",
+        format!(
+            "class {class} cannot be cast to class java.lang.String ({class} and java.lang.String \
+             are in module java.base of loader 'bootstrap')"
+        ),
+    )
 }

@@ -39,8 +39,6 @@ const BCF_FLOAT_MISSING: u32 = 0x7f80_0001;
 const VAR_NUM: i32 = i32::MAX;
 /// `GenomicsDBImportConfig`'s default, which `GenomicsDBImport` does not change.
 const CELLS_PER_TILE: usize = 1000;
-/// Tiles compressed together, one attribute per thread: enough work per thread to pay for it.
-const TILES_PER_BATCH: usize = 16;
 
 // ---------------------------------------------------------------------------------------------
 // vidmap.json and callset.json
@@ -1228,8 +1226,40 @@ pub struct Cell {
     row: i64,
     column: i64,
     end: i64,
-    /// Shared where every plain line has the same bytes.
-    attributes: Arc<Vec<Arc<[u8]>>>,
+    /// As a [`Packer`] left them, shared with the copy at the interval's end.
+    attributes: Arc<[u8]>,
+}
+
+/// Lays a cell's attributes out in one allocation: where each ends, as a `u32`, then their bytes.
+pub struct Packer {
+    packed: Vec<u8>,
+    /// How many bytes the ends take, and how many of them are written.
+    ends: usize,
+    written: usize,
+}
+
+impl Packer {
+    pub fn new(schema: &Schema) -> Packer {
+        let ends = 4 * schema.attributes.len();
+        Packer {
+            packed: vec![0; ends],
+            ends,
+            written: 0,
+        }
+    }
+
+    /// Leaves an unfinished cell.
+    fn start(&mut self) {
+        self.packed.truncate(self.ends);
+        self.written = 0;
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.packed.extend_from_slice(bytes);
+        let end = (self.packed.len() - self.ends) as u32;
+        self.packed[self.written..self.written + 4].copy_from_slice(&end.to_le_bytes());
+        self.written += 4;
+    }
 }
 
 /// A plain reference block line, `CHROM POS . REF <NON_REF> . . END=n GT:DP:GQ:MIN_DP:PL
@@ -1238,15 +1268,13 @@ pub struct Cell {
 /// record, without decoding it.
 pub struct PlainCells {
     slots: Vec<PlainSlot>,
-    /// A record with a plain line's alleles, for the value counts the encoders check.
-    template: VariantContext,
 }
 
 enum PlainSlot {
-    Bytes(Arc<[u8]>),
+    Bytes(Vec<u8>),
     Ref,
-    /// DP, GQ, PL and MIN_DP: the attribute, and the line's value of it.
-    Format(usize, PlainValue),
+    /// DP, GQ, PL and MIN_DP, whose cell value is the line's integers.
+    Format(PlainValue),
 }
 
 #[derive(Clone, Copy)]
@@ -1258,14 +1286,23 @@ enum PlainValue {
 }
 
 impl Cell {
-    /// The cell's first column, its start on the contig past `contig_offset`.
-    pub fn column(&self) -> i64 {
-        self.column
-    }
-
     /// The cell's last column.
     pub fn end(&self) -> i64 {
         self.end
+    }
+
+    /// Where each of its `count` attributes ends among their bytes.
+    fn ends(&self, count: usize) -> impl Iterator<Item = u32> + '_ {
+        let (ends, _) = self.attributes[..4 * count].as_chunks();
+        ends.iter().copied().map(u32::from_le_bytes)
+    }
+
+    /// The bytes of the attribute `at` of `count`.
+    fn attribute(&self, at: usize, count: usize) -> &[u8] {
+        let (ends, bytes) = self.attributes.split_at(4 * count);
+        let (ends, _) = ends.as_chunks();
+        let end = |at: usize| u32::from_le_bytes(ends[at]) as usize;
+        &bytes[at.checked_sub(1).map_or(0, end)..end(at)]
     }
 }
 
@@ -1274,7 +1311,7 @@ impl PlainCells {
     /// cell the decoded record's path must make (and refuse).
     pub fn cell(
         &self,
-        schema: &Schema,
+        packer: &mut Packer,
         line: &str,
         contig: &str,
         row: i64,
@@ -1312,7 +1349,7 @@ impl PlainCells {
         }
         let dp = number(dp)? as i32;
         let gq = number(gq)? as i32;
-        number(min_dp)?;
+        let min_dp = number(min_dp)? as i32;
         let pl = [
             number(pl[0])? as i32,
             number(pl[1])? as i32,
@@ -1323,41 +1360,24 @@ impl PlainCells {
         if end < column {
             return None;
         }
-        let mut attributes = Vec::with_capacity(self.slots.len());
+        packer.start();
         for slot in &self.slots {
-            attributes.push(match slot {
-                PlainSlot::Bytes(bytes) => bytes.clone(),
-                PlainSlot::Ref => Arc::from(reference.as_bytes()),
-                PlainSlot::Format(at, value) => {
-                    let attribute = &schema.attributes[*at];
-                    let Source::Format { vcf_name } = &attribute.source else {
-                        return None;
-                    };
-                    let (line_type, number) = schema.format.get(vcf_name)?;
-                    let encoded = match value {
-                        PlainValue::Dp => {
-                            encode_int_accessor(vcf_name, &[dp], number, &self.template)
-                        }
-                        PlainValue::Gq => {
-                            encode_int_accessor(vcf_name, &[gq], number, &self.template)
-                        }
-                        PlainValue::Pl => {
-                            encode_int_accessor(vcf_name, &pl, number, &self.template)
-                        }
-                        PlainValue::MinDp => {
-                            encode_extended(vcf_name, min_dp, *line_type, number, &self.template)
-                        }
-                    }
-                    .ok()?;
-                    Arc::from(cell_bytes(vcf_name, encoded, *line_type, number, attribute).ok()?)
+            match slot {
+                PlainSlot::Bytes(bytes) => packer.push(bytes),
+                PlainSlot::Ref => packer.push(reference.as_bytes()),
+                PlainSlot::Format(PlainValue::Dp) => packer.push(&dp.to_le_bytes()),
+                PlainSlot::Format(PlainValue::Gq) => packer.push(&gq.to_le_bytes()),
+                PlainSlot::Format(PlainValue::MinDp) => packer.push(&min_dp.to_le_bytes()),
+                PlainSlot::Format(PlainValue::Pl) => {
+                    packer.push(pl.map(i32::to_le_bytes).as_flattened());
                 }
-            });
+            }
         }
         Some(Cell {
             row,
             column,
             end,
-            attributes: Arc::new(attributes),
+            attributes: Arc::from(&packer.packed[..]),
         })
     }
 }
@@ -1387,49 +1407,58 @@ impl Schema {
             htsjdk_vcf::genotypes_context::GenotypesContext::new(vec![genotype.clone()]);
         // Every check the decoded record's path makes of a plain record, none of which looks at
         // its values, passes.
-        self.cell(&template, 0, 0).ok()?;
+        self.cell(&mut Packer::new(self), &template, 0, 0).ok()?;
         let mut slots = Vec::with_capacity(self.attributes.len());
-        for (at, attribute) in self.attributes.iter().enumerate() {
-            slots.push(match &attribute.source {
-                Source::Ref => PlainSlot::Ref,
+        for attribute in &self.attributes {
+            let bytes = self
+                .attribute_bytes(
+                    attribute,
+                    &template,
+                    Some(&genotype),
+                    "A",
+                    &["<NON_REF>".to_string()],
+                )
+                .ok()?;
+            let value = match &attribute.source {
                 Source::Info { vcf_name, .. } if vcf_name == "END" => return None,
+                Source::Ref => {
+                    slots.push(PlainSlot::Ref);
+                    continue;
+                }
                 Source::Format { vcf_name } => match vcf_name.as_str() {
-                    "DP" => PlainSlot::Format(at, PlainValue::Dp),
-                    "GQ" => PlainSlot::Format(at, PlainValue::Gq),
-                    "PL" => PlainSlot::Format(at, PlainValue::Pl),
-                    "MIN_DP" => PlainSlot::Format(at, PlainValue::MinDp),
-                    _ => PlainSlot::Bytes(
-                        self.attribute_bytes(
-                            attribute,
-                            &template,
-                            Some(&genotype),
-                            "A",
-                            &["<NON_REF>".to_string()],
-                        )
-                        .ok()?
-                        .into(),
-                    ),
+                    "DP" => Some((PlainValue::Dp, &[1i32][..])),
+                    "GQ" => Some((PlainValue::Gq, &[1][..])),
+                    "PL" => Some((PlainValue::Pl, &[0, 1, 2][..])),
+                    "MIN_DP" => Some((PlainValue::MinDp, &[1][..])),
+                    _ => None,
                 },
                 // END, ALT, ID, QUAL, FILTER and the INFO a plain line lacks are the same for
                 // every plain line.
-                _ => PlainSlot::Bytes(
-                    self.attribute_bytes(
-                        attribute,
-                        &template,
-                        Some(&genotype),
-                        "A",
-                        &["<NON_REF>".to_string()],
-                    )
-                    .ok()?
-                    .into(),
-                ),
+                _ => None,
+            };
+            slots.push(match value {
+                None => PlainSlot::Bytes(bytes),
+                Some((value, numbers)) => {
+                    // A header may declare one as something else than integers.
+                    let integers = numbers.iter().flat_map(|value| value.to_le_bytes());
+                    if !integers.eq(bytes) {
+                        return None;
+                    }
+                    PlainSlot::Format(value)
+                }
             });
         }
-        Some(PlainCells { slots, template })
+        Some(PlainCells { slots })
     }
 
     /// `VCF2Binary::convert_VCF_to_binary_for_callset` for the single sample of a stream.
-    pub fn cell(&self, vc: &VariantContext, row: i64, contig_offset: i64) -> Result<Cell, Reason> {
+    pub fn cell(
+        &self,
+        packer: &mut Packer,
+        vc: &VariantContext,
+        row: i64,
+        contig_offset: i64,
+    ) -> Result<Cell, Reason> {
         // What `VCFEncoder` refuses before anything is written.
         for (key, _) in &vc.attributes {
             if !self.info.contains_key(key) {
@@ -1501,21 +1530,15 @@ impl Schema {
             ));
         }
 
-        let mut attributes = Vec::with_capacity(self.attributes.len());
+        packer.start();
         for attribute in &self.attributes {
-            attributes.push(Arc::from(self.attribute_bytes(
-                attribute,
-                vc,
-                genotype,
-                &reference,
-                &alternates,
-            )?));
+            packer.push(&self.attribute_bytes(attribute, vc, genotype, &reference, &alternates)?);
         }
         Ok(Cell {
             row,
             column,
             end,
-            attributes: Arc::new(attributes),
+            attributes: Arc::from(&packer.packed[..]),
         })
     }
 
@@ -2117,6 +2140,36 @@ fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
     })
 }
 
+/// [`zlib_deflate`] of a tile's column, or the answer a thread kept: the attributes no cell of a tile
+/// has give the bytes they gave for the tile before, and those always set together share their
+/// offsets.
+fn deflate_column(data: &[u8]) -> Vec<u8> {
+    /// More than a tile has columns.
+    const KEPT: usize = 64;
+    thread_local! {
+        /// Columns and their compressed bytes, the last used at the back.
+        static LAST: std::cell::RefCell<std::collections::VecDeque<(Vec<u8>, Vec<u8>)>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+    LAST.with_borrow_mut(|last| {
+        let column = match last.iter().position(|(raw, _)| raw == data) {
+            Some(at) => last.remove(at).expect("just found"),
+            None => {
+                let (mut raw, _) = (last.len() == KEPT)
+                    .then(|| last.pop_front())
+                    .flatten()
+                    .unwrap_or_default();
+                raw.clear();
+                raw.extend_from_slice(data);
+                (raw, zlib_deflate(data, 15))
+            }
+        };
+        let file = column.1.clone();
+        last.push_back(column);
+        file
+    })
+}
+
 /// A gzip stream (windowBits 15 + 16, the default level) deflated a megabyte at a time.
 struct Gzip {
     stream: Box<std::mem::MaybeUninit<libz_rs_sys::z_stream>>,
@@ -2200,189 +2253,161 @@ impl Drop for Gzip {
     }
 }
 
-/// The delta filter TileDB applies before gzip to a tile of offsets (`stride` 1) or of coordinates
-/// (`stride` 2), each stream starting from zero.
-fn delta_encode(values: &[i64], stride: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 8);
-    let mut previous = vec![0i64; stride];
-    for (index, value) in values.iter().enumerate() {
-        let slot = index % stride;
-        out.extend_from_slice(&value.wrapping_sub(previous[slot]).to_le_bytes());
-        previous[slot] = *value;
-    }
-    out
+/// A whole tile, for any thread to [`encode`](Schema::encode).
+pub struct Tile {
+    cells: Vec<Cell>,
+    /// How long each attribute is before it.
+    positions: Vec<i64>,
 }
 
-/// `WriteState` and `BookKeeping` for one fragment, written to `directory` a tile at a time as
-/// the cells come: only the tile being filled and the book-keeping are held. Nothing is created
-/// when no cell comes, since TileDB then leaves no fragment behind.
+/// The cells gathered into tiles, in the order they come.
+pub struct Tiles {
+    cells: Vec<Cell>,
+    positions: Vec<i64>,
+}
+
+impl Tiles {
+    pub fn new(schema: &Schema) -> Tiles {
+        Tiles {
+            cells: Vec::new(),
+            positions: vec![0; schema.attributes.len()],
+        }
+    }
+
+    /// Takes a cell in; the tile it fills, if it does.
+    pub fn push(&mut self, cell: Cell) -> Option<Tile> {
+        self.cells.push(cell);
+        (self.cells.len() == CELLS_PER_TILE)
+            .then(|| self.rest())
+            .flatten()
+    }
+
+    /// The cells since the last tile, the fragment's last one.
+    pub fn rest(&mut self) -> Option<Tile> {
+        let cells = std::mem::take(&mut self.cells);
+        if cells.is_empty() {
+            return None;
+        }
+        self.cells.reserve_exact(CELLS_PER_TILE);
+        let positions = self.positions.clone();
+        for cell in &cells {
+            let mut start = 0;
+            let ends = cell.ends(self.positions.len());
+            for (position, end) in self.positions.iter_mut().zip(ends) {
+                *position += i64::from(end - start);
+                start = end;
+            }
+        }
+        Some(Tile { cells, positions })
+    }
+}
+
+/// A tile compressed.
+pub struct EncodedTile {
+    /// Its MBR, then its first and last coordinates.
+    mbr: [i64; 4],
+    bounds: [i64; 4],
+    cells: usize,
+    /// Each attribute's part, then the coordinates'.
+    columns: Vec<EncodedColumn>,
+}
+
 /// One tile of an attribute compressed: its data file's bytes, and for a variable-length
 /// attribute the size of its data and that data compressed, if any.
-struct EncodedTile {
+struct EncodedColumn {
     file: Vec<u8>,
     var: Option<(usize, Option<Vec<u8>>)>,
 }
 
-/// `work(0..jobs)` on up to as many threads as there are cores, the results in job order.
-fn parallel_map<T: Send + Sync>(jobs: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .min(jobs);
-    if threads <= 1 {
-        return (0..jobs).map(work).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<std::sync::OnceLock<T>> =
-        (0..jobs).map(|_| std::sync::OnceLock::new()).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                let job = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if job >= jobs {
-                    break;
+impl Schema {
+    /// `tile` as TileDB compresses it. Offsets and coordinates go through its delta filter first,
+    /// each stream starting from zero.
+    pub fn encode(&self, tile: &Tile) -> EncodedTile {
+        let count = self.attributes.len();
+        let cells = &tile.cells;
+        let mut columns = Vec::with_capacity(count + 1);
+        let (mut data, mut offsets) = (Vec::new(), Vec::new());
+        for (at, attribute) in self.attributes.iter().enumerate() {
+            data.clear();
+            if attribute.is_var() {
+                offsets.clear();
+                // Each offset as its distance from the one before, the first from zero.
+                let (mut offset, mut last) = (tile.positions[at], 0);
+                for cell in cells {
+                    offsets.extend_from_slice(&(offset - last).to_le_bytes());
+                    let bytes = cell.attribute(at, count);
+                    data.extend_from_slice(bytes);
+                    last = offset;
+                    offset += bytes.len() as i64;
                 }
-                let _ = slots[job].set(work(job));
-            });
-        }
-    });
-    slots
-        .into_iter()
-        .map(|slot| slot.into_inner().expect("every job ran"))
-        .collect()
-}
-
-/// Compresses a batch of whole tiles, each attribute on its own thread, and appends each file's
-/// tiles in order, so the bytes do not depend on the threads.
-fn write_batch(
-    schema: &Schema,
-    directory: &std::path::Path,
-    files_all: &mut [AttributeFiles],
-    coordinates: &mut AttributeFiles,
-    cells: &[Cell],
-) -> Result<(), Reason> {
-    let tiles: Vec<&[Cell]> = cells.chunks(CELLS_PER_TILE).collect();
-    // Each attribute's tiles, and the coordinates', are compressed on their own thread; each
-    // file is written in tile order after, so the bytes do not depend on the threads.
-    let positions: Vec<i64> = files_all.iter().map(|files| files.position).collect();
-    let count = schema.attributes.len();
-    let tiles_ref = &tiles;
-    let encoded = parallel_map(count + 1, |job| -> Vec<EncodedTile> {
-        if job == count {
-            return tiles_ref
-                .iter()
-                .map(|tile| {
-                    let mut values = Vec::with_capacity(tile.len() * 2);
-                    for cell in tile.iter() {
-                        values.push(cell.row);
-                        values.push(cell.column);
-                    }
-                    EncodedTile {
-                        file: zlib_deflate(&delta_encode(&values, 2), 15),
-                        var: None,
-                    }
-                })
-                .collect();
-        }
-        let attribute = &schema.attributes[job];
-        let mut position = positions[job];
-        tiles_ref
-            .iter()
-            .map(|tile| {
-                if attribute.is_var() {
-                    let mut offsets = Vec::with_capacity(tile.len());
-                    let mut data = Vec::new();
-                    for cell in tile.iter() {
-                        offsets.push(position + data.len() as i64);
-                        data.extend_from_slice(&cell.attributes[job]);
-                    }
-                    position += data.len() as i64;
-                    let var = (!data.is_empty()).then(|| zlib_deflate(&data, 15));
-                    EncodedTile {
-                        file: zlib_deflate(&delta_encode(&offsets, 1), 15),
-                        var: Some((data.len(), var)),
-                    }
-                } else {
-                    let mut data = Vec::new();
-                    for cell in tile.iter() {
-                        if matches!(attribute.source, Source::End) {
-                            data.extend_from_slice(&cell.end.to_le_bytes());
-                        } else {
-                            data.extend_from_slice(&cell.attributes[job]);
-                        }
-                    }
-                    EncodedTile {
-                        file: zlib_deflate(&data, 15),
-                        var: None,
+                let var = (!data.is_empty()).then(|| deflate_column(&data));
+                columns.push(EncodedColumn {
+                    file: deflate_column(&offsets),
+                    var: Some((data.len(), var)),
+                });
+            } else {
+                for cell in cells {
+                    if matches!(attribute.source, Source::End) {
+                        data.extend_from_slice(&cell.end.to_le_bytes());
+                    } else {
+                        data.extend_from_slice(cell.attribute(at, count));
                     }
                 }
-            })
-            .collect()
-    });
-    for (index, encoded_tiles) in encoded.into_iter().enumerate() {
-        for encoded in encoded_tiles {
-            if index == count {
-                coordinates.tile_sizes.push(tile_size(encoded.file.len())?);
-                append(
-                    &mut coordinates.file,
-                    || directory.join("__coords.tdb"),
-                    &encoded.file,
-                )?;
-                continue;
+                columns.push(EncodedColumn {
+                    file: deflate_column(&data),
+                    var: None,
+                });
             }
-            let attribute = &schema.attributes[index];
-            let files = &mut files_all[index];
-            if let Some((length, var)) = encoded.var {
-                files.position += length as i64;
-                files.var_sizes.push(tile_size(length)?);
-                let mut var_size = 0;
-                if let Some(var) = var {
-                    append(
-                        &mut files.var_file,
-                        || directory.join(format!("{}_var.tdb", attribute.name)),
-                        &var,
-                    )?;
-                    var_size = var.len();
-                }
-                files.var_tile_sizes.push(tile_size(var_size)?);
-            }
-            append(
-                &mut files.file,
-                || directory.join(format!("{}.tdb", attribute.name)),
-                &encoded.file,
-            )?;
-            files.tile_sizes.push(tile_size(encoded.file.len())?);
+        }
+        // The coordinates, a row and a column each, as their distances from the cell before.
+        data.clear();
+        let (mut row, mut column) = (0, 0);
+        for cell in cells {
+            data.extend_from_slice(&(cell.row - row).to_le_bytes());
+            data.extend_from_slice(&(cell.column - column).to_le_bytes());
+            (row, column) = (cell.row, cell.column);
+        }
+        columns.push(EncodedColumn {
+            file: deflate_column(&data),
+            var: None,
+        });
+        let rows = cells.iter().map(|cell| cell.row);
+        let positions = cells.iter().map(|cell| cell.column);
+        let (first, last) = (&cells[0], &cells[cells.len() - 1]);
+        EncodedTile {
+            mbr: [
+                rows.clone().min().unwrap_or(0),
+                rows.max().unwrap_or(0),
+                positions.clone().min().unwrap_or(0),
+                positions.max().unwrap_or(0),
+            ],
+            bounds: [first.row, first.column, last.row, last.column],
+            cells: cells.len(),
+            columns,
         }
     }
-    Ok(())
 }
 
-/// The thread that compresses and writes the batches while the next one is read.
-type Worker = (
-    std::sync::mpsc::SyncSender<Vec<Cell>>,
-    std::thread::JoinHandle<Result<(Vec<AttributeFiles>, AttributeFiles), Reason>>,
-);
-
+/// `WriteState` and `BookKeeping` for one fragment, written to `directory` a tile at a time: only
+/// the book-keeping is held. Nothing is created when no tile comes, since TileDB then leaves no
+/// fragment behind.
 pub struct FragmentWriter<'s> {
     schema: &'s Schema,
     directory: PathBuf,
-    tile: Vec<Cell>,
     tiles: i64,
     /// Each tile's MBR and its first and last coordinates.
     mbrs: Vec<u8>,
     bounds: Vec<u8>,
-    /// Per attribute: its files once opened, how long each is, and where its var data stands.
+    /// Per attribute: its files once opened, and the sizes of what is in them.
     files: Vec<AttributeFiles>,
     coordinates: AttributeFiles,
     last_tile_cells: i64,
-    worker: Option<Worker>,
 }
 
 #[derive(Default)]
 struct AttributeFiles {
     file: Option<std::io::BufWriter<std::fs::File>>,
     var_file: Option<std::io::BufWriter<std::fs::File>>,
-    position: i64,
     /// Per tile, the compressed size in the file, then in the var file, then the var data's size:
     /// the book-keeping's offsets and sizes, held as `u32`s since they are kept for the whole run.
     tile_sizes: Vec<u32>,
@@ -2419,7 +2444,6 @@ impl<'s> FragmentWriter<'s> {
         FragmentWriter {
             schema,
             directory,
-            tile: Vec::with_capacity(CELLS_PER_TILE),
             tiles: 0,
             mbrs: Vec::new(),
             bounds: Vec::new(),
@@ -2428,87 +2452,60 @@ impl<'s> FragmentWriter<'s> {
                 .collect(),
             coordinates: AttributeFiles::default(),
             last_tile_cells: 0,
-            worker: None,
         }
     }
 
-    pub fn push(&mut self, cell: Cell) -> Result<(), Reason> {
-        self.tile.push(cell);
-        if self.tile.len() == CELLS_PER_TILE * TILES_PER_BATCH {
-            self.write_tile()?;
-        }
-        Ok(())
-    }
-
-    fn write_tile(&mut self) -> Result<(), Reason> {
-        if self.tile.is_empty() {
-            return Ok(());
-        }
+    /// Writes the fragment's next tile.
+    pub fn append(&mut self, tile: EncodedTile) -> Result<(), Reason> {
         if self.tiles == 0 {
             std::fs::create_dir_all(&self.directory)
                 .map_err(|error| format!("Creating the fragment failed ({error})."))?;
         }
-        let cells = std::mem::take(&mut self.tile);
-        let tiles: Vec<&[Cell]> = cells.chunks(CELLS_PER_TILE).collect();
-        let put = |out: &mut Vec<u8>, value: i64| out.extend_from_slice(&value.to_le_bytes());
-        for tile in &tiles {
-            let rows = tile.iter().map(|cell| cell.row);
-            let columns = tile.iter().map(|cell| cell.column);
-            put(&mut self.mbrs, rows.clone().min().unwrap_or(0));
-            put(&mut self.mbrs, rows.max().unwrap_or(0));
-            put(&mut self.mbrs, columns.clone().min().unwrap_or(0));
-            put(&mut self.mbrs, columns.max().unwrap_or(0));
-            let (first, last) = (&tile[0], &tile[tile.len() - 1]);
-            put(&mut self.bounds, first.row);
-            put(&mut self.bounds, first.column);
-            put(&mut self.bounds, last.row);
-            put(&mut self.bounds, last.column);
-        }
-
-        self.tiles += tiles.len() as i64;
-        self.last_tile_cells = tiles[tiles.len() - 1].len() as i64;
-        drop(tiles);
-        if self.worker.is_none() {
-            let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<Cell>>(1);
-            let schema = self.schema.clone();
-            let directory = self.directory.clone();
-            let mut files = std::mem::take(&mut self.files);
-            let mut coordinates = std::mem::take(&mut self.coordinates);
-            let handle = std::thread::spawn(move || {
-                for cells in receiver {
-                    write_batch(&schema, &directory, &mut files, &mut coordinates, &cells)?;
+        self.tiles += 1;
+        self.last_tile_cells = tile.cells as i64;
+        let put = |out: &mut Vec<u8>, values: [i64; 4]| {
+            out.extend_from_slice(values.map(i64::to_le_bytes).as_flattened());
+        };
+        put(&mut self.mbrs, tile.mbr);
+        put(&mut self.bounds, tile.bounds);
+        let directory = &self.directory;
+        let names = (self.schema.attributes.iter()).map(|attribute| attribute.name.as_str());
+        let files = self
+            .files
+            .iter_mut()
+            .chain(std::iter::once(&mut self.coordinates));
+        for ((column, files), name) in tile
+            .columns
+            .iter()
+            .zip(files)
+            .zip(names.chain(["__coords"]))
+        {
+            if let Some((length, var)) = &column.var {
+                files.var_sizes.push(tile_size(*length)?);
+                let mut var_size = 0;
+                if let Some(var) = var {
+                    append(
+                        &mut files.var_file,
+                        || directory.join(format!("{name}_var.tdb")),
+                        var,
+                    )?;
+                    var_size = var.len();
                 }
-                Ok((files, coordinates))
-            });
-            self.worker = Some((sender, handle));
-        }
-        let (sender, _) = self.worker.as_ref().expect("just started");
-        if sender.send(cells).is_err() {
-            // The worker stopped on an error: it is the one to report.
-            self.join_worker()?;
-            return Err("Writing the fragment failed (its writer stopped).".to_string());
-        }
-        Ok(())
-    }
-
-    /// The last tile and the book-keeping; whether a fragment was written.
-    /// Waits for the worker and takes the files back.
-    fn join_worker(&mut self) -> Result<(), Reason> {
-        if let Some((sender, handle)) = self.worker.take() {
-            drop(sender);
-            let (files, coordinates) = handle
-                .join()
-                .map_err(|_| "Writing the fragment failed (its writer stopped).".to_string())??;
-            self.files = files;
-            self.coordinates = coordinates;
+                files.var_tile_sizes.push(tile_size(var_size)?);
+            }
+            append(
+                &mut files.file,
+                || directory.join(format!("{name}.tdb")),
+                &column.file,
+            )?;
+            files.tile_sizes.push(tile_size(column.file.len())?);
         }
         Ok(())
     }
 
+    /// The book-keeping; whether a fragment was written.
     pub fn finish(mut self) -> Result<bool, Reason> {
         use std::io::Write;
-        self.write_tile()?;
-        self.join_worker()?;
         if self.tiles == 0 {
             return Ok(false);
         }
@@ -2674,6 +2671,23 @@ mod tests {
         assert_eq!(three.coalesce(3), arrays);
     }
 
+    /// Columns that come back soon, late or changed by a byte.
+    #[test]
+    fn a_kept_column_is_the_one_compressed() {
+        let column = |k: usize| vec![(k % 251) as u8; 100 + k % 90];
+        for k in (0..70).chain([69, 69, 3, 10, 10]).chain(0..70) {
+            assert_eq!(
+                deflate_column(&column(k)),
+                zlib_deflate(&column(k), 15),
+                "{k}"
+            );
+        }
+        let mut changed = column(69);
+        changed[99] ^= 1;
+        assert_eq!(deflate_column(&changed), zlib_deflate(&changed, 15));
+        assert_eq!(deflate_column(&[]), zlib_deflate(&[], 15));
+    }
+
     /// A plain line's cell made from its text is the decoded record's cell; a line the plain path
     /// leaves goes to the decoder. Each case is a one-character change to a plain line.
     #[test]
@@ -2683,6 +2697,7 @@ mod tests {
         let vid = vid_map(&file.header.lines).expect("a vid map");
         let schema = Schema::new(&vid, &file.header.lines).expect("a schema");
         let plain = schema.plain_cells().expect("plain lines have cells");
+        let mut packer = Packer::new(&schema);
         let line = "chr20\t60013\t.\tC\t<NON_REF>\t.\t.\tEND=60051\tGT:DP:GQ:MIN_DP:PL\t0/0:5:12:4:0,12,129";
         let mut lines = vec![line.to_string()];
         for (at, _) in line.char_indices() {
@@ -2706,14 +2721,14 @@ mod tests {
         }
         let mut taken = 0;
         for line in &lines {
-            let Some(fast) = plain.cell(&schema, line, "chr20", 3, 1000) else {
+            let Some(fast) = plain.cell(&mut packer, line, "chr20", 3, 1000) else {
                 continue;
             };
             taken += 1;
             let decoded = htsjdk_vcf::reader::read_vcf(&format!("{header}{line}\n"))
                 .unwrap_or_else(|failure| panic!("{line}: {}", failure.error.message()));
             let slow = schema
-                .cell(&decoded.records[0], 3, 1000)
+                .cell(&mut packer, &decoded.records[0], 3, 1000)
                 .unwrap_or_else(|reason| panic!("{line}: {reason}"));
             assert_eq!(
                 (fast.row, fast.column, fast.end, &*fast.attributes),
@@ -2747,6 +2762,7 @@ mod tests {
         let vid = vid_map(&file.header.lines).expect("a vid map");
         let schema = Schema::new(&vid, &file.header.lines).expect("a schema");
         let plain = schema.plain_cells().expect("plain lines have cells");
+        let mut packer = Packer::new(&schema);
         let header_record = &file.header;
         let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header_record);
         let samples = std::sync::Arc::<[String]>::from(header_record.samples.clone());
@@ -2755,7 +2771,7 @@ mod tests {
             let line = line.expect("a line");
             all += 1;
             let contig = line.split('\t').next().unwrap_or("");
-            let Some(fast) = plain.cell(&schema, &line, contig, 0, 0) else {
+            let Some(fast) = plain.cell(&mut packer, &line, contig, 0, 0) else {
                 continue;
             };
             taken += 1;
@@ -2786,7 +2802,7 @@ mod tests {
                 block,
                 samples.clone(),
             );
-            let slow = schema.cell(&vc, 0, 0).expect("a cell");
+            let slow = schema.cell(&mut packer, &vc, 0, 0).expect("a cell");
             assert_eq!(
                 (fast.column, fast.end, &*fast.attributes),
                 (slow.column, slow.end, &*slow.attributes),

@@ -51,6 +51,7 @@
 //! change and the `GQ` is recomputed from the `PP` rather than kept from the `PL`.
 
 use gatk_engine::math_utils::{java_math_pow, log10_sum_log10};
+use htsjdk_vcf::variant::Value;
 use jmath::gamma::log_gamma;
 use std::collections::BTreeMap;
 
@@ -98,7 +99,8 @@ pub struct Record {
     pub id: String,
     pub start: i32,
     pub alleles: Vec<Allele>,
-    /// The INFO attributes this reads: `AC`, `AN` and `MLEAC`, as they appear in the file.
+    /// The INFO attributes this reads: `AC`, `AN` and `MLEAC`, as they appear in the file, a flag
+    /// as nothing.
     pub attributes: BTreeMap<String, String>,
     pub genotypes: Vec<Genotype>,
 }
@@ -125,13 +127,24 @@ impl Record {
                 .all(|allele| allele.bases.len() == 1 && !allele.is_symbolic())
     }
 
-    fn attribute_ints(&self, key: &str) -> Option<Vec<i32>> {
-        self.attributes.get(key).map(|value| {
-            value
-                .split(',')
-                .map(|part| part.parse().expect("an integer attribute"))
-                .collect()
-        })
+    /// `getAlleleCounts`: AC's or MLEAC's `text`, one count for each alternate.
+    fn allele_counts(&self, text: &str) -> Result<Vec<i32>, Refused> {
+        if text.is_empty() {
+            return Err(Refused::Flag);
+        }
+        if text.split(',').count() + 1 != self.alleles.len() {
+            return Err(Refused::Counts { start: self.start });
+        }
+        text.split(',').map(integer).collect()
+    }
+
+    /// `getAttributeAsInt(AN, -1)`, for the `text` of one.
+    fn allele_number(text: &str) -> Result<i32, Refused> {
+        match text {
+            "" => Err(Refused::NotAString("java.lang.Boolean")),
+            _ if text.contains(',') => Err(Refused::NotAString("java.util.ArrayList")),
+            _ => integer(text),
+        }
     }
 
     /// `getCalledChrCount(allele)` over the genotypes.
@@ -149,6 +162,12 @@ impl Record {
             .map(|genotype| genotype.alleles.len() as i32)
             .sum()
     }
+}
+
+/// `Integer.parseInt`.
+fn integer(text: &str) -> Result<i32, Refused> {
+    text.parse()
+        .map_err(|_| Refused::NotAnInteger(text.to_string()))
 }
 
 /// `PosteriorProbabilitiesOptions`.
@@ -327,10 +346,15 @@ fn remap_alleles(record: &Record, common_ref: &Allele) -> Vec<Allele> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
     /// `getAlleleCounts`: a record at `start` whose AC or MLEAC has not one value for each
-    /// alternate. A `UserException`.
+    /// alternate.
     Counts { start: i32 },
-    /// `determineReferenceAllele`: two references of one length that differ. An
-    /// `IllegalStateException`.
+    /// `extractInts`: an AC or MLEAC that is a flag.
+    Flag,
+    /// `Integer.parseInt`: a count that is no integer.
+    NotAnInteger(String),
+    /// `getAttributeAsInt`: an AN of this class, a flag's or a list's.
+    NotAString(&'static str),
+    /// `determineReferenceAllele`: two references of one length that differ.
     References {
         start: i32,
         first: String,
@@ -339,12 +363,29 @@ pub enum Refused {
 }
 
 impl Refused {
+    /// The exception's class.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Refused::Counts { .. } => "org.broadinstitute.hellbender.exceptions.UserException",
+            Refused::Flag => "java.lang.IllegalArgumentException",
+            Refused::NotAnInteger(_) => "java.lang.NumberFormatException",
+            Refused::NotAString(_) => "java.lang.ClassCastException",
+            Refused::References { .. } => "java.lang.IllegalStateException",
+        }
+    }
+
     /// The exception's message, for a record of `contig`.
     pub fn message(&self, contig: &str) -> String {
         match self {
             Refused::Counts { start } => format!(
                 "Variant does not contain the same number of MLE allele counts as alternate \
                  alleles for record at {contig}:{start}"
+            ),
+            Refused::Flag => "VCF does not have properly formatted MLEAC or AC.".to_string(),
+            Refused::NotAnInteger(text) => format!("For input string: \"{text}\""),
+            Refused::NotAString(class) => format!(
+                "class {class} cannot be cast to class java.lang.String ({class} and \
+                 java.lang.String are in module java.base of loader 'bootstrap')"
             ),
             Refused::References {
                 start,
@@ -368,20 +409,13 @@ pub fn add_allele_counts(
     remapped: &[Allele],
     use_ac: bool,
 ) -> Result<(), Refused> {
-    let allele_counts: Vec<i32> = if record.attributes.contains_key("MLEAC") && !use_ac {
-        record.attribute_ints("MLEAC").expect("an MLEAC")
-    } else if record.attributes.contains_key("AC") {
-        record.attribute_ints("AC").expect("an AC")
-    } else {
-        (1..record.alleles.len())
+    let mleac = record.attributes.get("MLEAC").filter(|_| !use_ac);
+    let allele_counts: Vec<i32> = match mleac.or(record.attributes.get("AC")) {
+        Some(text) => record.allele_counts(text)?,
+        None => (1..record.alleles.len())
             .map(|index| record.called_chr_count(index))
-            .collect()
+            .collect(),
     };
-    if allele_counts.len() + 1 != record.alleles.len() {
-        return Err(Refused::Counts {
-            start: record.start,
-        });
-    }
     let alternate_sum: i32 = allele_counts.iter().sum();
 
     for (index, allele) in record.alleles.iter().enumerate() {
@@ -389,7 +423,7 @@ pub fn add_allele_counts(
             // The reference count is never written down, so it is AN minus the alternates, and
             // floored at zero because an MLEAC can exceed the AN.
             let total = match record.attributes.get("AN") {
-                Some(value) => value.parse::<i32>().expect("an AN"),
+                Some(text) => Record::allele_number(text)?,
                 None => record.called_chr_count_total(),
             };
             (total - alternate_sum).max(0)
@@ -673,10 +707,23 @@ pub fn apply(
 
 /// One record as the posteriors read it: the alleles, the counts in INFO, and the genotypes.
 pub fn record_from_vc(vc: &htsjdk_vcf::variant::VariantContext) -> Record {
+    record_with(vc, &vc.genotypes)
+}
+
+/// [`record_from_vc`] with these `genotypes`, none for a caller that needs none of the record's.
+pub fn record_with(
+    vc: &htsjdk_vcf::variant::VariantContext,
+    genotypes: &[htsjdk_vcf::variant::Genotype],
+) -> Record {
     let mut attributes = std::collections::BTreeMap::new();
     for key in ["AC", "AN", "MLEAC"] {
         if let Some((_, value)) = vc.attributes.iter().find(|(name, _)| name == key) {
-            if let Some(text) = value.format() {
+            let text = match value {
+                // `getAttributeAsInt` answers its default to an AN without a value.
+                Value::Missing if key == "AN" => Some("-1".to_string()),
+                value => value.format(),
+            };
+            if let Some(text) = text {
                 attributes.insert(key.to_string(), text);
             }
         }
@@ -693,8 +740,7 @@ pub fn record_from_vc(vc: &htsjdk_vcf::variant::VariantContext) -> Record {
             })
             .collect(),
         attributes,
-        genotypes: vc
-            .genotypes
+        genotypes: genotypes
             .iter()
             .map(|genotype| Genotype {
                 sample: genotype.sample_name.clone(),

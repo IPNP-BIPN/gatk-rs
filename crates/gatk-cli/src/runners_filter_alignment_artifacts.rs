@@ -98,22 +98,23 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
         write_file(&index, b"")?;
     }
 
-    // The reads over a call, from the files' indexes; files without one are held, as GATK, which
-    // needs the index, never does.
+    // The reads over a call, from the files' indexes; a CRAM's are held.
     let sources = indexed_reads(parser).unwrap_or_default();
     let mut windows = read_windows(parser, &resolved, &sources)?;
-    let unreadable = |error: gatk_engine::reads::ReadsError| Thrown::user(format!("{error:?}"));
+    // `ReadsPathDataSource.query` refuses unless every input is indexed, which SAM text never is.
+    let unindexed = !reads_input::unindexed_inputs(parser).is_empty();
     let mut headers: Vec<SamHeader> = sources.iter().map(|one| one.header().clone()).collect();
     let mut held: Vec<BamRecord> = Vec::new();
     if sources.is_empty() {
         for path in arguments(parser, "input") {
-            let source =
-                gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
-                    .map_err(unreadable)?;
-            let filter = read_filter(parser, &resolved, source.header())?;
-            held.extend(
-                gatk_tools::read_walker::traverse(&source, &[], &filter).map_err(unreadable)?,
-            );
+            let source = open_reads(parser, std::path::Path::new(&path), None)?;
+            if !unindexed {
+                let filter = read_filter(parser, &resolved, source.header())?;
+                held.extend(
+                    gatk_tools::read_walker::traverse(&source, &[], &filter)
+                        .map_err(reads_traversal_error)?,
+                );
+            }
             headers.push(source.header().clone());
         }
     }
@@ -162,6 +163,10 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
     );
     let mut written: Vec<VariantContext> = Vec::new();
     let mut apply = |group: Vec<Call<'_>>| -> Result<(), Thrown> {
+        if unindexed {
+            let reason = "Cannot query reads data source by interval unless all files are indexed";
+            return Err(reads_input::missing_index(parser, reason));
+        }
         let (records, reads): (Vec<_>, Vec<_>) =
             (group.into_iter().map(|call| (call.record, call.reads))).unzip();
         let reads = reads.concat();
@@ -196,7 +201,7 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
             };
             let mut reads = Vec::new();
             for window in &mut windows {
-                reads.extend_from_slice(window.query(&locus).map_err(unreadable)?);
+                reads.extend_from_slice(window.query(&locus).map_err(reads_traversal_error)?);
             }
             reads.extend(
                 (held.iter())
@@ -273,7 +278,7 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
         exception: "org.broadinstitute.hellbender.exceptions.UserException",
         message: Some(format!("{error:?}")),
     })?;
-    write_variant_output(parser, &output, &rendered)?;
+    write_variant_output_indexed_by(parser, &output, &rendered, driving.index_contigs())?;
     traversal?;
     // `onTraversalSuccess` returns "SUCCESS", which `Main` prints.
     Ok(Some("SUCCESS".to_string()))

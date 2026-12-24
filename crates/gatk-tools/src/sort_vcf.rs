@@ -38,6 +38,8 @@ use htsjdk_vcf::reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
 
+use crate::picard_gather_vcfs::{assert_same_dictionary, dictionary, Sequence};
+
 /// What the tool refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SortError {
@@ -86,16 +88,6 @@ impl SortError {
     }
 }
 
-/// The contig lines of a header, as the dictionary check compares them.
-fn contig_lines(header: &VcfHeader) -> Vec<String> {
-    header
-        .lines
-        .iter()
-        .filter(|line| matches!(line, HeaderLine::Contig { .. }))
-        .map(|line| line.render())
-        .collect()
-}
-
 /// `getSampleNamesInOrder()`, which is sorted.
 fn sample_names_in_order(header: &VcfHeader) -> Vec<String> {
     let mut names = header.samples.clone();
@@ -107,27 +99,33 @@ fn sample_names_in_order(header: &VcfHeader) -> Vec<String> {
 /// the run then writes and sorts by.
 #[derive(Default)]
 pub struct Checks {
+    given_dictionary: bool,
     headers: Vec<VcfHeader>,
     samples: Option<Vec<String>>,
-    dictionary: Option<Vec<crate::picard_gather_vcfs::Sequence>>,
+    dictionary: Option<Vec<Sequence>>,
 }
 
 impl Checks {
-    pub fn new() -> Self {
-        Checks::default()
+    /// `given_dictionary` when `SEQUENCE_DICTIONARY` was given: an input still without contig lines
+    /// is then for the comparator to refuse.
+    pub fn new(given_dictionary: bool) -> Self {
+        Checks {
+            given_dictionary,
+            ..Checks::default()
+        }
     }
 
     /// The next input's header: its dictionary and its sorted samples against the first's.
     pub fn add(&mut self, header: VcfHeader) -> Result<(), SortError> {
-        let contigs = contig_lines(&header);
-        if contigs.is_empty() {
+        let contigs = dictionary(&header).unwrap_or_default();
+        if contigs.is_empty() && !self.given_dictionary {
             return Err(SortError::MissingDictionary);
         }
-        let found = crate::picard_gather_vcfs::dictionary(&header).unwrap_or_default();
         match &self.dictionary {
-            None => self.dictionary = Some(found),
-            Some(first) => crate::picard_gather_vcfs::assert_same_dictionary(first, &found)
-                .map_err(SortError::DifferentDictionaries)?,
+            None => self.dictionary = Some(contigs),
+            Some(first) => {
+                assert_same_dictionary(first, &contigs).map_err(SortError::DifferentDictionaries)?
+            }
         }
         let names = sample_names_in_order(&header);
         match &self.samples {
@@ -196,8 +194,8 @@ pub fn contig_indexes(header: &VcfHeader) -> std::collections::HashMap<String, i
 }
 
 /// `doWork()`: the whole run, every input's text in and one text out.
-pub fn sort(inputs: &[String]) -> Result<String, SortError> {
-    let mut checks = Checks::new();
+pub fn sort(inputs: &[String], given_dictionary: bool) -> Result<String, SortError> {
+    let mut checks = Checks::new(given_dictionary);
     let mut records: Vec<VariantContext> = Vec::new();
     for input in inputs {
         // `SortVcf` never looks at a sample column, so it never parses one, as `VCFFileReader` does.

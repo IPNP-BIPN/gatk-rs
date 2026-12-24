@@ -169,7 +169,7 @@ public class ClipReadsDump {
     static void reads(final Path dir, final String label) throws Exception {
         final Path output = dir.resolve("ClipReads." + label + ".bam");
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(output.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(output)) {
             for (final SAMRecord record : reader) {
                 final StringBuilder tags = new StringBuilder();
                 for (final SAMRecord.SAMTagAndValue tag : record.getAttributes()) {
@@ -221,7 +221,7 @@ public class ClipReadsDump {
         header.addProgramRecord(existing);
 
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // Forward, good qualities then bad: the scan clips the tail.
             writer.addAlignment(read(header, "r0", 1, "10M", "ACGTAGGTAC",
                     "IIIII#####", 0));
@@ -304,7 +304,7 @@ public class ClipReadsDump {
         String commandLine = "";
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(output.toFile())) {
+                .open(output)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMProgramRecord record : header.getProgramRecords()) {
                 if (record.getCommandLine() != null) {

@@ -171,7 +171,7 @@ impl VcfSource {
             .collect();
         fields.sort_by(|(a, _), (b, _)| java_string_compare(a, b));
         for own in ["ID", "FILTER"] {
-            put(&mut fields, &format!("{name}_{own}"), String::new());
+            put(&mut fields, format!("{name}_{own}"), String::new());
         }
         VcfSource {
             source: Source::new(name, version, fields, overrides),
@@ -206,12 +206,12 @@ impl VcfSource {
                 let mut fields = self.source.fields.clone();
                 for (key, value) in &record.attributes {
                     let text = self.value(key, value, by_allele.then_some(matched))?;
-                    put(&mut fields, &format!("{name}_{key}"), text);
+                    put(&mut fields, format!("{name}_{key}"), text);
                 }
                 self.all_declared(&fields)?;
-                put(&mut fields, &format!("{name}_ID"), record.id.clone());
+                put(&mut fields, format!("{name}_ID"), record.id.clone());
                 let filters = in_set_order(record.filters.as_deref().unwrap_or_default());
-                put(&mut fields, &format!("{name}_FILTER"), filters.join(";"));
+                put(&mut fields, format!("{name}_FILTER"), filters.join(";"));
                 match slot {
                     None => *slot = Some(fields),
                     Some(before) => {

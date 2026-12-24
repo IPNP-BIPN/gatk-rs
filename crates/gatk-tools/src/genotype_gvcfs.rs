@@ -41,8 +41,11 @@ use crate::genotyping_engine::{
     NUMBER_OF_DISCOVERED_ALLELES_KEY,
 };
 use crate::reference_confidence_merger::{MergeNotes, Merger};
+use crate::variant_annotator_engine::PedigreeArguments;
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_annotation::info_annotation::{AnnotationValue, InfoFieldAnnotation};
+use gatk_engine::allele_likelihoods::AlleleLikelihoods;
+use gatk_engine::allele_list::{AlleleList, SampleList};
 use gatk_engine::java_random::JavaRandom;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
@@ -72,218 +75,28 @@ pub struct AnnotationEngine {
     /// `rawAnnotationsToKeep`: the raw keys of the annotations `--keep-specific-combined-raw-
     /// annotation` named.
     pub raw_keys_to_keep: Vec<&'static str>,
-    /// The `--dbsnp` records, when the argument was given.
-    pub dbsnp: Option<Dbsnp>,
-    /// The founders `ExcessHet` and `InbreedingCoeff` count: `--founder-id`'s, then the pedigree's.
-    pub founder_ids: Vec<String>,
+    /// `--dbsnp`, when the argument was given.
+    pub dbsnp: Option<RecordsAt>,
+    /// The founders `ExcessHet` and `InbreedingCoeff` count, and the trios.
+    pub pedigree: PedigreeArguments,
+    /// `--flow-order-for-annotations`.
+    pub flow_order: Option<String>,
+    /// `ref.getWindow()` and its bases around a locus, for the annotations that read them.
+    pub window: Option<Window>,
     /// `--allow-old-rms-mapping-quality-annotation-data`: finalize the deprecated `RAW_MQ`.
     pub allow_old_rms: bool,
 }
 
-/// The `--dbsnp` records by where they start, each site's in file order: every record indexed,
-/// or a cursor over the file that the sites asked about move forward.
-///
-/// The overlap annotator reads a source's contig, start, ID and alleles, never its INFO, so the
-/// records keep none: dbSNP's whole INFO is most of its size.
-pub enum Dbsnp {
-    Index {
-        records: Vec<VariantContext>,
-        by_start: std::collections::HashMap<String, std::collections::HashMap<i64, Vec<usize>>>,
-    },
-    Cursor(Box<std::cell::RefCell<DbsnpCursor>>),
-}
+const NO_LIKELIHOODS: &str = "Cannot invoke \"org.broadinstitute.hellbender.utils.genotyper.AlleleLikelihoods.bestAllelesBreakingTies()\" because \"likelihoods\" is null";
 
-/// A sorted VCF's records in file order; an `Err` is a record that could not be read.
-pub type DbsnpRecords = Box<dyn Iterator<Item = Result<VariantContext, String>>>;
+/// The start and the bases of `[start - 10, end + 10]`, within the contig.
+pub type Window = std::sync::Arc<dyn Fn(&str, i64, i64) -> (i64, Vec<u8>) + Send + Sync>;
 
-/// The same records from no later than the first one that starts at or after a position of a
-/// contig, by the file's index: none for a contig without records; `None` when it does not say.
-pub type DbsnpSeek = Box<dyn Fn(&str, i64) -> Option<DbsnpRecords>>;
-
-/// The records of a sorted `--dbsnp` read as the sites asked about advance, holding only the
-/// first record past the last site. Sites must come contig by contig and, on a contig, in
-/// increasing order; a site behind the cursor, or a file whose contigs or positions are out of
-/// that order, is an `Err` (the caller's to answer from the index), never a wrong answer.
-pub struct DbsnpCursor {
-    records: DbsnpRecords,
-    seek: DbsnpSeek,
-    /// The record read past the last site, not yet asked for.
-    ahead: Option<VariantContext>,
-    /// The contig asked about, the last start asked for there, and whether a record of that
-    /// contig has been read.
-    contig: Option<String>,
-    start: i64,
-    reached: bool,
-    /// The last record read: its contig and start, to check the file's order.
-    last: Option<(String, i64)>,
-    /// The answer for the last site, which may be asked about again.
-    found: Vec<VariantContext>,
-    /// The contigs the cursor has gone past, asked about or skipped.
-    passed: std::collections::HashSet<String>,
-    /// Whether the index has moved the cursor, past contigs that `passed` does not name.
-    moved: bool,
-}
-
-impl DbsnpCursor {
-    fn read(&mut self) -> Result<Option<VariantContext>, String> {
-        if let Some(record) = self.ahead.take() {
-            return Ok(Some(record));
-        }
-        let Some(record) = self.records.next() else {
-            return Ok(None);
-        };
-        let mut record = record?;
-        record.attributes = Vec::new();
-        match &self.last {
-            Some((contig, start)) if *contig == record.contig && record.start < *start => {
-                return Err(format!(
-                    "--dbsnp is not sorted at {}:{}",
-                    record.contig, record.start
-                ));
-            }
-            Some((contig, _)) if *contig != record.contig => {
-                if self.passed.contains(&record.contig) {
-                    return Err(format!("--dbsnp's {} is not in one block", record.contig));
-                }
-                self.passed.insert(contig.clone());
-            }
-            _ => {}
-        }
-        self.last = Some((record.contig.clone(), record.start));
-        Ok(Some(record))
-    }
-
-    fn starting_at(&mut self, contig: &str, start: i64) -> Result<Vec<VariantContext>, String> {
-        let here = self.contig.as_deref() == Some(contig);
-        if here && start == self.start {
-            return Ok(self.found.clone());
-        }
-        if here && start > self.start {
-            // Read on.
-        } else if let Some(records) = (self.seek)(contig, start) {
-            self.records = records;
-            (self.ahead, self.last) = (None, None);
-            self.passed.clear();
-            self.moved = true;
-            self.contig = Some(contig.to_string());
-            self.reached = false;
-        } else if here {
-            return Err(format!(
-                "{contig}:{start} asked about behind the --dbsnp cursor"
-            ));
-        } else {
-            // A contig already gone past may have had records the cursor skipped.
-            if self.moved || self.passed.contains(contig) {
-                return Err(format!(
-                    "{contig} asked about after the --dbsnp cursor left it"
-                ));
-            }
-            if let Some(previous) = self.contig.replace(contig.to_string()) {
-                self.passed.insert(previous);
-            }
-            self.reached = false;
-        }
-        self.start = start;
-        let mut found = Vec::new();
-        while let Some(record) = self.read()? {
-            if record.contig != contig {
-                if self.reached {
-                    // The contig's records are over; this one is a later contig's.
-                    self.ahead = Some(record);
-                    break;
-                }
-                // A record skipped: its contig, asked about later, answers `Err`.
-                // shortcut: without an index to seek by, a contig with sites but no records skips
-                // the rest of the file, and a later contig then answers `Err`.
-                self.passed.insert(record.contig);
-                continue;
-            }
-            self.reached = true;
-            if record.start > start {
-                self.ahead = Some(record);
-                break;
-            }
-            if record.start == start {
-                found.push(record);
-            }
-        }
-        self.found = found.clone();
-        Ok(found)
-    }
-}
-
-impl std::fmt::Debug for Dbsnp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Dbsnp::Index { .. } => "Dbsnp::Index",
-            Dbsnp::Cursor(_) => "Dbsnp::Cursor",
-        })
-    }
-}
-
-impl Dbsnp {
-    pub fn new(records: impl IntoIterator<Item = VariantContext>) -> Dbsnp {
-        let mut dbsnp = Dbsnp::Index {
-            records: Vec::new(),
-            by_start: std::collections::HashMap::new(),
-        };
-        for mut record in records {
-            record.attributes = Vec::new();
-            dbsnp.push(record);
-        }
-        dbsnp
-    }
-
-    /// A cursor over `records`, a sorted file's in its order, and over `seek`'s when a site is the
-    /// first of its contig or behind the last one.
-    pub fn cursor(records: DbsnpRecords, seek: DbsnpSeek) -> Dbsnp {
-        Dbsnp::Cursor(Box::new(std::cell::RefCell::new(DbsnpCursor {
-            records,
-            seek,
-            ahead: None,
-            contig: None,
-            start: i64::MIN,
-            reached: false,
-            last: None,
-            found: Vec::new(),
-            passed: std::collections::HashSet::new(),
-            moved: false,
-        })))
-    }
-
-    /// One more indexed record, after the others in file order; its INFO is the caller's to
-    /// have dropped.
-    pub fn push(&mut self, record: VariantContext) {
-        let Dbsnp::Index { records, by_start } = self else {
-            panic!("a record pushed to a cursor");
-        };
-        let index = records.len();
-        match by_start.get_mut(&record.contig) {
-            Some(starts) => starts.entry(record.start).or_default().push(index),
-            None => {
-                by_start
-                    .entry(record.contig.clone())
-                    .or_default()
-                    .insert(record.start, vec![index]);
-            }
-        }
-        records.push(record);
-    }
-
-    /// `getValues(dbSNP, start)`: the records starting at `start` on `contig`, in file order.
-    pub fn starting_at(&self, contig: &str, start: i64) -> Result<Vec<VariantContext>, String> {
-        match self {
-            Dbsnp::Index { records, by_start } => Ok(by_start
-                .get(contig)
-                .and_then(|starts| starts.get(&start))
-                .into_iter()
-                .flatten()
-                .map(|index| records[*index].clone())
-                .collect()),
-            Dbsnp::Cursor(cursor) => cursor.borrow_mut().starting_at(contig, start),
-        }
-    }
-}
+/// `FeatureContext.getValues(input, start)` of a `FeatureInput<VariantContext>`: of its records over
+/// the context's interval, from a first base to a last, those that start at a position, in the
+/// file's order.
+pub type RecordsAt =
+    std::rc::Rc<dyn Fn(&str, (i64, i64), i64) -> Result<Vec<VariantContext>, EngineError>>;
 
 pub(crate) fn value_of(annotation: AnnotationValue) -> Value {
     match annotation {
@@ -380,40 +193,46 @@ impl AnnotationEngine {
         Ok(out)
     }
 
-    /// `annotateContext(vc, features, ref, null, addAnnot)`, with the genotype annotations a
-    /// no-op because every one the catalogue carries needs reads.
+    /// `annotateContext(vc, features, ref, null, addAnnot)`, where `ref` is the site `start` to `end`.
+    /// Of the genotype annotations only `AlleleFraction` writes without reads, from `AD`.
     ///
     /// `hom_ref_site` is the monomorphic branch, which passes
     /// `GenotypeGVCFsEngine::annotationShouldBeSkippedForHomRefSites` as the predicate. The
     /// predicate says which annotations to ADD, whatever its name says, so at a hom-ref site only
     /// the rank sums and the two MQs run, and with no reads they write nothing: that is why a
-    /// forced reference site carries no `AN`.
+    /// forced reference site carries no `AN`. `start` and `end` are the interval of `features`.
     pub fn annotate_context(
         &self,
-        vc: VariantContext,
+        mut vc: VariantContext,
+        (start, end): (i64, i64),
         hom_ref_site: bool,
         random: &mut JavaRandom,
     ) -> Result<VariantContext, EngineError> {
+        if !hom_ref_site && self.resolved.iter().any(|e| e.name == "AlleleFraction") {
+            let mut genotypes: Vec<Genotype> = vc.genotypes.iter().cloned().collect();
+            for genotype in &mut genotypes {
+                allele_fraction(&vc, genotype);
+            }
+            vc.genotypes = GenotypesContext::new(genotypes);
+        }
+        let window = match &self.window {
+            Some(window) if !hom_ref_site => window(&vc.contig, start, end),
+            _ => (vc.start, Vec::new()),
+        };
         let mut attributes = vc.attributes.clone();
         for entry in self.info_annotations() {
             if hom_ref_site && !annotation_should_be_skipped_for_hom_ref_sites(entry) {
                 continue;
             }
-            for (key, value) in annotate(entry, &vc, random, &self.founder_ids)? {
+            for (key, value) in self.annotate(entry, &vc, (window.0, &window.1), random)? {
                 put(&mut attributes, &key, value);
             }
         }
         let mut out = vc;
         out.attributes = attributes;
-        // `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`,
-        // over the `--dbsnp` records `getValues(dbSNP, start)` returns: those starting here.
+        // `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`.
         if let Some(dbsnp) = &self.dbsnp {
-            let sources = dbsnp
-                .starting_at(&out.contig, out.start)
-                .map_err(|message| EngineError::Runtime {
-                    class: "java.lang.IllegalStateException".to_string(),
-                    message,
-                })?;
+            let sources = dbsnp(&out.contig, (start, end), out.start)?;
             let sources: Vec<&VariantContext> = sources.iter().collect();
             out = crate::variant_overlap::annotate(&sources, out).map_err(|message| {
                 EngineError::Runtime {
@@ -670,96 +489,140 @@ fn num_of_reads_without_likelihoods(vc: &VariantContext) -> i64 {
     }
 }
 
-/// One info annotation's `annotate(ref, vc, null)`.
-fn annotate(
-    entry: &Entry,
-    vc: &VariantContext,
-    random: &mut JavaRandom,
-    founder_ids: &[String],
-) -> Result<Vec<(String, Value)>, EngineError> {
-    use gatk_annotation as a;
-    // `PedigreeAnnotation.getFounderGenotypes`: every genotype, or only the founders' when any.
-    let founders = || {
-        if founder_ids.is_empty() {
-            return std::borrow::Cow::Borrowed(vc);
-        }
-        let mut subset = vc.clone();
-        subset.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::new(
-            vc.genotypes
-                .iter()
-                .filter(|g| founder_ids.contains(&g.sample_name))
-                .cloned()
+/// `AlleleFraction.annotate` with no reads.
+fn allele_fraction(vc: &VariantContext, genotype: &mut Genotype) {
+    let called = genotype.alleles.iter().any(|allele| !allele.is_no_call());
+    if genotype.extended.iter().any(|(key, _)| key == "AF") {
+        return;
+    }
+    let (depths, sample) = (genotype.ad.as_deref(), genotype.sample_name.as_str());
+    let fractions =
+        gatk_annotation::depth_per_allele::allele_fractions(vc, depths, None, sample, called);
+    if let Some(fractions) = fractions {
+        let fractions = Value::List(fractions.into_iter().map(Value::Double).collect());
+        genotype.extended.push(("AF".to_string(), fractions));
+    }
+}
+
+impl AnnotationEngine {
+    /// One info annotation's `annotate(ref, vc, null)`.
+    fn annotate(
+        &self,
+        entry: &Entry,
+        vc: &VariantContext,
+        window: (i64, &[u8]),
+        random: &mut JavaRandom,
+    ) -> Result<Vec<(String, Value)>, EngineError> {
+        use gatk_annotation as a;
+        let runtime = |class: &str, message: &str| EngineError::Runtime {
+            class: class.to_string(),
+            message: message.to_string(),
+        };
+        let from_trait = |annotation: &dyn InfoFieldAnnotation| -> Vec<(String, Value)> {
+            annotation
+                .annotate(None, vc, None)
+                .into_iter()
+                .map(|(key, value)| (key, value_of(value)))
+                .collect()
+        };
+        Ok(match entry.name {
+            "ChromosomeCounts" => from_trait(&a::chromosome_counts::ChromosomeCounts),
+            "Coverage" => from_trait(&a::coverage::Coverage),
+            "FisherStrand" => from_trait(&a::strand_bias::FisherStrand),
+            "StrandOddsRatio" => from_trait(&a::strand_bias::StrandOddsRatio),
+            "RMSMappingQuality" => from_trait(&a::mapping_quality::RmsMappingQuality),
+            "BaseQualityRankSumTest" => from_trait(&a::rank_sum::BaseQualityRankSumTest),
+            "MappingQualityRankSumTest" => from_trait(&a::rank_sum::MappingQualityRankSumTest),
+            "ReadPosRankSumTest" => from_trait(&a::rank_sum::ReadPosRankSumTest),
+            "ExcessHet" => a::heterozygosity::excess_het(&self.pedigree.founders(vc))
+                .map(|value| vec![("ExcessHet".to_string(), Value::Str(value))])
+                .unwrap_or_default(),
+            "InbreedingCoeff" => a::heterozygosity::inbreeding_coeff(&self.pedigree.founders(vc))
+                .map(|value| vec![("InbreedingCoeff".to_string(), Value::Str(value))])
+                .unwrap_or_default(),
+            "AS_QualByDepth" => finalize_as_qual_by_depth(vc, vc, random)?
+                .into_iter()
+                .filter(|(key, _)| key == "AS_QD")
                 .collect(),
-        );
-        std::borrow::Cow::Owned(subset)
-    };
-    let from_trait = |annotation: &dyn InfoFieldAnnotation| -> Vec<(String, Value)> {
-        annotation
-            .annotate(None, vc, None)
+            "AS_InbreedingCoeff" => {
+                a::allele_specific_site_statistics::as_inbreeding_coefficient(vc)
+                    .map(|value| vec![("AS_InbreedingCoeff".to_string(), Value::Str(value))])
+                    .unwrap_or_default()
+            }
+            "AS_FisherStrand" => a::allele_specific_strand_bias::annotate_direct(
+                a::allele_specific_strand_bias::AsStrandBias::Fisher,
+                vc,
+                None,
+            )
             .into_iter()
             .map(|(key, value)| (key, value_of(value)))
-            .collect()
-    };
-    Ok(match entry.name {
-        "ChromosomeCounts" => from_trait(&a::chromosome_counts::ChromosomeCounts),
-        "Coverage" => from_trait(&a::coverage::Coverage),
-        "FisherStrand" => from_trait(&a::strand_bias::FisherStrand),
-        "StrandOddsRatio" => from_trait(&a::strand_bias::StrandOddsRatio),
-        "RMSMappingQuality" => from_trait(&a::mapping_quality::RmsMappingQuality),
-        "BaseQualityRankSumTest" => from_trait(&a::rank_sum::BaseQualityRankSumTest),
-        "MappingQualityRankSumTest" => from_trait(&a::rank_sum::MappingQualityRankSumTest),
-        "ReadPosRankSumTest" => from_trait(&a::rank_sum::ReadPosRankSumTest),
-        "ExcessHet" => a::heterozygosity::excess_het(&founders())
-            .map(|value| vec![("ExcessHet".to_string(), Value::Str(value))])
-            .unwrap_or_default(),
-        "InbreedingCoeff" => a::heterozygosity::inbreeding_coeff(&founders())
-            .map(|value| vec![("InbreedingCoeff".to_string(), Value::Str(value))])
-            .unwrap_or_default(),
-        "AS_QualByDepth" => finalize_as_qual_by_depth(vc, vc, random)?
-            .into_iter()
-            .filter(|(key, _)| key == "AS_QD")
             .collect(),
-        "AS_InbreedingCoeff" => a::allele_specific_site_statistics::as_inbreeding_coefficient(vc)
-            .map(|value| vec![("AS_InbreedingCoeff".to_string(), Value::Str(value))])
-            .unwrap_or_default(),
-        "AS_FisherStrand" => a::allele_specific_strand_bias::annotate_direct(
-            a::allele_specific_strand_bias::AsStrandBias::Fisher,
-            vc,
-            None,
-        )
-        .into_iter()
-        .map(|(key, value)| (key, value_of(value)))
-        .collect(),
-        "AS_StrandOddsRatio" => a::allele_specific_strand_bias::annotate_direct(
-            a::allele_specific_strand_bias::AsStrandBias::OddsRatio,
-            vc,
-            None,
-        )
-        .into_iter()
-        .map(|(key, value)| (key, value_of(value)))
-        .collect(),
-        // With no reads, these write nothing: `RankSumTest.annotate` has no element to rank, and
-        // `RawGtCount.annotate` is null with or without them.
-        "ClippingRankSumTest"
-        | "LikelihoodRankSumTest"
-        | "RawGtCount"
-        | "AS_BaseQualityRankSumTest"
-        | "AS_MappingQualityRankSumTest"
-        | "AS_ReadPosRankSumTest"
-        | "AS_RMSMappingQuality" => Vec::new(),
-        "QualByDepth" => {
-            let raw =
-                attribute(vc, "QUALapprox").map(|_| attribute_int(vc, "QUALapprox", 0) as i32);
-            a::site_statistics::qual_by_depth(vc, None, raw, random)
-                .map(|value| vec![("QD".to_string(), Value::Str(value))])
-                .unwrap_or_default()
-        }
-        name => {
-            return Err(limitation(format!(
-                "the {name} annotation is not ported for GenotypeGVCFs yet."
-            )))
-        }
-    })
+            "AS_StrandOddsRatio" => a::allele_specific_strand_bias::annotate_direct(
+                a::allele_specific_strand_bias::AsStrandBias::OddsRatio,
+                vc,
+                None,
+            )
+            .into_iter()
+            .map(|(key, value)| (key, value_of(value)))
+            .collect(),
+            // With no reads, these write nothing: `RankSumTest.annotate` has no element to rank, and
+            // `RawGtCount.annotate` is null with or without them.
+            "AS_StrandBiasMutectAnnotation"
+            | "BaseQuality"
+            | "BaseQualityHistogram"
+            | "CountNs"
+            | "FragmentLength"
+            | "MappingQuality"
+            | "MappingQualityZero"
+            | "ReadPosition"
+            | "ClippingRankSumTest"
+            | "LikelihoodRankSumTest"
+            | "RawGtCount"
+            | "AS_BaseQualityRankSumTest"
+            | "AS_MappingQualityRankSumTest"
+            | "AS_ReadPosRankSumTest"
+            | "AS_RMSMappingQuality" => Vec::new(),
+            "QualByDepth" => {
+                let raw =
+                    attribute(vc, "QUALapprox").map(|_| attribute_int(vc, "QUALapprox", 0) as i32);
+                a::site_statistics::qual_by_depth(vc, None, raw, random)
+                    .map(|value| vec![("QD".to_string(), Value::Str(value))])
+                    .unwrap_or_default()
+            }
+            // The two that read the likelihoods without looking whether there are any.
+            "OriginalAlignment" => {
+                let class = "java.lang.IllegalArgumentException";
+                return Err(runtime(class, "Null object is not allowed here."));
+            }
+            "UniqueAltReadCount" => {
+                let class = "java.lang.NullPointerException";
+                return Err(runtime(class, NO_LIKELIHOODS));
+            }
+            // The others read the record, the reference and the pedigree alone.
+            _ => {
+                let samples = SampleList::new(&[]);
+                let alleles = AlleleList::new(&vc.alleles);
+                let likelihoods = AlleleLikelihoods::new(samples, alleles, Vec::new(), Vec::new());
+                let site = crate::variant_annotator_engine::Site {
+                    likelihoods: &likelihoods.expect("no sample"),
+                    window,
+                    overlaps: Vec::new(),
+                    dbsnp: None,
+                    resources: Vec::new(),
+                    haplotypes: None,
+                };
+                let flow_order = self.flow_order.as_deref();
+                crate::variant_annotator_engine::annotate_info(
+                    entry,
+                    vc,
+                    &site,
+                    random,
+                    &self.pedigree,
+                    flow_order,
+                )?
+            }
+        })
+    }
 }
 
 /// The walker's arguments that reach the engine.
@@ -769,6 +632,8 @@ pub struct Arguments {
     pub include_non_variants: bool,
     /// Whether `StrandBiasBySample` was resolved, which keeps `SB` in the output.
     pub keep_sb: bool,
+    /// Whether a site is one base, and not the whole of the record that starts there.
+    pub by_locus: bool,
 }
 
 /// `GenotypeGVCFsEngine`.
@@ -779,7 +644,7 @@ pub struct Engine<'a> {
     pub annotations: AnnotationEngine,
     pub arguments: Arguments,
     /// The output header's FORMAT lines, which type the allele-specific genotype fields.
-    pub output_header: VcfHeader,
+    pub output_header: &'a VcfHeader,
     pub notes: MergeNotes,
     /// `--input-is-somatic`, with its thresholds.
     pub somatic: Option<Somatic>,
@@ -794,6 +659,60 @@ pub struct Somatic {
     pub sq_threshold: f64,
     /// `--allele-fraction-error`.
     pub af_tolerance: f64,
+}
+
+/// A record genotyped before the ones ahead of it are.
+pub enum Ahead {
+    /// Its call, as [`Engine::call_region`] hands it over, and where the record stops.
+    Called(Box<VariantContext>, i64),
+    /// The record, whose call hangs on those before it, and the engine they left.
+    InTurn(Box<(VariantContext, GenotypingEngine)>),
+}
+
+impl Engine<'_> {
+    /// `records`, a sorted file's in its order, each called alone at its own start by an engine that
+    /// saw none of the records before the first. `each` is handed the answers in order, none for a
+    /// record that makes no call. An engine handed out with one, and `genotyping` at the end, are
+    /// for [`GenotypingEngine::follow`].
+    ///
+    /// Two things tie a call to the ones before it: the generator, drawn from for some annotations,
+    /// and the deletions emitted upstream, which keep a `*`. A record is left for its turn when it
+    /// draws or has a `*` no deletion met here covers. What such a `*` decides may change the
+    /// deletions of that record, so the records these could reach are left for their turn as well.
+    pub fn call_ahead<E: From<EngineError>>(
+        &mut self,
+        records: impl Iterator<Item = Result<VariantContext, E>>,
+        mut each: impl FnMut(Ahead),
+    ) -> Result<(), E> {
+        let untouched = JavaRandom::new(0);
+        let mut unknown_to = (String::new(), 0);
+        for record in records {
+            let record = record?;
+            let (contig, start) = (&record.contig, record.start);
+            let mut random = untouched.clone();
+            // The base is the merger's for a site no record starts at.
+            let over = std::slice::from_ref(&record);
+            let called =
+                self.call_region(contig, (start, record.stop), over, b'N', false, &mut random);
+            let near = unknown_to.0 == *contig && start <= unknown_to.1;
+            let unsure = near || self.genotyping.is_unsure();
+            if unsure {
+                self.genotyping.forget(contig, start);
+                let reaches = start + record.reference().len() as i64;
+                unknown_to = match near {
+                    true => (unknown_to.0, unknown_to.1.max(reaches)),
+                    false => (contig.clone(), reaches),
+                };
+            }
+            if unsure || random != untouched {
+                let so_far = self.genotyping.clone();
+                each(Ahead::InTurn(Box::new((record, so_far))));
+            } else if let Some(call) = called? {
+                each(Ahead::Called(Box::new(call), record.stop));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `getVariantSubsetToProcess`: with non-variants included, a record starting at the locus wins.
@@ -956,11 +875,12 @@ fn annotation_value_vector(number: &Cardinality, value: &Value, indices: &[usize
 }
 
 impl Engine<'_> {
-    /// `callRegion(loc, variants, ref, ...)`: merge, then re-genotype.
+    /// `callRegion(loc, variants, ref, features, ...)`: merge, then re-genotype. The features are
+    /// asked for from `start` to `end`, the locus or the span of the one record.
     pub fn call_region<V: std::borrow::Borrow<VariantContext>>(
         &mut self,
         contig: &str,
-        start: i64,
+        (start, end): (i64, i64),
         variants: &[V],
         reference_base: u8,
         force_output: bool,
@@ -995,7 +915,7 @@ impl Engine<'_> {
             .expect("a reference base was given");
         match self.somatic {
             Some(somatic) => self.regenotype_somatic(merged, force_output, somatic),
-            None => self.regenotype(merged, force_output, random),
+            None => self.regenotype(merged, (start, end), force_output, random),
         }
     }
 
@@ -1212,6 +1132,7 @@ impl Engine<'_> {
     fn regenotype(
         &mut self,
         original: VariantContext,
+        site: (i64, i64),
         include_non_variants: bool,
         random: &mut JavaRandom,
     ) -> Result<Option<VariantContext>, EngineError> {
@@ -1263,7 +1184,7 @@ impl Engine<'_> {
                 GenotypesContext::new(assign_no_calls_annotation_excluded(&result.genotypes));
             let mut prepared = result;
             prepared.genotypes = genotypes;
-            let annotated = self.annotations.annotate_context(prepared, false, random)?;
+            let annotated = (self.annotations).annotate_context(prepared, site, false, random)?;
             let cleaned = cleanup_genotype_annotations(&annotated, false, self.arguments.keep_sb)?;
             let mut out = annotated;
             out.genotypes = GenotypesContext::new(cleaned);
@@ -1275,6 +1196,7 @@ impl Engine<'_> {
             preannotated.genotypes = genotypes;
             Ok(Some(self.annotations.annotate_context(
                 preannotated,
+                site,
                 true,
                 random,
             )?))
@@ -1414,17 +1336,19 @@ pub fn walk(
     random: &mut JavaRandom,
 ) -> Result<Vec<VariantContext>, WalkFailure> {
     let mut out = Vec::new();
-    let mut emit = |engine: &mut Engine<'_>,
-                    contig: &str,
-                    start: i64,
-                    overlapping: &[&VariantContext],
-                    random: &mut JavaRandom,
-                    out: &mut Vec<VariantContext>|
-     -> Result<(), WalkFailure> {
-        let force_output = engine.arguments.include_non_variants || forced(contig, start);
-        let base = reference_base(contig, start);
-        let called = engine
-            .call_region(contig, start, overlapping, base, force_output, random)
+    let mut emit =
+        |engine: &mut Engine<'_>,
+         contig: &str,
+         start: i64,
+         overlapping: &[&VariantContext],
+         random: &mut JavaRandom,
+         out: &mut Vec<VariantContext>|
+         -> Result<(), WalkFailure> {
+            let force_output = engine.arguments.include_non_variants || forced(contig, start);
+            let base = reference_base(contig, start);
+            let end = if by_locus { start } else { overlapping[0].stop };
+            let called = engine
+            .call_region(contig, (start, end), overlapping, base, force_output, random)
             .map_err(|error| {
                 let wrapped = matches!(
                     &error,
@@ -1441,13 +1365,13 @@ pub fn walk(
                     error,
                 }
             })?;
-        if let Some(vc) = called {
-            if force_output || !is_spanning_deletion_only(&vc) {
-                out.push(vc);
+            if let Some(vc) = called {
+                if force_output || !is_spanning_deletion_only(&vc) {
+                    out.push(vc);
+                }
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
     if !by_locus {
         for record in records {
             emit(
@@ -1542,135 +1466,6 @@ mod annotation_value_vector_tests {
 }
 
 #[cfg(test)]
-mod dbsnp_tests {
-    use super::*;
-
-    const DBSNP: &str = "##fileformat=VCFv4.2\n\
-        ##contig=<ID=chr1,length=1000>\n##contig=<ID=chr2,length=1000>\n\
-        ##contig=<ID=chr3,length=1000>\n\
-        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
-        chr1\t10\trs1\tA\tG\t.\t.\tX=1\nchr1\t10\trs2\tAT\tA\t.\t.\t.\n\
-        chr1\t12\trs3\tC\tT\t.\t.\t.\nchr1\t30\trs4\tG\tA\t.\t.\t.\n\
-        chr2\t5\trs5\tT\tC\t.\t.\t.\nchr2\t40\trs6\tT\tC\t.\t.\t.\n\
-        chr3\t7\trs7\tA\tC\t.\t.\t.\n";
-
-    fn records() -> Vec<VariantContext> {
-        htsjdk_vcf::reader::read_vcf(DBSNP)
-            .expect("the VCF")
-            .records
-    }
-
-    fn ids(found: Result<Vec<VariantContext>, String>) -> Vec<String> {
-        found
-            .expect("an answer")
-            .into_iter()
-            .map(|record| record.id.clone())
-            .collect()
-    }
-
-    /// The cursor answers each site, asked in order, as the index does, INFO dropped.
-    #[test]
-    fn the_cursor_answers_as_the_index_does() {
-        let index = Dbsnp::new(records());
-        let cursor = Dbsnp::cursor(
-            Box::new(records().into_iter().map(Ok)),
-            Box::new(|_, _| None),
-        );
-        let sites = [
-            ("chr1", 5),
-            ("chr1", 10),
-            ("chr1", 10),
-            ("chr1", 11),
-            ("chr1", 12),
-            ("chr1", 31),
-            ("chr2", 40),
-            ("chr3", 7),
-            ("chr3", 8),
-        ];
-        for (contig, start) in sites {
-            let want = ids(index.starting_at(contig, start));
-            assert_eq!(
-                ids(cursor.starting_at(contig, start)),
-                want,
-                "{contig}:{start}"
-            );
-        }
-        assert_eq!(ids(index.starting_at("chr1", 10)), ["rs1", "rs2"]);
-        let Dbsnp::Cursor(cell) = &cursor else {
-            unreachable!()
-        };
-        assert!(cell.borrow().ahead.is_none());
-    }
-
-    /// With an index to seek by, a contig's first site is found from there: contigs skipped, come
-    /// back to or without a record do not stop it.
-    #[test]
-    fn the_cursor_seeks_a_contigs_first_site() {
-        let index = Dbsnp::new(records());
-        let cursor = Dbsnp::cursor(
-            Box::new(std::iter::empty()),
-            Box::new(|contig, start| {
-                let from = records().into_iter().skip_while({
-                    let contig = contig.to_string();
-                    move |record| record.contig != contig || record.start < start - 3
-                });
-                Some(Box::new(from.map(Ok)) as DbsnpRecords)
-            }),
-        );
-        for (contig, start) in [
-            ("chr3", 7),
-            ("chr1", 12),
-            ("chr1", 30),
-            ("chrX", 1),
-            ("chr2", 41),
-            ("chr1", 12),
-            ("chr1", 10),
-        ] {
-            let want = ids(index.starting_at(contig, start));
-            assert_eq!(
-                ids(cursor.starting_at(contig, start)),
-                want,
-                "{contig}:{start}"
-            );
-        }
-    }
-
-    /// A site behind the cursor, or on a contig it has left or skipped, is refused, not answered.
-    #[test]
-    fn a_site_the_cursor_has_passed_is_refused() {
-        let cursor = || {
-            Dbsnp::cursor(
-                Box::new(records().into_iter().map(Ok)),
-                Box::new(|_, _| None),
-            )
-        };
-        let behind = cursor();
-        assert_eq!(ids(behind.starting_at("chr1", 12)), ["rs3"]);
-        assert!(behind.starting_at("chr1", 10).is_err());
-        let left = cursor();
-        assert_eq!(ids(left.starting_at("chr2", 5)), ["rs5"]);
-        assert!(left.starting_at("chr1", 10).is_err());
-        // chr2 has no site; chr3's search skips its records.
-        let skipped = cursor();
-        assert_eq!(ids(skipped.starting_at("chr1", 30)), ["rs4"]);
-        assert_eq!(ids(skipped.starting_at("chr3", 7)), ["rs7"]);
-        assert!(skipped.starting_at("chr2", 40).is_err());
-        // A contig with no records reads to the end; every contig skipped is then refused.
-        let absent = cursor();
-        assert!(ids(absent.starting_at("chrX", 1)).is_empty());
-        assert!(absent.starting_at("chr3", 7).is_err());
-        // A file out of order is refused once the cursor meets it.
-        let mut unsorted = records();
-        unsorted.swap(2, 3);
-        let unsorted = Dbsnp::cursor(
-            Box::new(unsorted.into_iter().map(Ok)),
-            Box::new(|_, _| None),
-        );
-        assert!(unsorted.starting_at("chr1", 31).is_err());
-    }
-}
-
-#[cfg(test)]
 mod deprecated_raw_mq_tests {
     use super::*;
 
@@ -1734,7 +1529,9 @@ mod tests {
                 keep_combined: false,
                 raw_keys_to_keep: keep,
                 dbsnp: None,
-                founder_ids: Vec::new(),
+                pedigree: PedigreeArguments::default(),
+                flow_order: None,
+                window: None,
                 allow_old_rms: false,
             };
             let mut random = JavaRandom::new(1);
@@ -1742,7 +1539,7 @@ mod tests {
                 .finalize_annotations(vc.clone(), &vc, &mut random)
                 .unwrap();
             assert_eq!(finalized.attributes, vc.attributes[..kept]);
-            let annotated = engine.annotate_context(finalized, false, &mut random);
+            let annotated = engine.annotate_context(finalized, (10, 10), false, &mut random);
             assert_eq!(annotated.unwrap().attributes, vc.attributes[..kept]);
         }
     }

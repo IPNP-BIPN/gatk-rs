@@ -2,10 +2,10 @@
 """Replay the reference's own integration tests on both sides: criterion (1) of a bit-identical tool.
 
 The ROADMAP asks for every applicable input under the pinned clone's `src/test/resources`. The
-inputs that apply to a tool are the ones its `*IntegrationTest.java` hands it, with the arguments
-it hands them with, so this reads those invocations out of the test sources and runs each one
-against the pinned oracle and against the port, comparing what they write the way
-`run_array.py` compares a covering array's rows (the same runners, the same masks).
+inputs that apply to a tool are the ones its `*IntegrationTest.java`, or a unit test that runs the
+tool, hands it, with the arguments it hands them with, so this reads those invocations out of the
+test sources and runs each one against the pinned oracle and against the port, comparing what they
+write the way `run_array.py` compares a covering array's rows (the same runners, the same masks).
 
 The invocations are read STATICALLY: the test classes are parsed (tree-sitter) and their test
 methods partially evaluated -- constants, `ArgumentsBuilder`, `IntegrationTestSpec`, String
@@ -14,7 +14,20 @@ the Java tests instead would need their whole classpath and would run the refere
 rather than ours. A test whose arguments cannot be evaluated is listed under `unextracted` with
 the reason, so what the harness does not replay is counted rather than missed.
 
+The sources alone do not say what a test WRITES before its command reads it (a map of sample names,
+a table of counts, a BAM of records it builds), nor what it reads back from one command to give the
+next. Those tests are run once in the oracle's image by `test_resources/record.sh`, which writes
+down each command and its inputs; `record` keeps them in recorded.json and inputs/, and `extract`
+takes them in place of what it read.
+
+Every replayed command runs in a process and a container of its own, on both sides, and so does
+each earlier command of its test that it needs (`chained`). GATK's generator (`Utils`' static
+`Random(47382911)`) is therefore fresh for each command, whichever others the shard holds; it is
+not what a later command of the same test sees in GATK's own suite, where one JVM runs them all.
+
     # once per pinned release, on a host with the sources; the result is committed
+    tools/coverage/test_resources/record.sh ../gatk-4.7.0.0 gatk-package-4.7.0.0-local.jar /tmp/recording
+    python3 tools/coverage/test_resources.py record /tmp/recording
     python3 tools/coverage/test_resources.py extract --gatk ../gatk-4.7.0.0
     # what CI runs (stdlib only), one shard of the replay
     python3 tools/coverage/test_resources.py run --gatk gatk-src --port target/release/gatk --shard 0/8
@@ -25,7 +38,10 @@ the reason, so what the harness does not replay is counted rather than missed.
 
 import argparse
 import concurrent.futures
+import glob
+import hashlib
 import json
+import posixpath
 import re
 import sys
 import tempfile
@@ -40,6 +56,8 @@ INVOCATIONS = DATA / "gatk.json"
 EXCLUSIONS = DATA / "exclusions.json"
 INAPPLICABLE = DATA / "inapplicable.json"
 MEASURED = DATA / "measured.json"
+RECORDED = DATA / "recorded.json"
+INPUTS = DATA / "inputs"  # what recorded tests wrote, by the SHA-1 of its content
 MANIFEST = HERE.parent / "conformance" / "manifest.json"
 
 # Where the reference's checkout is mounted on both sides; GATK's tests run with it as `user.dir`.
@@ -47,9 +65,14 @@ ROOT = "/work/fixtures"
 CHECKOUT = Path(".")  # the checkout `extract` reads, for the archives a test unpacks
 TARBALLS = {}  # archive: the fasta it holds
 OUT = "/work/out"
+INPUTS_MOUNT = "/work/inputs"
 # TestNG groups whose tests read from a bucket or need credentials, which neither side has.
 CLOUD_GROUPS = {"cloud", "bucket", "gcs", "spark_cloud", "cloud_requester_pays"}
 RELATIVE_RESOURCE = re.compile(r"(?<![\w/.])src/(test|main)/resources/")
+RESOURCE = re.compile(rf"{ROOT}/+(src/(?:test|main)/resources/[^\s,:;]+)")
+# The random part of a temporary name (`File.createTempFile`, `Files.createTempDirectory`).
+RANDOM = re.compile(r"\d{12,20}")
+POINTER = b"version https://git-lfs.github.com/spec/"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -60,6 +83,11 @@ class Unresolved(Exception):
     """An expression whose value the sources alone do not determine."""
 
 
+class Lost(Exception):
+    """A statement that runs the tool and cannot be evaluated: the test is read up to it, since what
+    follows may read what it writes. No handler of a statement around it may take it for its own."""
+
+
 class Return(Exception):
     def __init__(self, value):
         self.value = value
@@ -67,6 +95,10 @@ class Return(Exception):
 
 class Thrown(Exception):
     """A `throw` reached: the test method ends there."""
+
+
+class Jump(Exception):
+    """A `continue` or a `break`, up to the loop it is in."""
 
 
 class Poison:
@@ -208,6 +240,13 @@ def jdouble(value):
     return f"{sign}{digits[0]}.{digits[1:] or '0'}E{int(exponent)}"
 
 
+def widened(declaration, value):
+    """An int given to what `declaration` types as a floating-point number is one from there on."""
+    declared = declaration.child_by_field_name("type")
+    floating = declared is not None and declared.text in (b"float", b"double")
+    return float(value) if floating and type(value) is int else value
+
+
 def jstr(value):
     """`String.valueOf`."""
     if isinstance(value, Poison):
@@ -290,7 +329,8 @@ def jformat(fmt, args):
         else:
             raise Unresolved(f"String.format conversion %{conversion}")
         if width:
-            text = text.ljust(int(width)) if "-" in (flags or "") else text.rjust(int(width))
+            flags = flags or ""
+            text = text.ljust(int(width)) if "-" in flags else text.zfill(int(width)) if "0" in flags else text.rjust(int(width))
         return text.upper() if conversion == "S" else text
 
     return re.sub(r"%(\d+\$)?([-#+ 0,(<]*)?(\d+)?(\.\d+)?([a-zA-Z%])", one, fmt)
@@ -410,7 +450,7 @@ class Sources:
         import tree_sitter_java
 
         self.parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_java.language()))
-        self.classes, self.nested, self.qualified = {}, {}, {}
+        self.classes, self.nested, self.qualified, self.known_sites = {}, {}, {}, {}
         for root in roots:
             for path in sorted(Path(root).rglob("*.java")):
                 self.load(path)
@@ -477,6 +517,26 @@ class Sources:
             info = self.classes.get(info.superclass) if info.superclass else None
         return seen
 
+    def runners(self, info):
+        """The methods a class runs the tool with: the framework's, and its helpers that reach one."""
+        if not hasattr(info, "runners"):
+            helpers = {}
+            for owner in self.chain(info):
+                for name, methods in owner.methods.items():
+                    helpers.setdefault(name, set()).update(*map(called, methods))
+            info.runners = set(RUNNERS)
+            while more := {name for name, calls in helpers.items() if calls & info.runners} - info.runners:
+                info.runners |= more
+        return info.runners
+
+    def sites(self, method, info):
+        """The calls in a method that run the tool."""
+        if (method.id, info.name) not in self.known_sites:
+            self.known_sites[method.id, info.name] = [
+                c for c in walk(method)
+                if c.type == "method_invocation" and c.child_by_field_name("name").text.decode() in self.runners(info)]
+        return self.known_sites[method.id, info.name]
+
 
 # ---------------------------------------------------------------------------------------------
 # The evaluator.
@@ -495,6 +555,17 @@ class Run:
         # The methods being evaluated: an overload of the same arity (`f(String)` calling
         # `f(File)`) cannot be told apart without types, and must not be taken for itself.
         self.stack = []
+        # For each of them, whether a statement we could not evaluate may already have returned.
+        self.unsure = []
+        # The methods evaluated, the calls made, and the code the test goes past without running it.
+        self.called, self.seen, self.passed = {}, set(), []
+
+    def unreached(self):
+        """A call that runs the tool, in a method the test goes through, which was not made and
+        which nothing we evaluated goes past."""
+        passed = {child.id for node in self.passed for child in walk(node)}
+        return next((call for method, info in self.called.values() for call in self.sources.sites(method, info)
+                     if call.id not in self.seen and call.id not in passed), None)
 
     def temp(self, prefix, suffix, directory=False):
         self.counter += 1
@@ -502,6 +573,11 @@ class Run:
         path = f"{OUT}/{name}"
         (self.mkdir if directory else self.touch).append(path)
         return path
+
+
+def absolute(text):
+    """The checkout's files by their path in the container, where the tests name them from its root."""
+    return RELATIVE_RESOURCE.sub(lambda m: f"{ROOT}/src/{m.group(1)}/resources/", text)
 
 
 def gatk_extension(extension):
@@ -569,7 +645,7 @@ class Interpreter:
                             return self.run.instance[key]
                     raise Unresolved(f"field {owner.name}.{name} has no initializer")
                 try:
-                    value = Interpreter(self.run, owner).eval(value_node, {"scopes": []})
+                    value = widened(declaration, Interpreter(self.run, owner).eval(value_node, {"scopes": []}))
                 except (Unresolved, Return, Thrown, ArithmeticError, LookupError, TypeError, ValueError, AttributeError) as error:
                     value = Poison(str(error))
                 self.run.instance[key] = value
@@ -607,6 +683,8 @@ class Interpreter:
         for param in kids(params) if params is not None else ():
             if param.type == "formal_parameter":
                 names.append((param.child_by_field_name("name").text.decode(), False))
+                if len(names) <= len(args):
+                    args = [*args[:len(names) - 1], widened(param, args[len(names) - 1]), *args[len(names):]]
             elif param.type == "spread_parameter":
                 names.append((kids(param)[-1].child_by_field_name("name").text.decode(), True))
         for i, (name, spread) in enumerate(names):
@@ -621,19 +699,30 @@ class Interpreter:
         inner = Interpreter(self.run, owner if has_modifier(method, "static") else self.this)
         env = {"scopes": (scopes or []) + [scope]}
         self.run.stack.append(method)
+        self.run.unsure.append(False)
+        self.run.called[method.id, inner.this.name] = method, inner.this
         try:
             inner.block(body, env)
         except Return as done:
             return done.value
         finally:
             self.run.stack.pop()
+            self.run.unsure.pop()
+        returns = method.child_by_field_name("type")
+        if returns is not None and returns.type != "void_type":
+            return Poison(f"what {method.child_by_field_name('name').text.decode()} returns")
         return None
 
     def block(self, node, env):
         env["scopes"].append({})
+        statements = kids(node)
         try:
-            for statement in kids(node):
-                self.statement(statement, env)
+            for k, statement in enumerate(statements):
+                try:
+                    self.statement(statement, env)
+                except Return:
+                    self.run.passed += statements[k + 1:]
+                    raise
         finally:
             env["scopes"].pop()
 
@@ -657,8 +746,8 @@ class Interpreter:
             target = None
             if child.type == "assignment_expression":
                 target = child.child_by_field_name("left")
-            elif child.type == "method_invocation":
-                target = child.child_by_field_name("object")
+            elif child.type in ("method_invocation", "method_reference"):
+                target = child.child_by_field_name("object") if child.type == "method_invocation" else kids(child)[0]
                 # A call may change the local it is made on; a field (a constant, mostly) stays.
                 if target is not None and not any(target.text.decode() in scope for scope in env["scopes"]):
                     target = None
@@ -666,9 +755,14 @@ class Interpreter:
                 target = child.child_by_field_name("name")
             if target is not None and target.type == "identifier":
                 self.assign(env, target.text.decode(), Poison(reason))
-        if any(c.type == "method_invocation" and c.child_by_field_name("name").text.decode() in RUNNERS
-               for c in walk(node)):
-            raise Unresolved(reason)
+        if self.runs_the_tool(node):
+            raise Lost(reason)
+        if self.run.unsure and any(child.type == "return_statement" for child in own(node)):
+            self.run.unsure[-1] = True
+
+    def runs_the_tool(self, node):
+        """Whether a statement runs the tool, itself or in a helper of the test's classes."""
+        return bool(called(node) & self.sources.runners(self.this))
 
     def statement(self, node, env):
         self.run.steps += 1
@@ -693,14 +787,11 @@ class Interpreter:
                 name = declarator.child_by_field_name("name").text.decode()
                 value = declarator.child_by_field_name("value")
                 try:
-                    self.bind(env, name, None if value is None else self.eval(value, env))
+                    self.bind(env, name, None if value is None else widened(node, self.eval(value, env)))
                 except EVALUATION_ERRORS as error:
                     self.bind(env, name, Poison(str(error) or type(error).__name__))
-                    if value is not None and any(
-                        c.type == "method_invocation" and c.child_by_field_name("name").text.decode() in RUNNERS
-                        for c in walk(value)
-                    ):
-                        raise Unresolved(str(error) or type(error).__name__)
+                    if self.runs_the_tool(value):
+                        raise Lost(str(error) or type(error).__name__)
             return
         if kind == "expression_statement":
             try:
@@ -713,7 +804,9 @@ class Interpreter:
                 condition = truthy(self.eval(node.child_by_field_name("condition"), env))
             except EVALUATION_ERRORS as error:
                 return self.poison(node, env, f"branch on {error}")
-            branch = node.child_by_field_name("consequence" if condition else "alternative")
+            branch, other = (node.child_by_field_name(b) for b in ("consequence", "alternative")[::1 if condition else -1])
+            if other is not None:
+                self.run.passed.append(other)
             if branch is not None:
                 self.statement(branch, env)
             return
@@ -726,10 +819,15 @@ class Interpreter:
             except (Unresolved, TypeError) as error:
                 return self.poison(node, env, f"loop over {error}")
             name = node.child_by_field_name("name").text.decode()
+            if not items:
+                self.run.passed.append(node)
             for item in items:
                 env["scopes"].append({name: item})
                 try:
                     self.statement(node.child_by_field_name("body"), env)
+                except Jump as jump:
+                    if str(jump) == "break_statement":
+                        break
                 finally:
                     env["scopes"].pop()
             return
@@ -738,11 +836,17 @@ class Interpreter:
             try:
                 for init in node.children_by_field_name("init"):
                     self.statement(init, env) if init.type.endswith("declaration") else self.eval(init, env)
-                for _ in range(10_000):
+                for turn in range(10_000):
                     condition = node.child_by_field_name("condition")
                     if condition is not None and not truthy(self.eval(condition, env)):
+                        if turn == 0:
+                            self.run.passed.append(node)
                         break
-                    self.statement(node.child_by_field_name("body"), env)
+                    try:
+                        self.statement(node.child_by_field_name("body"), env)
+                    except Jump as jump:
+                        if str(jump) == "break_statement":
+                            break
                     for update in node.children_by_field_name("update"):
                         self.eval(update, env)
             except Unresolved as error:
@@ -774,9 +878,20 @@ class Interpreter:
                 env["scopes"].pop()
             return
         if kind == "return_statement":
-            raise Return(self.eval(kids(node)[0], env) if kids(node) else None)
+            unsure = self.run.unsure and self.run.unsure[-1]
+            try:
+                value = self.eval(kids(node)[0], env) if kids(node) else None
+            except EVALUATION_ERRORS as error:
+                # What the method did is done; only its value is unknown.
+                self.poison(node, env, str(error) or type(error).__name__)
+                value = Poison(str(error) or type(error).__name__)
+            raise Return(Poison("a return before this one") if unsure else value)
         if kind == "throw_statement":
+            if self.run.unsure and self.run.unsure[-1]:
+                raise Unresolved("a return before this throw")
             raise Thrown()
+        if kind in ("break_statement", "continue_statement") and not kids(node):
+            raise Jump(kind)
         if kind in ("while_statement", "do_statement", "switch_expression", "switch_statement",
                     "synchronized_statement", "yield_statement", "break_statement", "continue_statement"):
             return self.poison(node, env, f"{kind} is not evaluated")
@@ -808,7 +923,8 @@ class Interpreter:
                 raise Unresolved(value.reason)
             return value
         if kind in ("parenthesized_expression", "cast_expression"):
-            return self.eval(kids(node)[-1] if kind == "cast_expression" else kids(node)[0], env)
+            value = self.eval(kids(node)[-1] if kind == "cast_expression" else kids(node)[0], env)
+            return widened(node, value) if kind == "cast_expression" else value
         if kind == "class_literal":
             name = kids(node)[0].text.decode().split(".")[-1].split("<")[0]
             return ClassRef(name, self.sources.resolve(name, self.this))
@@ -823,8 +939,9 @@ class Interpreter:
             operator = node.child_by_field_name("operator").text.decode()
             return {"!": lambda v: not v, "-": lambda v: -v, "+": lambda v: v}[operator](operand)
         if kind == "ternary_expression":
-            branch = "consequence" if truthy(self.eval(node.child_by_field_name("condition"), env)) else "alternative"
-            return self.eval(node.child_by_field_name(branch), env)
+            condition = truthy(self.eval(node.child_by_field_name("condition"), env))
+            self.run.passed.append(node.child_by_field_name("alternative" if condition else "consequence"))
+            return self.eval(node.child_by_field_name("consequence" if condition else "alternative"), env)
         if kind == "assignment_expression":
             left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
             operator = node.child_by_field_name("operator").text.decode()
@@ -869,10 +986,12 @@ class Interpreter:
             return Lambda(node, env, self.this)
         if kind == "method_reference":
             parts = kids(node)
-            name = parts[-1].text.decode() if parts[-1].type == "identifier" else "new"
+            name = parts[1].text.decode() if len(parts) > 1 else "new"
             try:
                 target = self.eval(parts[0], env)
             except Unresolved:
+                if any(parts[0].text.decode() in scope for scope in env["scopes"]):
+                    raise
                 target = ClassRef(parts[0].text.decode().split(".")[-1], self.sources.resolve(parts[0].text.decode().split(".")[-1], self.this))
             return MethodRef(target, name)
         if kind == "instanceof_expression":
@@ -941,7 +1060,10 @@ class Interpreter:
         if kids(node)[-1].type == "class_body":
             if name in ("ArgumentsBuilder",):
                 raise Unresolved("anonymous ArgumentsBuilder")
-        args = self.arguments(node, env)
+        return self.made(name, self.arguments(node, env), anonymous=kids(node)[-1].type == "class_body")
+
+    def made(self, name, args, anonymous=False):
+        """`new name(args)`."""
         if name == "File":
             # `new File(parent, "/child")` is under the parent, unlike `Path.resolve`.
             return normalized(jstr(args[0])) if len(args) == 1 else join_path(args[0], jstr(args[1]).lstrip("/"))
@@ -977,7 +1099,7 @@ class Interpreter:
         if name in self.sources.classes and name.endswith("IntegrationTest"):
             return ClassRef("this", self.sources.classes[name])
         info = self.sources.resolve(name, self.this)
-        if info is not None and kids(node)[-1].type != "class_body":
+        if info is not None and not anonymous:
             return self.instantiate(info, args)
         raise Unresolved(f"new {name}")
 
@@ -1000,6 +1122,7 @@ class Interpreter:
         return obj
 
     def invoke(self, node, env):
+        self.run.seen.add(node.id)
         name = node.child_by_field_name("name").text.decode()
         target_node = node.child_by_field_name("object")
         arguments = node.child_by_field_name("arguments")
@@ -1017,6 +1140,8 @@ class Interpreter:
         if isinstance(target, ClassRef) and target.name == "this":
             return Interpreter(self.run, target.info).own_method(name, arg_nodes, env, interpreter=self)
         args = [self.eval(child, env) for child in arg_nodes] if name not in LAZY else None
+        if isinstance(target, (type(None), list, dict, tuple)) and not target:
+            self.run.passed += [child for child in arg_nodes if child.type == "lambda_expression"]
         try:
             return self.member(target, name, args, arg_nodes, env)
         except Unresolved:
@@ -1036,6 +1161,8 @@ class Interpreter:
                 value = self.run_lambda(function, [value])
             return value
         if isinstance(fn, MethodRef):
+            if fn.name == "new":
+                return self.made(fn.target.name, list(args))
             if isinstance(fn.target, ClassRef) and fn.target.name == "this":
                 return Interpreter(self.run, fn.target.info or self.this).dispatch(fn.name, list(args))
             if isinstance(fn.target, ClassRef):
@@ -1104,7 +1231,7 @@ class Interpreter:
             # Funcotator's tests untar a reference before the run; the replay does the same.
             archive, destination = jstr(args[0]), jstr(args[1])
             import tarfile
-            archive = RELATIVE_RESOURCE.sub(lambda m: f"{ROOT}/src/{m.group(1)}/resources/", archive)
+            archive = absolute(archive)
             if archive not in TARBALLS:
                 with tarfile.open(CHECKOUT / archive.removeprefix(f"{ROOT}/")) as members:
                     TARBALLS[archive] = [m.name for m in members if m.name.endswith(".fasta")][-1]
@@ -1148,7 +1275,12 @@ class Interpreter:
         raise Unresolved(f"runner {name}")
 
     def record(self, tool, tokens, fails=False):
-        tokens = [RELATIVE_RESOURCE.sub(lambda m: f"{ROOT}/src/{m.group(1)}/resources/", jstr(t)) for t in tokens]
+        tokens = [absolute(jstr(t)) for t in tokens]
+        for k, token in enumerate(tokens[1:], 1):
+            # The replay mounts the checkout read-only: what a test writes beside its input goes to
+            # the output directory.
+            if tokens[k - 1] == "--output-prefix" and token.startswith(f"{ROOT}/"):
+                tokens[k] = f"{OUT}/{token.rsplit('/', 1)[1]}"
         self.run.invocations.append({
             "tool": tool, "args": tokens,
             "touch": list(self.run.touch), "mkdir": list(self.run.mkdir),
@@ -1189,6 +1321,8 @@ class Interpreter:
             return Composed([first, second])
         if isinstance(target, list) and name == "collect" and args and isinstance(args[0], Joining):
             return args[0].separator.join(jstr(v) for v in target)
+        if isinstance(target, list) and name == "collect" and args and isinstance(args[0], Entry):
+            return {self.run_lambda(args[0].key, [item]): self.run_lambda(args[0].value, [item]) for item in list(target)}
         if isinstance(target, list) and name == "reduce" and len(args) == 2:
             value = args[0]
             for item in list(target):
@@ -1267,7 +1401,7 @@ class Interpreter:
                 target.update(args[0] if name == "putAll" else {args[0]: args[1]})
                 return target
             return dict(target)
-        if isinstance(target, dict) and name in ("replaceAll", "forEach") and isinstance(args[0], Lambda):
+        if isinstance(target, dict) and name in ("replaceAll", "forEach") and isinstance(args[0], (Lambda, MethodRef)):
             for key, value in list(target.items()):
                 result = self.run_lambda(args[0], [key, value])
                 if name == "replaceAll":
@@ -1314,6 +1448,8 @@ class Interpreter:
             return {}
         if (cls, name) == ("ListUtils", "union"):
             return list(args[0]) + list(args[1])
+        if (cls, name) == ("Arrays", "stream"):
+            return list(args[0][slice(*map(int, args[1:]))]) if len(args) > 1 else list(args[0])
         if (cls, name) == ("IntStream", "range"):
             return list(range(int(args[0]), int(args[1])))
         if (cls, name) == ("IntStream", "rangeClosed"):
@@ -1339,7 +1475,9 @@ class Interpreter:
             return Entry(args[0], args[1])
         if (cls, name) == ("Collectors", "joining"):
             return Joining(jstr(args[0]) if args else "")
-        if cls == "Collectors":
+        if (cls, name) == ("Collectors", "toMap") and len(args) == 2:
+            return Entry(*args)
+        if cls == "Collectors" and not any(isinstance(arg, (Lambda, MethodRef, Composed)) for arg in args):
             return None  # `.collect(Collectors.toList())`: a stream here is already a list
         if cls == "Optional" and name in ("of", "ofNullable", "empty"):
             return Optional(args[0] if args else None, bool(args) and args[0] is not None)
@@ -1440,6 +1578,19 @@ def walk(node):
         yield from walk(child)
 
 
+def own(node):
+    """A statement and what is in it, but for the bodies of its lambdas and classes."""
+    yield node
+    for child in node.children:
+        if child.type not in ("lambda_expression", "class_body"):
+            yield from own(child)
+
+
+def called(node):
+    """The names of the methods a piece of source calls."""
+    return {call.child_by_field_name("name").text.decode() for call in walk(node) if call.type == "method_invocation"}
+
+
 def builder_method(builder, name, args):
     flags = {"addInput": "input", "addOutput": "output", "addReference": "reference", "addVCF": "variant",
              "addInterval": "intervals", "addIntervals": "intervals", "addMask": "exclude-intervals"}
@@ -1511,9 +1662,10 @@ def string_method(text, name, args):
 
 def map_method(items, name, args):
     """`Map`, whose iteration order here is the insertion order of a `LinkedHashMap`."""
-    if name == "put":
+    if name in ("put", "replace"):
         previous = items.get(args[0])
-        items[args[0]] = args[1]
+        if name == "put" or args[0] in items:
+            items[args[0]] = args[1]
         return previous
     if name in ("get", "getOrDefault"):
         return items.get(args[0], args[1] if len(args) > 1 else None)
@@ -1581,6 +1733,8 @@ def test_methods(sources, info):
     for owner in sources.chain(info):
         if class_test is None and "Test" in owner.annotations:
             class_test = owner.annotations["Test"]
+        # TestNG looks for a class's own @Test on the class that declares the method and those above it.
+        whole = any("Test" in c.annotations for c in sources.chain(owner))
         for name, methods in owner.methods.items():
             for method in methods:
                 key = (name, len(kids(method.child_by_field_name("parameters"))))
@@ -1590,7 +1744,7 @@ def test_methods(sources, info):
                 marks = annotations(method)
                 if "Test" in marks:
                     found.append((owner, method, marks["Test"]))
-                elif class_test is not None and has_modifier(method, "public") and not has_modifier(method, "static") \
+                elif whole and has_modifier(method, "public") and not has_modifier(method, "static") \
                         and not any(m.startswith(("Before", "After", "DataProvider")) for m in marks) \
                         and method.child_by_field_name("type").type == "void_type":
                     found.append((owner, method, {}))
@@ -1640,6 +1794,8 @@ def extract_class(sources, info, relative):
     for owner, method, values in tests:
         name = method.child_by_field_name("name").text.decode()
         base = f"{info.name}#{name}"
+        if not info.name.endswith("IntegrationTest") and not called(method) & sources.runners(info):
+            continue  # one of a unit test's class that runs no tool
         merged = {**class_test, **values}
         groups = set(element_strings(merged.get("groups")))
         enabled = merged.get("enabled")
@@ -1656,52 +1812,114 @@ def extract_class(sources, info, relative):
             unextracted.append({"id": base, "reason": f"reads a bucket (groups {sorted(groups & CLOUD_GROUPS)})"})
             continue
         try:
-            probe = Run(base, sources)
-            rows = provider_rows(sources, info, method, merged, Interpreter(probe, info))
-        except (Unresolved, Return, Thrown, RecursionError, ArithmeticError, LookupError, TypeError, ValueError, AttributeError) as error:
+            _, rows = prepared(sources, info, method, merged, base)
+        except (Return, Thrown, Lost, *EVALUATION_ERRORS, RecursionError) as error:
             unextracted.append({"id": base, "reason": f"data provider: {error}"})
             continue
         for index, row in enumerate(rows):
             test_id = base if row is None else f"{base}[{index}]"
-            run = Run(test_id, sources)
-            # The provider's temporary files and directories are made before the test runs.
-            run.touch, run.mkdir, run.counter = list(probe.touch), list(probe.mkdir), probe.counter
-            interpreter = Interpreter(run, info)
+            lost = None
             try:
-                for setup_owner, setup in setup_methods(sources, info):
-                    try:
-                        interpreter.call(setup, [], setup_owner)
-                    except (Unresolved, Thrown):
-                        pass
-                interpreter.call(method, row or [], owner)
+                # The set-up and the provider again, in the test's own run: the files they make and
+                # the fields they set are the ones it reads.
+                interpreter, rows = prepared(sources, info, method, merged, test_id)
+                run = interpreter.run
+                interpreter.call(method, rows[index] or [], owner)
             except Thrown:
                 pass
-            except (Unresolved, RecursionError, ArithmeticError, LookupError, TypeError, ValueError, AttributeError) as error:
-                unextracted.append({"id": test_id, "reason": str(error) or type(error).__name__})
-                continue
-            if "expectedExceptions" in merged and run.invocations:
-                # The annotation says the test throws, which is its last command's doing.
-                run.invocations[-1]["expect"] = "failure"
+            except (Lost, *EVALUATION_ERRORS, RecursionError) as error:
+                lost = str(error) or type(error).__name__
+            unreached = None if lost else run.unreached()
+            if unreached is not None:
+                lost = "not reached: " + " ".join(unreached.text.decode().split())[:120]
+            if "expectedExceptions" in merged and run.invocations and not lost:
+                # The annotation says the test throws, which is its last command's doing unless the
+                # same tool refuses before it: Java then never reaches the rest of a loop.
+                last = run.invocations[-1]
+                for earlier in run.invocations[:-1]:
+                    if earlier["tool"] == last["tool"]:
+                        earlier.setdefault("expect", "either")
+                last["expect"] = "failure"
+            single = len(run.invocations) + bool(lost) == 1
             for k, invocation in enumerate(run.invocations):
-                invocation_id = test_id if len(run.invocations) == 1 else f"{test_id}.{k}"
-                invocations.append({"id": invocation_id, "source": relative, **invocation})
+                invocations.append({"id": test_id if single else f"{test_id}.{k}", "source": relative, **invocation})
+            if lost:
+                unextracted.append({"id": test_id if single else f"{test_id}.{len(run.invocations)}", "reason": lost})
     return invocations, unextracted
+
+
+def prepared(sources, info, method, values, test_id):
+    """A run in which the class is set up and its provider asked, as TestNG does before each test."""
+    interpreter = Interpreter(Run(test_id, sources), info)
+    for owner, setup in setup_methods(sources, info):
+        try:
+            interpreter.call(setup, [], owner)
+        except (Unresolved, Thrown):
+            pass
+    return interpreter, provider_rows(sources, info, method, values, interpreter)
+
+
+def evaluator_check():
+    """Nothing a test runs may go missing: what the evaluator cannot follow is unread, not cut."""
+    kept = in_paths(lambda path: RANDOM.sub("1", path), f"1.0790144389894030E+00 {OUT}/a123456789012345.vcf")
+    assert kept == f"1.0790144389894030E+00 {OUT}/a1.vcf", kept
+    assert without_paths(kept) != without_paths(kept.replace("0790144389894030", "1")), "a cut decimal passes"
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "SortSamIntegrationTest.java").write_text("""
+            class SortSamIntegrationTest extends CommandLineProgramTest {
+                void run(List<String> in) {
+                    ArgumentsBuilder a = new ArgumentsBuilder(); in.forEach(a::addInput); runCommandLine(a);
+                }
+                String early() { if (unknown()) { return "x"; } return "y"; }
+                void late() { if (unknown()) { return; } throw new IllegalStateException(); }
+                @Test void read() { run(Arrays.asList("a", "b")); }
+                @Test void empty() { new ArrayList<String>().forEach(x -> runCommandLine(x)); }
+                @Test void after() { late(); run(Arrays.asList("c")); }
+                @Test void cut() { ArgumentsBuilder a = new ArgumentsBuilder(); unknown().forEach(a::addInput); runCommandLine(a); }
+                @Test void either() { run(Arrays.asList(early())); }
+                @Test void hidden() { unknown(x -> { runCommandLine(x); }); }
+                void ratio(float of) { run(Arrays.asList("" + 7 / of)); }
+                @Test void divided() { ratio(10); }
+                @Test void skips() {
+                    for (String s : Arrays.asList("a", "b", "c")) { if (s.equals("a")) { continue; } runCommandLine(Arrays.asList(s)); }
+                }
+                @Test(expectedExceptions = IllegalStateException.class) void throwing() { run(Arrays.asList("a")); run(Arrays.asList("b")); }
+                @Test void ends() { throw new IllegalStateException(); run(Arrays.asList("d")); }
+            }""")
+        sources = Sources([tmp])
+        read, unread = extract_class(sources, sources.classes["SortSamIntegrationTest"], "")
+    inputs = {i["id"].split("#")[1]: [a for a in i["args"] if a in ("a", "b", "c", "0", "0.7")] for i in read}
+    assert inputs == {"read": ["a", "b"], "after": ["c"], "divided": ["0.7"], "skips.0": ["b"], "skips.1": ["c"],
+                      "throwing.0": ["a"], "throwing.1": ["b"]}, inputs
+    assert [i.get("expect") for i in read if "throwing" in i["id"]] == ["either", "failure"], read
+    assert [u["id"].split("#")[1] for u in unread] == ["cut", "either", "hidden", "ends"], unread
 
 
 def extract(options):
     global CHECKOUT
+    evaluator_check()
     gatk = CHECKOUT = Path(options.gatk).resolve()
     roots = [gatk / "src" / "main" / "java", gatk / "src" / "test" / "java", gatk / "src" / "testUtils" / "java"]
     sources = Sources([r for r in roots if r.is_dir()] + [Path(c) for c in options.constants])
     invocations, unextracted = [], []
-    files = sorted((gatk / "src" / "test" / "java").rglob("*IntegrationTest.java"))
+    recorded = json.loads(RECORDED.read_text())["tests"] if RECORDED.is_file() else {}
+    files, ported = sorted((gatk / "src" / "test" / "java").rglob("*Test.java")), ported_tools()
     for path in files:
         info = sources.classes.get(path.stem)
         if info is None or info.abstract or info.path != path:
             continue
-        found, missed = extract_class(sources, info, path.relative_to(gatk).as_posix())
-        invocations += found
-        unextracted += missed
+        source = path.relative_to(gatk).as_posix()
+        found, missed = extract_class(sources, info, source)
+        if not path.stem.endswith("IntegrationTest"):
+            # A unit test runs mostly walkers of its own.
+            found = [i for i in found if i["tool"] in ported]
+        here = {test: commands for test, commands in recorded.items() if test.startswith(f"{info.name}#")}
+        methods = {test.split("[")[0] for test in here}
+        invocations += [i for i in found if re.match(r"[^#]+#\w+", i["id"]).group() not in methods]
+        unextracted += [m for m in missed if re.match(r"[^#]+#\w+", m["id"]).group() not in methods]
+        for test, commands in here.items():
+            for k, command in enumerate(commands):
+                invocations.append({"id": test if len(commands) == 1 else f"{test}.{k}", "source": source, **command})
     head = sha_of(gatk)
     payload = {
         "$comment": "Generated by tools/coverage/test_resources.py extract from the pinned GATK sources; do not edit.",
@@ -1713,6 +1931,84 @@ def extract(options):
     INVOCATIONS.write_text(json.dumps(payload, indent=1) + "\n")
     tools = {i["tool"] for i in invocations}
     print(f"classes={len(files)} invocations={len(invocations)} tools={len(tools)} unextracted={len(unextracted)}")
+    return 0
+
+
+def in_paths(plain, text):
+    """Only in a path: a long decimal of the data is no temporary name."""
+    return re.sub(rf"{OUT}/[^\s,;:=]+", lambda m: plain(m.group()), absolute(text))
+
+
+def without_paths(text):
+    """The text with the numbers of temporary paths, and the checkout's place, taken out."""
+    text = re.sub(rf"{OUT}/[^\s,;:=]+", lambda m: re.sub(r"\d+", "#", m.group()), text)
+    return text.replace(f"{ROOT}/src/", "src/")
+
+
+def recorded_commands(test, files):
+    """A recorded test's commands as invocations. What the test itself put at the paths they name is
+    made, or copied from inputs/, before they run; what its earlier commands put there, `reads`,
+    comes from running those."""
+    numbers, standing, commands = {}, {}, []
+
+    def plain(text):
+        return absolute(RANDOM.sub(lambda m: str(numbers.setdefault(m.group(), len(numbers) + 1)), text))
+
+    def kept(digest):
+        content = (files / digest).read_bytes()
+        if b"\0" not in content:
+            recorded = content.decode("latin-1")
+            text = in_paths(plain, recorded)
+            if without_paths(text) != without_paths(recorded):
+                sys.exit(f"{test['test']}: {digest} would be kept with more than its paths changed")
+            content = text.encode("latin-1")
+            # A map of outputs names files in a directory that the test made and no argument names.
+            for folder in re.findall(rf"({OUT}/[^\s,;:=]+)/[^/\s,;:=]+", text):
+                standing.setdefault(folder, "dir")
+        name = hashlib.sha1(content).hexdigest()
+        INPUTS.mkdir(exist_ok=True)
+        (INPUTS / name).write_bytes(content)
+        return f"{INPUTS_MOUNT}/{name}"
+
+    for step in test["steps"]:
+        args = [plain(a) for a in step["args"][1:]]  # first: numbered in the command's order, not the names'
+        found = {plain(path): kind for path, kind in step["files"].items()}
+        reads = [path for path, kind in found.items() if kind == "step"]
+        for path, kind in list(found.items()):
+            # A directory first seen with an earlier command's files in it is that command's too.
+            if kind != "step" and path not in standing and not (kind == "dir" and any(r.startswith(f"{path}/") for r in reads)):
+                standing[path] = kind if kind in ("dir", "empty") else kept(kind)
+        copy = [[kind, path] for path, kind in standing.items() if kind not in ("dir", "empty")]
+        commands.append({
+            "tool": step["args"][0], "args": args,
+            "touch": [path for path, kind in standing.items() if kind == "empty"],
+            "mkdir": [path for path, kind in standing.items() if kind == "dir"],
+            **({"copy": copy} if copy else {}),
+            **({"reads": reads} if reads else {}),
+            # A test that passes though its command threw expected it to.
+            **({"expect": "failure"} if test["passed"] and "threw" in step else {}),
+        })
+    return commands
+
+
+def record(options):
+    """Keep what `Record.java` wrote down, with the random parts of temporary names numbered."""
+    tests = {}
+    for recording in map(Path, options.recordings):
+        for line in (recording / "tests.jsonl").read_text().splitlines():
+            test = json.loads(line)
+            commands = recorded_commands(test, recording / "files")
+            if commands:
+                tests[test["test"]] = commands
+            if not test["passed"]:
+                print(f"{test['test']} failed there, after {len(commands)} commands: {test.get('threw', '')[:200]}")
+    RECORDED.write_text(json.dumps({
+        "$comment": "Generated by tools/coverage/test_resources.py record; do not edit.", "tests": dict(sorted(tests.items())),
+    }, indent=1) + "\n")
+    used = {source.rsplit("/", 1)[1] for commands in tests.values() for c in commands for source, _ in c.get("copy", [])}
+    for stale in {f.name for f in INPUTS.glob("*")} - used:
+        (INPUTS / stale).unlink()
+    print(f"tests={len(tests)} commands={sum(map(len, tests.values()))} inputs={len(used)}")
     return 0
 
 
@@ -1747,10 +2043,13 @@ def exclusions():
 
 
 def setup_command(invocation):
-    words = [f"mkdir -p {d}" for d in invocation["mkdir"]] + [f"touch {f}" for f in invocation["touch"]]
+    """What the test does before its command. Failing, it leaves both sides nothing to read, and
+    two refusals of a missing file are no match: 125 is what `run_array.container_ran` stops on."""
+    # A file of arguments may name its files from the checkout, where the test runs.
+    words = [f"ln -sfn {ROOT}/src /work/src"] + [f"mkdir -p {d}" for d in invocation["mkdir"]] + [f"touch {f}" for f in invocation["touch"]]
     words += [f"tar xzf {step[0]} -C {step[1]}" if step[2:] == ["untar"] else f"cp -r {step[0]} {step[1]}"
               for step in invocation.get("copy", [])]
-    return "".join(f"{w} && " for w in words)
+    return f"({' && '.join(words)}) || exit 125; "
 
 
 OUTPUT_PATH = re.compile(rf"{OUT}/[^\s,:;]+")
@@ -1767,17 +2066,26 @@ def earlier_steps(invocation, steps):
     if not index.isdigit() or not test:
         return []
     before = [s for s in steps.get(test, []) if int(s["id"].rpartition(".")[2]) < int(index)]
-    needed, wanted = [], set(OUTPUT_PATH.findall(" ".join(invocation["args"])))
+    needed, wanted = [], set(OUTPUT_PATH.findall(" ".join(invocation["args"]))) | set(invocation.get("reads", []))
     for step in reversed(before):
-        if wanted & set(OUTPUT_PATH.findall(" ".join(step["args"]))):
+        named = set(OUTPUT_PATH.findall(" ".join(step["args"])))
+        # A recorded command says what it reads, which may lie under or beside a path an earlier one names.
+        if wanted & named or any(p.startswith((f"{n}/", f"{n}.")) for p in invocation.get("reads", []) for n in named):
             needed.insert(0, step)
-            wanted |= set(OUTPUT_PATH.findall(" ".join(step["args"])))
+            wanted |= named | set(step.get("reads", []))
     return needed
 
 
+# The exit of a replay one of whose earlier steps failed, though the test expects it to work.
+STEP_FAILED = 97
+
+
 def chained(steps, program):
-    """Run the earlier steps first, each side with its own program, quietly and whatever they exit."""
-    return "".join(f"{program} {s['tool']} {' '.join(run_array.as_cli([], s['args']))} >/dev/null 2>&1; " for s in steps)
+    """Run the earlier steps first, each side with its own program, quietly unless one fails."""
+    return "".join(
+        f"{program} {s['tool']} {' '.join(run_array.as_cli([], s['args']))} >/dev/null 2>/work/tmp/step"
+        + ("; " if s.get("expect") == "failure" else f" || {{ cat /work/tmp/step >&2; exit {STEP_FAILED}; }}; ")
+        for s in steps)
 
 
 def replay(invocation, port, gatk, steps=None):
@@ -1804,12 +2112,33 @@ def replay(invocation, port, gatk, steps=None):
     return result
 
 
+def verdict(result, invocation):
+    """`matched`: both sides ran alike, or refused in the same words what the test expects refused.
+    `refused`: the reference refuses what its own test expects an answer to, so the replay lacks
+    something the test has and says nothing of the port, whatever the port did. Else `diverged`."""
+    if result["reference_exit"] in (1, 2, 3, STEP_FAILED) and not invocation.get("expect"):
+        return "refused"
+    return "matched" if result["matched"] else "diverged"
+
+
+def by_file(answer):
+    """An answer's lines under the output file each belongs to."""
+    files, name = {}, ""
+    for line in answer.split("\n"):
+        name = (re.match(r"([\w./$-]+\.\w+): ", line) or [None, name])[1]
+        files.setdefault(name, []).append(line)
+    return files
+
+
 def first_difference(reference, port):
-    """Where two answers part, since a head kept to 4000 characters may not reach it."""
+    """Where two answers part, since a head kept to 4000 characters may not reach it, and every
+    file that differs: a draw no run repeats in the first must not hide another."""
     left, right = reference.split("\n"), port.split("\n")
+    ours, theirs = by_file(port), by_file(reference)
+    files = sorted(name for name in {**ours, **theirs} if ours.get(name) != theirs.get(name))
     for line, (a, b) in enumerate(zip(left, right)):
         if a != b:
-            return {"line": line, "reference": a[:2000], "port": b[:2000]}
+            return {"files": files, "line": line, "reference": a[:1000], "port": b[:1000]}
     return {"line": min(len(left), len(right)), "reference": f"{len(left)} lines", "port": f"{len(right)} lines"}
 
 
@@ -1824,25 +2153,95 @@ def chosen(options):
     return picked[index::count]
 
 
+def steps_by_test():
+    steps = {}
+    for invocation in json.loads(INVOCATIONS.read_text())["invocations"]:
+        test, _, index = invocation["id"].rpartition(".")
+        if index.isdigit() and test:
+            steps.setdefault(test, []).append(invocation)
+    return steps
+
+
+def resources(invocations):
+    """The checkout's files these replays read: the ones their arguments, what is copied or
+    unpacked first, and the commands before them name."""
+    steps, found = steps_by_test(), set()
+    for invocation in invocations:
+        for one in [invocation, *earlier_steps(invocation, steps)]:
+            texts = list(one["args"])
+            for source, *_ in one.get("copy", []):
+                texts.append(source)
+                if source.startswith(f"{INPUTS_MOUNT}/"):
+                    texts.append((INPUTS / source.rsplit("/", 1)[1]).read_text("latin-1"))
+            found |= {posixpath.normpath(path) for text in texts for path in RESOURCE.findall(text)}
+    return sorted(found)
+
+
+def stem(path):
+    """What an index's or a dictionary's name shares with its file's."""
+    directory, name = posixpath.split(path)
+    return posixpath.join(directory, name.split(".")[0])
+
+
+def not_fetched(checkout, paths):
+    """The LFS pointers among these files, what lies under them and what stands beside them under
+    their stem: a side given one refuses it, and the other refuses it alike."""
+    found = set()
+    for path in paths:
+        here = checkout / path
+        around = here.rglob("*") if here.is_dir() else [here, *checkout.glob(glob.escape(stem(path)) + ".*")]
+        for file in around:
+            if file.is_file():
+                with file.open("rb") as content:
+                    if content.read(len(POINTER)) == POINTER:
+                        found.add(file.relative_to(checkout).as_posix())
+    return sorted(found)
+
+
 def run(options):
     run_array.FIXTURES_DIR = str(Path(options.gatk).resolve())
+    run_array.MOUNTS = ["-v", f"{INPUTS}:{INPUTS_MOUNT}:ro"]
     picked = chosen(options)
+    missing = not_fetched(Path(options.gatk).resolve(), resources(picked))
+    if missing:
+        raise SystemExit("not fetched, see `lfs-include`:\n  " + "\n  ".join(missing))
     # The R-plot tools' port runs in the image `run_array` builds for them, as their arrays do.
     if any(run_array.past_the_interpreter(i["tool"]) == "Rscript" for i in picked):
         run_array.build_port_with_r()
+    steps = steps_by_test()
+
+    def one(invocation):
+        try:
+            return replay(invocation, options.port, options.gatk, steps)
+        except SystemExit as failure:
+            return failure
+
     results = []
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-        steps = {}
-        for invocation in json.loads(INVOCATIONS.read_text())["invocations"]:
-            test, _, index = invocation["id"].rpartition(".")
-            if index.isdigit() and test:
-                steps.setdefault(test, []).append(invocation)
-        for result in pool.map(lambda i: replay(i, options.port, options.gatk, steps), picked):
-            print(f"{result['id']}: {'match' if result['matched'] else 'DIFFERS'} (reference exit {result['reference_exit']})", flush=True)
+        for result, invocation in zip(pool.map(one, picked), picked):
+            # Left out of the measurement, which `check` then finds short, but not at the others' cost.
+            if isinstance(result, SystemExit):
+                print(f"{invocation['id']}: NOT REPLAYED, {result}", flush=True)
+                continue
+            said = verdict(result, invocation)
+            told = {"matched": "match", "diverged": "DIFFERS", "refused": "REFERENCE REFUSES"}[said]
+            print(f"{result['id']}: {told} (reference exit {result['reference_exit']})", flush=True)
+            if said != "matched":
+                why = result["first_difference"] if said == "diverged" else result["reference"]
+                print(f"  {json.dumps(why)[:1500]}", flush=True)
             results.append(result)
     Path(options.out).write_text(json.dumps({"shard": options.shard, "results": results}, indent=1) + "\n")
-    print(f"replayed={len(results)} matched={sum(r['matched'] for r in results)}")
-    return 0
+    print(tally(fold(results)))
+    return 0 if len(results) == len(picked) else 1
+
+
+def tally(measured):
+    """The measurement in one line, each kind of replay by itself."""
+    tools = measured["tools"].values()
+    matched, refusals = (sum(t[key] for t in tools) for key in ("matched", "refusals"))
+    return (f"replayed={sum(t['replayed'] for t in tools)} matched={matched} (both ran {matched - refusals}, both refused "
+            f"as the test expects {refusals}) diverged={sum(len(t['diverged']) for t in tools)} "
+            f"reference refuses what its test does not={sum(len(t['refused']) for t in tools)}")
 
 
 def tool_of_class(data, ported):
@@ -1857,7 +2256,7 @@ def tool_of_class(data, ported):
             by_class.setdefault(invocation["id"].split("#")[0], invocation["tool"])
     for missed in data["unextracted"]:
         name = missed["id"].split("#")[0]
-        stem = name.removesuffix("IntegrationTest")
+        stem = re.sub("(Integration|Unit)?Test$", "", name)
         if name not in by_class and stem in ported:
             by_class[name] = stem
     return by_class
@@ -1871,8 +2270,8 @@ def fold(results):
     tools, unattributed = {}, []
 
     def entry(tool):
-        return tools.setdefault(tool, {"extracted": 0, "replayed": 0, "matched": 0, "excluded": 0,
-                                       "unextracted": 0, "inapplicable": 0, "diverged": []})
+        return tools.setdefault(tool, {"extracted": 0, "replayed": 0, "matched": 0, "refusals": 0, "excluded": 0,
+                                       "unextracted": 0, "inapplicable": 0, "diverged": [], "refused": []})
 
     for invocation in data["invocations"]:
         if invocation["tool"] in ported:
@@ -1884,14 +2283,19 @@ def fold(results):
             entry(tool)["inapplicable" if inapplicable(missed) else "unextracted"] += 1
         else:
             unattributed.append(missed["id"])
+    by_id = {i["id"]: i for i in data["invocations"]}
     for result in results:
         found = entry(result["tool"])
         found["replayed"] += 1
-        found["matched"] += result["matched"]
-        if not result["matched"]:
-            found["diverged"].append(result["id"])
+        said = verdict(result, by_id.get(result["id"], {}))
+        if said == "matched":
+            found["matched"] += 1
+            found["refusals"] += result["reference_exit"] != 0
+        else:
+            found[said].append(result["id"])
     for found in tools.values():
         found["diverged"].sort()
+        found["refused"].sort()
     return {"source": data["source"], "tools": dict(sorted(tools.items())), "unattributed": sorted(unattributed)}
 
 
@@ -1902,7 +2306,7 @@ def merge(options):
     # Other sections (Picard's tests, `picard_tests.py`) are another extraction's: keep them.
     previous = json.loads(MEASURED.read_text()) if MEASURED.is_file() else {}
     MEASURED.write_text(json.dumps({**previous, **measured}, indent=1) + "\n")
-    print(f"tools={len(measured['tools'])} replayed={len(results)} matched={sum(r['matched'] for r in results)}")
+    print(f"tools={len(measured['tools'])} {tally(measured)}")
     return 0
 
 
@@ -1919,7 +2323,8 @@ def compare(options):
     failures, gains = [], []
     for tool in sorted(set(committed) | set(candidate)):
         old, new = committed.get(tool, {}), candidate.get(tool, {})
-        lost = sorted(set(new.get("diverged", [])) - set(old.get("diverged", [])))
+        # One the reference refused before said nothing of the port: diverging now, it is found, not lost.
+        lost = sorted(set(new.get("diverged", [])) - set(old.get("diverged", [])) - set(old.get("refused", [])))
         if new.get("matched", 0) < old.get("matched", 0) or lost:
             failures.append(f"{tool}: matched {old.get('matched', 0)} -> {new.get('matched', 0)}")
             failures += [f"  {i}: {json.dumps(parts.get(i))[:300]}" for i in lost]
@@ -1942,8 +2347,11 @@ def check(options):
     listed = json.loads(INAPPLICABLE.read_text())["tests"] if INAPPLICABLE.is_file() else {}
     problems += [f"inapplicable.json: {i} is not an unextracted test of gatk.json" for i in listed if i not in missed]
     # The static counts a re-fold with the committed results would give.
-    replayed = [{"id": i, "tool": tool, "matched": False} for tool, v in committed["tools"].items() for i in v["diverged"]]
+    replayed = [{"id": i, "tool": tool, "matched": False, "reference_exit": 0}
+                for tool, v in committed["tools"].items() for i in v["diverged"] + v.get("refused", [])]
     expected = fold(replayed)
+    if any("refused" not in v for v in committed["tools"].values()):
+        problems.append("measured.json counts a replay both sides refused as a match: the test-resources job has to measure it again")
     if committed.get("source") != expected["source"]:
         problems.append("measured.json was measured on another extraction than gatk.json")
     if committed.get("unattributed") != expected["unattributed"]:
@@ -1958,8 +2366,10 @@ def check(options):
                 problems.append(f"{tool}: {key} {old[key]} committed, {new[key]} from the sources")
         if old["replayed"] + old["excluded"] != old["extracted"]:
             problems.append(f"{tool}: {old['replayed']} replayed + {old['excluded']} excluded != {old['extracted']} extracted")
-        if old["matched"] + len(old["diverged"]) != old["replayed"]:
-            problems.append(f"{tool}: {old['matched']} matched + {len(old['diverged'])} diverged != {old['replayed']} replayed")
+        refused = len(old.get("refused", []))
+        if old["matched"] + len(old["diverged"]) + refused != old["replayed"]:
+            problems.append(f"{tool}: {old['matched']} matched + {len(old['diverged'])} diverged + {refused} refused "
+                            f"!= {old['replayed']} replayed")
     for line in problems:
         print(line)
     print(f"{len(committed['tools'])} tools, {len(problems)} problems")
@@ -1967,23 +2377,22 @@ def check(options):
 
 
 def lfs_include(options):
-    """The LFS paths the replayed invocations name, with the files beside them that share a stem
+    """The LFS files the replayed invocations read, with the files beside them that share a stem
     (an index, a dictionary), as one `git lfs pull --include` list."""
     patterns = set()
-    for invocation in chosen(options):
-        for token in invocation["args"]:
-            for path in re.findall(rf"{ROOT}/(src/test/resources/large/[^\s,:;]+)", token):
-                stem = path.rstrip("/").split(".")[0] if "/" in path else path
-                patterns.update({path, f"{path}/**", f"{path}.*", f"{stem}.*"})
+    for path in resources(chosen(options)):
+        if "/resources/large/" in path:
+            patterns.update({path, f"{path}/**", f"{path}.*", f"{stem(path)}.*"})
     print(",".join(sorted(patterns)))
     return 0
 
 
 def self_check():
     assert jdouble(0.5) == "0.5" and jdouble(1e-5) == "1.0E-5" and jdouble(3.0) == "3.0" and jdouble(1.5e7) == "1.5E7"
-    assert jformat("-O %s -x %d%%", ["/a", 3]) == "-O /a -x 3%"
+    assert jformat("-O %s -x %d%% %03d%3d", ["/a", 3, 7, 7]) == "-O /a -x 3% 007  7"
     assert escape_expressions("-a 1 -select 'QD > 2.0' -b") == ["-a", "1", "-select", "QD > 2.0", "-b"]
-    assert first_difference("a\nb", "a\nc") == {"line": 1, "reference": "b", "port": "c"}
+    assert first_difference("d.txt: 1\nb\ne.vcf: 2\nx\nf.txt: 3", "d.txt: 1\nc\ne.vcf: 2\ny\nf.txt: 3") == \
+        {"files": ["d.txt", "e.vcf"], "line": 1, "reference": "b", "port": "c"}
     assert inject_verbosity(["-I", "x"]) == ["-I", "x", "--verbosity", "ERROR"]
     assert join_path("/a/b/", "c/") == "/a/b/c" and normalized("x//y/") == "x/y"
     assert Builder().add("O", "%s").tokens == ["--O", "%s"]
@@ -1995,6 +2404,26 @@ def self_check():
              {"id": "T#t.2", "args": ["-V", f"{OUT}/a.vcf", "-O", f"{OUT}/b.vcf"]}]
     assert earlier_steps({"id": "T#t.3", "args": ["-V", f"{OUT}/b.vcf"]}, {"T#t": chain}) == [chain[0], chain[2]]
     assert earlier_steps({"id": "T#t[1]", "args": []}, {"T#t": chain}) == []
+    # A recorded command reads what lies beside a path an earlier one names.
+    assert earlier_steps({"id": "T#t.2", "args": [], "reads": [f"{OUT}/x.vcf.stats"]}, {"T#t": chain}) == [chain[1]]
+    assert chained([{"tool": "A", "args": []}], "gatk").startswith("gatk A  >/dev/null 2>/work/tmp/step || {")
+    assert setup_command({"mkdir": ["/d"], "touch": []}) == \
+        "(ln -sfn /work/fixtures/src /work/src && mkdir -p /d) || exit 125; "
+    ran, refused = {"reference_exit": 0, "matched": True}, {"reference_exit": 2, "matched": True}
+    assert [verdict(*r) for r in ((ran, {}), (refused, {"expect": "either"}), (refused, {}), ({**ran, "matched": False}, {}))] \
+        == ["matched", "matched", "refused", "diverged"]
+    assert stem("a.b/c.vcf.gz") == "a.b/c"
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "x.vcf.idx").write_bytes(POINTER + b"v1")
+        assert not_fetched(Path(tmp), ["x.vcf"]) == ["x.vcf.idx"] and not_fetched(Path(tmp), ["y.vcf"]) == []
+    name = f"{OUT}/a123456789012345.vcf"
+    first, second = recorded_commands({"passed": True, "steps": [
+        {"args": ["A", "-O", name], "files": {name: "empty"}},
+        {"args": ["B", "-I", name, "src/test/resources/b"], "files": {name: "step", f"{OUT}/w": "dir"}, "threw": "no"},
+    ]}, None)
+    assert first == {"tool": "A", "args": ["-O", f"{OUT}/a1.vcf"], "touch": [f"{OUT}/a1.vcf"], "mkdir": []}
+    assert second == {"tool": "B", "args": ["-I", f"{OUT}/a1.vcf", f"{ROOT}/src/test/resources/b"], "touch": [f"{OUT}/a1.vcf"],
+                      "mkdir": [f"{OUT}/w"], "reads": [f"{OUT}/a1.vcf"], "expect": "failure"}
     # A method argument rendered as the list it is, `[a, b]`, was never one of the test's own.
     listed = [i["id"] for i in json.loads(INVOCATIONS.read_text())["invocations"] if any(str(a).startswith("[/") for a in i["args"])]
     assert not listed, listed
@@ -2003,6 +2432,8 @@ def self_check():
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    zero = commands.add_parser("record")
+    zero.add_argument("recordings", nargs="+", help="directories record.sh wrote")
     one = commands.add_parser("extract")
     one.add_argument("--gatk", required=True, help="the pinned GATK checkout")
     one.add_argument("--constants", action="append", default=[],
@@ -2028,7 +2459,7 @@ def main(argv):
     four.add_argument("--tool", action="append")
     options = parser.parse_args(argv)
     self_check()
-    return {"extract": extract, "run": run, "merge": merge, "compare": compare, "check": check,
+    return {"record": record, "extract": extract, "run": run, "merge": merge, "compare": compare, "check": check,
             "lfs-include": lfs_include}[options.command](options)
 
 

@@ -6,9 +6,10 @@
 //! reports. Every multi-input tool opens its inputs through [`open`] and walks them through
 //! [`DrivingVariants::merged`].
 
+use crate::vcf_stream::{Body, LineReader, Records, Traversal};
 use gatk_barclay::{Parser, Value};
 use gatk_tools::main_entry::{Failure, Thrown};
-use gatk_tools::multi_variant::{self as engine, FeatureInput, Merged, Refusal};
+use gatk_tools::multi_variant::{self as engine, FeatureInput, Located, Merged, Refusal};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_vcf::variant::VariantContext;
 
@@ -146,17 +147,16 @@ pub fn open_streamed(
     Some((assemble(opened, cross_validate).ok()?, readers))
 }
 
-/// The records of the VCF at `path` that a traversal of `intervals` reaches, `lines` being its
-/// reader past the header and `file` that header: read from where the index puts the first
-/// interval, to the last. `None` when there is no index to query or the file has the contigs in
-/// another order, which the whole read answers.
-pub(super) fn reached_records<'a>(
+/// The lines of the VCF at `path` that a traversal of `intervals` reaches, some before the first
+/// interval's among them, `lines` being its reader past the header, and the traversal their records
+/// go through: read from where the index puts the first interval. `None` when there is no index to
+/// query or the file has the contigs in another order, which the whole read answers.
+pub(super) fn reached_lines(
     path: &str,
-    (mut lines, header_lines): (crate::vcf_stream::LineReader, usize),
-    file: &'a htsjdk_vcf::reader::VcfFile,
+    mut lines: LineReader,
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
-) -> Option<crate::vcf_stream::Records<'a>> {
-    let mut blocks = Vec::new();
+) -> Option<(LineReader, Option<Traversal>)> {
+    let mut traversal = Traversal::of(intervals)?;
     if let Some(spans) = gatk_engine::variant_source::intervals_for_traversal(intervals) {
         if !super::follows(path, spans.iter().map(|span| span.contig.as_str())) {
             return None;
@@ -167,11 +167,25 @@ pub(super) fn reached_records<'a>(
         {
             lines = seeked;
         }
-        blocks = queried_blocks(path, spans);
+        let (asked, blocks) = (path.to_string(), queried_blocks(path, spans));
+        let spans = spans.to_vec();
+        let unplaced = move |from: usize, contig: &str, start| {
+            super::feature_queries::read_unplaced(&asked, &spans[from..], (contig, start))
+        };
+        traversal = traversal.map(|traversal| traversal.queried(blocks, unplaced));
     }
-    crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(lines), file, header_lines)
-        .within(intervals)
-        .map(|records| records.queried(blocks))
+    Some((lines, traversal))
+}
+
+/// The records of [`reached_lines`], `file` being the header: to the last interval.
+pub(super) fn reached_records<'a>(
+    path: &str,
+    (lines, header_lines): (LineReader, usize),
+    file: &'a htsjdk_vcf::reader::VcfFile,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Option<Records<'a>> {
+    let (lines, traversal) = reached_lines(path, lines, intervals)?;
+    Some(Records::new(Body::Stream(lines), file, header_lines).through(traversal))
 }
 
 /// The bytes of the plain VCF at `path` that htsjdk reads for a query of each of `spans`, by its
@@ -288,6 +302,19 @@ impl DrivingVariants {
         header
     }
 
+    /// The dictionary an output's `.idx` lists, unless it was made from an index and has no length:
+    /// the merged one whole, where the written header lacks a contig at the index of an earlier one.
+    pub(super) fn index_contigs(&self) -> Option<Vec<(String, i32)>> {
+        let contigs = self.merged.dictionary.iter().flatten();
+        let contigs: Vec<(String, i32)> = contigs
+            .map(|contig| (contig.name.clone(), contig.length as i32))
+            .collect();
+        contigs
+            .iter()
+            .any(|(_, length)| *length != 0)
+            .then_some(contigs)
+    }
+
     /// A variant walker's startup validation over the merged inputs: the first input stands for
     /// the driving file and the merged dictionary for its dictionary.
     pub(super) fn startup(&self, parser: &Parser) -> Result<super::VariantWalkerStart, Thrown> {
@@ -390,7 +417,7 @@ impl DrivingVariants {
     /// [`merged`](Self::merged) over inputs opened by [`open_streamed`]: each record read when the
     /// merge needs it. A reader's refusal is `MergeStop::Input`, which the whole open would have
     /// made before the traversal: the caller starts again from [`open`], as it does on `None`,
-    /// where [`reached_records`] leaves `-L` to the whole read.
+    /// where [`reached_lines`] leaves `-L` to the whole read.
     pub fn stream<'a>(
         &'a self,
         readers: Vec<(crate::vcf_stream::LineReader, usize)>,
@@ -436,31 +463,59 @@ impl DrivingVariants {
                 >,
             > + 'a,
     > {
-        let contigs = self.merged.contigs();
-        let inputs: Vec<_> = readers
-            .into_iter()
-            .zip(&self.inputs)
+        let inputs = readers.into_iter().zip(&self.inputs);
+        let inputs: Vec<_> = inputs
             .map(|(lines, driving)| {
-                let contigs = contigs.clone();
                 let records = reached_records(&driving.path, lines, &driving.file, intervals)?;
-                let records = if copied {
+                Some(if copied {
                     records.deferring(&driving.file)
                 } else {
                     records
-                };
-                Some(records.map(move |record| {
-                    let record = record?;
-                    super::check_variant_interval(&record).map_err(|_| {
-                        crate::vcf_stream::Failure::Read(std::io::Error::other("no interval"))
-                    })?;
-                    Ok((
-                        engine::key_of(&contigs, &record.contig, record.start),
-                        record,
-                    ))
-                }))
+                })
             })
             .collect::<Option<_>>()?;
-        Some(engine::Merging::new(inputs))
+        Some(self.merge(inputs.into_iter()))
+    }
+
+    /// [`reached_lines`] of each input.
+    pub fn reached_readers(
+        &self,
+        readers: Vec<(LineReader, usize)>,
+        intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    ) -> Option<Vec<(LineReader, Option<Traversal>)>> {
+        let inputs = readers.into_iter().zip(&self.inputs);
+        inputs
+            .map(|((lines, _), input)| reached_lines(&input.path, lines, intervals))
+            .collect()
+    }
+
+    /// The inputs' records in the merged order, each with the number of its input.
+    pub fn merge<'a, R, I>(
+        &self,
+        inputs: impl Iterator<Item = I>,
+    ) -> impl Iterator<Item = Result<(usize, R), engine::MergeStop<crate::vcf_stream::Failure>>> + 'a
+    where
+        R: Located + 'a,
+        I: Iterator<Item = Result<R, crate::vcf_stream::Failure>> + 'a,
+    {
+        let contigs: std::sync::Arc<[String]> = self.merged.contigs().into();
+        let keyed = inputs.map(|records| {
+            let contigs = contigs.clone();
+            // The last record's contig, and its place in the dictionary.
+            let (mut contig, mut place) = (String::new(), None);
+            records.map(move |record| {
+                let record = record?;
+                if record.contig() != contig {
+                    contig = record.contig().to_string();
+                    place = engine::key_of(&contigs, &contig, 0).0;
+                }
+                super::check_interval(&contig, record.start(), record.end()).map_err(|_| {
+                    crate::vcf_stream::Failure::Read(std::io::Error::other("no interval"))
+                })?;
+                Ok(((place, record.start()), record))
+            })
+        });
+        engine::Merging::new(keyed.collect())
     }
 
     /// [`apply_failure`] for a record of the input at `input`.
@@ -501,13 +556,9 @@ mod tests {
     use gatk_engine::interval::SimpleInterval;
     use std::io::Write;
 
-    /// A tabix-indexed file is streamed, and never short of an interval's records.
-    #[test]
-    fn an_indexed_file_is_streamed_over_intervals() {
-        let directory = std::env::temp_dir().join(format!("gatk-reached-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("two.vcf.gz").to_string_lossy().into_owned();
-        // The file's contigs are not in the order of their names, nor of its header.
+    /// A hundred records, 1000 bases apart, on each of two contigs, which are not in the order of
+    /// their names nor of the header.
+    fn two_contigs() -> String {
         let mut text =
             "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n".to_string();
         for contig in ["b", "a"] {
@@ -515,31 +566,78 @@ mod tests {
                 text += &format!("{contig}\t{}\t.\tA\tC\t.\t.\t.\n", site * 1000);
             }
         }
-        let mut writer = htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(&path).unwrap());
+        text
+    }
+
+    fn write(path: &str, text: &str) {
+        if !path.ends_with(".gz") {
+            return std::fs::write(path, text).unwrap();
+        }
+        let mut writer = htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(path).unwrap());
         writer.write_all(text.as_bytes()).unwrap();
         writer.finish().unwrap();
-        let indexed = crate::run(&["IndexFeatureFile".into(), "-I".into(), path.clone()]);
-        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+    }
 
-        let reached = |spans: &[(&str, i32, i32)]| -> Option<Vec<(String, i64)>> {
-            let intervals: Vec<SimpleInterval> = spans
-                .iter()
-                .map(|&(contig, start, end)| SimpleInterval {
-                    contig: contig.to_string(),
-                    start,
-                    end,
-                })
-                .collect();
-            let (_, mut reader) = crate::runners::open_feature_stream(&path).ok().unwrap();
-            let (header, lines) = reader.read_header().ok().unwrap();
-            let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
-            let mut records =
-                super::reached_records(&path, (reader, lines), &file, Some(&intervals))?;
-            records
-                .by_ref()
-                .map(|record| record.ok().map(|record| (record.contig, record.start)))
-                .collect()
-        };
+    fn index(path: &str) {
+        let indexed = crate::run(&["IndexFeatureFile".into(), "-I".into(), path.into()]);
+        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+    }
+
+    /// Where the records of the file at `path` are that `spans` reach, `None` for a file left to the
+    /// whole read.
+    fn reached(path: &str, spans: &[(&str, i32, i32)]) -> Option<Vec<(String, i64)>> {
+        let intervals: Vec<SimpleInterval> = spans
+            .iter()
+            .map(|&(contig, start, end)| SimpleInterval {
+                contig: contig.to_string(),
+                start,
+                end,
+            })
+            .collect();
+        let (_, mut reader) = crate::runners::open_feature_stream(path).ok().unwrap();
+        let (header, lines) = reader.read_header().ok().unwrap();
+        let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
+        let mut records = super::reached_records(path, (reader, lines), &file, Some(&intervals))?;
+        records
+            .by_ref()
+            .map(|record| record.ok().map(|record| (record.contig, record.start)))
+            .collect()
+    }
+
+    /// A line that does not say where it is ends a traversal whose queries read it, and is passed
+    /// over by one whose queries do not.
+    #[test]
+    fn a_line_without_a_position_is_refused_where_a_query_reads_it() {
+        let directory = std::env::temp_dir().join(format!("gatk-unplaced-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for name in ["two.vcf", "two.vcf.gz"] {
+            let path = directory.join(name).to_string_lossy().into_owned();
+            write(&path, &two_contigs());
+            index(&path);
+            let spans = [("b", 50_000, 51_000), ("a", 50_000, 51_000)];
+            let good = reached(&path, &spans).expect("a sorted file");
+            assert_eq!(good.len(), 4);
+            for site in [50, 51, 52, 53, 100] {
+                // As long as it was, so that the index still holds.
+                let spoilt =
+                    two_contigs().replace(&format!("b\t{site}000\t"), &format!("b\t{site}00x\t"));
+                write(&path, &spoilt);
+                let expected = (site > 52).then_some(&good);
+                assert_eq!(reached(&path, &spans).as_ref(), expected, "{name} {site}");
+            }
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A tabix-indexed file is streamed, and never short of an interval's records.
+    #[test]
+    fn an_indexed_file_is_streamed_over_intervals() {
+        let directory = std::env::temp_dir().join(format!("gatk-reached-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("two.vcf.gz").to_string_lossy().into_owned();
+        write(&path, &two_contigs());
+        index(&path);
+        let reached = |spans: &[(&str, i32, i32)]| reached(&path, spans);
         let site = |contig: &str, start| (contig.to_string(), start);
         assert_eq!(
             reached(&[("a", 50_000, 51_000)]),

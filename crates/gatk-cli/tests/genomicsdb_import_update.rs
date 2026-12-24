@@ -204,6 +204,54 @@ fn an_update_adds_rows_after_the_existing_ones_and_touches_nothing_else() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// `--output-interval-list-to-file` prints the arrays as the file system lists them, as GATK
+/// 4.7.0.0 does: measured on twelve contigs, one array each and merged into seven and twelve.
+#[test]
+fn the_interval_list_is_in_the_folder_s_order() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root =
+        std::env::temp_dir().join(format!("gatk-cli-genomicsdb-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("a scratch directory");
+    let root = root.canonicalize().expect("a scratch directory");
+    let (workspace, list) = (root.join("ws"), root.join("list"));
+    let (at, listed) = (workspace.display().to_string(), list.display().to_string());
+    let input = gvcf(&root, "A");
+    let intervals: Vec<String> = (0..12)
+        .map(|n| format!("chr1:{}-{}", n * 50 + 1, n * 50 + 20))
+        .collect();
+    let mut arguments = vec!["-V", &input, "--genomicsdb-workspace-path", &at];
+    for interval in &intervals {
+        arguments.extend(["-L", interval]);
+    }
+    let made = import(&arguments);
+    assert_eq!(made.status, 0, "{}", made.stderr);
+    let asked = import(&[
+        "--genomicsdb-update-workspace-path",
+        &at,
+        "--output-interval-list-to-file",
+        &listed,
+    ]);
+    assert_eq!(asked.status, 0, "{}", asked.stderr);
+    let printed: Vec<String> = std::fs::read_to_string(&list)
+        .expect("the list")
+        .lines()
+        .filter(|line| !line.starts_with('@'))
+        .map(|line| line.split('\t').take(3).collect::<Vec<_>>().join("$"))
+        .collect();
+    let folder: Vec<String> = std::fs::read_dir(&workspace)
+        .expect("the workspace")
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.contains('$'))
+        .collect();
+    assert_eq!(printed.len(), 12);
+    assert_eq!(printed, folder);
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// `--consolidate` over batches leaves what one batch of every sample writes, as TileDB's
 /// consolidation does (measured on GATK 4.7.0.0): the same files, fragment names aside.
 #[test]

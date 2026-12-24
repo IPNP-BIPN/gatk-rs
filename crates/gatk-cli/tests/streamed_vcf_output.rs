@@ -265,6 +265,33 @@ fn a_mask_is_read_in_every_format() {
     }
 }
 
+/// Of each alternate the mask is asked as of a record that has no filter, whatever its record's are.
+#[test]
+fn a_mask_is_asked_for_each_allele_of_a_record_it_filtered_before() {
+    let path = scratch("mask-alleles");
+    let input = INPUT.replace("\tC\t50\t.\t", "\tC,G\t50\tM\t");
+    std::fs::write(path("in.vcf"), input).expect("the input");
+    std::fs::write(path("mask.bed"), features("bed")).expect("a mask");
+    index(&path("mask.bed"), &features("bed"));
+    let (input, mask, out) = (path("in.vcf"), path("mask.bed"), path("out.vcf"));
+    for (more, expected) in [
+        (&[][..], ["SITE|SITE", "M|M"]),
+        (&["--filter-not-in-mask"], ["M|M", "SITE|SITE"]),
+    ] {
+        let mut args = vec!["VariantFiltration", "-V", &input, "-O", &out];
+        args.extend(["--mask", &mask, "--mask-name", "M"]);
+        args.extend(["--apply-allele-specific-filters"].iter().chain(more));
+        let (status, stderr) = run(&args);
+        assert_eq!(status, 0, "{more:?}: {stderr}");
+        for (record, status) in columns(&out).iter().zip(expected) {
+            let status = format!("AS_FilterStatus={status}");
+            let mut fields = record[7].split(';');
+            assert!(fields.any(|field| field == status), "{more:?}: {record:?}");
+        }
+        assert_eq!(columns(&out).len(), 2, "{more:?}");
+    }
+}
+
 /// Nothing is masked by a file that cannot be read, and the run says so; a line past what the
 /// queries read is nobody's business.
 #[test]
@@ -396,4 +423,158 @@ fn a_mask_that_does_not_read_is_refused() {
             assert_eq!(filters, ["PASS", "M"], "{name}");
         }
     }
+}
+
+/// A record of chr1 and two of chr2, with what the tools that ask a track beside them need.
+const SCORED: &str = "##fileformat=VCFv4.2\n\
+##INFO=<ID=QD,Number=1,Type=Float,Description=\"q\">\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"q\">\n\
+##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"l\">\n\
+##contig=<ID=chr1,length=1000>\n\
+##contig=<ID=chr2,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\n\
+chr1\t10\t.\tA\tC\t50\t.\tQD=3.0\tGT:PL\t0/1:30,0,30\n\
+chr2\t10\t.\tA\tC\t50\t.\tQD=3.0\tGT:PL\t0/1:30,0,30\n\
+chr2\t20\t.\tAC\tA\t50\t.\tQD=3.0\tGT:PL\t0/1:30,0,30\n";
+
+/// A track beside the driving file is asked through its index where the driving records are, and
+/// refused for what the codec refuses there alone.
+#[test]
+fn a_side_file_is_read_where_the_queries_go() {
+    let path = scratch("side-files");
+    let (input, side, out) = (path("in.vcf"), path("side.vcf"), path("out.vcf"));
+    let (header, _) = SCORED.split_once("chr1\t10").expect("a record");
+    let (_, driving) = SCORED.split_once("0,30\n").expect("a record");
+    std::fs::write(&input, header.to_string() + driving).expect("the input");
+    let output = ["-O", &out[..]];
+    let tranches = "--info-key QD --snp-tranche 50 --indel-tranche 50";
+    let tranches: Vec<&str> = output.into_iter().chain(tranches.split(' ')).collect();
+    let tools = [
+        ("SelectVariants", &output[..], "--concordance"),
+        ("SelectVariants", &output, "--discordance"),
+        ("VariantAnnotator", &output, "--dbsnp"),
+        ("VariantAnnotator", &output, "--comp:x"),
+        ("ValidateVariants", &[], "--dbsnp"),
+        (
+            "CalculateGenotypePosteriors",
+            &output,
+            "--supporting-callsets",
+        ),
+        ("FilterVariantTranches", &tranches, "--resource"),
+    ];
+    let ask = |(tool, more, track): (&str, &[&str], &str)| {
+        run(&[&[tool, "-V", &input][..], more, &[track, &side]].concat())
+    };
+    let refused = "unparsable vcf record with allele Q, for input source: ";
+    for (sound, spoilt, status, refusal) in [
+        ("", "", 0, ""),
+        // On a contig before the first driving record's, then under one.
+        ("chr1\t10\t.\tA\tC", "chr1\t10\t.\tA\tQ", 0, ""),
+        ("chr2\t20\t.\tAC\tA", "chr2\t20\t.\tAC\tQ", 3, refused),
+    ] {
+        std::fs::write(&side, SCORED).expect("a track");
+        assert_eq!(run(&["IndexFeatureFile", "-I", &side]).0, 0);
+        std::fs::write(&side, SCORED.replace(sound, spoilt)).expect("a track");
+        for tool in tools {
+            let (ran, stderr) = ask(tool);
+            assert_eq!(ran, status, "{tool:?} {spoilt}: {stderr}");
+            assert!(stderr.contains(refusal), "{tool:?} {spoilt}: {stderr}");
+        }
+    }
+    std::fs::write(&side, SCORED).expect("a track");
+    std::fs::remove_file(path("side.vcf.idx")).expect("its index");
+    for tool in tools {
+        let (ran, stderr) = ask(tool);
+        assert_eq!(ran, 2, "{tool:?} without an index: {stderr}");
+        let refusal = "must support random access to enable queries by interval";
+        assert!(stderr.contains(refusal), "{tool:?}: {stderr}");
+    }
+}
+
+/// A Java `int` holds neither a mask's window nor what a query reads past it beyond 2^31 - 1.
+#[test]
+fn a_mask_extension_past_an_int_is_refused() {
+    let path = scratch("mask-extension");
+    std::fs::write(path("mask.bed"), features("bed")).expect("a mask");
+    index(&path("mask.bed"), &features("bed"));
+    let (input, mask, out) = (path("in.vcf"), path("mask.bed"), path("out.vcf"));
+    for (extension, status) in [("2147383000", 0), ("2147383640", 3), ("2147483640", 3)] {
+        let mut args = vec!["VariantFiltration", "-V", &input, "-O", &out];
+        args.extend(["--mask", &mask, "--mask-extension", extension]);
+        let (ran, stderr) = run(&args);
+        assert_eq!(ran, status, "{extension}: {stderr}");
+        let refusal = "java.lang.ArithmeticException: integer overflow";
+        assert_eq!(
+            stderr.contains(refusal),
+            status == 3,
+            "{extension}: {stderr}"
+        );
+        if status == 0 {
+            let filters: Vec<String> = (columns(&out).iter()).map(|line| line[6].clone()).collect();
+            assert_eq!(filters, ["Mask", "Mask"]);
+        }
+    }
+}
+
+/// The name of an output says its format, whatever the case of a compressed one's; one that says
+/// none is that of the file it leads to, or VCF to GATK's own tools.
+#[test]
+fn the_name_of_an_output_says_its_format() {
+    let path = scratch("output-names");
+    let input = path("in.vcf");
+    let (compressed, bcf, text) = (&b"\x1f\x8b"[..], &b"BCF"[..], &b"##f"[..]);
+    for tool in [
+        &["SelectVariants", "-V"][..],
+        &["VariantFiltration", "-V"],
+        &["VariantAnnotator", "-V"],
+        &["SortVcf", "-I"],
+    ] {
+        for (name, target, format, index) in [
+            ("a.vcf.gz", None, compressed, "tbi"),
+            ("a.vcf.bgzf", None, compressed, "tbi"),
+            ("a.vcf.gzip", None, compressed, "tbi"),
+            ("a.vcf.BGZ", None, compressed, "tbi"),
+            ("a.VCF.GZ", None, compressed, "tbi"),
+            ("a.bcf", None, bcf, "idx"),
+            ("to_gz", Some("target.vcf.gz"), compressed, "tbi"),
+            ("to_bcf", Some("target.bcf"), bcf, "idx"),
+            ("to_vcf", Some("target.vcf"), text, "idx"),
+            ("a.VCF", None, text, "idx"),
+            ("a.txt", None, text, "idx"),
+        ] {
+            let output = path(&format!("{}.{name}", tool[0]));
+            if let Some(target) = target {
+                let target = path(&format!("{}.{target}", tool[0]));
+                std::fs::write(&target, "old").expect("a file");
+                std::os::unix::fs::symlink(&target, &output).expect("a link");
+            }
+            let (status, stderr) = run(&[tool, &[&input, "-O", &output]].concat());
+            if tool[0] == "SortVcf" && ["a.VCF", "a.txt"].contains(&name) {
+                assert_eq!(status, 3, "{name}: {stderr}");
+                let refusal = "java.lang.IllegalArgumentException: Output format type is not set";
+                assert!(stderr.contains(refusal), "{name}: {stderr}");
+                continue;
+            }
+            assert_eq!(status, 0, "{tool:?} {name}: {stderr}");
+            let written = std::fs::read(&output).expect("the output");
+            assert!(written.starts_with(format), "{tool:?} {name}");
+            assert!(
+                std::fs::metadata(format!("{output}.{index}")).is_ok(),
+                "{tool:?} {name}: no index"
+            );
+            // GATK reads one through its index where its own name says it is compressed.
+            if format == compressed && target.is_none() {
+                let again = run(&["IndexFeatureFile", "-I", &output]);
+                assert_eq!(again.0, 0, "{name}: {}", again.1);
+                let args = ["CountVariants", "-V", &output, "-L", "chr1:15-30"];
+                assert_eq!(run(&args).0, 0, "{name}");
+            }
+        }
+    }
+    let (first, second) = (path("SelectVariants.a.vcf.gz"), path("gathered.bcf"));
+    let (status, stderr) = run(&["GatherVcfsCloud", "-I", &first, "-O", &second]);
+    assert_eq!(status, 0, "{stderr}");
+    let gathered = std::fs::read(&second).expect("the output");
+    assert!(gathered.starts_with(b"BCF"), "a block copy");
 }

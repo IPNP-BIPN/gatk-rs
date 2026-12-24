@@ -29,12 +29,17 @@ use gatk_barclay::{Parser, Value};
 use gatk_engine::bgzf::WriterExt as _;
 use gatk_engine::interval::MergingRule;
 use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
-use gatk_engine::reads::ReadsDataSource;
+use gatk_engine::read_validation::{decode_header, report};
+use gatk_engine::reads::{MergeOrder, ReadsDataSource};
+use gatk_tools::hc_genotyping::OverlapInput;
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
-use gatk_tools::output_file::{self, Scratch};
+use gatk_tools::output_file::{self, variant_format, Scratch, VariantFormat};
+use gatk_tools::print_file_diagnostics::{read_block, read_cram_version, DiagnosticsError};
+use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::text_parse::ValidationStringency;
 
 mod funcotator;
 pub(crate) mod reads_output;
@@ -114,11 +119,12 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
     // the reference's bytes has to supply the real one, which is what this does.
     let mut source = Source::new(&input);
     source.timestamp = modified_millis(&input);
-    // A `.gz` name read a line at a time, when nothing below would refuse it: the decoding and
-    // the output name are checked on the way, and any refusal is left to the run below.
-    let level = index_tabix_level();
-    if input.ends_with(".gz")
-        && index_feature_file::index_kind(&input) == index_feature_file::IndexKind::Tabix
+    // A block compressed name read a line at a time, when nothing below would refuse it: the
+    // decoding and the output name are checked on the way, and any refusal is left to the run below.
+    // A `.tbi` is deflated by flate2 whatever `--use-jdk-deflater` says: the deflater decides only
+    // the compressed bytes, not what the index holds.
+    let level = configured_level();
+    if has_block_compressed_extension(&input)
         && index_feature_file::check_output(&input, &name, &input).is_ok()
     {
         if let Some(index) =
@@ -139,7 +145,8 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
     // The codec is found through a plain GZIP stream, but the tabix index reads the file as BGZF.
     // shortcut: only a plain-gzip VCF is recognised here, other plain-gzip formats are still
     // "no suitable codecs"; upgrade when a replay meets one.
-    if input.ends_with(".gz") && gatk_engine::bgzf::decompress_all(&bytes).is_err() {
+    if has_block_compressed_extension(&input) && gatk_engine::bgzf::decompress_all(&bytes).is_err()
+    {
         let mut text = String::new();
         let plain_vcf = std::io::Read::read_to_string(
             &mut flate2::read::MultiGzDecoder::new(bytes.as_slice()),
@@ -156,6 +163,15 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
                 ),
             ));
         }
+    }
+    // A `.bci` is taken by its name, and its codec has no `decodeLoc` to index it with.
+    if gatk_tools::sv_feature_codecs::find(&input)
+        .is_some_and(|codec| codec.encoding == gatk_tools::sv_feature_codecs::Encoding::Bci)
+    {
+        return Err(Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            "unimplemented method",
+        ));
     }
     // A BCF's records are read by its own codec below, and its bytes are no text.
     let text = if crate::bcf::is_bcf(&input) {
@@ -253,13 +269,12 @@ pub fn print_bgzf_block_information(parser: &Parser) -> Outcome {
     }
 }
 
-/// The level [`index_feature_file`] writes a `.tbi` at.
+/// The BGZF level of every file a run writes, unless a Picard tool is told its own.
 ///
-/// A `.tbi` is a BGZF file deflated by flate2 whatever `--use-jdk-deflater` says: the deflater
-/// decides only the compressed bytes, not what the index holds. The LEVEL is GATKConfig's, which
-/// is two rather than htsjdk's five: `Main` installs it as a system property before any tool runs,
-/// so every block-compressed file a real invocation writes uses it (#1032).
-fn index_tabix_level() -> u32 {
+/// It is GATKConfig's, which is two rather than htsjdk's five: `Main` installs it as a system
+/// property before any tool runs, so every block-compressed file a real invocation writes uses it
+/// (#1032).
+pub(crate) fn configured_level() -> u32 {
     gatk_tools::gatk_config::compression_level(
         std::env::var(gatk_tools::gatk_config::COMPRESSION_LEVEL)
             .ok()
@@ -269,7 +284,7 @@ fn index_tabix_level() -> u32 {
 
 /// The file's text, decompressed when the name says it is block compressed.
 fn decode(bytes: &[u8], path: &str) -> Result<String, Refusal> {
-    let raw = if path.ends_with(".gz") {
+    let raw = if has_block_compressed_extension(path) {
         gatk_engine::bgzf::decompress_all(bytes).map_err(|_| Refusal::NoSuitableCodecs {
             path: path.to_string(),
         })?
@@ -341,7 +356,7 @@ pub fn flag(parser: &Parser, long_name: &str) -> bool {
 }
 
 /// The conjunction a command line's read filters make, over records the walker hands it.
-pub type Filter<'a> = Box<dyn Fn(&BamRecord) -> bool + 'a>;
+pub type Filter<'a> = Box<dyn Fn(&BamRecord) -> bool + Sync + 'a>;
 
 /// The read filter a command line asks for, which is a conjunction and not a choice.
 ///
@@ -522,94 +537,85 @@ pub(crate) fn pedigree_arguments(
 }
 
 /// An `AssemblyRegionWalker`'s transformers and filters over one read: the read they keep, if any.
-type PrepareRead<'a> = dyn Fn(BamRecord) -> Result<Option<BamRecord>, Thrown> + 'a;
-
-/// Every read of the file through `prepare`, as a walker that read the file whole and then
-/// transformed it refuses: a read the file cannot decode first, wherever it is, then the first read
-/// `prepare` refuses. These are the reads a Spark tool holds when no index lets it query a shard.
-fn prepare_reads(
-    source: &ReadsDataSource,
-    prepare: &PrepareRead<'_>,
-) -> Result<Vec<BamRecord>, Thrown> {
-    let mut kept = Vec::new();
-    let reads = source
-        .records_all()
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    for_each_prepared(reads, prepare, |read| kept.push(read))?;
-    Ok(kept)
-}
-
-/// [`prepare_reads`], each read handed to `keep` instead of held.
-fn for_each_prepared(
-    reads: gatk_engine::reads::Records<'_>,
-    prepare: &PrepareRead<'_>,
-    mut keep: impl FnMut(BamRecord),
-) -> Result<(), Thrown> {
-    let mut refused = None;
-    for read in reads {
-        let read = read.map_err(|error| Thrown::user(format!("{error:?}")))?;
-        if refused.is_some() {
-            continue;
-        }
-        match prepare(read) {
-            Err(thrown) => refused = Some(thrown),
-            Ok(None) => {}
-            Ok(Some(read)) => keep(read),
-        }
-    }
-    refused.map_or(Ok(()), Err)
-}
+type PrepareRead<'a> = dyn Fn(BamRecord) -> Result<Option<BamRecord>, Thrown> + Sync + 'a;
 
 /// `ReadsPathDataSource.setTraversalBounds`' refusal.
 const NOT_INDEXED: &str =
     "Traversal by intervals was requested but some input files are not indexed.";
 
-/// An `AssemblyRegionWalker`'s reads: a shard's straight from the file, through `prepare`, walked
-/// `window` loci at a time. A read `prepare` refuses ends the shard's stream, and the refusal
-/// itself, with its class, is left in `refused` for the runner to report.
+/// `walk` over an `AssemblyRegionWalker`'s reads: a shard's straight from the file, through
+/// `prepare`, read ahead of the walk and walked a window at a time, their order checked under
+/// `strict_order`. A read `prepare` refuses ends the shard's stream, and the refusal itself, with its
+/// class, is left in `refused` for the runner to report.
 ///
 /// The walker bounds its reads to each shard whether or not `-L` was given, so with an input that
 /// has no index the first shard is refused.
-fn queried_reads<'a>(
-    source: &'a ReadsDataSource,
-    header: &'a SamHeader,
-    prepare: &'a PrepareRead<'a>,
-    refused: &'a std::cell::RefCell<Option<Thrown>>,
-    window: Option<i32>,
-) -> gatk_engine::assembly_region_walker::WalkerReads<'a> {
-    use gatk_engine::assembly_region_walker::{overlaps_shard, ReadStream, WalkerReads};
-    WalkerReads {
-        query: Box::new(move |shard| -> ReadStream<'a> {
-            if !source.has_index() {
-                refused
-                    .borrow_mut()
-                    .get_or_insert(Thrown::user(NOT_INDEXED));
-                return Box::new(std::iter::once(Err(NOT_INDEXED.to_string())));
-            }
-            let records = match source.query_iter(&shard.padded_intervals) {
-                Ok(records) => records,
-                Err(error) => return Box::new(std::iter::once(Err(format!("{error:?}")))),
-            };
-            let shard = shard.clone();
-            Box::new(
-                records
-                    .map(move |read| {
-                        let read = read.map_err(|error| format!("{error:?}"))?;
-                        prepare(read).map_err(|thrown| {
-                            let message = thrown.message.clone().unwrap_or_default();
-                            refused.borrow_mut().get_or_insert(thrown);
-                            message
-                        })
+fn walk_queried<O>(
+    parser: &Parser,
+    source: &ReadsDataSource,
+    header: &SamHeader,
+    prepare: &PrepareRead<'_>,
+    refused: &std::cell::RefCell<Option<Thrown>>,
+    strict_order: bool,
+    walk: impl FnOnce(&gatk_engine::assembly_region_walker::WalkerReads<'_>) -> O,
+) -> O {
+    use gatk_engine::assembly_region_iterator::ReadShard;
+    use gatk_engine::assembly_region_walker::{overlaps_shard, WalkerReads, WINDOW};
+    use gatk_tools::in_order::Stream;
+    let missing = (!source.has_index()).then(|| reads_input::missing_index(parser, NOT_INDEXED));
+    let read = |shard: &ReadShard| -> Stream<'_, BamRecord> {
+        if let Some(refusal) = missing.clone() {
+            return Box::new(std::iter::once(Err(refusal)));
+        }
+        let records = match source.query_iter(&shard.padded_intervals) {
+            Ok(records) => records,
+            Err(error) => return Box::new(std::iter::once(Err(reads_traversal_error(error)))),
+        };
+        let shard = shard.clone();
+        Box::new(
+            records
+                .map(move |read| prepare(read.map_err(reads_traversal_error)?))
+                .filter_map(Result::transpose)
+                .map(|read| match read {
+                    // It has no contig, whatever its record says, and `ReadStateManager` asks.
+                    Ok(read) if gatk_engine::read::is_unmapped(&read) => Err(Thrown::non_user(
+                        "java.lang.NullPointerException",
+                        "Cannot invoke \"String.equals(Object)\" because the return value of \
+                         \"org.broadinstitute.hellbender.utils.read.GATKRead.getContig()\" is null",
+                    )),
+                    read => read,
+                })
+                .filter(move |read| {
+                    read.as_ref()
+                        .map_or(true, |read| overlaps_shard(read, &shard, header))
+                }),
+        )
+    };
+    gatk_tools::in_order::read_ahead(read, |query| {
+        walk(&WalkerReads {
+            query: Box::new(move |shard| {
+                Box::new(query(shard).map(move |read| {
+                    read.map_err(|thrown| {
+                        let message = thrown.message.clone().unwrap_or_default();
+                        refused.borrow_mut().get_or_insert(thrown);
+                        message
                     })
-                    .filter_map(Result::transpose)
-                    .filter(move |read| {
-                        read.as_ref()
-                            .map_or(true, |read| overlaps_shard(read, &shard, header))
-                    }),
-            )
-        }),
-        window,
-        strict_order: false,
+                }))
+            }),
+            window: Some(WINDOW),
+            strict_order,
+        })
+    })
+}
+
+/// What [`walk_queried`]'s walk ended with: `refused` only if it ended there, since a region before
+/// that read can fail once the read is met.
+fn walk_failure(refused: Option<Thrown>, class: &str, message: String) -> Thrown {
+    match refused {
+        Some(thrown) if thrown.message.as_deref().unwrap_or_default() == message => thrown,
+        // A `UserException` is reported as a user error, by its message alone.
+        _ if class.contains("UserException") => Thrown::user(message),
+        _ => Thrown::non_user(java_class_name(class), message),
     }
 }
 
@@ -638,6 +644,123 @@ pub(crate) fn pedigree_thrown(error: gatk_engine::sample_db::PedigreeError) -> T
     } else {
         Thrown::non_user(error.class, error.message)
     }
+}
+
+/// Whether `filters`, as the tools' own do, look at no more of a read than its fields, its cigar,
+/// its qualities, its length and its read group.
+fn looks_at_no_more(filters: &[gatk_tools::filter_resolution::ResolvedFilter]) -> bool {
+    const LEAN: [&str; 11] = [
+        "AllowAllReadsReadFilter",
+        "FirstOfPairReadFilter",
+        "MappedReadFilter",
+        "MappingQualityReadFilter",
+        "NonZeroFragmentLengthReadFilter",
+        "NotDuplicateReadFilter",
+        "NotSecondaryAlignmentReadFilter",
+        "NotSupplementaryAlignmentReadFilter",
+        "PairedReadFilter",
+        "ProperlyPairedReadFilter",
+        "WellformedReadFilter",
+    ];
+    filters
+        .iter()
+        .all(|filter| LEAN.contains(&filter.name.as_str()))
+}
+
+/// What `filters` are to `gatk_tools::sam_output::copy_to` as `lean`. Only `WellformedReadFilter` asks
+/// for a tag, and so does the validation of every read when it is not SILENT.
+fn lean(
+    parser: &Parser,
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+) -> Option<&'static [[u8; 2]]> {
+    const GROUP: &[[u8; 2]] = &[*b"RG"];
+    let silent = argument(parser, "read-validation-stringency").is_none_or(|it| it == "SILENT");
+    let asks = |filter: &gatk_tools::filter_resolution::ResolvedFilter| {
+        filter.name == "WellformedReadFilter"
+    };
+    let tags = match silent && !filters.iter().any(asks) {
+        true => &[],
+        false => GROUP,
+    };
+    looks_at_no_more(filters).then_some(tags)
+}
+
+/// Tells the source of a tool that only counts its reads so, unless a filter looks at more of them.
+fn only_counts(
+    source: &mut ReadsDataSource,
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+) {
+    if looks_at_no_more(filters) {
+        source.only_count();
+    }
+}
+
+/// `JexlExpressionReadTagValueFilter.test`. The expressions are parsed at the first read that gets
+/// there, and a malformed one is refused then.
+fn jexl_read_filter(texts: Vec<String>) -> impl Fn(&BamRecord) -> bool + Send + Sync {
+    use gatk_engine::java_exception::throw;
+    use gatk_engine::jexl::{create_expression, Context, Expression, JexlError, Value};
+    use gatk_readfilter::jexl_filter::{test_context, Decision};
+    let refuse = |error: &JexlError, thrown: &dyn Fn() -> (&'static str, String)| -> ! {
+        let (class, message) = match error {
+            JexlError::Unsupported(what) => (
+                PORT_LIMITATION,
+                format!("--read-filter-expression: {what} is not ported yet. This message is the port's own and not GATK's."),
+            ),
+            _ => thrown(),
+        };
+        throw(class, message)
+    };
+    let compiled: std::sync::OnceLock<Vec<Expression>> = std::sync::OnceLock::new();
+    let is_legal = |name: &str| {
+        matches!(name.as_bytes(), [first, second]
+            if first.is_ascii_alphabetic() && second.is_ascii_alphanumeric())
+    };
+    move |read: &BamRecord| {
+        let expressions = compiled.get_or_init(|| {
+            let parsed = |text: &String| {
+                create_expression(text)
+                    .unwrap_or_else(|error| refuse(&error, &|| error.thrown_by_the_parser()))
+            };
+            texts.iter().map(parsed).collect()
+        });
+        let attribute =
+            |name: &str| gatk_tools::transfer_read_tags::attribute_as_string(read, name);
+        let context: Context = (expressions.iter().flat_map(Expression::names))
+            .filter(|name| is_legal(name))
+            .filter_map(|name| Some((name.to_string(), Value::Str(attribute(name)?))))
+            .collect();
+        let missing = |name: &str| {
+            if !is_legal(name) {
+                return JexlError::Thrown(
+                    "java.lang.IllegalArgumentException",
+                    illegal_attribute(name),
+                );
+            }
+            let tag = htsjdk_bam::tag::Tag::new(&[name.as_bytes()[0], name.as_bytes()[1]]);
+            match read.tags.get(tag) {
+                // `Object.toString` of an array.
+                Some(_) => JexlError::Unsupported(format!("the text of {name}, an array,")),
+                None => JexlError::UndefinedVariable(name.to_string()),
+            }
+        };
+        match test_context(&context, expressions, &missing) {
+            Decision::Keep => true,
+            Decision::Drop => false,
+            Decision::NullResult => throw(
+                "java.lang.NullPointerException",
+                "Cannot invoke \"Object.equals(Object)\" because \"v\" is null".to_string(),
+            ),
+            Decision::Failed(index, error) => refuse(&error, &|| {
+                expressions[index].thrown(&error, &context, None)
+            }),
+        }
+    }
+}
+
+/// `ReadUtils.assertAttributeNameIsLegal`.
+fn illegal_attribute(name: &str) -> String {
+    format!("Read attribute {name} invalid: attribute names must be non-null two-character Strings matching the pattern /[A-Za-z][A-Za-z0-9]/")
 }
 
 /// The predicate the resolved list becomes, once a header exists to read a filter against.
@@ -758,14 +881,13 @@ fn read_filter<'a>(
             let negated = filter.negated;
             with_header.push(Box::new(move |read: &BamRecord| built(read) != negated));
         } else if name == "JexlExpressionReadTagValueFilter" {
-            // tools/reports/limits.json `jexl-read-filter`: a read lacking a tag the expression
-            // names throws mid-traversal in GATK, which an infallible filter cannot report.
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "{name} is a GATK read filter that this port does not carry yet: the expression's context is not built from a read. This message is the port's own and not GATK's."
-                ),
-            ));
+            let texts = arguments(parser, "read-filter-expression");
+            if texts.is_empty() {
+                return Err(missing_filter_argument(name, "read-filter-expression"));
+            }
+            let negated = filter.negated;
+            let test = jexl_read_filter(texts);
+            with_header.push(Box::new(move |read: &BamRecord| test(read) != negated));
         } else {
             return Err(Thrown::non_user(
                 PORT_LIMITATION,
@@ -1038,48 +1160,57 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
             )),
         });
     }
-    // A `.2bit` is not a FASTA and has neither companion checked.
-    if !path.ends_with(".2bit") {
-        missing_companion_refusal(&path)?;
-    }
-    let dictionary = dictionary_path(&path)?;
-    let text = std::fs::read_to_string(&dictionary)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&path, false)))?;
-    Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
+    missing_companion_refusal(&path)?;
+    dictionary_at(&path, &dictionary_path(&path)?).map(Some)
 }
 
-/// `--sequence-dictionary`: the MASTER dictionary, read off a `.dict` file.
+/// What the `.dict` file `dictionary` of the reference `path` holds.
+fn dictionary_at(path: &str, dictionary: &str) -> Result<SamHeader, Thrown> {
+    let text = std::fs::read_to_string(dictionary)
+        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false)))?;
+    decoded_header(&text)
+}
+
+/// `SAMTextHeaderCodec.decode` of a dictionary or of another tool's text, which is SILENT.
+fn decoded_header(text: &str) -> Result<SamHeader, Thrown> {
+    Ok(decode_header(text).map_err(reads_traversal_error)?.0)
+}
+
+/// `--sequence-dictionary`: the MASTER dictionary, which `ReferenceUtils.loadFastaDictionary` reads
+/// as SAM text whatever the file is.
 ///
-/// A `.dict` is a SAM header with `@SQ` lines and no records, so it parses as one. `None` where
-/// the argument was not given, which is what `masterSequenceDictionary == null` means.
+/// `None` where the argument was not given, which is what `masterSequenceDictionary == null` means.
 fn master_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let Some(path) = argument(parser, "sequence-dictionary") else {
         return Ok(None);
     };
-    // `SAMSequenceDictionaryExtractor` wraps the missing file in a bare `RuntimeException` with the
-    // path it was given for a message.
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| Thrown::non_user("java.lang.RuntimeException", path.clone()))?;
-    Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
+    let file = std::fs::File::open(&path).map_err(|_| no_input_stream(&path))?;
+    let file = std::io::BufReader::new(file);
+    let header = text_header(file, ValidationStringency::Silent).map_err(|error| {
+        Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            format!("java.io.IOException: {error}"),
+        )
+    })??;
+    if header.sequences.is_empty() {
+        return Err(Thrown::user(format!(
+            "Unknown file is malformed: Could not read sequence dictionary from given fasta file \
+             {path}"
+        )));
+    }
+    Ok(Some(header))
 }
 
-/// `File.getAbsolutePath`: the working directory in front of a relative name, and nothing else.
-///
-/// Java does not normalise here, and the empty path is the working directory ITSELF rather than a
-/// trailing separator on it, which is what makes `--annotated-intervals=` print `/work`.
-pub(crate) fn java_absolute_path(path: &str) -> String {
-    if path.starts_with('/') {
-        return path.to_string();
-    }
-    let working = std::env::current_dir()
-        .map(|directory| directory.display().to_string())
-        .unwrap_or_default();
-    if path.is_empty() {
-        working
-    } else {
-        format!("{working}/{path}")
-    }
+/// `GATKPath.getInputStream` for a file that cannot be opened.
+fn no_input_stream(path: &str) -> Thrown {
+    let uri = gatk_tools::gatk_path::file_uri(path);
+    Thrown::non_user(
+        "java.lang.RuntimeException",
+        format!("Could not create open input stream for {path} (as URI {uri})"),
+    )
 }
+
+pub(crate) use gatk_tools::gatk_path::absolute_path as java_absolute_path;
 
 /// `UnixPath.toUri` of a local path: absolute, every byte outside RFC 2396's path characters
 /// percent-encoded in upper case, and a trailing `/` on a directory.
@@ -1250,6 +1381,34 @@ fn sets_traversal_bounds(tool: &str) -> bool {
     )
 }
 
+/// Whether the tool answers for each read without a look at the others, so that several inputs in no
+/// common order give one answer but for the order of the reads written. A walker over loci or
+/// regions does not: GATK piles up, or refuses, what the order of the day gives it.
+fn treats_each_read_alone(tool: &str) -> bool {
+    matches!(
+        tool,
+        "CountReads"
+            | "CountBases"
+            | "FlagStat"
+            | "CollectReadCounts"
+            | "BaseRecalibrator"
+            | "PrintReads"
+            | "PrintReadsHeader"
+            | "GetSampleName"
+            | "ApplyBQSR"
+            | "UnmarkDuplicates"
+            | "RevertBaseQualityScores"
+            | "AddOriginalAlignmentTags"
+            | "LeftAlignIndels"
+            | "ReadAnonymizer"
+            | "SplitReads"
+            | "ClipReads"
+            | "PrintDistantMates"
+            | "AddFlowBaseQuality"
+            | "AddFlowSNVQuality"
+    )
+}
+
 /// The reference a CRAM is decoded or written against: htsjdk-rs's own reader, or the engine's for
 /// a block-compressed FASTA, which that one does not open.
 // shortcut: a whole contig of a `.fasta.gz` is held at a time (250 MB at most for a human one),
@@ -1277,143 +1436,83 @@ pub(crate) fn cram_reference(path: &str) -> Box<dyn htsjdk_cram::reader::Referen
     Box::new(htsjdk_cram::reader::FastaReference::open(path))
 }
 
-/// A SAM text or CRAM input as the in-memory BAM the reads source reads.
-struct Transcoded {
-    /// BGZF BAM bytes.
-    bam: Vec<u8>,
-    /// Its `.bai`, built where the CRAM has an index of its own: a SAM text file has none.
-    bai: Option<Vec<u8>>,
-    /// The file's own header, not the one the BAM writer stamps a sort order onto.
-    header: SamHeader,
+/// `hasCramInput`, which goes by the names: the reference must then hold every contig of the reads.
+fn cram_input(parser: &Parser) -> bool {
+    let inputs = arguments(parser, "input");
+    inputs
+        .iter()
+        .any(|input| input.to_ascii_lowercase().ends_with(".cram"))
 }
 
-/// `SamReaderFactory.open` for the two formats that are not BAM: `None` for a BAM, a block
-/// compressed or empty file, and text that does not parse as SAM (whose refusal is
-/// `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK refuses it.
+/// A SAM text or CRAM input as the reads source reads it, the file never held: text as a scratch
+/// BAM written a line at a time and unlinked once open, a CRAM as [`reads_input::cram_source`].
+struct Transcoded {
+    /// Named after the input, with the file's own header, not the one the BAM writer stamps a sort
+    /// order onto.
+    source: ReadsDataSource,
+    /// The start of its inflated BAM stream, which is all a refusal of the stream looks at.
+    inflated_start: Vec<u8>,
+}
+
+/// `SamReaderFactory.open` for the two formats that are not BAM: `None` for a BAM, an empty file, a
+/// file that cannot be read, and text, compressed or not, that does not start as SAM (whose refusal
+/// is `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK
+/// refuses it, and one that does not decode, or a line that does not parse, where the traversal
+/// reaches it.
+/// It is the `at`th of so many inputs, which is what gives a CRAM its `--read-index`; `None` for
+/// Disq, which looks for an index beside the file and nowhere else.
 fn transcode_reads(
     parser: &Parser,
     path: &std::path::Path,
-    bytes: &[u8],
+    at: Option<(usize, usize)>,
 ) -> Result<Option<Transcoded>, Thrown> {
-    let (header, records, indexed) = if bytes.starts_with(b"CRAM") {
+    let Some(start) = gatk_engine::reads::file_start(path) else {
+        return Ok(None);
+    };
+    let stringency = reads_input::stringency(parser);
+    let transcoded = |source: ReadsDataSource| {
+        let (empty, _) = reads_input::write_scratch(source.header(), std::iter::empty(), false)?;
+        let inflated_start = gatk_engine::reads::inflated_start(&empty.0)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+        Ok(Transcoded {
+            source,
+            inflated_start,
+        })
+    };
+    if start.starts_with(b"CRAM") {
         let Some(reference) = argument(parser, "reference") else {
             // `GATKTool.initializeReads`, before the CRAM is opened.
             return Err(Thrown::user(reads_output::MISSING_REFERENCE_FOR_CRAM));
         };
-        let cram_refusal = |error: htsjdk_cram::reader::CramError| {
-            Thrown::non_user(error.java_exception(), error.message())
+        let index = match at {
+            Some((at, inputs)) => read_index_at(parser, inputs, at, true, true)?,
+            None => None,
         };
-        let mut reader = htsjdk_cram::reader::CramReader::new(bytes).map_err(cram_refusal)?;
-        // `initializeReference` and then `validateCRAMDictionaryAgainstReference`, which asks the
-        // reference to carry every contig the reads name, all before the traversal decodes a read.
-        if let Some(dictionary) = reference_dictionary(parser)? {
-            if !flag(parser, "disable-sequence-dictionary-validation") {
-                gatk_tools::sequence_dictionary::validate(
-                    "reference",
-                    &dictionary.sequences,
-                    "reads",
-                    &reader.header.sequences,
-                    true,
-                    false,
-                )
-                .map_err(|refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                })?;
-            }
-        }
-        let mut fasta = cram_reference(&reference);
-        let records = reader.read_all(fasta.as_mut()).map_err(cram_refusal)?;
-        let indexed = gatk_engine::reads::find_index(path).is_some();
-        (reader.header, records, indexed)
-    } else if bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-        || gatk_tools::read_walker_refusal::is_block_compressed(bytes)
+        let index = index.or_else(|| gatk_engine::reads::find_index(path));
+        let source = reads_input::cram_source(
+            path,
+            Some(reference),
+            index.as_deref(),
+            stringency,
+            at.is_none(),
+        )?;
+        return transcoded(source).map(Some);
+    }
+    // Disq takes a compressed text for no format that it knows.
+    if !reads_input::is_sam_text(path)
+        || (at.is_none() && gatk_tools::read_walker_refusal::is_block_compressed(&start))
     {
         return Ok(None);
-    } else {
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return Ok(None);
-        };
-        let Ok((header, records)) = htsjdk_bam::sam_file::read_sam(text) else {
-            return Ok(None);
-        };
-        (header, records, false)
-    };
-    let failure = |error: String| Thrown::non_user(PORT_FAILURE, error);
-    let writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header)
-        .map_err(|error| failure(error.to_string()))?;
-    let mut writer = if indexed { writer.with_index() } else { writer };
-    for record in &records {
-        writer
-            .write(record)
-            .map_err(|error| failure(format!("{error:?}")))?;
     }
-    let (bam, bai) = if indexed {
-        let (bam, bai) = writer
-            .finish_with_index()
-            .map_err(|error| failure(error.to_string()))?;
-        (bam, Some(bai))
-    } else {
-        (
-            writer
-                .finish()
-                .map_err(|error| failure(error.to_string()))?,
-            None,
-        )
-    };
-    Ok(Some(Transcoded { bam, bai, header }))
-}
-
-/// The reads source over a [`Transcoded`] input: its BAM, its `.bai` when it has one, and the
-/// file's own header.
-fn transcoded_source(
-    path: &std::path::Path,
-    transcoded: Transcoded,
-) -> Result<ReadsDataSource, Thrown> {
-    let failure = |error: gatk_engine::reads::ReadsError| {
-        Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
-    };
-    let mut source = ReadsDataSource::from_bam_bytes(path, &transcoded.bam).map_err(failure)?;
-    if let Some(bai) = &transcoded.bai {
-        source.load_index_bytes(bai).map_err(failure)?;
+    // The text branch of `SamReaderFactory.open` refuses a named index before it reads the header.
+    if let Some((at, inputs)) = at {
+        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&start);
+        read_index_at(parser, inputs, at, false, compressed)?;
     }
-    Ok(source.with_header(transcoded.header))
-}
-
-/// `validateSequenceDictionaries`, which the argument turns off wholesale. The master block
-/// runs first and checks the reference before the reads; then the reference is checked against
-/// the reads on its own.
-fn validate_sequence_dictionaries(
-    parser: &Parser,
-    master: Option<&SamHeader>,
-    reference: Option<&SamHeader>,
-    header: &SamHeader,
-) -> Result<(), Thrown> {
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = master {
-            validate_against_master(master, "reads", &header.sequences)?;
-            if let Some(reference) = reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-        if let Some(reference) = reference {
-            gatk_tools::sequence_dictionary::validate(
-                "reference",
-                &reference.sequences,
-                "reads",
-                &header.sequences,
-                false,
-                false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })?;
-        }
-    }
-    Ok(())
+    let disq = at.is_none();
+    let to_text = disq && argument(parser, "output").is_some_and(|output| output.ends_with(".sam"));
+    let text = reads_input::sam_source(path, stringency, disq, to_text)?;
+    text.map(transcoded).transpose()
 }
 
 fn read_walker_startup(parser: &Parser, tool: &str) -> Result<ReadWalkerStart, Thrown> {
@@ -1438,7 +1537,7 @@ type OpenedReads = (
 );
 
 /// [`read_walker_startup_with`]'s `initializeReads` for the `at`th of `count` inputs.
-fn open_reads(
+fn open_walker_reads(
     parser: &Parser,
     input: &str,
     at: usize,
@@ -1452,36 +1551,19 @@ fn open_reads(
     // bytes, or for BGZF the inflated ones. A block further on is inflated, and refused, when the
     // traversal reads it, as `SamReaderFactory.open` reads only the header.
     let bytes = gatk_engine::reads::file_start(path);
-    // SAM text and CRAM are read as the BAM they transcode to, which needs the whole file; a BAM
-    // or a block-compressed file goes on as before without it. An empty file is SAM text to
-    // htsjdk, whatever its extension: no header, no reads.
-    let transcoded = match &bytes {
-        Some(start)
-            if !start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-                && !gatk_tools::read_walker_refusal::is_block_compressed(start) =>
-        {
-            match gatk_engine::reads::read_path(path) {
-                Ok(whole) => transcode_reads(parser, path, &whole)?,
-                Err(_) => None,
-            }
-        }
-        _ => None,
-    };
-    let bytes = match &transcoded {
-        Some(transcoded) => Some(transcoded.bam.clone()),
-        None => bytes,
-    };
-    let compressed = bytes
-        .as_deref()
-        .map(gatk_tools::read_walker_refusal::is_block_compressed)
-        .unwrap_or(false);
-    let decompressed = match (&bytes, compressed) {
-        (None, _) => None,
-        (Some(bytes), false) => Some(bytes.clone()),
-        (Some(bytes), true) if transcoded.is_some() => {
-            gatk_engine::bgzf::decompress_all(bytes).ok()
-        }
-        (Some(_), true) => gatk_engine::reads::inflated_start(path).ok(),
+    // SAM text and CRAM are read as the BAM they transcode to, a BGZF stream whose inflated
+    // start is what the checks below see; a BAM or an empty file goes on as before.
+    let transcoded = transcode_reads(parser, path, Some((at, count)))?;
+    let compressed = transcoded.is_some()
+        || bytes
+            .as_deref()
+            .map(gatk_tools::read_walker_refusal::is_block_compressed)
+            .unwrap_or(false);
+    let decompressed = match (&transcoded, &bytes, compressed) {
+        (Some(transcoded), _, _) => Some(transcoded.inflated_start.clone()),
+        (None, None, _) => None,
+        (None, Some(bytes), false) => Some(bytes.clone()),
+        (None, Some(_), true) => gatk_engine::reads::inflated_start(path).ok(),
     };
     let reader_refusal = gatk_tools::read_walker_refusal::refusal(
         input,
@@ -1529,57 +1611,44 @@ fn open_reads(
     } else {
         None
     };
+    let stringency = reads_input::stringency(parser);
     let source = if deferred_parse_refusal.is_some() {
         None
-    } else if let (Some(transcoded), Some(_)) = (&transcoded, &decompressed) {
-        let mut source = ReadsDataSource::from_bam_bytes(path, &transcoded.bam)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        if let Some(index) = &index {
-            let _ = source.load_index(index);
-        }
-        Some(source)
-    } else if let (Some(_), true, Some(_)) = (bytes, compressed, decompressed) {
-        // The answer is `open`'s or its fallback's: a header that does not parse is the
-        // fallback's refusal, and an index that does not parse is no index.
-        let mut source = ReadsDataSource::open_unindexed(path)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        if let Some(index) = &index {
-            let _ = source.load_index(index);
-        }
-        Some(source)
+    } else if let Some(transcoded) = transcoded {
+        Some(transcoded.source)
     } else {
-        Some(match &index {
-            // An index that does not parse is not refused here: htsjdk opens it lazily, so the
-            // checks after this one run first and one of them is usually what refuses.
-            Some(index) => match ReadsDataSource::open(path, index) {
-                Ok(source) => source,
-                Err(_) => ReadsDataSource::open_unindexed(path)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            },
-            None => ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        })
-    };
-    let source = match (source, transcoded) {
-        (Some(mut source), Some(transcoded)) => {
-            if let Some(bai) = &transcoded.bai {
+        let source = if let (Some(_), true, Some(_)) = (bytes, compressed, decompressed) {
+            // The answer is `open`'s or its fallback's: a header that does not parse is the
+            // fallback's refusal, and an index that does not parse is no index.
+            ReadsDataSource::open_unindexed(path).map(|mut source| {
+                if let Some(index) = &index {
+                    let _ = source.load_index(index);
+                }
                 source
-                    .load_index_bytes(bai)
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+            })
+        } else {
+            match &index {
+                // An index that does not parse is not refused here: htsjdk opens it lazily, so the
+                // checks after this one run first and one of them is usually what refuses.
+                Some(index) => ReadsDataSource::open(path, index)
+                    .or_else(|_| ReadsDataSource::open_unindexed(path)),
+                None => ReadsDataSource::open_unindexed(path),
             }
-            Some(source.with_header(transcoded.header))
-        }
-        (source, _) => source,
+        };
+        let file = gatk_engine::reads::named_path(path);
+        let source = source.and_then(|source| source.validating(&file, stringency));
+        Some(source.map_err(reads_traversal_error)?)
     };
     Ok((source, index, deferred_parse_refusal))
 }
 
-/// More than one `--input`: each opened as [`open_reads`] opens one, then one source over all of
-/// them, the header `SamFileHeaderMerger` makes of theirs and the records
+/// More than one `--input`: each opened as [`open_walker_reads`] opens one, then one source over all
+/// of them, the header `SamFileHeaderMerger` makes of theirs and the records
 /// `MergingSamRecordIterator` merges. The index is there only when every input has one, which is
 /// when `ReadsPathDataSource.indicesAvailable` is true.
 fn merged_reads(
     parser: &Parser,
+    tool: &str,
     inputs: &[String],
     intervals_given: bool,
     master_is_none: bool,
@@ -1589,7 +1658,7 @@ fn merged_reads(
     let mut index = None;
     let mut deferred = None;
     for (at, input) in inputs.iter().enumerate() {
-        let (source, found, refusal) = open_reads(
+        let (source, found, refusal) = open_walker_reads(
             parser,
             input,
             at,
@@ -1612,37 +1681,39 @@ fn merged_reads(
         .collect();
     let merged = gatk_tools::sam_file_header_merger::merge_for_walker(&headers)
         .map_err(|message| Thrown::non_user("htsjdk.samtools.SAMException", message))?;
-    let order = merged
-        .merged
-        .header
-        .attributes
-        .get("SO")
-        .unwrap_or("unsorted");
-    let limitation = |what: &str| {
-        Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "More than one --input {what} is a GATK feature that this port does not carry \
-                 yet. This message is the port's own and not GATK's."
-            ),
-        )
+    let order = match merged.merged.header.attributes.get("SO") {
+        Some("coordinate") => Some(MergeOrder::Coordinate),
+        Some("queryname") => Some(MergeOrder::Queryname),
+        // The order of the records is then the Java machine's business (`MergeOrder::Unsorted`), and
+        // so is the answer of every tool but those.
+        Some("unsorted") => {
+            // Those ask for reads by interval alone, which an input without an index refuses.
+            let refuses = !all_indexed
+                && matches!(
+                    tool,
+                    "VariantAnnotator" | "HaplotypeCaller" | "RampedHaplotypeCaller" | "Mutect2"
+                );
+            (refuses || treats_each_read_alone(tool)).then_some(MergeOrder::Unsorted)
+        }
+        Some("duplicate") => None,
+        _ => Some(MergeOrder::Unknown),
     };
-    if merged.merged.merged_dictionaries {
-        return Err(limitation("with different sequence dictionaries"));
-    }
-    // An `unsorted` merge orders records by `System.identityHashCode`, which no run repeats.
-    if order != "coordinate" && order != "queryname" {
+    let Some(order) = order else {
         // What GATK refuses before it reads a record comes first.
-        validate_sequence_dictionaries(
+        reads_input::validate_reads_dictionaries(
             parser,
             master_dictionary(parser)?.as_ref(),
             reference_dictionary(parser)?.as_ref(),
             &merged.merged.header,
+            cram_input(parser),
         )?;
-        return Err(limitation(
-            "that are not all coordinate or all queryname sorted",
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            "More than one --input is read in no set order when they are not all coordinate or all \
+             queryname sorted, and this tool's answer depends on it. This message is the port's own \
+             and not GATK's.",
         ));
-    }
+    };
     let tables = gatk_engine::reads::MergeTables {
         read_group_collisions: merged.read_group_collisions,
         program_collisions: merged.program_collisions,
@@ -1657,7 +1728,8 @@ fn merged_reads(
                 },
             )
             .collect(),
-        queryname: order == "queryname",
+        contigs: merged.contigs,
+        order,
     };
     let mut sources = sources.into_iter();
     let first = sources.next().expect("more than one input");
@@ -1695,11 +1767,15 @@ fn read_walker_startup_with(
     // `initializeReference` comes before `initializeReads`, and its dictionary outranks the reads'
     // in `getBestAvailableSequenceDictionary`.
     let reference = reference_dictionary(parser)?;
+    // `makeSamReaderFactory` asks for the reference before any of them is opened.
+    if cram_input(parser) && argument(parser, "reference").is_none() {
+        return Err(Thrown::user(reads_output::MISSING_REFERENCE_FOR_CRAM));
+    }
 
     let (source, index, deferred_parse_refusal) = if inputs.len() == 1 {
-        open_reads(parser, &inputs[0], 0, 1, intervals_given, master.is_none())?
+        open_walker_reads(parser, &inputs[0], 0, 1, intervals_given, master.is_none())?
     } else {
-        merged_reads(parser, &inputs, intervals_given, master.is_none())?
+        merged_reads(parser, tool, &inputs, intervals_given, master.is_none())?
     };
     let header = source
         .as_ref()
@@ -1712,6 +1788,10 @@ fn read_walker_startup_with(
         .clone()
         .or_else(|| reference.clone())
         .unwrap_or_else(|| header.clone());
+    if best.sequences.is_empty() && intervals_specified(parser) {
+        let refusal = gatk_tools::read_walker_refusal::Refusal::EmptyDictionary;
+        return Err(Thrown::non_user(refusal.exception(), refusal.message()));
+    }
     let (intervals, traverse_unmapped) = match interval_arguments(parser, &best)? {
         Some(parameters) => (
             transform(parameters.intervals, &best)?,
@@ -1720,7 +1800,13 @@ fn read_walker_startup_with(
         None => (Vec::new(), false),
     };
 
-    validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), &header)?;
+    reads_input::validate_reads_dictionaries(
+        parser,
+        master.as_ref(),
+        reference.as_ref(),
+        &header,
+        cram_input(parser),
+    )?;
 
     // `setTraversalBounds`, which the traversal calls before it reads anything -- if the traversal
     // is a WALKER's. `ReadWalker.traverse` and `LocusWalker.traverse` make that call; a `GATKTool`
@@ -1730,9 +1816,9 @@ fn read_walker_startup_with(
     // find: the reference traversed the whole file and the port refused every row.
     // `hasUserSuppliedIntervals` is `intervalsSpecified`, which an exclusion alone satisfies: an
     // unindexed input given `-XL` and no `-L` is refused the same way.
-    let intervals_specified = intervals_given || !arguments(parser, "exclude-intervals").is_empty();
-    if intervals_specified && index.is_none() && sets_traversal_bounds(tool) {
-        return Err(Thrown::user(NOT_INDEXED));
+    let bounded = intervals_given || !arguments(parser, "exclude-intervals").is_empty();
+    if bounded && index.is_none() && sets_traversal_bounds(tool) {
+        return Err(reads_input::missing_index(parser, NOT_INDEXED));
     }
 
     // And only now the record parse.
@@ -1740,6 +1826,20 @@ fn read_walker_startup_with(
         return Err(Thrown::non_user(refusal.exception(), refusal.message()));
     }
     let mut source = source.expect("a source, since the parse refusal was not taken");
+    // An index that is not one is refused by its magic, when the first query asks for it, which
+    // `AssemblyRegionWalker` does whether or not it is given intervals.
+    let queried = bounded
+        || matches!(
+            tool,
+            "HaplotypeCaller" | "RampedHaplotypeCaller" | "Mutect2"
+        );
+    if let Some(index) = index.filter(|_| queried && !source.has_index()) {
+        let name = index.file_name().unwrap_or_default().to_string_lossy();
+        return Err(Thrown::non_user(
+            gatk_tools::read_walker_refusal::SAM_FORMAT,
+            format!("Unknown BAM index file type: {name}"),
+        ));
+    }
     // Every traversal of the source that `read_walker::traverse` makes ends with the unplaced
     // reads now, which is what a `ReadWalker` and a `LocusWalker` ask for. The tools here that are
     // neither never traverse it that way, or drop unmapped reads before they look.
@@ -1751,146 +1851,6 @@ fn read_walker_startup_with(
         filters: resolved_filters,
     })
 }
-/// A SAM text or CRAM input whose records are decoded one at a time and never held.
-enum Stream {
-    Sam(std::io::BufReader<std::fs::File>),
-    Cram {
-        file: std::fs::File,
-        reference: String,
-    },
-}
-
-/// `CountReads` over SAM text or CRAM with no traversal bounds, which is every record in file
-/// order: the same answer as [`read_walker_startup`] then a whole-file traversal, without the
-/// in-memory BAM that path transcodes to, so the cost is one record at a time.
-///
-/// `None` hands the command line to that path, which answers for everything this does not take:
-/// a BAM, intervals, a named index, more than one input, and any file whose decode fails here
-/// (text that is not SAM, a CRAM that does not decode), so every refusal stays that path's own.
-/// The checks it makes before the reads are opened are made here in its order, so a refusal from
-/// one of those is the same refusal.
-fn streamed_count_reads(parser: &Parser) -> Result<Option<i64>, Thrown> {
-    use std::io::{BufRead, Read};
-    let filters = resolve_read_filters(parser, "CountReads")?;
-    let inputs = arguments(parser, "input");
-    if inputs.len() != 1
-        || !arguments(parser, "intervals").is_empty()
-        || !arguments(parser, "exclude-intervals").is_empty()
-        || argument(parser, "read-index").is_some()
-    {
-        return Ok(None);
-    }
-    let path = std::path::Path::new(&inputs[0]);
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Ok(None);
-    };
-    let mut magic = [0u8; 4];
-    if !path.is_file() || file.read_exact(&mut magic).is_err() {
-        return Ok(None);
-    }
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-
-    let stream = if &magic == b"CRAM" {
-        let Some(fasta) = argument(parser, "reference") else {
-            return Ok(None);
-        };
-        let Ok(file) = std::fs::File::open(path) else {
-            return Ok(None);
-        };
-        Stream::Cram {
-            file,
-            reference: fasta,
-        }
-    } else if magic == gatk_tools::read_walker_refusal::BAM_MAGIC
-        || gatk_tools::read_walker_refusal::is_block_compressed(&magic)
-    {
-        return Ok(None);
-    } else {
-        let Ok(file) = std::fs::File::open(path) else {
-            return Ok(None);
-        };
-        Stream::Sam(std::io::BufReader::with_capacity(1 << 20, file))
-    };
-
-    // The dictionaries are validated against the reads' header, and the filter reads it too.
-    let prepare = |header: &SamHeader| {
-        validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), header)
-    };
-    let mut count = 0i64;
-    match stream {
-        Stream::Cram { file, reference } => {
-            // One container in memory at a time, not the file.
-            let Ok(mut reader) =
-                htsjdk_cram::reader::CramReader::from_read(std::io::BufReader::new(file))
-            else {
-                return Ok(None);
-            };
-            let mut fasta = cram_reference(&reference);
-            let header = reader.header.clone();
-            prepare(&header)?;
-            let filter = read_filter(parser, &filters, &header)?;
-            loop {
-                match reader.next_container(fasta.as_mut()) {
-                    Ok(Some(records)) => {
-                        count += records.iter().filter(|record| filter(record)).count() as i64
-                    }
-                    Ok(None) => break,
-                    Err(_) => return Ok(None),
-                }
-            }
-        }
-        Stream::Sam(mut reader) => {
-            // The header lines, and the first record line, which is where the header read stops.
-            let mut line = Vec::new();
-            let mut text = String::new();
-            loop {
-                line.clear();
-                if reader.read_until(b'\n', &mut line).is_err() {
-                    return Ok(None);
-                }
-                if !line.starts_with(b"@") {
-                    break;
-                }
-                let Ok(header_line) = std::str::from_utf8(&line) else {
-                    return Ok(None);
-                };
-                text.push_str(header_line.trim_end_matches(['\n', '\r']));
-                text.push('\n');
-            }
-            let header = htsjdk_bam::reader::parse_header_text(&text);
-            prepare(&header)?;
-            let filter = read_filter(parser, &filters, &header)?;
-            let contigs: std::collections::HashMap<&str, i32> = header
-                .sequences
-                .iter()
-                .enumerate()
-                .map(|(index, sequence)| (sequence.name.as_str(), index as i32))
-                .collect();
-            while !line.is_empty() {
-                // `read_sam` skips blank lines, and `str::lines` drops a trailing `\r`.
-                let Ok(text) = std::str::from_utf8(&line) else {
-                    return Ok(None);
-                };
-                let text = text.trim_end_matches('\n').trim_end_matches('\r');
-                if !text.is_empty() {
-                    match htsjdk_bam::text_parse::parse_line(text, |name| {
-                        contigs.get(name).copied()
-                    }) {
-                        Ok(record) => count += filter(&record) as i64,
-                        Err(_) => return Ok(None),
-                    }
-                }
-                line.clear();
-                if reader.read_until(b'\n', &mut line).is_err() {
-                    return Ok(None);
-                }
-            }
-        }
-    }
-    Ok(Some(count))
-}
-
 /// `CountReads.doWork`, with the input read and the output written.
 ///
 /// Three things the `count-reads-plumbing` golden pins and this reproduces: the tool RETURNS the
@@ -1901,23 +1861,16 @@ pub fn count_reads(parser: &Parser) -> Outcome {
     // The plugin descriptor is validated while the command line is PARSED, so its refusals come
     // before the input is even opened.
     let ReadWalkerStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
-    } = match streamed_count_reads(parser)? {
-        Some(count) => return count_reads_answer(parser, count),
-        None => read_walker_startup(parser, "CountReads")?,
-    };
+    } = read_walker_startup(parser, "CountReads")?;
+    only_counts(&mut source, &filters);
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    count_reads_answer(parser, count)
-}
-
-/// What `CountReads` answers once it has its count.
-fn count_reads_answer(parser: &Parser, count: i64) -> Outcome {
+        .map_err(reads_traversal_error)?;
     if let Some(output) = argument(parser, "output") {
         // `print`, not `println`: the file is the number's digits and nothing else.
         std::fs::write(&output, gatk_tools::count_reads::output(count))
@@ -2022,8 +1975,16 @@ fn has_feature_index(path: &str) -> bool {
     // `isQueryableByInterval`: a GenomicsDB workspace is queried without an index, and a `.bci`
     // carries its own.
     genomicsdb_query_runner::genomicsdb_path(path).is_some()
-        || path.ends_with(".bci")
+        || path.to_lowercase().ends_with(".bci")
         || std::path::Path::new(&index_feature_file::default_output(path)).is_file()
+}
+
+/// `FeatureDataSource.query` of an input [`has_feature_index`] finds no index for.
+fn unqueryable(path: &str) -> Thrown {
+    Thrown::user(format!(
+        "Input {path} must support random access to enable queries by interval. If it's a file, \
+         please index it using the bundled tool IndexFeatureFile"
+    ))
 }
 
 /// `CountVariants.doWork`, with the input read, the intervals resolved and the count written.
@@ -2076,15 +2037,33 @@ fn variant_walker_startup_over(
 ) -> Result<VariantWalkerStart, Thrown> {
     driving_variant_index_refusal(&input)?;
     let (codec, text) = open_feature_input(&input)?;
+    let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
+    driving_header_refusal(&input, codec, &text[..end])?;
     let header = vcf_dictionary(&text);
     variant_walker_validation(parser, input, text, codec, header)
 }
 
-/// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for.
-fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
+/// `initializeDrivingVariants`, which reads the header of a VCF before a tool starts.
+fn driving_header_refusal(
+    input: &str,
+    codec: gatk_tools::feature_codec::Codec,
+    header: &str,
+) -> Result<(), Thrown> {
+    if codec == gatk_tools::feature_codec::Codec::Vcf {
+        parsed_vcf(input, header)?;
+    }
+    Ok(())
+}
+
+/// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for: a pipe is refused and
+/// never read.
+pub(crate) fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
     let problem = match std::fs::metadata(path) {
         Err(_) => "It doesn't exist.",
         Ok(meta) if !meta.is_file() => "It isn't a regular file",
+        Ok(_) if std::fs::File::open(path).is_err() => {
+            "It is not readable, check the file permissions"
+        }
         Ok(_) => return Ok(()),
     };
     Err(Thrown {
@@ -2097,32 +2076,34 @@ fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
     })
 }
 
-/// A driving feature file opened: the codec its name resolves to and its text, decompressed when
-/// it is block compressed.
-fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, String), Thrown> {
-    let input = input.to_string();
-    feature_file_refusal(&input)?;
-    let codec = gatk_tools::feature_codec::codec_for(&input).ok_or_else(|| {
-        Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: input.clone(),
-            }
-            .message(),
-        )
-    })?;
-    let bytes = std::fs::read(&input).map_err(|_| {
+/// `FeatureDataSource.getCodecForFeatureInput`: the codec that claims a file that can be read.
+fn feature_input_codec(input: &str) -> Result<gatk_tools::feature_codec::Codec, Thrown> {
+    feature_file_refusal(input)?;
+    gatk_tools::feature_codec::codec_for(input).ok_or_else(|| {
         Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            java_absolute_path(&input)
+            "Cannot read {} because no suitable codecs found",
+            java_path_uri(input)
         ))
-    })?;
+    })
+}
+
+/// A file that opens and does not read.
+fn broken_input(input: &str, error: std::io::Error) -> Thrown {
+    Thrown::non_user(PORT_FAILURE, format!("could not read {input}: {error}"))
+}
+
+/// A feature file opened: the codec that claims it and its text, decompressed when it is block
+/// compressed.
+fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, String), Thrown> {
+    let codec = feature_input_codec(input)?;
+    let bytes = std::fs::read(input).map_err(|error| broken_input(input, error))?;
     // A block compressed feature file is read through its own decompression, and its index is a
     // `.tbi` rather than a `.idx`; neither changes what the traversal counts.
-    if !crate::bcf::is_bcf(&input) {
-        crate::bcf::note_vcf(&input);
+    if !crate::bcf::is_bcf(input) {
+        crate::bcf::note_vcf(input);
     }
-    let text = if crate::bcf::is_bcf(&input) {
-        crate::bcf::read_as_text(&input)?
+    let text = if crate::bcf::is_bcf(input) {
+        crate::bcf::read_as_text(input)?
     } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
         gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
@@ -2136,7 +2117,15 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
+    let text = gatk_tools::feature_codec::declare_pl(gatk_engine::vcf3::text(text));
     Ok((codec, text))
+}
+
+/// A feature input that is a VCF, read whole: its text and its records.
+fn feature_vcf(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
+    let (_, text) = open_feature_input(path)?;
+    let file = parsed_vcf(path, &text)?;
+    Ok((text, file))
 }
 
 /// A driving record no traversal gets past.
@@ -2171,7 +2160,7 @@ fn read_driving_vcf(
         let record = Box::new(file.records.swap_remove(at));
         return Err(BadRecord::Genotypes(record, thrown));
     }
-    if queried && gatk_tools::sv_feature_codecs::has_block_compressed_extension(input) {
+    if queried && has_block_compressed_extension(input) {
         let line = text.lines().filter(|line| !line.starts_with('#')).nth(at);
         let fields: Vec<&str> = line.unwrap_or_default().split('\t').collect();
         let end = (fields.get(7))
@@ -2188,24 +2177,41 @@ fn read_driving_vcf(
     Err(BadRecord::Line(thrown))
 }
 
+/// What GATK throws where the stream of the driving file `input` stops at `failure`, a malformed
+/// record in the words [`read_driving_vcf`] finds in the file read again.
+fn record_refusal(input: &str, queried: bool, failure: crate::vcf_stream::Failure) -> Thrown {
+    let crate::vcf_stream::Failure::Record(error) = failure else {
+        return not_block_compressed(input);
+    };
+    let text = match open_feature_input(input) {
+        Ok((_, text)) => text,
+        Err(thrown) => return thrown,
+    };
+    match read_driving_vcf(input, &text, queried) {
+        Err(BadRecord::Line(thrown) | BadRecord::Genotypes(_, thrown)) => thrown,
+        Ok(_) => Thrown::non_user(error.class(), error.message().to_string()),
+    }
+}
+
 /// `new SimpleInterval(variant)`, which a walker by variant makes of each record it reaches.
 fn check_variant_interval(record: &htsjdk_vcf::variant::VariantContext) -> Result<(), Thrown> {
-    if record.start >= 1 && record.stop >= record.start {
+    check_interval(&record.contig, record.start, record.stop)
+}
+
+fn check_interval(contig: &str, start: i64, stop: i64) -> Result<(), Thrown> {
+    if start >= 1 && stop >= start {
         return Ok(());
     }
     Err(Thrown::non_user(
         "java.lang.IllegalArgumentException",
-        format!(
-            "Invalid interval. Contig:{} start:{} end:{}",
-            record.contig, record.start, record.stop
-        ),
+        format!("Invalid interval. Contig:{contig} start:{start} end:{stop}"),
     ))
 }
 
 /// Whether a file's own iterator hands over a record that stops at `stop`: `TabixFeatureReader`'s
 /// passes over one that stops before the contig's first base.
 fn iterated(input: &str, stop: i64) -> bool {
-    stop > 0 || !gatk_tools::sv_feature_codecs::has_block_compressed_extension(input)
+    stop > 0 || !has_block_compressed_extension(input)
 }
 
 /// A feature input that is opened and never read: refused as [`open_feature_input`] refuses it,
@@ -2229,18 +2235,23 @@ fn check_feature_input(input: &str) -> Result<(), Thrown> {
 /// `.tbi`, else a Tribble `.idx` or `.idx.gz`. A file that is not there, or that no codec claims,
 /// is refused before this when the reader is built, so it is left to that refusal.
 pub(crate) fn feature_index_refusal(display: &str, path: &str) -> Result<(), Thrown> {
-    let blocked = gatk_tools::sv_feature_codecs::has_block_compressed_extension(path)
+    let blocked = has_block_compressed_extension(path)
         && std::path::Path::new(path).is_file()
-        && gatk_tools::feature_codec::codec_for(path).is_some()
+        && (gatk_tools::feature_codec::codec_for(path).is_some()
+            || gatk_tools::sv_feature_codecs::find(path).is_some()
+            || gatk_tools::convert_counts_to_depth_file::can_decode(path))
         && ![".tbi", ".idx", ".idx.gz"]
             .iter()
             .any(|index| std::path::Path::new(&format!("{path}{index}")).exists());
     if blocked {
-        return Err(Thrown::user(format!(
-            "An index is required but was not found for file {display}. Support for unindexed \
-             block-compressed files has been temporarily disabled. Try running IndexFeatureFile \
-             on the input."
-        )));
+        return Err(Thrown::of_class(
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingIndex",
+            format!(
+                "An index is required but was not found for file {display}. Support for unindexed \
+                 block-compressed files has been temporarily disabled. Try running \
+                 IndexFeatureFile on the input."
+            ),
+        ));
     }
     Ok(())
 }
@@ -2252,6 +2263,35 @@ fn driving_variant_index_refusal(input: &str) -> Result<(), Thrown> {
         &format!("drivingVariantFile:{}", absolute_path(input)),
         input,
     )
+}
+
+/// `CommandLineProgram.instanceMainPostParseArgs`, which judges `--tmp-dir` before any work: the
+/// directory exists and this process reads and writes it. GATK looks for the file system of an
+/// ordinary file and finds none.
+pub(crate) fn tmp_dir_refusal(parser: &Parser) -> Option<Thrown> {
+    let tmp = argument(parser, "tmp-dir")?;
+    let absolute = absolute_path(&tmp);
+    let path = std::path::Path::new(&tmp);
+    if path.is_file() {
+        return Some(Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"java.nio.file.Path.getFileSystem()\" because \"path\" is null",
+        ));
+    }
+    if std::fs::read_dir(path).is_ok() && tempfile::tempfile_in(path).is_ok() {
+        return None;
+    }
+    // `File.toURI` ends a directory's name with a slash.
+    let slash = if path.is_dir() && !absolute.ends_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    Some(Thrown::user(format!(
+        "Failure working with the tmp directory {absolute}{slash}. Try changing the tmp dir with \
+         with --tmp-dir on the command line.  Exact error was should exist and have read/write \
+         access"
+    )))
 }
 
 /// `FeatureManager`'s constructor: every `FeatureInput` argument is opened as a `FeatureDataSource`
@@ -2271,11 +2311,15 @@ pub(crate) fn feature_manager_refusal(parser: &Parser) -> Option<Thrown> {
                 }
             )
         })
-        .flat_map(|definition| match &definition.value {
-            Value::List(values) => values.clone(),
-            other => vec![other.clone()],
+        .flat_map(|definition| {
+            let values = match &definition.value {
+                Value::List(values) => values.clone(),
+                other => vec![other.clone()],
+            };
+            let name = definition.long_name();
+            values.into_iter().map(move |value| (name, value))
         })
-        .find_map(|value| {
+        .find_map(|(name, value)| {
             let (raw, tag) = match value {
                 Value::Tagged { value, tag, .. } => (value, tag),
                 Value::Str(text) => (text, None),
@@ -2286,7 +2330,15 @@ pub(crate) fn feature_manager_refusal(parser: &Parser) -> Option<Thrown> {
                 Some(tag) => format!("{tag}:{absolute}"),
                 None => absolute,
             };
-            feature_index_refusal(&display, &raw).err()
+            // The codec is found before the file is opened.
+            // shortcut: the evidence tools' inputs alone, each other tool's type when its refusal of
+            // an unindexed file of another type has to be GATK's.
+            let typed = match name {
+                "evidence-file" => evidence_codec("SVFeature", &raw).err(),
+                "site-depth" => evidence_codec("SiteDepth", &raw).err(),
+                _ => None,
+            };
+            typed.or_else(|| feature_index_refusal(&display, &raw).err())
         })
 }
 
@@ -2323,6 +2375,7 @@ fn variant_walker_startup_streamed(
     let (header, lines) = reader
         .read_header()
         .map_err(|_| not_block_compressed(&input))?;
+    driving_header_refusal(&input, codec, &header)?;
     let dictionary = vcf_dictionary(&header);
     let start = variant_walker_validation(parser, input, header, codec, dictionary)?;
     Ok((start, Some((reader, lines))))
@@ -2339,23 +2392,10 @@ fn open_feature_stream(
     ),
     Thrown,
 > {
-    feature_file_refusal(input)?;
-    let codec = gatk_tools::feature_codec::codec_for(input).ok_or_else(|| {
-        Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: input.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    let missing = || {
-        Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            java_absolute_path(input)
-        ))
-    };
-    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|_| missing())?);
-    let first = std::io::BufRead::fill_buf(&mut file).map_err(|_| missing())?;
+    let codec = feature_input_codec(input)?;
+    let broken = |error| broken_input(input, error);
+    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(broken)?);
+    let first = std::io::BufRead::fill_buf(&mut file).map_err(broken)?;
     let reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
         crate::vcf_stream::LineReader::new(
             Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
@@ -2366,7 +2406,7 @@ fn open_feature_stream(
     } else {
         crate::vcf_stream::LineReader::new(Box::new(file), false)
     };
-    Ok((codec, reader))
+    Ok((codec, reader.of(input)))
 }
 
 /// What [`open_feature_input`] says of a block compressed file it cannot decompress as UTF-8.
@@ -2389,123 +2429,15 @@ fn variant_walker_validation(
     codec: gatk_tools::feature_codec::Codec,
     header: SamHeader,
 ) -> Result<VariantWalkerStart, Thrown> {
-    // `--read-index` is counted against the READS inputs, and both its refusals fire while they
-    // are opened -- which a variant walker does whenever a command line names any, and before
-    // anything decides whether the dictionaries are compared at all.
-    let reads_inputs = arguments(parser, "input").len();
-    let reads_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> =
-        arguments(parser, "input")
-            .iter()
-            .map(|reads| reads_dictionary(parser, reads, reads_inputs))
-            .collect::<Result<_, _>>()?;
-
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-    // `FeatureManager.getAllSequenceDictionaries`: a VCF with no `##contig` line reports its
-    // Tribble index's contigs at an unknown length, and one with neither reports none and is left
-    // out of every comparison below rather than compared as an empty dictionary.
-    let features = if header.sequences.is_empty() {
-        index_dictionary(&input).map(|index| index.sequences)
-    } else {
-        Some(header.sequences.clone())
+    // `VariantWalkerBase.getBestAvailableSequenceDictionary`: the driving variants' own dictionary
+    // before the master's. A VCF without a `##contig` line has the contigs of its index, at an
+    // unknown length that no interval is checked against, and any other dictionary comes before.
+    let (own, indexed) = match header.sequences.is_empty() {
+        true => (None, index_dictionary(&input)),
+        false => (Some(header), None),
     };
-    // `initializeIntervals` runs before `validateSequenceDictionaries`, so a bad `-L` is refused
-    // ahead of any dictionary mismatch.
-    // The master dictionary is validated against the features, and then again as `best available`.
-    // What `-L` resolves against is NOT the master here: a variant walker prefers the DRIVING
-    // VARIANTS' dictionary unless that one was synthesized from an index, and a VCF carrying
-    // `##contig` lines gives a real one.
-    //
-    // A VCF with no `##contig` line has its dictionary SYNTHESIZED from its Tribble index: the
-    // index's contig names at an unknown length. That one is used only when no other source has a
-    // dictionary (`VariantWalkerBase.getBestAvailableSequenceDictionary`), and an unknown length
-    // is not checked against an interval's stop, so `-L` over such a VCF is accepted.
-    let best = if header.sequences.is_empty() {
-        match master.clone().or_else(|| reference.clone()).or_else(|| {
-            reads_dictionaries.first().map(|sequences| SamHeader {
-                sequences: sequences.clone(),
-                ..SamHeader::default()
-            })
-        }) {
-            Some(other) => other,
-            None => index_dictionary(&input).unwrap_or_else(|| header.clone()),
-        }
-    } else {
-        header.clone()
-    };
-    let intervals = interval_arguments(parser, &best)?.map(|parameters| parameters.intervals);
-    // `validateSequenceDictionaries` is ONE method and the argument turns all of it off, the
-    // master block included: a guard around part of it refuses command lines the reference runs.
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            // The master block runs before the reference/reads/features loop, and inside it the
-            // READS come before the reference and the reference before the features.
-            for reads in &reads_dictionaries {
-                validate_against_master(master, "reads", reads)?;
-            }
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-            if let Some(features) = &features {
-                validate_against_master(master, "features", features)?;
-            }
-        }
-        if let Some(reference) = &reference {
-            // The reference against the reads, then the reference against the features.
-            for reads in &reads_dictionaries {
-                gatk_tools::sequence_dictionary::validate(
-                    "reference",
-                    &reference.sequences,
-                    "reads",
-                    reads,
-                    false,
-                    false,
-                )
-                .map_err(|refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                })?;
-            }
-            if let Some(features) = &features {
-                gatk_tools::sequence_dictionary::validate(
-                    "reference",
-                    &reference.sequences,
-                    "features",
-                    features,
-                    false,
-                    false,
-                )
-                .map_err(|refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                })?;
-            }
-        }
-    }
-    // `GATKTool.onStartup` validates the dictionaries against each other BEFORE the traversal, and
-    // a variant walker still opens the reads when a command line names any: the pair goes through
-    // `validateDictionaries("reads", readDict, "features", featureDict)`, whose four-argument
-    // overload requires no superset and does not check the contig ordering. A corpus whose BAM and
-    // VCF share no contig is therefore refused whatever the intervals say (#1038).
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        for reads in reads_dictionaries.iter().filter(|_| features.is_some()) {
-            gatk_tools::sequence_dictionary::validate(
-                "reads",
-                reads,
-                "features",
-                features.as_deref().unwrap_or_default(),
-                false,
-                false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })?;
-        }
-    }
+    let features: Vec<SamHeader> = own.iter().chain(&indexed).cloned().collect();
+    let intervals = tool_startup(parser, &features, own, indexed)?;
     // The end of `GATKTool.onStartup`, so it binds every variant walker, whether or not it writes
     // a VCF the mode could filter, and before any of its `onTraversalStart`.
     // shortcut: a feature input the runner opens after this (`--resource`, `--dbsnp`) is opened
@@ -2529,7 +2461,7 @@ fn variant_walker_validation(
 
 pub fn count_variants(parser: &Parser) -> Outcome {
     if let Some(count) = count_variants_streamed(parser) {
-        return Ok(Some(count.to_string()));
+        return count.map(|count| Some(count.to_string()));
     }
     let VariantWalkerStart {
         input,
@@ -2571,40 +2503,41 @@ pub fn count_variants(parser: &Parser) -> Outcome {
     Ok(Some(count.to_string()))
 }
 
-/// [`count_variants`] for a VCF, whose count is every line `features` would find, or every record
-/// `-L` reaches, counted as the lines are read. `None` on any refusal, with nothing written, so the whole run
-/// refuses in its own words.
-fn count_variants_streamed(parser: &Parser) -> Option<i64> {
+/// [`count_variants`] for a VCF, whose records are counted as they are decoded, or the refusal of
+/// the first one the codec does not take. `None` on any other refusal, with nothing written, so
+/// the whole run refuses in its own words.
+fn count_variants_streamed(parser: &Parser) -> Option<Result<i64, Thrown>> {
     let (start, stream) = variant_walker_startup_streamed(parser, "CountVariants").ok()?;
-    let (mut lines, _) = stream?;
+    stream?;
     let codec = gatk_tools::feature_codec::Codec::Vcf;
     if start.codec != codec || !start.text.lines().any(|line| line.starts_with("#CHROM")) {
         return None;
     }
-    let mut count = 0i64;
     let intervals = start.intervals.as_deref();
-    if gatk_engine::variant_source::intervals_for_traversal(intervals).is_some() {
-        let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
-        let mut records = driving_records(&start.input, &file, intervals).ok()?;
-        while let Some(record) = records.next_with(&mut |_| Some(())) {
-            record.ok()?;
-            count += 1;
+    let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
+    let mut count = 0i64;
+    let mut records = driving_records(&start.input, &file, intervals)
+        .ok()?
+        .sites();
+    while let Some(record) = records.next_counted() {
+        let passed = match record {
+            Ok(crate::vcf_stream::Taken::Line(())) => Ok(()),
+            Ok(crate::vcf_stream::Taken::Record(record)) => check_variant_interval(&record),
+            Err(failure) => Err(record_refusal(&start.input, intervals.is_some(), failure)),
+        };
+        if let Err(thrown) = passed {
+            return Some(Err(thrown));
         }
-    } else {
-        let mut line = String::new();
-        while lines.next_line(&mut line).ok()? {
-            if gatk_tools::feature_codec::feature_of_line(&line, codec).is_some() {
-                count += 1;
-            }
-        }
+        count += 1;
     }
     let output = argument(parser, "output");
     gatk_tools::count_variants::write_output(output.as_deref().map(std::path::Path::new), count)
         .ok()?;
-    Some(count)
+    Some(Ok(count))
 }
 
-/// The sequence dictionary a reads input carries, which for a file that is not a BAM is EMPTY.
+/// The sequence dictionary a reads input carries: a BAM's or a CRAM's header, or the leading `@`
+/// lines of text, which for a file that is not SAM are none, so its dictionary is EMPTY.
 ///
 /// `ReadsPathDataSource` opens whatever it is given and asks for the header before it reads a
 /// record, so a VCF or a BED handed to `--input` is a stream with no `@SQ` line rather than a
@@ -2632,15 +2565,11 @@ fn reads_dictionary(
         bytes
     };
     let is_binary = decompressed.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC);
+    let is_cram = decompressed.starts_with(b"CRAM");
     // `--read-index` is refused while the reads are OPENED, so it refuses here too: a walker that
     // only wants the dictionary still opens them.
-    let _ = read_index(parser, inputs, is_binary, compressed)?;
-    if !is_binary {
-        return Ok(Vec::new());
-    }
-    let source = ReadsDataSource::open_unindexed(file)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    Ok(source.header().sequences.clone())
+    let _ = read_index(parser, inputs, is_binary || is_cram, compressed)?;
+    Ok(reads_input::reads_header(parser, file)?.sequences)
 }
 
 /// Where `span`, a reference `traverse` returned into `spans`, sits in it: its address, in
@@ -2717,16 +2646,43 @@ pub(crate) fn is_coordinate_sorted(bam: &[u8]) -> bool {
         .is_some_and(|line| line.contains("SO:coordinate"))
 }
 
-/// Every record's virtual offset in a BAM, plus the offset after the last one and the file's size.
+/// `std::fs::read`'s refusals without its read: the open, and a directory's.
+pub(crate) fn open_file(path: &str) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.is_dir() {
+        return Err(std::io::ErrorKind::IsADirectory.into());
+    }
+    Ok(file)
+}
+
+/// The virtual offset of one record in every `granularity` of a BAM, the count of its records, and
+/// the offset after the last one.
 ///
 /// `SBIIndexWriter` is fed one pointer per record and closed with the position the next record
 /// would have gone to, so a walker is what the tool needs from the file and not its records: the
 /// bytes are skipped by their own length prefix and never decoded.
-fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
-    use std::io::Read;
+fn record_offsets(
+    bam: impl std::io::Read,
+    granularity: u64,
+) -> Result<(Vec<u64>, u64, u64), Thrown> {
+    use std::io::{BufRead, Read};
 
     let truncated = || Thrown::user("The BAM ends inside a record".to_string());
-    let mut reader = gatk_engine::bgzf::Reader::new(bam);
+    let mut reader =
+        gatk_engine::bgzf::Reader::new(std::io::BufReader::with_capacity(1 << 17, bam));
+    // `take` and `sink`, without the copy between: the end of the stream is no refusal here.
+    let skip = |reader: &mut gatk_engine::bgzf::Reader<_>, length: u64| {
+        let mut left = length;
+        while left > 0 {
+            let at_hand = reader.fill_buf().map_err(|_| truncated())?.len() as u64;
+            if at_hand == 0 {
+                break;
+            }
+            reader.consume(at_hand.min(left) as usize);
+            left -= at_hand.min(left);
+        }
+        Ok::<(), Thrown>(())
+    };
 
     // The header, which is skipped whole: its text and its reference names decide nothing here.
     let mut magic = [0u8; 4];
@@ -2734,47 +2690,39 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
     if magic != htsjdk_bam::writer::BAM_MAGIC {
         return Err(Thrown::user("The file is not a BAM".to_string()));
     }
-    let read_i32 = |reader: &mut gatk_engine::bgzf::Reader<&[u8]>| -> Result<i32, Thrown> {
+    let read_i32 = |reader: &mut gatk_engine::bgzf::Reader<_>| -> Result<i32, Thrown> {
         let mut bytes = [0u8; 4];
         reader.read_exact(&mut bytes).map_err(|_| truncated())?;
         Ok(i32::from_le_bytes(bytes))
     };
     let text_length = read_i32(&mut reader)?;
-    std::io::copy(
-        &mut std::io::Read::by_ref(&mut reader).take(text_length as u64),
-        &mut std::io::sink(),
-    )
-    .map_err(|_| truncated())?;
+    skip(&mut reader, text_length as u64)?;
     let references = read_i32(&mut reader)?;
     for _ in 0..references {
         let name_length = read_i32(&mut reader)?;
-        std::io::copy(
-            &mut std::io::Read::by_ref(&mut reader).take(name_length as u64),
-            &mut std::io::sink(),
-        )
-        .map_err(|_| truncated())?;
+        skip(&mut reader, name_length as u64)?;
         let _length = read_i32(&mut reader)?;
     }
 
     let mut offsets = Vec::new();
+    let mut records = 0u64;
     let mut next_start = u64::from(reader.virtual_position());
     loop {
-        let start = u64::from(reader.virtual_position());
+        let start = next_start;
         let mut size_bytes = [0u8; 4];
         match reader.read_exact(&mut size_bytes) {
             Ok(()) => {}
             Err(_) => break,
         }
         let block_size = i32::from_le_bytes(size_bytes);
-        std::io::copy(
-            &mut std::io::Read::by_ref(&mut reader).take(block_size as u64),
-            &mut std::io::sink(),
-        )
-        .map_err(|_| truncated())?;
-        offsets.push(start);
+        skip(&mut reader, block_size as u64)?;
+        if gatk_tools::create_hadoop_bam_splitting_index::keeps(records, granularity) {
+            offsets.push(start);
+        }
+        records += 1;
         next_start = u64::from(reader.virtual_position());
     }
-    Ok((offsets, next_start))
+    Ok((offsets, records, next_start))
 }
 
 /// `CreateHadoopBamSplittingIndex.doWork`, with the BAM read and the index written.
@@ -2785,6 +2733,7 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
 /// extension; and the last entry is where the next record would have gone, which for an empty BAM
 /// is the file's own length rather than anything inside it.
 pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
+    use gatk_tools::build_bam_index::{build, IndexError};
     use gatk_tools::create_hadoop_bam_splitting_index as sbi;
 
     let granularity = scalar(parser, "splitting-index-granularity")
@@ -2805,36 +2754,35 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
     // is handed. The golden carries the prefix and the class both.
     sbi::assert_is_bam(&input).map_err(bad_input)?;
 
-    let bytes = std::fs::read(&input)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
+    let cannot_read = |_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false));
+    let bam = open_file(&input).map_err(cannot_read)?;
+    let bytes = bam.metadata().map_err(cannot_read)?.len();
     // The `.sbi` stream is opened before a record is read, and an `IOException` from it is this
     // user error.
     let output = argument(parser, "output").unwrap_or_else(|| sbi::default_output(&input));
     let not_created = || Thrown::user("Couldn't create splitting index");
     let mut file = std::fs::File::create(&output).map_err(|_| not_created())?;
-    let (offsets, next_start) = record_offsets(&bytes)?;
-    let entries = sbi::offsets(&offsets, granularity as u64, next_start);
-    let index = sbi::write(
-        bytes.len() as u64,
-        offsets.len() as u64,
-        granularity as u64,
-        &entries,
-    );
+    let (mut entries, records, next_start) = record_offsets(bam, granularity as u64)?;
+    entries.push(next_start);
+    let index = sbi::write(bytes, records, granularity as u64, &entries);
 
     std::io::Write::write_all(&mut file, &index).map_err(|_| not_created())?;
 
     if flag(parser, "create-bai") {
         // Only the `.bai` path reads the records, so only it cares how they are sorted.
-        if !is_coordinate_sorted(&bytes) {
-            return Err(bad_input(
+        let reads = open_file(&input).map_err(cannot_read)?;
+        let name = java_absolute_path(&input);
+        let bai = build(reads, &name, reads_input::stringency(parser));
+        let bai = bai.map_err(|error| match error {
+            IndexError::NotCoordinateSorted => bad_input(
                 "Cannot create a .bai index for a file that isn't coordinate sorted.".to_string(),
-            ));
-        }
+            ),
+            IndexError::Read(class, message) => Thrown::non_user(class, message),
+            error => Thrown::user(error.message()),
+        })?;
         // The companion's name REPLACES the index's extension, so `reads.bam.sbi` becomes
         // `reads.bam.bai` and an output named `elsewhere.idx` becomes `elsewhere.bai`.
         let companion = sbi::bai_companion(&output);
-        let bai = htsjdk_bam::build_index::build_bam_index(&bytes)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
@@ -2854,39 +2802,13 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
 /// on both (#1032).
 pub(crate) fn output_compression(parser: &Parser) -> (u32, htsjdk_bgzf::Deflater) {
     // A Picard tool's `COMPRESSION_LEVEL` and `USE_JDK_DEFLATER` are the same two settings.
-    let level = crate::picard::compression_level(parser).unwrap_or_else(|| {
-        gatk_tools::gatk_config::compression_level(
-            std::env::var(gatk_tools::gatk_config::COMPRESSION_LEVEL)
-                .ok()
-                .as_deref(),
-        )
-    });
+    let level = crate::picard::compression_level(parser).unwrap_or_else(configured_level);
     let deflater = if flag(parser, "use-jdk-deflater") || flag(parser, "USE_JDK_DEFLATER") {
         htsjdk_bgzf::Deflater::Jdk
     } else {
         htsjdk_bgzf::Deflater::Gkl
     };
     (level, deflater)
-}
-
-/// The one `--input` of a tool whose port reads a single file.
-fn only_input(parser: &Parser) -> Result<String, Thrown> {
-    let mut inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        // GATK asks for the reference before it opens any of them.
-        if inputs.iter().any(|input| input.ends_with(".cram"))
-            && argument(parser, "reference").is_none()
-        {
-            return Err(Thrown::user(reads_output::MISSING_REFERENCE_FOR_CRAM));
-        }
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    inputs.pop().ok_or_else(|| {
-        Thrown::command_line("Argument input was missing: Argument 'input' is required")
-    })
 }
 
 /// `PrintReads.doWork`: the reads that survive the traversal, written back out.
@@ -2897,118 +2819,16 @@ fn only_input(parser: &Parser) -> Result<String, Thrown> {
 /// is added at all. The `CL` that line carries is the expanded command line, which is why this
 /// tool needed [`crate::command_line::expanded`] before it could have a runner.
 pub fn print_reads(parser: &Parser) -> Outcome {
-    let resolved_filters = resolve_read_filters(parser, "PrintReads")?;
-
-    let input = only_input(parser)?;
+    let ReadWalkerStart {
+        source,
+        header,
+        intervals,
+        filters,
+    } = read_walker_startup(parser, "PrintReads")?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let path = std::path::Path::new(&input);
-
-    // The start of the file decides what it is; for BGZF, the start of the inflated stream.
-    let bytes = gatk_engine::reads::file_start(path)
-        .ok_or_else(|| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
-    // SAM text and CRAM are read as the BAM they transcode to, with the index a CRAM has. Only
-    // they need the whole file; a BAM and any BGZF stream are streamed below.
-    if !(bytes.is_empty()
-        || bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-        || gatk_tools::read_walker_refusal::is_block_compressed(&bytes))
-    {
-        let whole = gatk_engine::reads::read_path(path).map_err(|_| {
-            Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false))
-        })?;
-        if let Some(transcoded) = transcode_reads(parser, path, &whole)? {
-            read_index(parser, 1, whole.starts_with(b"CRAM"), false)?;
-            let indexed = transcoded.bai.is_some();
-            let source = transcoded_source(path, transcoded)?;
-            return print_reads_from(parser, &resolved_filters, &output, source, indexed, None);
-        }
-    }
-    let is_binary = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::reads::inflated_start(path)
-            .map(|inflated| inflated.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC))
-            .unwrap_or(false)
-    } else {
-        bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-    };
-    let named_index = read_index(
-        parser,
-        1,
-        is_binary,
-        gatk_tools::read_walker_refusal::is_block_compressed(&bytes),
-    )?;
-    let index = if is_binary {
-        named_index.or_else(|| gatk_engine::reads::find_index(path))
-    } else {
-        None
-    };
-    // An index that is not one is refused by its MAGIC, and the refusal WAITS: `initializeReads`
-    // opens the file, `initializeIntervals` runs next, and a query that does not resolve is
-    // refused before anything asks the index what it is.
-    let (source, bad_index) = match &index {
-        // `open` is the unindexed open then the index: a refusal of either leaves the source
-        // unindexed, and the index's is the one that waits.
-        Some(index) => {
-            let mut source = ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            let bad_index = source.load_index(index).err().map(|_| {
-                index
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-            (source, bad_index)
-        }
-        None => (
-            ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            None,
-        ),
-    };
-    print_reads_from(
-        parser,
-        &resolved_filters,
-        &output,
-        source,
-        index.is_some(),
-        bad_index,
-    )
-}
-
-/// `PrintReads` once its reads are open: the dictionaries, the intervals, then the traversal.
-fn print_reads_from(
-    parser: &Parser,
-    resolved_filters: &[gatk_tools::filter_resolution::ResolvedFilter],
-    output: &str,
-    mut source: ReadsDataSource,
-    indexed: bool,
-    bad_index: Option<String>,
-) -> Outcome {
-    let header = source.header().clone();
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-    // `initializeIntervals` runs before `validateSequenceDictionaries`, against the best
-    // available dictionary, so an interval the master does not hold is refused first.
-    let best = master
-        .clone()
-        .or_else(|| reference.clone())
-        .unwrap_or_else(|| header.clone());
-    let (intervals, traverse_unmapped) = interval_arguments(parser, &best)?
-        .map(|parameters| (parameters.intervals, parameters.traverse_unmapped))
-        .unwrap_or_default();
-    validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), &header)?;
-    // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
-    if (!intervals.is_empty() || traverse_unmapped) && !indexed {
-        return Err(Thrown::user(NOT_INDEXED));
-    }
-    if let Some(name) = bad_index {
-        return Err(Thrown::non_user(
-            gatk_tools::read_walker_refusal::SAM_FORMAT,
-            format!("Unknown BAM index file type: {name}"),
-        ));
-    }
-    source.set_traverse_unmapped(traverse_unmapped);
-    let filter = read_filter(parser, resolved_filters, &header)?;
+    let filter = read_filter(parser, &filters, &header)?;
 
     let command_line = crate::command_line::expanded("PrintReads", parser);
     let options = gatk_tools::print_reads::Options {
@@ -3018,39 +2838,27 @@ fn print_reads_from(
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let (bam, bai) =
-            gatk_tools::print_reads::print_reads_with(&source, &options, &filter, level, deflater)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        return write_bam(parser, output, &bam, bai);
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written = gatk_tools::print_reads::print_reads_to(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        level,
-        deflater,
-        flag(parser, "create-output-bam-md5"),
-    )
-    .map_err(|error| Thrown::user(format!("{error:?}")))?
-    .map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })?;
-    if let Some(bai) = written.index {
-        reads_output::write_file(&reads_output::bam_index_path(output), &bai)?;
-    }
-    if let Some(md5) = written.md5 {
-        // The digest APPENDS where the index replaces: `out.bam` is checksummed by `out.bam.md5`,
-        // and the file is the thirty-two hex characters and nothing else.
-        reads_output::write_file(&format!("{output}.md5"), md5.as_bytes())?;
-    }
     // The tool returns nothing, so `handleResult` prints nothing.
-    Ok(None)
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::print_reads::print_reads_to(
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            level,
+            deflater,
+            md5,
+        )
+        .map_err(|error| {
+            rewrite_failure(
+                &output,
+                error,
+                reads_traversal_error,
+                |never| match never {},
+            )
+        })
+    })
 }
 
 /// The `.idx` a VCF WRITER builds, which is not the one `IndexFeatureFile` builds from the file.
@@ -3096,15 +2904,22 @@ pub(crate) fn header_dictionary(text: &str) -> Vec<(String, i32)> {
 /// held whole.
 pub(crate) struct OnTheFlyIndex {
     creator: htsjdk_tribble::index_write::DynamicIndexCreator,
+    /// The last record, whose contig the next one mostly has too.
+    record: htsjdk_tribble::index_write::Feature,
     /// The position before the next line: every byte written so far, the header's included.
     at: i64,
 }
 
 impl OnTheFlyIndex {
     pub(crate) fn new() -> Self {
-        use htsjdk_tribble::index_write::{BalanceApproach, DynamicIndexCreator};
+        use htsjdk_tribble::index_write::{BalanceApproach, DynamicIndexCreator, Feature};
         OnTheFlyIndex {
             creator: DynamicIndexCreator::new(BalanceApproach::ForSeekTime),
+            record: Feature {
+                contig: String::new(),
+                start: 0,
+                end: 0,
+            },
             at: 0,
         }
     }
@@ -3118,27 +2933,22 @@ impl OnTheFlyIndex {
 
     /// One line of the file, its newline included.
     pub(crate) fn add_line(&mut self, line: &str) {
-        use htsjdk_tribble::index_write::Feature;
         let body = line.trim_end_matches('\n');
         if !body.starts_with('#') {
-            // Up to INFO and the rest in one piece: `len() >= 8` and the first eight are the same.
-            let columns: Vec<&str> = body.splitn(9, '\t').collect();
-            if columns.len() >= 8 {
-                if let Ok(start) = columns[1].parse::<i32>() {
-                    let end = columns[7]
-                        .split(';')
-                        .filter_map(|field| field.split_once('='))
-                        .find(|(key, _)| *key == "END")
-                        .and_then(|(_, value)| value.parse::<i32>().ok())
-                        .unwrap_or(start + columns[3].len() as i32 - 1);
-                    self.creator.add_feature(
-                        &Feature {
-                            contig: columns[0].to_string(),
-                            start,
-                            end,
-                        },
-                        self.at,
-                    );
+            let mut columns = body.split('\t');
+            let columns = [(); 8].map(|()| columns.next());
+            if let [Some(contig), Some(start), _, Some(reference), _, _, _, Some(info)] = columns {
+                if let Ok(start) = start.parse::<i32>() {
+                    if self.record.contig != contig {
+                        self.record.contig = contig.to_string();
+                    }
+                    self.record.start = start;
+                    let mut fields = info.split(';');
+                    self.record.end = fields
+                        .find_map(|field| field.strip_prefix("END="))
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(start + reference.len() as i32 - 1);
+                    self.creator.add_feature(&self.record, self.at);
                 }
             }
         }
@@ -3171,7 +2981,7 @@ impl OnTheFlyIndex {
         TribbleIndex {
             index_type,
             version: VERSION,
-            indexed_path: format!("file://{}", java_absolute_path(path)),
+            indexed_path: gatk_tools::gatk_path::file_uri(path),
             // `close()` writes the index with `writeBasedOnFeaturePath`, which STATS the file it has
             // just finished: the size and the timestamp are the written file's. The md5 is not
             // computed and stays empty.
@@ -3209,15 +3019,12 @@ pub(crate) fn tribble_on_the_fly(
 
 /// One input VCF, read as far as the gather looks at it.
 ///
-/// The gather compares dictionaries, sample lists and record positions, and copies lines: nothing
-/// it decides needs an allele parsed, so the file is read as text and the header kept whole.
+/// The gather compares dictionaries, sample lists and record positions: nothing it decides needs
+/// an allele parsed.
 ///
 /// `leading` reads a block compressed shard only as far as its first record: a block copy looks
 /// at no more, as `getHeader` and the validation's first records do, so the rest is never inflated.
-fn gather_shard(
-    name: &str,
-    leading: bool,
-) -> Result<(gatk_tools::gather_vcfs::Shard, Vec<String>, bool), Thrown> {
+fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Shard, Thrown> {
     let unreadable = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(name, false));
     let not_bgzf = || {
         Thrown::non_user(
@@ -3225,11 +3032,9 @@ fn gather_shard(
             format!("{name} is not a block compressed file"),
         )
     };
-    let (text, compressed) = if crate::bcf::is_bcf(name) {
+    let text = if crate::bcf::is_bcf(name) {
         // A BCF is decoded whole, never read as text a block at a time.
-        let bytes = std::fs::read(name).map_err(|_| unreadable())?;
-        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
-        (crate::bcf::read_as_text(name)?, compressed)
+        crate::bcf::read_as_text(name)?
     } else if leading {
         let file = std::fs::File::open(name).map_err(|_| unreadable())?;
         let mut reader = gatk_engine::bgzf::Reader::new(std::io::BufReader::new(file));
@@ -3247,28 +3052,24 @@ fn gather_shard(
                 break;
             }
         }
-        (String::from_utf8(text).map_err(|_| not_bgzf())?, true)
+        String::from_utf8(text).map_err(|_| not_bgzf())?
     } else {
         let bytes = std::fs::read(name).map_err(|_| unreadable())?;
-        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
-        let text = if compressed {
+        if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
             gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(not_bgzf)?
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
-        };
-        (text, compressed)
+        }
     };
 
-    let mut header = Vec::new();
     let mut dictionary = Vec::new();
     let mut samples = Vec::new();
     let mut records = Vec::new();
     for line in text.lines() {
         if line.starts_with("##") {
-            header.push(line.to_string());
             if let Some(body) = line.strip_prefix("##contig=<") {
                 if let Some(id) = body
                     .trim_end_matches('>')
@@ -3279,7 +3080,6 @@ fn gather_shard(
                 }
             }
         } else if line.starts_with("#CHROM") {
-            header.push(line.to_string());
             // The samples are every column past FORMAT, which is the ninth.
             samples = line.split('\t').skip(9).map(str::to_string).collect();
             // Java's `split` drops trailing empty strings, so a trailing tab names no sample.
@@ -3289,29 +3089,32 @@ fn gather_shard(
         } else if !line.is_empty() {
             let mut fields = line.split('\t');
             let contig = fields.next().unwrap_or_default().to_string();
-            let position = fields
-                .next()
-                .and_then(|text| text.parse::<i32>().ok())
-                .unwrap_or(0);
-            records.push((contig, position));
+            let position = fields.next().and_then(|text| text.parse::<i32>().ok());
+            if position.is_none() {
+                gathered_shard(name, &text)?;
+            }
+            records.push((contig, position.unwrap_or(0)));
         }
     }
-    Ok((
-        gatk_tools::gather_vcfs::Shard {
-            // `Path.toUri()`, which is how the reference names a file in its messages.
-            name: format!(
-                "file://{}",
-                std::path::absolute(name)
-                    .unwrap_or_else(|_| name.into())
-                    .display()
-            ),
-            dictionary,
-            samples,
-            records,
-        },
-        header,
-        compressed,
-    ))
+    Ok(gatk_tools::gather_vcfs::Shard {
+        // `Path.toUri()`, which is how the reference names a file in its messages.
+        name: format!(
+            "file://{}",
+            std::path::absolute(name)
+                .unwrap_or_else(|_| name.into())
+                .display()
+        ),
+        dictionary,
+        samples,
+        records,
+    })
+}
+
+/// A shard's records as the codec reads them, refused under the shard's URI.
+fn gathered_shard(name: &str, text: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
+    read_driving_vcf(&java_path_uri(name), text, false).map_err(|bad| match bad {
+        BadRecord::Line(thrown) | BadRecord::Genotypes(_, thrown) => thrown,
+    })
 }
 
 /// The length of `text` through the end of its first record line, once that line has ended: the
@@ -3425,10 +3228,7 @@ fn gather_blocks(inputs: &[String], output: &str) -> Result<(), Thrown> {
 
 /// `GatherVcfsCloud.doWork`: the shards' records, in order, under the first shard's header.
 ///
-/// The tool has two paths and this carries one. CONVENTIONAL re-reads and re-writes the records;
-/// BLOCK copies the compressed BLOCKS of each input, which is a different set of bytes for the
-/// same records and is not something a text writer can produce. The port refuses that path in its
-/// own words rather than writing the conventional bytes under its name.
+/// CONVENTIONAL decodes and encodes the records again; BLOCK copies the compressed blocks.
 pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     use gatk_tools::gather_vcfs::{Arguments, GatherType};
 
@@ -3457,7 +3257,6 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         }
     }
 
-    let output_is_block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     let gather_type = match scalar(parser, "gather-type").as_deref() {
         Some("BLOCK") => GatherType::Block,
         Some("CONVENTIONAL") => GatherType::Conventional,
@@ -3472,19 +3271,12 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
             .is_ok()
             && gatk_tools::read_walker_refusal::is_block_compressed(&magic)
     };
-    // `canBlockCopy` goes by NAME: `areAllBlockCompressed` takes a `.bcf` or any of
-    // `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`, for the inputs and the output alike.
-    let named_block_compressed = |path: &str| {
-        let lower = path.to_ascii_lowercase();
-        path.ends_with(".bcf")
-            || [".gz", ".gzip", ".bgz", ".bgzf"]
-                .iter()
-                .any(|extension| lower.ends_with(extension))
-    };
+    // `canBlockCopy` goes by NAME, for the inputs and the output alike.
     let block_arguments = Arguments {
         gather_type,
-        output_is_block_compressed: named_block_compressed(&output),
-        inputs_are_block_compressed: inputs.iter().all(|input| named_block_compressed(input)),
+        output_is_block_compressed: has_block_compressed_extension(&output),
+        inputs_are_block_compressed: (inputs.iter())
+            .all(|input| has_block_compressed_extension(input)),
         ..Arguments::default()
     };
     // Only shards that are BGZF are read just to their first record; any other is read whole,
@@ -3492,11 +3284,8 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     let leading = block_arguments.copies_blocks() && inputs.iter().all(starts_block_compressed);
 
     let mut shards = Vec::new();
-    let mut lines = Vec::new();
     for input in &inputs {
-        let (shard, header, _) = gather_shard(input, leading)?;
-        lines.push((header, input.clone()));
-        shards.push(shard);
+        shards.push(gather_shard(input, leading)?);
     }
     let arguments_for_gather = Arguments {
         gather_type,
@@ -3505,27 +3294,26 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         ..block_arguments
     };
 
-    let written =
-        gatk_tools::gather_vcfs::gather(&shards, &arguments_for_gather).map_err(|error| {
-            let class = error.java_class();
-            Thrown {
-                // The order checks are `IllegalArgumentException`/`IllegalStateException`, which
-                // are not user exceptions.
-                failure: if class.starts_with("org.broadinstitute.hellbender.exceptions.User") {
-                    Failure::User
-                } else {
-                    Failure::Other
-                },
-                exception: class,
-                // `UserException$BadInput`'s constructor puts `Bad input: ` in front of whatever
-                // it is handed, and the port's message is what it was handed.
-                message: Some(if class.ends_with("$BadInput") {
-                    format!("Bad input: {}", error.message())
-                } else {
-                    error.message()
-                }),
-            }
-        })?;
+    gatk_tools::gather_vcfs::gather(&shards, &arguments_for_gather).map_err(|error| {
+        let class = error.java_class();
+        Thrown {
+            // The order checks are `IllegalArgumentException`/`IllegalStateException`, which
+            // are not user exceptions.
+            failure: if class.starts_with("org.broadinstitute.hellbender.exceptions.User") {
+                Failure::User
+            } else {
+                Failure::Other
+            },
+            exception: class,
+            // `UserException$BadInput`'s constructor puts `Bad input: ` in front of whatever
+            // it is handed, and the port's message is what it was handed.
+            message: Some(if class.ends_with("$BadInput") {
+                format!("Bad input: {}", error.message())
+            } else {
+                error.message()
+            }),
+        }
+    })?;
 
     // `AUTOMATIC` resolves to BLOCK when everything in sight is block compressed, and BLOCK copies
     // bytes rather than records, with no index.
@@ -3540,104 +3328,27 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         return Ok(None);
     }
 
-    // The dictionary with its LENGTHS, which the writer's index carries as properties where the
-    // gather only needed the names.
-    let dictionary_lengths: Vec<(String, i32)> = lines[0]
-        .0
-        .iter()
-        .filter_map(|line| line.strip_prefix("##contig=<"))
-        .filter_map(|body| {
-            let body = body.trim_end_matches('>');
-            let name = body.split(',').find_map(|f| f.strip_prefix("ID="))?;
-            let length = body
-                .split(',')
-                .find_map(|f| f.strip_prefix("length="))
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0);
-            Some((name.to_string(), length))
-        })
-        .collect();
-
-    // The header is the FIRST shard's, whole, and then every record the gather selected.
-    let mut text = String::new();
-    for line in &lines[0].0 {
-        text.push_str(line);
-        text.push('\n');
-    }
-    let bodies: Vec<Vec<String>> = inputs
-        .iter()
-        .map(|input| {
-            std::fs::read(input)
-                .ok()
-                .map(|bytes| {
-                    let text = if crate::bcf::is_bcf(input) {
-                        crate::bcf::read_as_text(input)
-                            .map(String::into_bytes)
-                            .unwrap_or_default()
-                    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-                        gatk_engine::bgzf::decompress_all(&bytes).unwrap_or_default()
-                    } else {
-                        bytes
-                    };
-                    String::from_utf8_lossy(&text)
-                        .lines()
-                        .filter(|line| !line.starts_with('#') && !line.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-        .collect();
-    for (shard, record) in &written {
-        text.push_str(&bodies[*shard][*record]);
-        text.push('\n');
-    }
-
-    // The bytes on disk, which for a plain output are the text itself and for a `.gz` are that
-    // text block compressed.
-    let bytes = if output_is_block_compressed {
-        let (level, _) = output_compression(parser);
-        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-        std::io::Write::write_all(&mut writer, text.as_bytes())
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
-        writer
-            .finish()
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?
-    } else {
-        text.clone().into_bytes()
-    };
-    std::fs::write(&output, &bytes).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })?;
-
-    if flag(parser, "create-output-variant-index") {
-        // The index a feature file's name implies: a `.tbi` for a block compressed output and a
-        // Tribble `.idx` for a plain one, both APPENDED to the whole name.
-        //
-        // The Tribble header records the file's URI, its SIZE and its lastModified, so an index
-        // built with the zero `Source` defaults to differs from the reference's in bytes it never
-        // looks at again. The file has just been written, so its mtime is there to be read.
-        let mut source = index_feature_file::Source::new(&output);
-        source.timestamp = modified_millis(&output);
-        let index = match index_feature_file::index_kind(&output) {
-            index_feature_file::IndexKind::Tabix => {
-                let (level, _) = output_compression(parser);
-                index_feature_file::build_tabix(&bytes, &source, &output, level)
-                    .map_err(|refusal| Thrown::user(refusal.message()))?
+    crate::picard::output_type(&output)?;
+    // Each shard decoded and encoded again, one shard in memory at a time, under the first header.
+    let mut first = None;
+    for input in &inputs {
+        let file = gathered_shard(input, &crate::picard::vcf_text(input)?)?;
+        let (header, writer) = match &mut first {
+            Some(first) => first,
+            None => {
+                let text = file.header.write();
+                let index = flag(parser, "create-output-variant-index");
+                let writer = VariantStreamWriter::create_as(parser, &output, &text, index, false)?;
+                first.insert((file.header.clone(), writer))
             }
-            // A writer's `.idx` is not the one `IndexFeatureFile` builds from the same file.
-            _ => on_the_fly_index(
-                &text,
-                &dictionary_lengths,
-                &output,
-                bytes.len() as i64,
-                modified_millis(&output),
-            ),
         };
-        let name = index_feature_file::default_output(&output);
-        std::fs::write(&name, index).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {name}: {error}"))
-        })?;
+        let encoder = htsjdk_vcf::encoder::VcfEncoder::new(header);
+        for record in &file.records {
+            writer.write(&encoder, record)?;
+        }
+    }
+    if let Some((_, writer)) = first {
+        writer.finish(parser)?;
     }
     Ok(None)
 }
@@ -3649,9 +3360,12 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
 /// read WHOLE before the traversal starts, because the transformer needs its covariates before it
 /// can judge a base.
 pub fn apply_bqsr(parser: &Parser) -> Outcome {
-    let resolved_filters = resolve_read_filters(parser, "ApplyBQSR")?;
-
-    let input = only_input(parser)?;
+    let ReadWalkerStart {
+        mut source,
+        header,
+        intervals,
+        filters,
+    } = read_walker_startup(parser, "ApplyBQSR")?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -3660,84 +3374,11 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
             "Argument bqsr-recal-file was missing: Argument 'bqsr-recal-file' is required",
         )
     })?;
+    let filter = read_filter(parser, &filters, &header)?;
     let recal_text = read_recalibration_table(&recal)?;
 
-    let path = std::path::Path::new(&input);
-    let bytes = std::fs::read(path)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
-    let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
-    let is_binary = if compressed {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .map(|inflated| inflated.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC))
-            .unwrap_or(false)
-    } else {
-        bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-    };
-    let named_index = read_index(parser, 1, is_binary, compressed)?;
-    let index = if is_binary {
-        named_index.or_else(|| gatk_engine::reads::find_index(path))
-    } else {
-        None
-    };
-    // SAM text and CRAM are read as the BAM they transcode to, as every read walker reads them.
-    let transcoded = if compressed || is_binary {
-        None
-    } else {
-        transcode_reads(parser, path, &bytes)?
-    };
-    // An index that is not one is refused by its MAGIC, and the refusal WAITS: `initializeReads`
-    // opens the file, `initializeIntervals` runs next, and a query that does not resolve is
-    // refused before anything asks the index what it is.
-    let (mut source, bad_index) = match (&index, transcoded) {
-        (_, Some(transcoded)) => (transcoded_source(path, transcoded)?, None),
-        (index, None) => match index {
-            Some(index) => match ReadsDataSource::open(path, index) {
-                Ok(source) => (source, None),
-                Err(_) => (
-                    ReadsDataSource::open_unindexed(path)
-                        .map_err(|error| Thrown::user(format!("{error:?}")))?,
-                    Some(
-                        index
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                    ),
-                ),
-            },
-            None => (
-                ReadsDataSource::open_unindexed(path)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?,
-                None,
-            ),
-        },
-    };
-
-    let header = source.header().clone();
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-    // `initializeIntervals` runs before `validateSequenceDictionaries`, against the best
-    // available dictionary, so an interval the master does not hold is refused first.
-    let best = master
-        .clone()
-        .or_else(|| reference.clone())
-        .unwrap_or_else(|| header.clone());
-    let (intervals, traverse_unmapped) = interval_arguments(parser, &best)?
-        .map(|parameters| (parameters.intervals, parameters.traverse_unmapped))
-        .unwrap_or_default();
-    validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), &header)?;
-    // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
-    if (!intervals.is_empty() || traverse_unmapped) && index.is_none() {
-        return Err(Thrown::user(NOT_INDEXED));
-    }
-    if let Some(name) = bad_index {
-        return Err(Thrown::non_user(
-            gatk_tools::read_walker_refusal::SAM_FORMAT,
-            format!("Unknown BAM index file type: {name}"),
-        ));
-    }
-    source.set_traverse_unmapped(traverse_unmapped);
-    let filter = read_filter(parser, &resolved_filters, &header)?;
-
+    // Every read has its `BI` and `BD` cleared, and is written with its tags in order.
+    source.sort_tags();
     let bqsr = apply_bqsr_arguments(parser);
 
     let command_line = crate::command_line::expanded("ApplyBQSR", parser);
@@ -3748,34 +3389,29 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    let (bam, bai) = gatk_tools::apply_bqsr::apply_bqsr_with(
-        &source,
-        &recal_text,
-        &bqsr,
-        &options,
-        &filter,
-        level,
-        deflater,
-    )
     // The failure follows the CLASS rather than being assumed: the transformer throws a
     // `GATKException`, which leaves exit 3 and is printed as a stack trace rather than as
     // `A USER ERROR has occurred`.
-    .map_err(|error| match error {
+    let refused = |error| match error {
         // A record that does not decode is htsjdk's, not a user error: the shared mapping.
         gatk_tools::apply_bqsr::ApplyBqsrError::Reads(reads) => reads_traversal_error(reads),
-        error => Thrown {
-            failure: if error.is_user() {
-                Failure::User
-            } else {
-                Failure::Other
-            },
-            exception: error.java_class(),
-            message: Some(error.message()),
-        },
-    })?;
-
-    write_bam(parser, &output, &bam, bai)
+        error => Thrown::of_class(error.java_class(), error.message()),
+    };
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::apply_bqsr::apply_bqsr_to(
+            path,
+            &source,
+            &recal_text,
+            &bqsr,
+            &options,
+            &filter,
+            level,
+            deflater,
+            md5,
+        )
+        .map_err(refused)?
+        .map_err(|error| could_not_write(&output, error))
+    })
 }
 
 /// `ApplyBQSRArgumentCollection` as the parser read it, which ApplyBQSR and ApplyBQSRSpark share.
@@ -3822,15 +3458,16 @@ fn number_or(parser: &Parser, long_name: &str, default: i32) -> i32 {
 /// what is printed.
 pub fn count_bases(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = read_walker_startup(parser, "CountBases")?;
+    only_counts(&mut source, &filters);
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_bases(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
 
     if let Some(output) = argument(parser, "output") {
         // `print`, not `println`: the file is the number's digits and nothing else.
@@ -3846,19 +3483,20 @@ pub fn count_bases(parser: &Parser) -> Outcome {
 /// is on a different one, so the traversal carries the header's names rather than the indices.
 pub fn flag_stat(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = read_walker_startup(parser, "FlagStat")?;
+    only_counts(&mut source, &filters);
 
     let filter = read_filter(parser, &filters, &header)?;
     let mut status = gatk_tools::counting_walkers::FlagStatus::default();
     // A read at a time: a refusal partway is the same refusal, and nothing is written before it.
     let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     for record in records {
-        let record = record.map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let record = record.map_err(reads_traversal_error)?;
         status.add(
             &record,
             contig_name(&header, record.reference_index),
@@ -4171,7 +3809,7 @@ pub fn preprocess_intervals(parser: &Parser) -> Outcome {
 /// `--max-depth-per-sample` above zero used to be refused here as the port's own limitation. It is
 /// not any more: the reservoir and leveling downsamplers are wired into the read-state managers, so
 /// the argument thins a pileup the way the reference thins it (#1102).
-fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
+pub(crate) fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
     match error {
         // `Utils.nonEmpty` in `IntervalOverlappingIterator`, which is not a `UserException`: the
         // handler prints the class. Only `-L unmapped` alone gives a walker an empty list.
@@ -4183,6 +3821,25 @@ fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> T
             "java.lang.IllegalArgumentException",
             "BUG: GenomeLoc in Alignment context is null",
         ),
+        gatk_tools::locus_walker::LocusWalkerError::NoSamples => Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "samples list must not be empty",
+        ),
+        gatk_tools::locus_walker::LocusWalkerError::NegativeMaxDepth(depth) => {
+            Thrown::command_line(format!(
+                "Argument max-depth-per-sample has a bad value: {depth}. should be a positive number"
+            ))
+        }
+        // A read of a group the header does not declare, which `WellformedReadFilter` lets through.
+        gatk_tools::locus_walker::LocusWalkerError::States(
+            error @ gatk_engine::read_states::ReadStateError::UndeclaredSample(_),
+        ) => {
+            let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
+            Thrown::non_user(error.class(), error.message())
+        }
+        gatk_tools::locus_walker::LocusWalkerError::States(
+            gatk_engine::read_states::ReadStateError::Malformed(message),
+        ) => Thrown::user(message),
         gatk_tools::locus_walker::LocusWalkerError::ContigNotInDictionary => Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "Can't do comparison because Locatables' contigs not found in sequence dictionary",
@@ -4208,7 +3865,7 @@ pub fn pileup(parser: &Parser) -> Outcome {
         intervals,
         filters,
     } = read_walker_startup(parser, "Pileup")?;
-    let metadata = open_pileup_metadata(parser)?;
+    let mut metadata = open_pileup_metadata(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -4324,15 +3981,6 @@ pub fn pileup(parser: &Parser) -> Outcome {
         gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
             .map_err(locus_traversal_error)?;
 
-    // The first locus queries the metadata, in order, before it asks for its reference base, and a
-    // source without an index cannot be queried. The output is open by then, so it is left empty.
-    if !applied.is_empty() {
-        if let Some(refusal) = pileup_metadata_unqueryable(&metadata) {
-            write_file(&output, b"")?;
-            return Err(refusal);
-        }
-    }
-
     // `MissingContigInSequenceDictionary`, which is raised when a LOCUS asks the reference for its
     // base and not before. Three things follow from that, and all three are measured:
     //
@@ -4343,29 +3991,29 @@ pub fn pileup(parser: &Parser) -> Outcome {
     //     all writes an empty file rather than refusing. Measured on row 4 of this tool's array,
     //     where `--inverted-read-filter PrimaryLineReadFilter` keeps nothing and the reference
     //     wrote an empty pileup over a reference whose only contig is not the reads'.
-    if let Some(known) = known.as_ref() {
-        if let Some(unknown) = applied.iter().find(|one| {
-            !known
-                .iter()
-                .any(|sequence| sequence.name == one.context.contig)
-        }) {
-            return Err(Thrown::user(format!(
-                "Contig {} not present in the sequence dictionary {}\n",
-                unknown.context.contig,
-                gatk_tools::sequence_dictionary::pretty_print(known)
-            )));
-        }
-    }
-
     let mut text = String::new();
     for one in &applied {
+        let contig = &one.context.contig;
+        // The metadata over the locus comes before its reference base. The output is open by then,
+        // and holds the loci before.
+        let features =
+            pileup_features(&mut metadata, contig, one.context.position).or_else(|refusal| {
+                write_file(&output, text.as_bytes())?;
+                Err(refusal)
+            })?;
+        if let Some(known) = known.as_ref() {
+            if !known.iter().any(|sequence| sequence.name == *contig) {
+                return Err(Thrown::user(format!(
+                    "Contig {contig} not present in the sequence dictionary {}\n",
+                    gatk_tools::sequence_dictionary::pretty_print(known)
+                )));
+            }
+        }
         let base = bases
             .get(&one.context.contig)
             .and_then(|contig| contig.get((one.context.position - 1) as usize))
             .map(|base| *base as char)
             .unwrap_or('N');
-        // `FeatureContext.getValues(metadata)`: each source's records over the locus, in file order.
-        let features = pileup_features(&metadata, &one.context.contig, one.context.position)?;
         text.push_str(&gatk_tools::pileup::line(
             &one.context.pileup,
             base,
@@ -4380,80 +4028,80 @@ pub fn pileup(parser: &Parser) -> Outcome {
 }
 
 /// A `--metadata` source of `Pileup` or `PileupSpark`.
-pub(crate) enum PileupMetadata {
-    Vcf(Vec<htsjdk_vcf::variant::VariantContext>),
-    /// BED spans, one-based and closed: a feature only refused once it would be printed.
-    Bed(Vec<(String, i32, i32)>),
+pub(crate) struct PileupMetadata {
+    path: String,
+    /// What each locus asks, where a line the codec refuses ends the run.
+    features: feature_queries::FeatureQueries,
+    /// The records of a VCF, which are printed.
+    records: Option<Vec<htsjdk_vcf::variant::VariantContext>>,
 }
 
 /// Each `--metadata` source opened at startup, in the order the command line gave them.
-pub(crate) fn open_pileup_metadata(
-    parser: &Parser,
-) -> Result<Vec<(String, PileupMetadata)>, Thrown> {
+pub(crate) fn open_pileup_metadata(parser: &Parser) -> Result<Vec<PileupMetadata>, Thrown> {
+    use crate::vcf_stream::{header_end, Body, Records};
     let mut metadata = Vec::new();
     for path in arguments(parser, "metadata") {
-        let (codec, text) = open_feature_input(&path)?;
-        let source = match codec {
-            gatk_tools::feature_codec::Codec::Vcf => {
-                PileupMetadata::Vcf(parsed_vcf(&path, &text)?.records)
-            }
-            gatk_tools::feature_codec::Codec::Bed => PileupMetadata::Bed(
-                (bed_features(&path, &text)?.into_iter())
-                    .map(|feature| (feature.contig, feature.start, feature.end))
-                    .collect(),
-            ),
+        let features = feature_queries::FeatureQueries::open(&path)?.for_reads();
+        let vcf = gatk_tools::feature_codec::codec_for(&path)
+            == Some(gatk_tools::feature_codec::Codec::Vcf);
+        let records = if vcf {
+            let (_, text) = open_feature_input(&path)?;
+            let (header, body) = text.split_at(header_end(&text).unwrap_or(text.len()));
+            let file = parsed_vcf(&path, header)?;
+            // A record the codec refuses is met by the locus that asks for it, or by none; one's
+            // genotypes are printed as they stand.
+            let records = Records::new(Body::Text(body.lines()), &file, header.lines().count());
+            Some(records.deferring(&file).filter_map(Result::ok).collect())
+        } else {
+            None
         };
-        metadata.push((path, source));
+        metadata.push(PileupMetadata {
+            path,
+            features,
+            records,
+        });
     }
     Ok(metadata)
-}
-
-/// The first locus queries every source, and one without an index cannot be queried.
-pub(crate) fn pileup_metadata_unqueryable(metadata: &[(String, PileupMetadata)]) -> Option<Thrown> {
-    let (path, _) = metadata.iter().find(|(path, _)| !has_feature_index(path))?;
-    Some(Thrown::user(format!(
-        "Input {path} must support random access to enable queries by interval. If it's a file, \
-         please index it using the bundled tool IndexFeatureFile"
-    )))
 }
 
 /// `FeatureContext.getValues(metadata)` at one locus, each feature as its `toString`: each source's
 /// records over the locus, in file order.
 pub(crate) fn pileup_features(
-    metadata: &[(String, PileupMetadata)],
+    metadata: &mut [PileupMetadata],
     contig: &str,
     position: i32,
 ) -> Result<Vec<String>, Thrown> {
-    let mut features: Vec<String> = Vec::new();
-    for (path, source) in metadata {
-        match source {
-            PileupMetadata::Vcf(records) => features.extend(
-                records
-                    .iter()
-                    .filter(|record| {
-                        record.contig == contig
-                            && record.start <= i64::from(position)
-                            && i64::from(position) <= record.stop
-                    })
-                    .map(|record| java_variant_context_string(record, "Unknown")),
-            ),
-            PileupMetadata::Bed(spans) => {
-                if spans.iter().any(|(name, start, end)| {
-                    name == contig && *start <= position && position <= *end
-                }) {
-                    return Err(Thrown::non_user(
-                        PORT_LIMITATION,
-                        format!(
-                            "--metadata {path} prints a BED feature as \
-                             Object.toString renders it, an identity hash only the JVM \
-                             knows. This message is the port's own and not GATK's."
-                        ),
-                    ));
-                }
-            }
+    let mut printed: Vec<String> = Vec::new();
+    for PileupMetadata {
+        path,
+        features,
+        records,
+    } in metadata
+    {
+        if features.over(contig, position, position)?.is_empty() {
+            continue;
         }
+        let Some(records) = records else {
+            return Err(Thrown::non_user(
+                PORT_LIMITATION,
+                format!(
+                    "--metadata {path} prints a BED feature as Object.toString renders it, an \
+                     identity hash only the JVM knows. This message is the port's own and not \
+                     GATK's."
+                ),
+            ));
+        };
+        let over = |record: &&htsjdk_vcf::variant::VariantContext| {
+            record.contig == contig
+                && record.start <= i64::from(position)
+                && i64::from(position) <= record.stop
+        };
+        printed.extend(
+            (records.iter().filter(over))
+                .map(|record| java_variant_context_string(record, "Unknown")),
+        );
     }
-    Ok(features)
+    Ok(printed)
 }
 
 /// The reference a megabase at a time, for a locus walker streamed in order: the base the whole
@@ -4570,6 +4218,8 @@ fn pileup_line(
 /// `FeatureInput`, which is why the file has to be indexed for the reference to run at all; what
 /// the index buys there is the query, and a port that holds every feature answers the same
 /// question from memory.
+// shortcut: a malformed line is refused at the first locus wherever it is, where GATK refuses it
+// when a query reads its block, upgrade when a file broken outside the traversal matters.
 pub fn check_pileup(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
         source,
@@ -4593,39 +4243,103 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     // the same check `Pileup` makes and for the same reason: a master dictionary declaring a
     // contig the FASTA does not is refused here rather than answered with `N`.
 
-    let text = std::fs::read_to_string(&truth_path)
-        .map_err(|error| Thrown::user(format!("{truth_path}: {error}")))?;
-    let mut truth: Vec<gatk_engine::sam_pileup::SamPileupFeature> = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let feature = gatk_engine::sam_pileup::decode(line).map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: error.java_class(),
-            message: Some(error.message()),
-        })?;
-        truth.push(feature);
-    }
+    let text = pileup_text(&truth_path)?;
+    // Asked for at the first locus, which is where what refuses it is.
+    let truth = pileup_by_locus(&truth_path, &text);
 
     let filter = read_filter(parser, &filters, &header)?;
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
+    let options = gatk_tools::locus_walker::Options {
+        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
+        ..gatk_tools::locus_walker::Options::default()
+    };
+    let arguments = gatk_tools::check_pileup::CheckPileupArguments {
+        ignore_overlaps: flag(parser, "ignore-overlaps"),
+        continue_after_error: flag(parser, "continue-after-error"),
+    };
+    let output = argument(parser, "output");
+    // `featureContext.getValues(mpileup)`, which is every feature OVERLAPPING the locus and of
+    // which the tool takes the first. A samtools pileup feature is one base wide, so the overlap
+    // is an equality.
+    let feature_at = |contig: &str, position: i32| {
+        (truth.as_ref().ok()).and_then(|truth| truth.get(&(contig.to_string(), position)))
+    };
+
+    // A locus at a time. Anything but a clean run, a refusal or an unknown contig included, is
+    // answered again from the whole traversal below, which refuses where it always did.
+    if truth.is_ok() && gatk_tools::locus_walker::streams(&options) {
+        let known = gatk_tools::reference_walker::dictionary(&reference).sequences;
+        let mut report = String::new();
+        let mut loci = 0i64;
+        let mut bases = 0i64;
+        let reads =
+            gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
+                true
+            })
+            .map_err(reads_traversal_error)?;
+        let done = gatk_tools::locus_walker::for_each_streamed(
+            reads,
+            &header,
+            bounds,
+            options,
+            &filter,
+            |one| {
+                let contig = &one.context.contig;
+                if !known.iter().any(|sequence| &sequence.name == contig) {
+                    return false;
+                }
+                let Some(base) = reference
+                    .query(contig, one.context.position, one.context.position)
+                    .ok()
+                    .and_then(|bases| bases.first().copied())
+                else {
+                    return false;
+                };
+                let feature = feature_at(contig, one.context.position);
+                let (line, error) =
+                    gatk_tools::check_pileup::apply(&one.context, base, feature, &arguments);
+                if error.is_some() && !arguments.continue_after_error {
+                    return false;
+                }
+                if let Some(line) = line {
+                    report.push_str(&line);
+                }
+                loci += 1;
+                bases += one.context.pileup.size() as i64;
+                true
+            },
+        );
+        if done.is_ok() {
+            write_report(&output, &report)?;
+            return Ok(output
+                .is_some()
+                .then(|| gatk_tools::check_pileup::summary(loci, bases)));
+        }
+    }
+
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
         .map_err(reads_traversal_error)?;
     let applied = gatk_tools::locus_walker::traverse(
         &records,
         &header,
         Some(&mut reference),
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        gatk_tools::locus_walker::Options {
-            max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
-            ..gatk_tools::locus_walker::Options::default()
-        },
+        bounds,
+        options,
         &filter,
     )
     .map_err(locus_traversal_error)?;
+
+    // The first locus queries the file before it asks the reference, and the output is there by then.
+    if let (Err(refusal), false) = (&truth, applied.is_empty()) {
+        write_report(&output, "")?;
+        return Err(refusal.clone());
+    }
 
     // `MissingContigInSequenceDictionary`, raised when a LOCUS asks the reference for its base: the
     // reads are read first, and a traversal that visits no locus never asks at all. Both halves are
@@ -4644,11 +4358,6 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
         )));
     }
 
-    let arguments = gatk_tools::check_pileup::CheckPileupArguments {
-        ignore_overlaps: flag(parser, "ignore-overlaps"),
-        continue_after_error: flag(parser, "continue-after-error"),
-    };
-    let output = argument(parser, "output");
     let mut report = String::new();
     let mut loci = 0i64;
     let mut bases = 0i64;
@@ -4658,12 +4367,7 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
         let base = context
             .base(&mut reference)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        // `featureContext.getValues(mpileup)`, which is every feature OVERLAPPING the locus and of
-        // which the tool takes the first. A samtools pileup feature is one base wide, so the
-        // overlap is an equality.
-        let feature = truth.iter().find(|feature| {
-            feature.contig == one.context.contig && feature.position == one.context.position
-        });
+        let feature = feature_at(&one.context.contig, one.context.position);
         let (line, error) =
             gatk_tools::check_pileup::apply(&one.context, base, feature, &arguments);
         if let Some(line) = line {
@@ -4685,6 +4389,57 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     Ok(output
         .is_some()
         .then(|| gatk_tools::check_pileup::summary(loci, bases)))
+}
+
+/// The text of `--pileup`, opened at startup as `FeatureManager` opens a feature input.
+fn pileup_text(path: &str) -> Result<String, Thrown> {
+    let uri = java_path_uri(path);
+    let bytes = std::fs::read(path).map_err(|_| {
+        Thrown::user(format!(
+            "Couldn't read file {uri}. Error was: It doesn't exist."
+        ))
+    })?;
+    if !gatk_engine::sam_pileup::can_decode(path) {
+        return Err(Thrown::user(format!(
+            "Cannot read {uri} because no suitable codecs found"
+        )));
+    }
+    let bytes = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        let absolute = absolute_path(path);
+        if !has_feature_index(path) {
+            return Err(Thrown::user(format!(
+                "An index is required but was not found for file {absolute}. Support for unindexed \
+                 block-compressed files has been temporarily disabled. Try running IndexFeatureFile \
+                 on the input."
+            )));
+        }
+        gatk_engine::bgzf::decompress_all(&bytes)
+            .map_err(|error| Thrown::user(format!("{absolute}: {error}")))?
+    } else {
+        bytes
+    };
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The lines of `--pileup` by locus, the first of each being the one the tool takes.
+fn pileup_by_locus(
+    path: &str,
+    text: &str,
+) -> Result<
+    std::collections::HashMap<(String, i32), gatk_engine::sam_pileup::SamPileupFeature>,
+    Thrown,
+> {
+    if !has_feature_index(path) {
+        return Err(unqueryable(path));
+    }
+    let mut truth = std::collections::HashMap::new();
+    for line in text.lines() {
+        let feature = gatk_engine::sam_pileup::decode(line)
+            .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+        let locus = (feature.contig.clone(), feature.position);
+        truth.entry(locus).or_insert(feature);
+    }
+    Ok(truth)
 }
 
 /// The report, to the file `--output` names or to stdout when it names none.
@@ -4791,36 +4546,98 @@ fn write_beside(
     write_file(&dictionary_path(output)?, outputs.dictionary.as_bytes())
 }
 
+/// `FileExtensions.FASTA`, in the order its `HashSet` prints them.
+const FASTA_EXTENSIONS: &[&str] = &[
+    ".fa.gz",
+    ".fna.gz",
+    ".txt",
+    ".fasta.gz",
+    ".fa",
+    ".fas",
+    ".fasta",
+    ".fna",
+    ".txt.gz",
+    ".fas.gz",
+];
+
 /// `ReferenceSequenceFileFactory.getDefaultDictionaryForReferenceSequence`: the FASTA's extension
-/// replaced by `.dict`, and a name with no extension of that kind refused. A `.2bit` reference's
-/// dictionary sits beside it the same way (`X.20.21.2bit`, `X.20.21.dict`).
+/// replaced by `.dict`, and a name with no extension of that kind refused, `.2bit` included.
 fn dictionary_path(output: &str) -> Result<String, Thrown> {
-    [
-        ".fasta",
-        ".fa",
-        ".fna",
-        ".fasta.gz",
-        ".fa.gz",
-        ".fna.gz",
-        ".2bit",
-    ]
-    .iter()
-    .find_map(|extension| output.strip_suffix(extension))
-    .map(|stem| format!("{stem}.dict"))
-    .ok_or_else(|| {
-        Thrown::non_user(
-            "java.lang.IllegalArgumentException",
-            format!(
-                "File is not a supported reference file type: {}",
-                java_absolute_path(output)
-            ),
-        )
-    })
+    FASTA_EXTENSIONS
+        .iter()
+        .find_map(|extension| output.strip_suffix(extension))
+        .map(|stem| format!("{stem}.dict"))
+        .ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                format!(
+                    "File is not a supported reference file type: {}",
+                    java_absolute_path(output)
+                ),
+            )
+        })
 }
 
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
     output_file::write(std::path::Path::new(path), bytes)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))
+}
+
+/// A CSV written a row at a time, gzipped where its name ends in `.gz`.
+struct CsvOutput {
+    path: String,
+    file: CsvFile,
+}
+
+enum CsvFile {
+    Plain(std::io::BufWriter<std::fs::File>),
+    Gzip(flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>),
+}
+
+impl CsvOutput {
+    fn create(path: &str) -> Result<CsvOutput, Thrown> {
+        let path = path.to_string();
+        let file = match std::fs::File::create(&path) {
+            Ok(file) => std::io::BufWriter::with_capacity(1 << 16, file),
+            Err(error) => return Err(csv_failure(&path, error)),
+        };
+        let file = if path.ends_with(".gz") {
+            // `GZIPOutputStream`'s header: no time, and an operating system it does not know.
+            let header = flate2::GzBuilder::new().operating_system(255);
+            CsvFile::Gzip(header.write(file, flate2::Compression::new(6)))
+        } else {
+            CsvFile::Plain(file)
+        };
+        Ok(CsvOutput { path, file })
+    }
+
+    fn row(&mut self, row: &str) -> Result<(), Thrown> {
+        self.rows(format!("{row}\n").as_bytes())
+    }
+
+    /// Rows that have their line ends.
+    fn rows(&mut self, rows: &[u8]) -> Result<(), Thrown> {
+        use std::io::Write;
+        match &mut self.file {
+            CsvFile::Plain(file) => file.write_all(rows),
+            CsvFile::Gzip(file) => file.write_all(rows),
+        }
+        .map_err(|error| csv_failure(&self.path, error))
+    }
+
+    fn close(self) -> Result<(), Thrown> {
+        use std::io::Write;
+        match self.file {
+            CsvFile::Plain(file) => Ok(file),
+            CsvFile::Gzip(file) => file.finish(),
+        }
+        .and_then(|mut file| file.flush())
+        .map_err(|error| csv_failure(&self.path, error))
+    }
+}
+
+fn csv_failure(path: &str, error: std::io::Error) -> Thrown {
+    Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
 }
 
 /// What `FastaReferenceMaker` refused with, told apart by whose refusal it is.
@@ -4891,7 +4708,7 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
     let (query_name, query) = if let Some(path) = reads.first() {
         (file_name(path), query_records)
     } else if let Some(path) = &vcf {
-        let text = feature_text(path)?;
+        let (_, text) = open_feature_input(path)?;
         // A VCF's dictionary is its `##contig` lines, and the record htsjdk builds from one
         // carries no `M5` whatever the line says.
         (file_name(path), vcf_dictionary(&text).sequences)
@@ -4996,46 +4813,6 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
         None => print!("{rendered}"),
     }
     Ok(None)
-}
-
-/// A feature file's text, decompressed when it is block compressed.
-///
-/// The codec is chosen as `FeatureManager` chooses it, by content for a VCF and by name for a BED,
-/// and a file no codec claims is the refusal `IndexFeatureFile` gives.
-fn feature_text(path: &str) -> Result<String, Thrown> {
-    if gatk_tools::feature_codec::codec_for(path).is_none() {
-        return Err(Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: path.to_string(),
-            }
-            .message(),
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: path.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    if crate::bcf::is_bcf(path) {
-        return crate::bcf::read_as_text(path);
-    }
-    crate::bcf::note_vcf(path);
-    if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })
-    } else {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
 }
 
 /// `getMissingSequencesIfSubset`: the reference's sequence names the input does not carry, in the
@@ -5261,7 +5038,7 @@ fn annotate_vcf_with_expected_allele_fraction_run(parser: &Parser, stream: bool)
     // naming the column -- status three, not a user error. Measured on the row that hands this
     // tool `GetPileupSummaries`' table, where the port read two of its columns as a sample and a
     // fraction and refused for a reason of its own.
-    let table_text = std::fs::read_to_string(&fractions_path)
+    let table_text = gatk_tools::text_input::read_text(&fractions_path)
         .map_err(|error| Thrown::user(format!("{fractions_path}: {error}")))?;
     let mut rows = table_text
         .lines()
@@ -5372,15 +5149,13 @@ fn each_input_read(
     mut each: impl FnMut(&str, &htsjdk_bam::record::BamRecord),
 ) -> Result<(), Thrown> {
     for path in arguments(parser, "input") {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let source = open_reads(parser, std::path::Path::new(&path), None)?;
         let header = source.header().clone();
         let filter = read_filter(parser, resolved, &header)?;
         for read in gatk_tools::read_walker::traverse_iter(&source, &[], false, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_err(reads_traversal_error)?
         {
-            let read = read.map_err(|error| Thrown::user(format!("{error:?}")))?;
+            let read = read.map_err(reads_traversal_error)?;
             let contig = header
                 .sequences
                 .get(read.reference_index as usize)
@@ -5681,19 +5456,8 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
         )
     })?;
 
-    // A missing file stays this tool's user error; a block-compressed one is read as VCFFileReader
-    // reads it, which `read_to_string` could not (the nightly's `.vcf.gz` inputs failed as UTF-8).
-    let text_of = |path: &str| -> Result<String, Thrown> {
-        std::fs::metadata(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        crate::picard::vcf_text(path)
-    };
-    let read = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let text = text_of(path)?;
-        let file = parsed_vcf(path, &text)?;
-        Ok((text, file))
-    };
-    let mut eval_input = VcfInput::open(&eval_path, stream, read)?;
-    let mut truth_input = VcfInput::open(&truth_path, stream, read)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
 
     // `onTraversalStart`'s two checks, which read the HEADERS and not the records: a key no header
     // declares is refused before the walk.
@@ -5825,7 +5589,7 @@ pub fn call_copy_ratio_segments(parser: &Parser) -> Outcome {
     let outlier = bound("outlier-neutral-segment-copy-ratio-z-score-threshold", 2.0);
     let calling_threshold = bound("calling-copy-ratio-z-score-threshold", 2.0);
 
-    let text = std::fs::read_to_string(&input)
+    let text = gatk_tools::text_input::read_text(&input)
         .map_err(|error| Thrown::user(format!("{input}: {error}")))?;
     // The file is a SAM header, a column line and the rows. Only the header's sample name and
     // dictionary travel into the output, rebuilt as `metadata.toHeader()`.
@@ -6017,25 +5781,27 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         }
     }
     // `initializeMatchExps(names, exps)` puts the pairs in a `HashMap`, so a repeated name keeps its
-    // LAST expression and is applied, and declared, once. Measured on GATK 4.7.0.0.
+    // LAST expression and is applied, and declared, once. Measured on GATK 4.7.0.0. They are read
+    // and evaluated in that map's order, which decides which of two that fail is the one reported.
     type Compiled = (Vec<(String, String)>, Vec<filtration::MatchExp>);
     let compiled = |names: &str, expressions: &str| -> Result<Compiled, Thrown> {
         let (names, expressions) = (arguments(parser, names), arguments(parser, expressions));
         a_name_for_each_expression(&names, &expressions)?;
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        for (name, text) in names.into_iter().zip(expressions) {
-            match pairs.iter_mut().find(|(known, _)| *known == name) {
-                Some(slot) => slot.1 = text,
-                None => pairs.push((name, text)),
-            }
-        }
+        let last: std::collections::HashMap<&String, &String> =
+            names.iter().zip(&expressions).collect();
+        let pairs: Vec<(String, String)> = gatk_engine::java_hash::hash_set_order(&names)
+            .map_err(|error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}")))?
+            .into_iter()
+            .map(|name| (name.clone(), last[&name].clone()))
+            .collect();
         let expressions = pairs
             .iter()
             .map(|(name, text)| {
                 filtration::MatchExp::new(name, text).map_err(|error| match error {
-                    gatk_engine::jexl::JexlError::Unsupported(_) => {
-                        Thrown::user(format!("Invalid JEXL expression detected: {error:?}"))
-                    }
+                    gatk_engine::jexl::JexlError::Unsupported(what) => Thrown::non_user(
+                        PORT_LIMITATION,
+                        format!("JEXL construct not ported: {what}"),
+                    ),
                     _ => invalid_expression(name, text),
                 })
             })
@@ -6074,57 +5840,68 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     // window, a record's filters read no other record.
     let mut filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>|
      -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, which
+        // has no filter yet.
+        let mut splits = Vec::new();
+        if allele_specific {
+            for record in &kept {
+                let alternates = record.alleles.iter().skip(1);
+                let split = alternates.map(|alternate| simple_split(record, alternate));
+                splits.push(split.collect::<Result<Vec<_>, _>>()?);
+            }
+        }
         let mut mask = filtration::Mask::default();
         if let Some(features) = &mut mask_features {
-            for record in &kept {
-                // A record that has the mask's filter already is not asked about.
-                let filtered = !tool_arguments.invalidate_previous_filters
-                    && (record.filters.iter().flatten()).any(|name| *name == tool_arguments.mask_name);
-                if !filtered {
-                    let extension = tool_arguments.mask_extension;
-                    let start = (record.start as i32).saturating_sub(extension).max(1);
-                    let stop = (record.stop as i32).saturating_add(extension);
-                    features.query(&record.contig, start, stop)?;
-                }
+            // A record that has the mask's filter already is not asked about.
+            let masked = |record: &htsjdk_vcf::variant::VariantContext| {
+                !tool_arguments.invalidate_previous_filters
+                    && (record.filters.iter().flatten()).any(|name| *name == tool_arguments.mask_name)
+            };
+            let whole = kept.iter().filter(|record| !allele_specific && !masked(record));
+            for record in whole.chain(splits.iter().flatten()) {
+                let extension = tool_arguments.mask_extension;
+                let start = (record.start as i32).saturating_sub(extension).max(1);
+                let stop = feature_queries::add_exact(record.stop as i32, extension)?;
+                features.query(&record.contig, start, stop)?;
             }
             mask = features.mask();
         }
-        let mut records: Vec<filtration::Record> = kept
-            .iter()
-            .map(|record| filtration_record(record, &site, &genotype, genotypes))
-            .collect();
-        let clusters = filtration::ClusterIndex::new(&records, &tool_arguments);
-        let filtered = filtration::filter_records(&records, &site, &genotype, &mask, &tool_arguments);
+        // The alternates' results are merged by `addAlleleAndSiteFilters`, and the record's
+        // genotypes are never filtered at all, because the split carries none.
+        let filtered = if allele_specific {
+            Vec::new()
+        } else {
+            filtration::filter_records(&kept, &site, &genotype, &mask, &tool_arguments)
+                .map_err(refused_match)?
+        };
+        // The neighbours a cluster test reads are the file's, around the split.
+        let clusters = filtration::ClusterIndex::new(&kept, &tool_arguments);
+        let mut allele_filters: Vec<Vec<Vec<String>>> = Vec::new();
+        for (index, split) in splits.iter().enumerate() {
+            let filters = split.iter().map(|split| {
+                let (site, genotype, mask) = (&site, &genotype, &mask);
+                filtration::filter_one(
+                    split,
+                    &clusters,
+                    index,
+                    site,
+                    genotype,
+                    mask,
+                    &tool_arguments,
+                )
+                .map(|one| one.filters.unwrap_or_default())
+            });
+            allele_filters.push(filters.collect::<Result<_, _>>().map_err(refused_match)?);
+        }
 
         let mut written = kept;
         if allele_specific {
-            // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, the
-            // results are merged by `addAlleleAndSiteFilters`, and the record's genotypes are never
-            // filtered at all, because the split carries none.
-            for (index, record) in written.iter_mut().enumerate() {
+            for (record, allele_filters) in written.iter_mut().zip(&allele_filters) {
                 let original = &record.clone();
-                let mut allele_filters = Vec::new();
-                for alternate in original.alleles.iter().skip(1) {
-                    let split = simple_split(original, alternate)?;
-                    let split = filtration_record(&split, &site, &genotype, genotypes);
-                    // The neighbours a cluster test reads are the file's, around the split.
-                    let saved = std::mem::replace(&mut records[index], split);
-                    let one = filtration::filter_one(
-                        &records,
-                        &clusters,
-                        index,
-                        &site,
-                        &genotype,
-                        &mask,
-                        &tool_arguments,
-                    );
-                    records[index] = saved;
-                    allele_filters.push(one.filters.unwrap_or_default());
-                }
                 if let Some((status, filters)) = filtration::add_allele_and_site_filters(
                     as_filter_status(original).as_deref(),
                     original.filters.clone(),
-                    &allele_filters,
+                    allele_filters,
                     tool_arguments.invalidate_previous_filters,
                 ) {
                     record.filters = filters;
@@ -6453,89 +6230,20 @@ fn simple_split(
     Ok(split)
 }
 
-/// A record as the filtering reads it: the FILTER column, its `genotypes` when they are asked for,
-/// their fields when there are genotype `expressions`, and the INFO fields those or the `site`
-/// ones look up.
-fn filtration_record(
-    record: &htsjdk_vcf::variant::VariantContext,
-    site: &[gatk_tools::variant_filtration::MatchExp],
-    expressions: &[gatk_tools::variant_filtration::MatchExp],
-    genotypes: bool,
-) -> gatk_tools::variant_filtration::Record {
-    use gatk_tools::variant_filtration as filtration;
-    let read = |name: &str| {
-        let mut all = site.iter().chain(expressions);
-        all.any(|expression| expression.expression.reads(name))
-    };
-    // `VariantJEXLContext`'s fixed names come FIRST and the INFO attributes after them, because an
-    // expression says `QUAL > 50` and no INFO field is called QUAL. A context of attributes alone
-    // refuses the expression as an unknown variable, which reads as "the filter did not match":
-    // measured on rows of this tool's array, where the reference applied the site filter and the
-    // port applied only the mask.
-    // The values are the OBJECTS the reference's map hands JEXL rather than their text: `POS` is an
-    // `Integer`, `QUAL` a `Double` and `N_ALLELES` an `Integer`, which is what makes `QUAL > 50` an
-    // answer rather than a `NumberFormatException` (#1142). An INFO attribute is the `String` the
-    // codec decoded it to, and `FILTER` is text on both of its branches.
-    use gatk_engine::jexl::Value as JexlValue;
-    let mut info: filtration::Context = filtration::Context::new();
-    info.insert("CHROM".to_string(), JexlValue::Str(record.contig.clone()));
-    info.insert("POS".to_string(), JexlValue::Int(record.start as i32));
-    info.insert(
-        "QUAL".to_string(),
-        JexlValue::Double(-10.0 * record.log10_p_error),
-    );
-    info.insert(
-        "N_ALLELES".to_string(),
-        JexlValue::Int(record.alleles.len() as i32),
-    );
-    let filtered = record
-        .filters
-        .as_ref()
-        .is_some_and(|filters| !filters.is_empty());
-    info.insert(
-        "FILTER".to_string(),
-        JexlValue::Str(if filtered { "1" } else { "0" }.to_string()),
-    );
-    for (key, value) in record.attributes.iter().filter(|(key, _)| read(key)) {
-        if let Some(text) = value.format() {
-            info.insert(key.clone(), JexlValue::Str(text));
-        }
-    }
-    for filter in record.filters.iter().flatten().filter(|name| read(name)) {
-        info.entry(filter.clone())
-            .or_insert_with(|| JexlValue::Str("1".to_string()));
-    }
-    let genotypes: &[htsjdk_vcf::variant::Genotype] =
-        if genotypes { &record.genotypes } else { &[] };
-    let genotypes = genotypes
-        .iter()
-        .map(|genotype| filtration::GenotypeFields {
-            // `GenotypeJEXLContext`: `GQ` and `DP` the genotype's own, `GT`, `FT` and the `is*`
-            // names, then its other fields; the record's context lies underneath.
-            fields: if expressions.is_empty() {
-                filtration::Context::new()
-            } else {
-                gatk_tools::select_variants::genotype_jexl_context(genotype)
-            },
-            // `getFilters().split(";")`, asked only of a genotype `isFiltered()` says is one.
-            filters: genotype
-                .filters
-                .as_ref()
-                .filter(|_| genotype.is_filtered())
-                .map(|text| text.split(';').map(str::to_string).collect())
-                .unwrap_or_default(),
-            called: genotype.is_called(),
-        })
-        .collect();
-    filtration::Record {
-        contig: record.contig.clone(),
-        start: record.start as i32,
-        stop: record.stop as i32,
-        is_snp: gatk_tools::remove_nearby_indels::variant_type(record)
-            == gatk_tools::remove_nearby_indels::VariantType::Snp,
-        filters: record.filters.clone(),
-        info,
-        genotypes,
+/// What stops `VariantFiltration` where an expression has no answer: its engine is silent, so only
+/// what `JEXLMap` lets through does.
+fn refused_match(refusal: gatk_tools::jexl_match::Refusal) -> Thrown {
+    use gatk_tools::jexl_match::Refusal;
+    match refusal {
+        Refusal::Thrown { class, message } => Thrown::non_user(class, message),
+        Refusal::NotPorted(what) => Thrown::non_user(
+            PORT_LIMITATION,
+            format!("JEXL construct not ported: {what}"),
+        ),
+        Refusal::Invalid => Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Invalid JEXL expression detected".to_string(),
+        ),
     }
 }
 
@@ -6563,13 +6271,8 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    // `ReadUtils.getSamplesFromHeader(...)`: the SM of the first read group, which is the column
-    // name the table carries.
-    let sample = header
-        .read_groups
-        .iter()
-        .find_map(|group| group.attributes.get("SM").map(str::to_string))
-        .unwrap_or_default();
+    // `onTraversalStart`, so before the traversal looks at its own arguments.
+    let sample = sample_name(&header)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
@@ -6593,7 +6296,8 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
     // A locus at a time when the traversal allows it; any refusal is answered by the whole-list
     // path below, which refuses as it always did.
     if gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped() {
-        let mut counts = Vec::new();
+        use std::io::Write;
+        let mut rows = allelic_count_rows(parser)?;
         let reads =
             gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
                 true
@@ -6606,15 +6310,12 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
             options,
             &filter,
             |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
-                Ok(count) => {
-                    counts.extend(count);
-                    true
-                }
+                Ok(count) => count.is_none_or(|count| writeln!(rows, "{count}").is_ok()),
                 Err(_) => false,
             },
         );
         if done.is_ok() {
-            return write_allelic_counts(&header, &sample, &counts, &output);
+            return write_allelic_counts(&header, &sample, rows, &output);
         }
     }
 
@@ -6641,7 +6342,10 @@ fn allelic_counts_table(
     for one in applied {
         counts.extend(allelic_count_at(reference, minimum_base_quality, one)?);
     }
-    write_allelic_counts(header, sample, &counts, output)
+    let sequences = &header.sequences;
+    let table = gatk_tools::collect_allelic_counts::write(sequences, sample, &counts);
+    write_file(output, table.as_bytes())?;
+    Ok(None)
 }
 
 /// `AllelicCountCollector.collectAtLocus` at one locus.
@@ -6685,18 +6389,36 @@ fn allelic_count_at(
     ))
 }
 
+/// Where the table's rows, one a position, wait for the end of a traversal that may refuse the run:
+/// a file in `--tmp-dir`, removed once it is closed.
+fn allelic_count_rows(parser: &Parser) -> Result<std::io::BufWriter<std::fs::File>, Thrown> {
+    let directory = argument(parser, "tmp-dir").map_or_else(std::env::temp_dir, Into::into);
+    let rows = tempfile::tempfile_in(&directory).map_err(|error| {
+        Thrown::non_user(PORT_FAILURE, format!("{}: {error}", directory.display()))
+    })?;
+    Ok(std::io::BufWriter::new(rows))
+}
+
 /// The table, with the whole `@SQ` record, M5 and UR included: `metadata.toHeader()` keeps every
 /// attribute.
 fn write_allelic_counts(
     header: &SamHeader,
     sample: &str,
-    counts: &[gatk_tools::collect_allelic_counts::AllelicCount],
+    rows: std::io::BufWriter<std::fs::File>,
     output: &str,
 ) -> Outcome {
-    write_file(
-        output,
-        gatk_tools::collect_allelic_counts::write(&header.sequences, sample, counts).as_bytes(),
-    )?;
+    use std::io::{Seek, Write};
+    let written = || -> std::io::Result<()> {
+        let mut rows = rows.into_inner()?;
+        rows.rewind()?;
+        let mut table = output_file::open(std::path::Path::new(output))?;
+        let sequences = &header.sequences;
+        table
+            .write_all(gatk_tools::collect_allelic_counts::header(sequences, sample).as_bytes())?;
+        std::io::copy(&mut rows, &mut table)?;
+        table.flush()
+    };
+    written().map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     Ok(None)
 }
 
@@ -6748,7 +6470,7 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
         let text = if counts {
             gatk_tools::collect_read_counts::read_text(path)?
         } else {
-            std::fs::read_to_string(path)
+            gatk_tools::text_input::read_text(path)
                 .map_err(|error| Thrown::user(format!("{path}: {error}")))?
         };
         // A table with no line past its `@` header has no column line. The annotated intervals
@@ -7759,6 +7481,9 @@ fn split_refusal(error: gatk_engine::variant_context_utils::SplitError) -> Throw
         gatk_engine::variant_context_utils::SplitError::OriginalCounts(_) => {
             "java.lang.IndexOutOfBoundsException"
         }
+        gatk_engine::variant_context_utils::SplitError::GenotypeIndex(ref error) => {
+            error.java_class()
+        }
         _ => "org.broadinstitute.hellbender.exceptions.GATKException",
     };
     Thrown::non_user(exception, error.message())
@@ -7896,28 +7621,17 @@ fn place_after(last: Option<(&str, i64, i64)>) -> String {
     )
 }
 
-/// The feature a line of the BED at `path` holds, `last` being the one before it.
-// shortcut: a line GATK's queries stay short of is refused as well; ask the file for each stretch
-// of the traversal, as `feature_queries` does, when a run needs that.
-fn bed_feature(
-    path: &str,
-    line: &str,
-    last: Option<(&str, i64, i64)>,
-) -> Result<Option<htsjdk_tribble::bed::BedFeature>, Thrown> {
-    htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One).map_err(|error| {
-        let place = place_after(last);
-        unread_line(Some(path), line, error.class(), &error.message(), &place)
-    })
-}
-
-/// Every feature of the BED `text` read from `path`.
+/// Every feature of the BED `text` read from `path`, for a tool that iterates over the whole file.
 fn bed_features(path: &str, text: &str) -> Result<Vec<htsjdk_tribble::bed::BedFeature>, Thrown> {
     let mut features: Vec<htsjdk_tribble::bed::BedFeature> = Vec::new();
     for line in text.lines() {
-        let last =
-            (features.last()).map(|last| (&last.contig[..], last.start.into(), last.end.into()));
-        let feature = bed_feature(path, line, last)?;
-        features.extend(feature);
+        let feature = htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One);
+        features.extend(feature.map_err(|error| {
+            let last = (features.last())
+                .map(|last| (&last.contig[..], last.start.into(), last.end.into()));
+            let (class, message) = (error.class(), error.message());
+            unread_line(Some(path), line, class, &message, &place_after(last))
+        })?);
     }
     Ok(features)
 }
@@ -7941,7 +7655,7 @@ fn unread_line(
         // Where the line should be, Java prints the reader it came from.
         Some(source) if class == "java.lang.NumberFormatException" => (
             MALFORMED_FEATURE_FILE,
-            if gatk_tools::sv_feature_codecs::has_block_compressed_extension(source) {
+            if has_block_compressed_extension(source) {
                 format!("Error parsing line: {line}, for input source: {source}")
             } else {
                 format!(
@@ -7973,6 +7687,34 @@ fn negative_allele_index(message: &str, alleles: usize) -> Option<Thrown> {
     Some(Thrown::non_user(
         "java.lang.IndexOutOfBoundsException",
         format!("Index {index} out of bounds for length {alleles}"),
+    ))
+}
+
+/// What a tool throws that reads the genotypes of `record` once the reader has handed it over.
+fn unread_genotypes(
+    record: &htsjdk_vcf::variant::VariantContext,
+    error: htsjdk_vcf::genotypes_context::GenotypeError,
+) -> Thrown {
+    negative_allele_index(&error.message, record.alleles.len())
+        .unwrap_or_else(|| Thrown::non_user(error.class, error.message))
+}
+
+/// A record of a supporting callset as the posteriors read it: `addAlleleCounts` reads the
+/// genotypes only where no count of the record answers.
+fn supporting_record(
+    site: &htsjdk_vcf::variant::VariantContext,
+    use_mleac: bool,
+) -> Result<gatk_tools::calculate_genotype_posteriors::Record, Thrown> {
+    let counted = site.attributes.iter().any(|(key, value)| {
+        (key == "AC" || (use_mleac && key == "MLEAC")) && value.format().is_some()
+    });
+    let genotypes: &[htsjdk_vcf::variant::Genotype] = if counted {
+        &[]
+    } else {
+        (site.genotypes.try_get()).map_err(|error| unread_genotypes(site, error))?
+    };
+    Ok(gatk_tools::calculate_genotype_posteriors::record_with(
+        site, genotypes,
     ))
 }
 
@@ -8235,55 +7977,6 @@ fn plain_reference_block(
     })
 }
 
-/// A concordance walker's input read whole.
-fn read_concordance_vcf(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-    let bytes = std::fs::read(path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: path.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    let text = if crate::bcf::is_bcf(path) {
-        crate::bcf::read_as_text(path)?
-    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })?
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    let file = parsed_vcf(path, &text)?;
-    Ok((text, file))
-}
-
-/// One record of either side, as the concordance iterator reads it.
-struct ConcordanceLocus {
-    index: usize,
-    contig: String,
-    start: i32,
-    filtered: bool,
-}
-
-impl gatk_engine::concordance_walker::ConcordanceRecord for ConcordanceLocus {
-    fn contig(&self) -> &str {
-        &self.contig
-    }
-    fn start(&self) -> i32 {
-        self.start
-    }
-    fn is_filtered(&self) -> bool {
-        self.filtered
-    }
-}
-
 /// `Concordance.apply`: a truth callset and an evaluation one walked together.
 ///
 /// The first `AbstractConcordanceWalker` with a runner here, and what makes it one is that it
@@ -8349,8 +8042,8 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
             open_feature_input(path)?;
         }
     }
-    let mut truth_input = VcfInput::open(&truth_path, stream, read_concordance_vcf)?;
-    let mut eval_input = VcfInput::open(&eval_path, stream, read_concordance_vcf)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
     let truth_header = truth_input.file.header.clone();
     let eval_header = eval_input.file.header.clone();
 
@@ -8359,54 +8052,16 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
     // available dictionary is this tool's own. Measured on a row whose `--sequence-dictionary`
     // shares no contig with the BAM the command line named: the reference refused and the port
     // walked.
-    let reads_inputs = arguments(parser, "input").len();
-    let reads_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> =
-        arguments(parser, "input")
-            .iter()
-            .map(|reads| reads_dictionary(parser, reads, reads_inputs))
-            .collect::<Result<_, _>>()?;
     let features = truth_input.dictionary();
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            for reads in &reads_dictionaries {
-                validate_against_master(master, "reads", reads)?;
-            }
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-            validate_against_master(master, "features", &features.sequences)?;
-        }
-        let compare = |left_name: &str,
-                       left: &[htsjdk_bam::header::SequenceRecord],
-                       right_name: &str,
-                       right: &[htsjdk_bam::header::SequenceRecord]|
-         -> Result<(), Thrown> {
-            gatk_tools::sequence_dictionary::validate(
-                left_name, left, right_name, right, false, false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })
-        };
-        if let Some(reference) = &reference {
-            for reads in &reads_dictionaries {
-                compare("reference", &reference.sequences, "reads", reads)?;
-            }
-            compare(
-                "reference",
-                &reference.sequences,
-                "features",
-                &features.sequences,
-            )?;
-        }
-        for reads in &reads_dictionaries {
-            compare("reads", reads, "features", &features.sequences)?;
-        }
-    }
+    let reads = unread_reads_dictionary(parser)?;
+    validate_dictionaries(
+        parser,
+        [master.as_ref(), reference.as_ref(), reads.as_ref()],
+        std::slice::from_ref(&features),
+        None,
+    )?;
 
     // `AbstractConcordanceWalker.getBestAvailableSequenceDictionary` is FINAL and returns the
     // TRUTH file's dictionary. Not the master, not the reference: a run whose
@@ -8494,25 +8149,15 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
             conc::Side::Truth => truth_header.clone(),
             conc::Side::Eval => eval_header.clone(),
         };
-        header.lines.push(htsjdk_vcf::header::HeaderLine::Compound {
-            key: "INFO".to_string(),
-            id: conc::TRUTH_STATUS_VCF_ATTRIBUTE.to_string(),
-            number: htsjdk_vcf::header::Cardinality::Fixed(1),
-            line_type: htsjdk_vcf::header::LineType::String,
-            description: "Truth status: TP/FP/FN for true positive/false positive/false negative."
-                .to_string(),
-            extra: Vec::new(),
-        });
-        if flag(parser, "add-output-vcf-command-line") {
-            header
-                .lines
-                .push(htsjdk_vcf::header::HeaderLine::Unstructured {
-                    key: "source".to_string(),
-                    value: "Concordance".to_string(),
-                });
-            if let Some(command_line) = command_line_header_line(parser, "Concordance") {
-                header.lines.push(command_line);
-            }
+        let status = htsjdk_vcf::header::HeaderLine::info(
+            conc::TRUTH_STATUS_VCF_ATTRIBUTE,
+            htsjdk_vcf::header::Cardinality::Fixed(1),
+            htsjdk_vcf::header::LineType::String,
+            "Truth status: TP/FP/FN for true positive/false positive/false negative.",
+        );
+        add_meta_data_line(&mut header, status);
+        for line in default_tool_vcf_header_lines(parser, "Concordance") {
+            add_meta_data_line(&mut header, line);
         }
         // `--sites-only-vcf-output` empties the sample set on the header and the genotypes on every
         // record, the same way it does on every other tool here that writes a VCF.
@@ -8997,13 +8642,12 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
         Some(writer)
     };
-    // `apply` and the interval hooks around it, for the locus at `position` of an interval. The
-    // reference bases under it are read a shard at a time.
-    let mut row = String::new();
+    // Whether `apply` counts the reads of a locus of an interval. The reference bases are read a
+    // shard at a time.
     let mut shard: (usize, i32, Option<Vec<u8>>) = (usize::MAX, 0, None);
-    let mut apply = |at: usize, locus: &coverage::Locus| -> Result<(), Thrown> {
+    let counted = std::cell::RefCell::new(|at: usize, position: i32| -> bool {
         let interval = &intervals[at];
-        let start = locus.position - (locus.position - interval.start) % DEPTH_SHARD;
+        let start = position - (position - interval.start) % DEPTH_SHARD;
         if (shard.0, shard.1) != (at, start) {
             let end = start.saturating_add(DEPTH_SHARD - 1).min(interval.end);
             shard = (
@@ -9017,9 +8661,13 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                 }),
             );
         }
-        let counted = shard.2.as_ref().is_none_or(|bases| {
-            coverage::is_regular_base(bases[(locus.position - start) as usize])
-        });
+        let bases = shard.2.as_ref();
+        bases.is_none_or(|bases| coverage::is_regular_base(bases[(position - start) as usize]))
+    });
+    // `apply` and the interval hooks around it.
+    let mut row = String::new();
+    let mut apply = |at: usize, locus: &coverage::Locus| -> Result<(), Thrown> {
+        let counted = (*counted.borrow_mut())(at, locus.position);
         gene_tracker.push(locus, counted);
         interval_tracker.push(locus, counted);
         if !counted {
@@ -9168,7 +8816,7 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             // The reads are the traversal's already, so the walker's own filter has run.
             let mut contexts =
                 gatk_tools::locus_walker::stream(&records, &header, options, &|_| true)
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?
+                    .map_err(locus_traversal_error)?
                     .peekable();
             for position in shard_start..=shard_end {
                 // Contexts before this locus (reads hanging past an interval) are not loci of the run.
@@ -9180,13 +8828,16 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                     }
                 }
                 if let Some(Err(error)) = contexts.peek() {
-                    return Err(Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+                    let error = gatk_tools::locus_walker::LocusWalkerError::States(error.clone());
+                    return Err(locus_traversal_error(error));
                 }
                 let covered = matches!(
                     contexts.peek(),
                     Some(Ok(context)) if context.contig == interval.contig && context.position == position
                 );
-                let locus = if covered {
+                // Its reads are only then asked for a quality, which one may not have.
+                let counted = (*counted.borrow_mut())(index, position);
+                let locus = if covered && counted {
                     let context = contexts.next().expect("peeked").expect("peeked");
                     let elements =
                         context
@@ -9416,88 +9067,7 @@ fn write_target_files(
     write_file(&format!("{base}_statistics"), statistics.as_bytes())
 }
 
-/// `CalculateGenotypePosteriors.apply`: likelihoods turned into posteriors under a prior built
-/// from allele counts.
-///
-/// Where the counts come from is the whole of the tool, and three arguments move it: a site no
-/// supporting callset carries falls back to the INPUT's own samples, but only when there are ten of
-/// them or `--num-reference-samples-if-no-call` was given, and `--ignore-input-samples` takes even
-/// that away. A site with no counts at all gets a FLAT prior, which is `PG` all zeros and `PP`
-/// equal to `PL`.
-///
-/// `calculateChromosomeCounts` runs on every record BEFORE the priors, so the counts the posteriors
-/// read are the recomputed ones rather than whatever the file carried.
-///
-/// The family half is a second algorithm (`FamilyLikelihoods`) that this port does not carry, so a
-/// command line with a `--pedigree` is refused rather than answered without it.
-/// The POS of every record line of a VCF's text, or `None` (keep every supporting record) when
-/// one does not parse: the decoder, not this, decides what a malformed line means.
-/// A driving record's (contig, start): `featureContext.getValues` asks a supporting callset at the
-/// driving record's own locus, contig included, and keeps the same start.
-type SupportingLocus = (String, i32);
-
-fn driving_starts(text: &str) -> Option<std::collections::HashSet<SupportingLocus>> {
-    text.lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| {
-            let mut columns = line.split('\t');
-            let contig = columns.next()?;
-            Some((contig.to_string(), columns.next()?.parse::<i32>().ok()?))
-        })
-        .collect()
-}
-
-fn wanted_start(
-    wanted: Option<&std::collections::HashSet<SupportingLocus>>,
-    record: &htsjdk_vcf::variant::VariantContext,
-) -> bool {
-    wanted.is_none_or(|wanted| wanted.contains(&(record.contig.clone(), record.start as i32)))
-}
-
-/// A supporting callset's header lines and its records at the wanted starts, read a line at a
-/// time. `None` on anything but a clean read, so the caller reads the file whole and refuses it
-/// exactly as before.
-/// A supporting callset read by [`streamed_supporting`]: its header lines, and each wanted record
-/// with the text it was read from.
-type StreamedSupporting = (
-    Vec<htsjdk_vcf::header::HeaderLine>,
-    Vec<(String, gatk_tools::calculate_genotype_posteriors::Record)>,
-);
-
-fn streamed_supporting(
-    path: &str,
-    wanted: Option<&std::collections::HashSet<SupportingLocus>>,
-) -> Option<StreamedSupporting> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let first = std::io::BufRead::fill_buf(&mut file).ok()?;
-    let mut reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            true,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
-    let (header, lines) = reader.read_header().ok()?;
-    let head = htsjdk_vcf::reader::read_vcf(&header).ok()?;
-    let mut records = Vec::new();
-    for record in
-        crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(reader), &head, lines)
-    {
-        let record = record.ok()?;
-        if wanted_start(wanted, &record) {
-            records.push((
-                record.contig.clone(),
-                gatk_tools::calculate_genotype_posteriors::record_from_vc(&record),
-            ));
-        }
-    }
-    Some((head.header.lines, records))
-}
-
-/// A supporting callset's dictionary: its `##contig` lines, else its index's.
+/// A side file's dictionary: its `##contig` lines, else its index's.
 fn push_supporting_dictionary(
     dictionaries: &mut Vec<Vec<htsjdk_bam::header::SequenceRecord>>,
     lines: &[htsjdk_vcf::header::HeaderLine],
@@ -9556,6 +9126,20 @@ fn validate_side_dictionaries(
     Ok(())
 }
 
+/// `CalculateGenotypePosteriors.apply`: likelihoods turned into posteriors under a prior built
+/// from allele counts.
+///
+/// Where the counts come from is the whole of the tool, and three arguments move it: a site no
+/// supporting callset carries falls back to the INPUT's own samples, but only when there are ten of
+/// them or `--num-reference-samples-if-no-call` was given, and `--ignore-input-samples` takes even
+/// that away. A site with no counts at all gets a FLAT prior, which is `PG` all zeros and `PP`
+/// equal to `PL`.
+///
+/// `calculateChromosomeCounts` runs on every record BEFORE the priors, so the counts the posteriors
+/// read are the recomputed ones rather than whatever the file carried.
+///
+/// The family half is a second algorithm (`FamilyLikelihoods`) that this port does not carry, so a
+/// command line with a `--pedigree` is refused rather than answered without it.
 pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
     streamed_walk(parser, |stream| {
         calculate_genotype_posteriors_run(parser, stream)
@@ -9578,73 +9162,12 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    // Every supporting callset, read beside the traversal or whole: `featureContext.getValues` asks
-    // each of them for the records at the driving record's locus, and only those with the SAME
-    // START are used.
-    let mut streamed_callsets: Vec<VcfInput> = Vec::new();
-    let mut supporting: Vec<(String, posteriors::Record)> = Vec::new();
+    let mut supporting = (arguments(parser, "supporting-callsets").iter())
+        .map(|path| SideVariants::open(parser, "CalculateGenotypePosteriors", path))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut supporting_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> = Vec::new();
-    // Only a supporting record at a driving record's start is ever used, so only those are kept:
-    // a whole chr20 of gnomAD held decoded was 9 GiB.
-    let wanted = driving_starts(&text);
-    for path in arguments(parser, "supporting-callsets") {
-        if stream {
-            let callset = VcfInput::streamed(&path).ok_or_else(streamed_run_restart)?;
-            push_supporting_dictionary(
-                &mut supporting_dictionaries,
-                &callset.file.header.lines,
-                &path,
-            );
-            streamed_callsets.push(callset);
-            continue;
-        }
-        if let Some((lines, records)) = (!crate::bcf::is_bcf(&path))
-            .then(|| streamed_supporting(&path, wanted.as_ref()))
-            .flatten()
-        {
-            push_supporting_dictionary(&mut supporting_dictionaries, &lines, &path);
-            supporting.extend(records);
-            continue;
-        }
-        // The whole file, as before: the path every refusal takes, with its own message.
-        let bytes = std::fs::read(&path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile { path: path.clone() }.message(),
-            )
-        })?;
-        let support_text = if crate::bcf::is_bcf(&path) {
-            crate::bcf::read_as_text(&path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default()
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let support = parsed_vcf(&path, &support_text)?;
-        push_supporting_dictionary(&mut supporting_dictionaries, &support.header.lines, &path);
-        supporting.extend(
-            support
-                .records
-                .iter()
-                .filter(|record| wanted_start(wanted.as_ref(), record))
-                .map(|record| {
-                    (
-                        record.contig.clone(),
-                        gatk_tools::calculate_genotype_posteriors::record_from_vc(record),
-                    )
-                }),
-        );
-    }
-    // The supporting records at each (contig, start), in the order the callsets were read.
-    let mut supporting_at: std::collections::HashMap<SupportingLocus, Vec<posteriors::Record>> =
-        std::collections::HashMap::new();
-    for (contig, record) in supporting {
-        supporting_at
-            .entry((contig, record.start))
-            .or_default()
-            .push(record);
+    for callset in &supporting {
+        callset.push_dictionary(&mut supporting_dictionaries);
     }
 
     validate_side_dictionaries(parser, &input, &text, &supporting_dictionaries)?;
@@ -9821,10 +9344,9 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
                 .map(|record| Ok(std::borrow::Cow::Borrowed(record))),
         )
     };
-    let mut callsets: Vec<FeatureLookup> = streamed_callsets
-        .iter_mut()
-        .map(|callset| FeatureLookup::new(callset, &file.header, Calls::Read))
-        .collect::<Result<_, _>>()?;
+    let mut callsets: Vec<FeatureLookup> = (supporting.iter_mut())
+        .map(|callset| callset.lookup(Calls::Copied))
+        .collect();
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
     let mut write = |mut record: htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
@@ -9838,6 +9360,9 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     };
     for driving in records {
         let driving = &*driving?;
+        for callset in &mut callsets {
+            callset.reach(driving)?;
+        }
         // The family priors first, and only over a biallelic record.
         let family;
         let original = if !skip_family_priors && driving.alleles.len() == 2 {
@@ -9858,18 +9383,9 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
         }
 
         let record = gatk_tools::calculate_genotype_posteriors::record_from_vc(&vc);
-        let mut matching: Vec<posteriors::Record> = supporting_at
-            .get(&(vc.contig.clone(), record.start))
-            .cloned()
-            .unwrap_or_default();
-        for callset in &mut callsets {
-            callset.reach(&vc)?;
-            matching.extend(
-                callset
-                    .starting_at(&vc)
-                    .into_iter()
-                    .map(posteriors::record_from_vc),
-            );
+        let mut matching: Vec<posteriors::Record> = Vec::new();
+        for site in (callsets.iter()).flat_map(|callset| callset.starting_at(driving)) {
+            matching.push(supporting_record(site, options.use_mleac)?);
         }
         let answer = posteriors::calculate_posterior_probs(
             &record,
@@ -9883,10 +9399,7 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
         )
         .map_err(|refusal| match refusal {
             posteriors::Refused::Counts { .. } => Thrown::user(refusal.message(&vc.contig)),
-            posteriors::Refused::References { .. } => Thrown::non_user(
-                "java.lang.IllegalStateException",
-                refusal.message(&vc.contig),
-            ),
+            _ => Thrown::non_user(refusal.class(), refusal.message(&vc.contig)),
         })?;
 
         if let Some(prior) = &answer.prior {
@@ -9942,9 +9455,6 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
             gatk_tools::population_priors::chromosome_counts(&mut vc);
         }
         write(vc)?;
-    }
-    for callset in callsets {
-        callset.finish()?;
     }
     writer.finish(parser)?;
     Ok(None)
@@ -10101,27 +9611,49 @@ pub fn denoise_read_counts(parser: &Parser) -> Outcome {
 /// VCF and the summary. What decides a judgment is
 /// [`gatk_tools::validate_basic_somatic_short_mutations`], where a golden measures it.
 pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
-    use gatk_tools::validate_basic_somatic_short_mutations as validate;
+    streamed_first(|stream| validate_basic_somatic_run(parser, stream))
+}
 
-    let VariantWalkerStart {
-        input,
-        text,
-        intervals,
-        ..
-    } = variant_walker_startup(parser, "ValidateBasicSomaticShortMutations")?;
+fn validate_basic_somatic_run(parser: &Parser, stream: bool) -> Outcome {
+    use gatk_tools::validate_basic_somatic_short_mutations as validate;
+    use htsjdk_vcf::variant::VariantContext;
+
+    const TOOL: &str = "ValidateBasicSomaticShortMutations";
+    let streamed = match stream {
+        true => Some(
+            StreamedVariants::open(parser, TOOL, Calls::Read).ok_or_else(streamed_run_restart)?,
+        ),
+        false => None,
+    };
+    let whole = match stream {
+        true => None,
+        false => Some(variant_walker_startup(parser, TOOL)?),
+    };
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-        && !has_feature_index(&input)
-    {
-        return Err(Thrown::user(
-            gatk_tools::count_variants::CountVariantsError::IntervalsWithoutRandomAccess {
-                path: input.clone(),
+    let whole = match whole {
+        Some(VariantWalkerStart {
+            input,
+            text,
+            intervals,
+            ..
+        }) => {
+            if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
+                && !has_feature_index(&input)
+            {
+                return Err(Thrown::user(
+                    gatk_tools::count_variants::CountVariantsError::IntervalsWithoutRandomAccess {
+                        path: input,
+                    }
+                    .message(),
+                ));
             }
-            .message(),
-        ));
-    }
+            let file = parsed_vcf(&input, &text)?;
+            Some((input, intervals, file))
+        }
+        None => None,
+    };
 
     let options = validate::Arguments {
         discovery_sample: argument(parser, "discovery-sample-name").unwrap_or_default(),
@@ -10142,54 +9674,48 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         ),
     };
 
-    // The reads of every `--input` by contig and sample: the sample a read belongs to is its read
-    // group's, and the two names above pick which pileup a read lands in.
-    let resolved = resolve_read_filters(parser, "ValidateBasicSomaticShortMutations")?;
-    let mut reads: std::collections::HashMap<(String, String), Vec<htsjdk_bam::record::BamRecord>> =
-        std::collections::HashMap::new();
+    // The reads of every `--input`: the sample a read belongs to is its read group's, and the two
+    // names above pick which pileup a read lands in.
+    let resolved = resolve_read_filters(parser, TOOL)?;
+    let mut sources = Vec::new();
     for path in arguments(parser, "input") {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let path = std::path::Path::new(&path);
+        let index = gatk_engine::reads::find_index(path);
+        let source = open_reads(parser, path, index.as_deref())?;
         let header = source.header().clone();
-        let filter = read_filter(parser, &resolved, &header)?;
-        for read in gatk_tools::read_walker::traverse(&source, &[], &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-        {
-            let sample = gatk_engine::read_pileup::sample_name(&read, &header).unwrap_or_default();
-            let contig = header
-                .sequences
-                .get(read.reference_index as usize)
-                .map_or_else(String::new, |sequence| sequence.name.clone());
-            reads.entry((contig, sample)).or_default().push(read);
-        }
+        sources.push((source, header));
     }
-
-    let file = parsed_vcf(&input, &text)?;
-    let located: Vec<LocatedRecord> = file
-        .records
-        .iter()
-        .enumerate()
-        .map(|(index, record)| LocatedRecord {
-            index,
-            contig: record.contig.clone(),
-            start: record.start as i32,
-            stop: record.stop as i32,
-        })
-        .collect();
+    let mut windows = Vec::new();
+    for (source, header) in &sources {
+        let filter = std::rc::Rc::new(read_filter(parser, &resolved, header)?);
+        let window = crate::read_window::ReadWindow::new(source, move |contig, start| {
+            let filter = std::rc::Rc::clone(&filter);
+            let rest = source.has_index().then(|| {
+                let sequence = header.sequences.iter().find(|s| s.name == contig);
+                let length = sequence.map_or(start, |sequence| sequence.length);
+                let start = start.max(1);
+                gatk_engine::interval::SimpleInterval::new(contig, start, length.max(start))
+                    .expect("an interval that ends after its start")
+            });
+            gatk_tools::read_walker::traverse_iter(source, rest.as_slice(), false, move |read| {
+                filter(read)
+            })
+            .map(|reads| Box::new(reads) as _)
+        });
+        windows.push((window, header));
+    }
 
     let mut table: Vec<gatk_engine::basic_somatic_short_mutation_validator::BasicValidationResult> =
         Vec::new();
     let mut summary = gatk_tools::concordance::Summary::default();
-    let mut annotated: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for located in gatk_engine::variant_source::traverse(&located, intervals.as_deref()) {
-        let record = &file.records[located.index];
+    // A record as the annotated file has it, or nothing for one the tool passes over.
+    let mut judge = |record: VariantContext| -> Result<Option<VariantContext>, Thrown> {
         let Some(genotype) = record
             .genotypes
             .iter()
             .find(|genotype| genotype.sample_name == options.discovery_sample)
         else {
-            continue;
+            return Ok(None);
         };
         let allele =
             |allele: &htsjdk_vcf::allele::Allele| gatk_engine::variant_context_utils::Allele {
@@ -10202,20 +9728,27 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
                 ad: genotype.ad.clone(),
                 filters: genotype.filters.clone(),
             };
-        // The pileup of one named sample at the record's START, which is the locus the validator
-        // counts at.
-        let pileup_of = |wanted: &str| -> Option<gatk_engine::read_pileup::ReadPileup<'_>> {
-            let pileup = gatk_engine::read_pileup::pileup_from_reads(
-                &record.contig,
-                record.start as i32,
-                reads.get(&(record.contig.clone(), wanted.to_string()))?,
-                |read| read.flags & 0x200 == 0,
-                |read| read.flags & 0x400 == 0,
-            );
-            (!pileup.elements.is_empty()).then_some(pileup)
-        };
-        let case = pileup_of(&options.validation_case_name);
-        let control = pileup_of(&options.validation_control_name);
+        // `new ReadPileup(variant, readsContext)` at the record's START, which is the locus the
+        // validator counts at, then `splitBySample(header, "__UNKNOWN__")`.
+        let locus = record.start as i32;
+        let (mut case, mut control) = (Vec::new(), Vec::new());
+        for (window, header) in &mut windows {
+            for read in window
+                .over(&record.contig, locus)
+                .map_err(reads_traversal_error)?
+            {
+                let sample = gatk_engine::read_pileup::sample_name(read, header);
+                let sample = sample.as_deref().unwrap_or("__UNKNOWN__");
+                if sample == options.validation_case_name {
+                    case.push(read);
+                }
+                if sample == options.validation_control_name {
+                    control.push(read);
+                }
+            }
+        }
+        let case = pileup_of(&record.contig, locus, case);
+        let control = pileup_of(&record.contig, locus, control);
 
         let applied = validate::apply(
             &record.contig,
@@ -10238,7 +9771,7 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
             message: Some(error.message()),
         })?;
         let Some(applied) = applied else {
-            continue;
+            return Ok(None);
         };
         if let Some(result) = &applied.result {
             table.push(result.clone());
@@ -10246,12 +9779,12 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         validate::count_towards_summary(
             &mut summary,
             &applied,
-            gatk_tools::remove_nearby_indels::variant_type(record)
+            gatk_tools::remove_nearby_indels::variant_type(&record)
                 == gatk_tools::remove_nearby_indels::VariantType::Snp,
         );
         // The annotated record is the input's with the judgment in INFO; the genotypes travel with
         // it, because the writer's header carries the input's samples.
-        let mut copy = record.clone();
+        let mut copy = record;
         copy.attributes.retain(|(key, _)| {
             key != validate::JUDGMENT_KEY
                 && key != validate::POWER_KEY
@@ -10275,17 +9808,9 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
                 htsjdk_vcf::variant::Value::Str(format!("{reference_count},{alternate_count}")),
             ));
         }
-        annotated.push(copy);
-    }
-
-    write_file(
-        &output,
-        gatk_engine::basic_somatic_short_mutation_validator::write_table(&table).as_bytes(),
-    )?;
-    if let Some(path) = argument(parser, "summary") {
-        write_file(&path, summary.table().as_bytes())?;
-    }
-    if let Some(path) = argument(parser, "annotated-vcf") {
+        Ok(Some(copy))
+    };
+    let annotated_header = |file: &htsjdk_vcf::reader::VcfFile| {
         // `new VCFHeader(headerLines, inputHeader.getGenotypeSamples())`: the input's lines, the
         // three this tool declares, the tool's default lines, and the input's OWN samples, so the
         // annotated file keeps its genotype columns.
@@ -10324,32 +9849,75 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
                 .lines
                 .push(htsjdk_vcf::header::HeaderLine::Unstructured {
                     key: "source".to_string(),
-                    value: "ValidateBasicSomaticShortMutations".to_string(),
+                    value: TOOL.to_string(),
                 });
-            if let Some(command_line) =
-                command_line_header_line(parser, "ValidateBasicSomaticShortMutations")
-            {
+            if let Some(command_line) = command_line_header_line(parser, TOOL) {
                 header.lines.push(command_line);
             }
         }
-        // `--sites-only-vcf-output` empties the sample set on the header and the genotypes on the
-        // records, the same way it does on every other writer here.
-        let mut records = annotated.clone();
-        if flag(parser, "sites-only-vcf-output") {
-            header.samples.clear();
-            for record in &mut records {
-                record.genotypes.clear();
-            }
+        header
+    };
+    let annotated_path = argument(parser, "annotated-vcf");
+    if let Some(input) = &streamed {
+        let judged = match &annotated_path {
+            Some(path) => write_streamed(
+                parser,
+                input,
+                path,
+                false,
+                annotated_header(&input.file),
+                |record| judge(record).ok(),
+            )
+            .and_then(|writer| put_in_place(parser, writer)),
+            None => input.each(|record| judge(record).ok().map(drop)).map(Ok),
+        };
+        judged.ok_or_else(streamed_run_restart)??;
+    }
+    let mut annotated = Vec::new();
+    if let Some((input, intervals, file)) = &whole {
+        for record in variants_in_traversal(&file.records, intervals.as_deref(), input)? {
+            annotated.extend(judge(record.clone())?);
         }
-        let text = htsjdk_vcf::vcf_file::write_vcf(&header, &records).map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException",
-            message: Some(format!("{error:?}")),
-        })?;
+    }
+
+    write_file(
+        &output,
+        gatk_engine::basic_somatic_short_mutation_validator::write_table(&table).as_bytes(),
+    )?;
+    if let Some(path) = argument(parser, "summary") {
+        write_file(&path, summary.table().as_bytes())?;
+    }
+    if let (Some(path), Some((_, intervals, file))) = (annotated_path, &whole) {
+        let mut header = annotated_header(file);
+        let keep = variant_output_filter(parser, intervals.as_deref())?;
+        annotated.retain(|record| keep(record));
+        apply_sites_only(parser, &mut header, &mut annotated);
+        let text =
+            htsjdk_vcf::vcf_file::write_vcf(&header, &annotated).map_err(|error| Thrown {
+                failure: Failure::User,
+                exception: "org.broadinstitute.hellbender.exceptions.UserException",
+                message: Some(format!("{error:?}")),
+            })?;
         write_variant_output(parser, &path, &text)?;
     }
     // What `doWork` returns, which `handleResult` prints after `Tool returned:`.
     Ok(Some("SUCCESS".to_string()))
+}
+
+/// `new ReadPileup(loc, reads)`, or nothing where no read has a base at the locus.
+fn pileup_of<'a>(
+    contig: &str,
+    locus: i32,
+    reads: Vec<&'a htsjdk_bam::record::BamRecord>,
+) -> Option<gatk_engine::read_pileup::ReadPileup<'a>> {
+    let pileup = gatk_engine::read_pileup::pileup_from_reads(
+        contig,
+        locus,
+        reads,
+        |read| read.flags & 0x200 == 0,
+        |read| read.flags & 0x400 == 0,
+    );
+    (!pileup.is_empty()).then_some(pileup)
 }
 
 /// `PrintReadCounts.apply`: a depth-evidence or counts file rewritten for the CNV callers.
@@ -10360,7 +9928,8 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
 /// never consults it. Which files come out, and what is in them when the run does not finish, is
 /// [`gatk_tools::print_read_counts`], where a golden measures it.
 pub fn print_read_counts(parser: &Parser) -> Outcome {
-    use gatk_tools::print_read_counts as counts;
+    use gatk_tools::print_read_counts::{Outputs, PrintError};
+    use gatk_tools::sv_feature_codecs as codecs;
 
     let _ = resolve_read_filters(parser, "PrintReadCounts")?;
     let input = argument(parser, "input-counts").ok_or_else(|| {
@@ -10369,201 +9938,92 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
         )
     })?;
     let prefix = argument(parser, "output-prefix").unwrap_or_default();
+    let master = master_dictionary(parser)?;
+    check_driving_feature(&input)?;
+    let refused = |error: PrintError| Thrown {
+        failure: match error {
+            PrintError::NoDictionary
+            | PrintError::WrongFeatureType { .. }
+            | PrintError::Output(_) => Failure::User,
+            _ => Failure::Other,
+        },
+        exception: error.java_class(),
+        message: Some(error.message()),
+    };
+    let mut features = evidence_dictionaries(std::slice::from_ref(&input));
     // `FeatureManager` asks every codec whether it can decode the path, and the two that matter
     // here answer by EXTENSION: `.counts.tsv` for the simple counts and `.rd.txt` for the depth
     // evidence. A file called `counts.tsv` has neither, so it is refused for having no codec
     // rather than read as the table it holds. Measured on four rows of this tool's array.
-    // Both codecs take the gzipped name too (`FORMAT_SUFFIX + ".gz"`), and the depth evidence has a
-    // binary form.
-    let plain = input.strip_suffix(".gz").unwrap_or(&input);
-    let binary = input.ends_with(".rd.bci");
-    if !(binary || plain.ends_with(".counts.tsv") || plain.ends_with(".rd.txt")) {
-        return Err(Thrown::user(format!(
-            "Cannot read file://{} because no suitable codecs found",
-            java_absolute_path(&input)
-        )));
-    }
-    let unreadable = || {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: input.clone(),
-            }
-            .message(),
-        )
-    };
-    let bytes = std::fs::read(&input).map_err(|_| unreadable())?;
-    let bci = binary
-        .then(|| gatk_tools::sv_bci::read_depth(&bytes).map_err(|error| bci_error(&input, error)))
-        .transpose()?;
-    let text = if input.ends_with(".gz") {
-        gunzip(&bytes).map_err(|_| unreadable())?
-    } else if binary {
-        String::new()
+    // `own` is the header's dictionary, which the depth evidence's text form has not.
+    let (own, samples, records) = if gatk_tools::convert_counts_to_depth_file::can_decode(&input) {
+        let (header, sample, records) = open_counts(&input)?;
+        (Some(header), vec![sample], records)
+    } else if let Some(codec) = codecs::find(&input) {
+        if codec.feature_type != "DepthEvidence" {
+            return Err(refused(PrintError::WrongFeatureType { path: input }));
+        }
+        let file = open_evidence("DepthEvidence", &input)?;
+        features.extend(file.dictionary.clone());
+        (file.dictionary, file.samples, file.records)
+    } else if feature_type(&input).is_some() {
+        return Err(refused(PrintError::WrongFeatureType { path: input }));
     } else {
-        String::from_utf8_lossy(&bytes).into_owned()
+        return Err(no_suitable_codec(&input));
     };
 
-    // The two headers this tool accepts, told apart the way the codecs tell them apart: a SAM
-    // header begins with `@`, a depth header with its column names.
-    let mut own_dictionary = None;
-    let parsed = if let Some(bci) = bci {
-        own_dictionary = Some(bci.dictionary);
-        counts::Input::Depth(counts::DepthFile {
-            samples: bci.samples,
-            records: bci.records,
-        })
-    } else if text.starts_with('@') {
-        let header = htsjdk_bam::reader::parse_header_text(
-            &text
-                .lines()
-                .take_while(|line| line.starts_with('@'))
-                .map(|line| format!("{line}\n"))
-                .collect::<String>(),
-        );
-        let records = text
-            .lines()
-            .filter(|line| !line.starts_with('@') && !line.trim().is_empty())
-            .skip(1)
-            .filter_map(|line| {
-                let columns: Vec<&str> = line.split('\t').collect();
-                (columns.len() >= 4).then(|| counts::SimpleCount {
-                    contig: columns[0].to_string(),
-                    start: columns[1].parse().unwrap_or_default(),
-                    end: columns[2].parse().unwrap_or_default(),
-                    count: columns[3].parse().unwrap_or_default(),
-                })
-            })
-            .collect();
-        counts::Input::Counts(counts::CountsFile { header, records })
-    } else {
-        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-        let header = lines.next().unwrap_or_default();
-        counts::Input::Depth(counts::DepthFile {
-            samples: counts::depth_header_samples(header),
-            records: lines.filter_map(counts::decode_depth).collect(),
-        })
-    };
+    let intervals = feature_tool_startup(parser, &features, None)?;
+    let records = evidence_within(records, &input, intervals.as_deref())?;
+    let dictionary = own
+        .or(master)
+        .ok_or_else(|| refused(PrintError::NoDictionary))?
+        .sequences;
 
-    let master = master_dictionary(parser)?.map(|header| header.sequences);
-    let features = evidence_dictionaries(std::slice::from_ref(&input), own_dictionary.iter());
-    let traversal = feature_tool_startup(parser, &features, None)?;
-    require_feature_index(&input, traversal.as_deref())?;
-    // The features' header's own dictionary first, which only the binary form has.
-    let dictionary = own_dictionary
-        .and(features.into_iter().next())
-        .map(|header| header.sequences)
-        .or(master);
-    let intervals: Vec<counts::Interval> = traversal
-        .unwrap_or_default()
-        .into_iter()
-        .map(|interval| counts::Interval {
-            contig: interval.contig,
-            start: interval.start,
-            end: interval.end,
-        })
-        .collect();
-
-    let run = counts::run(
-        &parsed,
-        dictionary.as_deref(),
+    let mut outputs = Outputs::create(
+        samples,
+        &dictionary,
         &prefix,
         argument(parser, "output-file-list").as_deref(),
-        &intervals,
-    );
-    // A refused run still WROTE: the files the tool had opened before it threw are on disk, half a
-    // header and all, which is what the golden measures and why they are written before the
-    // refusal is raised.
-    for (path, contents) in run.disk.files() {
-        // The tool's own writer refuses a path it cannot open in these words.
-        std::fs::write(&path, contents.as_bytes())
-            .map_err(|_| Thrown::user(format!("Can't open {path} for output.")))?;
+        |path| std::fs::File::create(path),
+    )
+    .map_err(refused)?;
+    for record in records {
+        if let Some(record) = walked(record?)?.into_depth() {
+            outputs.write(&record).map_err(refused)?;
+        }
     }
-    if let Some(error) = &run.error {
-        // The class is borrowed from the error rather than a constant, so it is matched to one of
-        // the three the module can name: a `Thrown` holds a `&'static str`.
-        let class = match error.java_class() {
-            "org.broadinstitute.hellbender.exceptions.UserException" => {
-                "org.broadinstitute.hellbender.exceptions.UserException"
-            }
-            "java.lang.ArrayIndexOutOfBoundsException" => {
-                "java.lang.ArrayIndexOutOfBoundsException"
-            }
-            _ => "java.lang.IllegalArgumentException",
-        };
-        return Err(Thrown {
-            failure: if class == "org.broadinstitute.hellbender.exceptions.UserException" {
-                Failure::User
-            } else {
-                Failure::Other
-            },
-            exception: class,
-            message: Some(error.message()),
-        });
-    }
+    outputs.close().map_err(refused)?;
     Ok(None)
 }
 
-/// One read as the four SV evidence writers read it.
-fn sv_read(
-    record: &htsjdk_bam::record::BamRecord,
-    header: &SamHeader,
-    contig_index: &std::collections::HashMap<&str, usize>,
-) -> gatk_tools::collect_sv_evidence::Read {
-    let contig_of = |index: i32| -> Option<String> {
-        header
-            .sequences
-            .get(usize::try_from(index).ok()?)
-            .map(|sequence| sequence.name.clone())
-    };
-    gatk_tools::collect_sv_evidence::Read {
-        name: record.read_name.clone(),
-        // `getReportableDiscordantReadPair` compares `getSequenceIndex`, which is -1 for a contig
-        // the tool's dictionary lacks: shifted by one, so that -1 is 0 and still sorts first.
-        contig_index: contig_of(record.reference_index)
-            .and_then(|name| contig_index.get(name.as_str()).map(|index| index + 1))
-            .unwrap_or(0),
-        contig: contig_of(record.reference_index).unwrap_or_default(),
-        start: record.alignment_start,
-        mapping_quality: i32::from(record.mapping_quality),
-        cigar: record
-            .cigar
-            .elements
-            .iter()
-            .map(|element| (element.op.to_char() as char, element.length as i32))
-            .collect(),
-        paired: record.flags & 0x1 != 0,
-        properly_paired: record.flags & 0x2 != 0,
-        mate_unmapped: record.flags & 0x8 != 0,
-        mate_contig_index: contig_of(record.mate_reference_index)
-            .map(|name| contig_index.get(name.as_str()).map_or(0, |index| index + 1)),
-        mate_contig: contig_of(record.mate_reference_index),
-        mate_start: Some(record.mate_alignment_start),
-        reverse_strand: record.flags & 0x10 != 0,
-        mate_reverse_strand: record.flags & 0x20 != 0,
-        supplementary: record.flags & 0x800 != 0,
-        secondary: record.flags & 0x100 != 0,
-        duplicate: record.flags & 0x400 != 0,
-        unmapped: record.flags & 0x4 != 0,
-        bases: record.read_bases.clone(),
-        base_qualities: record
-            .base_qualities
-            .iter()
-            .map(|quality| i32::from(*quality))
-            .collect(),
-        adaptor_boundary: gatk_engine::read_utils::adaptor_boundary(record).filter(|_| {
-            record.inferred_insert_size <= gatk_engine::locus_iterator::DEFAULT_ADAPTOR_SIZE
-        }),
+/// `CollectSVEvidence`: one BAM walked once for four kinds of evidence.
+///
+/// What a read contributes is [`gatk_tools::collect_sv_evidence`], where a golden measures it. The
+/// runner is what the reference does around it: `onTraversalStart` makes the four writers in turn,
+/// each with its own refusals, and a writer made before another was refused has its file. The pairs
+/// and the split reads are closed by `closeTool`, which comes after a failure too, so theirs are the
+/// only `.gz` files a run that fails leaves complete.
+pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
+    let start = read_walker_startup(parser, "CollectSVEvidence")?;
+    let sample = argument(parser, "sample-name").ok_or_else(|| {
+        Thrown::command_line("Argument sample-name was missing: Argument 'sample-name' is required")
+    })?;
+    let (mut pairs, mut splits) = (None, None);
+    let outcome = collected_sv_evidence(parser, start, &sample, &mut pairs, &mut splits);
+    for out in [pairs, splits].into_iter().flatten() {
+        out.finish()?;
     }
+    outcome
 }
 
-/// `CollectSVEvidence.apply`: one BAM walked once for four kinds of evidence.
-///
-/// Every tool with a runner here so far wrote one kind of thing; this one writes up to four, and
-/// each has its own rule for which read it will look at. What a read contributes is
-/// [`gatk_tools::collect_sv_evidence`], where a golden measures it; the runner opens the BAM, the
-/// sites and the intervals, and checks the file NAMES, which the reference does before it reads a
-/// record: a writer refuses a name it could not read back.
-pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
+fn collected_sv_evidence(
+    parser: &Parser,
+    start: ReadWalkerStart,
+    sample: &str,
+    pair_out: &mut Option<EvidenceOutput>,
+    split_out: &mut Option<EvidenceOutput>,
+) -> Outcome {
+    use evidence_text::Kind;
     use gatk_tools::collect_sv_evidence as evidence;
 
     let ReadWalkerStart {
@@ -10571,228 +10031,277 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
         header,
         intervals,
         filters,
-    } = read_walker_startup(parser, "CollectSVEvidence")?;
-    let _ = argument(parser, "sample-name").ok_or_else(|| {
-        Thrown::command_line("Argument sample-name was missing: Argument 'sample-name' is required")
-    })?;
-
-    let pair_file = argument(parser, "pe-file");
-    let split_file = argument(parser, "sr-file");
-    let site_file = argument(parser, "sd-file");
-    let depth_file = argument(parser, "depth-evidence-file");
-    // `onTraversalStart` builds the four writers in order, and each tests the name it was given
-    // BEFORE the traversal, refusing one it could not read back (the codecs' own `canDecode`). The
-    // two counters each take an input and an output, and refuse one without the other before they
-    // look at the name. A run that asks for no output at all is refused last.
-    let pairs = [
-        (
-            "sd",
-            &site_file,
-            argument(parser, "site-depth-locs-vcf"),
-            "Having specified a site-depth-locs-vcf input, you must also supply an sd-file for output.",
-            "Having specified an sd-file for output, you must also supply a site-depth-locs-vcf as input.",
-        ),
-        (
-            "rd",
-            &depth_file,
-            argument(parser, "depth-evidence-intervals"),
-            "Having specified an depth-evidence-intervals input, you must also supply a depth-evidence-file for output.",
-            "Having specified a depth-evidence-file for output, you must also supply depth-evidence-intervals as input.",
-        ),
-    ];
-    let name_check = |kind: &str, path: &Option<String>| match path {
-        Some(name) if evidence::encoding(kind, name).is_none() => {
-            Err(Thrown::user(evidence::bad_name_message(kind, name)))
-        }
-        _ => Ok(()),
-    };
-    name_check("pe", &pair_file)?;
-    name_check("sr", &split_file)?;
-    for (kind, output, input, no_output, no_input) in &pairs {
-        match (input, output) {
-            (Some(_), None) => return Err(Thrown::user(*no_output)),
-            (None, Some(_)) => return Err(Thrown::user(*no_input)),
-            _ => name_check(kind, output)?,
-        }
-    }
-    if pair_file.is_none() && split_file.is_none() && site_file.is_none() && depth_file.is_none() {
-        return Err(Thrown::user(evidence::NO_OUTPUT_MESSAGE));
-    }
-    // `onTraversalStart` builds the two counters from their inputs before the first read.
-    let sample = argument(parser, "sample-name").unwrap_or_default();
-    let mut sites = match (&site_file, argument(parser, "site-depth-locs-vcf")) {
-        (Some(_), Some(vcf)) => Some(evidence::SiteCounter::new(
-            &sv_sites(&vcf)?,
-            number_or(
-                parser,
-                "site-depth-min-mapq",
-                evidence::DEFAULT_SITE_DEPTH_MIN_MAPQ,
-            ),
-            number_or(
-                parser,
-                "site-depth-min-baseq",
-                evidence::DEFAULT_SITE_DEPTH_MIN_BASEQ,
-            ),
-        )),
-        _ => None,
-    };
-    let mut depths = match (&depth_file, argument(parser, "depth-evidence-intervals")) {
-        (Some(_), Some(list)) => Some(evidence::DepthCounter::new(
-            &sv_depth_intervals(&list)?,
-            number_or(
-                parser,
-                "depth-evidence-min-mapq",
-                evidence::DEFAULT_DEPTH_EVIDENCE_MIN_MAPQ,
-            ),
-        )),
-        _ => None,
-    };
-    // The pairs are compared by the tool's dictionary, the best available one, not the reads': a
-    // mate on a contig it does not hold is never reported.
+    } = start;
     let dictionary = match master_dictionary(parser)? {
         Some(master) => master,
         None => reference_dictionary(parser)?.unwrap_or_else(|| header.clone()),
     };
-    let contig_index: std::collections::HashMap<&str, usize> = dictionary
-        .sequences
-        .iter()
-        .enumerate()
-        .map(|(index, sequence)| (sequence.name.as_str(), index))
-        .collect();
-    // Every writer takes the tool's level, plain text ignoring it; the `.tbi` takes the static one.
-    let level = number_or(parser, "compression-level", 4) as u32;
-    let (index_level, deflater) = output_compression(parser);
-    let open = |kind: &str, path: &Option<String>| -> Result<Option<Sink>, Thrown> {
-        let Some(path) = path else { return Ok(None) };
-        let out = evidence_writer(path)?;
-        let encoding = evidence::encoding(kind, path).expect("every name was tested above");
-        let sequences = &dictionary.sequences;
-        match kind {
-            "pe" => Sink::new::<evidence::DiscordantPair>(
-                out, encoding, &sample, sequences, level, deflater,
-            ),
-            "sr" => {
-                Sink::new::<evidence::SplitRead>(out, encoding, &sample, sequences, level, deflater)
-            }
-            "sd" => {
-                Sink::new::<evidence::SiteDepth>(out, encoding, &sample, sequences, level, deflater)
-            }
-            _ => Sink::new::<evidence::DepthEvidence>(
-                out, encoding, &sample, sequences, level, deflater,
-            ),
+    let contigs = evidence::Contigs::new(&header.sequences, &dictionary.sequences);
+    let samples = [sample.to_string()];
+    let create = |kind: Kind, path: &str| {
+        let codec = gatk_tools::sv_feature_codecs::find(path);
+        if codec.is_none_or(|codec| codec.feature_type != kind.class()) {
+            return Err(Thrown::user(evidence::bad_name_message(kind, path)));
         }
-        .map(Some)
-        .map_err(|error| evidence_failure(&Some(path.clone()), error))
-    };
-    let mut pair_out = open("pe", &pair_file)?;
-    let mut split_out = open("sr", &split_file)?;
-    let site_out = open("sd", &site_file)?;
-    let depth_out = open("rd", &depth_file)?;
-    let mut pairs = evidence::PairCollector::default();
-    let mut splits = evidence::SplitCollector::default();
-    // One locus of pairs, written sorted when the traversal leaves it.
-    let mut locus: Vec<evidence::DiscordantPair> = Vec::new();
-    let mut failed: Option<evidence::SinkError> = None;
-    let write_locus = |locus: &mut Vec<evidence::DiscordantPair>,
-                       out: &mut Sink|
-     -> Result<(), evidence::SinkError> {
-        locus.sort_by(|a, b| evidence::pair_order(a, b, &|name| contig_index.get(name).copied()));
-        for pair in locus.drain(..) {
-            out.write(&pair)?;
-        }
-        Ok(())
-    };
-    let mut write_split = |split: evidence::SplitRead| {
-        if let (Some(out), None) = (split_out.as_mut(), &failed) {
-            if let Err(error) = out.write(&split) {
-                failed = Some(error);
-            }
-        }
+        EvidenceOutput::create(parser, path, &samples, &dictionary)
     };
 
+    if let Some(path) = argument(parser, "pe-file") {
+        *pair_out = Some(create(Kind::Pair, &path)?);
+    }
+    if let Some(path) = argument(parser, "sr-file") {
+        *split_out = Some(create(Kind::Split, &path)?);
+    }
+    let sites_file;
+    let mut sites = match (
+        argument(parser, "site-depth-locs-vcf"),
+        argument(parser, "sd-file"),
+    ) {
+        (Some(input), Some(output)) => {
+            let out = create(Kind::Site, &output)?;
+            sites_file = open_sites(&input, true)?;
+            let records = every_site(&sites_file)?;
+            same_dictionary(&dictionary, &sites_file)?;
+            let floor = |name, default| number_or(parser, name, default);
+            let counter = evidence::Sites::new(
+                sample,
+                records,
+                &contigs,
+                floor("site-depth-min-mapq", evidence::DEFAULT_SITE_DEPTH_MIN_MAPQ),
+                floor(
+                    "site-depth-min-baseq",
+                    evidence::DEFAULT_SITE_DEPTH_MIN_BASEQ,
+                ),
+            )?;
+            Some((counter, out))
+        }
+        (Some(_), None) => return Err(Thrown::user(
+            "Having specified a site-depth-locs-vcf input, you must also supply an sd-file for \
+                 output.",
+        )),
+        (None, Some(_)) => {
+            return Err(Thrown::user(
+                "Having specified an sd-file for output, you must also supply a \
+                 site-depth-locs-vcf as input.",
+            ))
+        }
+        (None, None) => None,
+    };
+    let intervals_file;
+    let mut depths = match (
+        argument(parser, "depth-evidence-intervals"),
+        argument(parser, "depth-evidence-file"),
+    ) {
+        (Some(input), Some(output)) => {
+            let out = create(Kind::Depth, &output)?;
+            intervals_file = open_loci(&input)?;
+            let counter = evidence::Depths::new(
+                intervals_file.every()?,
+                &contigs,
+                number_or(
+                    parser,
+                    "depth-evidence-min-mapq",
+                    evidence::DEFAULT_DEPTH_EVIDENCE_MIN_MAPQ,
+                ),
+            )?
+            .ok_or_else(|| Thrown::user(evidence::empty_intervals_message(&input)))?;
+            Some((counter, out))
+        }
+        (Some(_), None) => {
+            return Err(Thrown::user(
+                "Having specified an depth-evidence-intervals input, you must also supply a \
+                 depth-evidence-file for output.",
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(Thrown::user(
+                "Having specified a depth-evidence-file for output, you must also supply \
+                 depth-evidence-intervals as input.",
+            ))
+        }
+        (None, None) => None,
+    };
+    if pair_out.is_none() && split_out.is_none() && sites.is_none() && depths.is_none() {
+        return Err(Thrown::user(evidence::NO_OUTPUT_MESSAGE));
+    }
+
+    let mut pairs = evidence::Pairs::new(sample);
+    let mut splits = evidence::Splits::new(sample);
     let filter = read_filter(parser, &filters, &header)?;
     let records =
         gatk_tools::read_walker::traverse_iter(&source, &intervals, false, |record: &BamRecord| {
             filter(record)
         })
         .map_err(reads_traversal_error)?;
-    for record in records {
-        let record = record.map_err(reads_traversal_error)?;
-        let read = sv_read(&record, &header, &contig_index);
-        if let Some(out) = pair_out.as_mut() {
-            if let Some(pair) = pairs.apply(&read) {
-                // `reportDiscordantReadPair` flushes when the START changes, whatever the contig.
-                if locus
-                    .last()
-                    .is_some_and(|last| last.position != pair.position)
-                {
-                    write_locus(&mut locus, out)
-                        .map_err(|error| sink_failure(&pair_file, error))?;
-                }
-                locus.push(pair);
-            }
+    for read in records {
+        let read = read.map_err(reads_traversal_error)?;
+        if let Some(out) = split_out {
+            splits.apply(&read, &contigs, &mut |record| out.write(&record))?;
         }
-        if split_file.is_some() {
-            splits.apply(&read, &mut write_split);
+        if let Some(out) = pair_out {
+            pairs.apply(&read, &contigs, &mut |record| out.write(&record))?;
         }
-        if let Some(sites) = sites.as_mut() {
-            sites.apply(&read);
+        if let Some((counter, out)) = &mut sites {
+            counter.apply(&read, &contigs, &mut |record| out.write(&record))?;
         }
-        if let Some(depths) = depths.as_mut() {
-            depths.apply(&read);
+        if let Some((counter, out)) = &mut depths {
+            counter.apply(&read, &contigs, &mut |record| out.write(&record))?;
         }
     }
-    splits.finish(&mut write_split);
-    if let Some(error) = failed {
-        return Err(sink_failure(&split_file, error));
-    }
-    let close = |out: Sink, path: &Option<String>| -> Result<(), Thrown> {
-        let (_, index) = out
-            .finish(index_level, deflater)
-            .map_err(|error| sink_failure(path, error))?;
-        match (index, path) {
-            (Some(index), Some(path)) => write_file(&format!("{path}.tbi"), &index),
-            _ => Ok(()),
-        }
-    };
-    if let Some(mut out) = pair_out {
-        write_locus(&mut locus, &mut out).map_err(|error| sink_failure(&pair_file, error))?;
-        close(out, &pair_file)?;
-    }
+
     if let Some(out) = split_out {
-        close(out, &split_file)?;
+        splits.finish(&mut |record| out.write(&record))?;
     }
-    if let (Some(mut out), Some(sites)) = (site_out, sites) {
-        for depth in sites.finish() {
-            out.write(&depth)
-                .map_err(|error| sink_failure(&site_file, error))?;
-        }
-        close(out, &site_file)?;
+    if let Some(out) = pair_out {
+        pairs.finish(&contigs, &mut |record| out.write(&record))?;
     }
-    if let (Some(mut out), Some(depths)) = (depth_out, depths) {
-        for depth in depths.finish() {
-            out.write(&depth)
-                .map_err(|error| sink_failure(&depth_file, error))?;
+    if let Some((mut counter, mut out)) = sites {
+        counter.finish(&contigs, &mut |record| out.write(&record))?;
+        out.finish()?;
+    }
+    if let Some((mut counter, mut out)) = depths {
+        counter.finish(&mut |record| out.write(&record))?;
+        out.finish()?;
+        if let Some(path) = argument(parser, "depth-summary-file") {
+            let summary = counter.summary(sample);
+            std::fs::write(&path, summary).map_err(|_| no_output_stream(&path))?;
         }
-        close(out, &depth_file)?;
     }
     Ok(None)
 }
 
-/// A plain-text evidence file, created before the first read as the writers are.
+/// `new FeatureDataSource<>(path)`, whose input is named by its path: the class of its features,
+/// which has to be the one `wanted`.
+fn data_source_type(path: &str, wanted: Option<&str>) -> Result<&'static str, Thrown> {
+    feature_file_refusal(path)?;
+    let found = feature_type(path).ok_or_else(|| no_suitable_codec(path))?;
+    if let Some(wanted) = wanted.filter(|wanted| *wanted != found) {
+        return Err(wrong_feature_type(path, wanted, found));
+    }
+    feature_index_refusal(&format!("{path}:{}", absolute_path(path)), path)?;
+    Ok(found)
+}
+
+/// `new FeatureDataSource<Feature>(path)`: any feature file will do for a place.
+fn open_loci(path: &str) -> Result<Loci, Thrown> {
+    data_source_type(path, None)?;
+    Ok(if gatk_tools::sv_feature_codecs::find(path).is_some() {
+        Loci::Evidence(path.to_string())
+    } else {
+        Loci::Features(Box::new(feature_queries::FeatureQueries::open(path)?))
+    })
+}
+
+/// The file of [`open_loci`], its features not read yet.
+enum Loci {
+    Evidence(String),
+    Features(Box<feature_queries::FeatureQueries>),
+}
+
+/// The contig, start and end of each feature.
+type EveryLocus<'a> = Box<dyn Iterator<Item = Result<(String, i32, i32), Thrown>> + 'a>;
+
+impl Loci {
+    fn every(&self) -> Result<EveryLocus<'_>, Thrown> {
+        Ok(match self {
+            Loci::Evidence(path) => {
+                let records = evidence_within(open_evidence("Feature", path)?.records, path, None)?;
+                Box::new(records.map(|record| record.map(|one| (one.contig, one.start, one.end))))
+            }
+            Loci::Features(file) => {
+                let features = file.every()?;
+                Box::new(
+                    features.map(|one| one.map(|(contig, start, end, _)| (contig, start, end))),
+                )
+            }
+        })
+    }
+}
+
+/// `new FeatureDataSource<VariantContext>(path)` for the sites of `CollectSVEvidence`, which names
+/// the class it wants, and of `SiteDepthtoBAF`, which finds another out at the first feature.
+fn open_sites(path: &str, typed: bool) -> Result<feature_queries::FeatureQueries, Thrown> {
+    let class = match data_source_type(path, typed.then_some("VariantContext"))? {
+        "VariantContext" => return feature_queries::FeatureQueries::open(path),
+        "BEDFeature" => "htsjdk.tribble.bed.FullBEDFeature".to_string(),
+        "TableFeature" => {
+            "org.broadinstitute.hellbender.utils.codecs.table.TableFeature".to_string()
+        }
+        found if gatk_tools::sv_feature_codecs::find(path).is_some() => {
+            format!("org.broadinstitute.hellbender.tools.sv.{found}")
+        }
+        found => return Err(wrong_feature_type(path, "VariantContext", found)),
+    };
+    let wanted = "htsjdk.variant.variantcontext.VariantContext";
+    Err(Thrown::non_user(
+        "java.lang.ClassCastException",
+        format!(
+            "class {class} cannot be cast to class {wanted} ({class} and {wanted} are in unnamed \
+             module of loader 'app')"
+        ),
+    ))
+}
+
+/// The records of the file [`open_sites`] opened, one at a time and without their genotypes.
+fn every_site(
+    sites: &feature_queries::FeatureQueries,
+) -> Result<impl Iterator<Item = Result<htsjdk_vcf::variant::VariantContext, Thrown>> + '_, Thrown>
+{
+    let features = sites.every()?;
+    Ok(features.map(|one| one.map(|(_, _, _, site)| site.expect("a VCF's record"))))
+}
+
+/// `SAMSequenceDictionary.assertSameDictionary` of the tool's dictionary and that of `sites`: its
+/// header's, or else its index's.
+fn same_dictionary(
+    dictionary: &SamHeader,
+    sites: &feature_queries::FeatureQueries,
+) -> Result<(), Thrown> {
+    use crate::picard::sort_vcf::given;
+    use gatk_tools::picard_gather_vcfs::{assert_same_dictionary, dictionary as declared};
+
+    let header = &sites.vcf().expect("a VCF").header;
+    let own = match declared(header) {
+        Some(own) => own,
+        None => given(sites.dictionary().first().ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.NullPointerException",
+                "Cannot read field \"mSequences\" because \"that\" is null",
+            )
+        })?),
+    };
+    assert_same_dictionary(&given(&dictionary.sequences), &own)
+        .map_err(|message| Thrown::non_user("java.lang.AssertionError", message))
+}
+
+/// An evidence file, created before the first read as the writers are.
 fn evidence_writer(path: &str) -> Result<std::io::BufWriter<std::fs::File>, Thrown> {
     std::fs::File::create(path)
         .map(std::io::BufWriter::new)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))
+        .map_err(|_| {
+            if gatk_tools::sv_feature_codecs::has_block_compressed_extension(path) {
+                return Thrown::non_user(
+                    "htsjdk.samtools.util.RuntimeIOException",
+                    format!("Error opening: {path}"),
+                );
+            }
+            no_output_stream(path)
+        })
 }
 
-type Sink = gatk_tools::collect_sv_evidence::EvidenceSink<std::io::BufWriter<std::fs::File>>;
+/// `BucketUtils.createFile` of a path that cannot be.
+fn no_output_stream(path: &str) -> Thrown {
+    Thrown::non_user(
+        "java.lang.RuntimeException",
+        format!(
+            "Could not open output stream for {path} (as URI file://{})",
+            java_absolute_path(path)
+        ),
+    )
+}
 
-fn sink_failure(
-    path: &Option<String>,
-    error: gatk_tools::collect_sv_evidence::SinkError,
-) -> Thrown {
-    use gatk_tools::collect_sv_evidence::SinkError;
+fn sink_failure(path: &Option<String>, error: evidence_text::SinkError) -> Thrown {
+    use evidence_text::SinkError;
     use gatk_tools::feature_output_stream::BlockError;
     match error {
         SinkError::Block(BlockError::Tabix(error)) => {
@@ -10808,77 +10317,6 @@ fn evidence_failure(path: &Option<String>, error: std::io::Error) -> Thrown {
         PORT_FAILURE,
         format!("{}: {error}", path.as_deref().unwrap_or_default()),
     )
-}
-
-/// `--site-depth-locs-vcf`, block-compressed or not.
-fn sv_sites(vcf: &str) -> Result<Vec<gatk_tools::collect_sv_evidence::Site>, Thrown> {
-    let unreadable = || {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: vcf.to_string(),
-            }
-            .message(),
-        )
-    };
-    let bytes = std::fs::read(vcf).map_err(|_| unreadable())?;
-    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        htsjdk_bgzf::read::decompress_all(&bytes).map_err(|_| unreadable())?
-    } else {
-        bytes
-    };
-    let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
-    let file = parsed_vcf(vcf, &text)?;
-    Ok(file
-        .records
-        .iter()
-        .map(|record| gatk_tools::collect_sv_evidence::Site {
-            contig: record.contig.clone(),
-            position: record.start as i32,
-            reference: record.alleles[0].display_string(),
-            alternates: record.alleles[1..]
-                .iter()
-                .map(|allele| allele.display_string())
-                .collect(),
-        })
-        .collect())
-}
-
-/// `--depth-evidence-intervals`, as (contig, BED start, end).
-///
-/// Both codecs give one-based and closed features, and GATK writes and counts their starts as BED's
-/// (measured on chr20 bins: an `.interval_list`'s `60001` is written `60000`).
-// shortcut: BED and Picard interval lists only; a `.list`/`.intervals` file is read as BED.
-fn sv_depth_intervals(list: &str) -> Result<Vec<(String, i32, i32)>, Thrown> {
-    let text = std::fs::read_to_string(list).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: list.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    let mut parsed: Vec<(String, i32, i32)> = Vec::new();
-    if htsjdk_tribble::interval_list::can_decode(list) {
-        let dictionary = htsjdk_bam::reader::parse_header_text(&text);
-        for line in text.lines() {
-            let interval = htsjdk_tribble::interval_list::decode(line, Some(&dictionary)).map_err(
-                |error| {
-                    let place = place_after(None);
-                    unread_line(Some(list), line, error.class(), &error.message(), &place)
-                },
-            )?;
-            parsed.extend(interval.map(|one| (one.contig, one.start - 1, one.end)));
-        }
-    } else {
-        let features = bed_features(list, &text)?.into_iter();
-        parsed.extend(features.map(|one| (one.contig, one.start - 1, one.end)));
-    }
-    if parsed.is_empty() {
-        return Err(Thrown::user(
-            gatk_tools::collect_sv_evidence::empty_intervals_message(list),
-        ));
-    }
-    Ok(parsed)
 }
 
 /// `VCFComparator`: two VCFs walked together, and the first difference no argument tolerates.
@@ -10897,7 +10335,19 @@ fn sv_depth_intervals(list: &str) -> Result<Vec<(String, i32, i32)>, Thrown> {
 /// * **a difference inside the traversal is wrapped** as a `GATKException` naming the record the
 ///   walker was on, and one in the last group is the plain user error.
 pub fn vcf_comparator(parser: &Parser) -> Outcome {
+    let mut warnings = Warnings::default();
+    match vcf_comparator_run(parser, true, &mut warnings) {
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => {
+            vcf_comparator_run(parser, false, &mut warnings)
+        }
+        outcome => outcome,
+    }
+}
+
+fn vcf_comparator_run(parser: &Parser, stream: bool, warnings: &mut Warnings) -> Outcome {
     use gatk_tools::vcf_comparator as comparator;
+    use htsjdk_vcf::variant::VariantContext;
+    use std::io::Write;
 
     let _ = resolve_read_filters(parser, "VCFComparator")?;
     // `GATKAnnotationPluginDescriptor.validateAndResolvePlugins`, while the command line is parsed.
@@ -10922,13 +10372,21 @@ pub fn vcf_comparator(parser: &Parser) -> Outcome {
             "Argument variant was missing: Argument 'variant' is required",
         ));
     }
-    let driving = multi_variant::open(
-        inputs,
-        !flag(parser, "disable-sequence-dictionary-validation"),
-        intervals_specified(parser),
-    )?;
+    let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
+    // The warnings are printed as they come, and a pipe would show them again if the run restarts.
+    let into_pipe = argument(parser, "output-warnings")
+        .is_some_and(|path| output_file::special(std::path::Path::new(&path)));
+    let (driving, readers) = match (stream && !into_pipe)
+        .then(|| multi_variant::open_streamed(inputs.clone(), cross_validate))
+        .flatten()
+    {
+        Some((driving, readers)) => (driving, Some(readers)),
+        None => (
+            multi_variant::open(inputs, cross_validate, intervals_specified(parser))?,
+            None,
+        ),
+    };
     let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
-    let contigs = driving.merged.contigs();
 
     // `onTraversalStart`: the count, then the tag, then the annotation engine.
     let names: Vec<String> = driving
@@ -10939,17 +10397,6 @@ pub fn vcf_comparator(parser: &Parser) -> Outcome {
     comparator::check_inputs(&names).map_err(|error| Thrown::user(error.message()))?;
 
     let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
-    let inputs: Vec<comparator::Input> = driving
-        .reached(intervals.as_deref())?
-        .into_iter()
-        .zip(&driving.inputs)
-        .map(|(records, input)| comparator::Input {
-            name: input.input.name().to_string(),
-            samples: input.file.header.samples.clone(),
-            records: records.into_iter().cloned().collect(),
-        })
-        .collect();
-
     let number = |name: &str, default: i32| number_or(parser, name, default);
     let real = |name: &str, default: f64| {
         scalar(parser, name)
@@ -11007,54 +10454,82 @@ pub fn vcf_comparator(parser: &Parser) -> Outcome {
     });
     // `throwOrWarn` prints each message to `--output-warnings`, which `closeTool` closes on
     // failure too, so the file keeps what was printed before the run stopped.
-    let write_thrown = |thrown: &[String]| -> Result<(), Thrown> {
-        match argument(parser, "output-warnings") {
-            Some(path) => std::fs::write(
-                &path,
-                thrown
-                    .iter()
-                    .map(|line| format!("{line}\n"))
-                    .collect::<String>(),
-            )
-            .map_err(|error| Thrown::user(format!("Couldn't write file {path} because {error}"))),
-            None => Ok(()),
+    let mut printed = match argument(parser, "output-warnings") {
+        Some(path) => Some(std::io::BufWriter::new(
+            std::fs::File::create(&path).map_err(|error| {
+                Thrown::user(format!("Couldn't write file {path} because {error}"))
+            })?,
+        )),
+        None => None,
+    };
+    let sources: Vec<(&str, &[String])> = driving
+        .inputs
+        .iter()
+        .map(|input| (input.input.name(), input.file.header.samples.as_slice()))
+        .collect();
+    let mut refusal = None;
+    let mut records: Box<
+        dyn Iterator<Item = Result<(usize, VariantContext), comparator::Failure>>,
+    > = match readers {
+        Some(readers) => {
+            let records = driving.stream(readers, intervals.as_deref());
+            Box::new(records.ok_or_else(streamed_run_restart)?.map(|record| {
+                record.map_err(|_| {
+                    refusal = Some(streamed_run_restart());
+                    comparator::Failure::Limitation(String::new())
+                })
+            }))
+        }
+        None => {
+            let (records, failure) = driving.merged(intervals.as_deref())?;
+            let records = records
+                .into_iter()
+                .map(|(input, record)| Ok((input, record.clone())));
+            refusal = failure;
+            let stop = refusal
+                .is_some()
+                .then(|| Err(comparator::Failure::Limitation(String::new())));
+            Box::new(records.chain(stop))
         }
     };
-    match comparator::compare(&inputs, &contigs, spans, reference.as_deref(), &options) {
-        Ok(finished) => {
-            write_thrown(&finished.thrown)?;
-            for warning in finished.warnings {
-                eprintln!("WARN  VCFComparator - {warning}");
+    // Each warning is logged as it is made: a run can make millions.
+    let mut log = std::io::BufWriter::new(std::io::stderr().lock());
+    warnings.start();
+    let compared = comparator::compare_merged(
+        &sources,
+        &mut records,
+        spans,
+        reference.as_deref(),
+        &options,
+        &mut |warning| {
+            if warnings.unseen() {
+                let _ = writeln!(log, "WARN  VCFComparator - {warning}");
             }
-            Ok(None)
-        }
-        Err(stopped) => Err(
-            match (write_thrown(&stopped.thrown), stopped.failure, stopped.at) {
-                (Err(thrown), _, _) => thrown,
-                (Ok(()), comparator::Failure::Limitation(message), _) => {
-                    Thrown::non_user(PORT_LIMITATION, message)
-                }
-                // `MultiVariantWalker.traverse` wraps whatever `apply` throws, naming the record it
-                // was on, and the cause is not what prints.
-                (Ok(()), _, Some((input, index))) => {
-                    let record = &inputs[input].records[index];
-                    Thrown::non_user(
-                        "org.broadinstitute.hellbender.exceptions.GATKException",
-                        format!(
-                            "Exception thrown at {}:{} {}",
-                            record.contig,
-                            record.start,
-                            java_variant_context_string(record, &inputs[input].name)
-                        ),
-                    )
-                }
-                (Ok(()), comparator::Failure::User(message), None) => Thrown::user(message),
-                (Ok(()), comparator::Failure::Runtime { class, message }, None) => {
-                    Thrown::non_user(class, message)
-                }
-            },
-        ),
+        },
+        // A `PrintStream`, which reports no failure.
+        &mut |message| {
+            if let Some(file) = &mut printed {
+                let _ = writeln!(file, "{message}");
+            }
+        },
+    );
+    drop(records);
+    drop(log);
+    drop(printed);
+    if let Some(refusal) = refusal {
+        return Err(refusal);
     }
+    let Err(stopped) = compared else {
+        return Ok(None);
+    };
+    Err(match (stopped.failure, stopped.at) {
+        (comparator::Failure::Limitation(message), _) => Thrown::non_user(PORT_LIMITATION, message),
+        // `MultiVariantWalker.traverse` wraps whatever `apply` throws, naming the record it was
+        // on, and the cause is not what prints.
+        (_, Some((input, record))) => driving.apply_failure(input, &record),
+        (comparator::Failure::User(message), None) => Thrown::user(message),
+        (comparator::Failure::Runtime { class, message }, None) => Thrown::non_user(class, message),
+    })
 }
 
 /// `FeatureInput.getName()` for an untagged input: its path made absolute.
@@ -11203,8 +10678,8 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
     } = variant_walker_startup(parser, "ValidateVariants")?;
 
     let file = parsed_vcf(&input, &text)?;
-    let source = (&input[..], &text[..], &file.header);
-    validate_variant_records(parser, source, intervals.as_deref(), false, || {
+    let source = (&input[..], &text[..]);
+    validate_variant_records(parser, source, intervals.as_deref(), || {
         let located: Vec<LocatedRecord> = file
             .records
             .iter()
@@ -11245,8 +10720,8 @@ fn validate_variants_streamed(parser: &Parser) -> Option<Outcome> {
     stream?;
     let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
     let intervals = start.intervals.as_deref();
-    let source = (&start.input[..], &start.text[..], &file.header);
-    let outcome = validate_variant_records(parser, source, intervals, true, || {
+    let source = (&start.input[..], &start.text[..]);
+    let outcome = validate_variant_records(parser, source, intervals, || {
         // A sample column is parsed only when a check reads it, as the reference's lazy genotypes
         // are.
         let records = driving_records(&start.input, &file, intervals)?.deferring(&file);
@@ -11259,13 +10734,11 @@ fn validate_variants_streamed(parser: &Parser) -> Option<Outcome> {
 }
 
 /// The checks of [`validate_variants`] over `records`, which are made where the traversal starts,
-/// after the arguments and the reference are checked. The input is its path, its header's text and
-/// its header.
+/// after the arguments and the reference are checked. The input is its path and its header's text.
 fn validate_variant_records<I, B>(
     parser: &Parser,
-    (input, header_text, header): (&str, &str, &htsjdk_vcf::header::VcfHeader),
+    (input, header_text): (&str, &str),
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
-    stream: bool,
     records: impl FnOnce() -> Result<I, Thrown>,
 ) -> Outcome
 where
@@ -11298,16 +10771,10 @@ where
         validate_gvcf,
         has_reference: reference_path.is_some(),
     };
-    let mut dbsnp = match argument(parser, "dbsnp") {
-        Some(path) => Some(VcfInput::open(&path, stream, |path| {
-            Ok((String::new(), feature_vcf(path)?))
-        })?),
-        None => None,
-    };
-    let mut dbsnp = dbsnp
-        .as_mut()
-        .map(|input| FeatureLookup::new(input, header, Calls::Skipped))
+    let mut dbsnp = argument(parser, "dbsnp")
+        .map(|path| SideVariants::open(parser, "ValidateVariants", &path))
         .transpose()?;
+    let mut dbsnp = dbsnp.as_mut().map(|input| input.lookup(Calls::Skipped));
 
     // `throwOrWarn`: with `--warn-on-errors` the message is logged and the traversal carries on, so
     // every refusal below goes through this and a warning run ends at zero.
@@ -11359,6 +10826,9 @@ where
     for vc in records.by_ref() {
         let vc = vc?;
         let vc = vc.borrow();
+        if arguments.do_not_validate_filtered_records && vc.is_filtered() {
+            continue;
+        }
         // The calls where a check reads them: the alleles', or the chromosome counts' on a record
         // that declares AC or AN.
         let reads = |kind| types.contains(&kind) || types.contains(&validate::ValidationType::All);
@@ -11480,10 +10950,6 @@ where
             _ => refused,
         });
     }
-    if let Some(dbsnp) = dbsnp {
-        dbsnp.finish()?;
-    }
-
     if validate_gvcf {
         // The whole region is the interval argument when there is one and the dictionary when there
         // is not, and what is subtracted from it is the merged span of every record traversed.
@@ -11581,65 +11047,128 @@ pub fn get_normal_artifact_data(parser: &Parser) -> Outcome {
         .unwrap_or(artifact::DEFAULT_ERROR_PROBABILITY);
 
     let filter = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(reads_traversal_error)?;
-    let applied = gatk_tools::locus_walker::traverse(
-        &records,
-        &header,
-        None,
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        gatk_tools::locus_walker::Options {
-            max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
-            ..gatk_tools::locus_walker::Options::default()
-        },
-        &filter,
-    )
-    .map_err(locus_traversal_error)?;
+    let options = gatk_tools::locus_walker::Options {
+        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
+        ..gatk_tools::locus_walker::Options::default()
+    };
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
 
-    let reference_sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
-    let mut generator = gatk_engine::java_random::JavaRandom::gatk();
+    // `ReadUtils.getSampleName` against the list, once per `@RG`: the first with an id is the one
+    // `getReadGroup` finds. A read with no read group has no sample, which is in neither list and
+    // therefore counts as tumour, exactly as the reference's `contains(null)` on a list of names.
+    let mut groups: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    for group in &header.read_groups {
+        groups.entry(group.id.as_str()).or_insert_with(|| {
+            let sample = group.attributes.get("SM");
+            sample.is_some_and(|sample| normal_samples.iter().any(|normal| normal == sample))
+        });
+    }
+    let is_normal = |element: &gatk_engine::pileup::PileupElement| {
+        let group = element
+            .read
+            .tags
+            .iter()
+            .find(|(tag, _)| tag.name() == *b"RG");
+        matches!(group, Some((_, htsjdk_bam::tag::TagValue::Str(id)))
+            if groups.get(id.as_str()) == Some(&true))
+    };
+    let sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
+    let mut window = BaseWindow::default();
+    // A read at a time when the traversal allows it; any refusal is answered by the whole-list
+    // path below, from a fresh draw, which refuses as it always did.
     let mut rows = Vec::new();
-    for one in &applied {
-        // `ReadUtils.getSampleName` per element, against the list: a read with no read group has
-        // no sample, which is in neither list and therefore counts as tumour, exactly as the
-        // reference's `contains(null)` on a list of names does.
-        let is_normal = |element: &gatk_engine::pileup::PileupElement| {
-            gatk_engine::read_pileup::sample_name(element.read, &header)
-                .is_some_and(|sample| normal_samples.contains(&sample))
+    let mut done = false;
+    let counted = artifact::Window::new(&header, bounds, &normal_samples)
+        .filter(|_| gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped());
+    if let Some(mut counted) = counted {
+        let mut generator = gatk_engine::java_random::JavaRandom::gatk();
+        let mut visit = |normal: &artifact::Counted, tumor: &artifact::Counted| {
+            let applied = artifact::apply_counts(
+                &normal.counts,
+                normal.size as usize,
+                || tumor.counts,
+                tumor.size as usize,
+                error_probability,
+                || generator.next_double(),
+            );
+            if let artifact::Outcome::Kept(record) = applied {
+                rows.push(*record);
+            }
         };
-        let normal = one.context.pileup.filtered(is_normal);
-        let tumor = one.context.pileup.filtered(|element| !is_normal(element));
-
-        let bases = reference
-            .query(
-                &one.context.contig,
-                one.context.position,
-                one.context.position,
-            )
-            .map_err(|error| match error {
-                gatk_engine::reference::ReferenceError::UnknownContig(contig) => {
-                    Thrown::user(format!(
-                        "Contig {contig} not present in the sequence dictionary {}\n",
-                        gatk_tools::sequence_dictionary::pretty_print(&reference_sequences)
-                    ))
+        // The contig of the last read: its place in the header, and its length in the reference.
+        let mut contig = (usize::MAX, 0);
+        done = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &_| true)
+            .map_err(reads_traversal_error)?
+            .into_iter()
+            .try_for_each(|read| {
+                let read = read.ok()?;
+                if !filter(&read) {
+                    return Some(());
                 }
-                other => Thrown::user(format!("{other:?}")),
-            })?;
-        let Some(base) = bases.first().copied() else {
-            continue;
-        };
-        if let artifact::Outcome::Kept(record) =
-            artifact::apply(&normal, &tumor, base, error_probability, || {
-                generator.next_double()
+                let index = read.reference_index as usize;
+                let name = &header.sequences.get(index)?.name;
+                if contig.0 != index {
+                    let own = sequences.iter().find(|sequence| sequence.name == *name)?;
+                    contig = (index, own.length as usize);
+                }
+                let (start, end) = (read.alignment_start, read.alignment_end());
+                let bases = window.bases(&mut reference, name, start, end, contig.1)?;
+                counted.add(&read, bases, &mut visit)
             })
+            .is_some();
+        counted.finish(&mut visit);
+    }
+    if !done {
+        rows.clear();
+        let mut generator = gatk_engine::java_random::JavaRandom::gatk();
+        let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
+            .map_err(reads_traversal_error)?;
+        for one in
+            &gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
+                .map_err(locus_traversal_error)?
         {
-            rows.push(*record);
+            let (contig, position) = (&one.context.contig, one.context.position);
+            let Some(length) = sequences
+                .iter()
+                .find(|sequence| sequence.name == *contig)
+                .map(|sequence| sequence.length)
+            else {
+                return Err(Thrown::user(format!(
+                    "Contig {contig} not present in the sequence dictionary {}\n",
+                    gatk_tools::sequence_dictionary::pretty_print(&sequences)
+                )));
+            };
+            let length = length as usize;
+            let base = match window.bases(&mut reference, contig, position, position, length) {
+                Some(bases) => bases.first().copied(),
+                None => reference
+                    .query(contig, position, position)
+                    .map_err(|error| Thrown::user(format!("{error:?}")))?
+                    .first()
+                    .copied(),
+            };
+            let Some(base) = base else {
+                continue;
+            };
+            let elements = &one.context.pileup.elements;
+            let normal_size = elements.iter().filter(|one| is_normal(one)).count();
+            let applied = artifact::apply_counts(
+                &artifact::counts_of(elements.iter().filter(|one| is_normal(one)), base),
+                normal_size,
+                || artifact::counts_of(elements.iter().filter(|one| !is_normal(one)), base),
+                elements.len() - normal_size,
+                error_probability,
+                || generator.next_double(),
+            );
+            if let artifact::Outcome::Kept(record) = applied {
+                rows.push(*record);
+            }
         }
     }
 
@@ -11873,10 +11402,9 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
 /// genotype, holding `FRACTION` and `BETA` and nothing else. The germline resource is queried by
 /// overlap and only its FIRST record is read, its `AF` values summed.
 pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
-    use gatk_tools::create_somatic_panel_of_normals as pon;
-    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
-    use htsjdk_vcf::variant::Value;
-
+    if let Some(written) = create_somatic_panel_of_normals_streamed(parser) {
+        return written.map(|()| Some("SUCCESS".to_string()));
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -11886,21 +11414,87 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let min_sample_count = number_or(
-        parser,
-        "min-sample-count",
-        pon::DEFAULT_MIN_SAMPLE_COUNT as i32,
-    );
-    let max_germline_probability = scalar(parser, "max-germline-probability")
-        .and_then(|text| text.parse::<f64>().ok())
-        .unwrap_or(pon::DEFAULT_MAX_GERMLINE_PROBABILITY);
-    let germline = match argument(parser, "germline-resource") {
-        Some(path) => Some(feature_variants(&path)?.0),
-        None => None,
-    };
+    let mut germline = (argument(parser, "germline-resource").as_deref())
+        .map(|path| SideVariants::open(parser, "CreateSomaticPanelOfNormals", path))
+        .transpose()?;
+    let mut germline = germline.as_mut().map(|input| input.lookup(Calls::Skipped));
 
     let file = parsed_vcf(&input, &text)?;
-    let samples = file.header.samples.clone();
+    let Some(mut header) = panel_header(parser, &file) else {
+        // `setSequenceDictionary(null)`, after `createVCFWriter` opened the file and before the
+        // header was written: `closeTool` closes a writer that wrote nothing.
+        write_variant_output(parser, &output, "")?;
+        return Err(Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"htsjdk.samtools.SAMSequenceDictionary.getSequences()\" because \
+             \"dictionary\" is null",
+        ));
+    };
+
+    let site = panel_site(parser, file.header.samples.len());
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
+    let mut refusal = None;
+    for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
+        match first_germline(&mut germline, record) {
+            Ok(known) => written.extend(site(record, known)),
+            Err(refused) => {
+                refusal = Some(refused);
+                break;
+            }
+        }
+    }
+
+    // The writer is closed on what came before a refusal.
+    apply_sites_only(parser, &mut header, &mut written);
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
+    write_variant_output(parser, &output, &out)?;
+    refusal.map_or_else(|| Ok(Some("SUCCESS".to_string())), Err)
+}
+
+/// The first record of `--germline-resource` over `record`, which is not asked about a record with
+/// no allele of its own.
+fn first_germline<'a>(
+    germline: &'a mut Option<FeatureLookup<'_>>,
+    record: &htsjdk_vcf::variant::VariantContext,
+) -> Result<Option<&'a htsjdk_vcf::variant::VariantContext>, Thrown> {
+    let own = |allele: &htsjdk_vcf::allele::Allele| {
+        allele.display_string() != htsjdk_vcf::allele::SPAN_DEL_STRING
+    };
+    let alternates = record.alternate_alleles();
+    match germline {
+        Some(resource) if alternates.len() > 1 || alternates.iter().any(own) => {
+            resource.reach(record)?;
+            Ok(resource.overlapping(record).first().copied())
+        }
+        _ => Ok(None),
+    }
+}
+
+/// [`create_somatic_panel_of_normals`] with neither file held, as [`variants_streamed`] answers.
+fn create_somatic_panel_of_normals_streamed(parser: &Parser) -> Option<Result<(), Thrown>> {
+    let output = argument(parser, "output")?;
+    let input = StreamedVariants::open(parser, "CreateSomaticPanelOfNormals", Calls::Read)?;
+    let mut germline = (argument(parser, "germline-resource").as_deref())
+        .map(|path| SideVariants::open(parser, "CreateSomaticPanelOfNormals", path))
+        .transpose()
+        .ok()?;
+    let mut germline = germline.as_mut().map(|input| input.lookup(Calls::Skipped));
+    let header = panel_header(parser, &input.file)?;
+    let site = panel_site(parser, input.file.header.samples.len());
+    let writer = write_streamed(parser, &input, &output, true, header, |record| {
+        let known = first_germline(&mut germline, &record).ok()?;
+        Some(site(&record, known))
+    })?;
+    put_in_place(parser, writer)
+}
+
+/// The panel's header: the tool's lines, one per normal sample, and the input's contigs, without
+/// which there is `None`.
+fn panel_header(
+    parser: &Parser,
+    file: &htsjdk_vcf::reader::VcfFile,
+) -> Option<htsjdk_vcf::VcfHeader> {
+    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
 
     let mut header = htsjdk_vcf::header::VcfHeader::new();
     header.lines.extend(default_tool_vcf_header_lines(
@@ -11923,7 +11517,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         description: "Beta distribution parameters to fit artifact allele fractions".to_string(),
         extra: Vec::new(),
     });
-    for sample in &samples {
+    for sample in &file.header.samples {
         let line = HeaderLine::Unstructured {
             key: "normal_sample".to_string(),
             value: sample.clone(),
@@ -11942,14 +11536,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         })
         .collect();
     if contigs.is_empty() {
-        // `setSequenceDictionary(null)`, after `createVCFWriter` opened the file and before the
-        // header was written: `closeTool` closes a writer that wrote nothing.
-        write_variant_output(parser, &output, "")?;
-        return Err(Thrown::non_user(
-            "java.lang.NullPointerException",
-            "Cannot invoke \"htsjdk.samtools.SAMSequenceDictionary.getSequences()\" because \
-             \"dictionary\" is null",
-        ));
+        return None;
     }
     for (index, fields) in contigs.iter().enumerate() {
         let field = |key: &str| {
@@ -11978,26 +11565,30 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
             fields: rebuilt,
         });
     }
+    Some(header)
+}
 
-    let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
-        let mut header = header.clone();
-        let mut records = written.to_vec();
-        apply_sites_only(parser, &mut header, &mut records);
-        let out = write_vcf_honouring_lenient(parser, &header, &records)?;
-        write_variant_output(parser, &output, &out)
-    };
+/// The panel's record for a site and the germline resource's first record over it, if the site
+/// belongs in the panel.
+fn panel_site(
+    parser: &Parser,
+    samples: usize,
+) -> impl Fn(
+    &htsjdk_vcf::variant::VariantContext,
+    Option<&htsjdk_vcf::variant::VariantContext>,
+) -> Option<htsjdk_vcf::variant::VariantContext> {
+    use gatk_tools::create_somatic_panel_of_normals as pon;
+    use htsjdk_vcf::variant::Value;
 
-    let germline_frequency = |record: &htsjdk_vcf::variant::VariantContext| -> f64 {
-        let Some(resource) = germline.as_ref() else {
-            return 0.0;
-        };
-        let Some(first) = resource.iter().find(|candidate| {
-            candidate.contig == record.contig
-                && candidate.start <= record.stop
-                && record.start <= candidate.stop
-        }) else {
-            return 0.0;
-        };
+    let min_sample_count = number_or(
+        parser,
+        "min-sample-count",
+        pon::DEFAULT_MIN_SAMPLE_COUNT as i32,
+    );
+    let max_germline_probability = scalar(parser, "max-germline-probability")
+        .and_then(|text| text.parse::<f64>().ok())
+        .unwrap_or(pon::DEFAULT_MAX_GERMLINE_PROBABILITY);
+    let germline_frequency = |first: &htsjdk_vcf::variant::VariantContext| -> f64 {
         // `getAttributeAsDoubleList(vc, AF, 0.0)`: a missing value reads as the default.
         let text_of = |value: &Value| value.format().unwrap_or_default();
         let values: Vec<String> = match first.attributes.iter().find(|(key, _)| key == "AF") {
@@ -12016,10 +11607,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
             })
             .sum()
     };
-
-    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for record in kept {
+    move |record, known| {
         record.genotypes.decode();
         let site = pon::Site {
             contig: record.contig.clone(),
@@ -12041,14 +11629,12 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         };
         let entries = pon::build_panel(
             std::slice::from_ref(&site),
-            samples.len(),
-            |_| germline_frequency(record),
+            samples,
+            |_| known.map_or(0.0, germline_frequency),
             min_sample_count.max(0) as usize,
             max_germline_probability,
         );
-        let Some(entry) = entries.into_iter().next() else {
-            continue;
-        };
+        let entry = entries.into_iter().next()?;
         let mut out = htsjdk_vcf::variant::VariantContext::new(
             &record.contig,
             record.start,
@@ -12065,30 +11651,29 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
                 ]),
             ),
         ];
-        written.push(out);
+        Some(out)
     }
-
-    finish(&written)?;
-    Ok(Some("SUCCESS".to_string()))
 }
 
 /// `SplitCRAM`, a `CommandLineProgram` that cuts a CRAM at container boundaries.
 ///
-/// Where the cuts fall is [`gatk_tools::split_cram::plan`]'s. What the runner adds is the bytes of
-/// each shard, which are htsjdk's writers rather than a copy of the input's first bytes:
+/// Where the cuts fall is [`gatk_tools::split_cram::Cuts`]'s. What the runner adds is the bytes of
+/// each shard, which are htsjdk's writers rather than a copy of the input's:
 ///
 ///   - the file definition, written back from the one read;
 ///   - the SAM header container, REBUILT: the header text is parsed and encoded again, the block is
 ///     GZIP at `Defaults.COMPRESSION_LEVEL`, which `GATKConfig` sets to two, and the container
 ///     header is `makeSAMFileHeaderContainer`'s, unmapped with one block and no landmark;
-///   - every data container as it was read, which `Container.write` reproduces for a file htsjdk
-///     wrote, its blocks keeping their compressed bytes;
-///   - and the version 3 EOF container.
+///   - every data container as `Container.write` writes one that was read
+///     ([`gatk_tools::split_cram::rewritten`]);
+///   - and the EOF container of the input's version.
 ///
-/// Nothing is printed: `doWork` returns null.
+/// One container is in memory at a time, and a damaged one leaves the shards before it. Nothing is
+/// printed: `doWork` returns null.
 pub fn split_cram(parser: &Parser) -> Outcome {
     use gatk_tools::split_cram as split;
     use htsjdk_cram::varint::{write_unsigned_itf8, write_unsigned_ltf8};
+    use std::io::Write;
 
     let input = argument(parser, "input").ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
@@ -12119,28 +11704,14 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         ))
     };
     let mut cram = CramFile::open(&input).ok_or_else(missing)?;
-    if cram.bytes(0, 4).ok_or_else(missing)? != b"CRAM" {
-        return Err(Thrown::non_user(
-            "java.lang.RuntimeException",
-            "Input does not have a valid CRAM header.",
-        ));
-    }
-    let walk = cram
-        .walk()
+    let (definition, sam_header, mut at) = cram
+        .grown(0, 0, cram_preamble)
         .ok_or_else(missing)?
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
-    let major = walk.definition.major;
+        .unwrap_or_else(|error| Err(error.into()))
+        .map_err(cram_damage)?;
+    let major = definition.major;
 
-    // `CramIO.readSAMFileHeader`: a little-endian length, then that many bytes of text.
-    let text_length = walk
-        .sam_header
-        .get(..4)
-        .map(|bytes| i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(0) as usize)
-        .unwrap_or(0);
-    let text_end = (4 + text_length).min(walk.sam_header.len());
-    let text = String::from_utf8_lossy(walk.sam_header.get(4..text_end).unwrap_or(&[]));
-    let header = htsjdk_bam::reader::parse_header_text(&text);
-    let encoded = header.encode_replacing_version();
+    let encoded = cram_header(&sam_header)?.encode_replacing_version();
 
     // `samHeaderToByteArray`, then `createGZIPFileHeaderBlock` and the block's own `write`.
     let mut raw = (encoded.len() as i32).to_le_bytes().to_vec();
@@ -12169,48 +11740,56 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         let crc = htsjdk_cram::compression_header::crc32(&container);
         container.extend_from_slice(&crc.to_le_bytes());
     }
-    let mut preamble = walk.definition.write();
+    let mut preamble = definition.write();
     preamble.extend_from_slice(&container);
     preamble.extend_from_slice(&block);
 
-    // The data containers, as byte ranges, stopping at the EOF container the iterator does not
-    // return.
-    let containers: Vec<(std::ops::Range<usize>, i32)> = walk
-        .containers
-        .iter()
-        .filter(|one| !one.header.is_eof())
-        .map(|one| (one.range.clone(), one.header.record_count))
-        .collect();
-    let counts: Vec<i32> = containers.iter().map(|(_, count)| *count).collect();
-    let shards = split::plan(&counts, shard_records, max_output_count, &template)
-        .map_err(|error| Thrown::non_user("java.lang.IllegalArgumentException", error.message()))?;
-
-    // Each shard copied from the input a container at a time.
-    let mut next = 0usize;
-    for shard in &shards {
-        let failed = |error: std::io::Error| {
-            Thrown::non_user(PORT_FAILURE, format!("{}: {error}", shard.name))
+    let failed =
+        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{template}: {error}"));
+    let mut cuts = split::Cuts::new(shard_records, max_output_count);
+    let mut out: Option<std::io::BufWriter<std::fs::File>> = None;
+    loop {
+        let (container, blocks, end) = cram
+            .container(at, major)
+            .ok_or_else(missing)?
+            .map_err(cram_damage)?;
+        let place = if container.header.is_eof() {
+            split::Place::Nowhere
+        } else {
+            cuts.place(container.header.record_count)
         };
-        let mut out = std::io::BufWriter::with_capacity(
-            1 << 20,
-            std::fs::File::create(&shard.name).map_err(failed)?,
-        );
-        std::io::Write::write_all(&mut out, &preamble).map_err(failed)?;
-        for _ in &shard.containers {
-            let range = containers[next].0.clone();
-            let bytes = cram.bytes(range.start, range.len()).ok_or_else(missing)?;
-            std::io::Write::write_all(&mut out, &bytes).map_err(failed)?;
-            next += 1;
+        if place != split::Place::Continues {
+            if let Some(mut out) = out.take() {
+                let end = if major >= 3 {
+                    &CRAM_V3_EOF[..]
+                } else {
+                    &CRAM_V2_EOF
+                };
+                out.write_all(end).map_err(failed)?;
+                out.flush().map_err(failed)?;
+            }
         }
-        std::io::Write::write_all(&mut out, &CRAM_V3_EOF).map_err(failed)?;
-        std::io::Write::flush(&mut out).map_err(failed)?;
+        match place {
+            split::Place::Nowhere => return Ok(None),
+            split::Place::Continues => {}
+            split::Place::Opens(shard) => {
+                let name = split::format_name(&template, shard).expect("it was checked above");
+                let file = std::fs::File::create(name).map_err(failed)?;
+                let shard = out.insert(std::io::BufWriter::with_capacity(1 << 20, file));
+                shard.write_all(&preamble).map_err(failed)?;
+            }
+        }
+        let bytes = cram.bytes(at, end - at).ok_or_else(missing)?;
+        let written = split::rewritten(&container, &blocks, &bytes, major);
+        let shard = out.as_mut().expect("the first container opens one");
+        shard.write_all(&written).map_err(failed)?;
+        at = end;
     }
-    Ok(None)
 }
 
 /// A CRAM read where it is needed rather than whole: [`htsjdk_cram::file::read_file`]'s walk, one
-/// container in memory at a time, each still decompressed so that it refuses what the whole walk
-/// refuses, in its words.
+/// container in memory at a time, its structure and block checksums read as `new Container` reads
+/// them and none of its data blocks decompressed.
 struct CramFile {
     file: std::fs::File,
     length: usize,
@@ -12228,6 +11807,98 @@ struct CramContainer {
     header: htsjdk_cram::container::ContainerHeader,
     /// The container's bytes, clipped to the file as the whole walk's slice was.
     range: std::ops::Range<usize>,
+    slices: usize,
+    reference_required: Option<bool>,
+    /// The content id of the first embedded reference among its slices.
+    embedded_reference: Option<i32>,
+}
+
+/// A container, the blocks it left compressed and where it ends.
+type CramBlocks = (
+    htsjdk_cram::file::ContainerWalk,
+    Vec<htsjdk_cram::file::DeferredBlock>,
+    usize,
+);
+
+/// What htsjdk throws at a CRAM it cannot walk.
+pub(crate) fn cram_damage(error: DiagnosticsError) -> Thrown {
+    Thrown {
+        failure: Failure::Other,
+        exception: error.java_class(),
+        message: error.message(),
+    }
+}
+
+/// `Block.read`'s refusal of a block of the container that `bytes` holds, whole unless the file ends
+/// in it.
+pub(crate) fn damaged_cram_block(
+    bytes: &[u8],
+    header: &htsjdk_cram::container::ContainerHeader,
+    major: u8,
+) -> Option<DiagnosticsError> {
+    // An EOF container is recognised by its header and its blocks skipped.
+    if major < 3 || header.is_eof() {
+        return None;
+    }
+    let mut at = header.byte_length;
+    let end = at + header.blocks_byte_size.max(0) as usize;
+    let cut = bytes.len() < end;
+    while at < end {
+        let block = bytes.get(at..).unwrap_or_default();
+        let length = htsjdk_cram::block::BlockHeader::read(block)
+            .map_or(0, |header| header.total_length(major));
+        // One that does not end in its container is for the container's reader.
+        if !cut && (length == 0 || at + length > end) {
+            return None;
+        }
+        if let Err(damaged) = read_block(block, major) {
+            return Some(damaged);
+        }
+        at += length;
+    }
+    None
+}
+
+/// The header in the first block of a CRAM: the length of the text, then the text, which is UTF-8
+/// and which `SAMTextHeaderCodec` decodes at SILENT.
+pub(crate) fn cram_header(block: &[u8]) -> Result<SamHeader, Thrown> {
+    let length = block
+        .first_chunk()
+        .map_or(0, |length| i32::from_le_bytes(*length));
+    let text = block.get(4..).unwrap_or_default();
+    let text = &text[..text.len().min(length.max(0) as usize)];
+    decoded_header(&String::from_utf8_lossy(text))
+}
+
+/// What a CRAM starts with: the definition, the SAM header's block and where the containers start.
+type CramPreamble = (htsjdk_cram::container::FileDefinition, Vec<u8>, usize);
+
+/// [`htsjdk_cram::file::read_preamble`], the block's checksum compared once the container, which is
+/// read first, is whole.
+pub(crate) fn cram_preamble(
+    bytes: &[u8],
+) -> Result<Result<CramPreamble, DiagnosticsError>, htsjdk_cram::file::FileError> {
+    use htsjdk_cram::container::{ContainerHeader, FILE_DEFINITION_LENGTH};
+    let major = match read_cram_version(bytes) {
+        Ok((major, _)) => major,
+        Err(refused) => return Ok(Err(refused)),
+    };
+    let container = &bytes[FILE_DEFINITION_LENGTH..];
+    let header = ContainerHeader::read(container, major)?;
+    let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
+    let container = container.get(..size);
+    let container = container.ok_or(htsjdk_cram::file::FileError::Truncated)?;
+    // `Container.readSAMFileHeaderContainer` reads one block and ignores the rest: samtools leaves
+    // zeros after it, for the header to grow into.
+    let block = &container[header.byte_length..];
+    let length =
+        htsjdk_cram::block::BlockHeader::read(block).map_or(0, |header| header.total_length(major));
+    if major >= 3 && (1..=block.len()).contains(&length) {
+        if let Err(damaged) = read_block(block, major) {
+            return Ok(Err(damaged));
+        }
+    }
+    htsjdk_cram::file::read_preamble(bytes).map(Ok)
 }
 
 impl CramFile {
@@ -12267,38 +11938,59 @@ impl CramFile {
         }
     }
 
-    /// [`htsjdk_cram::file::read_file`]'s walk and refusals, `None` where the file cannot be read.
-    fn walk(&mut self) -> Option<Result<CramWalk, htsjdk_cram::file::FileError>> {
+    /// The container at `at` as `new Container` reads it, its blocks left compressed and their
+    /// checksums compared, and where it ends. `None` where the file cannot be read.
+    fn container(&mut self, at: usize, major: u8) -> Option<Result<CramBlocks, DiagnosticsError>> {
         use htsjdk_cram::container::ContainerHeader;
-        use htsjdk_cram::file::FileError;
-        let (definition, sam_header, mut at) =
-            match self.grown(0, 0, htsjdk_cram::file::read_preamble)? {
-                Ok(preamble) => preamble,
-                Err(error) => return Some(Err(error)),
-            };
+        let header = match self.grown(at, 0, |bytes| Ok(ContainerHeader::read(bytes, major)?))? {
+            Ok(header) => header,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
+        let read = self.grown(at, size, |bytes| {
+            // Before what does not parse: a damaged block is refused as it is read.
+            if let Some(damaged) = damaged_cram_block(bytes, &header, major) {
+                return Ok(Err(damaged));
+            }
+            let (container, blocks, length) =
+                htsjdk_cram::file::read_container_deferred(bytes, 0, major)?;
+            Ok(Ok((container, blocks, at + length)))
+        })?;
+        Some(read.unwrap_or_else(|error| Err(error.into())))
+    }
+
+    /// [`htsjdk_cram::file::read_file`]'s walk, `None` where the file cannot be read.
+    fn walk(&mut self) -> Option<Result<CramWalk, DiagnosticsError>> {
+        let (definition, sam_header, mut at) = match self.grown(0, 0, cram_preamble)? {
+            Ok(Ok(preamble)) => preamble,
+            Ok(Err(damaged)) => return Some(Err(damaged)),
+            Err(error) => return Some(Err(error.into())),
+        };
         let major = definition.major;
         let mut containers = Vec::new();
-        while at < self.length {
-            let header = self.grown(at, 0, |bytes| {
-                ContainerHeader::read(bytes, major).map_err(FileError::from)
-            })?;
-            let header = match header {
-                Ok(header) => header,
+        loop {
+            let (container, _, end) = match self.container(at, major)? {
+                Ok(read) => read,
                 Err(error) => return Some(Err(error)),
             };
-            let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
-            // Decompressed to be refused where the whole walk refuses, then dropped.
-            let end = match self.grown(at, size, |bytes| {
-                htsjdk_cram::file::read_container(bytes, 0, major).map(|(_, end)| end)
-            })? {
-                Ok(length) => at + length,
-                Err(error) => return Some(Err(error)),
-            };
+            let header = container.header;
             let eof = header.is_eof();
-            let clipped = at..(at + size).min(self.length);
+            let clipped = at..end.min(self.length);
             containers.push(CramContainer {
                 header,
                 range: clipped,
+                slices: container.slices.len(),
+                reference_required: container
+                    .compression_header
+                    .as_ref()
+                    .map(|compression| compression.preservation.reference_required),
+                embedded_reference: container
+                    .slices
+                    .iter()
+                    .map(|slice| slice.header.embedded_reference_content_id)
+                    .find(|id| {
+                        *id != gatk_tools::cram_issue_8768::EMBEDDED_REFERENCE_ABSENT_CONTENT_ID
+                    }),
             });
             if eof {
                 break;
@@ -12312,6 +12004,12 @@ impl CramFile {
         }))
     }
 }
+
+/// `CramIO.ZERO_B_EOF_MARKER`, the version 2.1 EOF container.
+const CRAM_V2_EOF: [u8; 30] = [
+    0x0b, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe0, 0x45, 0x4f, 0x46, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x06, 0x06, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+];
 
 /// `CramIO.ZERO_F_EOF_MARKER`, the version 3 EOF container.
 const CRAM_V3_EOF: [u8; 38] = [
@@ -12553,7 +12251,7 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
     // `new File(statsTable == null ? drivingVariantFile + ".stats" : statsTable)`, looked for
     // after the header is written.
     let stats_path = argument(parser, "stats").unwrap_or_else(|| format!("{input}.stats"));
-    let Ok(stats) = std::fs::read_to_string(&stats_path) else {
+    let Ok(stats) = gatk_tools::text_input::read_text(&stats_path) else {
         write_records(Vec::new())?;
         let missing = fmc::MissingStatsTable { path: stats_path };
         return Err(Thrown {
@@ -12840,7 +12538,9 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
             strand_bias_table: info(variant, "AS_SB_TABLE").map(|values| values.join(",")),
             n_count: single_int("NCount"),
             event_count_in_region: single_int("ECNT"),
-            event_count_in_haplotype: single_int("ECNTH"),
+            // One count per alternate, of which the filter compares the largest.
+            event_count_in_haplotype: ints(variant, "ECNTH")
+                .and_then(|counts| counts.into_iter().max()),
             repeats_per_allele: info(variant, "RPA"),
             repeat_unit: info(variant, "RU").map(|values| values.join(",")),
             in_panel_of_normals: variant.attributes.iter().any(|(key, _)| key == "PON"),
@@ -12929,7 +12629,8 @@ fn fmc_models(parser: &Parser, germline_dropped: bool) -> Result<FmcModels, Thro
     use gatk_engine::contamination_tables as tables;
     use gatk_engine::tsv_table::java_double_to_string;
     let read = |path: &str| -> Result<String, Thrown> {
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))
+        gatk_tools::text_input::read_text(path)
+            .map_err(|error| Thrown::user(format!("{path}: {error}")))
     };
     let table_error = |error: tables::ContaminationTableError| Thrown {
         failure: Failure::User,
@@ -13009,7 +12710,7 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
     } else if spec.eq_ignore_ascii_case("DEFAULT") {
         str_table::DecimationTable::default_table()
     } else {
-        let text = std::fs::read_to_string(&spec)
+        let text = gatk_tools::text_input::read_text(&spec)
             .map_err(|_| Thrown::user(format!("Couldn't read file {spec}. Error was: {spec}")))?;
         str_table::DecimationTable::parse(&text, &spec).map_err(|error| match error {
             str_table::DecimationError::BadInput(message) => bad_input(message),
@@ -13415,6 +13116,10 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         } else {
             intervals
         };
+    let unindexed = reads_input::missing_index(
+        parser,
+        "Cannot query reads data source by interval unless all files are indexed",
+    );
     // One unit of work: the sites of `interval` that start in `shard`, with the reads the
     // sequential run would have seen for them (the query runs from the shard's start to the end of
     // its interval, lazily). Each case comes with its site's index in the table.
@@ -13474,9 +13179,7 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         // Each interval is a query, so an input without an index is refused at the first one,
         // sorted or not, as `ReadsPathDataSource.query` refuses it (measured on an unsorted BAM).
         if !source.has_index() {
-            return Err(Thrown::user(
-                "Cannot query reads data source by interval unless all files are indexed",
-            ));
+            return Err(unindexed.clone());
         }
         let records = gatk_tools::read_walker::traverse_iter(
             &source,
@@ -13588,7 +13291,7 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
                     let Some((position, shard)) = units.get(unit) else {
                         break;
                     };
-                    let result = collect_shard(&traversal[*position], shard);
+                    let result = Thrown::catch(|| collect_shard(&traversal[*position], shard));
                     done.lock().expect("no worker panicked")[unit] = Some(result);
                 });
             }
@@ -14209,47 +13912,43 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
             intervals.clone()
         };
 
-    let text = {
-        let bytes = std::fs::read(&gff_path).map_err(|_| {
-            Thrown::user(format!(
-                "Couldn't read file {gff_path}. Error was: {gff_path}"
-            ))
-        })?;
-        if bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-            gunzip(&bytes).map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
+    let unread = |_| {
+        Thrown::user(format!(
+            "Couldn't read file {gff_path}. Error was: {gff_path}"
+        ))
     };
-    let gff = gee::parse_gff3(&text).map_err(|message| Thrown {
-        failure: Failure::User,
-        exception: "htsjdk.tribble.TribbleException",
-        message: Some(message),
-    })?;
+    let mut file = std::io::BufReader::new(std::fs::File::open(&gff_path).map_err(unread)?);
+    let first = std::io::BufRead::fill_buf(&mut file).map_err(unread)?;
+    let lines: Box<dyn std::io::BufRead + Send> = if first.starts_with(&[0x1f, 0x8b]) {
+        let text = flate2::bufread::MultiGzDecoder::new(file);
+        Box::new(std::io::BufReader::new(text))
+    } else {
+        Box::new(file)
+    };
+    let mut lines = crate::vcf_stream::LineReader::new(lines, false);
+    let mut line = String::new();
+    let mut annotation = gee::Annotation::new(&grouping, &overlap, label);
+    while (lines.next_line(&mut line))
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?
+    {
+        let more = annotation.read(&line).map_err(|message| Thrown {
+            failure: Failure::User,
+            exception: "htsjdk.tribble.TribbleException",
+            message: Some(message),
+        })?;
+        if !more {
+            break;
+        }
+    }
+    let annotated = annotation.finish();
+    let by_place = gatk_engine::contig_spans::ContigSpans::new(&annotated);
     let mut features: Vec<gee::GroupingFeature> = Vec::new();
+    // The features at each place, among which an equal one is looked for.
+    let mut placed: std::collections::HashMap<(&str, i32, i32), Vec<usize>> = Default::default();
     for interval in &all_intervals {
-        for (index, feature) in gff.iter().enumerate() {
+        for feature in by_place.overlapping(interval) {
             let base = &feature.base;
-            if base.contig != interval.contig
-                || base.start > interval.end
-                || base.end < interval.start
-                || !grouping.contains(&base.kind)
-            {
-                continue;
-            }
-            let overlaps: Vec<gee::Interval> = gee::descendants(&gff, index)
-                .into_iter()
-                .filter(|child| overlap.contains(&gff[*child].base.kind))
-                .map(|child| gee::Interval {
-                    contig: gff[child].base.contig.clone(),
-                    start: gff[child].base.start,
-                    end: gff[child].base.end,
-                })
-                .collect();
-            // `shrinkBaseData`: only the label attribute survives.
-            let mut shrunk = base.clone();
-            shrunk.attributes.retain(|key, _| key == label.key());
-            if label.value(&shrunk).is_none() {
+            if label.value(base).is_none() {
                 return Err(Thrown::user(format!(
                     "no geneid field {} found in feature at {}:{}-{}",
                     if label == gee::FeatureLabel::Id {
@@ -14257,23 +13956,29 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
                     } else {
                         "NAME"
                     },
-                    shrunk.contig,
-                    shrunk.start,
-                    shrunk.end
+                    base.contig,
+                    base.start,
+                    base.end
                 )));
             }
-            match features.iter_mut().find(|known| known.base == shrunk) {
+            let here = placed
+                .entry((base.contig.as_str(), base.start, base.end))
+                .or_default();
+            match here.iter().find(|known| features[**known].base == *base) {
+                // The same one again, under another interval.
+                Some(known) if features[*known].overlaps == feature.overlaps => {}
                 Some(known) => {
-                    for interval in overlaps {
-                        if !known.overlaps.contains(&interval) {
-                            known.overlaps.push(interval);
+                    let known = &mut features[*known];
+                    for interval in &feature.overlaps {
+                        if !known.overlaps.contains(interval) {
+                            known.overlaps.push(interval.clone());
                         }
                     }
                 }
-                None => features.push(gee::GroupingFeature {
-                    base: shrunk,
-                    overlaps,
-                }),
+                None => {
+                    here.push(features.len());
+                    features.push(feature.clone());
+                }
             }
         }
     }
@@ -14300,69 +14005,68 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
             }
         }
     };
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &keep)
-        .map_err(reads_traversal_error)?;
-    let name_of = |index: i32| -> Option<String> {
-        header.sequences.get(index as usize).map(|s| s.name.clone())
+    let name_of = |index: i32| -> Option<&str> {
+        let sequence = header.sequences.get(index as usize);
+        sequence.map(|sequence| sequence.name.as_str())
     };
+    // `find`, which looks for one tag and does not list them all.
     let int_tag = |read: &BamRecord, tag: &[u8; 2]| -> Option<i32> {
-        match read.tags.get(htsjdk_bam::tag::Tag::new(tag)) {
+        match read.tags.find(htsjdk_bam::tag::Tag::new(tag)).as_deref() {
             Some(htsjdk_bam::tag::TagValue::Int(value)) => Some(*value as i32),
             _ => None,
         }
     };
-    let blocks_of =
-        |cigar: &htsjdk_bam::cigar::Cigar, start: i32, contig: &str| -> Vec<gee::Interval> {
-            htsjdk_bam::alignment_block::alignment_blocks(cigar, start)
-                .into_iter()
-                .map(|block| gee::Interval {
-                    contig: contig.to_string(),
-                    start: block.reference_start,
-                    end: block.reference_start + block.length - 1,
-                })
-                .collect()
+    let blocks_of = |cigar: &htsjdk_bam::cigar::Cigar, start: i32| -> Vec<gee::Span> {
+        let blocks = htsjdk_bam::alignment_block::alignment_blocks(cigar, start).into_iter();
+        let span = |start: i32, length: i32| (start, start + length - 1);
+        blocks
+            .map(|block| span(block.reference_start, block.length))
+            .collect()
+    };
+    let refused = |error: gee::CountError| Thrown::non_user(error.java_class(), error.message());
+    let mut counter = gee::Counter::new(&features, &settings).map_err(refused)?;
+    for read in gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &keep)
+        .map_err(reads_traversal_error)?
+    {
+        let record = read.map_err(reads_traversal_error)?;
+        let mut read = gee::Read {
+            name: &record.read_name,
+            contig: name_of(record.reference_index).unwrap_or_default(),
+            start: record.alignment_start,
+            blocks: Vec::new(),
+            end: record.alignment_end(),
+            reverse: record.flags & 0x10 != 0,
+            paired: record.flags & 0x1 != 0,
+            proper_pair: record.flags & 0x2 != 0,
+            first_of_pair: record.flags & 0x1 != 0 && record.flags & 0x40 != 0,
+            mate_unmapped: record.flags & 0x8 != 0,
+            mate_contig: name_of(record.mate_reference_index),
+            mate_start: (record.mate_alignment_start > 0).then_some(record.mate_alignment_start),
+            mate_blocks: None,
+            mate_reverse: record.flags & 0x20 != 0,
+            mate_quality: int_tag(&record, b"MQ"),
+            mapping_quality: i32::from(record.mapping_quality),
+            hits: None,
+            fragment_length: record.inferred_insert_size,
         };
-    let reads: Vec<gee::Read> = records
-        .iter()
-        .map(|read| {
-            let contig = name_of(read.reference_index).unwrap_or_default();
-            let mate_contig = name_of(read.mate_reference_index);
-            let mate_blocks = match read.tags.get(htsjdk_bam::tag::Tag::new(b"MC")) {
-                Some(htsjdk_bam::tag::TagValue::Str(text)) => {
-                    htsjdk_bam::text_parse::parse_cigar(text).ok().map(|cigar| {
-                        blocks_of(
-                            &cigar,
-                            read.mate_alignment_start,
-                            mate_contig.as_deref().unwrap_or(""),
-                        )
-                    })
-                }
-                _ => None,
-            };
-            gee::Read {
-                name: read.read_name.clone(),
-                contig: contig.clone(),
-                start: read.alignment_start,
-                blocks: blocks_of(&read.cigar, read.alignment_start, &contig),
-                end: read.alignment_end(),
-                reverse: read.flags & 0x10 != 0,
-                paired: read.flags & 0x1 != 0,
-                proper_pair: read.flags & 0x2 != 0,
-                first_of_pair: read.flags & 0x1 != 0 && read.flags & 0x40 != 0,
-                mate_unmapped: read.flags & 0x8 != 0,
-                mate_contig,
-                mate_start: (read.mate_alignment_start > 0).then_some(read.mate_alignment_start),
-                mate_blocks,
-                mate_reverse: read.flags & 0x20 != 0,
-                mate_quality: int_tag(read, b"MQ"),
-                mapping_quality: i32::from(read.mapping_quality),
-                hits: int_tag(read, b"NH"),
-                fragment_length: read.inferred_insert_size,
-            }
-        })
-        .collect();
-    let coverages = gee::count(&features, &reads, &settings)
-        .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+        // Half the reads are the second of their pair, and what they cover need not be known.
+        let Some(with_mate) = counter.counted_with_mate(&read).map_err(refused)? else {
+            continue;
+        };
+        read.hits = int_tag(&record, b"NH");
+        read.blocks = blocks_of(&record.cigar, record.alignment_start);
+        if with_mate {
+            let mate_cigar = record
+                .tags
+                .with_str(htsjdk_bam::tag::Tag::new(b"MC"), |text| {
+                    text.and_then(|text| htsjdk_bam::text_parse::parse_cigar(text).ok())
+                });
+            read.mate_blocks =
+                mate_cigar.map(|cigar| blocks_of(&cigar, record.mate_alignment_start));
+        }
+        counter.add(&read).map_err(refused)?;
+    }
+    let coverages = counter.finish();
     let inputs = arguments(parser, "input");
     let text = gee::write_counts(
         &features,
@@ -14386,6 +14090,7 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
 pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
     use gatk_tools::cram_issue_8768 as detector;
     use htsjdk_cram::external_codecs::SliceReadStreams;
+    use htsjdk_cram::reader::ReferenceSource as _;
     use htsjdk_cram::record_read::{read_record, RecordReaders, SliceContext};
 
     let input = argument(parser, "input").ok_or_else(|| {
@@ -14404,39 +14109,24 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
     let verbose = flag(parser, "verbose");
     let echo = flag(parser, "echo-to-stdout");
 
-    let cram = std::fs::read(&input)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{input}: {error}")))?;
-    if cram.len() < 4 || &cram[..4] != b"CRAM" {
-        return Err(Thrown::non_user(
-            "java.lang.RuntimeException",
-            "Input does not have a valid CRAM header.",
-        ));
-    }
-    let walk = htsjdk_cram::file::read_file(&cram)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
-    let text_length = walk
-        .sam_header
-        .get(..4)
-        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).max(0) as usize)
-        .unwrap_or(0);
-    let header_text = String::from_utf8_lossy(
-        walk.sam_header
-            .get(4..(4 + text_length).min(walk.sam_header.len()))
-            .unwrap_or(&[]),
-    )
-    .into_owned();
-    let sam_header = htsjdk_bam::reader::parse_header_text(&header_text);
+    let unreadable = || {
+        let error = std::fs::read(&input)
+            .err()
+            .unwrap_or_else(|| std::io::ErrorKind::UnexpectedEof.into());
+        Thrown::non_user(PORT_FAILURE, format!("{input}: {error}"))
+    };
+    let mut cram = CramFile::open(&input).ok_or_else(unreadable)?;
+    let walk = cram.walk().ok_or_else(unreadable)?.map_err(cram_damage)?;
+    let sam_header = cram_header(&walk.sam_header)?;
     let names: Vec<String> = sam_header
         .sequences
         .iter()
         .map(|s| s.name.clone())
         .collect();
 
+    // `ReferenceSource`, whose bases keep the ambiguity codes GATK's own reference makes `N` of.
     let mut reference =
-        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let mut contig_bases: std::collections::HashMap<i32, Vec<u8>> =
-        std::collections::HashMap::new();
+        htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference_path));
 
     // The shape of every container, read without decoding a record.
     let metas: Vec<detector::ContainerMeta> = walk
@@ -14452,16 +14142,10 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
                 },
                 start: header.alignment_start,
                 span: header.alignment_span,
-                slices: container.slices.len(),
-                reference_required: container
-                    .compression_header
-                    .as_ref()
-                    .map(|compression| compression.preservation.reference_required),
+                slices: container.slices,
+                reference_required: container.reference_required,
                 embedded_reference: container
-                    .slices
-                    .iter()
-                    .map(|slice| slice.header.embedded_reference_content_id)
-                    .find(|id| *id != detector::EMBEDDED_REFERENCE_ABSENT_CONTENT_ID)
+                    .embedded_reference
                     .unwrap_or(detector::EMBEDDED_REFERENCE_ABSENT_CONTENT_ID),
                 bases: 0,
                 mismatches: 0,
@@ -14470,36 +14154,42 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
         })
         .collect();
 
-    // `analyzeContainerBaseMismatches`, only for the containers the walk records.
+    // `analyzeContainerBaseMismatches`, only for the containers the walk records, which are the
+    // only ones decompressed.
     let mut stats = |index: usize| -> Result<(i64, i64), Thrown> {
-        let container = &walk.containers[index];
-        let id = container.header.reference_context_id;
+        let range = walk.containers[index].range.clone();
+        let bytes = cram
+            .bytes(range.start, range.len())
+            .ok_or_else(unreadable)?;
+        let (container, _) = htsjdk_cram::file::read_container(&bytes, 0, walk.definition.major)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
         let Some(compression) = container.compression_header.as_ref() else {
             return Ok((0, 0));
         };
-        if let std::collections::hash_map::Entry::Vacant(slot) = contig_bases.entry(id) {
-            // `ReferenceSource` hands over the whole contig of that NAME, however long the CRAM's
-            // own header says it is.
-            let name = names.get(id as usize).cloned().unwrap_or_default();
-            let length = reference
-                .sequences()
-                .iter()
-                .find(|(contig, _)| contig == &name)
-                .map_or(0, |(_, length)| *length as i32);
-            let fetched = reference.query(&name, 1, length).map_err(|_| {
-                Thrown::non_user(
-                    "java.lang.IllegalArgumentException",
-                    format!("Failure getting reference bases for sequence {name}"),
-                )
-            })?;
-            slot.insert(fetched.to_ascii_uppercase());
-        }
-        let reference_bases = &contig_bases[&id];
+        // `ReferenceSource` hands over the whole contig of that NAME, however long the CRAM's own
+        // header says it is; only what the reads cover of it is read here.
+        let name = names
+            .get(container.header.reference_context_id as usize)
+            .cloned()
+            .unwrap_or_default();
+        let no_bases = || {
+            Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                format!("Failure getting reference bases for sequence {name}"),
+            )
+        };
+        let contig_length = reference
+            .region_bases(&name, 0, 0)
+            .map(|(_, length)| length)
+            .filter(|length| *length > 0)
+            .ok_or_else(no_bases)? as i32;
         let matrix = htsjdk_cram::substitution_matrix::SubstitutionMatrix::from_encoded(
             compression.preservation.substitution_matrix,
         );
+        // With the tags', or each tag of each record would have its encoding made anew.
         let readers = RecordReaders::new(&compression.encodings)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?
+            .with_tags(compression);
         let (mut bases, mut mismatches) = (0i64, 0i64);
         for slice in &container.slices {
             let blocks = slice.block_bytes();
@@ -14509,50 +14199,66 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
                 alignment_start: slice.header.alignment_start,
             };
             let mut previous = slice.header.alignment_start;
+            let mut records = Vec::new();
+            let (mut first, mut last) = (i32::MAX, 0);
             for _ in 0..slice.header.record_count.max(0) {
                 let record = read_record(&readers, compression, &context, &mut streams, previous)
                     .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
                 previous = record.alignment_start;
-                let unknown = record.flags.cram & htsjdk_cram::record_flags::CF_UNKNOWN_BASES != 0;
-                let read_bases = if record.flags.bam & htsjdk_cram::record_flags::READ_UNMAPPED != 0
-                {
-                    record.read_bases.clone()
-                } else {
-                    htsjdk_cram::read_features::restore_read_bases(
-                        &record.read_features,
-                        unknown,
-                        record.alignment_start,
-                        record.read_length,
-                        reference_bases,
-                        0,
-                        &matrix,
-                    )
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?
-                };
-                bases += read_bases.len() as i64;
                 // `toSAMRecord` gives an unmapped record the cigar `*`: no alignment block, so its
                 // bases are counted and never compared, wherever it is placed.
                 if record.flags.bam & htsjdk_cram::record_flags::READ_UNMAPPED != 0 {
+                    bases += record.read_bases.len() as i64;
                     continue;
                 }
                 let cigar = htsjdk_cram::read_features::cigar_for_read_features(
                     &record.read_features,
                     record.read_length,
                 );
+                first = first.min(record.alignment_start);
+                last = last.max(record.alignment_start + cigar.reference_length() as i32 - 1);
+                records.push((record, cigar));
+            }
+            let (first, last) = (first.max(1), last.min(contig_length));
+            let reference_bases = if first <= last {
+                reference
+                    .region_bases(&name, first as usize - 1, (last + 1 - first) as usize)
+                    .ok_or_else(no_bases)?
+                    .0
+            } else {
+                Vec::new()
+            };
+            for (record, cigar) in records {
+                let unknown = record.flags.cram & htsjdk_cram::record_flags::CF_UNKNOWN_BASES != 0;
+                let read_bases = htsjdk_cram::read_features::restore_read_bases(
+                    &record.read_features,
+                    unknown,
+                    record.alignment_start,
+                    record.read_length,
+                    &reference_bases,
+                    first - 1,
+                    &matrix,
+                )
+                .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
+                bases += read_bases.len() as i64;
                 for block in
                     htsjdk_bam::alignment_block::alignment_blocks(&cigar, record.alignment_start)
                 {
-                    for i in 0..block.length {
-                        let read_base = read_bases.get((block.read_start - 1 + i) as usize);
-                        let reference_base =
-                            reference_bases.get((block.reference_start - 1 + i) as usize);
-                        if let (Some(read_base), Some(reference_base)) = (read_base, reference_base)
-                        {
-                            if !htsjdk_bam::sequence::bases_equal(*read_base, *reference_base) {
-                                mismatches += 1;
-                            }
-                        }
-                    }
+                    // From where the reference starts, for a block placed before the contig.
+                    let before = (first - block.reference_start).max(0);
+                    let of_read = read_bases
+                        .iter()
+                        .skip((block.read_start - 1 + before) as usize);
+                    let of_reference = reference_bases
+                        .iter()
+                        .skip((block.reference_start + before - first) as usize);
+                    mismatches += of_read
+                        .zip(of_reference)
+                        .take((block.length - before).max(0) as usize)
+                        .filter(|(base, reference)| {
+                            !htsjdk_bam::sequence::bases_equal(**base, **reference)
+                        })
+                        .count() as i64;
                 }
             }
         }
@@ -14619,9 +14325,9 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
 /// Both of those refusals happen after the writer exists, which is why they leave the same three
 /// empty files a refused traversal does.
 ///
-/// The two feature inputs are read through once rather than queried. htsjdk's `FeatureDataSource`
-/// queries them by interval and therefore wants an index; nothing in this tool's array reaches an
-/// unindexed one, so the refusal that would produce is not modelled here rather than guessed at.
+/// The two feature inputs are read through once rather than queried at each locus, so one without
+/// an index is refused in the order `handlePosition` queries them: the mask first only when it has
+/// the priority.
 pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
     streamed_first(|stream| fasta_alternate_reference_maker_run(parser, stream))
 }
@@ -14643,7 +14349,7 @@ fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome
 
     let open = |path: &str| {
         VcfInput::open(path, stream, |path| {
-            feature_vcf(path).map(|file| (String::new(), file))
+            feature_vcf(path).map(|(_, file)| (String::new(), file))
         })
     };
     let mut variants = open(&variant)?;
@@ -14697,11 +14403,20 @@ fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome
     });
     let outputs = written_reference(&output, width, |out| {
         alternate::check_arguments(&arguments, &samples)
-            .map_err(alternate::AlternateError::Argument)
-            .and_then(|()| {
-                let priority = arguments.mask_priority;
-                alternate::run_over(&mut source, &intervals, width, &sites, priority, out)
-            })
+            .map_err(|error| alternate_maker_error(alternate::AlternateError::Argument(error)))?;
+        let priority = arguments.mask_priority;
+        let mut queried = [Some(&variant), mask_path.as_ref()];
+        if priority {
+            queried.reverse();
+        }
+        if let Some(path) = queried
+            .into_iter()
+            .flatten()
+            .find(|path| !has_feature_index(path))
+        {
+            return Err(unqueryable(path));
+        }
+        alternate::run_over(&mut source, &intervals, width, &sites, priority, out)
             .map_err(alternate_maker_error)
     })?;
     write_beside(&output, &outputs)?;
@@ -14715,26 +14430,83 @@ pub(crate) fn tmp_dir(parser: &Parser) -> std::path::PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// `--alleles`, with `--force-call-filtered-alleles`: the records to force-call.
+/// `--alleles`, with `--force-call-filtered-alleles`: the records to force-call over `traversal`.
 pub(crate) fn given_alleles(
     parser: &Parser,
+    tool: &str,
+    traversal: &[gatk_engine::interval::SimpleInterval],
 ) -> Result<Option<gatk_tools::given_alleles::GivenAlleles>, Thrown> {
     let Some(path) = argument(parser, "alleles") else {
         return Ok(None);
     };
-    let (records, _) = feature_variants(&path)?;
+    let filtered = flag(parser, "force-call-filtered-alleles");
+    let records = records_near(parser, tool, &path, traversal, |record| {
+        // `splitVariantContextToBiallelics` looks for a het without the reference.
+        if record.alleles.len() > 2 && (filtered || !record.is_filtered()) {
+            (record.genotypes.try_get()).map_err(|error| unread_genotypes(record, error))?;
+        }
+        Ok(record.clone())
+    })?;
     Ok(Some(gatk_tools::given_alleles::GivenAlleles::new(
-        records,
-        flag(parser, "force-call-filtered-alleles"),
+        records, filtered,
     )))
+}
+
+/// What `keep` makes of the records of a `FeatureInput<VariantContext>` that a caller asks for at
+/// each locus of `traversal` and over each of its regions' padded spans.
+// shortcut: they are read at once, as far as the last query may read, and held; ask where the
+// caller is when a malformed line of the last kilobase, or a genome of records, matters.
+pub(crate) fn records_near<T>(
+    parser: &Parser,
+    tool: &str,
+    path: &str,
+    traversal: &[gatk_engine::interval::SimpleInterval],
+    mut keep: impl FnMut(&htsjdk_vcf::variant::VariantContext) -> Result<T, Thrown>,
+) -> Result<Vec<T>, Thrown> {
+    /// How much of a contig is asked for at once.
+    const TILE: i32 = 1_000_000;
+    let mut input = SideVariants::open(parser, tool, path)?;
+    let mut lookup = input.lookup(Calls::Copied).for_reads();
+    let padding = number_or(parser, "assembly-region-padding", 100);
+    let mut near = Vec::new();
+    // Where the last query of the contig ended: what starts there or before was found then.
+    let mut asked: Option<(&str, i32)> = None;
+    for interval in traversal {
+        let contig = &interval.contig[..];
+        let end = interval.end.saturating_add(padding);
+        let mut from = interval.start.saturating_sub(padding).max(1);
+        while from <= end {
+            let before = asked
+                .filter(|(name, _)| *name == contig)
+                .map(|(_, end)| end);
+            from = before.map_or(from, |before| from.max(before + 1));
+            if from > end {
+                break;
+            }
+            let to = end.min(from.saturating_add(TILE - 1));
+            lookup.query(contig, from, to)?;
+            for record in lookup.over(contig, from.into(), to.into()) {
+                if before.is_none_or(|before| record.start > i64::from(before)) {
+                    near.push(keep(record)?);
+                }
+            }
+            asked = Some((contig, to));
+            from = to.saturating_add(1);
+        }
+    }
+    Ok(near)
 }
 
 /// The callers' variant resources: the overlap annotator's names with their records (the
 /// comparisons, then dbSNP under `DB`), dbSNP's records for the rsID, and `--population-callset`
-/// with `--num-reference-samples-if-no-call`.
+/// with `--num-reference-samples-if-no-call`, about `traversal`. What a query refuses is left in
+/// `refused`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn variant_resources(
     parser: &Parser,
+    tool: &str,
+    traversal: &[gatk_engine::interval::SimpleInterval],
+    refused: &Refused,
 ) -> Result<
     (
         Vec<String>,
@@ -14745,17 +14517,10 @@ pub(crate) fn variant_resources(
 > {
     let comps = tagged_values(parser, "comparison");
     let dbsnp = argument(parser, "dbsnp");
-    // A tabix file is read as the calls advance; any other is indexed by position in memory.
-    let records = |path: &str| -> Result<gatk_tools::hc_genotyping::FeatureRecords, Thrown> {
-        let cursor = std::path::Path::new(&format!("{path}.tbi"))
-            .is_file()
-            .then(|| dbsnp_cursor(path))
-            .flatten();
-        let records = match cursor {
-            Some(cursor) => cursor,
-            None => gatk_tools::genotype_gvcfs::Dbsnp::new(feature_variants(path)?.0),
-        };
-        Ok(std::rc::Rc::new(records))
+    let records = |path: &str| -> Result<std::rc::Rc<dyn OverlapInput>, Thrown> {
+        Ok(std::rc::Rc::new(SideRecords::open(
+            parser, tool, path, refused,
+        )?))
     };
     let dbsnp_records = dbsnp.as_deref().map(records).transpose()?;
     let mut comp_records = Vec::new();
@@ -14764,9 +14529,8 @@ pub(crate) fn variant_resources(
     }
     let overlaps = overlap_map(&comps, dbsnp.as_deref())?;
     let names = overlaps.iter().map(|(_, name, _)| name.clone()).collect();
-    let resources = gatk_tools::hc_genotyping::VariantResources {
-        overlaps: overlaps
-            .iter()
+    let resources = gatk_tools::hc_genotyping::VariantResources::new(
+        (overlaps.iter())
             .filter_map(|(_, _, source)| {
                 comp_records
                     .get(*source)
@@ -14774,8 +14538,8 @@ pub(crate) fn variant_resources(
                     .cloned()
             })
             .collect(),
-        dbsnp: dbsnp_records,
-    };
+        dbsnp_records,
+    );
     let population = match argument(parser, "population-callset") {
         Some(path) => Some(gatk_tools::population_priors::PopulationPriors {
             records: {
@@ -14783,9 +14547,10 @@ pub(crate) fn variant_resources(
                     String,
                     std::collections::HashMap<_, Vec<_>>,
                 > = Default::default();
-                for vc in feature_variants(&path)?.0 {
-                    let record = gatk_tools::calculate_genotype_posteriors::record_from_vc(&vc);
-                    let starts = records.entry(vc.contig).or_default();
+                for (contig, record) in records_near(parser, tool, &path, traversal, |site| {
+                    Ok((site.contig.clone(), supporting_record(site, true)?))
+                })? {
+                    let starts = records.entry(contig).or_default();
                     starts.entry(record.start).or_default().push(record);
                 }
                 records
@@ -14798,53 +14563,11 @@ pub(crate) fn variant_resources(
 }
 
 /// A `FeatureInput<VariantContext>`: the file's records and the samples its header declares.
-///
-/// The codec is chosen as `FeatureManager` chooses it, by content for a VCF and by name for a BED,
-/// and a file no codec claims is the same refusal `IndexFeatureFile` gives.
 fn feature_variants(
     path: &str,
 ) -> Result<(Vec<htsjdk_vcf::variant::VariantContext>, Vec<String>), Thrown> {
-    let file = feature_vcf(path)?;
+    let (_, file) = feature_vcf(path)?;
     Ok((file.records, file.header.samples))
-}
-
-/// [`feature_variants`]' file.
-fn feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-    if gatk_tools::feature_codec::codec_for(path).is_none() {
-        return Err(Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: path.to_string(),
-            }
-            .message(),
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: path.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    if !crate::bcf::is_bcf(path) {
-        crate::bcf::note_vcf(path);
-    }
-    let text = if crate::bcf::is_bcf(path) {
-        crate::bcf::read_as_text(path)?
-    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })?
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    parsed_vcf(path, &text)
 }
 
 /// What `FastaAlternateReferenceMaker` refused with, told apart by whose refusal it is.
@@ -15287,31 +15010,14 @@ pub fn print_distant_mates(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let (bytes, bai) = gatk_tools::print_distant_mates::print_distant_mates_with(
-            &source, &options, &filter, level, deflater,
-        )
-        .map_err(reads_traversal_error)?;
-        return write_bam(parser, &output, &bytes, bai);
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
     let tmp_dir = argument(parser, "tmp-dir").map_or_else(std::env::temp_dir, Into::into);
-    let written = gatk_tools::print_distant_mates::print_distant_mates_to(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        &tmp_dir,
-        level,
-        deflater,
-        flag(parser, "create-output-bam-md5"),
-    )
-    .map_err(reads_traversal_error)?
-    .map_err(|error| could_not_write(&output, error))?;
-    write_bam_companions(parser, &output, written)
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::print_distant_mates::print_distant_mates_to(
+            path, &source, &options, &filter, &tmp_dir, level, deflater, md5,
+        )
+        .map_err(reads_traversal_error)?
+        .map_err(|error| could_not_write(&output, error))
+    })
 }
 
 /// `CompareIntervalLists.doWork`: two interval lists, and whether they cover the same bases.
@@ -15408,24 +15114,18 @@ pub fn fix_misencoded_base_quality_reads(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    let outcome =
-        gatk_tools::fix_misencoded_base_quality_reads::fix_misencoded_base_quality_reads_with(
-            &source, &options, &filter, level, deflater,
+    let refused =
+        |refusal: gatk_tools::fix_misencoded_base_quality_reads::MisencodedError| Thrown {
+            failure: Failure::User,
+            exception: refusal.class(),
+            message: Some(refusal.message()),
+        };
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::fix_misencoded_base_quality_reads::fix_misencoded_base_quality_reads_to(
+            path, &source, &options, &filter, level, deflater, md5,
         )
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let (bytes, bai) = match outcome {
-        Ok(written) => written,
-        Err(refusal) => {
-            return Err(Thrown {
-                failure: Failure::User,
-                exception: refusal.class(),
-                message: Some(refusal.message()),
-            })
-        }
-    };
-
-    write_bam(parser, &output, &bytes, bai)
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, refused))
+    })
 }
 
 /// `UnmarkDuplicates.apply`, which clears one flag bit and writes the read back.
@@ -15453,36 +15153,26 @@ pub fn unmark_duplicates(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let (bytes, bai) = gatk_tools::unmark_duplicates::unmark_duplicates_with(
-            &source, &options, &filter, level, deflater,
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::unmark_duplicates::unmark_duplicates_to(
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            level,
+            deflater,
+            md5,
         )
-        .map_err(reads_traversal_error)?;
-        return write_bam(parser, &output, &bytes, bai);
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written = gatk_tools::unmark_duplicates::unmark_duplicates_to(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        level,
-        deflater,
-        flag(parser, "create-output-bam-md5"),
-    );
-    match written {
-        Ok(written) => write_bam_companions(parser, &output, written),
-        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-            Err(reads_traversal_error(error))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Refusal(never)) => match never {},
-    }
+        .map_err(|error| {
+            rewrite_failure(
+                &output,
+                error,
+                reads_traversal_error,
+                |never| match never {},
+            )
+        })
+    })
 }
 
 /// `RevertBaseQualityScores`, which is `UnmarkDuplicates`' plumbing with an abort in the middle.
@@ -15512,7 +15202,6 @@ pub fn revert_base_quality_scores(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
     // Two exceptions, two handlers: the tool's own `UserException` is decorated and exits at
     // two, while `fastqToPhred`'s `IllegalArgumentException` is a bug rather than a refusal and
     // prints its class before the message at three.
@@ -15523,40 +15212,12 @@ pub fn revert_base_quality_scores(parser: &Parser) -> Outcome {
             Thrown::non_user(refusal.class(), refusal.message())
         }
     };
-    if !output.ends_with(".sam") && !output.ends_with(".cram") {
-        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
-        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-        reads_output::cram_minor_version(parser)?;
-        let written = match gatk_tools::revert_base_quality_scores::revert_base_quality_scores_to(
-            std::path::Path::new(&output),
-            &source,
-            &options,
-            &filter,
-            level,
-            deflater,
-            flag(parser, "create-output-bam-md5"),
-        ) {
-            Ok(written) => written,
-            Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-                return Err(reads_traversal_error(error))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => {
-                return Err(refused(refusal))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-                return Err(could_not_write(&output, error))
-            }
-        };
-        return write_bam_companions(parser, &output, written);
-    }
-    let run = gatk_tools::revert_base_quality_scores::revert_base_quality_scores_with(
-        &source, &options, &filter, level, deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    match run {
-        Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-        Err(refusal) => Err(refused(refusal)),
-    }
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::revert_base_quality_scores::revert_base_quality_scores_to(
+            path, &source, &options, &filter, level, deflater, md5,
+        )
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, refused))
+    })
 }
 
 /// `AddOriginalAlignmentTags`, the first of the archetype that writes TAGS rather than changing
@@ -15585,41 +15246,16 @@ pub fn add_original_alignment_tags(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let run = gatk_tools::add_original_alignment_tags::add_original_alignment_tags_with(
-            &source, &options, &filter, level, deflater,
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::add_original_alignment_tags::add_original_alignment_tags_to(
+            path, &source, &options, &filter, level, deflater, md5,
         )
-        .map_err(reads_traversal_error)?;
-        return match run {
-            Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-            Err(refusal) => Err(Thrown::non_user(refusal.class(), refusal.message())),
-        };
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written = gatk_tools::add_original_alignment_tags::add_original_alignment_tags_to(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        level,
-        deflater,
-        flag(parser, "create-output-bam-md5"),
-    );
-    match written {
-        Ok(written) => write_bam_companions(parser, &output, written),
-        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-            Err(reads_traversal_error(error))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => {
-            Err(Thrown::non_user(refusal.class(), refusal.message()))
-        }
-    }
+        .map_err(|error| {
+            rewrite_failure(&output, error, reads_traversal_error, |refusal| {
+                Thrown::non_user(refusal.class(), refusal.message())
+            })
+        })
+    })
 }
 
 /// `AddFlowBaseQuality`: a record transform whose per-read work is the flow matrix of
@@ -15653,15 +15289,12 @@ pub fn add_flow_base_quality(parser: &Parser) -> Outcome {
         replace_quality_mode: flag(parser, "replace-quality-mode"),
         flow: flow_arguments(parser),
     };
-    let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::add_flow_base_quality::add_flow_base_quality_with(
-        &source, &options, &filter, &settings, level, deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    match run {
-        Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-        Err(refusal) => Err(flow_refusal(refusal)),
-    }
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::add_flow_base_quality::add_flow_base_quality_to(
+            path, &source, &options, &filter, &settings, level, deflater, md5,
+        )
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, flow_refusal))
+    })
 }
 
 /// `AddFlowSNVQuality`: the sibling of `AddFlowBaseQuality` over the same flow matrix, whose
@@ -15703,15 +15336,12 @@ pub fn add_flow_snv_quality(parser: &Parser) -> Outcome {
         output_quality_attribute: scalar(parser, "output-quality-attribute"),
         flow: flow_arguments(parser),
     };
-    let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::add_flow_snv_quality::add_flow_snv_quality_with(
-        &source, &options, &filter, &settings, level, deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    match run {
-        Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-        Err(refusal) => Err(flow_refusal(refusal)),
-    }
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::add_flow_snv_quality::add_flow_snv_quality_to(
+            path, &source, &options, &filter, &settings, level, deflater, md5,
+        )
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, flow_refusal))
+    })
 }
 
 /// `FlowPairHMMAlignReadsToHaplotypes` with the `FlowBased` engine: every read scored against
@@ -15724,6 +15354,7 @@ pub fn add_flow_snv_quality(parser: &Parser) -> Outcome {
 pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
     use gatk_tools::flow_based_read::{read_group_info, FlowRead};
     use gatk_tools::flow_pairhmm_align_reads_to_haplotypes as align;
+    use std::io::Write;
     let ReadWalkerStart {
         source,
         header,
@@ -15735,7 +15366,9 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
     })?;
     let filter = read_filter(parser, &filters, &header)?;
     // The writer opens its file before anything else can fail.
-    write_file(&output, b"")?;
+    let output_failed =
+        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+    let mut file = output_file::open(std::path::Path::new(&output)).map_err(output_failed)?;
     let fasta_path = argument(parser, "haplotypes").unwrap_or_default();
     let fasta = std::fs::read_to_string(&fasta_path).map_err(|error| {
         Thrown::non_user(
@@ -15799,16 +15432,20 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
         })
     };
 
-    let reads = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
+    let concise = flag(parser, "concise-output-format");
+    let mut reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
         .map_err(reads_traversal_error)?;
-    let mut rows: Vec<(String, Vec<f64>)> = Vec::new();
-    let mut chunks: Vec<&[htsjdk_bam::record::BamRecord]> =
-        reads.chunks(align::BUFFER_SIZE_LIMIT).collect();
-    if reads.len() % align::BUFFER_SIZE_LIMIT == 0 {
-        chunks.push(&[]);
-    }
-    for chunk in chunks {
-        let (flow_order, max_class) = match chunk.first() {
+    let mut more = true;
+    let buffers = std::iter::from_fn(|| {
+        more.then(|| {
+            let buffer: Result<Vec<_>, _> = reads.by_ref().take(align::BUFFER_SIZE_LIMIT).collect();
+            // The buffer the traversal ends in is scored too, be it empty.
+            more = matches!(&buffer, Ok(reads) if reads.len() == align::BUFFER_SIZE_LIMIT);
+            buffer.map_err(reads_traversal_error)
+        })
+    });
+    let score = |reads: Vec<BamRecord>| -> Result<String, Thrown> {
+        let (flow_order, max_class) = match reads.first() {
             Some(first) => {
                 let info = read_group_info(first, &header).map_err(flow_refusal)?;
                 (cycle_order(&info.flow_order)?, info.max_class)
@@ -15831,8 +15468,8 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
                 }
             }
         };
-        let mut flow_reads = Vec::with_capacity(chunk.len());
-        for read in chunk {
+        let mut flow_reads = Vec::with_capacity(reads.len());
+        for read in &reads {
             let mut flow_read =
                 FlowRead::new(read, &flow_order, max_class, &flow).map_err(flow_refusal)?;
             flow_read.apply_alignment().map_err(flow_refusal)?;
@@ -15850,20 +15487,40 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
                 )
             })?);
         }
-        for (read, flow_read) in chunk.iter().zip(&flow_reads) {
-            let scores = flow_haplotypes
+        let mut rows = String::new();
+        let mut likely = 0;
+        for (read, flow_read) in reads.iter().zip(&flow_reads) {
+            let mut scorer = align::Scorer::new(flow_read, optimized, likely);
+            let scores: Vec<f64> = flow_haplotypes
                 .iter()
-                .map(|haplotype| align::exact_length_score(haplotype, flow_read, optimized))
+                .map(|haplotype| scorer.score(haplotype, 0..haplotype.key.len()))
                 .collect();
-            rows.push((read.read_name.clone(), scores));
+            likely = scorer.likely;
+            rows += &if concise {
+                align::concise_row(&read.read_name, &align::concise(&haplotypes, &scores))
+            } else {
+                align::expanded_row(&read.read_name, &scores)
+            };
+            rows.push('\n');
         }
-    }
-    let text = if flag(parser, "concise-output-format") {
-        align::concise_file(&haplotypes, &rows)
-    } else {
-        align::expanded_file(&haplotypes, &rows)
+        Ok(rows)
     };
-    write_file(&output, text.as_bytes())?;
+    let mut head = Some(if concise {
+        align::CONCISE_HEADER.to_string()
+    } else {
+        align::expanded_header(&haplotypes)
+    });
+    gatk_tools::in_order::each_in_order_apart(
+        gatk_tools::in_order::threads(),
+        buffers,
+        score,
+        |rows| {
+            let rows = rows?;
+            let head = head.take().map_or(String::new(), |head| head + "\n");
+            file.write_all((head + &rows).as_bytes())
+                .map_err(output_failed)
+        },
+    )?;
     Ok(None)
 }
 
@@ -15874,6 +15531,7 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
 /// The GVCF reference-confidence mode is not ported.
 pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
     use gatk_tools::flow_feature_mapper as mapper;
+    use gatk_tools::in_order;
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
     use htsjdk_vcf::variant::Value;
     let ReadWalkerStart {
@@ -15945,28 +15603,6 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
         ),
         None => None,
     };
-    let reads = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(reads_traversal_error)?;
-    let mut entries = Vec::with_capacity(reads.len());
-    for read in &reads {
-        let contig = usize::try_from(read.reference_index)
-            .ok()
-            .and_then(|at| header.sequences.get(at))
-            .map(|sequence| sequence.name.clone())
-            .unwrap_or_else(|| "*".to_string());
-        let end = read.alignment_start + read.cigar.reference_length() as i32 - 1;
-        let bases = match reference.as_mut() {
-            Some(reference) => reference
-                .query(&contig, read.alignment_start, end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            None => Vec::new(),
-        };
-        entries.push(mapper::ReadWithReference {
-            read,
-            contig,
-            reference: bases,
-        });
-    }
 
     // makeVCFHeader, which the writer sorts.
     let compound =
@@ -16112,10 +15748,30 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
     let mut vcf_header = htsjdk_vcf::header::VcfHeader::new();
     vcf_header.lines = unique;
 
-    let features = mapper::map_features(&entries, &header, &settings).map_err(flow_refusal)?;
-    let mut records = Vec::with_capacity(features.len());
-    for feature in &features {
-        let read = entries[feature.read].read;
+    apply_sites_only(parser, &mut vcf_header, &mut []);
+    let encoder = lenient_encoder(flag(parser, "lenient"), &vcf_header);
+    // What every record says of its feature, the first two once the reads over it are counted.
+    const KEYS: [&str; 12] = [
+        "X_FILTERED_COUNT",
+        "X_READ_COUNT",
+        "X_RN",
+        "X_SCORE",
+        "X_FLAGS",
+        "X_MAPQ",
+        "X_CIGAR",
+        "X_FC1",
+        "X_FC2",
+        "X_LENGTH",
+        "X_EDIST",
+        "X_INDEX",
+    ];
+    // A feature's record but for its counts, written by way of `record`, which is made once for
+    // many features and has the keys.
+    let uncounted = |record: &mut htsjdk_vcf::variant::VariantContext,
+                     entry: &mapper::ReadWithReference,
+                     feature: &mapper::MappedFeature|
+     -> Result<UncountedRecord, Thrown> {
+        let read = &entry.read;
         let reference_allele = htsjdk_vcf::allele::Allele::create(&[feature.ref_base], true)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
         let alternate_bases: &[u8] =
@@ -16126,35 +15782,32 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
             };
         let alternate = htsjdk_vcf::allele::Allele::create(alternate_bases, false)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
-        let mut record = htsjdk_vcf::variant::VariantContext::new(
-            &feature.contig,
-            feature.start as i64,
-            vec![reference_allele, alternate],
-        );
+        record.contig.clear();
+        record.contig.push_str(&entry.contig);
+        record.start = i64::from(feature.start);
+        record.alleles.clear();
+        record.alleles.extend([reference_allele, alternate]);
         let int = |value: i32| Value::Int(i64::from(value));
-        let mut attributes: Vec<(String, Value)> = vec![
-            ("X_RN".to_string(), Value::Str(read.read_name.clone())),
-            (
-                "X_SCORE".to_string(),
-                Value::Str(gatk_engine::java_format::format_decimals(feature.score, 5)),
-            ),
-            ("X_FLAGS".to_string(), Value::Int(i64::from(read.flags))),
-            (
-                "X_MAPQ".to_string(),
-                Value::Int(i64::from(read.mapping_quality)),
-            ),
-            ("X_CIGAR".to_string(), Value::Str(read.cigar.to_text())),
-            ("X_READ_COUNT".to_string(), int(feature.read_count)),
-            ("X_FILTERED_COUNT".to_string(), int(feature.filtered_count)),
-            ("X_FC1".to_string(), int(feature.non_ident_m_bases_on_read)),
-            ("X_FC2".to_string(), int(feature.features_on_read)),
-            (
-                "X_LENGTH".to_string(),
-                Value::Int(read.read_bases.len() as i64),
-            ),
-            ("X_EDIST".to_string(), int(feature.ref_edit_distance)),
-            ("X_INDEX".to_string(), int(feature.index)),
+        let score = gatk_engine::java_format::format_decimals(feature.score, 5);
+        let values = [
+            Value::Missing,
+            Value::Missing,
+            Value::Str(read.read_name.clone()),
+            Value::Str(score),
+            Value::Int(i64::from(read.flags)),
+            Value::Int(i64::from(read.mapping_quality)),
+            Value::Str(read.cigar.to_text()),
+            int(feature.non_ident_m_bases_on_read),
+            int(feature.features_on_read),
+            Value::Int(read.read_bases.len() as i64),
+            int(feature.ref_edit_distance),
+            int(feature.index),
         ];
+        let attributes = &mut record.attributes;
+        attributes.truncate(KEYS.len());
+        for ((_, place), value) in attributes.iter_mut().zip(values) {
+            *place = value;
+        }
         if settings.smq_size.is_some() {
             attributes.push(("X_SMQ_LEFT".to_string(), int(feature.smq_left)));
             attributes.push(("X_SMQ_RIGHT".to_string(), int(feature.smq_right)));
@@ -16164,35 +15817,46 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
             attributes.push(("X_SMQ_RIGHT_MEAN".to_string(), int(feature.smq_right_mean)));
         }
         for attribute in &settings.copy_attributes {
-            let Ok(name) = <[u8; 2]>::try_from(attribute.name.as_bytes()) else {
-                continue;
+            let legal =
+                |name: &[u8; 2]| name[0].is_ascii_alphabetic() && name[1].is_ascii_alphanumeric();
+            let name = <[u8; 2]>::try_from(attribute.name.as_bytes())
+                .ok()
+                .filter(legal);
+            let Some(name) = name else {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalArgumentException",
+                    illegal_attribute(&attribute.name),
+                ));
             };
-            let Some(value) = read.tags.get(htsjdk_bam::tag::Tag::new(&name)) else {
+            if read.tags.get(htsjdk_bam::tag::Tag::new(&name)).is_none() {
                 continue;
-            };
-            use htsjdk_bam::tag::TagValue;
+            }
             let key = attribute.key(&settings.copy_attribute_prefix);
-            let limitation = || {
+            let mismatch = || {
                 Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!("--copy-attr {key}: this tag's value is not converted by the port. This message is the port's own and not GATK's."),
+                    "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch",
+                    format!("Attribute {} not of (or convertible to) type integer", attribute.name),
                 )
             };
-            // Every kind goes through the tag's `toString()`, a number of the kind asked for aside,
-            // which its own text gives back.
-            let text = match value {
-                TagValue::Str(text) => text.clone(),
-                TagValue::Int(number) => number.to_string(),
-                TagValue::Char(c) => (*c as char).to_string(),
-                TagValue::Float(number) => java_float_to_string(*number),
-                _ => return Err(limitation()),
-            };
             let converted = match attribute.kind.as_str() {
-                "Integer" => Value::Int(text.parse().map_err(|_| limitation())?),
-                "Float" => Value::Str(java_float_to_string(
-                    text.parse().map_err(|_| limitation())?,
-                )),
-                _ => Value::Str(text),
+                "Integer" => {
+                    let number = gatk_readfilter::attribute_as_integer(read, &name).flatten();
+                    Value::Int(i64::from(number.ok_or_else(mismatch)?))
+                }
+                "Float" => {
+                    let number = gatk_readfilter::attribute_as_float(read, &name).flatten();
+                    Value::Str(java_float_to_string(number.ok_or_else(mismatch)?))
+                }
+                _ => {
+                    let text =
+                        gatk_tools::transfer_read_tags::attribute_as_string(read, &attribute.name);
+                    Value::Str(text.ok_or_else(|| {
+                        Thrown::non_user(
+                            PORT_LIMITATION,
+                            format!("--copy-attr {key}: GATK writes the address of an array, which no run repeats. This message is the port's own and not GATK's."),
+                        )
+                    })?)
+                }
             };
             attributes.push((key, converted));
         }
@@ -16209,13 +15873,114 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
         if feature.adjacent_ref_diff {
             attributes.push(("X_ADJACENT_REF_DIFF".to_string(), Value::Bool(true)));
         }
-        record.attributes = attributes;
-        records.push(record);
-    }
-    apply_sites_only(parser, &mut vcf_header, &mut records);
-    let text = write_vcf_honouring_lenient(parser, &vcf_header, &records)?;
-    write_unsharded_variant_output(parser, &output, &text)?;
+        // Where the counts go, two characters that nothing in the record holds.
+        let held = |mark| {
+            let mut values = attributes.iter().map(|(_, value)| value);
+            values.any(|value| matches!(value, Value::Str(text) if text.contains(mark)))
+        };
+        let mut unheld = ('\0'..).filter(|mark| !held(*mark));
+        let marks = [(); 2].map(|()| unheld.next().expect("more characters than a read holds"));
+        for ((_, place), mark) in attributes.iter_mut().zip(marks) {
+            *place = Value::Str(mark.to_string());
+        }
+        let mut line = String::with_capacity(256);
+        encoder
+            .encode_into(record, &mut line)
+            .map_err(encode_refusal)?;
+        line.push('\n');
+        Ok(UncountedRecord { line, marks })
+    };
+
+    // `HaplotypeCallerEngine.makeVCFWriter` and this tool build their writer with
+    // `GATKVariantContextUtils.createVCFWriter`, which knows nothing of `--max-variants-per-shard`.
+    let mut out = vcf_stream::VcfStream::open(parser, &output, &vcf_header.write());
+    let mut line = String::new();
+    let mut write = |features: Vec<mapper::Counted<Result<UncountedRecord, Thrown>>>| {
+        for feature in features {
+            let record = feature.made?;
+            line.clear();
+            let mut rest = record.line.as_str();
+            let counts = [feature.filtered_count, feature.read_count];
+            for (mark, count) in record.marks.into_iter().zip(counts) {
+                // Not there where `--copy-attr` made another value of that key.
+                if let Some((before, after)) = rest.split_once(mark) {
+                    line.push_str(before);
+                    line.push_str(&count.to_string());
+                    rest = after;
+                }
+            }
+            line.push_str(rest);
+            out.write_line(&line);
+        }
+        Ok(())
+    };
+    let mut contigs: std::collections::HashMap<i32, std::sync::Arc<str>> = Default::default();
+    let reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
+        .map_err(reads_traversal_error)?;
+    let reads = reads.filter(|read| !matches!(read, Ok(read) if !settings.takes(read)));
+    let entries = reads.map(|read| {
+        let read = read.map_err(reads_traversal_error)?;
+        let contig = contigs
+            .entry(read.reference_index)
+            .or_insert_with(|| {
+                usize::try_from(read.reference_index)
+                    .ok()
+                    .and_then(|at| header.sequences.get(at))
+                    .map_or("*", |sequence| sequence.name.as_str())
+                    .into()
+            })
+            .clone();
+        let end = read.alignment_start + read.cigar.reference_length() as i32 - 1;
+        let bases = match reference.as_mut() {
+            Some(reference) => reference
+                .query_windowed(&contig, read.alignment_start, end)
+                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+            None => Vec::new(),
+        };
+        Ok(mapper::ReadWithReference {
+            read,
+            contig,
+            end,
+            reference: bases,
+        })
+    });
+    let mut mapping = mapper::Mapper::new(&settings);
+    in_order::each_in_order_apart(
+        in_order::threads(),
+        in_order::batches(entries),
+        |entries: Vec<mapper::ReadWithReference>| {
+            let mut record = htsjdk_vcf::variant::VariantContext::new("", 0, Vec::new());
+            record.attributes = KEYS.map(|key| (key.to_string(), Value::Missing)).to_vec();
+            let mut scored = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let features = mapper::scored_features(&entry, &header, &settings);
+                let made = features.map(|features| {
+                    let features = features.iter();
+                    let made = features
+                        .map(|feature| (feature.start, uncounted(&mut record, &entry, feature)));
+                    made.collect()
+                });
+                scored.push((mapper::QueuedRead::from(entry), made));
+            }
+            scored
+        },
+        |scored| {
+            for (read, features) in scored {
+                write(mapping.add(read, features).map_err(flow_refusal)?)?;
+            }
+            Ok(())
+        },
+    )?;
+    write(mapping.finish().map_err(flow_refusal)?)?;
+    out.finish()?;
     Ok(None)
+}
+
+/// A record of `FlowFeatureMapper` with a mark where its filtered count goes, and another where its
+/// read count goes.
+struct UncountedRecord {
+    line: String,
+    marks: [char; 2],
 }
 
 /// A floating-point argument with the tool's own default where it was not given.
@@ -16516,12 +16281,13 @@ pub fn ground_truth_scorer(parser: &Parser) -> Outcome {
     }
     let prior = match argument(parser, "genome-prior") {
         Some(path) => {
-            let text = std::fs::read_to_string(&path).map_err(|_| {
+            let bytes = std::fs::read(&path).map_err(|_| {
                 Thrown::non_user(
                     "org.broadinstitute.hellbender.exceptions.GATKException",
                     format!("failed to open genome-prior file: {path}"),
                 )
             })?;
+            let text = String::from_utf8_lossy(&bytes);
             Some(gts::GenomePrior::parse(&text).map_err(|error| {
                 if error.class.is_empty() {
                     Thrown::non_user(
@@ -16539,19 +16305,16 @@ pub fn ground_truth_scorer(parser: &Parser) -> Outcome {
         None => None,
     };
     let add_mean_call = flag(parser, "add-mean-call");
-    let mut csv = String::new();
     let mut fields: Vec<&str> = gts::CSV_FIELD_ORDER_BASIC.to_vec();
     if add_mean_call {
         fields.extend(gts::MEAN_CALL_COLUMNS);
     }
-    csv.push_str(&fields.join(","));
-    csv.push('\n');
+    let mut csv = CsvOutput::create(&output)?;
+    csv.row(&fields.join(","))?;
     let report_path = argument(parser, "report-file");
     let quality_percentiles = scalar(parser, "quality-percentiles")
         .unwrap_or_else(|| gts::DEFAULT_QUALITY_PERCENTILES.to_string());
-    let mut qual_report = report_path.as_ref().map(|_| gts::QualReport::default());
-    let mut percentiles: Option<Vec<gts::PercentileReport>> =
-        report_path.as_ref().map(|_| Vec::new());
+    let mut report = report_path.as_ref().map(|_| gts::Report::default());
 
     let traversed = ground_truth_scorer_traverse(
         parser,
@@ -16561,34 +16324,32 @@ pub fn ground_truth_scorer(parser: &Parser) -> Outcome {
         &filter,
         prior.as_ref(),
         &mut csv,
-        qual_report.as_mut(),
-        percentiles.as_mut(),
+        report.as_mut(),
         add_mean_call,
     );
 
     // `closeTool`, which runs whether or not the traversal finished.
-    let bytes = if output.ends_with(".gz") {
-        java_gzip(csv.as_bytes(), 6)
-    } else {
-        csv.into_bytes()
-    };
-    write_file(&output, &bytes)?;
-    if let (Some(path), Some(report), Some(percentiles)) =
-        (&report_path, &qual_report, &percentiles)
-    {
-        let text = gts::report_text(
-            report,
-            percentiles,
-            &quality_percentiles,
-            flag(parser, "omit-zeros-from-report"),
-        );
-        write_file(path, text.as_bytes())?;
+    csv.close()?;
+    if let (Some(path), Some(report)) = (&report_path, &report) {
+        std::fs::File::create(path)
+            .and_then(|file| {
+                let mut file = std::io::BufWriter::new(file);
+                gts::write_report(
+                    &mut file,
+                    report,
+                    &quality_percentiles,
+                    flag(parser, "omit-zeros-from-report"),
+                )?;
+                std::io::Write::flush(&mut file)
+            })
+            .map_err(|error| csv_failure(path, error))?;
     }
     traversed?;
     Ok(None)
 }
 
-/// `GroundTruthScorer.apply` over every read the traversal reaches.
+/// `GroundTruthScorer.apply` over every read the traversal reaches: scored on every thread, and
+/// added to the report and the CSV in the reads' order.
 #[allow(clippy::too_many_arguments)]
 fn ground_truth_scorer_traverse(
     parser: &Parser,
@@ -16597,15 +16358,19 @@ fn ground_truth_scorer_traverse(
     intervals: &[gatk_engine::interval::SimpleInterval],
     filter: &Filter,
     prior: Option<&gatk_tools::ground_truth_scorer::GenomePrior>,
-    csv: &mut String,
-    mut qual_report: Option<&mut gatk_tools::ground_truth_scorer::QualReport>,
-    mut percentiles: Option<&mut Vec<gatk_tools::ground_truth_scorer::PercentileReport>>,
+    csv: &mut CsvOutput,
+    mut report: Option<&mut gatk_tools::ground_truth_scorer::Report>,
     add_mean_call: bool,
 ) -> Result<(), Thrown> {
+    use gatk_engine::interval::SimpleInterval;
     use gatk_engine::read_utils;
     use gatk_tools::flow_based_read::FlowRead;
     use gatk_tools::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype;
     use gatk_tools::ground_truth_scorer as gts;
+    use gatk_tools::in_order;
+    use htsjdk_bam::cigar::Op;
+    use htsjdk_bam::tag::{Tag, TagValue};
+    use std::borrow::Cow;
 
     let flow = flow_arguments(parser);
     let use_softclipped = flag(parser, "use-softclipped-bases");
@@ -16616,20 +16381,35 @@ fn ground_truth_scorer_traverse(
     );
     let no_output = flag(parser, "gt-no-output");
     let exclude_zero_flows = flag(parser, "exclude-zero-flows");
-    let features = match argument(parser, "features-file") {
+    // A feature is looked at for its place alone.
+    let features: Option<Result<Vec<Locus>, Thrown>> = match argument(parser, "features-file") {
         Some(path) => {
-            if !has_feature_index(&path) {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    "--features-file without an index is not ported. This message is the port's own and not GATK's."
-                        .to_string(),
-                ));
-            }
-            let (_, text) = open_feature_input(&path)?;
-            Some(parsed_vcf(&path, &text)?.records)
+            let locus = |record: htsjdk_vcf::variant::VariantContext| Locus {
+                contig: record.contig,
+                start: record.start as i32,
+                stop: record.stop as i32,
+            };
+            // Barclay itself makes the `FeatureDataSource`, whose refusal is then an argument's.
+            let (_, text) = open_feature_input(&path).map_err(|_| {
+                Thrown::command_line(format!(
+                    "Argument features-file has a bad value: {path}. Failure constructing \
+                     'FeatureDataSource' from the string '{path}'."
+                ))
+            })?;
+            // Its first query is what an unindexed file refuses, not the opening.
+            Some(match has_feature_index(&path) {
+                true => {
+                    let records = parsed_vcf(&path, &text)?.records.into_iter();
+                    Ok(records.map(locus).collect())
+                }
+                false => Err(feature_queries::unindexed(&path)),
+            })
         }
         None => None,
     };
+    let features = features.as_ref().map(|loci| {
+        (loci.as_deref().map_err(Clone::clone)).map(gatk_engine::contig_spans::ContigSpans::new)
+    });
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
@@ -16637,8 +16417,49 @@ fn ground_truth_scorer_traverse(
         ),
         None => None,
     };
-    let reads = gatk_tools::read_walker::traverse(source, intervals, filter)
+    let contig = |read: &BamRecord| {
+        usize::try_from(read.reference_index)
+            .ok()
+            .and_then(|at| header.sequences.get(at))
+            .map_or("", |sequence| sequence.name.as_str())
+    };
+    // `isSoftClipped`: soft-clipped at exactly one end.
+    let soft_clipped = |read: &BamRecord| {
+        let soft = |element: Option<&htsjdk_bam::cigar::CigarElement>| {
+            element.is_some_and(|element| element.op == Op::S)
+        };
+        soft(read.cigar.elements.first()) != soft(read.cigar.elements.last())
+    };
+
+    // Each read with the start of its window and the reference's bases in it, or the refusal to
+    // read them, which a refusal to clip the read comes before.
+    let reads = gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
         .map_err(reads_traversal_error)?;
+    let mapped = reads.filter(|read| !matches!(read, Ok(read) if read.flags & 0x4 != 0));
+    let windowed = mapped.map(|read| {
+        let read = read.map_err(reads_traversal_error)?;
+        let (mut start, mut end) = (read_utils::start(&read), read_utils::end(&read));
+        if use_softclipped && soft_clipped(&read) {
+            let length = match reference.as_ref() {
+                Some(reference) => reference.sequence_length(contig(&read)).unwrap_or(0) as i32,
+                None => (header.sequences.iter())
+                    .find(|sequence| sequence.name == contig(&read))
+                    .map_or(0, |sequence| sequence.length),
+            };
+            start = read_utils::unclipped_start(&read).max(1);
+            end = read_utils::unclipped_end(&read).min(length);
+        }
+        // Without a reference the context still has its window, over no bases, so the read goes on
+        // to the haplotype its empty bases make.
+        let window = match reference.as_mut() {
+            Some(reference) => reference
+                .query_windowed(contig(&read), start, end)
+                .map_err(|error| Thrown::user(format!("{error:?}"))),
+            None => Ok(Vec::new()),
+        };
+        Ok((read, start, window))
+    });
+
     let period_guard = |bases: &[u8], flow_order: &str| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
@@ -16648,95 +16469,45 @@ fn ground_truth_scorer_traverse(
             ),
         )
     };
-    let clip_failed = |error: gatk_engine::clipping::ClipError| {
-        Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
-    };
-    for read in &reads {
-        if read.flags & 0x4 != 0 {
-            continue;
-        }
-        let contig = usize::try_from(read.reference_index)
-            .ok()
-            .and_then(|at| header.sequences.get(at))
-            .map(|sequence| sequence.name.clone())
-            .unwrap_or_default();
-        // Without a reference the context still has its window, over no bases, so the read goes on
-        // to the haplotype its empty bases make.
-        let contig_length = match reference.as_ref() {
-            Some(reference) => reference.sequence_length(&contig).unwrap_or(0) as i32,
-            None => header
-                .sequences
-                .iter()
-                .find(|sequence| sequence.name == contig)
-                .map_or(0, |sequence| sequence.length),
-        };
-        let (mut window_start, mut window_end) = (read_utils::start(read), read_utils::end(read));
-
-        // `isSoftClipped`: soft-clipped at exactly one end.
-        let first = read.cigar.elements.first().map(|element| element.op);
-        let last = read.cigar.elements.last().map(|element| element.op);
-        let soft = |op: Option<htsjdk_bam::cigar::Op>| op == Some(htsjdk_bam::cigar::Op::S);
-        let clipped = if first.is_some() && (soft(first) != soft(last)) {
-            if use_softclipped {
-                let leading = read_utils::start(read) - read_utils::unclipped_start(read);
-                // `getUnclippedEnd() - getEnd()`: the soft and hard clips at the tail.
-                let trailing: i32 = read
-                    .cigar
-                    .elements
-                    .iter()
-                    .rev()
-                    .take_while(|element| {
-                        matches!(
-                            element.op,
-                            htsjdk_bam::cigar::Op::S | htsjdk_bam::cigar::Op::H
-                        )
-                    })
-                    .map(|element| element.length as i32)
-                    .sum();
-                window_start = (window_start - leading).max(1);
-                window_end = (window_end + trailing).min(contig_length);
-                gatk_engine::clipping::revert_soft_clipped_bases(read, Some(header))
-                    .map_err(clip_failed)?
-            } else {
-                gatk_engine::clipping::hard_clip_soft_clipped_bases(read, Some(header), 0)
-                    .map_err(clip_failed)?
-            }
+    // `apply` on one read, whose row goes to `rows` and what it adds to the report to `added`.
+    let with_report = report.is_some();
+    let score = |(read, window_start, window): (BamRecord, i32, Result<Vec<u8>, Thrown>),
+                 error_values: &mut gts::ErrorValues,
+                 rows: &mut Vec<u8>,
+                 added: &mut gts::ReadReport|
+     -> Result<(), Thrown> {
+        let clipped = if !soft_clipped(&read) {
+            Ok(Cow::Borrowed(&read))
+        } else if use_softclipped {
+            gatk_engine::clipping::revert_soft_clipped_bases(&read, Some(header)).map(Cow::Owned)
         } else {
-            read.clone()
-        };
-        let window = match reference.as_mut() {
-            Some(reference) => reference
-                .query(&contig, window_start, window_end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            None => Vec::new(),
-        };
+            gatk_engine::clipping::hard_clip_soft_clipped_bases(&read, Some(header), 0)
+                .map(Cow::Owned)
+        }
+        .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+        let window = window?;
 
-        if let Some(records) = &features {
-            let (start, end) = (read_utils::start(&clipped), read_utils::end(&clipped));
-            let mut agrees = true;
-            'records: for record in records.iter().filter(|record| {
-                record.contig == contig
-                    && record.start <= i64::from(end)
-                    && record.stop >= i64::from(start)
-            }) {
-                for coordinate in record.start..=record.stop {
-                    let base = match read_utils::read_base_at_reference_coordinate(
-                        &clipped,
-                        coordinate as i32,
-                    ) {
-                        read_utils::BaseAt::Present(base) => base,
-                        read_utils::BaseAt::Absent => {
-                            agrees = false;
-                            break 'records;
-                        }
-                        read_utils::BaseAt::Threw => {
-                            return Err(Thrown::non_user(
-                                "java.lang.ArrayIndexOutOfBoundsException",
-                                "a read base past the end of the read".to_string(),
-                            ))
-                        }
-                    };
-                    let index = coordinate - i64::from(window_start);
+        if let Some(features) = &features {
+            let features = features.as_ref().map_err(Clone::clone)?;
+            let under = SimpleInterval {
+                contig: contig(&read).to_string(),
+                start: read_utils::start(&clipped),
+                end: read_utils::end(&clipped),
+            };
+            for feature in features.overlapping(&under) {
+                for coordinate in feature.start..=feature.stop {
+                    let base =
+                        match read_utils::read_base_at_reference_coordinate(&clipped, coordinate) {
+                            read_utils::BaseAt::Present(base) => base,
+                            read_utils::BaseAt::Absent => return Ok(()),
+                            read_utils::BaseAt::Threw => {
+                                return Err(Thrown::non_user(
+                                    "java.lang.ArrayIndexOutOfBoundsException",
+                                    "a read base past the end of the read".to_string(),
+                                ))
+                            }
+                        };
+                    let index = i64::from(coordinate) - i64::from(window_start);
                     let Some(reference_base) =
                         usize::try_from(index).ok().and_then(|at| window.get(at))
                     else {
@@ -16746,13 +16517,9 @@ fn ground_truth_scorer_traverse(
                         ));
                     };
                     if *reference_base != base {
-                        agrees = false;
-                        break 'records;
+                        return Ok(());
                     }
                 }
-            }
-            if !agrees {
-                continue;
             }
         }
 
@@ -16770,7 +16537,7 @@ fn ground_truth_scorer_traverse(
         let haplotype = FlowHaplotype::new(&window, &info.flow_order)
             .ok_or_else(|| period_guard(&window, &info.flow_order))?;
         if !flow_read.valid {
-            continue;
+            return Ok(());
         }
         let score = gatk_tools::flow_feature_mapper::compute_likelihood_local(
             &flow_read,
@@ -16780,14 +16547,20 @@ fn ground_truth_scorer_traverse(
         .map_err(flow_refusal)?;
         let normalized = score / flow_read.key.len() as f64;
         if normalized < threshold {
-            continue;
+            return Ok(());
         }
-        let errors = gts::error_probabilities(
-            &flow_read,
-            prior,
-            percentiles.as_deref_mut(),
-            exclude_zero_flows,
-        );
+        let errors = gts::error_probabilities(&flow_read, prior);
+        let mut qualities = Vec::with_capacity(errors.len());
+        let mut error_column = Vec::with_capacity(12 * errors.len());
+        for (flow, (error, hmer)) in errors.iter().zip(&flow_read.key).enumerate() {
+            let error = error_values.of(*error);
+            if with_report && !(exclude_zero_flows && *hmer == 0) {
+                added.add_phred(flow, error);
+            }
+            qualities.push(error.quality);
+            error_column.extend_from_slice(error.text.as_bytes());
+            error_column.push(b',');
+        }
         // `getFlowOrder()`: the first four flows of the read's own order.
         let read_flow_order: String = flow_read
             .flow_order
@@ -16805,24 +16578,25 @@ fn ground_truth_scorer_traverse(
             gts::cycle_skip_status(&clipped.read_bases, &cigar, &window, &read_flow_order)
                 .map_err(|guard| period_guard(&guard.bases, &read_flow_order))?;
         let reverse = clipped.flags & 0x10 != 0;
-        if cycle_skip != gts::CycleSkipStatus::CS {
-            if let Some(report) = qual_report.as_deref_mut() {
-                let reference_key = FlowHaplotype::new(&window, &read_flow_order)
-                    .ok_or_else(|| period_guard(&window, &read_flow_order))?;
-                gts::add_to_qual_report(
-                    report,
-                    &flow_read.key,
-                    &reference_key.key,
-                    read_flow_order.as_bytes(),
-                    reverse,
-                    &errors,
-                );
-            }
+        if with_report && cycle_skip != gts::CycleSkipStatus::CS {
+            // The haplotype's key again where the read group's order is of four flows.
+            let own = match read_flow_order == info.flow_order {
+                true => None,
+                false => Some(
+                    FlowHaplotype::new(&window, &read_flow_order)
+                        .ok_or_else(|| period_guard(&window, &read_flow_order))?,
+                ),
+            };
+            added.add_quals(
+                &flow_read.key,
+                &own.as_ref().unwrap_or(&haplotype).key,
+                read_flow_order.as_bytes(),
+                reverse,
+                &qualities,
+            );
         }
 
         // `emit`.
-        use htsjdk_bam::tag::{Tag, TagValue};
-        let join = |values: &mut dyn Iterator<Item = String>| values.collect::<Vec<_>>().join(",");
         let rq = match clipped.tags.get(Tag::new(b"rq")) {
             None => "null".to_string(),
             Some(TagValue::Float(value)) => java_float_to_string(*value),
@@ -16835,17 +16609,14 @@ fn ground_truth_scorer_traverse(
                 ))
             }
         };
-        let tp: Vec<i8> = match clipped.tags.get(Tag::new(b"tp")) {
-            Some(TagValue::ByteArray { values, .. }) => values.clone(),
-            _ => {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    "a flow read without a byte-array tp tag. This message is the port's own and not GATK's."
-                        .to_string(),
-                ))
-            }
+        let Some(TagValue::ByteArray { values: tp, .. }) = clipped.tags.get(Tag::new(b"tp")) else {
+            return Err(Thrown::non_user(
+                PORT_LIMITATION,
+                "a flow read without a byte-array tp tag. This message is the port's own and not GATK's."
+                    .to_string(),
+            ));
         };
-        let lowest = gts::lowest_q_base_tp(&flow_read.key, &tp, &clipped.base_qualities).map_err(
+        let lowest = gts::lowest_q_base_tp(&flow_read.key, tp, &clipped.base_qualities).map_err(
             |index| {
                 Thrown::non_user(
                     "java.lang.ArrayIndexOutOfBoundsException",
@@ -16856,203 +16627,128 @@ fn ground_truth_scorer_traverse(
                 )
             },
         )?;
-        let mut columns = vec![
-            clipped.read_name.clone(),
-            format!(
-                "\"{}\"",
-                join(&mut flow_read.key.iter().map(|v| v.to_string()))
-            ),
-            if reverse { "1" } else { "0" }.to_string(),
-            clipped.mapping_quality.to_string(),
-            rq,
-            format!(
-                "\"{}\"",
-                join(&mut haplotype.key.iter().map(|v| v.to_string()))
-            ),
-            String::from_utf8_lossy(&clipped.read_bases).into_owned(),
-            gatk_engine::tsv_table::java_double_to_string(score),
-            gatk_engine::tsv_table::java_double_to_string(normalized),
-            format!(
-                "\"{}\"",
-                join(&mut errors.iter().map(|v| gts::error_format(*v)))
-            ),
-            flow_read.key.len().to_string(),
-            haplotype.key.len().to_string(),
-            cycle_skip.name().to_string(),
-            read.cigar.to_text(),
-            format!("\"{}\"", join(&mut lowest.iter().map(|v| v.to_string()))),
-        ];
+        if no_output {
+            return Ok(());
+        }
+        rows.extend_from_slice(clipped.read_name.as_bytes());
+        quoted_integers(rows, &flow_read.key);
+        rows.extend_from_slice(if reverse { b",1," } else { b",0," });
+        rows.extend_from_slice(clipped.mapping_quality.to_string().as_bytes());
+        rows.push(b',');
+        rows.extend_from_slice(rq.as_bytes());
+        quoted_integers(rows, &haplotype.key);
+        rows.push(b',');
+        rows.extend_from_slice(base_text(&clipped.read_bases).as_bytes());
+        for score in [score, normalized] {
+            rows.push(b',');
+            rows.extend_from_slice(gatk_engine::tsv_table::java_double_to_string(score).as_bytes());
+        }
+        quoted_column(rows, |rows| rows.append(&mut error_column));
+        for length in [flow_read.key.len(), haplotype.key.len()] {
+            rows.push(b',');
+            rows.extend_from_slice(length.to_string().as_bytes());
+        }
+        rows.push(b',');
+        rows.extend_from_slice(cycle_skip.name().as_bytes());
+        rows.push(b',');
+        rows.extend_from_slice(read.cigar.to_text().as_bytes());
+        quoted_integers(rows, &lowest);
         if add_mean_call {
             let (probs, mean_call) = gts::read_probs(&flow_read);
-            columns.push(format!(
-                "\"{}\"",
-                join(&mut probs.iter().map(|v| gts::error_format(*v)))
-            ));
-            columns.push(format!(
-                "\"{}\"",
-                join(&mut mean_call.iter().map(|v| gts::error_format(*v)))
-            ));
+            for values in [probs, mean_call] {
+                quoted_column(rows, |rows| {
+                    for value in values {
+                        rows.extend_from_slice(error_values.of(value).text.as_bytes());
+                        rows.push(b',');
+                    }
+                });
+            }
         }
-        if !no_output {
-            csv.push_str(&columns.join(","));
-            csv.push('\n');
-        }
+        rows.push(b'\n');
+        Ok(())
+    };
+
+    let spare_values = in_order::Spares::<gts::ErrorValues>::default();
+    let spare_buffers = in_order::Spares::<(Vec<u8>, gts::ReadReport)>::default();
+    in_order::each_in_order_apart(
+        in_order::threads(),
+        in_order::batches(windowed),
+        |reads| {
+            let (mut rows, mut added) = spare_buffers.take(Default::default);
+            let outcome = spare_values.with(Default::default, |error_values| {
+                (reads.into_iter())
+                    .try_for_each(|read| score(read, error_values, &mut rows, &mut added))
+            });
+            (rows, added, outcome)
+        },
+        |(mut rows, mut added, outcome)| {
+            if let Some(report) = report.as_deref_mut() {
+                report.add(&added);
+            }
+            csv.rows(&rows)?;
+            rows.clear();
+            added.clear();
+            spare_buffers.put((rows, added));
+            outcome
+        },
+    )
+}
+
+/// A comma, and between quotes the values that `write` puts there, each with a comma after it: the
+/// last one's makes way for the quote.
+fn quoted_column(row: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
+    row.extend_from_slice(b",\"");
+    write(row);
+    if row.ends_with(b",") {
+        row.pop();
     }
-    Ok(())
+    row.push(b'"');
+}
+
+/// `String::from_utf8_lossy` of bases, which are ASCII but in a broken file: the check for that
+/// goes through them several at a time.
+fn base_text(bases: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bases) {
+        Ok(text) => text.into(),
+        Err(_) => String::from_utf8_lossy(bases),
+    }
+}
+
+/// `write!` into memory, which takes everything.
+fn print_to(row: &mut Vec<u8>, text: std::fmt::Arguments) {
+    std::io::Write::write_fmt(row, text).expect("memory takes everything");
+}
+
+/// [`quoted_column`] of integers, most of them a single digit.
+fn quoted_integers<T: Copy + Into<i32>>(row: &mut Vec<u8>, values: &[T]) {
+    quoted_column(row, |row| {
+        // As digits first, which the compiler writes many at once, and one by one where a value
+        // is not one.
+        let start = row.len();
+        row.resize(start + 2 * values.len(), b',');
+        let mut digits = true;
+        for ([digit, _], value) in row[start..].as_chunks_mut().0.iter_mut().zip(values) {
+            let value: i32 = (*value).into();
+            digits &= (0..=9).contains(&value);
+            *digit = b'0'.wrapping_add(value as u8);
+        }
+        if digits {
+            return;
+        }
+        row.truncate(start);
+        for value in values {
+            match (*value).into() {
+                digit @ 0..=9 => row.extend_from_slice(&[b'0' + digit as u8, b',']),
+                digit @ -9..=-1 => row.extend_from_slice(&[b'-', b'0' - digit as u8, b',']),
+                other => print_to(row, format_args!("{other},")),
+            }
+        }
+    });
 }
 
 /// `Float.toString` as the pinned Java 17 prints it (htsjdk-rs decision 0046).
 fn java_float_to_string(value: f32) -> String {
     jmath::to_string::float_to_string(value)
-}
-
-/// The span `decode_line` gives a site line that it can be shown to accept, without building the
-/// record: decoding every INFO field of dbSNP's 1.4 million lines at chr20 was most of the CPU
-/// spent before counting. `None` for any line this cannot vouch for, which `decode_line` then
-/// decodes or refuses with its own message.
-///
-/// Vouched for, check by check against `decode_line` on a file without samples: exactly eight
-/// non-empty columns (so the splitter's condensing never applies), a `POS` that parses, any `ID`,
-/// a `QUAL` that is `.` or parses, a `FILTER` other than `0`, an INFO without a space and without
-/// an `END` key (the one key that moves the stop), a reference of `ACGTN` in either case and
-/// alternates of upper-case `ACGTN`, none equal to the reference or to another. The stop is then
-/// the record's: the start plus the reference's length, less one.
-fn plain_site_span(line: &str) -> Option<(&str, i64, i64)> {
-    let plain = |allele: &[u8], any_case: bool| {
-        !allele.is_empty()
-            && allele.iter().all(|&base| {
-                let base = if any_case {
-                    base.to_ascii_uppercase()
-                } else {
-                    base
-                };
-                matches!(base, b'A' | b'C' | b'G' | b'T' | b'N')
-            })
-    };
-    if line.starts_with('#') {
-        return None;
-    }
-    let mut columns = line.split('\t');
-    let mut next = || columns.next().filter(|column| !column.is_empty());
-    let (contig, pos, _id, reference, alternates, qual, filter, info) = (
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-        next()?,
-    );
-    if columns.next().is_some() {
-        return None;
-    }
-    let start: i64 = pos.parse().ok()?;
-    if qual != "." && qual.parse::<f64>().is_err() {
-        return None;
-    }
-    if filter == "0" || info.contains(' ') {
-        return None;
-    }
-    if info
-        .split(';')
-        .any(|field| field.split('=').next() == Some("END"))
-    {
-        return None;
-    }
-    if !plain(reference.as_bytes(), true) {
-        return None;
-    }
-    let mut seen: Vec<&[u8]> = Vec::new();
-    for alternate in alternates.split(',') {
-        let alternate = alternate.as_bytes();
-        if !plain(alternate, false)
-            || alternate.eq_ignore_ascii_case(reference.as_bytes())
-            || seen.contains(&alternate)
-        {
-            return None;
-        }
-        seen.push(alternate);
-    }
-    Some((contig, start, start + reference.len() as i64 - 1))
-}
-
-#[cfg(test)]
-mod plain_site_span_tests {
-    use super::plain_site_span;
-
-    /// Every line the fast path vouches for, `decode_line` decodes to the same span. The lines are
-    /// the cases each check is there for; `GATK_RS_KNOWN_SITES_CHECK` names a real VCF (dbSNP, say)
-    /// to hold every one of its lines to the same rule.
-    #[test]
-    fn a_span_vouched_for_is_the_decoded_records() {
-        const HEADER: &str = "##fileformat=VCFv4.2\n\
-            ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
-            ##INFO=<ID=F,Number=0,Type=Flag,Description=\"Flag\">\n\
-            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        let crafted = [
-            ("chr20\t100\trs1\tA\tC\t.\tPASS\tF;X=1", true),
-            ("chr20\t100\t.\tACGT\tA,AC\t30.5\t.\t.", true),
-            ("chr20\t100\t.\tacgn\tA\t1e3\tq10;s50\tX=a,b", true),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tXEND=5", true),
-            ("chr20\t100\t.\tA\ta\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tEND=500", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tF;END", false),
-            ("chr20\t100\t.\tA\t.\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tA\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC,C\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\t<DEL>\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\t*\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\t0\t.", false),
-            ("chr20\t100\t.\tA\tC\tabc\tPASS\t.", false),
-            ("chr20\tx\t.\tA\tC\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\t.\textra", false),
-            ("chr20\t100\t\tA\tC\t.\tPASS\t.", false),
-            ("chr20\t100\t.\tA\tC\t.\tPASS\tX=a b", false),
-            ("#chr20\t100\t.\tA\tC\t.\tPASS\t.", false),
-        ];
-        let file = htsjdk_vcf::reader::read_vcf(HEADER).expect("the header parses");
-        for (line, vouched) in crafted {
-            assert_eq!(plain_site_span(line).is_some(), vouched, "{line}");
-            agrees(line, &file);
-        }
-        if let Ok(path) = std::env::var("GATK_RS_KNOWN_SITES_CHECK") {
-            let text = std::fs::read_to_string(&path).expect("the file reads");
-            let file = htsjdk_vcf::reader::read_vcf(
-                &text
-                    .lines()
-                    .take_while(|line| line.starts_with('#'))
-                    .map(|line| format!("{line}\n"))
-                    .collect::<String>(),
-            )
-            .expect("the header parses");
-            let (mut lines, mut vouched) = (0, 0);
-            for line in text.lines().filter(|line| !line.starts_with('#')) {
-                lines += 1;
-                vouched += usize::from(agrees(line, &file));
-            }
-            println!("{path}: {vouched} of {lines} lines vouched for, every one as decoded");
-        }
-    }
-
-    /// Whether the fast path vouched for `line`; panics if it did and `decode_line` disagrees.
-    fn agrees(line: &str, file: &htsjdk_vcf::reader::VcfFile) -> bool {
-        let Some((contig, start, stop)) = plain_site_span(line) else {
-            return false;
-        };
-        let decoded =
-            htsjdk_vcf::record_parse::decode_line(line, &file.header, 1, file.codec_version)
-                .unwrap_or_else(|error| panic!("{line}: vouched for, refused with {error:?}"))
-                .unwrap_or_else(|| panic!("{line}: vouched for, skipped"));
-        let record = decoded.variant;
-        assert_eq!(
-            (record.contig.as_str(), record.start, record.stop),
-            (contig, start, stop),
-            "{line}"
-        );
-        true
-    }
 }
 
 /// A flow read the reference throws on, or one the port does not read.
@@ -17104,65 +16800,38 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
     let dictionary = gatk_tools::reference_walker::dictionary(&reference);
     // `MissingContigInSequenceDictionary`, raised by the per-read reference query: the
     // dictionary it prints is the REFERENCE's, which is why this is formatted here. Measured on
     // row 6 of this tool's array, where the reads are on `chr1` and `--reference` is the fasta
     // that carries `chrOther`; the port answered a `SAMFormatException` at three.
-    let traversal_failure = |error| match error {
+    let reference_failure = |error| match error {
         gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
             "Contig {contig} not present in the sequence dictionary {}\n",
             gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
         )),
         other => reads_traversal_error(other),
     };
-    if !output.ends_with(".sam") && !output.ends_with(".cram") {
-        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
-        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-        reads_output::cram_minor_version(parser)?;
-        let written = match gatk_tools::left_align_indels::left_align_indels_to(
-            std::path::Path::new(&output),
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        use gatk_tools::left_align_indels::Refusal;
+        gatk_tools::left_align_indels::left_align_indels_to(
+            path,
             &source,
             &mut reference,
             &options,
             &filter,
+            lean(parser, &filters),
             level,
             deflater,
-            flag(parser, "create-output-bam-md5"),
-        ) {
-            Ok(written) => written,
-            Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-                return Err(traversal_failure(error))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Refusal(error)) => {
-                return Err(Thrown::non_user(
-                    "java.lang.IllegalArgumentException",
-                    format!("{error:?}"),
-                ))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-                return Err(could_not_write(&output, error))
-            }
-        };
-        return write_bam_companions(parser, &output, written);
-    }
-    let run = gatk_tools::left_align_indels::left_align_indels_with(
-        &source,
-        &mut reference,
-        &options,
-        &filter,
-        level,
-        deflater,
-    )
-    .map_err(traversal_failure)?;
-    match run {
-        Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-        Err(error) => Err(Thrown::non_user(
-            "java.lang.IllegalArgumentException",
-            format!("{error:?}"),
-        )),
-    }
+            md5,
+        )
+        .map_err(|error| {
+            rewrite_failure(&output, error, reads_traversal_error, |error| match error {
+                Refusal::Reference(error) => reference_failure(error),
+                Refusal::Alignment(error) => Thrown::non_user(error.class(), error.message()),
+            })
+        })
+    })
 }
 
 /// `DumpTabixIndex`, which is no walker at all: a `.tbi` in, its text out.
@@ -17252,37 +16921,22 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
         )),
         other => reads_traversal_error(other),
     };
-    let (level, deflater) = output_compression(parser);
-    if !output.ends_with(".sam") && !output.ends_with(".cram") {
-        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
-        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-        reads_output::cram_minor_version(parser)?;
-        let written = gatk_tools::read_anonymizer::read_anonymizer_to(
-            std::path::Path::new(&output),
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::read_anonymizer::read_anonymizer_to(
+            path,
             &source,
             &mut reference,
             &arguments,
             &options,
             &filter,
+            &tmp_dir(parser),
             level,
             deflater,
-            flag(parser, "create-output-bam-md5"),
+            md5,
         )
         .map_err(traversal_failure)?
-        .map_err(|error| could_not_write(&output, error))?;
-        return write_bam_companions(parser, &output, written);
-    }
-    let (bytes, bai) = gatk_tools::read_anonymizer::read_anonymizer_with(
-        &source,
-        &mut reference,
-        &arguments,
-        &options,
-        &filter,
-        level,
-        deflater,
-    )
-    .map_err(traversal_failure)?;
-    write_bam(parser, &output, &bytes, bai)
+        .map_err(|error| could_not_write(&output, error))
+    })
 }
 
 /// `PrintFileDiagnostics`, which chooses an analyzer by the input's EXTENSION and nothing else.
@@ -17293,13 +16947,9 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
 /// written when they refuse.
 pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
     use gatk_tools::print_file_diagnostics::{
-        analyzer_for, bai_report, crai_report, cram_report, Analyzer, DiagnosticsError,
+        analyzer_for, bai_report, crai_report, cram_report, Analyzer,
     };
-    let refused = |error: DiagnosticsError| Thrown {
-        failure: Failure::Other,
-        exception: error.java_class(),
-        message: error.message(),
-    };
+    let refused = cram_damage;
 
     let input = argument(parser, "input").ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
@@ -17312,10 +16962,17 @@ pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
     };
     // `HTSAnalyzerFactory.getFileAnalyzer` prints the input as given before it chooses anything.
     println!("{input}");
-    let analyzer = analyzer_for(&input).map_err(refused)?;
+    // A directory's URI ends in a slash, so its name has no extension.
+    let slash = if std::path::Path::new(&input).is_dir() {
+        "/"
+    } else {
+        ""
+    };
+    let analyzer = analyzer_for(&format!("{input}{slash}")).map_err(refused)?;
     if analyzer == Analyzer::Bai {
-        let bytes = std::fs::read(&input)
-            .map_err(|error| Thrown::user(format!("Couldn't read {input}: {error}")))?;
+        let bytes = std::fs::read(&input).map_err(|_| {
+            Thrown::non_user("htsjdk.samtools.util.RuntimeIOException", input.clone())
+        })?;
         let report = bai_report(&bytes).map_err(refused)?;
         std::fs::write(&output, report).map_err(unwritten)?;
         // `BAIAnalyzer.doAnalysis` prints where it wrote, `analyze` then emits an empty line, and
@@ -17327,6 +16984,9 @@ pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
 
     let mut out = std::io::BufWriter::new(std::fs::File::create(&output).map_err(unwritten)?);
     let file = std::io::BufReader::new(std::fs::File::open(&input).map_err(|error| {
+        if analyzer == Analyzer::Crai {
+            return no_input_stream(&input);
+        }
         Thrown::non_user(
             "htsjdk.samtools.util.RuntimeIOException",
             match error.kind() {
@@ -17402,6 +17062,7 @@ pub fn split_reads(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
+    reads_output::cram_arguments(parser, &file_name)?;
     let files = match gatk_tools::split_reads::split_reads_to(
         std::path::Path::new(&directory),
         &source,
@@ -17428,9 +17089,15 @@ pub fn split_reads(parser: &Parser) -> Outcome {
         }
     };
     for (path, index) in &files {
+        let name = path.to_string_lossy();
+        if reads_output::is_transcoded(&name) {
+            let bam = ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?;
+            std::fs::remove_file(path).map_err(|error| could_not_write(&name, error))?;
+            reads_output::write_transcoded(parser, &name, &bam, index.is_some())?;
+            continue;
+        }
         if let Some(index) = index {
-            let companion =
-                std::path::PathBuf::from(reads_output::bam_index_path(&path.to_string_lossy()));
+            let companion = std::path::PathBuf::from(reads_output::bam_index_path(&name));
             std::fs::write(&companion, index).map_err(|error| {
                 Thrown::non_user(
                     PORT_FAILURE,
@@ -17510,7 +17177,6 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
     let clip_failure = |error| match error {
         // Both of these are `RuntimeException`s rather than the tool's own refusal, so the class is
         // printed and the run ends at three.
@@ -17519,59 +17185,31 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
             format!("Badly formatted cyclesToClip argument: {argument}"),
         ),
         gatk_tools::clip_reads::ClipReadsError::Clip(error) => {
-            Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
+            Thrown::non_user(error.java_class(), error.message())
         }
     };
-    if !output.ends_with(".sam") && !output.ends_with(".cram") {
-        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
-        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-        reads_output::cram_minor_version(parser)?;
-        let run = gatk_tools::clip_reads::clip_reads_to(
-            std::path::Path::new(&output),
+    let mut statistics = String::new();
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        let (written, clipped) = gatk_tools::clip_reads::clip_reads_to(
+            path,
             &source,
             &options,
             &arguments_for_clip,
             &filter,
+            &tmp_dir(parser),
             level,
             deflater,
-            flag(parser, "create-output-bam-md5"),
-        );
-        let (written, statistics) = match run {
-            Ok(run) => run,
-            Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-                return Err(reads_traversal_error(error))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Refusal(error)) => {
-                return Err(clip_failure(error))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-                return Err(could_not_write(&output, error))
-            }
-        };
-        if let Some(path) = argument(parser, "output-statistics") {
-            std::fs::write(&path, &statistics).map_err(|error| {
-                Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
-            })?;
-        }
-        write_bam_companions(parser, &output, written)?;
-        return Ok(Some(statistics));
-    }
-    let run = gatk_tools::clip_reads::clip_reads_with(
-        &source,
-        &options,
-        &arguments_for_clip,
-        &filter,
-        level,
-        deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    let (bytes, bai, statistics) = run.map_err(clip_failure)?;
+            md5,
+        )
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, clip_failure))?;
+        statistics = clipped;
+        Ok(written)
+    })?;
     if let Some(path) = argument(parser, "output-statistics") {
         std::fs::write(&path, &statistics).map_err(|error| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
         })?;
     }
-    write_bam(parser, &output, &bytes, bai)?;
     // `onTraversalSuccess` returns the clipping statistics, which `handleResult` prints.
     Ok(Some(statistics))
 }
@@ -17632,46 +17270,65 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
             .map_err(|error| format!("{error:?}"))
     };
     let (level, deflater) = output_compression(parser);
-    let produced = gatk_tools::split_n_cigar_reads::split_n_cigar_reads_with(
+    let directory = temporary_directory(parser);
+    let refused = |error: gatk_tools::split_n_cigar_reads::SplitToolError| match error {
+        gatk_tools::split_n_cigar_reads::SplitToolError::Reads(
+            gatk_engine::reads::ReadsError::ContigNotInDictionary(contig),
+        ) => Thrown::user(format!(
+            "Contig {contig} not present in the sequence dictionary {}\n",
+            gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
+        )),
+        gatk_tools::split_n_cigar_reads::SplitToolError::Reads(error) => {
+            reads_traversal_error(error)
+        }
+        // `splitReadBasedOnCigar` and the manager both raise GATK's own unchecked exception, so the
+        // class is printed and the run ends at three.
+        gatk_tools::split_n_cigar_reads::SplitToolError::Split(error) => Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            error.message(),
+        ),
+    };
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
+        let (bytes, bai) = gatk_tools::split_n_cigar_reads::split_n_cigar_reads_with(
+            &source,
+            &arguments_for_split,
+            &options,
+            &filter,
+            &mut query,
+            &directory,
+            level,
+            deflater,
+        )
+        .map_err(refused)?;
+        return write_bam(parser, &output, &bytes, bai);
+    }
+    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+    reads_output::cram_minor_version(parser)?;
+    let written = gatk_tools::split_n_cigar_reads::split_n_cigar_reads_to(
+        std::path::Path::new(&output),
         &source,
         &arguments_for_split,
         &options,
         &filter,
         &mut query,
+        &directory,
         level,
         deflater,
-    );
-    let (bytes, bai) = match produced {
-        Ok(produced) => produced,
-        Err(gatk_tools::split_n_cigar_reads::SplitToolError::Reads(error)) => {
-            return Err(match error {
-                gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
-                    Thrown::user(format!(
-                        "Contig {contig} not present in the sequence dictionary {}\n",
-                        gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
-                    ))
-                }
-                other => reads_traversal_error(other),
-            })
-        }
-        // `splitReadBasedOnCigar` and the manager both raise GATK's own unchecked exception, so the
-        // class is printed and the run ends at three.
-        Err(gatk_tools::split_n_cigar_reads::SplitToolError::Split(error)) => {
-            return Err(Thrown::non_user(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                error.message(),
-            ))
-        }
-    };
-    write_bam(parser, &output, &bytes, bai)
+        flag(parser, "create-output-bam-md5"),
+    )
+    .map_err(refused)?
+    .map_err(|error| could_not_write(&output, error))?;
+    write_bam_companions(parser, &output, written)
 }
 
 /// `MethylationTypeCaller`, the first declared read walker that writes a VCF.
 ///
 /// `--add-output-vcf-command-line` adds `##source` and `##GATKCommandLine`, and the second carries
-/// the run's own DATE, which is why the suite's comparable runs turn it off. The line is built here
-/// because the tool takes the default lines as a parameter for that reason.
+/// the run's own DATE, which is why the suite's comparable runs turn it off.
 pub fn methylation_type_caller(parser: &Parser) -> Outcome {
+    use gatk_tools::methylation_type_caller as caller;
+
     let ReadWalkerStart {
         source,
         header,
@@ -17688,42 +17345,21 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    let mut default_lines = Vec::new();
-    if flag(parser, "add-output-vcf-command-line") {
-        let command_line = crate::command_line::expanded("MethylationTypeCaller", parser);
-        default_lines.push(htsjdk_vcf::header::HeaderLine::Unstructured {
-            key: "source".to_string(),
-            value: "MethylationTypeCaller".to_string(),
-        });
-        default_lines.push(htsjdk_vcf::header::HeaderLine::Structured {
-            key: "GATKCommandLine".to_string(),
-            fields: vec![
-                ("ID".to_string(), "MethylationTypeCaller".to_string()),
-                ("CommandLine".to_string(), command_line),
-                ("Version".to_string(), crate::TOOLKIT_VERSION.to_string()),
-            ],
-        });
-    }
+    let default_lines = default_tool_vcf_header_lines(parser, "MethylationTypeCaller");
 
-    let text = gatk_tools::methylation_type_caller::methylation_type_caller(
-        &source,
-        &mut reference,
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        default_lines,
-        flag(parser, "sites-only-vcf-output"),
-        // A command line adds to the tool's default filters and can invert or disable them, and a
-        // row that keeps no read writes a header and nothing else. Measured on row 13 of this
-        // tool's array, where `--inverted-read-filter PrimaryLineReadFilter` keeps only the
-        // non-primary reads and the corpus has none.
-        &read_filter(parser, &filters, &header)?,
-    )
-    .map_err(|error| Thrown::user(error.message()))?;
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
+    // A command line adds to the tool's default filters and can invert or disable them, and a row
+    // that keeps no read writes a header and nothing else. Measured on row 13 of this tool's array,
+    // where `--inverted-read-filter PrimaryLineReadFilter` keeps only the non-primary reads and the
+    // corpus has none.
+    let filter = read_filter(parser, &filters, &header)?;
+    let sites_only = flag(parser, "sites-only-vcf-output");
     // `getBestAvailableSequenceDictionary`, which the index's `DICT:` properties come from: a
     // `--sequence-dictionary` OUTRANKS the reference's own. Measured on row 6 of this tool's
     // array, where `--reference other.fasta` and `--sequence-dictionary matching.dict` disagree
@@ -17742,6 +17378,33 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
     } else {
         None
     };
+
+    // A locus at a time. Anything but a clean run is answered again from the whole traversal below,
+    // which refuses where it always did.
+    let vcf_header = caller::create_methylation_header(&header, default_lines.clone(), sites_only);
+    let mut writer =
+        VariantStreamWriter::create(parser, &output, &vcf_header.write(), dictionary.clone())?;
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&vcf_header);
+    let write = |record| writer.write(&encoder, &record);
+    if let Some(written) = caller::each_record(&source, &mut reference, bounds, &filter, write) {
+        written?;
+        writer.finish(parser)?;
+        return Ok(None);
+    }
+    drop(writer);
+    let text = caller::methylation_type_caller(
+        &source,
+        &mut reference,
+        bounds,
+        default_lines,
+        sites_only,
+        &filter,
+    )
+    .map_err(|error| match error {
+        caller::MethylationError::Reads(error) => reads_traversal_error(error),
+        caller::MethylationError::Loci(error) => locus_traversal_error(error),
+        error => Thrown::user(error.message()),
+    })?;
     write_variant_output_indexed_by(parser, &output, &text, dictionary)?;
     Ok(None)
 }
@@ -17766,7 +17429,8 @@ pub fn base_recalibrator(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let table = recalibration_table(parser, &source, &header, &intervals, &filters)?;
+    let table = recalibration_table(parser, &source, &header, &intervals, &filters, true)?
+        .map_err(|error| Thrown::of_class(error.java_class(), error.message()))?;
     std::fs::write(&output, table).map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
@@ -17820,183 +17484,62 @@ fn validate_feature_dictionaries(
     Ok(())
 }
 
+/// The sites of the known-sites `files` as `BaseRecalibrator` and `JoinReadsWithVariants` ask for
+/// them: for what overlaps each read counted, in the traversal's order. A refusal comes with how
+/// many reads are counted before the one that met it.
+fn ask_known_sites(
+    header: &SamHeader,
+    reads: impl Iterator<Item = BamRecord>,
+    files: &mut [feature_queries::FeatureQueries],
+    known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
+) -> Result<(), (usize, Thrown)> {
+    for (before, record) in reads.enumerate() {
+        // A read whose span is no valid interval is handed no feature.
+        if let Some((contig, start, end)) = gatk_tools::base_recalibrator::span(&record, header) {
+            for file in files.iter_mut() {
+                (file.query(contig, start, end)).map_err(|refusal| (before, refusal))?;
+                for (contig, from, to) in file.taken() {
+                    known_sites.push(&contig, from, to);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
 /// traversal and `BaseRecalibratorSparkFn`'s one partition are the same engine over the same
 /// known sites, each read joined with the sites overlapping its own span.
+///
+/// The engine's own refusal is apart: `BaseRecalibratorSparkFn` raises it inside a task. `walker`
+/// is `BaseRecalibrator` itself.
 pub(crate) fn recalibration_table(
     parser: &Parser,
     source: &ReadsDataSource,
     header: &SamHeader,
     intervals: &[gatk_engine::interval::SimpleInterval],
     filters: &[gatk_tools::filter_resolution::ResolvedFilter],
-) -> Result<String, Thrown> {
-    recalibration_table_over(
-        parser,
-        header,
-        RecalibrationReads::Traversal {
-            source,
-            intervals,
-            filters,
-        },
-    )
+    walker: bool,
+) -> Result<Result<String, gatk_engine::base_recalibration_engine::EngineError>, Thrown> {
+    let reads = || gatk_tools::read_walker::traverse_iter(source, intervals, false, |_| true);
+    recalibration_table_of(parser, (source.header(), reads), header, filters, walker)
 }
 
-/// What the counting pass reads: the walker's own traversal, or what a pipeline already chose.
-pub(crate) enum RecalibrationReads<'a> {
-    Traversal {
-        source: &'a ReadsDataSource,
-        intervals: &'a [gatk_engine::interval::SimpleInterval],
-        filters: &'a [gatk_tools::filter_resolution::ResolvedFilter],
-    },
-    Chosen(&'a [BamRecord]),
-}
-
-/// One `--known-sites` file's loci, streamed: a bgzipped one (`Mills.vcf.gz`, dbSNP, the
-/// best-practices form) is inflated as it is read rather than held whole (#1453).
-///
-/// The codec is chosen by the file's NAME, which is what `FeatureManager` does. Neither is read as
-/// an interval argument: these are features, so they are not checked against the reference's
-/// dictionary and a site on a contig the reference does not carry is simply a site no read is at.
-///
-/// Only each record's span is kept, in [`gatk_tools::base_recalibrator::KnownSites`]: holding every
-/// record with its INFO was 3 GB at chr20 for dbSNP's 1.4 million spans.
-fn read_known_sites(
-    path: &str,
-    known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
-) -> Result<(), Thrown> {
-    use std::io::BufRead;
-    let cannot_read = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
-    // The Spark tools' `JoinReadsWithVariants` opens each one untagged; `BaseRecalibrator`'s are
-    // `FeatureInput`s, already refused by the dispatcher with their tags.
-    feature_index_refusal(&absolute_path(path), path)?;
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
-    let mut input: Box<dyn BufRead> = if gatk_tools::read_walker_refusal::is_block_compressed(
-        file.fill_buf().map_err(|_| cannot_read())?,
-    ) {
-        Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(
-            file,
-        )))
-    } else {
-        Box::new(file)
-    };
-    // One line as `str::lines` yields it: a non-UTF-8 byte fails the read, which is the refusal the
-    // whole-file read gave.
-    let mut next_line = |line: &mut String| -> Result<bool, Thrown> {
-        line.clear();
-        if input.read_line(line).map_err(|_| cannot_read())? == 0 {
-            return Ok(false);
-        }
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
-        Ok(true)
-    };
-    let mut line = String::new();
-
-    if htsjdk_tribble::bed::can_decode(path) {
-        let mut last: Option<htsjdk_tribble::bed::BedFeature> = None;
-        while next_line(&mut line)? {
-            let before =
-                (last.as_ref()).map(|one| (&one.contig[..], one.start.into(), one.end.into()));
-            if let Some(feature) = bed_feature(path, &line, before)? {
-                known_sites.push(&feature.contig, feature.start, feature.end);
-                last = Some(feature);
-            }
-        }
-        return Ok(());
-    }
-
-    let mut last = (String::new(), 0, 0);
-    let mut push = |contig: &str, start: i64, stop: i64| {
-        known_sites.push(contig, start as i32, stop as i32);
-        last.0.clear();
-        last.0.push_str(contig);
-        (last.1, last.2) = (start, stop);
-    };
-    // The header is every line up to `#CHROM`, which is where the VCF reader starts the body: a
-    // record's INFO is decoded against the declarations above it, and a reader given an empty
-    // header answers nothing at all.
-    let mut head = String::new();
-    let mut header_lines = 0;
-    while next_line(&mut line)? {
-        header_lines += 1;
-        head.push_str(&line);
-        head.push('\n');
-        if line.starts_with("#CHROM") {
-            break;
-        }
-    }
-    let file = parsed_vcf(path, &head)?;
-    if !file.header.samples.is_empty() {
-        // shortcut: a known-sites file with genotype columns is read whole, so `read_vcf` refuses a
-        // bad genotype as it would; stream it too if one that large ever turns up.
-        while next_line(&mut line)? {
-            head.push_str(&line);
-            head.push('\n');
-        }
-        parsed_vcf(path, &head)?
-            .records
-            .iter()
-            .for_each(|record| push(&record.contig, record.start, record.stop));
-        return Ok(());
-    }
-    // With no `#CHROM` line the header read above was the whole file.
-    file.records
-        .iter()
-        .for_each(|record| push(&record.contig, record.start, record.stop));
-
-    // The body, decoded as `read_vcf` decodes it, against the same header and line counter. A file
-    // that is not UTF-8 anywhere is refused as unreadable even after a bad record, because the
-    // whole-file read refused it before decoding anything.
-    let mut line_number = header_lines;
-    let mut failed = None;
-    while next_line(&mut line)? {
-        if failed.is_some() {
-            continue;
-        }
-        if let Some((contig, start, stop)) = plain_site_span(&line) {
-            line_number += 1;
-            push(contig, start, stop);
-            continue;
-        }
-        match htsjdk_vcf::record_parse::decode_line(
-            &line,
-            &file.header,
-            line_number,
-            file.codec_version,
-        ) {
-            Ok(Some(decoded)) => {
-                line_number += 1;
-                let record = &decoded.variant;
-                push(&record.contig, record.start, record.stop);
-            }
-            // A `#` line: no record, no refusal, and no increment of the counter.
-            Ok(None) => {}
-            Err(error) => failed = Some((line.clone(), error)),
-        }
-    }
-    let Some((line, error)) = failed else {
-        return Ok(());
-    };
-    let last = (!last.0.is_empty()).then_some((&last.0[..], last.1, last.2));
-    let place = place_after(last);
-    Err(unread_line(
-        Some(path),
-        &line,
-        error.class(),
-        error.message(),
-        &place,
-    ))
-}
-
-pub(crate) fn recalibration_table_over(
+/// [`recalibration_table`] of the reads under a header, which are asked for once the reference and
+/// the known sites are open, and once more where a file of sites has to be asked read by read.
+pub(crate) fn recalibration_table_of<R>(
     parser: &Parser,
+    (reads_header, reads): (
+        &SamHeader,
+        impl Fn() -> Result<R, gatk_engine::reads::ReadsError>,
+    ),
     header: &SamHeader,
-    reads: RecalibrationReads<'_>,
-) -> Result<String, Thrown> {
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+    walker: bool,
+) -> Result<Result<String, gatk_engine::base_recalibration_engine::EngineError>, Thrown>
+where
+    R: Iterator<Item = Result<BamRecord, gatk_engine::reads::ReadsError>>,
+{
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
@@ -18011,11 +17554,24 @@ pub(crate) fn recalibration_table_over(
             "Argument known-sites was missing: Argument 'known-sites' is required",
         ));
     }
-    let mut known_sites = gatk_tools::base_recalibrator::KnownSites::default();
-    for path in &sites_paths {
-        read_known_sites(path, &mut known_sites)?;
-    }
-    known_sites.sort();
+    // On Spark the known sites are a task's, which opens them before it takes a read.
+    let refused = |thrown: Thrown| match walker {
+        true => thrown,
+        false => spark_runners::task_failed(thrown),
+    };
+    // The Spark tools' `JoinReadsWithVariants` opens each one untagged; `BaseRecalibrator`'s are
+    // `FeatureInput`s, already refused by the dispatcher with their tags.
+    let open = |path: &String| {
+        feature_file_refusal(path)?;
+        feature_index_refusal(&absolute_path(path), path)?;
+        let file = feature_queries::FeatureQueries::open(path)?;
+        Ok(if walker { file.for_reads() } else { file })
+    };
+    let open_sites = || {
+        let files: Result<Vec<_>, _> = sites_paths.iter().map(open).collect();
+        files.map_err(refused)
+    };
+    let mut asked = open_sites()?;
 
     // The contig each READ is on, whole: the counting pass compares a read's bases against the
     // reference, so the contig it needs is its own and not whichever the reference lists first.
@@ -18056,61 +17612,133 @@ pub(crate) fn recalibration_table_over(
             Ok((bases, length))
         };
 
+    let byte = |name: &str, default: i8| {
+        i8::try_from(number_or(parser, name, default.into())).unwrap_or(default)
+    };
     let arguments_for_engine = gatk_engine::base_recalibration_engine::EngineArguments {
         covariates: gatk_engine::covariates::RecalibrationArguments {
             mismatches_context_size: number_or(parser, "mismatches-context-size", 2),
             indels_context_size: number_or(parser, "indels-context-size", 3),
             maximum_cycle_value: number_or(parser, "maximum-cycle-value", 500),
-            low_qual_tail: u8::try_from(number_or(parser, "low-quality-tail", 2)).unwrap_or(2),
+            // The bits of a Java byte: below zero, no tail is low.
+            low_qual_tail: number_or(parser, "low-quality-tail", 2) as u8,
+            // `BaseRecalibrator.onTraversalStart` makes a forced platform the default one too; the
+            // Spark tools do not.
+            default_platform: argument(parser, "force-platform")
+                .filter(|_| walker)
+                .or_else(|| argument(parser, "default-platform")),
+            force_platform: argument(parser, "force-platform"),
             binary_tag_name: argument(parser, "binary-tag-name"),
+            mismatches_default_quality: number_or(parser, "mismatches-default-quality", -1) as i8,
+            deletions_default_quality: number_or(parser, "deletions-default-quality", 45) as i8,
+            insertions_default_quality: number_or(parser, "insertions-default-quality", 45) as i8,
         },
+        baq_gap_open_penalty: fraction_or(
+            parser,
+            "bqsr-baq-gap-open-penalty",
+            gatk_engine::baq::DEFAULT_GOP,
+        ),
         enable_baq: flag(parser, "enable-baq"),
         compute_indel_bqsr_tables: flag(parser, "compute-indel-bqsr-tables"),
         preserve_qscores_less_than: number_or(parser, "preserve-qscores-less-than", 6),
-        default_base_qualities: i8::try_from(number_or(parser, "default-base-qualities", -1))
-            .unwrap_or(-1),
+        default_base_qualities: byte("default-base-qualities", -1),
         use_original_base_qualities: flag(parser, "use-original-qualities"),
     };
     let quantizing_levels = number_or(parser, "quantizing-levels", 16);
-    match reads {
-        RecalibrationReads::Traversal {
-            source,
-            intervals,
-            filters,
-        } => {
-            let filter = read_filter(parser, filters, header)?;
-            gatk_tools::base_recalibrator::base_recalibrator(
-                source,
-                &mut bases,
-                &known_sites,
-                &arguments_for_engine,
-                quantizing_levels,
-                &filter,
-                intervals,
-            )
-        }
-        RecalibrationReads::Chosen(records) => gatk_tools::base_recalibrator::table_of_reads(
-            header,
-            records,
+    let filter = read_filter(parser, filters, header)?;
+    use gatk_tools::base_recalibrator::{self as bqsr, BaseRecalibratorError};
+    let kept = || {
+        let kept = |read: &Result<BamRecord, _>| read.as_ref().map_or(true, &filter);
+        reads().map(|reads| reads.filter(kept))
+    };
+    let mut count = |known_sites: &bqsr::SitesIn<'_>, before: usize| {
+        bqsr::base_recalibrator(
+            reads_header,
+            kept().map_err(BaseRecalibratorError::Reads)?.take(before),
             &mut bases,
-            &known_sites,
+            known_sites,
             &arguments_for_engine,
             quantizing_levels,
-        ),
+        )
+    };
+    let mut table = None;
+    if asked
+        .iter()
+        .all(feature_queries::FeatureQueries::have_sites)
+    {
+        let windows = known_sites::Windows::new(std::mem::take(&mut asked));
+        let counted = count(
+            &|contig, start, end| windows.sites(contig, start, end),
+            usize::MAX,
+        );
+        match windows.damaged() {
+            true => asked = open_sites()?,
+            false => table = Some(counted),
+        }
     }
-    .map_err(|error| match error {
+    let table = match table {
+        Some(table) => table,
+        None => {
+            // Reads that are refused, all or from one on, are refused by the pass that counts.
+            let reads = kept().into_iter().flatten().map_while(Result::ok);
+            let mut known_sites = bqsr::KnownSites::default();
+            let met = ask_known_sites(header, reads, &mut asked, &mut known_sites).err();
+            let before = met.as_ref().map_or(usize::MAX, |(before, _)| *before);
+            known_sites.sort();
+            let known_sites = std::sync::Arc::new(known_sites);
+            let table = count(&|_, _, _| known_sites.clone(), before);
+            // What a read met comes after what refuses one before it, and before the quantization.
+            use gatk_engine::base_recalibration_engine::EngineError::Quantizer;
+            use BaseRecalibratorError::Engine;
+            if let (Some((_, refusal)), Ok(_) | Err(Engine(Quantizer(_)))) = (met, &table) {
+                return Err(refused(refusal));
+            }
+            table
+        }
+    };
+    let error = match table {
+        Ok(table) => return Ok(Ok(table)),
+        // The context sizes are looked at before the traversal, on the driver.
+        Err(BaseRecalibratorError::Engine(error))
+            if error.java_class().contains(".CommandLineException") =>
+        {
+            return Err(Thrown::command_line(error.message()))
+        }
+        // The quantization is the driver's too, after the traversal.
+        Err(BaseRecalibratorError::Engine(
+            gatk_engine::base_recalibration_engine::EngineError::Quantizer(error),
+        )) => return Err(Thrown::non_user(error.java_class(), error.message())),
+        Err(BaseRecalibratorError::Engine(error)) => return Ok(Err(error)),
+        Err(BaseRecalibratorError::Reads(error)) => error,
+    };
+    Err(match error {
+        // On Spark both are a task's. `-L` names the reference's contigs, so one of those is a
+        // contig that the reads' file lacks.
+        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig)
+            if !walker && (dictionary.sequences.iter()).any(|known| known.name == contig) =>
+        {
+            spark_runners::reads_traversal_error(
+                gatk_engine::reads::ReadsError::ContigNotInDictionary(contig),
+            )
+        }
         // A read failure is the reference's own exception, class and all: the EOF on a record body
         // is `RuntimeEOFException` at status three, not a user banner carrying a Rust debug string.
-        gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
-            gatk_engine::reads::ReadsError::ContigNotInDictionary(contig),
-        ) => Thrown::user(format!(
-            "Contig {contig} not present in the sequence dictionary {}\n",
-            gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
-        )),
-        gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(error) => {
-            reads_traversal_error(error)
+        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
+            let message = format!(
+                "Contig {contig} not present in the sequence dictionary {}\n",
+                gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
+            );
+            if !walker {
+                let class = "UserException$MissingContigInSequenceDictionary";
+                let class = format!("org.broadinstitute.hellbender.exceptions.{class}");
+                return Err(spark_runners::evidence_task_failure(&format!(
+                    "{class}: {message}"
+                )));
+            }
+            Thrown::user(message)
         }
-        other => Thrown::user(other.message()),
+        error if walker => reads_traversal_error(error),
+        error => spark_runners::reads_traversal_error(error),
     })
 }
 
@@ -18186,21 +17814,15 @@ pub fn gtf_to_bed(parser: &Parser) -> Outcome {
 /// row 9 of `UnmarkDuplicates`' array, where a BAM is handed the OTHER BAM's index: the query
 /// lands mid-file, the next record's length reads as zero, and the port answered a user banner
 /// where the reference answered `htsjdk.samtools.SAMFormatException: Invalid record length: 0`.
-fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
-    match &error {
-        gatk_engine::reads::ReadsError::Malformed(detail) => {
-            let message = match detail.strip_prefix("InvalidRecordLength(") {
-                Some(rest) => format!("Invalid record length: {}", rest.trim_end_matches(')')),
-                None => detail.clone(),
-            };
-            Thrown::non_user(gatk_tools::read_walker_refusal::SAM_FORMAT, message)
+pub(crate) fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
+    use gatk_engine::reads::ReadsError;
+    match error {
+        ReadsError::Malformed(detail) => {
+            Thrown::non_user(gatk_tools::read_walker_refusal::SAM_FORMAT, detail)
         }
-        // A record whose LENGTH decodes and whose body is not there is a different exception in a
-        // different package: `BinaryCodec.readBytes` counts what it asked for and what it got, and
-        // names the file it was reading. Measured on row 7 of `AddOriginalAlignmentTags`' array,
-        // where reads.bam is handed pairs.bai: the seek lands mid-record, four bytes of a read
-        // name read as a length of 1178218778, and 320 bytes are left in the file.
-        gatk_engine::reads::ReadsError::PrematureEof {
+        // A record whose LENGTH decodes and whose body is not there: `BinaryCodec.readBytes`
+        // counts what it asked for and what it got, and names the file it was reading.
+        ReadsError::PrematureEof {
             expected,
             received,
             file,
@@ -18211,7 +17833,16 @@ fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
                  BinaryCodec in readmode; file: {file}"
             ),
         ),
-        other => Thrown::user(format!("{other:?}")),
+        ReadsError::Thrown { class, message } => {
+            let bare = message.is_empty();
+            let mut thrown = Thrown::of_class(class, message);
+            thrown.message.take_if(|_| bare);
+            thrown
+        }
+        ReadsError::Io(reason) => Thrown::user(reason),
+        ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
+            "Contig {contig} not present in reads sequence dictionary"
+        )),
     }
 }
 
@@ -18242,9 +17873,68 @@ fn write_bam(
     reads_output::write_reads(parser, output, bytes, bai)
 }
 
-/// A BAM written a read at a time that could not be, in [`reads_output::write_file`]'s words.
+/// `reads` to `output` as they come, and the files that follow it.
+fn write_read_stream(
+    parser: &Parser,
+    output: &str,
+    header: &SamHeader,
+    reads: &mut gatk_tools::sam_output::Reads,
+    create_index: bool,
+) -> Outcome {
+    reads_output::write_walked(parser, output, |path, level, deflater, md5| {
+        gatk_tools::sam_output::write_bam_file(
+            path,
+            header,
+            reads,
+            create_index,
+            level,
+            deflater,
+            md5,
+        )
+        .map_err(reads_traversal_error)?
+        .map_err(|error| could_not_write(output, error))
+    })
+}
+
+/// `--tmp-dir`, or the platform's: where a sort spills.
+fn temporary_directory(parser: &Parser) -> std::path::PathBuf {
+    argument(parser, "tmp-dir").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+}
+
+/// Why a read-at-a-time rewrite stopped, in the words of the tool it is for.
+pub(crate) fn rewrite_failure<E>(
+    output: &str,
+    error: gatk_tools::sam_output::RewriteError<E>,
+    traversal: impl FnOnce(gatk_engine::reads::ReadsError) -> Thrown,
+    refused: impl FnOnce(E) -> Thrown,
+) -> Thrown {
+    use gatk_tools::sam_output::RewriteError;
+    match error {
+        RewriteError::Traversal(error) => traversal(error),
+        RewriteError::Refusal(error) => refused(error),
+        RewriteError::Io(error) => could_not_write(output, error),
+    }
+}
+
+/// A reads output that could not be written: `SAMFileWriterFactory`'s words for a file it cannot
+/// open, [`reads_output::write_file`]'s for one that failed later.
 fn could_not_write(output: &str, error: std::io::Error) -> Thrown {
-    Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+    use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound, PermissionDenied};
+    if !matches!(
+        error.kind(),
+        NotFound | PermissionDenied | IsADirectory | NotADirectory
+    ) {
+        return Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"));
+    }
+    let refused = match output.rsplit_once('.') {
+        Some((_, "cram")) => "Error creating CRAM file",
+        Some((_, "bai")) => "Error creating index file for",
+        _ => "Error opening file",
+    };
+    Thrown::non_user(
+        "htsjdk.samtools.util.RuntimeIOException",
+        format!("{refused}: {}", funcotator::java_file_uri(output)),
+    )
 }
 
 /// `GetPileupSummaries.apply`, which writes one row per biallelic SNP the population VCF carries.
@@ -18270,6 +17960,7 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
     let variants = argument(parser, "variant").ok_or_else(|| {
         Thrown::command_line("Argument variant was missing: Argument 'variant' is required")
     })?;
+    feature_file_refusal(&variants)?;
 
     let minimum = fraction_or(parser, "minimum-population-allele-frequency", 0.01);
     let maximum = fraction_or(parser, "maximum-population-allele-frequency", 0.2);
@@ -18299,21 +17990,7 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
         return answer(text);
     }
 
-    // `read_vcf` takes the file's TEXT and not its path: the reader is the thing being compared,
-    // so the filesystem stays out of it and the runner does the reading.
-    // A `.vcf.gz` is read through the codec's inflating stream; any other file as it was.
-    let mut magic = Vec::new();
-    if let Ok(file) = std::fs::File::open(&variants) {
-        use std::io::Read;
-        file.take(64).read_to_end(&mut magic).ok();
-    }
-    let text = if gatk_tools::read_walker_refusal::is_block_compressed(&magic) {
-        feature_text(&variants)?
-    } else {
-        std::fs::read_to_string(&variants)
-            .map_err(|error| Thrown::user(format!("{variants}: {error}")))?
-    };
-    let file = parsed_vcf(&variants, &text)?;
+    let (_, file) = feature_vcf(&variants)?;
     // `getHeaderForFeatures(variants).getInfoHeaderLines()`, which is the check the tool makes
     // before it opens its writer.
     let declares_allele_frequency = file.header.lines.iter().any(|line| {
@@ -18404,7 +18081,7 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
     if !streamed {
         sites.clear();
         let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(reads_traversal_error)?;
         let applied =
             gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
                 .map_err(locus_traversal_error)?;
@@ -18466,7 +18143,7 @@ fn pileup_summaries_streamed(
     } else {
         crate::vcf_stream::LineReader::new(Box::new(file), true)
     };
-    let mut lines = lines;
+    let mut lines = lines.of(variants);
     let (header_text, header_lines) = lines.read_header().ok()?;
     crate::vcf_stream::header_end(&header_text)?;
     let vcf = htsjdk_vcf::reader::read_vcf(&header_text).ok()?;
@@ -18633,8 +18310,8 @@ fn read_pileup_table(
     ),
     Thrown,
 > {
-    let text =
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+    let text = gatk_tools::text_input::read_text(path)
+        .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
     // A `BadInput` says so in front of its message, as `UserException.BadInput` does.
     gatk_engine::pileup_summary::read_from_file(&text, path).map_err(|error| {
         match error.java_class() {
@@ -18956,6 +18633,7 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
     // The state of a locus is three depths, so its reads are counted one at a time.
     let streamable = gatk_tools::locus_walker::streams(&options)
         && !source.traverses_unmapped()
+        && thresholds.min_base_quality >= 0
         && requested.iter().all(|interval| {
             let mut contigs = known.sequences.iter();
             contigs.any(|sequence| sequence.name == interval.contig)
@@ -18970,8 +18648,11 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
         let samples = gatk_tools::locus_walker::samples_in_iteration_order(&header);
         // Every element, then those of a low mapping quality; and those that pass.
         let mut raw = Window::new(2, false, 0..=u8::MAX, true);
-        let passing = u8::try_from(thresholds.min_base_quality.max(0))
-            .map_or(std::ops::RangeInclusive::new(1, 0), |least| least..=u8::MAX);
+        // A quality is a signed byte.
+        let passing = u8::try_from(thresholds.min_base_quality)
+            .map_or(std::ops::RangeInclusive::new(1, 0), |least| {
+                least..=i8::MAX as u8
+            });
         let mut qc = Window::new(1, false, passing, true);
         let mut window_contig = usize::MAX;
         let mut report = |windows: Option<[&Window; 2]>, at: usize, position: i32| {
@@ -19101,18 +18782,20 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
 
     // The state of one locus, over the reference base under it.
     let state_of = |one: &gatk_tools::locus_walker::Applied<'_>, base: u8| {
-        let pileup: Vec<gatk_tools::callable_loci::Element> = one
-            .context
-            .pileup
-            .elements
-            .iter()
-            .map(|element| gatk_tools::callable_loci::Element {
-                mapping_quality: i32::from(element.read.mapping_quality),
-                base_quality: element.qual() as i32,
+        let pileup = one.context.pileup.elements.iter().map(|element| {
+            let mapping_quality = i32::from(element.read.mapping_quality);
+            gatk_tools::callable_loci::Element {
+                mapping_quality,
+                // A read may have no quality to give, and one mapped too low is never asked.
+                base_quality: if mapping_quality >= thresholds.min_mapping_quality {
+                    i32::from(element.qual() as i8)
+                } else {
+                    0
+                },
                 is_deletion: element.is_deletion(),
-            })
-            .collect();
-        gatk_tools::callable_loci::state_at(base, &pileup, &thresholds)
+            }
+        });
+        gatk_tools::callable_loci::state_at(base, pileup, &thresholds)
     };
 
     // A locus with no reference base at all cannot be read from the map, and the reference would
@@ -19262,9 +18945,12 @@ pub fn transfer_read_tags(parser: &Parser) -> Outcome {
         )
     })?;
     let read_tags = arguments(parser, "read-tags");
-    let unmapped =
-        gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&unmapped_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    // `new ReadsPathDataSource(unmappedSamFile.toPath())`: no reference reaches it.
+    let unmapped = reads_input::open_reads_against(
+        std::path::Path::new(&unmapped_path),
+        None,
+        ValidationStringency::Silent,
+    )?;
 
     let command_line = crate::command_line::expanded("TransferReadTags", parser);
     let options = gatk_tools::sam_output::Options {
@@ -19274,18 +18960,16 @@ pub fn transfer_read_tags(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::transfer_read_tags::transfer_read_tags_with(
-        &source, &unmapped, &read_tags, &options, level, deflater,
+    let run = gatk_tools::transfer_read_tags::transfer_read_tags_to(
+        &source,
+        &unmapped,
+        &read_tags,
+        &options,
+        |header, reads| write_read_stream(parser, &output, header, reads, false),
     )
     .map_err(reads_traversal_error)?;
-    match run {
-        Ok((bytes, bai)) => {
-            write_bam(parser, &output, &bytes, bai)?;
-            Ok(Some("SUCCESS".to_string()))
-        }
-        Err(refusal) => Err(transfer_error(refusal)),
-    }
+    run.map_err(transfer_error)??;
+    Ok(Some("SUCCESS".to_string()))
 }
 
 /// Which exception each of `TransferReadTags`' refusals arrives as.
@@ -19332,16 +19016,15 @@ pub fn post_process_reads_for_rsem(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::post_process_reads_for_rsem::post_process_reads_for_rsem_with(
-        &source, &options, &filter, level, deflater,
+    let run = gatk_tools::post_process_reads_for_rsem::post_process_reads_for_rsem_to(
+        &source,
+        &options,
+        &filter,
+        |header, reads| write_read_stream(parser, &output, header, reads, false),
     )
     .map_err(reads_traversal_error)?;
     match run {
-        Ok((bytes, bai)) => {
-            write_bam(parser, &output, &bytes, bai)?;
-            Ok(Some("SUCCESS".to_string()))
-        }
+        Ok(written) => written.map(|_| Some("SUCCESS".to_string())),
         // Four of the five refusals are the tool's own `UserException`s; the fifth is the JVM's
         // `NullPointerException`, raised from inside a guard that exists because the value may be
         // null and dereferences it anyway.
@@ -19417,9 +19100,8 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
         if genotype_fields.is_empty() && allele_specific_genotype_fields.is_empty() {
             Vec::new()
         } else {
-            let mut names = samples_in_file_order(&text);
+            let mut names = file.header.samples.clone();
             names.sort();
-            names.dedup();
             names
         };
     if samples.is_empty()
@@ -19615,19 +19297,6 @@ fn vcf_declarations(text: &str) -> VcfDeclarations {
     declared
 }
 
-/// The sample names, in the order the `#CHROM` line writes them.
-fn samples_in_file_order(text: &str) -> Vec<String> {
-    text.lines()
-        .find(|line| line.starts_with("#CHROM"))
-        .map(|line| {
-            line.split('\t')
-                .skip(9)
-                .map(|name| name.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// `CompareBaseQualities`, which is no GATK tool at all.
 ///
 /// It extends `PicardCommandLineProgram`, so its namespace is Picard's argument set rather than the
@@ -19639,24 +19308,14 @@ fn samples_in_file_order(text: &str) -> Vec<String> {
 /// The tool RETURNS its verdict: `hasNonDiagonalElements() ? 1 : 0`, which the dispatcher prints and
 /// which is not an exit status. `--throw-on-diff` turns the same fact into a refusal instead.
 pub fn compare_base_qualities(parser: &Parser) -> Outcome {
+    use gatk_tools::compare_base_qualities::{
+        compare_base_qualities_of, CompareArguments, CompareError,
+    };
     let files = parser.positional_values();
     // The parser has already refused any count but two, so this is a read of what it collected.
     let (first, second) = (files[0].clone(), files[1].clone());
 
-    let read = |path: &str| -> Result<Vec<htsjdk_bam::record::BamRecord>, Thrown> {
-        let path = std::path::Path::new(path);
-        let transcoded = match std::fs::read(path) {
-            Ok(bytes) => transcode_reads(parser, path, &bytes)?,
-            Err(_) => None,
-        };
-        let source = match transcoded {
-            Some(transcoded) => transcoded_source(path, transcoded)?,
-            None => gatk_engine::reads::ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        };
-        source.iter_all().map_err(reads_traversal_error)
-    };
-    let arguments = gatk_tools::compare_base_qualities::CompareArguments {
+    let arguments = CompareArguments {
         static_quantization_quals: arguments(parser, "static-quantized-quals")
             .iter()
             .filter_map(|value| value.parse().ok())
@@ -19665,44 +19324,50 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
         throw_on_diff: flag(parser, "throw-on-diff"),
     };
 
-    // Both files a read at a time. The whole-list path read the first file whole, then the
-    // second, then compared, so any refusal on the way (an open, a read, the comparison's) is left
-    // to it, and it refuses as before.
-    let open = |path: &str| {
-        gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(path)).ok()
+    let refused = |refusal: CompareError| match refusal {
+        // `--round-down-quantized` alone is the PARSER's refusal and not the tool's, so it carries
+        // the argument's name and the bad value rather than a banner of its own.
+        CompareError::RoundDownAlone => Thrown::command_line(refusal.message()),
+        CompareError::QualitiesDiffer(_) => Thrown::user(refusal.message()),
+        other => bad_input(other.message()),
     };
-    if let (Some(left), Some(right)) = (open(&first), open(&second)) {
-        if let (Ok(left), Ok(right)) = (left.records_all(), right.records_all()) {
-            let failed = std::cell::Cell::new(false);
-            let ok = |record: Result<BamRecord, _>| record.inspect_err(|_| failed.set(true)).ok();
-            let result = gatk_tools::compare_base_qualities::compare_base_qualities_of(
-                left.map_while(ok),
-                right.map_while(ok),
-                &arguments,
-            );
-            if let (Ok(result), false) = (result, failed.get()) {
-                write_report(&argument(parser, "output"), &result.report)?;
-                return Ok(Some(result.exit_code.to_string()));
-            }
-        }
+    // Before either file is opened.
+    if arguments.round_down && arguments.static_quantization_quals.is_empty() {
+        return Err(refused(CompareError::RoundDownAlone));
     }
-
-    let left = read(&first)?;
-    let right = read(&second)?;
-    let result =
-        gatk_tools::compare_base_qualities::compare_base_qualities(&left, &right, &arguments)
-            .map_err(|refusal| match refusal {
-                // `--round-down-quantized` alone is the PARSER's refusal and not the tool's, so it carries
-                // the argument's name and the bad value rather than a banner of its own.
-                gatk_tools::compare_base_qualities::CompareError::RoundDownAlone => {
-                    Thrown::command_line(refusal.message())
-                }
-                gatk_tools::compare_base_qualities::CompareError::QualitiesDiffer => {
-                    Thrown::user(refusal.message())
-                }
-                other => bad_input(other.message()),
-            })?;
-
+    let open = |path: &str| {
+        let path = std::path::Path::new(path);
+        // `new ReferenceSource(null)` finds no sequence, as one over a FASTA that is not there.
+        let reference = argument(parser, "reference").unwrap_or_default();
+        reads_input::open_reads_against(path, Some(reference), reads_input::stringency(parser))
+    };
+    let (left, right) = (open(&first)?, open(&second)?);
+    let failure = std::cell::RefCell::new(None);
+    let read = |record: Result<BamRecord, gatk_engine::reads::ReadsError>| {
+        record
+            .map_err(|error| {
+                failure.borrow_mut().get_or_insert(error);
+            })
+            .ok()
+    };
+    let result = compare_base_qualities_of(
+        left.records_all()
+            .map_err(reads_traversal_error)?
+            .map_while(read),
+        right
+            .records_all()
+            .map_err(reads_traversal_error)?
+            .map_while(read),
+        &arguments,
+    );
+    // The comparison ended where a file did not decode, whatever it made of that.
+    if let Some(error) = failure.take() {
+        return Err(reads_traversal_error(error));
+    }
+    if let Err(CompareError::QualitiesDiffer(report)) = &result {
+        write_report(&argument(parser, "output"), report)?;
+    }
+    let result = result.map_err(refused)?;
     // The report is written where `printOutResults` writes it: the file `-O` names, or stdout.
     write_report(&argument(parser, "output"), &result.report)?;
     Ok(Some(result.exit_code.to_string()))
@@ -19771,6 +19436,24 @@ fn default_tool_vcf_header_lines(
     ]
 }
 
+/// `VCFHeader.addMetaDataLine`: a line whose key (and identifier, for an `INFO` or a `FORMAT`) the
+/// header has already is not added, so a tool that adds its command line this way leaves the
+/// `##GATKCommandLine` and the `##source` of its input alone.
+fn add_meta_data_line(
+    header: &mut htsjdk_vcf::header::VcfHeader,
+    line: htsjdk_vcf::header::HeaderLine,
+) {
+    fn name(line: &htsjdk_vcf::header::HeaderLine) -> (&str, &str) {
+        match line {
+            htsjdk_vcf::header::HeaderLine::Compound { key, id, .. } => (key, id),
+            other => (other.key(), ""),
+        }
+    }
+    if !header.lines.iter().any(|kept| name(kept) == name(&line)) {
+        header.lines.push(line);
+    }
+}
+
 /// `CombineGVCFs`: several GVCFs walked together, grouped on start, and merged into one.
 ///
 /// The walk and both merges are [`gatk_tools::combine_gvcfs`] and
@@ -19802,6 +19485,29 @@ const STREAMED_RUN_RESTART: &str = "gatk_rs::StreamedRunRestart";
 
 fn streamed_run_restart() -> Thrown {
     Thrown::non_user(STREAMED_RUN_RESTART, "the streamed traversal stopped")
+}
+
+/// The warnings of a tool whose run may start again, which makes those of the first run first:
+/// they are in the log already.
+#[derive(Default)]
+struct Warnings {
+    made: usize,
+    logged: usize,
+}
+
+impl Warnings {
+    /// A run starts.
+    fn start(&mut self) {
+        self.made = 0;
+    }
+
+    /// Counts one more warning of this run: whether no run has logged it.
+    fn unseen(&mut self) -> bool {
+        self.made += 1;
+        let unseen = self.made > self.logged;
+        self.logged = self.logged.max(self.made);
+        unseen
+    }
 }
 
 /// A walker's finished records written as they come, as [`write_vcf_honouring_lenient`] and
@@ -19864,6 +19570,34 @@ impl<'h> RecordSink<'h> {
     fn finish(mut self) -> Outcome {
         self.out.take().expect("an unfinished file").finish()?;
         Ok(None)
+    }
+}
+
+/// What a [`RecordSink`]'s lines take, for the threads that make them.
+struct RecordLines<'a> {
+    encoder: &'a htsjdk_vcf::encoder::VcfEncoder<'a>,
+    sites_only: bool,
+    keep: &'a VariantOutputFilter<'a>,
+}
+
+impl RecordLines<'_> {
+    /// The records' lines after those of `lines`, or `None` when one is refused.
+    fn of(
+        &self,
+        records: impl IntoIterator<Item = htsjdk_vcf::variant::VariantContext>,
+        mut lines: String,
+    ) -> Option<String> {
+        for mut record in records {
+            if !(self.keep)(&record) {
+                continue;
+            }
+            if self.sites_only {
+                record.genotypes = Vec::new().into();
+            }
+            self.encoder.encode_into(&record, &mut lines).ok()?;
+            lines.push('\n');
+        }
+        Some(lines)
     }
 }
 
@@ -20041,11 +19775,33 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
             .collect()
     });
     let mut source = ReferenceBases(&mut reference);
-    let mut walker = combine::Walker::new(
+    let break_bands = number_or(parser, "break-bands-at-multiples-of", 0) as i64;
+    let held_inputs: Vec<combine::Input> = (driving.inputs.iter())
+        .map(|input| combine::Input {
+            name: input.input.name().to_string(),
+            // The merged header names every input's samples.
+            samples: (input.file.header.samples.iter())
+                .filter_map(|sample| samples.iter().position(|merged| merged == sample))
+                .collect(),
+        })
+        .collect();
+    let decoders: Vec<_> = (driving.inputs.iter())
+        .map(|input| crate::vcf_stream::LineDecoder::new(&input.file))
+        .collect();
+    let closing = combine::Closing {
         merger,
+        base_pair_resolution: flag(parser, "convert-to-base-pair-resolution") || break_bands == 1,
+        inputs: &held_inputs,
+        samples: samples.len(),
+        decode: &|input, line| {
+            let decoded = decoders[input].decode(line, &mut 0, false, None);
+            decoded.ok().flatten()
+        },
+    };
+    let mut walker = combine::Walker::new(
         combine::Arguments {
-            base_pair_resolution: flag(parser, "convert-to-base-pair-resolution"),
-            break_bands_at_multiples_of: number_or(parser, "break-bands-at-multiples-of", 0) as i64,
+            base_pair_resolution: closing.base_pair_resolution,
+            break_bands_at_multiples_of: break_bands,
             call_genotypes: flag(parser, "call-genotypes"),
             ignore_variants_starting_outside_interval: flag(
                 parser,
@@ -20058,6 +19814,8 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
         &mut source,
         contigs,
         user_intervals,
+        &held_inputs,
+        samples.len(),
     );
 
     let failed = |failure: combine::Failure| match failure {
@@ -20066,84 +19824,191 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
             Thrown::non_user(java_class_name(&class), message)
         }
     };
+    let warn_of_cut_blocks = || {
+        eprintln!(
+            "WARN  CombineGVCFs - You have asked for an interval that cuts in the middle of one or \
+             more gVCF blocks. Please note that this will cause you to lose records that don't end \
+             within your interval."
+        );
+    };
     if let Some(readers) = readers.take() {
-        let records = driving
-            .stream(readers, intervals.as_deref())
-            .ok_or_else(streamed_run_restart)?;
-        return combine_gvcfs_streamed(parser, &output, header, &driving, records, walker, &keep);
+        apply_sites_only(parser, &mut header, &mut []);
+        let declared: Option<std::collections::HashSet<String>> =
+            (!flag(parser, "lenient")).then(|| {
+                let formats = header.lines.iter().filter_map(|line| match line {
+                    HeaderLine::Compound { key, id, .. } if key == "FORMAT" => Some(id.clone()),
+                    _ => None,
+                });
+                formats.collect()
+            });
+        return walk_streamed(
+            &driving,
+            readers,
+            intervals.as_deref(),
+            RecordSink::open(parser, &output, &header),
+            &keep,
+            |piece, input| {
+                use crate::vcf_stream::Taken;
+                let samples = held_inputs[input].samples.len();
+                let mut blocks = combine::Blocks::new(input, samples, declared.as_ref());
+                let mut records = piece.records(&driving.inputs[input].file);
+                std::iter::from_fn(|| records.next_with(&mut |line| blocks.held(line)))
+                    .map(|taken| {
+                        Ok(std::sync::Arc::new(match taken? {
+                            Taken::Line(block) => block,
+                            Taken::Record(record) => combine::Held::new(input, record),
+                        }))
+                    })
+                    .collect()
+            },
+            |sites: Vec<combine::Site>, encoding| {
+                (sites.iter()).try_fold(String::new(), |lines, site| {
+                    encoding.of([closing.merge(site).ok()?], lines)
+                })
+            },
+            |record, hand_over| {
+                let Some((_, record)) = record else {
+                    walker.finish().ok()?;
+                    if walker.cut_blocks {
+                        warn_of_cut_blocks();
+                    }
+                    return hand_over(std::mem::take(&mut walker.sites));
+                };
+                walker.accept(record).ok()?;
+                match walker.sites.len() >= 128 {
+                    true => hand_over(std::mem::take(&mut walker.sites)),
+                    false => Some(()),
+                }
+            },
+            |lines: Option<String>, _, write| {
+                write(lines.unwrap_or_default());
+                Some(())
+            },
+        )
+        .unwrap_or_else(|| Err(streamed_run_restart()));
     }
     let (order, failure) = driving.merged(intervals.as_deref())?;
+    let mut written = Vec::new();
+    // The sites a record closed are merged before the walk's own refusal of it is thrown.
+    let mut merged = |walker: &mut combine::Walker, accepted: Result<(), combine::Failure>| {
+        for site in walker.sites.drain(..) {
+            written.push(closing.merge(&site)?);
+        }
+        accepted
+    };
     for (input, record) in order {
-        walker
-            .accept(combine::Sourced {
-                record: record.clone(),
-                source: driving.inputs[input].input.name().to_string(),
-            })
-            .map_err(|_| driving.apply_failure(input, record))?;
+        let held = combine::Held::new(input, record.clone());
+        let accepted = walker.accept(std::sync::Arc::new(held));
+        merged(&mut walker, accepted).map_err(|_| driving.apply_failure(input, record))?;
     }
     if let Some(thrown) = failure {
         return Err(thrown);
     }
-    walker.finish().map_err(failed)?;
+    let finished = walker.finish();
+    merged(&mut walker, finished).map_err(failed)?;
     if walker.cut_blocks {
-        eprintln!(
-            "WARN  CombineGVCFs - You have asked for an interval that cuts in the middle of one or \
-             more gVCF blocks. Please note that this will cause you to lose records that don't end \
-             within your interval."
-        );
+        warn_of_cut_blocks();
     }
 
-    let mut written = std::mem::take(&mut walker.written);
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
-    write_variant_output(parser, &output, &text)?;
+    write_variant_output_indexed_by(parser, &output, &text, driving.index_contigs())?;
     Ok(None)
 }
 
-/// [`combine_gvcfs_run`]'s traversal over `records`, `multi_variant`'s streamed merge: each
-/// merged record handed to the walker as it is read, and what the walker finishes written at once.
-/// Anything that stops it abandons the output and asks for the whole run again.
-fn combine_gvcfs_streamed(
-    parser: &Parser,
-    output: &str,
-    mut header: htsjdk_vcf::header::VcfHeader,
+/// A multi-variant walker's traversal over its inputs as they are read, its output written as it
+/// goes. The threads read the records of a piece of an input's lines (`decode`, given the input's
+/// number) and make the output's lines (`make`, of what `walk` hands over). `walk` between them, on
+/// the calling thread, is handed the records in order with the number of their input, and a `None`
+/// after the last; `write` is handed what was made, in order, and a `None` after the last, and
+/// hands over the lines. `None`, the output abandoned, when anything stops it.
+#[allow(clippy::too_many_arguments)]
+fn walk_streamed<R: gatk_tools::multi_variant::Located + Send, S: Send, M: Send>(
     driving: &multi_variant::DrivingVariants,
-    records: impl Iterator<
-        Item = Result<
-            (usize, htsjdk_vcf::variant::VariantContext),
-            gatk_tools::multi_variant::MergeStop<crate::vcf_stream::Failure>,
-        >,
-    >,
-    mut walker: gatk_tools::combine_gvcfs::Walker,
-    keep: &dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool,
-) -> Outcome {
-    apply_sites_only(parser, &mut header, &mut []);
-    let mut sink = RecordSink::open(parser, output, &header);
-    for item in records {
-        let accepted = item.ok().is_some_and(|(input, record)| {
-            walker
-                .accept(gatk_tools::combine_gvcfs::Sourced {
-                    record,
-                    source: driving.inputs[input].input.name().to_string(),
-                })
-                .is_ok()
-        });
-        if !accepted || !sink.write(&mut walker.written, keep) {
-            return sink.restart();
+    readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    mut sink: RecordSink,
+    keep: &VariantOutputFilter,
+    decode: impl Fn(&crate::vcf_stream::Piece, usize) -> Result<Vec<R>, crate::vcf_stream::Failure>
+        + Sync,
+    make: impl Fn(S, &RecordLines) -> Option<M> + Sync,
+    mut walk: impl FnMut(Option<(usize, R)>, &mut dyn FnMut(S) -> Option<()>) -> Option<()>,
+    mut write: impl FnMut(Option<M>, &RecordLines, &mut dyn FnMut(String)) -> Option<()>,
+) -> Option<Outcome> {
+    use crate::vcf_stream::{made_ahead, piece_size, Failure, Piece, Pieces};
+    use gatk_tools::in_order::{threads, with_pool, write_behind, Numbered};
+    enum Job<S> {
+        /// The piece of that number of an input.
+        Decode(usize, usize),
+        Make(S),
+    }
+    enum Answer<R, M> {
+        Decoded(Result<Option<Vec<R>>, Failure>),
+        Made(Option<M>),
+    }
+    let size = piece_size(driving.inputs.len());
+    let inputs: Vec<_> = (driving.reached_readers(readers, intervals)?.into_iter())
+        .map(|(lines, traversal)| Numbered::new(Pieces::new(lines, traversal, size)))
+        .collect();
+    let encoding = RecordLines {
+        encoder: &sink.encoder,
+        sites_only: sink.sites_only,
+        keep,
+    };
+    let work = |job: Job<S>| match job {
+        Job::Decode(input, number) => {
+            let decode = |piece: Result<Piece, Failure>| decode(&piece?, input);
+            Answer::Decoded(inputs[input].take(number).map(decode).transpose())
         }
+        Job::Make(found) => Answer::Made(make(found, &encoding)),
+    };
+    let threads = threads();
+    // Enough of each for every thread to have the next job; more inputs keep fewer pieces each.
+    let most = 2 * threads;
+    let ahead = most.div_ceil(inputs.len().max(1));
+    let out = sink.out.as_mut().expect("an unfinished file");
+    if let Some(contigs) = driving.index_contigs() {
+        out.index_by(contigs);
     }
-    if walker.finish().is_err() || !sink.write(&mut walker.written, keep) {
-        return sink.restart();
-    }
-    if walker.cut_blocks {
-        eprintln!(
-            "WARN  CombineGVCFs - You have asked for an interval that cuts in the middle of one or \
-             more gVCF blocks. Please note that this will cause you to lose records that don't end \
-             within your interval."
-        );
-    }
-    sink.finish()
+    let write_lines = |lines: String| {
+        for line in lines.split_inclusive('\n') {
+            out.write_line(line);
+        }
+    };
+    with_pool(threads, work, |pool| {
+        write_behind(write_lines, |write_lines| -> Option<()> {
+            let records = driving.merge((0..inputs.len()).map(|input| {
+                made_ahead(
+                    ahead,
+                    move |number| pool.put(Job::Decode(input, number)),
+                    move |ticket| match pool.take(ticket) {
+                        Answer::Decoded(records) => records,
+                        Answer::Made(_) => unreachable!("a piece's ticket"),
+                    },
+                )
+            }));
+            let mut asked = std::collections::VecDeque::new();
+            let mut finish = |ticket| match pool.take(ticket) {
+                Answer::Made(made) => write(Some(made?), &encoding, write_lines),
+                Answer::Decoded(_) => unreachable!("the output's ticket"),
+            };
+            let mut hand_over = |found| {
+                asked.push_back(pool.put(Job::Make(found)));
+                match asked.len() > most {
+                    true => asked.pop_front().map_or(Some(()), &mut finish),
+                    false => Some(()),
+                }
+            };
+            for record in records {
+                walk(Some(record.ok()?), &mut hand_over)?;
+            }
+            walk(None, &mut hand_over)?;
+            asked.into_iter().try_for_each(finish)?;
+            write(None, &encoding, write_lines)
+        })
+    })?;
+    Some(sink.finish())
 }
 
 /// `Utils.getRandomGenerator()`: ONE generator for the whole process, as the JVM's static one is.
@@ -20488,32 +20353,117 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
     );
 
     if let Some(readers) = readers.take() {
-        let records = driving
-            .stream(readers, intervals.as_deref())
-            .ok_or_else(streamed_run_restart)?;
         apply_sites_only(parser, &mut header, &mut []);
-        let mut sink = RecordSink::open(parser, &output, &header);
-        let mut source = ReferenceBases(&mut reference);
-        let drain = |written: &mut Vec<htsjdk_vcf::variant::VariantContext>,
-                     sink: &mut RecordSink|
-         -> bool {
-            for record in written.iter() {
-                record.genotypes.decode();
-            }
-            sink.write(written, &keep)
+        type Records = Vec<htsjdk_vcf::variant::VariantContext>;
+        /// A piece reblocked as if nothing came before it, or its records when that does not tell.
+        enum Piece {
+            Reblocked {
+                contig: String,
+                start: i64,
+                lines: String,
+                /// As it is after the piece, and the lines of what it holds if nothing changes it.
+                walker: Box<reblock::Reblocker>,
+                held: String,
+            },
+            InTurn(Records),
+        }
+        let written = |walker: &mut reblock::Reblocker, encoding: &RecordLines, lines: String| {
+            let records = walker.writer.written.drain(..);
+            encoding.of(records.inspect(|record| record.genotypes.decode()), lines)
         };
-        for item in records {
-            let applied = item
-                .ok()
-                .is_some_and(|(_, record)| reblocker.apply(record, &mut source).is_ok());
-            if !applied || !drain(&mut reblocker.writer.written, &mut sink) {
-                return sink.restart();
-            }
-        }
-        if reblocker.writer.close().is_err() || !drain(&mut reblocker.writer.written, &mut sink) {
-            return sink.restart();
-        }
-        return sink.finish();
+        let closed = |mut walker: reblock::Reblocker, encoding: &RecordLines| {
+            walker.writer.close().ok()?;
+            written(&mut walker, encoding, String::new())
+        };
+        let references = std::sync::Mutex::new(vec![reference]);
+        let a_reference = || {
+            let left = references.lock().expect("a push").pop();
+            left.or_else(|| {
+                let path = std::path::Path::new(&reference_path);
+                gatk_engine::reference::ReferenceFileSource::open(path).ok()
+            })
+        };
+        let make = |records: Records, encoding: &RecordLines| -> Option<Piece> {
+            let mut reference = a_reference()?;
+            let mut source = ReferenceBases(&mut reference);
+            let mut records = records.into_iter();
+            let first = records.next()?;
+            let piece = match reblocker.starting_with(first.clone(), &mut source).ok()? {
+                None => Piece::InTurn(std::iter::once(first).chain(records).collect()),
+                Some(mut walker) => {
+                    let mut lines = String::new();
+                    for record in records {
+                        walker.apply(record, &mut source).ok()?;
+                        lines = written(&mut walker, encoding, lines)?;
+                    }
+                    Piece::Reblocked {
+                        contig: first.contig,
+                        start: first.start,
+                        lines: written(&mut walker, encoding, lines)?,
+                        held: closed(walker.clone(), encoding)?,
+                        walker: Box::new(walker),
+                    }
+                }
+            };
+            references.lock().expect("a push").push(reference);
+            Some(piece)
+        };
+        let mut cuts = reblock::Cuts::new(&reblocker);
+        // The walker after the pieces so far, and the lines of what it holds if they are made.
+        let (mut standing, mut held) = (reblocker.clone(), None);
+        return walk_streamed(
+            &driving,
+            readers,
+            intervals.as_deref(),
+            RecordSink::open(parser, &output, &header),
+            &keep,
+            |piece, input| piece.records(&driving.inputs[input].file).collect(),
+            make,
+            |record, hand_over| match record {
+                Some((_, record)) => cuts.take(record).map_or(Some(()), hand_over),
+                None => cuts.rest().map_or(Some(()), hand_over),
+            },
+            |piece, encoding, write| {
+                match piece {
+                    Some(Piece::InTurn(records)) => {
+                        let mut reference = a_reference()?;
+                        let mut lines = String::new();
+                        for record in records {
+                            standing
+                                .apply(record, &mut ReferenceBases(&mut reference))
+                                .ok()?;
+                            lines = written(&mut standing, encoding, lines)?;
+                        }
+                        references.lock().expect("a push").push(reference);
+                        write(lines);
+                        held = None;
+                    }
+                    Some(Piece::Reblocked {
+                        contig,
+                        start,
+                        lines,
+                        walker,
+                        held: next,
+                    }) => {
+                        if !standing.is_behind(&contig, start) {
+                            return None;
+                        }
+                        let before = std::mem::replace(&mut standing, *walker);
+                        write(match held.replace(next) {
+                            Some(held) => held,
+                            None => closed(before, encoding)?,
+                        });
+                        write(lines);
+                    }
+                    None => write(match held.take() {
+                        Some(held) => held,
+                        None => closed(standing.clone(), encoding)?,
+                    }),
+                }
+                Some(())
+            },
+        )
+        .unwrap_or_else(|| Err(streamed_run_restart()));
     }
     let (order, merge_failure) = driving.merged(intervals.as_deref())?;
     let mut source = ReferenceBases(&mut reference);
@@ -20571,7 +20521,7 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
-    write_variant_output(parser, &output, &text)?;
+    write_variant_output_indexed_by(parser, &output, &text, driving.index_contigs())?;
     match failure {
         Some(thrown) => Err(thrown),
         None => Ok(None),
@@ -20991,26 +20941,27 @@ fn tagged_values(parser: &Parser, long_name: &str) -> Vec<(String, Option<String
         .unwrap_or_default()
 }
 
-/// A feature file's features, 1-based and closed, as the strat-interval and CNV queries read them.
-fn read_features(path: &str) -> Result<Vec<gatk_tools::variant_eval_engine::Feature>, Thrown> {
-    use gatk_tools::{feature_codec::Codec, variant_eval_engine::Feature};
-    let (codec, text) = open_feature_input(path)?;
-    Ok(match codec {
-        Codec::Vcf => (parsed_vcf(path, &text)?.records.into_iter())
-            .map(|record| Feature {
-                contig: record.contig,
-                start: record.start,
-                end: record.stop,
-            })
-            .collect(),
-        Codec::Bed => (bed_features(path, &text)?.into_iter())
-            .map(|feature| Feature {
-                contig: feature.contig,
-                start: feature.start.into(),
-                end: feature.end.into(),
-            })
-            .collect(),
-    })
+/// The feature file of an argument, asked as `VariantEval` asks its strat intervals and known CNVs.
+fn feature_track(
+    parser: &Parser,
+    name: &str,
+) -> Result<Option<gatk_tools::variant_eval_engine::Track>, Thrown> {
+    let Some(path) = argument(parser, name) else {
+        return Ok(None);
+    };
+    let features = std::cell::RefCell::new(feature_queries::FeatureQueries::open(&path)?);
+    Ok(Some(Box::new(move |contig, start, stop| {
+        let found = (features.borrow_mut())
+            .over(contig, start as i32, stop as i32)
+            .map_err(|thrown| gatk_tools::variant_eval_engine::EvalError {
+                class: thrown.exception,
+                user: thrown.is_user(),
+                message: thrown.message.unwrap_or_default(),
+            })?;
+        Ok((found.into_iter())
+            .map(|(from, to)| (from.into(), to.into()))
+            .collect())
+    })))
 }
 
 /// `BucketUtils.createFile`, whose refusal of a path it cannot open is a user's error, and what is
@@ -21027,6 +20978,10 @@ pub(crate) fn create_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
 /// `VariantEval`, a multi-variant walker grouped on start over its evals, `--dbsnp` and comps.
 pub fn variant_eval(parser: &Parser) -> Outcome {
     let (output, report) = variant_eval_report(parser, None)?;
+    if flag(parser, "list") {
+        eprint!("{}", gatk_tools::variant_eval_engine::module_list());
+        return Ok(None);
+    }
     // `IOUtils.makePrintStreamMaybeGzipped`: a plain `GZIPOutputStream`, at the default level.
     let bytes = if output.ends_with(".gz") {
         java_gzip(report.as_bytes(), 6)
@@ -21078,11 +21033,6 @@ fn variant_eval_report_run(
             format!("{what} This message is the port's own and not GATK's."),
         )
     };
-    if flag(parser, "list") {
-        return Err(limitation(
-            "--list prints the module catalogue and exits; not ported.",
-        ));
-    }
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -21191,6 +21141,31 @@ fn variant_eval_report_run(
         .map(|(contig, _, _)| contig.clone())
         .collect();
 
+    let strat_intervals = feature_track(parser, "strat-intervals")?;
+    let known_cnvs = feature_track(parser, "known-cnvs")?;
+    let gold_standard = match argument(parser, "gold-standard") {
+        Some(path) => {
+            let (_, text) = open_feature_input(&path)?;
+            Some(parsed_vcf(&path, &text)?.records)
+        }
+        None => None,
+    };
+
+    // `MultiVariantDataSource.setIntervalsForTraversal`.
+    if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some() {
+        if let Some((input, _)) = driving.iter().find(|(path, _)| !has_feature_index(path)) {
+            return Err(Thrown::user(format!(
+                "Input {input} must support random access to enable traversal by intervals. If \
+                 it's a file, please index it using the bundled tool IndexFeatureFile"
+            )));
+        }
+    }
+
+    // `listModulesAndExit` opens `VariantEval.onTraversalStart`; the output is not looked at.
+    if qc.is_none() && flag(parser, "list") {
+        return Ok(Default::default());
+    }
+
     // `AlleleFrequencyQC.onTraversalStart` reads the alias before `super.onTraversalStart()`, so a
     // header without one fails ahead of everything `VariantEval` validates there. The merged
     // header keeps one line per key, the last input's where several carry it.
@@ -21297,22 +21272,6 @@ fn variant_eval_report_run(
     }
     selects.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let strat_intervals = match argument(parser, "strat-intervals") {
-        Some(path) => Some(read_features(&path)?),
-        None => None,
-    };
-    let known_cnvs = match argument(parser, "known-cnvs") {
-        Some(path) => Some(read_features(&path)?),
-        None => None,
-    };
-    let gold_standard = match argument(parser, "gold-standard") {
-        Some(path) => {
-            let (_, text) = open_feature_input(&path)?;
-            Some(parsed_vcf(&path, &text)?.records)
-        }
-        None => None,
-    };
-
     let arguments_for_engine = ve::Arguments {
         reference_window_padding: number_or(parser, "reference-window-padding", 1),
         eval_names: evals
@@ -21338,11 +21297,7 @@ fn variant_eval_report_run(
         traversal,
         eval_filter_names,
         strat_intervals,
-        strat_intervals_unindexed: argument(parser, "strat-intervals")
-            .filter(|path| !has_feature_index(path)),
         known_cnvs,
-        known_cnvs_unindexed: argument(parser, "known-cnvs")
-            .filter(|path| !has_feature_index(path)),
         gold_standard,
         sample_db: Default::default(),
         mendelian_violation_qual_threshold: 50.0,
@@ -21401,7 +21356,7 @@ fn variant_eval_report_run(
             fasta
                 .query(contig, start, end)
                 .map_err(|error| ve::EvalError {
-                    class: "htsjdk.samtools.SAMException".to_string(),
+                    class: "htsjdk.samtools.SAMException",
                     message: error.message(),
                     user: false,
                 })
@@ -21590,7 +21545,7 @@ fn variant_eval_thrown(error: gatk_tools::variant_eval_engine::EvalError) -> Thr
     } else if error.user {
         Thrown::user(error.message)
     } else {
-        Thrown::non_user(java_class_name(&error.class), error.message)
+        Thrown::non_user(error.class, error.message)
     }
 }
 
@@ -21661,8 +21616,7 @@ pub(crate) fn overlap_map(
 /// * **a feature input with no index is refused at its first query**, which is the first record
 ///   annotated: the expressions' resources first, then `--dbsnp`, then every `--comparison`.
 ///
-/// More than one `--input`, a pedigree and the flow annotations' arguments are the port's
-/// limitations, and so is any annotation the engine does not carry.
+/// An annotation the engine does not carry is the port's limitation.
 ///
 /// The records, the feature inputs and the reads are read beside one another, unless one of them or
 /// the traversal is not in order: then the variants and the feature inputs are held.
@@ -21708,12 +21662,6 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
     // `validateAndResolvePlugins`, at parse time, before the tool starts.
     let annotation_flow_order = flow_order_for_annotations(parser, &resolved)?;
     let reads_paths = arguments(parser, "input");
-    if reads_paths.len() > 1 {
-        return Err(limitation(
-            "more than one --input is merged by coordinate, which is not ported for \
-             VariantAnnotator.",
-        ));
-    }
 
     let VariantWalkerStart {
         input,
@@ -21739,13 +21687,7 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
 
     // The feature inputs, opened at startup and queried later. `FeatureInput.getName()` is the
     // tag, or the absolute path when there is none.
-    let open_features = |path: &str| {
-        VcfInput::open(path, stream, |path| {
-            let (_, text) = open_feature_input(path)?;
-            let file = parsed_vcf(path, &text)?;
-            Ok((text, file))
-        })
-    };
+    let open_features = |path: &str| SideVariants::open(parser, "VariantAnnotator", path);
     let dbsnp = argument(parser, "dbsnp");
     let mut dbsnp_input = dbsnp.as_deref().map(open_features).transpose()?;
     let comps = tagged_values(parser, "comparison");
@@ -21769,15 +21711,27 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
         None => None,
     };
     let reads = match reads_paths.first() {
+        Some(_) if reads_paths.len() > 1 => {
+            let (source, index, refusal) = merged_reads(
+                parser,
+                "VariantAnnotator",
+                &reads_paths,
+                intervals.is_some(),
+                false,
+            )?;
+            if let Some(refusal) = refusal {
+                return Err(Thrown::non_user(refusal.exception(), refusal.message()));
+            }
+            source.map(|source| (source, index.is_some()))
+        }
         Some(path) => {
             let path = std::path::Path::new(path);
-            let source = match gatk_engine::reads::find_index(path) {
-                Some(index) => gatk_engine::reads::ReadsDataSource::open(path, &index),
-                None => gatk_engine::reads::ReadsDataSource::open_unindexed(path),
-            }
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            let indexed = gatk_engine::reads::find_index(path).is_some();
-            Some((source, indexed))
+            let text = reads_input::is_sam_text(path);
+            let index = read_index(parser, 1, !text, false)?
+                .or_else(|| gatk_engine::reads::find_index(path))
+                .filter(|_| !text);
+            let source = open_reads(parser, path, index.as_deref())?;
+            Some((source, index.is_some()))
         }
         None => None,
     };
@@ -21866,7 +21820,7 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
             continue;
         }
         let target = resource_inputs[expression.binding]
-            .file
+            .file()
             .header
             .lines
             .iter()
@@ -21978,22 +21932,13 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
             .filter(|length| *length > 0)
             .unwrap_or_else(|| reference.sequence_length(contig).unwrap_or(0) as i64)
     };
-    let unindexed = |path: &str| {
-        Thrown::user(format!(
-            "Input {path} must support random access to enable queries by interval. If it's a \
-             file, please index it using the bundled tool IndexFeatureFile"
-        ))
-    };
-    let lookup = |input| FeatureLookup::new(input, &file.header, Calls::Skipped);
-    let mut dbsnp_records = dbsnp_input.as_mut().map(lookup).transpose()?;
-    let mut comp_records: Vec<FeatureLookup> = comp_inputs
-        .iter_mut()
-        .map(lookup)
-        .collect::<Result<_, _>>()?;
-    let mut resource_records: Vec<FeatureLookup> = resource_inputs
-        .iter_mut()
-        .map(lookup)
-        .collect::<Result<_, _>>()?;
+    let mut dbsnp_records = (dbsnp_input.as_mut()).map(|input| input.lookup(Calls::Skipped));
+    let mut comp_records: Vec<FeatureLookup> = (comp_inputs.iter_mut())
+        .map(|input| input.lookup(Calls::Skipped))
+        .collect();
+    let mut resource_records: Vec<FeatureLookup> = (resource_inputs.iter_mut())
+        .map(|input| input.lookup(Calls::Skipped))
+        .collect();
     let mut window_reads = match (&reads, &filter) {
         (Some((source, indexed)), Some(filter)) => Some((
             gatk_engine::reads::ReadWindow::new(source, filter),
@@ -22055,7 +22000,8 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
         let overlapping = match &mut window_reads {
             Some((window, indexed)) => {
                 if !*indexed {
-                    return Err(Thrown::user(
+                    return Err(reads_input::missing_index(
+                        parser,
                         "Cannot query reads data source by interval unless all files are indexed",
                     ));
                 }
@@ -22065,7 +22011,7 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
                         start: vc.start as i32,
                         end: vc.stop as i32,
                     })
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?
+                    .map_err(reads_traversal_error)?
             }
             None => &[],
         };
@@ -22080,16 +22026,15 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
 
         // The first queries: each expression's resource, in the expressions' order.
         for expression in &engine.expressions {
-            let (path, _) = &resources[expression.binding];
-            if !has_feature_index(path) {
-                return Err(unindexed(path));
-            }
+            resource_records[expression.binding].reach(vc)?;
         }
-        for records in (dbsnp_records.iter_mut())
-            .chain(&mut comp_records)
-            .chain(&mut resource_records)
-        {
-            records.reach(vc)?;
+        // Then `annotateRsID` queries dbSNP and `annotateOverlaps` every entry of its map: what
+        // they refuse comes after what the annotations do.
+        let mut queried = (dbsnp_records.as_mut()).map_or(Ok(()), |records| records.reach(vc));
+        for (_, _, source) in &overlaps {
+            let records = comp_records.get_mut(*source).or(dbsnp_records.as_mut());
+            let records = records.expect("every overlap is a comparison or dbSNP");
+            queried = queried.and_then(|()| records.reach(vc));
         }
         let site = va::Site {
             haplotypes: None,
@@ -22120,26 +22065,10 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
         let annotated = engine
             .annotate_context(vc, &site, &mut random)
             .map_err(engine_thrown)?;
-        // Then `annotateRsID` queries dbSNP and `annotateOverlaps` every entry of its map.
-        if let Some(path) = &dbsnp {
-            if !has_feature_index(path) {
-                return Err(unindexed(path));
-            }
-        }
-        for ((path, _), ..) in &overlaps {
-            if !has_feature_index(path) {
-                return Err(unindexed(path));
-            }
-        }
+        queried?;
         emit(annotated)?;
     }
     drop(random);
-    for records in (dbsnp_records.into_iter())
-        .chain(comp_records)
-        .chain(resource_records)
-    {
-        records.finish()?;
-    }
 
     for record in &written {
         writer.write(&encoder, record)?;
@@ -22177,6 +22106,20 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
     })
 }
 
+/// `vc` with what the `--dbsnp` records say of it, over the span of the record it was called from,
+/// which ends at `stop`; `None` for a refusal.
+fn named_by(
+    dbsnp: &mut FeatureLookup<'_>,
+    vc: htsjdk_vcf::variant::VariantContext,
+    stop: i64,
+) -> Option<htsjdk_vcf::variant::VariantContext> {
+    let start = vc.start;
+    dbsnp.query(&vc.contig, start as i32, stop as i32).ok()?;
+    let mut sources = dbsnp.over(&vc.contig, start, stop);
+    sources.retain(|record| record.start == start);
+    gatk_tools::variant_overlap::annotate(&sources, vc).ok()
+}
+
 /// The records a streamed variant walker's traversal reaches in `input`: a file's by its index, a
 /// workspace's as its query writes them. `None` leaves them to the whole read.
 ///
@@ -22189,76 +22132,33 @@ fn streamed_walk_records<'a>(
     file: &'a htsjdk_vcf::reader::VcfFile,
     traversal: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Option<crate::vcf_stream::Records<'a>> {
+    let (lines, traversal) = streamed_walk_lines(input, lines, traversal)?;
+    let body = crate::vcf_stream::Body::Stream(lines);
+    Some(crate::vcf_stream::Records::new(body, file, header_lines).through(traversal))
+}
+
+/// The lines [`streamed_walk_records`] decodes, and the traversal they go through.
+fn streamed_walk_lines(
+    input: &str,
+    lines: crate::vcf_stream::LineReader,
+    traversal: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Option<(
+    crate::vcf_stream::LineReader,
+    Option<crate::vcf_stream::Traversal>,
+)> {
     if genomicsdb_query_runner::genomicsdb_path(input).is_none() {
-        return multi_variant::reached_records(input, (lines, header_lines), file, traversal);
+        return multi_variant::reached_lines(input, lines, traversal);
     }
     let mut contigs = std::collections::HashSet::new();
     traversal
         .is_none_or(|list| list.iter().all(|span| contigs.insert(&span.contig)))
-        .then(|| {
-            let body = crate::vcf_stream::Body::Stream(lines);
-            crate::vcf_stream::Records::new(body, file, header_lines)
-        })
+        .then_some((lines, None))
 }
 
 /// Whether `-V` is a GenomicsDB workspace.
 fn genomicsdb_input(parser: &Parser) -> bool {
     argument(parser, "variant")
         .is_some_and(|input| genomicsdb_query_runner::genomicsdb_path(&input).is_some())
-}
-
-/// The `--dbsnp` records, read a record at a time with their INFO dropped as they come. Anything
-/// that read cannot take goes through the whole read, whose refusal is the reference's.
-fn read_dbsnp(path: &str) -> Result<gatk_tools::genotype_gvcfs::Dbsnp, Thrown> {
-    use gatk_tools::genotype_gvcfs::Dbsnp;
-    let streamed = (|| -> Option<Dbsnp> {
-        let (_, mut reader) = open_feature_stream(path).ok()?;
-        let (header, lines) = reader.read_header().ok()?;
-        let file = htsjdk_vcf::reader::read_vcf(&header).ok()?;
-        let mut dbsnp = Dbsnp::new(Vec::new());
-        let body = crate::vcf_stream::Body::Stream(reader);
-        for record in crate::vcf_stream::Records::new(body, &file, lines) {
-            let mut record = record.ok()?;
-            record.attributes = Vec::new();
-            dbsnp.push(record);
-        }
-        Some(dbsnp)
-    })();
-    if let Some(dbsnp) = streamed {
-        return Ok(dbsnp);
-    }
-    let (_, text) = open_feature_input(path)?;
-    let file = parsed_vcf(path, &text)?;
-    Ok(Dbsnp::new(file.records))
-}
-
-/// The `--dbsnp` records as a cursor the sites move forward, reading the file as they go, each
-/// contig's from where the index puts its first site.
-fn dbsnp_cursor(path: &str) -> Option<gatk_tools::genotype_gvcfs::Dbsnp> {
-    use crate::vcf_stream::{Body, LineReader, Records};
-    use gatk_tools::genotype_gvcfs::{Dbsnp, DbsnpRecords};
-    let (_, mut reader) = open_feature_stream(path).ok()?;
-    let (header, lines) = reader.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&header).ok()?;
-    // The records borrow the header for as long as the cursor reads: one header per run.
-    let file: &'static htsjdk_vcf::reader::VcfFile = Box::leak(Box::new(file));
-    let records = move |reader: LineReader| -> DbsnpRecords {
-        Box::new(
-            Records::new(Body::Stream(reader), file, lines)
-                .map(|record| record.map_err(|failure| format!("{failure:?}"))),
-        )
-    };
-    let path = path.to_string();
-    let index = genomicsdb_import_runner::linear_index(&format!("{path}.tbi"));
-    let seek = move |contig: &str, start: i64| {
-        // A contig the index does not name has no record.
-        let Some((_, offsets)) = index.as_ref()?.iter().find(|(name, _)| name == contig) else {
-            return Some(Box::new(std::iter::empty()) as DbsnpRecords);
-        };
-        let start = i32::try_from(start).ok()?;
-        genomicsdb_import_runner::open_at(&path, offsets, start).map(records)
-    };
-    Some(Dbsnp::cursor(records(reader), Box::new(seek)))
 }
 
 fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
@@ -22286,10 +22186,9 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             format!("{what} This message is the port's own and not GATK's."),
         )
     };
-    // `validateAndResolvePlugins`, while the command line is parsed. The flow order goes to no
-    // annotation GenotypeGVCFs computes, so past the refusal it changes nothing.
+    // `validateAndResolvePlugins`, while the command line is parsed.
     pedigree_refusal(parser, &resolved)?;
-    flow_order_for_annotations(parser, &resolved)?;
+    let annotation_flow_order = flow_order_for_annotations(parser, &resolved)?;
     let stopped = || Thrown::non_user(PORT_FAILURE, "the streamed run stopped");
     let (start, stream, decide) = if streamed && genomicsdb_input(parser) {
         // `variant_walker_startup_streamed`'s order, with the workspace's query streamed.
@@ -22326,11 +22225,10 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     // `--dbsnp` is opened at startup and QUERIED at the first site the annotation engine reaches,
     // which is where an input with no index is refused.
     let dbsnp = argument(parser, "dbsnp");
-    let dbsnp_records = match &dbsnp {
-        Some(path) if streamed => Some(dbsnp_cursor(path).ok_or_else(stopped)?),
-        Some(path) => Some(read_dbsnp(path)?),
-        None => None,
-    };
+    let refused = Refused::default();
+    let mut dbsnp_input = (dbsnp.as_deref())
+        .map(|path| SideVariants::open(parser, "GenotypeGVCFs", path))
+        .transpose()?;
     // `--population-callset` is a feature input GenotypeGVCFs declares and never queries: the
     // engine opens it, and that is all.
     if let Some(path) = argument(parser, "population-callset") {
@@ -22356,13 +22254,26 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             },
         )?;
     let dictionary = vcf_dictionary(&text);
-    let mut force_output: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
-    for query in &force_output_strings {
-        force_output.push(
-            gatk_engine::interval::parse_interval(query, &dictionary)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        );
-    }
+    // `IntervalUtils.loadIntervals`, so a file of intervals is read as one.
+    let force_output = if force_output_strings.is_empty() {
+        Vec::new()
+    } else {
+        gatk_engine::interval_arguments::traversal_parameters(
+            &force_output_strings,
+            &[],
+            &dictionary,
+            SetRule::Union,
+            MergingRule::All,
+            0,
+            0,
+        )
+        .map_err(|error| Thrown {
+            failure: Failure::User,
+            exception: error.java_class(),
+            message: Some(error.message()),
+        })?
+        .intervals
+    };
     let keep_specified = arguments(parser, "keep-specific-combined-raw-annotation");
     let mut raw_keys_to_keep: Vec<&'static str> = Vec::new();
     for name in &keep_specified {
@@ -22437,14 +22348,8 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             Some(_) => Ok(()),
         }
     };
-    let unqueryable = |path: &str| {
-        Thrown::user(format!(
-            "Input {path} must support random access to enable queries by interval. If it's a \
-             file, please index it using the bundled tool IndexFeatureFile"
-        ))
-    };
     if by_locus && intervals.is_none() && !has_feature_index(&input) {
-        return Err(unqueryable(&input));
+        return Err(feature_queries::unindexed(&input));
     }
     let kept = variants_in_traversal(&file.records, traversal.as_deref(), &input)?;
     let records: Vec<htsjdk_vcf::variant::VariantContext> = kept.into_iter().cloned().collect();
@@ -22454,15 +22359,39 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         lines: file.header.lines.clone(),
         samples: Vec::new(),
     };
-    let annotations = ggvcfs::AnnotationEngine {
-        resolved: resolved.clone(),
-        keep_combined: flag(parser, "keep-combined-raw-annotations"),
-        raw_keys_to_keep,
-        dbsnp: dbsnp_records,
-        founder_ids: pedigree_arguments(parser)?.founder_ids,
-        allow_old_rms: flag(parser, "allow-old-rms-mapping-quality-annotation-data"),
+    let keep_combined = flag(parser, "keep-combined-raw-annotations");
+    let pedigree = pedigree_arguments(parser)?;
+    // `callRegion` sets the window to ten bases on either side of the site.
+    let reads_reference = |entry: &&gatk_annotation::catalogue::Entry| {
+        matches!(entry.name, "ReferenceBases" | "TandemRepeat")
+            || FLOW_ANNOTATIONS.contains(&entry.name)
     };
-    let allele_specific = annotations.any_allele_specific();
+    let window: Option<ggvcfs::Window> = if resolved.iter().any(reads_reference) {
+        let source = gatk_engine::reference::ReferenceFileSource::open(reference_path.as_ref())
+            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let (source, lengths) = (std::sync::Mutex::new(source), lengths.clone());
+        Some(std::sync::Arc::new(move |contig: &str, start, end| {
+            let start = (start - 10).max(1);
+            let end = (end + 10).min(lengths.get(contig).copied().unwrap_or(0));
+            let mut source = source.lock().expect("the reference");
+            let bases = source.query_windowed(contig, start as i32, end as i32);
+            (start, bases.unwrap_or_default())
+        }))
+    } else {
+        None
+    };
+    let allow_old_rms = flag(parser, "allow-old-rms-mapping-quality-annotation-data");
+    let annotations = |dbsnp| ggvcfs::AnnotationEngine {
+        resolved: resolved.clone(),
+        keep_combined,
+        raw_keys_to_keep: raw_keys_to_keep.clone(),
+        dbsnp,
+        pedigree: pedigree.clone(),
+        flow_order: annotation_flow_order.clone(),
+        window: window.clone(),
+        allow_old_rms,
+    };
+    let allele_specific = annotations(None).any_allele_specific();
     let annotate_discovered = flag(parser, "annotate-with-num-discovered-alleles");
     let compound =
         |key: &str, id: &str, number: Cardinality, line_type: LineType, description: &str| {
@@ -22478,11 +22407,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     let mut lines: Vec<HeaderLine> = file.header.lines.clone();
     lines.extend(default_tool_vcf_header_lines(parser, "GenotypeGVCFs"));
     lines.retain(|line| !matches!(line, HeaderLine::Unstructured { key, .. } if key.starts_with("GVCFBlock")));
-    lines.extend(catalogue::descriptions(
-        &resolved,
-        false,
-        annotations.keep_combined,
-    ));
+    lines.extend(catalogue::descriptions(&resolved, false, keep_combined));
     // The engine's overlap line for `--dbsnp`; the tool adds the same line again further down.
     if dbsnp.is_some() {
         lines.extend(htsjdk_vcf::standard_header_lines::standard_info_line("DB"));
@@ -22500,7 +22425,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     lines.push(compound("INFO", "MLEAF", Cardinality::A, LineType::Float, "Maximum likelihood expectation (MLE) for the allele frequency (not necessarily the same as the AF), for each ALT allele, in the same order as listed"));
     lines.push(compound("FORMAT", "RGQ", Cardinality::Fixed(1), LineType::Integer, "Unconditional reference genotype confidence, encoded as a phred quality -10*log10 p(genotype call is wrong)"));
     lines.extend(htsjdk_vcf::standard_header_lines::standard_info_line("DP"));
-    if annotations.keep_combined {
+    if keep_combined {
         lines.push(compound(
             "INFO",
             "AS_QUAL",
@@ -22569,7 +22494,10 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     let keep_sb = resolved
         .iter()
         .any(|entry| entry.name == "StrandBiasBySample");
-    let mut engine = ggvcfs::Engine {
+    let output_header = header.clone();
+    let variants = genotyping::GenotypingEngine::new(genotype_arguments(false), calculator);
+    let every_site = genotyping::GenotypingEngine::new(genotype_arguments(true), calculator);
+    let make_engine = |dbsnp| ggvcfs::Engine {
         merger: merger::Merger {
             header: &input_header,
             annotations: resolved.clone(),
@@ -22577,17 +22505,25 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             drop_somatic_filtering_annotations: false,
             call_genotypes: true,
         },
-        genotyping: genotyping::GenotypingEngine::new(genotype_arguments(false), calculator),
-        forced: genotyping::GenotypingEngine::new(genotype_arguments(true), calculator),
-        annotations,
+        genotyping: variants.clone(),
+        forced: every_site.clone(),
+        annotations: annotations(dbsnp),
         arguments: ggvcfs::Arguments {
             include_non_variants,
             keep_sb,
+            by_locus,
         },
-        output_header: header.clone(),
+        output_header: &output_header,
         notes: merger::MergeNotes::default(),
         somatic,
     };
+    // Calls made ahead are named as they are written, and not by the engine.
+    let named_by_engine = if stream.is_some() && !by_locus {
+        None
+    } else {
+        (dbsnp_input.take()).map(|input| input.records_at(false, &refused))
+    };
+    let mut engine = make_engine(named_by_engine);
 
     let within =
         |detector: &htsjdk_bam::overlap::OverlapDetector<_>, contig: &str, position: i64| {
@@ -22619,16 +22555,6 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     let mut random = gatk_random();
     if let Some(lines) = stream {
         // `walk`, then the writer's filters, with nothing held but the records over the locus.
-        // A `--dbsnp` with no index stays the whole read's: it is refused once a record is
-        // written.
-        if dbsnp
-            .as_deref()
-            .is_some_and(|path| !has_feature_index(path))
-        {
-            return Err(stopped());
-        }
-        let records = streamed_walk_records(&input, lines, &file, traversal.as_deref())
-            .ok_or_else(stopped)?;
         let starts_in_list = (starts_in.then(|| intervals.clone()).flatten())
             .map(gatk_engine::interval::build_detector);
         let starts_in_intervals = |record: &htsjdk_vcf::variant::VariantContext| {
@@ -22652,37 +22578,136 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         let samples = file.header.samples.len();
         // By locus every record counts.
         let inert = !by_locus && engine.merger.plain_reference_blocks_are_inert(&file.header);
+        // A workspace's query has threads of its own.
+        let querying = decide
+            .as_ref()
+            .map_or(0, |_| genomicsdb_query_runner::query_threads());
         if let Some(decide) = decide {
             let _ = decide.send(inert.then_some(samples));
         }
-        let records = if inert {
-            let (mut contig, mut length) = (String::new(), 0);
-            let lengths = &lengths;
-            records.skipping(move |line| {
-                // One off the reference is refused, inert or not.
-                let mut fields = line.split('\t');
-                let name = fields.next().unwrap_or_default();
-                if name != contig {
-                    contig = name.to_string();
-                    length = lengths.get(name).copied().unwrap_or(0);
+        if !by_locus {
+            let (lines, traversal) =
+                streamed_walk_lines(&input, lines.0, traversal.as_deref()).ok_or_else(stopped)?;
+            // The writer's thread names the calls: `--dbsnp` is asked about every one, in order.
+            // `regenotypeSomaticVC` does not annotate, so a somatic call keeps no name.
+            let dbsnp = dbsnp_input.as_mut().filter(|_| somatic.is_none());
+            let mut dbsnp = dbsnp.map(|input| input.lookup(Calls::Skipped));
+            use gatk_tools::in_order::{each_in_order, threads, write_behind, Numbered};
+            let pieces = crate::vcf_stream::Pieces::new(lines, traversal, 1 << 18);
+            let pieces = Numbered::new(pieces);
+            let work = |number: usize| -> Result<_, genotyping::EngineError> {
+                // Whatever it is, the whole file's run says it.
+                let refused = || genotyping::EngineError::Limitation(String::new());
+                let failed = |_| refused();
+                let Some(piece) = pieces.take(number).transpose().map_err(failed)? else {
+                    return Ok(None);
+                };
+                let (mut contig, mut length) = (String::new(), 0);
+                let records = piece.records(&file).skipping(|line| {
+                    use gatk_tools::reference_confidence_merger::is_plain_reference_block;
+                    if !inert {
+                        return false;
+                    }
+                    // One off the reference is refused, inert or not.
+                    let mut fields = line.split('\t');
+                    let name = fields.next().unwrap_or_default();
+                    if name != contig {
+                        contig = name.to_string();
+                        length = lengths.get(name).copied().unwrap_or(0);
+                    }
+                    (fields.next().and_then(|start| start.parse().ok()))
+                        .is_some_and(|start: i64| start <= length)
+                        && is_plain_reference_block(line, samples)
+                });
+                let mut engine = make_engine(None);
+                let mut calls = Vec::new();
+                let records = records.map(|record| {
+                    let record = record.map_err(failed)?;
+                    check_record(&record).map_err(|_| refused())?;
+                    Ok::<_, genotyping::EngineError>(record)
+                });
+                engine.call_ahead(records, |answer| calls.push(answer))?;
+                Ok(Some((calls, engine.genotyping)))
+            };
+            let mut unwritten = None;
+            let write = |calls: Vec<(htsjdk_vcf::variant::VariantContext, i64, bool)>| {
+                for (mut vc, stop, kept) in calls {
+                    if unwritten.is_some() {
+                        return;
+                    }
+                    if sites_only {
+                        vc.genotypes = Vec::new().into();
+                    }
+                    let named = match &mut dbsnp {
+                        Some(dbsnp) => named_by(dbsnp, vc, stop).ok_or_else(stopped),
+                        None => Ok(vc),
+                    };
+                    unwritten = match named {
+                        Ok(vc) if kept => writer.write(&encoder, &vc).err(),
+                        named => named.err(),
+                    };
                 }
-                (fields.next().and_then(|start| start.parse().ok()))
-                    .is_some_and(|start: i64| start <= length)
-                    && gatk_tools::reference_confidence_merger::is_plain_reference_block(
-                        line, samples,
-                    )
-            })
-        } else {
-            records
-        };
+            };
+            let over = std::cell::Cell::new(false);
+            let numbers = (0..).take_while(|_| !over.get());
+            write_behind(write, |write| {
+                let calling = threads().saturating_sub(querying);
+                each_in_order(calling, numbers, work, |answers| -> Result<(), Thrown> {
+                    let Some((answers, after)) = answers.map_err(|_| stopped())? else {
+                        over.set(true);
+                        return Ok(());
+                    };
+                    let mut calls = Vec::new();
+                    for answer in answers {
+                        let called = match answer {
+                            ggvcfs::Ahead::Called(call, stop) => Some((*call, stop)),
+                            ggvcfs::Ahead::InTurn(record) => {
+                                let (record, before) = *record;
+                                engine.genotyping.follow(before);
+                                let over = std::slice::from_ref(&record);
+                                engine
+                                    .call_region(
+                                        &record.contig,
+                                        (record.start, record.stop),
+                                        over,
+                                        b'N',
+                                        false,
+                                        &mut random,
+                                    )
+                                    .map_err(|_| stopped())?
+                                    .map(|call| (call, record.stop))
+                            }
+                        };
+                        calls.extend(called.map(|(vc, stop)| {
+                            let kept = !ggvcfs::is_spanning_deletion_only(&vc)
+                                && keep(&vc)
+                                && starts_in_intervals(&vc);
+                            (vc, stop, kept)
+                        }));
+                    }
+                    engine.genotyping.follow(after);
+                    write(calls);
+                    Ok(())
+                })
+            })?;
+            if let Some(thrown) = unwritten {
+                return Err(thrown);
+            }
+            drop(random);
+            writer.finish(parser)?;
+            return Ok(None);
+        }
+        let records = streamed_walk_records(&input, lines, &file, traversal.as_deref())
+            .ok_or_else(stopped)?;
         let mut call = |contig: &str,
                         start: i64,
                         over: &[htsjdk_vcf::variant::VariantContext]|
          -> Result<(), Thrown> {
             let force = include_non_variants || forced(contig, start);
             let base = reference_base(contig, start);
+            let end = if by_locus { start } else { over[0].stop };
             let called = engine
-                .call_region(contig, start, over, base, force, &mut random)
+                .call_region(contig, (start, end), over, base, force, &mut random)
                 .map_err(|_| stopped())?;
             let Some(mut vc) = called else { return Ok(()) };
             if (!force && ggvcfs::is_spanning_deletion_only(&vc))
@@ -22696,42 +22721,33 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             }
             writer.write(&encoder, &vc)
         };
-        if by_locus {
-            let mut records = records;
-            let mut window = ggvcfs::LocusWindow::new(0);
-            let mut contig = String::new();
-            let mut contigs = std::collections::HashSet::new();
-            loop {
-                let record = records.next().transpose().map_err(|_| stopped())?;
-                let until = match &record {
-                    Some(record) if record.contig == contig => record.start,
-                    _ => i64::MAX,
-                };
-                window.walk_to(until, |locus, over| {
-                    if traversed(&contig, locus) {
-                        call(&contig, locus, over)?;
-                    }
-                    Ok(())
-                })?;
-                let Some(record) = record else { break };
-                if record.contig != contig {
-                    // A contig in two blocks is the whole read's.
-                    if !contigs.insert(record.contig.clone()) {
-                        return Err(stopped());
-                    }
-                    contig.clone_from(&record.contig);
-                    window = ggvcfs::LocusWindow::new(last(&contig));
+        let mut records = records;
+        let mut window = ggvcfs::LocusWindow::new(0);
+        let mut contig = String::new();
+        let mut contigs = std::collections::HashSet::new();
+        loop {
+            let record = records.next().transpose().map_err(|_| stopped())?;
+            let until = match &record {
+                Some(record) if record.contig == contig => record.start,
+                _ => i64::MAX,
+            };
+            window.walk_to(until, |locus, over| {
+                if traversed(&contig, locus) {
+                    call(&contig, locus, over)?;
                 }
-                if !window.push(record) {
+                Ok(())
+            })?;
+            let Some(record) = record else { break };
+            if record.contig != contig {
+                // A contig in two blocks is the whole read's.
+                if !contigs.insert(record.contig.clone()) {
                     return Err(stopped());
                 }
+                contig.clone_from(&record.contig);
+                window = ggvcfs::LocusWindow::new(last(&contig));
             }
-        } else {
-            for record in records {
-                let record = record.map_err(|_| stopped())?;
-                check_record(&record)?;
-                let over = std::slice::from_ref(&record);
-                call(&record.contig, record.start, over)?;
+            if !window.push(record) {
+                return Err(stopped());
             }
         }
         drop(random);
@@ -22753,6 +22769,9 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     );
     drop(random);
     let mut written = called.map_err(|failure| {
+        if let Some(thrown) = refused.take() {
+            return thrown;
+        }
         let thrown = match &failure.error {
             genotyping::EngineError::Limitation(what) => limitation(what),
             // The merger's refusal of a record without `<NON_REF>`, and the deprecated `RAW_MQ`'s.
@@ -22806,13 +22825,6 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             None => thrown,
         }
     })?;
-    // Every record the walk returns went through `annotateContext`, whose overlap annotator
-    // queries `--dbsnp` there; with no index that first query is the refusal.
-    if let Some(path) = &dbsnp {
-        if !written.is_empty() && !has_feature_index(path) {
-            return Err(unqueryable(path));
-        }
-    }
     written.retain(|record| {
         keep(record)
             && (!starts_in
@@ -22914,7 +22926,7 @@ pub fn remove_nearby_indels(parser: &Parser) -> Outcome {
 
     let mut header = file.header.clone();
     for line in default_tool_vcf_header_lines(parser, "RemoveNearbyIndels") {
-        header.lines.push(line);
+        add_meta_data_line(&mut header, line);
     }
     let emitted = gatk_tools::remove_nearby_indels::remove_nearby_indels(&records, spacing);
     let written: Vec<htsjdk_vcf::variant::VariantContext> = emitted
@@ -23001,7 +23013,7 @@ fn remove_nearby_indels_streamed(
 
     let mut header = file.header.clone();
     for line in default_tool_vcf_header_lines(parser, "RemoveNearbyIndels") {
-        header.lines.push(line);
+        add_meta_data_line(&mut header, line);
     }
     let keep = match variant_output_filter(parser, None) {
         Ok(keep) => keep,
@@ -23080,7 +23092,7 @@ fn remove_nearby_indels_streamed(
 
 /// The predicate `--variant-output-filtering` builds, which every emitted record passes through.
 pub(crate) type VariantOutputFilter<'a> =
-    Box<dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool + 'a>;
+    Box<dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool + Sync + 'a>;
 
 /// `--variant-output-filtering`, which WRAPS the VCF writer rather than the traversal.
 ///
@@ -23163,6 +23175,110 @@ pub(crate) fn output_filter_has_intervals(parser: &Parser) -> Result<(), Thrown>
         ));
     }
     Ok(())
+}
+
+/// The driving variants of a walker over one file, read one at a time.
+struct StreamedVariants {
+    walker: VariantWalkerStart,
+    /// The input as its header alone.
+    file: htsjdk_vcf::reader::VcfFile,
+    calls: Calls,
+}
+
+impl StreamedVariants {
+    /// `None` on any refusal and for an input that is not read as lines, so that the tool then
+    /// reads the whole file and refuses in its own words and order.
+    fn open(parser: &Parser, tool: &str, calls: Calls) -> Option<StreamedVariants> {
+        let (walker, lines) = variant_walker_startup_streamed(parser, tool).ok()?;
+        lines?;
+        let file = htsjdk_vcf::reader::read_vcf(&walker.text).ok()?;
+        Some(StreamedVariants {
+            walker,
+            file,
+            calls,
+        })
+    }
+
+    /// `apply` over the variants of the traversal, in a reading of the file of its own. `None` as
+    /// soon as `apply` answers it, and for what [`driving_records`] leaves to the whole read.
+    fn each(
+        &self,
+        mut apply: impl FnMut(htsjdk_vcf::variant::VariantContext) -> Option<()>,
+    ) -> Option<()> {
+        let input = &self.walker.input;
+        let intervals = self.walker.intervals.as_deref();
+        let records = driving_records(input, &self.file, intervals).ok()?;
+        for record in self.calls.of(records, &self.file) {
+            let record = record.ok()?;
+            if iterated(input, record.stop) {
+                apply(record)?;
+            }
+        }
+        Some(())
+    }
+}
+
+/// A variant walker over one file with its records read, mapped and written one at a time.
+///
+/// `start` makes, of the input, the output's header and the function from a record to what the
+/// tool writes for it, if anything. `None` as [`put_in_place`] says, and on any refusal.
+fn variants_streamed<A>(
+    parser: &Parser,
+    tool: &str,
+    calls: Calls,
+    start: impl FnOnce(&StreamedVariants) -> Option<(htsjdk_vcf::VcfHeader, A)>,
+) -> Option<Result<(), Thrown>>
+where
+    A: FnMut(
+        htsjdk_vcf::variant::VariantContext,
+    ) -> Option<Option<htsjdk_vcf::variant::VariantContext>>,
+{
+    let output = argument(parser, "output")?;
+    let input = StreamedVariants::open(parser, tool, calls)?;
+    let (header, apply) = start(&input)?;
+    put_in_place(
+        parser,
+        write_streamed(parser, &input, &output, true, header, apply)?,
+    )
+}
+
+/// The writer a streamed run filled, finished. `None` when it failed with nothing in place, and
+/// the tool may run again with its input read whole ([`streamed_first`]).
+fn put_in_place(parser: &Parser, writer: VariantStreamWriter) -> Option<Result<(), Thrown>> {
+    let filled = output_file::filled();
+    let finished = writer.finish(parser);
+    (finished.is_ok() || output_file::filled() > filled).then_some(finished)
+}
+
+/// [`variants_streamed`] from the output's header to its last record, to a file `--output` may
+/// only begin to name.
+///
+/// `lenient` is for a tool whose whole-file writer is [`write_vcf_honouring_lenient`].
+fn write_streamed(
+    parser: &Parser,
+    input: &StreamedVariants,
+    output: &str,
+    lenient: bool,
+    mut header: htsjdk_vcf::VcfHeader,
+    mut apply: impl FnMut(
+        htsjdk_vcf::variant::VariantContext,
+    ) -> Option<Option<htsjdk_vcf::variant::VariantContext>>,
+) -> Option<VariantStreamWriter> {
+    let keep = variant_output_filter(parser, input.walker.intervals.as_deref()).ok()?;
+    let sites_only = flag(parser, "sites-only-vcf-output");
+    apply_sites_only(parser, &mut header, &mut []);
+    let encoder = lenient_encoder(lenient && flag(parser, "lenient"), &header);
+    let mut writer = VariantStreamWriter::create(parser, output, &header.write(), None).ok()?;
+    input.each(|record| {
+        let Some(mut out) = apply(record)?.filter(|out| keep(out)) else {
+            return Some(());
+        };
+        if sites_only {
+            out.genotypes = Vec::new().into();
+        }
+        writer.write(&encoder, &out).ok()
+    })?;
+    Some(writer)
 }
 
 /// `--sites-only-vcf-output`, which builds the writer with `DO_NOT_WRITE_GENOTYPES`.
@@ -23279,7 +23395,10 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
     // the `.dict` beside it.
     let source = match argument(parser, "source-dictionary") {
         None => None,
-        Some(path) => Some((path.clone(), dictionary_from_any(&path)?)),
+        Some(path) => Some((
+            path.clone(),
+            extracted_dictionary(&path, ValidationStringency::Strict)?.unwrap_or_default(),
+        )),
     };
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
@@ -23314,7 +23433,7 @@ pub fn update_vcf_sequence_dictionary(parser: &Parser) -> Outcome {
         .lines
         .retain(|line| !matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }));
     for line in default_tool_vcf_header_lines(parser, "UpdateVCFSequenceDictionary") {
-        header.lines.push(line);
+        add_meta_data_line(&mut header, line);
     }
     header.lines.extend(contig_lines(&dictionary));
 
@@ -23435,8 +23554,8 @@ fn update_vcf_sequence_dictionary_streamed(
     let refuse = update_vcf_sequence_dictionary_refusal;
     let source = match argument(parser, "source-dictionary") {
         None => None,
-        Some(path) => match dictionary_from_any(&path) {
-            Ok(sequences) => Some((path.clone(), sequences)),
+        Some(path) => match extracted_dictionary(&path, ValidationStringency::Strict) {
+            Ok(sequences) => Some((path.clone(), sequences.unwrap_or_default())),
             Err(thrown) => return Err(settle(&mut records, thrown)),
         },
     };
@@ -23471,7 +23590,7 @@ fn update_vcf_sequence_dictionary_streamed(
         .lines
         .retain(|line| !matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }));
     for line in default_tool_vcf_header_lines(parser, "UpdateVCFSequenceDictionary") {
-        header.lines.push(line);
+        add_meta_data_line(&mut header, line);
     }
     header.lines.extend(contig_lines(&dictionary));
     let keep = match variant_output_filter(parser, None) {
@@ -23529,36 +23648,121 @@ fn update_vcf_sequence_dictionary_streamed(
     Ok(None)
 }
 
-/// `SAMSequenceDictionaryExtractor.extractDictionary`, over the file kinds the corpus can hold.
-///
-/// A `.dict` and a SAM header are the same lines; a BAM carries them in its header; a VCF declares
-/// them as `##contig`; and a FASTA has none of its own, so the dictionary is the `.dict` beside it,
-/// which is what `ReferenceSequenceFileFactory` names.
-pub(crate) fn dictionary_from_any(
+/// `SAMSequenceDictionaryExtractor.extractDictionary`, which goes by the end of the file's name.
+/// `None` for a VCF without contig lines. `stringency` is `SamReaderFactory`'s.
+pub(crate) fn extracted_dictionary(
     path: &str,
-) -> Result<Vec<htsjdk_bam::header::SequenceRecord>, Thrown> {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        return Ok(vcf_dictionary(&text).sequences);
-    }
-    if lower.ends_with(".fasta") || lower.ends_with(".fa") || lower.ends_with(".fna") {
-        let beside = dictionary_path(path)?;
-        let text = std::fs::read_to_string(&beside)
-            .map_err(|error| Thrown::user(format!("{beside}: {error}")))?;
-        return Ok(htsjdk_bam::reader::parse_header_text(&text).sequences);
-    }
-    if lower.ends_with(".bam") {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        return Ok(source.header().sequences.clone());
-    }
-    let text =
-        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-    Ok(htsjdk_bam::reader::parse_header_text(&text).sequences)
+    stringency: ValidationStringency,
+) -> Result<Option<Vec<htsjdk_bam::header::SequenceRecord>>, Thrown> {
+    // `TYPE`, each with its extensions in the order they are printed.
+    const TYPES: [(&str, &[&str]); 6] = [
+        ("FASTA", FASTA_EXTENSIONS),
+        ("DICTIONARY", &[".dict"]),
+        ("CRAM", &[".cram"]),
+        ("SAM", &[".bam", ".sam"]),
+        ("VCF", &[".bcf", ".vcf.gz", ".vcf.bgz", ".vcf"]),
+        ("INTERVAL_LIST", &[".interval_list.gz", ".interval_list"]),
+    ];
+    let uri = gatk_tools::gatk_path::file_uri(path);
+    let refused = |message: String| Thrown::non_user("htsjdk.samtools.SAMException", message);
+    let is = |extensions: &[&str]| extensions.iter().any(|extension| uri.ends_with(extension));
+    let Some((kind, _)) = TYPES.iter().find(|(_, extensions)| is(extensions)) else {
+        let types = TYPES.map(|(kind, extensions)| format!("{kind}: [{}]", extensions.join(", ")));
+        return Err(refused(format!(
+            "Cannot figure out type of file {uri} from extension. Current implementation \
+             understands the following types: [{}]",
+            types.join(", ")
+        )));
+    };
+    let unopened =
+        |_: std::io::Error| refused(format!("Could not open sequence dictionary file: {path}"));
+    let dictionary = |path: &str| {
+        let file = std::fs::File::open(path).map_err(unopened)?;
+        let file = std::io::BufReader::new(file);
+        text_header(file, ValidationStringency::Silent).map_err(unopened)?
+    };
+    let file = std::path::Path::new(path);
+    let header = match *kind {
+        "FASTA" => {
+            std::fs::File::open(path)
+                .map_err(|_| refused(format!("Error opening file: {path}")))?;
+            let beside = [dictionary_path(path)?, format!("{path}.dict")];
+            let beside = beside
+                .iter()
+                .find(|path| std::path::Path::new(path).exists());
+            let header = beside.map(|path| dictionary(path)).transpose()?;
+            header
+                .filter(|header| !header.sequences.is_empty())
+                .ok_or_else(|| {
+                    refused(format!(
+                        "Could not find dictionary next to reference file {uri}"
+                    ))
+                })?
+        }
+        "DICTIONARY" => dictionary(path)?,
+        "CRAM" => {
+            crate::picard::assert_readable(path)?;
+            reads_input::open_cram(file)?
+        }
+        "SAM" => reads_input::file_header(file, stringency)?,
+        "VCF" if !file.exists() => {
+            return Err(Thrown::non_user(
+                "htsjdk.tribble.TribbleException$MalformedFeatureFile",
+                format!(
+                    "Unable to parse header with error: {}, for input source: {uri}",
+                    java_absolute_path(path)
+                ),
+            ))
+        }
+        "VCF" => {
+            let text = match crate::picard::vcf_lines(path) {
+                Some(mut lines) if !crate::bcf::is_bcf(path) => {
+                    lines.read_header().map_err(unopened)?.0
+                }
+                _ => crate::picard::vcf_text(path)?,
+            };
+            let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| {
+                crate::picard::thrown(failure.error.class(), failure.error.message())
+            })?;
+            let sequences = gatk_tools::vcf_to_interval_list::dictionary(&file.header);
+            return Ok(sequences.map(|sequences| {
+                let record = |sequence: gatk_tools::vcf_to_interval_list::Sequence| {
+                    let mut record = htsjdk_bam::header::SequenceRecord::new(
+                        &sequence.name,
+                        sequence.length as i32,
+                    );
+                    if let Some(assembly) = &sequence.assembly {
+                        record.attributes.set("AS", assembly);
+                    }
+                    record
+                };
+                sequences.into_iter().map(record).collect()
+            }));
+        }
+        _ => {
+            use std::io::BufRead;
+            let (mut list, _) = reads_input::text(file)
+                .map_err(|_| refused(format!("Error opening file: {path}")))?;
+            if !list.fill_buf().map_err(unopened)?.starts_with(b"@") {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalStateException",
+                    "Interval list file must contain header. ",
+                ));
+            }
+            let header =
+                text_header(&mut list, ValidationStringency::Silent).map_err(unopened)??;
+            // `IntervalList.fromPath` reads the intervals too.
+            for line in list.lines() {
+                let line = line.map_err(unopened)?;
+                htsjdk_tribble::interval_list::decode(&line, Some(&header))
+                    .map_err(|error| Thrown::non_user(error.class(), error.message()))?;
+            }
+            header
+        }
+    };
+    Ok(Some(header.sequences))
 }
+
 /// `SelectVariants.doWork`: the records the arguments select, written as a VCF.
 ///
 /// The tool is a variant walker like `CountVariants`, so the whole startup is shared -- and shared
@@ -23676,9 +23880,9 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     let filter_arguments = select_variants_filters(parser)?;
     let families = select_variants_families(parser, &selection.samples)?;
     let track = |name: &str| {
-        let whole = |path: &str| read_track(parser, path);
-        let open = |path: String| VcfInput::open(&path, stream_intervals, whole);
-        argument(parser, name).map(open).transpose()
+        argument(parser, name)
+            .map(|path| SideVariants::open(parser, "SelectVariants", &path))
+            .transpose()
     };
     let mut discordance = track("discordance")?;
     let mut concordance = track("concordance")?;
@@ -23774,9 +23978,15 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     let sample_names: std::sync::Arc<[String]> = file.header.samples.clone().into();
     // Whether nothing at all reads one, a BCF being encoded from them: a record is then written as
     // it was read, less what `--drop-info-annotation` names, and its genotypes are never parsed.
-    let to_bcf = crate::bcf::is_bcf(&output);
-    // A method called on `vc` reads the genotypes of the records it is evaluated on, and no other's.
-    let methods = filter_arguments.calls_methods();
+    let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
+    // An expression reads the genotypes of the records it is evaluated on, and no other's. One the
+    // port cannot parse is refused below, or at the first record that evaluates it.
+    let expressions: Vec<gatk_engine::jexl::Expression> = (filter_arguments.select_expressions)
+        .iter()
+        .chain(&filter_arguments.select_genotype_expressions)
+        .filter_map(|text| gatk_engine::jexl::create_expression(text).ok())
+        .collect();
+    let methods = (expressions.iter()).any(gatk_tools::jexl_match::reads_genotypes);
     let copied = !touches_genotypes && !methods && families.is_none() && !to_bcf;
     let calls = if copied { Calls::Copied } else { Calls::Read };
     // Whether the genotype of a sample is looked at, once each has been parsed: a dropped one is
@@ -23786,16 +23996,15 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     let compared = if selection.no_samples_specified {
         Calls::Skipped
     } else {
-        Calls::Read
+        Calls::Copied
     };
-    let mut lookup = |input| FeatureLookup::new(input, &file.header, compared);
     let mut tracks = SelectTracks {
         fraction_to_keep: fraction(parser, "select-random-fraction", 1.0),
         families,
         invert_mendelian: flag(parser, "invert-mendelian-violation"),
         mendelian_threshold: fraction(parser, "mendelian-violation-qual-threshold", 0.0),
-        discordance: discordance.as_mut().map(&mut lookup).transpose()?,
-        concordance: concordance.as_mut().map(&mut lookup).transpose()?,
+        discordance: discordance.as_mut().map(|track| track.lookup(compared)),
+        concordance: concordance.as_mut().map(|track| track.lookup(compared)),
     };
     // Whether any expression reads a record: `passesJexlFilters` answers without one otherwise.
     let jexl = !(filter_arguments.select_expressions.is_empty()
@@ -23803,18 +24012,11 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     let jexl_after_subset = jexl && !filter_arguments.apply_jexl_filters_first;
     gatk_tools::select_variants::check_expressions(&filter_arguments)
         .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
-    let expressions: Result<Vec<_>, _> = filter_arguments
-        .select_expressions
-        .iter()
-        .chain(&filter_arguments.select_genotype_expressions)
-        .map(|text| gatk_engine::jexl::create_expression(text))
-        .collect();
-    // One the port's JEXL lacks is refused at the first record that evaluates it.
-    let reads = |name: &str| {
-        let read = |all: &Vec<gatk_engine::jexl::Expression>| all.iter().any(|one| one.reads(name));
-        expressions.as_ref().map_or(true, read)
-    };
-    let genotype_jexl = methods || !filter_arguments.select_genotype_expressions.is_empty();
+    // Whether an expression reads what the subset counts anew, or a genotype.
+    let counted = ["AN", "AC", "AF", "DP"];
+    let genotype_jexl = methods
+        || !filter_arguments.select_genotype_expressions.is_empty()
+        || (expressions.iter()).any(|one| counted.iter().any(|name| one.reads(name)));
 
     // `--variant-output-filtering` wraps the writer here as it does on the other two tools that
     // write a VCF: the traversal reached the record and the writer decides whether it lands.
@@ -23862,6 +24064,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
 
     let mut pending: gatk_tools::select_variants::PendingWriter<Written> =
         gatk_tools::select_variants::PendingWriter::new();
+    use gatk_tools::jexl_match::Names;
     let mut select =
         |reached: std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>| -> Result<(), Thrown> {
             let original = &*reached;
@@ -23879,15 +24082,10 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             }
 
             let mut bridged = crate::variant_bridge::site_to_engine(original);
-            let mut filter_record =
-                crate::variant_bridge::filter_record(original, &bridged, &reads);
-            if genotype_jexl {
-                filter_record.genotype_fields = crate::variant_bridge::genotype_fields(original);
-                filter_record.genotype_objects = crate::variant_bridge::genotype_objects(original);
-            }
+            let names = Names::new(original, None);
             if !gatk_tools::select_variants::passes_variant_filter(
                 &bridged,
-                &filter_record,
+                &names,
                 &filter_arguments,
             ) {
                 return Ok(());
@@ -23906,7 +24104,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             }
             if !gatk_tools::select_variants::keeps_after_tracks(
                 &bridged,
-                &filter_record,
+                &names,
                 &filter_arguments,
                 &selection,
             )
@@ -23919,26 +24117,31 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             let read = to_bcf.then(|| bridged.clone());
             let subset =
                 gatk_tools::select_variants::into_subset(bridged, &selection, &subset_arguments)
-                    .map_err(|error| Thrown {
-                        failure: Failure::User,
-                        exception: "org.broadinstitute.hellbender.exceptions.GATKException",
-                        message: Some(error.message()),
-                    })?;
+                    .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
             // The second round of JEXL sees the record the subset produced, not the one that was read.
             // With no expression to evaluate nothing reads it, so it is not built; one copied through is
             // the record that was read.
-            if jexl_after_subset && !copied {
-                filter_record = crate::variant_bridge::filter_record(original, &subset, &reads);
-                if genotype_jexl {
-                    let subset = crate::variant_bridge::from_engine(original, &subset);
-                    filter_record.genotype_fields = crate::variant_bridge::genotype_fields(&subset);
-                    filter_record.genotype_objects =
-                        crate::variant_bridge::genotype_objects(&subset);
+            let after = (jexl_after_subset && !copied).then(|| {
+                use crate::variant_bridge as bridge;
+                if !genotype_jexl {
+                    return bridge::site_from_engine(original, &subset);
                 }
-            }
+                let mut after = bridge::from_engine(original, &subset);
+                bridge::recount(&mut after, original, &selection, &subset_arguments);
+                after
+            });
+            // Where neither the samples nor the alleles are fewer, GATK goes on with the record read.
+            let subset_names = after.as_ref().map(|after| {
+                let fewer = after.genotypes.len() < original.genotypes.len()
+                    || after.alleles.len() < original.alleles.len();
+                match fewer {
+                    true => Names::of_subset(after),
+                    false => Names::new(after, None),
+                }
+            });
             if !gatk_tools::select_variants::keeps_after_subset(
                 &subset,
-                &filter_record,
+                subset_names.as_ref().unwrap_or(&names),
                 &filter_arguments,
             )
             .map_err(select_error)?
@@ -23971,7 +24174,8 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             // htsjdk writes an untouched context from the text it was read with, so a whole-cohort run
             // keeps the input's `GT:GQ:DP` where a subsetting run recomputes and sorts to `GT:DP:GQ`.
             // The port decodes to decide, so it puts the text back rather than never taking it out.
-            if !filter_record.genotypes_read.get() {
+            let read = |names: &Names| names.genotypes_read();
+            if !read(&names) && !subset_names.as_ref().is_some_and(read) {
                 if let Some(text) = unparsed {
                     vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
                         vc.genotypes.to_vec(),
@@ -24004,13 +24208,10 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             Ok(())
         };
 
-    let mut records = calls.of(records, &file).map(|record| match record {
-        Ok(record) => Ok(record),
-        Err(crate::vcf_stream::Failure::Record(error)) => {
-            Err(read_failure(htsjdk_vcf::reader::ReadError::Record(error)))
-        }
-        Err(crate::vcf_stream::Failure::Read(_)) => Err(not_block_compressed(&input)),
-    });
+    let queried = intervals.is_some();
+    let mut records = calls
+        .of(records, &file)
+        .map(|record| record.map_err(|failure| record_refusal(&input, queried, failure)));
     match gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()) {
         // The whole file in file order, which needs no record but the one being selected.
         None => {
@@ -24042,7 +24243,6 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             }
         }
     }
-    tracks.finish()?;
     for (_, vc) in pending.drain() {
         emit(vc)?;
     }
@@ -24289,7 +24489,7 @@ fn rebuild_contig_lines(
                 None => name,
             }
         } else {
-            funcotator::java_file_uri(path)
+            gatk_tools::gatk_path::file_uri(path)
         };
         header
             .lines
@@ -24348,17 +24548,26 @@ impl SelectTracks<'_> {
         }
         // `invertLogic(countFamilyViolations(...) == 0, invert)` drops the record.
         if let Some(families) = &self.families {
-            if sv::has_mendelian_violation(record, families, self.mendelian_threshold)
-                == self.invert_mendelian
-            {
+            let violation = sv::has_mendelian_violation(record, families, self.mendelian_threshold);
+            let violation = violation.ok_or_else(|| {
+                Thrown::non_user(
+                    "java.lang.IndexOutOfBoundsException",
+                    "Index 1 out of bounds for length 1",
+                )
+            })?;
+            if violation == self.invert_mendelian {
                 return Ok(false);
             }
         }
         // `featureContext.getValues(track)`: the track's records overlapping this one.
         let overlapping = |track: &mut FeatureLookup| -> Result<Vec<sv::Record>, Thrown> {
             track.reach(original)?;
-            let records = track.overlapping(original).into_iter();
-            Ok(records.map(crate::variant_bridge::to_engine).collect())
+            (track.overlapping(original).into_iter())
+                .map(|site| match site.genotypes.try_get() {
+                    Ok(_) => Ok(crate::variant_bridge::to_engine(site)),
+                    Err(error) => Err(unread_genotypes(site, error)),
+                })
+                .collect()
         };
         let comparison = sv::ComparisonArguments {
             exclude_filtered,
@@ -24375,13 +24584,6 @@ impl SelectTracks<'_> {
             }
         }
         Ok(true)
-    }
-
-    /// Once the traversal is over.
-    fn finish(self) -> Result<(), Thrown> {
-        (self.discordance.into_iter())
-            .chain(self.concordance)
-            .try_for_each(FeatureLookup::finish)
     }
 }
 
@@ -24410,26 +24612,12 @@ fn select_variants_families(
     ))
 }
 
-/// A `--discordance` or `--concordance` track, whole.
-fn read_track(
-    parser: &Parser,
-    path: &str,
-) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-    let text = if genomicsdb_query_runner::genomicsdb_path(path).is_some() {
-        genomicsdb_query_runner::genomicsdb_feature_text(parser, "SelectVariants", path)?
-    } else {
-        open_feature_input(path)?.1
-    };
-    let file = parsed_vcf(path, &text)?;
-    Ok((text, file))
-}
-
 /// A `SelectError` as the reference throws it.
 fn select_error(error: gatk_tools::select_variants::SelectError) -> Thrown {
-    // Two of the three are not `UserException`s: an expression that does not compile is an
-    // `IllegalArgumentException` and one that evaluates to the wrong class is the JVM's own
-    // `ClassCastException`, so the handler prints the class and the run ends at three.
-    if error.java_class().starts_with("java.lang.") {
+    // The tool makes a `UserException` of an `IllegalArgumentException` and of nothing else: an
+    // expression that does not compile fails before that, and one that gives another class is the
+    // JVM's own `ClassCastException`.
+    if !error.java_class().ends_with(".UserException") {
         return Thrown::non_user(error.java_class(), error.message());
     }
     Thrown {
@@ -24693,20 +24881,6 @@ fn write_variant_output_indexed_by(
     Ok(())
 }
 
-/// [`write_variant_output`] for a tool that builds its writer with
-/// `GATKVariantContextUtils.createVCFWriter`, which knows nothing of `--max-variants-per-shard`:
-/// `HaplotypeCallerEngine.makeVCFWriter` and `FlowFeatureMapper` both do.
-fn write_unsharded_variant_output(parser: &Parser, output: &str, text: &str) -> Result<(), Thrown> {
-    write_variant_file(
-        parser,
-        output,
-        &gatk_engine::vcf_text::fill_text(text),
-        flag(parser, "create-output-variant-index"),
-        flag(parser, "create-output-variant-md5"),
-        None,
-    )
-}
-
 /// A plain `.vcf` written as its records come, as [`write_variant_file`] writes the same text with
 /// no md5: to a scratch file, put in place by [`Self::finish`], so a run refused half way leaves
 /// the output as it was.
@@ -24787,7 +24961,7 @@ impl StreamedVcf {
         let timestamp = modified_millis(&self.output);
         // The path as given, as `write_variant_file` records it.
         let index = index.finish(&self.dictionary, &self.output, self.size, timestamp);
-        let companion = index_feature_file::default_output(&self.output);
+        let companion = format!("{}.idx", self.output);
         std::fs::write(&companion, index).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
@@ -24807,13 +24981,13 @@ pub(crate) fn write_variant_file(
     create_md5: bool,
     index_dictionary: Option<Vec<(String, i32)>>,
 ) -> Result<(), Thrown> {
-    if crate::bcf::is_bcf(output) {
+    let format = variant_format(output);
+    if format == Some(VariantFormat::Bcf) {
         let dictionary =
             create_index.then(|| index_dictionary.unwrap_or_else(|| header_dictionary(text)));
         return crate::bcf::write_text(output, text, dictionary.as_deref(), create_md5);
     }
-    let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
-    let bytes = if block_compressed {
+    let bytes = if format == Some(VariantFormat::BlockCompressed) {
         let (level, _) = output_compression(parser);
         let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())
@@ -24869,38 +25043,27 @@ fn write_variant_companions(
     // The index records the output as `Path.toUri` prints it, which is always absolute.
     let mut source = index_feature_file::Source::new(&java_absolute_path(output));
     source.timestamp = modified_millis(output);
-    let index = match index_feature_file::index_kind(output) {
-        index_feature_file::IndexKind::Tabix => {
-            let (level, _) = output_compression(parser);
-            // The writer's index is finalised at the stream's position BEFORE the empty block
-            // that ends a BGZF file is written, so the index's end offset is that block's start;
-            // `IndexFeatureFile`, reading a finished file, ends after it. Measured on
-            // ExtractVariantAnnotations' `.vcf.gz.tbi`, 28 bytes apart.
-            const EOF_BLOCK: usize = 28;
-            let body = if bytes.len() >= EOF_BLOCK
-                && bytes[bytes.len() - EOF_BLOCK..] == gatk_engine::bgzf::EOF_BLOCK[..]
-            {
-                &bytes[..bytes.len() - EOF_BLOCK]
-            } else {
-                bytes
-            };
-            gatk_tools::index_feature_file::build_tabix(body, &source, output, level).map_err(
-                |refusal| Thrown {
+    let (index, companion) = if gatk_tools::read_walker_refusal::is_block_compressed(bytes) {
+        let (level, _) = output_compression(parser);
+        // The writer's index is finalised at the stream's position BEFORE the empty block that
+        // ends a BGZF file is written, so the index's end offset is that block's start;
+        // `IndexFeatureFile`, reading a finished file, ends after it. Measured on
+        // ExtractVariantAnnotations' `.vcf.gz.tbi`, 28 bytes apart.
+        let body = (bytes.strip_suffix(&gatk_engine::bgzf::EOF_BLOCK[..])).unwrap_or(bytes);
+        let index =
+            index_feature_file::build_vcf_tabix(body, &source, level).map_err(|refusal| {
+                Thrown {
                     failure: Failure::User,
                     exception: refusal.java_class(),
                     message: Some(refusal.message()),
-                },
-            )?
-        }
-        _ => on_the_fly_index(
-            text,
-            &dictionary,
-            output,
-            bytes.len() as i64,
-            source.timestamp,
-        ),
+                }
+            })?;
+        (index, format!("{output}.tbi"))
+    } else {
+        let size = bytes.len() as i64;
+        let index = on_the_fly_index(text, &dictionary, output, size, source.timestamp);
+        (index, format!("{output}.idx"))
     };
-    let companion = index_feature_file::default_output(output);
     std::fs::write(&companion, index).map_err(|error| {
         Thrown::non_user(
             PORT_FAILURE,
@@ -24944,7 +25107,12 @@ enum VariantSink {
     Plain(Scratch, std::io::BufWriter<std::fs::File>),
     Bgzf(
         Scratch,
-        Box<gatk_engine::bgzf::Writer<std::io::BufWriter<std::fs::File>>>,
+        Box<
+            gatk_engine::bgzf::ThreadedWriter<
+                std::io::BufWriter<std::fs::File>,
+                htsjdk_tribble::index_write::Feature,
+            >,
+        >,
     ),
     /// `--max-variants-per-shard`, which splits the whole text after the fact.
     Text(String),
@@ -24963,12 +25131,10 @@ struct TabixStream {
 }
 
 impl TabixStream {
-    fn add(&mut self, line: &str, pointer: i64) {
-        let Some(feature) =
-            index_feature_file::feature_of_line(line, gatk_tools::feature_codec::Codec::Vcf)
-        else {
+    fn add(&mut self, feature: htsjdk_tribble::index_write::Feature, pointer: i64) {
+        if self.failed {
             return;
-        };
+        }
         let sorted = match &self.last {
             Some((contig, start)) if *contig == feature.contig => feature.start >= *start,
             _ => self.visited.insert(feature.contig.clone()),
@@ -25018,41 +25184,39 @@ impl VariantStreamWriter {
         create_md5: bool,
     ) -> Result<Self, Thrown> {
         let mut tabix = None;
+        let format = variant_format(output);
         // A BCF is encoded from the whole text, as `write_variant_file` does it.
-        let sink =
-            if number_or(parser, "max-variants-per-shard", 0) > 0 || crate::bcf::is_bcf(output) {
-                VariantSink::Text(String::new())
-            } else {
-                let made = Scratch::create(std::path::Path::new(output));
-                let (scratch, file) = made.map_err(|error| {
-                    Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-                })?;
-                let file = std::io::BufWriter::new(file);
-                if output.ends_with(".gz") || output.ends_with(".bgz") {
-                    let (level, _) = output_compression(parser);
-                    let writer = gatk_engine::bgzf::writer(file, level);
-                    if create_index
-                        && index_feature_file::codec_for(output)
-                            == Some(gatk_tools::feature_codec::Codec::Vcf)
-                    {
-                        tabix = Some(TabixStream {
-                            creator: htsjdk_tribble::tabix::TabixIndexCreator::new(
-                                htsjdk_tribble::tabix::TabixFormat::VCF,
-                            ),
-                            source: index_feature_file::Source::new(&java_absolute_path(output)),
-                            visited: std::collections::HashSet::new(),
-                            last: None,
-                            failed: false,
-                        });
-                    }
-                    VariantSink::Bgzf(scratch, Box::new(writer))
-                } else {
-                    VariantSink::Plain(scratch, file)
+        let sink = if number_or(parser, "max-variants-per-shard", 0) > 0
+            || format == Some(VariantFormat::Bcf)
+        {
+            VariantSink::Text(String::new())
+        } else {
+            let made = Scratch::create(std::path::Path::new(output));
+            let (scratch, file) = made.map_err(|error| {
+                Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+            })?;
+            let file = std::io::BufWriter::new(file);
+            if format == Some(VariantFormat::BlockCompressed) {
+                let (level, _) = output_compression(parser);
+                let threads = vcf_stream::compressing_threads();
+                let writer = gatk_engine::bgzf::ThreadedWriter::new(file, level, threads);
+                if create_index {
+                    tabix = Some(TabixStream {
+                        creator: htsjdk_tribble::tabix::TabixIndexCreator::new(
+                            htsjdk_tribble::tabix::TabixFormat::VCF,
+                        ),
+                        source: index_feature_file::Source::new(&java_absolute_path(output)),
+                        visited: std::collections::HashSet::new(),
+                        last: None,
+                        failed: false,
+                    });
                 }
-            };
-        let tribble = (create_index
-            && matches!(sink, VariantSink::Plain(..))
-            && index_feature_file::index_kind(output) != index_feature_file::IndexKind::Tabix)
+                VariantSink::Bgzf(scratch, Box::new(writer))
+            } else {
+                VariantSink::Plain(scratch, file)
+            }
+        };
+        let tribble = (create_index && matches!(sink, VariantSink::Plain(..)))
             .then(|| (OnTheFlyIndex::new(), header_dictionary(header)));
         let mut writer = VariantStreamWriter {
             output: output.to_string(),
@@ -25077,7 +25241,7 @@ impl VariantStreamWriter {
         }
         let written = match &mut self.sink {
             VariantSink::Plain(_, file) => std::io::Write::write_all(file, text.as_bytes()),
-            VariantSink::Bgzf(_, writer) => std::io::Write::write_all(writer, text.as_bytes()),
+            VariantSink::Bgzf(_, writer) => writer.write_all(text.as_bytes()),
             VariantSink::Text(whole) => {
                 whole.push_str(text);
                 Ok(())
@@ -25117,16 +25281,19 @@ impl VariantStreamWriter {
         let line = filled.as_deref().unwrap_or(line);
         if let (Some(tabix), VariantSink::Bgzf(_, writer)) = (&mut self.tabix, &mut self.sink) {
             if !tabix.failed {
-                let pointer = writer
-                    .file_pointer()
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
-                tabix.add(line, pointer as i64);
+                let codec = gatk_tools::feature_codec::Codec::Vcf;
+                if let Some(feature) = index_feature_file::feature_of_line(line, codec) {
+                    writer.mark(feature);
+                }
+                for (feature, pointer) in writer.placed() {
+                    tabix.add(feature, pointer as i64);
+                }
             }
         }
         self.write_text(line)
     }
 
-    pub(crate) fn finish(self, parser: &Parser) -> Result<(), Thrown> {
+    pub(crate) fn finish(mut self, parser: &Parser) -> Result<(), Thrown> {
         let output = self.output.as_str();
         let failed = |error: std::io::Error| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
@@ -25158,14 +25325,16 @@ impl VariantStreamWriter {
                     .map_err(|error| failed(error.into_error()))?;
                 scratch
             }
-            VariantSink::Bgzf(scratch, mut writer) => {
+            VariantSink::Bgzf(scratch, writer) => {
                 // The index ends where the EOF block starts, which is after the last data block.
-                std::io::Write::flush(&mut writer).map_err(failed)?;
-                end = writer.file_pointer().map_err(failed)? as i64;
-                (*writer)
-                    .finish()
-                    .map_err(failed)?
-                    .into_inner()
+                let (file, placed, last) = writer.finish().map_err(failed)?;
+                end = last as i64;
+                if let Some(tabix) = &mut self.tabix {
+                    for (feature, pointer) in placed {
+                        tabix.add(feature, pointer as i64);
+                    }
+                }
+                file.into_inner()
                     .map_err(|error| failed(error.into_error()))?;
                 scratch
             }
@@ -25195,7 +25364,7 @@ impl VariantStreamWriter {
             .put_in_place(std::path::Path::new(output))
             .map_err(failed)?;
         if let Some(bytes) = whole {
-            let text = if output.ends_with(".gz") || output.ends_with(".bgz") {
+            let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
                 String::from_utf8_lossy(
                     &gatk_engine::bgzf::decompress_all(&bytes)
                         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?,
@@ -25224,7 +25393,7 @@ impl VariantStreamWriter {
         if let Some((index, dictionary)) = tribble {
             vcf_stream::index_can_follow(output)?;
             let index = index.finish(&dictionary, output, size, modified_millis(output));
-            let companion = index_feature_file::default_output(output);
+            let companion = format!("{output}.idx");
             std::fs::write(&companion, index).map_err(|error| {
                 Thrown::non_user(
                     PORT_FAILURE,
@@ -25241,7 +25410,7 @@ impl VariantStreamWriter {
                 exception: refusal.java_class(),
                 message: Some(refusal.message()),
             })?;
-            write_file(&index_feature_file::default_output(output), &index)?;
+            write_file(&format!("{output}.tbi"), &index)?;
         }
         Ok(())
     }
@@ -25265,7 +25434,12 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
 
     let refused = |error: TaxonomyError| Thrown {
         failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+        exception: match error {
+            TaxonomyError::Unreadable { .. } => {
+                "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile"
+            }
+            _ => "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+        },
         message: Some(error.message()),
     };
     let refseq = argument(parser, "refseq-catalog");
@@ -25301,10 +25475,10 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
         taxonomy::parse_reference_records(&contigs, &mut properties).map_err(refused)?;
     let mut not_found = None;
     if let Some(path) = &refseq {
-        let text = catalog_text(path)?;
+        let catalog = catalog_reader(path)?;
         not_found = Some(
             taxonomy::parse_catalog(
-                &text,
+                catalog,
                 CatalogFormat::RefSeq,
                 &by_accession,
                 &mut properties,
@@ -25314,9 +25488,9 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
         );
     }
     if let Some(path) = &genbank {
-        let text = catalog_text(path)?;
+        let catalog = catalog_reader(path)?;
         taxonomy::parse_catalog(
-            &text,
+            catalog,
             CatalogFormat::GenBank,
             &by_accession,
             &mut properties,
@@ -25325,9 +25499,9 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
         .map_err(refused)?;
     }
     let names = tar_gz_entry(&tax_dump, "names.dmp")?;
-    taxonomy::parse_names(&names, &mut properties).map_err(refused)?;
+    taxonomy::parse_names(names, &mut properties).map_err(refused)?;
     let nodes = tar_gz_entry(&tax_dump, "nodes.dmp")?;
-    taxonomy::parse_nodes(&nodes, &mut properties).map_err(refused)?;
+    taxonomy::parse_nodes(nodes, &mut properties).map_err(refused)?;
 
     let tree = taxonomy::build_taxonomic_tree(&properties).map_err(refused)?;
     taxonomy::remove_unused_tax_ids(&mut properties, &tree);
@@ -25347,29 +25521,43 @@ pub fn path_seq_build_reference_taxonomy(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// `getBufferedReaderGz`: the file, gunzipped when its name ends in `.gz`, as text.
-fn catalog_text(path: &str) -> Result<String, Thrown> {
-    let cannot_open = || bad_input(format!("Could not open file {path}"));
-    let bytes = std::fs::read(path).map_err(|_| cannot_open())?;
+/// `getBufferedReaderGz`: the file, gunzipped when its name ends in `.gz`.
+fn catalog_reader(path: &str) -> Result<Box<dyn std::io::BufRead>, Thrown> {
+    use std::io::{BufRead, BufReader};
+    let cannot_open = |_| bad_input(format!("Could not open file {path}"));
+    let mut file =
+        BufReader::with_capacity(1 << 18, std::fs::File::open(path).map_err(cannot_open)?);
+    let start = file.fill_buf().map_err(cannot_open)?;
     if !path.ends_with(".gz") {
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        return Ok(Box::new(file));
     }
     // `GZIPInputStream` reads its header when it is constructed, inside the same `try`, so a file
     // that is not gzip is refused as one that could not be opened.
-    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
-        return Err(cannot_open());
+    if !start.starts_with(&[0x1f, 0x8b]) {
+        return Err(cannot_open(std::io::ErrorKind::InvalidData.into()));
     }
-    gunzip(&bytes).map_err(|_| Thrown::user("Error reading from catalog file".to_string()))
+    let inflated = flate2::bufread::MultiGzDecoder::new(file);
+    Ok(Box::new(BufReader::with_capacity(1 << 18, inflated)))
 }
 
-/// A `--bqsr-recal-file`, which `GATKReport` reads through `makeZippedInputStream`: gzipped or not.
+/// A recalibration table, which `BucketUtils.openFile` inflates by its name, not by its bytes.
 pub(crate) fn read_recalibration_table(path: &str) -> Result<String, Thrown> {
-    let refused = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
-    let bytes = std::fs::read(path).map_err(|_| refused())?;
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        return gunzip(&bytes).map_err(|_| refused());
+    let refused = |reason: &str| {
+        Thrown::user(format!(
+            "Couldn't read file. Error was: {path} with exception: {reason}"
+        ))
+    };
+    let bytes = std::fs::read(path).map_err(|error| {
+        let reason = spark_runners::java_io_reason(&error);
+        refused(&format!("{path} ({reason})"))
+    })?;
+    if [".gz", ".gzip", ".bgz", ".bgzf"]
+        .iter()
+        .any(|extension| path.to_ascii_lowercase().ends_with(extension))
+    {
+        return gunzip(&bytes).map_err(|_| refused("Not in GZIP format"));
     }
-    String::from_utf8(bytes).map_err(|_| refused())
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn gunzip(bytes: &[u8]) -> std::io::Result<String> {
@@ -25379,27 +25567,34 @@ fn gunzip(bytes: &[u8]) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
-/// `getBufferedReaderTarGz`: the first entry of that name in a gzipped tarball.
-fn tar_gz_entry(tar_path: &str, name: &str) -> Result<String, Thrown> {
-    use std::io::Read;
+/// `getBufferedReaderTarGz`: the first entry of that name in a gzipped tarball, inflated as it is
+/// read.
+fn tar_gz_entry(tar_path: &str, name: &str) -> Result<impl std::io::BufRead, Thrown> {
+    use std::io::{BufReader, Read};
     let cannot_open = |_: std::io::Error| {
         bad_input(format!(
             "Could not open compressed tarball file {name} in {tar_path}"
         ))
     };
-    let file = std::io::BufReader::new(std::fs::File::open(tar_path).map_err(cannot_open)?);
-    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
+    let file = std::fs::File::open(tar_path).map_err(cannot_open)?;
+    let file = BufReader::with_capacity(1 << 18, file);
+    let tar = BufReader::with_capacity(1 << 18, flate2::bufread::MultiGzDecoder::new(file));
+    let mut tar = tar::Archive::new(tar);
+    let mut size = None;
     for entry in tar.entries().map_err(cannot_open)? {
-        let mut entry = entry.map_err(cannot_open)?;
+        let entry = entry.map_err(cannot_open)?;
         if *entry.path_bytes() == *name.as_bytes() {
-            let mut text = Vec::new();
-            entry.read_to_end(&mut text).map_err(cannot_open)?;
-            return Ok(String::from_utf8_lossy(&text).into_owned());
+            size = Some(entry.size());
+            break;
         }
     }
-    Err(bad_input(format!(
-        "Could not find file {name} in tarball {tar_path}"
-    )))
+    match size {
+        // The archive reads no further than it is asked to: its reader is at the entry's data.
+        Some(size) => Ok(tar.into_inner().take(size)),
+        None => Err(bad_input(format!(
+            "Could not find file {name} in tarball {tar_path}"
+        ))),
+    }
 }
 
 /// `IOUtils.writeTarGz`: regular files in a gzipped ustar stream, as commons-compress lays them
@@ -25635,14 +25830,10 @@ fn fasta_kmers(
 /// * **then the sink is opened and its header written**, from the input's sample names, before a
 ///   single record is merged.
 ///
-/// Three things are refusals of the port's own rather than GATK's. A block-compressed or binary
-/// OUTPUT is written through the GKL deflater and a tabix index or through the `.bci` container,
-/// none of which this runner carries. A block-compressed or binary INPUT is the same gap on the
-/// read side. And a malformed input is refused by Tribble wrapping the codec's exception, whose
-/// message names an iterator by its identity hash, so no byte of it can be reproduced.
+/// The bins' dictionary is a `.bci` header's own, whatever the command line names.
 pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
     use gatk_tools::condense_depth_evidence as condense;
-    use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
+    use gatk_tools::sv_feature_codecs as codecs;
 
     let input = argument(parser, "depth-evidence").ok_or_else(|| {
         Thrown::command_line(
@@ -25666,93 +25857,498 @@ pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
     // read filters resolve while the command line is parsed, and `onStartup` loads a master
     // dictionary before it opens anything else.
     let _ = resolve_read_filters(parser, "CondenseDepthEvidence")?;
-    master_dictionary(parser)?;
-    reference_dictionary(parser)?;
-    // `getCodecForFile` tests that the path is readable before it asks a codec anything.
-    let bytes = std::fs::read(&input).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: java_absolute_path(&input),
-            }
-            .message(),
-        )
-    })?;
-    match codecs::find(&input) {
-        Some(codec) if codec.feature_type != "DepthEvidence" => {
+    let master = master_dictionary(parser)?;
+    let reference = reference_dictionary(parser)?;
+    match feature_type(&input) {
+        Some("DepthEvidence") => {}
+        // Refused as missing, below.
+        _ if std::fs::File::open(&input).is_err() => {}
+        Some(_) => {
             return Err(Thrown::user(format!(
                 "File {input} contains features of the wrong type."
-            )));
+            )))
         }
-        Some(codecs::Codec {
-            encoding: Encoding::Text {
-                block_compressed: false,
-            },
-            ..
-        }) => {}
-        Some(_) => {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                "CondenseDepthEvidence reads a block-compressed or .bci depth-evidence file, \
-                 which is not ported",
-            ));
-        }
-        // Every other codec the engine knows would be asked here, and is not ported: the SV
-        // evidence codecs are the ones this tool can accept.
-        None => {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "no SV evidence codec reads {input}, and the engine's others are not ported"
-                ),
-            ));
-        }
+        None => return Err(no_suitable_codec(&input)),
     }
-    let features: Vec<SamHeader> = index_dictionary(&input).into_iter().collect();
+    check_driving_feature(&input)?;
+    let file = open_evidence("DepthEvidence", &input)?;
+    let mut features = evidence_dictionaries(std::slice::from_ref(&input));
+    features.extend(file.dictionary.clone());
     let intervals = feature_tool_startup(parser, &features, None)?;
-    require_feature_index(&input, intervals.as_deref())?;
-    let text = String::from_utf8_lossy(&bytes);
-    let (samples, mut records) = condense::read(&text).map_err(|problem| {
-        Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "{input} is a malformed depth-evidence file ({problem}), which Tribble refuses"
-            ),
-        )
-    })?;
+    let records = evidence_within(file.records, &input, intervals.as_deref())?;
+    // The header's, else `getBestAvailableSequenceDictionary`.
+    let mut dictionary = file.dictionary.or(master).or(reference);
+    if dictionary.is_none() {
+        dictionary = unread_reads_dictionary(parser)?;
+    }
+    if let (None, [only]) = (&dictionary, &features[..]) {
+        dictionary = Some(only.clone());
+    }
 
-    records.retain(|record| {
-        in_traversal(
-            intervals.as_deref(),
-            &record.contig,
-            record.start,
-            record.end,
-        )
-    });
     condense::check_lengths(&arguments).map_err(refused)?;
     condense::check_output(&output).map_err(refused)?;
-    if codecs::find(&output).map(|codec| codec.encoding)
-        != Some(Encoding::Text {
-            block_compressed: false,
-        })
-    {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "CondenseDepthEvidence writes a block-compressed or .bci depth-evidence file, which is \
-             not ported",
-        ));
-    }
-    // A mismatch is raised inside `apply`, after the sink has written its header, and it is an
-    // `IllegalArgumentException` rather than a user error. What the half-written file then holds
-    // is the buffered writer's, which nothing has measured, so only the header is written here.
-    let merged = match condense::condense(&records, &arguments) {
-        Ok(merged) => merged,
-        Err(error) => {
-            write_file(&output, condense::write(&samples, &[]).as_bytes())?;
-            return Err(Thrown::non_user(error.java_class(), error.message()));
+    let Some(dictionary) = dictionary else {
+        // A binary file is opened before its dictionary is looked at, and a text one after.
+        if codecs::find(&output).is_some_and(|codec| codec.encoding == codecs::Encoding::Bci) {
+            evidence_writer(&output)?;
+            return Err(Thrown::non_user(
+                "java.lang.NullPointerException",
+                "Cannot invoke \"htsjdk.samtools.SAMSequenceDictionary.size()\" because \
+                 \"dictionary\" is null",
+            ));
         }
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Null object is not allowed here.",
+        ));
     };
-    write_file(&output, condense::write(&samples, &merged).as_bytes())?;
+    let mut out = EvidenceOutput::create(parser, &output, &file.samples, &dictionary)?;
+    // A mismatch is raised inside `apply`, and it is an `IllegalArgumentException` rather than a
+    // user error.
+    let mut condenser = condense::Condenser::new(arguments);
+    for record in records {
+        let Some(record) = walked(record?)?.into_depth() else {
+            continue;
+        };
+        let written = condenser
+            .apply(record)
+            .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+        if let Some(written) = written {
+            out.write(&written.into())?;
+        }
+    }
+    if let Some(written) = condenser.finish() {
+        out.write(&written.into())?;
+    }
+    out.finish()?;
     Ok(None)
+}
+
+use feature_queries::feature_type;
+use gatk_tools::sv_bci::{self, BciError};
+use gatk_tools::sv_evidence_text as evidence_text;
+
+/// One SV evidence file opened for a walk: its codec, what its header names, and its records, read
+/// as the walk needs them.
+struct EvidenceInput {
+    kind: evidence_text::Kind,
+    /// Of depth evidence, and of a `.bci`.
+    samples: Vec<String>,
+    /// Of a `.bci`.
+    dictionary: Option<SamHeader>,
+    records: EvidenceFile,
+}
+
+/// The records before the walk's intervals are known: a text file's in its order, with the codec that
+/// reads them where an interval's are, and a `.bci`, which is queried by its own index.
+enum EvidenceFile {
+    Text(EvidenceRecords, feature_queries::Decode),
+    Bci(Box<sv_bci::Reader<std::io::BufReader<std::fs::File>>>),
+}
+
+type EvidenceRecords = Box<dyn Iterator<Item = Result<evidence_text::Record, Thrown>>>;
+type EvidenceMerge<'a> =
+    gatk_engine::multi_feature_walker::Merge<'a, evidence_text::Record, EvidenceRecords, Thrown>;
+
+/// `FeatureManager.getCodecForFile`: the codec of an evidence file whose class is `wanted`.
+fn evidence_codec(
+    wanted: &str,
+    input: &str,
+) -> Result<gatk_tools::sv_feature_codecs::Codec, Thrown> {
+    use gatk_tools::sv_feature_codecs as codecs;
+
+    // `getCodecForFile` tests that the path is readable before it asks a codec anything.
+    feature_file_refusal(input)?;
+    let found = feature_type(input).ok_or_else(|| no_suitable_codec(input))?;
+    match codecs::find(input) {
+        Some(codec) if ["Feature", "SVFeature", found].contains(&wanted) => Ok(codec),
+        None if wanted == "Feature" => Err(Thrown::non_user(
+            PORT_LIMITATION,
+            format!("the port does not walk over {input}, whose features are {found}"),
+        )),
+        _ => Err(wrong_feature_type(input, wanted, found)),
+    }
+}
+
+/// `FeatureManager`'s opening of a `FeatureInput` of the class `wanted`, which is `SVFeature` or
+/// `Feature` where any of the five will do.
+fn open_evidence(wanted: &str, input: &str) -> Result<EvidenceInput, Thrown> {
+    use evidence_text::Kind;
+    use gatk_tools::sv_feature_codecs::Encoding;
+
+    let codec = evidence_codec(wanted, input)?;
+    let kind = Kind::of(codec.feature_type).expect("an SV evidence codec's feature type");
+    if codec.encoding == Encoding::Bci {
+        let file = std::fs::File::open(input).map_err(|_| missing_feature_input(input))?;
+        let file = sv_bci::Reader::open(std::io::BufReader::new(file), input, kind)
+            .map_err(bci_refusal)?;
+        return Ok(EvidenceInput {
+            kind,
+            samples: file.samples.clone(),
+            dictionary: Some(dictionary_header(&file.dictionary)),
+            records: EvidenceFile::Bci(Box::new(file)),
+        });
+    }
+    let (path, whole) = (input.to_string(), input.to_string());
+    let mut lines = crate::picard::vcf_lines(input).ok_or_else(|| missing_feature_input(input))?;
+    let mut line = String::new();
+    let mut samples = Vec::new();
+    // The header of depth evidence is its first line, whatever it says, and the codec does not say
+    // where it ends: the features are read from the start of the file, that line first.
+    let mut unread = kind == Kind::Depth;
+    if unread {
+        let read = lines.next_line(&mut line);
+        let has_line = read.map_err(|error| broken_input(input, error))?;
+        let columns: Vec<String> = line.split('\t').map(str::to_string).collect();
+        if !has_line || columns.len() < 3 {
+            return Err(Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                format!("Error initializing feature reader for path {input}"),
+            ));
+        }
+        samples = columns[3..].to_vec();
+    }
+    let decode = move |line: &str, place: &dyn Fn() -> String| {
+        evidence_text::decode(kind, line)
+            .map_err(|(class, message)| unread_line(Some(&path), line, class, &message, &place()))
+    };
+    let codec: feature_queries::Decode = Box::new(decode.clone());
+    // The last record read, by its place.
+    let mut last: Option<(String, i32, i32)> = None;
+    let records = read_ahead(std::iter::from_fn(move || loop {
+        if !std::mem::take(&mut unread) {
+            match lines.next_line(&mut line) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => return Some(Err(broken_input(&whole, error))),
+            }
+        }
+        let place = || {
+            let last = (last.as_ref())
+                .map(|(contig, start, end)| (&contig[..], (*start).into(), (*end).into()));
+            place_after(last)
+        };
+        let record = decode(&line, &place);
+        if let Ok(Some(record)) = &record {
+            let (contig, start, end) = last.get_or_insert_default();
+            contig.clone_from(&record.contig);
+            (*start, *end) = (record.start, record.end);
+        }
+        if let Some(record) = record.transpose() {
+            return Some(record);
+        }
+    }));
+    Ok(EvidenceInput {
+        kind,
+        samples,
+        dictionary: None,
+        records: EvidenceFile::Text(Box::new(records), codec),
+    })
+}
+
+/// The records as Tribble's iterators hand them over, and as `FeatureIntervalIterator` does: each once
+/// the one after it is read, so that the last before a refused one never is.
+fn read_ahead<T>(
+    mut records: impl Iterator<Item = Result<T, Thrown>>,
+) -> impl Iterator<Item = Result<T, Thrown>> {
+    let mut ahead = records.next();
+    std::iter::from_fn(move || {
+        let record = ahead.take()?;
+        if record.is_ok() {
+            ahead = records.next();
+            if let Some(Err(_)) = ahead {
+                return ahead.take();
+            }
+        }
+        Some(record)
+    })
+}
+
+/// `SimpleCountCodec` over a `.counts.tsv`, read as the walk needs it: its header, the one sample
+/// that names, and its counts, each as the depth evidence it stands for.
+fn open_counts(input: &str) -> Result<(SamHeader, String, EvidenceFile), Thrown> {
+    use gatk_tools::convert_counts_to_depth_file as convert;
+
+    let mut lines = crate::picard::vcf_lines(input).ok_or_else(|| missing_feature_input(input))?;
+    let mut counts =
+        convert::read_counts(move |line: &mut String| lines.next_line(line)).map_err(|header| {
+            let (_, message) = convert::header_error_chain(input, &header).remove(0);
+            Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                message,
+            )
+        })?;
+    let header = std::mem::take(&mut counts.header);
+    let sample = std::mem::take(&mut counts.sample);
+    let refused = |refused: convert::Refused| Thrown {
+        failure: if refused.user {
+            Failure::User
+        } else {
+            Failure::Other
+        },
+        exception: refused.java_class,
+        message: Some(refused.message),
+    };
+    let records = read_ahead(counts.map(move |count| count.map(Into::into).map_err(refused)));
+    let codec = move |line: &str, _: &dyn Fn() -> String| {
+        let count = convert::decode_line(line).map_err(refused)?;
+        Ok(count.map(Into::into))
+    };
+    let records = EvidenceFile::Text(Box::new(records), Box::new(codec));
+    Ok((header, sample, records))
+}
+
+/// The feature a walker hands to its tool, for which it makes a `SimpleInterval` first.
+fn walked(record: evidence_text::Record) -> Result<evidence_text::Record, Thrown> {
+    match record.invalid_interval() {
+        Some(message) => Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            message,
+        )),
+        None => Ok(record),
+    }
+}
+
+/// `FeatureManager`'s refusal of a `FeatureInput` argument that names no file.
+fn missing_feature_input(input: &str) -> Thrown {
+    Thrown::user(format!(
+        "Couldn't read file file://{}. Error was: It doesn't exist.",
+        java_absolute_path(input)
+    ))
+}
+
+/// `FeatureManager`'s refusal of a file no codec claims.
+fn no_suitable_codec(input: &str) -> Thrown {
+    Thrown::of_class(
+        "org.broadinstitute.hellbender.exceptions.UserException$NoSuitableCodecs",
+        format!(
+            "Cannot read {} because no suitable codecs found",
+            java_path_uri(input)
+        ),
+    )
+}
+
+/// `FeatureManager`'s refusal of a file whose codec gives features of the class `found`.
+fn wrong_feature_type(input: &str, wanted: &str, found: &str) -> Thrown {
+    Thrown::of_class(
+        "org.broadinstitute.hellbender.exceptions.UserException$WrongFeatureType",
+        format!(
+            "File {} is of the wrong type. It should contain Features of type {wanted}, but \
+             instead contains Features of type(s): [{found}]",
+            java_path_uri(input)
+        ),
+    )
+}
+
+/// What a `FeatureWalker` refuses of its driving file, no `FeatureInput` argument, before a codec has
+/// read it: one that is not there, by its URI alone, then a compressed one with no index.
+fn check_driving_feature(input: &str) -> Result<(), Thrown> {
+    if std::fs::File::open(input).is_err() {
+        return Err(Thrown::user(format!(
+            "file://{}",
+            java_absolute_path(input)
+        )));
+    }
+    feature_index_refusal(&absolute_path(input), input)
+}
+
+/// `FeatureDataSource.setIntervalsForTraversal`: with `-L`, which needs the file indexed, the
+/// records that overlap an interval; a sorted file gives them in the intervals' order.
+fn evidence_within(
+    file: EvidenceFile,
+    input: &str,
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+) -> Result<EvidenceRecords, Thrown> {
+    require_feature_index(input, intervals)?;
+    let intervals = gatk_engine::variant_source::intervals_for_traversal(intervals);
+    let read = |record: Result<_, BciError>| record.map_err(bci_refusal);
+    Ok(match (file, intervals) {
+        (EvidenceFile::Text(_, codec), Some(intervals)) => {
+            return feature_queries::within(input, intervals.to_vec(), codec)
+        }
+        (EvidenceFile::Text(records, _), None) => records,
+        (EvidenceFile::Bci(file), Some(intervals)) => {
+            Box::new(read_ahead(file.within(intervals.to_vec()).map(read)))
+        }
+        (EvidenceFile::Bci(file), None) => Box::new(file.records().map(read)),
+    })
+}
+
+/// The sink of an SV evidence tool, its file and its codec chosen by the output's name.
+struct EvidenceOutput {
+    path: Option<String>,
+    sink: evidence_text::Sink<std::io::BufWriter<std::fs::File>>,
+    line: String,
+    compression: (u32, htsjdk_bgzf::Deflater),
+}
+
+impl EvidenceOutput {
+    fn create(
+        parser: &Parser,
+        output: &str,
+        samples: &[String],
+        dictionary: &SamHeader,
+    ) -> Result<Self, Thrown> {
+        use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
+
+        let codec =
+            codecs::find(output).ok_or_else(|| Thrown::user(codecs::no_output_codec(output)))?;
+        let kind = evidence_text::Kind::of(codec.feature_type)
+            .expect("an SV evidence codec's feature type");
+        let (index_level, deflater) = output_compression(parser);
+        let path = Some(output.to_string());
+        let file = evidence_writer(output)?;
+        if codec.encoding == Encoding::Bci && samples.is_empty() {
+            return Err(Thrown::user(format!(
+                "Attempting to create {output} with an empty list of sample names.  It won't go \
+                 well."
+            )));
+        }
+        let sink = evidence_text::Sink::new(
+            kind,
+            file,
+            codec.encoding,
+            samples,
+            &dictionary.sequences,
+            number_or(parser, "compression-level", 4) as u32,
+            deflater,
+        )
+        .map_err(|error| evidence_failure(&path, error))?;
+        Ok(EvidenceOutput {
+            path,
+            sink,
+            line: String::new(),
+            compression: (index_level, deflater),
+        })
+    }
+
+    fn write(&mut self, record: &evidence_text::Record) -> Result<(), Thrown> {
+        self.sink
+            .write(record, &mut self.line)
+            .map_err(|error| sink_failure(&self.path, error))
+    }
+
+    fn finish(self) -> Result<(), Thrown> {
+        let (index_level, deflater) = self.compression;
+        let index = self
+            .sink
+            .finish(index_level, deflater)
+            .map_err(|error| sink_failure(&self.path, error))?;
+        match (index, self.path) {
+            (Some(index), Some(path)) => write_file(&format!("{path}.tbi"), &index),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `MultiFeatureWalker` startup over SV evidence: every input opened, then the intervals, then the
+/// dictionary, the largest of those the command line and the `.bci` headers give.
+struct EvidenceWalk {
+    kinds: Vec<evidence_text::Kind>,
+    samples: Vec<Vec<String>>,
+    records: Vec<EvidenceFile>,
+    intervals: Option<Vec<gatk_engine::interval::SimpleInterval>>,
+    dictionary: gatk_engine::multi_feature_walker::DictSource,
+    header: SamHeader,
+}
+
+fn evidence_walk(
+    parser: &Parser,
+    tool: &str,
+    wanted: &str,
+    inputs: &[String],
+) -> Result<EvidenceWalk, Thrown> {
+    use gatk_engine::multi_feature_walker as walker;
+
+    let _ = resolve_read_filters(parser, tool)?;
+    let master = master_dictionary(parser)?;
+    let reference = reference_dictionary(parser)?;
+    let files: Vec<EvidenceInput> = inputs
+        .iter()
+        .map(|input| open_evidence(wanted, input))
+        .collect::<Result<_, _>>()?;
+    let mut features = evidence_dictionaries(inputs);
+    features.extend(files.iter().filter_map(|file| file.dictionary.clone()));
+    let intervals = feature_tool_startup(parser, &features, None)?;
+
+    // `setDictionaryAndSamples`.
+    let mut sources = vec![
+        (master, "sequence-dictionary"),
+        (reference, "reference"),
+        (unread_reads_dictionary(parser)?, "read-source"),
+    ];
+    let own = files.iter().zip(inputs);
+    sources.extend(own.map(|(file, input)| (file.dictionary.clone(), input.as_str())));
+    let mut chosen = None;
+    for (header, source) in &sources {
+        let source = header.as_ref().map(|header| walker::DictSource {
+            contigs: header
+                .sequences
+                .iter()
+                .map(|record| record.name.clone())
+                .collect(),
+            source: source.to_string(),
+        });
+        chosen = walker::better_dictionary(source, chosen).map_err(walker_refusal)?;
+    }
+    let dictionary = chosen
+        .ok_or(walker::WalkerError::NoDictionary)
+        .map_err(walker_refusal)?;
+    // The chosen one is whichever `betterDictionary` kept, and it is the larger.
+    let header = sources
+        .into_iter()
+        .filter_map(|(header, _)| header)
+        .find(|header| {
+            let names = header.sequences.iter().map(|record| &record.name);
+            names.eq(&dictionary.contigs)
+        })
+        .unwrap_or_default();
+    let mut walk = EvidenceWalk {
+        kinds: Vec::new(),
+        samples: Vec::new(),
+        records: Vec::new(),
+        intervals,
+        dictionary,
+        header,
+    };
+    for file in files {
+        walk.kinds.push(file.kind);
+        walk.samples.push(file.samples);
+        walk.records.push(file.records);
+    }
+    Ok(walk)
+}
+
+/// `MergingIterator`, which bounds each input as the walk starts, once the sink is open.
+fn evidence_merge<'a>(
+    records: Vec<EvidenceFile>,
+    inputs: &[String],
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    dictionary: &'a gatk_engine::multi_feature_walker::DictSource,
+) -> Result<EvidenceMerge<'a>, Thrown> {
+    let records = records
+        .into_iter()
+        .zip(inputs)
+        .map(|(records, input)| evidence_within(records, input, intervals))
+        .collect::<Result<Vec<_>, _>>()?;
+    gatk_engine::multi_feature_walker::Merge::new(records, dictionary, walker_refusal)
+}
+
+/// The next feature of the walk, and which input it comes from.
+fn next_evidence(
+    merge: &mut EvidenceMerge<'_>,
+) -> Result<Option<(usize, evidence_text::Record)>, Thrown> {
+    let next = merge.next_feature()?;
+    next.map(|(input, record)| Ok((input, walked(record)?)))
+        .transpose()
+}
+
+fn walker_refusal(error: gatk_engine::multi_feature_walker::WalkerError) -> Thrown {
+    Thrown {
+        failure: Failure::User,
+        exception: "org.broadinstitute.hellbender.exceptions.UserException",
+        message: Some(error.message()),
+    }
 }
 
 /// `ConvertCountsToDepthFile` (GATK 4.7.0.0): a counts file rewritten as one-sample depth
@@ -25768,12 +26364,11 @@ pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
 ///   not one the engine consults;
 /// * **then `onTraversalStart`**: no codec for the output's name, then a codec for another type.
 ///
-/// Refusals of the port's own: a `.counts.tsv.gz` input, a `.bci` output, an input of a type the
-/// SV evidence codecs do not name, and a malformed record, which Tribble wraps in a message naming
-/// an iterator by its identity hash.
+/// A `.bci` output is refused by GATK itself, once the file and its header are written: the tool casts
+/// every codec's sink to the text codecs'.
 pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
     use gatk_tools::convert_counts_to_depth_file as convert;
-    use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
+    use gatk_tools::sv_feature_codecs as codecs;
 
     let input = argument(parser, "counts-filename").ok_or_else(|| {
         Thrown::command_line(
@@ -25789,56 +26384,19 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
     // before the counts are opened.
     reference_dictionary(parser)?;
 
-    let text = std::fs::read_to_string(&input).map_err(|_| {
-        Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            java_absolute_path(&input)
-        ))
-    })?;
-    if !input.ends_with(".counts.tsv") {
-        return Err(match codecs::find(&input) {
-            Some(codec) => Thrown {
-                failure: Failure::User,
-                exception:
-                    "org.broadinstitute.hellbender.exceptions.UserException$WrongFeatureType",
-                message: Some(format!(
-                    "File file://{} is of the wrong type. It should contain Features of type \
-                     SimpleCount, but instead contains Features of type(s): [{}]",
-                    java_absolute_path(&input),
-                    codec.feature_type
-                )),
-            },
-            // No codec answers to a bare `.tsv`: the annotated-interval one wants `.seg` or `.maf`
-            // and the xsv one a `.config`, so `FeatureManager` finds none. Measured on two rows.
-            None if input.ends_with(".tsv") => Thrown {
-                failure: Failure::User,
-                exception:
-                    "org.broadinstitute.hellbender.exceptions.UserException$NoSuitableCodecs",
-                message: Some(format!(
-                    "Cannot read file://{} because no suitable codecs found",
-                    java_absolute_path(&input)
-                )),
-            },
-            None => Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "{input} is not a plain .counts.tsv, and no other codec that could read it is \
-                     ported"
-                ),
-            ),
+    feature_file_refusal(&input)?;
+    if !convert::can_decode(&input) {
+        return Err(match feature_type(&input) {
+            Some(found) => wrong_feature_type(&input, "SimpleCount", found),
+            None => no_suitable_codec(&input),
         });
     }
-    let counts = convert::read_counts(&text).map_err(|header| {
-        let (_, message) = convert::header_error_chain(&input, &header).remove(0);
-        Thrown::non_user(
-            "org.broadinstitute.hellbender.exceptions.GATKException",
-            message,
-        )
-    })?;
+    let (header, sample, records) = open_counts(&input)?;
 
     // The counts header's dictionary is not one the engine collects; its index's is.
     let features: Vec<SamHeader> = index_dictionary(&input).into_iter().collect();
     let intervals = feature_tool_startup(parser, &features, None)?;
+    let records = evidence_within(records, &input, intervals.as_deref())?;
 
     let encoding =
         convert::check_output(&output, &format!("file://{}", java_absolute_path(&output)))
@@ -25847,72 +26405,35 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
                 exception: error.java_class(),
                 message: Some(error.message()),
             })?;
-    let sample = argument(parser, "sample-name").unwrap_or(counts.sample);
-    let records: Vec<_> = counts
-        .records
-        .iter()
-        // `FeatureIntervalIterator` skips a feature the previous interval already returned, so a
-        // count overlapping several is written once and the filter is an overlap test.
-        .filter(|count| in_traversal(intervals.as_deref(), &count.contig, count.start, count.end))
-        .map(convert::to_depth)
-        .collect();
-    match encoding {
-        Encoding::Text {
-            block_compressed: false,
-        } => write_file(&output, convert::write_text(&sample, &records).as_bytes())?,
-        Encoding::Text {
-            block_compressed: true,
-        } => {
-            // `new BlockCompressedOutputStream(path, compressionLevel)`: the tool's level and
-            // GATK's deflater; the index takes the static level, which a real run sets from
-            // GATKConfig.
-            let (index_level, deflater) = output_compression(parser);
-            let (data, index) = convert::write_block_compressed_with(
-                &sample,
-                &records,
-                &counts.header.sequences,
-                number_or(parser, "compression-level", 4) as u32,
-                index_level,
-                deflater,
-            )
-            .map_err(|error| match error {
-                convert::BlockError::Tabix(error) => {
-                    Thrown::non_user(error.java_class(), error.message())
-                }
-                convert::BlockError::Deflate(error) => {
-                    Thrown::non_user(PORT_LIMITATION, error.to_string())
-                }
-            })?;
-            write_file(&output, &data)?;
-            write_file(&format!("{output}.tbi"), &index)?;
-        }
-        Encoding::Bci => {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                "ConvertCountsToDepthFile writes a .bci depth-evidence file, which is not ported",
-            ));
-        }
+    let sample = argument(parser, "sample-name").unwrap_or(sample);
+    // `new BlockCompressedOutputStream(path, compressionLevel)`: the tool's level and GATK's
+    // deflater; the index takes the static level, which a real run sets from GATKConfig.
+    let mut out = EvidenceOutput::create(parser, &output, &[sample], &header)?;
+    if encoding == codecs::Encoding::Bci {
+        const IO: &str = "org.broadinstitute.hellbender.utils.io";
+        const WRITER: &str = "BlockCompressedIntervalStream$Writer";
+        return Err(Thrown::non_user(
+            "java.lang.ClassCastException",
+            format!(
+                "class {IO}.{WRITER} cannot be cast to class {IO}.FeatureOutputStream ({IO}.{WRITER} \
+                 and {IO}.FeatureOutputStream are in unnamed module of loader 'app')"
+            ),
+        ));
     }
-    // A record the codec refused stops the traversal; `closeTool` has written what came before.
-    match counts.refused {
-        Some(refused) if refused.user => Err(Thrown {
-            failure: Failure::User,
-            exception: refused.java_class,
-            message: Some(refused.message),
-        }),
-        Some(refused) => Err(Thrown::non_user(refused.java_class, refused.message)),
-        None => Ok(None),
+    // A record the codec refuses stops the traversal with the output as it is: nothing closes it,
+    // so a compressed one lacks its last block and its index.
+    for record in records {
+        out.write(&record?)?;
     }
+    out.finish()?;
+    Ok(None)
 }
 
-/// A `.bci` that could not be read: the codec's version refusal as GATK words it, anything else
-/// as the port's limitation.
-fn bci_error(input: &str, error: gatk_tools::sv_bci::BciError) -> Thrown {
+/// A `.bci` that could not be read, as GATK words it.
+fn bci_refusal(error: BciError) -> Thrown {
     match error {
-        gatk_tools::sv_bci::BciError::WrongVersion(message) => Thrown::user(message),
-        gatk_tools::sv_bci::BciError::Malformed(problem) => {
-            Thrown::non_user(PORT_LIMITATION, format!("{input}: {problem}"))
-        }
+        BciError::User(message) => Thrown::user(message),
+        BciError::Java(class, message) => Thrown::non_user(class, message),
     }
 }
 
@@ -25924,18 +26445,25 @@ const NO_DICTIONARY_FOR_INTERVALS: &str = "We require a sequence dictionary from
      a reference file with a sequence dictionary via the -R argument or you can run the tool \
      UpdateVCFSequenceDictionary on your vcf.";
 
-/// The reads' dictionary for a tool that reads no reads: `GATKTool` opens `--input` all the same.
+/// The reads' dictionary for a tool that reads no reads: `GATKTool` opens `--input` all the same,
+/// and merges the headers of several.
 fn unread_reads_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let inputs = arguments(parser, "input");
-    let mut dictionaries = inputs
-        .iter()
-        .map(|path| reads_dictionary(parser, path, inputs.len()))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter();
-    Ok(dictionaries.next().map(|sequences| SamHeader {
-        sequences,
-        ..SamHeader::default()
-    }))
+    let headers = (inputs.iter())
+        .map(|path| {
+            let sequences = reads_dictionary(parser, path, inputs.len())?;
+            Ok(SamHeader {
+                sequences,
+                ..SamHeader::default()
+            })
+        })
+        .collect::<Result<Vec<_>, Thrown>>()?;
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    gatk_tools::sam_file_header_merger::merge_for_walker(&headers)
+        .map(|merged| Some(merged.merged.header))
+        .map_err(|message| Thrown::non_user("htsjdk.samtools.SAMException", message))
 }
 
 /// `GATKTool.onStartup` for a tool that reads no reads, `features` being what
@@ -25947,6 +26475,16 @@ fn feature_tool_startup(
     features: &[SamHeader],
     best: Option<SamHeader>,
 ) -> Result<Option<Vec<gatk_engine::interval::SimpleInterval>>, Thrown> {
+    tool_startup(parser, features, best, None)
+}
+
+/// [`feature_tool_startup`], with the dictionary that is the best one when there is no other.
+fn tool_startup(
+    parser: &Parser,
+    features: &[SamHeader],
+    best: Option<SamHeader>,
+    last: Option<SamHeader>,
+) -> Result<Option<Vec<gatk_engine::interval::SimpleInterval>>, Thrown> {
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
     let reads = unread_reads_dictionary(parser)?;
@@ -25956,7 +26494,7 @@ fn feature_tool_startup(
         .or_else(|| reads.clone())
         .or_else(|| match features {
             [only] => Some(only.clone()),
-            _ => None,
+            _ => last,
         });
     let intervals = match &best {
         Some(header) => interval_arguments(parser, header)?.map(|parameters| parameters.intervals),
@@ -25967,36 +26505,53 @@ fn feature_tool_startup(
         }
         None => None,
     };
+    validate_dictionaries(
+        parser,
+        [master.as_ref(), reference.as_ref(), reads.as_ref()],
+        features,
+        best.as_ref(),
+    )?;
+    Ok(intervals)
+}
+
+/// `GATKTool.validateSequenceDictionaries`, which its argument turns off wholesale: the master
+/// dictionary, the reference's, the reads' and those of the feature files that have one, `best`
+/// being `getBestAvailableSequenceDictionary`. A CRAM input asks more of the first two: they must
+/// hold every contig of what they are compared with, the features aside.
+fn validate_dictionaries(
+    parser: &Parser,
+    [master, reference, reads]: [Option<&SamHeader>; 3],
+    features: &[SamHeader],
+    best: Option<&SamHeader>,
+) -> Result<(), Thrown> {
     if flag(parser, "disable-sequence-dictionary-validation") {
-        return Ok(intervals);
+        return Ok(());
     }
-    let mut pairs = vec![
-        ("master sequence dictionary", &master, "reads", &reads),
-        (
-            "master sequence dictionary",
-            &master,
-            "reference",
-            &reference,
-        ),
+    let cram = cram_input(parser);
+    let [master, reference, reads] = [
+        ("master sequence dictionary", master),
+        ("reference", reference),
+        ("reads", reads),
     ];
-    let features: Vec<Option<SamHeader>> = features.iter().cloned().map(Some).collect();
-    for feature in &features {
-        pairs.push(("master sequence dictionary", &master, "features", feature));
+    let features: Vec<_> = (features.iter())
+        .map(|feature| ("features", Some(feature)))
+        .collect();
+    let mut pairs = vec![(master, reads, cram), (master, reference, cram)];
+    pairs.extend(features.iter().map(|feature| (master, *feature, false)));
+    pairs.push((reference, reads, cram));
+    for feature in features {
+        for own in [reference, reads, ("best available", best)] {
+            pairs.push((own, feature, false));
+        }
     }
-    pairs.push(("reference", &reference, "reads", &reads));
-    for feature in &features {
-        pairs.push(("reference", &reference, "features", feature));
-        pairs.push(("reads", &reads, "features", feature));
-        pairs.push(("best available", &best, "features", feature));
-    }
-    for (left_name, left, right_name, right) in pairs {
+    for ((left_name, left), (right_name, right), superset) in pairs {
         if let (Some(left), Some(right)) = (left, right) {
             gatk_tools::sequence_dictionary::validate(
                 left_name,
                 &left.sequences,
                 right_name,
                 &right.sequences,
-                false,
+                superset,
                 false,
             )
             .map_err(|refusal| Thrown {
@@ -26006,25 +26561,25 @@ fn feature_tool_startup(
             })?;
         }
     }
-    Ok(intervals)
+    Ok(())
 }
 
-/// `getAllSequenceDictionaries` over SV evidence files: a `.bci` header's dictionary, or a text
-/// file's index's.
-fn evidence_dictionaries<'a>(
-    inputs: &[String],
-    binary: impl Iterator<Item = &'a Vec<(String, i32)>>,
-) -> Vec<SamHeader> {
-    binary
-        .map(|contigs| SamHeader {
-            sequences: contigs
-                .iter()
-                .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(name, *length))
-                .collect(),
-            ..SamHeader::default()
-        })
-        .chain(inputs.iter().filter_map(|path| index_dictionary(path)))
-        .collect()
+/// `getAllSequenceDictionaries` over SV evidence files, the text ones': their indexes'. A `.bci` has its
+/// header's.
+fn evidence_dictionaries(inputs: &[String]) -> Vec<SamHeader> {
+    let indexed = inputs.iter().filter_map(|path| index_dictionary(path));
+    indexed.collect()
+}
+
+/// The dictionary of a `.bci` header.
+fn dictionary_header(contigs: &[(String, i32)]) -> SamHeader {
+    SamHeader {
+        sequences: contigs
+            .iter()
+            .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(name, *length))
+            .collect(),
+        ..SamHeader::default()
+    }
 }
 
 /// `FeatureDataSource.setIntervalsForTraversal`, which refuses a file with no index.
@@ -26076,8 +26631,8 @@ fn concordance_walker_startup(
     Ok(intervals)
 }
 
-/// `PrintSVEvidence`, for depth evidence: several files merged into one, rewritten against one
-/// sample list.
+/// `PrintSVEvidence`: several evidence files of one type merged into one, rewritten against one
+/// sample list, a line of each held at a time.
 ///
 /// The sample list and the sort merger are [`gatk_tools::print_sv_evidence`] and the walk's order
 /// is [`gatk_engine::multi_feature_walker`], both oracle-backed. What the runner adds is where each
@@ -26096,15 +26651,12 @@ fn concordance_walker_startup(
 /// `--sample-names` is a `LinkedHashSet`, so a name given twice is one column, in the order it was
 /// first given.
 ///
-/// Refusals of the port's own: any evidence type but depth, a block-compressed or `.bci` file on
-/// either side, and a malformed input. What a run that fails mid-walk leaves in its output is the
-/// buffered writer's, which nothing has measured: the runner writes the header the sink opened
-/// with and nothing after it.
+/// A run that fails mid-walk leaves what it had
+/// written: the reference closes its sink once the walk is over and nowhere else, and only a
+/// block-compressed file has something left to write then, its last block and its index.
 pub fn print_sv_evidence(parser: &Parser) -> Outcome {
-    use gatk_engine::multi_feature_walker as walker;
-    use gatk_tools::condense_depth_evidence as depth;
+    use evidence_text::{Detail, MergeError, SortMerger};
     use gatk_tools::print_sv_evidence as print;
-    use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
 
     let inputs = distinct_feature_inputs(arguments(parser, "evidence-file"));
     let output = argument(parser, "output").ok_or_else(|| {
@@ -26116,437 +26668,67 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
             requested.push(name);
         }
     }
-    let user = |exception: &'static str, message: String| Thrown {
+    let user = |message: String| Thrown {
         failure: Failure::User,
-        exception,
+        exception: "org.broadinstitute.hellbender.exceptions.UserException",
         message: Some(message),
     };
-    let limitation = |message: String| Thrown::non_user(PORT_LIMITATION, message);
-
-    let _ = resolve_read_filters(parser, "PrintSVEvidence")?;
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-
-    let mut files = Vec::new();
-    // The pair, split-read and B-allele-fraction inputs, kept apart from the depth ones.
-    let mut evidence_files: Vec<(&str, Vec<gatk_tools::sv_evidence_text::Evidence>)> = Vec::new();
-    // Each `.bci`'s header: its name, its dictionary and its samples, which the walk merges.
-    type Header<'a> = (&'a str, Vec<(String, i32)>, Vec<String>);
-    let mut binary_headers: Vec<Header> = Vec::new();
-    for input in &inputs {
-        let bytes = std::fs::read(input).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: java_absolute_path(input),
-                }
-                .message(),
-            )
-        })?;
-        let (feature_type, bytes) = match codecs::find(input) {
-            Some(codecs::Codec {
-                feature_type,
-                encoding: Encoding::Text { block_compressed },
-            }) => {
-                let bytes = if block_compressed {
-                    gatk_engine::bgzf::decompress_all(&bytes)
-                        .map_err(|error| limitation(format!("{input}: {error}")))?
-                } else {
-                    bytes
-                };
-                (feature_type, bytes)
-            }
-            Some(codecs::Codec {
-                feature_type,
-                encoding: Encoding::Bci,
-            }) => {
-                let Some(kind) = gatk_tools::sv_evidence_text::Kind::of_feature_type(feature_type)
-                else {
-                    return Err(limitation(format!(
-                        "PrintSVEvidence reads {input}, a {feature_type} .bci, which is not ported"
-                    )));
-                };
-                let bci = gatk_tools::sv_bci::read(&bytes, kind)
-                    .map_err(|error| bci_error(input, error))?;
-                binary_headers.push((input, bci.dictionary, bci.samples));
-                evidence_files.push((feature_type, bci.records));
-                continue;
-            }
-            None => {
-                return Err(limitation(format!(
-                    "PrintSVEvidence reads {input}, which no SV evidence codec claims"
-                )))
-            }
-        };
-        if feature_type != "DepthEvidence" {
-            use gatk_tools::sv_evidence_text as text;
-            let Some(kind) = text::Kind::of_feature_type(feature_type) else {
-                return Err(limitation(format!(
-                    "PrintSVEvidence reads {input}, whose {feature_type} is not ported"
-                )));
-            };
-            let mut records = Vec::new();
-            for line in String::from_utf8_lossy(&bytes).lines() {
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                records.push(text::decode(kind, line).map_err(|problem| {
-                    limitation(format!(
-                        "{input} is a malformed {feature_type} file ({problem}), which Tribble \
-                         refuses"
-                    ))
-                })?);
-            }
-            evidence_files.push((feature_type, records));
-            continue;
-        }
-        let (samples, records) =
-            depth::read(&String::from_utf8_lossy(&bytes)).map_err(|problem| {
-                limitation(format!(
-                    "{input} is a malformed depth-evidence file ({problem}), which Tribble refuses"
-                ))
-            })?;
-        if records
-            .iter()
-            .any(|record| record.counts.len() != samples.len())
-        {
-            return Err(limitation(format!(
-                "{input} has records whose counts do not match its header, which the walk refuses \
-                 with an index out of bounds"
-            )));
-        }
-        files.push(print::EvidenceFile {
-            samples,
-            records: records
-                .into_iter()
-                .map(|record| print::DepthEvidence {
-                    contig: record.contig,
-                    start: record.start,
-                    end: record.end,
-                    counts: record.counts,
-                })
-                .collect(),
-        });
-    }
-
-    let source = |header: Option<SamHeader>, name: &str| {
-        header.map(|header| walker::DictSource {
-            contigs: header
-                .sequences
-                .iter()
-                .map(|record| record.name.clone())
-                .collect(),
-            source: name.to_string(),
-        })
-    };
-    // `-L`: the walk visits the features that overlap an interval, each once.
-    // shortcut: an overlap filter, not MultiFeatureWalker's per-interval queries; measured on one
-    // interval, upgrade if a run with several overlapping intervals diverges.
-    let intervals = feature_tool_startup(
-        parser,
-        &evidence_dictionaries(
-            &inputs,
-            binary_headers.iter().map(|(_, contigs, _)| contigs),
-        ),
-        None,
-    )?;
-    let reads = unread_reads_dictionary(parser)?;
-    let mut dictionary_records: Vec<(String, i32)> = master
-        .as_ref()
-        .or(reference.as_ref())
-        .or(reads.as_ref())
-        .map(|header| {
-            header
-                .sequences
-                .iter()
-                .map(|record| (record.name.clone(), record.length))
-                .collect()
-        })
-        .unwrap_or_default();
-    let walker_error = |error: walker::WalkerError| {
-        user(
-            "org.broadinstitute.hellbender.exceptions.UserException",
-            error.message(),
-        )
-    };
-    // `setDictionaryAndSamples`: the master, the reference, the reads, then each `.bci` header's,
-    // the most comprehensive kept; the headers' samples are the default sample list.
-    let mut chosen = walker::better_dictionary(
-        source(reference, "reference"),
-        source(master, "sequence-dictionary"),
-    )
-    .and_then(|chosen| walker::better_dictionary(source(reads, "read-source"), chosen))
-    .map_err(walker_error)?;
-    let mut header_samples: Vec<String> = Vec::new();
-    for (input, contigs, samples) in &binary_headers {
-        let before = chosen.as_ref().map_or(0, |chosen| chosen.contigs.len());
-        chosen = walker::better_dictionary(
-            Some(walker::DictSource {
-                contigs: contigs.iter().map(|(name, _)| name.clone()).collect(),
-                source: input.to_string(),
-            }),
-            chosen,
-        )
-        .map_err(walker_error)?;
-        if chosen.as_ref().map_or(0, |chosen| chosen.contigs.len()) > before {
-            dictionary_records = contigs.clone();
-        }
-        for sample in samples {
-            if !header_samples.contains(sample) {
-                header_samples.push(sample.clone());
-            }
-        }
-    }
-    let dictionary = chosen
-        .ok_or(walker::WalkerError::NoDictionary)
-        .map_err(walker_error)?;
-    let dictionary_records: Vec<htsjdk_bam::header::SequenceRecord> = dictionary_records
-        .into_iter()
-        .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(&name, length))
-        .collect();
-
-    print::check_types(&output, &inputs).map_err(|error| {
-        user(
-            "org.broadinstitute.hellbender.exceptions.UserException",
-            error.message(),
-        )
-    })?;
-    let block_compressed = match codecs::find(&output).map(|codec| codec.encoding) {
-        Some(Encoding::Text { block_compressed }) => block_compressed,
-        _ => {
-            return Err(limitation(
-                "PrintSVEvidence writes a .bci file, which is not ported".to_string(),
-            ))
-        }
-    };
-    let overlaps =
-        |contig: &str, start: i32, end: i32| in_traversal(intervals.as_deref(), contig, start, end);
-    // `FeatureOutputStream`: plain text, or BGZF at `--compression-level` with a tabix index.
-    let emit = |header: &str,
-                records: &[(&str, i32, i32, String)],
-                format: htsjdk_tribble::tabix::TabixFormat|
-     -> Result<(), Thrown> {
-        if !block_compressed {
-            let mut text = header.to_string();
-            for (_, _, _, line) in records {
-                text.push_str(line);
-            }
-            return write_file(&output, text.as_bytes());
-        }
-        let (index_level, deflater) = output_compression(parser);
-        let located: Vec<(&str, i32, i32, &str)> = records
-            .iter()
-            .map(|(contig, start, end, line)| (*contig, *start, *end, line.as_str()))
-            .collect();
-        let (data, index) = gatk_tools::convert_counts_to_depth_file::write_tabixed(
-            header,
-            &located,
-            format,
-            &dictionary_records,
-            number_or(parser, "compression-level", 4) as u32,
-            index_level,
-            deflater,
-        )
-        .map_err(|error| match error {
-            gatk_tools::convert_counts_to_depth_file::BlockError::Tabix(error) => {
-                Thrown::non_user(error.java_class(), error.message())
-            }
-            gatk_tools::convert_counts_to_depth_file::BlockError::Deflate(error) => {
-                Thrown::non_user(PORT_LIMITATION, error.to_string())
-            }
-        })?;
-        write_file(&output, &data)?;
-        write_file(&format!("{output}.tbi"), &index)
-    };
-
-    // `MergingIterator` bounds each input as the walk starts, once the sink is open.
-    let indexed = inputs
+    let walk = evidence_walk(parser, "PrintSVEvidence", "SVFeature", &inputs)?;
+    print::check_types(&output, &inputs).map_err(|error| user(error.message()))?;
+    let samples = print::sample_names(&requested, &walk.samples);
+    let columns: Vec<_> = walk
+        .samples
         .iter()
-        .try_for_each(|input| require_feature_index(input, intervals.as_deref()));
-
-    if !evidence_files.is_empty() {
-        use gatk_tools::sv_evidence_text as text;
-        if let Err(refused) = indexed {
-            write_file(&output, b"")?;
-            return Err(refused);
-        }
-        // PE, SR and BAF: `ZERO_BASED, 1, 2, 2, '#', 0`, and no header.
-        const POINT_TABIX: htsjdk_tribble::tabix::TabixFormat =
-            htsjdk_tribble::tabix::TabixFormat::new(
-                htsjdk_tribble::tabix::ZERO_BASED,
-                1,
-                2,
-                2,
-                b'#',
-                0,
-            );
-        let located: Vec<Vec<walker::Located>> = evidence_files
-            .iter()
-            .map(|(_, records)| {
-                records
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, record)| {
-                        let (contig, position) = record.locus();
-                        overlaps(contig, position, position)
-                    })
-                    .map(|(index, record)| {
-                        let (contig, position) = record.locus();
-                        walker::Located {
-                            contig: contig.to_string(),
-                            start: position,
-                            end: position,
-                            text: index.to_string(),
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        let walked = walker::merge_with_sources(&located, &dictionary).map_err(|error| {
-            user(
-                "org.broadinstitute.hellbender.exceptions.UserException",
-                error.message(),
-            )
-        })?;
-        // No `--sample-names` and no sample in any header: every record is kept.
-        let ordered: Vec<text::Evidence> = walked
-            .iter()
-            .map(|(input, feature)| {
-                let index: usize = feature.text.parse().expect("a record index");
-                evidence_files[*input].1[index].clone()
-            })
-            .filter(|record| {
-                let kept = if requested.is_empty() {
-                    &header_samples
-                } else {
-                    &requested
-                };
-                kept.is_empty() || kept.iter().any(|s| s == record.sample())
-            })
-            .collect();
-        let lines = |records: &[text::Evidence]| -> Vec<(String, i32, String)> {
-            records
-                .iter()
-                .map(|record| {
-                    let (contig, position) = record.locus();
-                    (
-                        contig.to_string(),
-                        position,
-                        format!("{}\n", record.encode()),
-                    )
-                })
-                .collect()
-        };
-        let (written, refusal) = match text::sort_merge(ordered) {
-            Ok(written) => (written, None),
-            Err((written, message)) => (written, Some(message)),
-        };
-        let owned = lines(&written);
-        let records: Vec<(&str, i32, i32, String)> = owned
-            .iter()
-            .map(|(contig, position, line)| (contig.as_str(), *position, *position, line.clone()))
-            .collect();
-        if let Some(message) = refusal {
-            // shortcut: what the reference's unclosed sink leaves on disk is unmeasured; the
-            // port leaves an empty file.
-            write_file(&output, b"")?;
-            return Err(user(
-                "org.broadinstitute.hellbender.exceptions.UserException",
-                message,
-            ));
-        }
-        emit("", &records, POINT_TABIX)?;
-        return Ok(None);
-    }
-    for file in &mut files {
-        file.records
-            .retain(|record| overlaps(&record.contig, record.start, record.end));
-    }
-    let samples = print::sample_names(&requested, &files);
-
-    // The walk, each record carrying where it came from in `text`.
-    let located: Vec<Vec<walker::Located>> = files
-        .iter()
-        .map(|file| {
-            file.records
-                .iter()
-                .enumerate()
-                .map(|(index, record)| walker::Located {
-                    contig: record.contig.clone(),
-                    start: record.start,
-                    end: record.end,
-                    text: index.to_string(),
-                })
-                .collect()
-        })
+        .map(|own| print::sample_columns(own, &samples))
         .collect();
-    let depth_out = |samples: &[String], written: &[print::DepthEvidence]| -> Result<(), Thrown> {
-        let text = print::write(samples, written);
-        let mut lines = text.split_inclusive('\n');
-        let header = lines.next().unwrap_or_default();
-        let records: Vec<(&str, i32, i32, String)> = written
-            .iter()
-            .zip(lines)
-            .map(|(record, line)| {
-                (
-                    record.contig.as_str(),
-                    record.start,
-                    record.end,
-                    line.to_string(),
-                )
-            })
-            .collect();
-        emit(
-            header,
-            &records,
-            gatk_tools::convert_counts_to_depth_file::DEPTH_TABIX,
-        )
-    };
-    let header_only = || depth_out(&samples, &[]);
-    if let Err(refused) = indexed {
-        header_only()?;
-        return Err(refused);
-    }
-    let walked = match walker::merge_with_sources(&located, &dictionary) {
-        Ok(walked) => walked,
-        Err(error) => {
-            header_only()?;
-            return Err(user(
-                "org.broadinstitute.hellbender.exceptions.UserException",
-                error.message(),
-            ));
-        }
-    };
-    if walked.len() > 1
-        && walked
-            .iter()
-            .any(|(_, feature)| dictionary.sequence_index(&feature.contig) == -1)
-    {
-        header_only()?;
-        return Err(Thrown::non_user(
+    let mut out = EvidenceOutput::create(parser, &output, &samples, &walk.header)?;
+
+    // A merger's refusal, or the sink's own.
+    let mut failure = None;
+    let refused = |error: MergeError, failure: Option<Thrown>| match error {
+        MergeError::User(message) => user(message),
+        MergeError::NotInDictionary => Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "Can't do comparison because Locatables' contigs not found in sequence dictionary",
-        ));
-    }
-    let merged: Vec<(usize, print::DepthEvidence)> = walked
-        .iter()
-        .map(|(input, feature)| {
-            let index: usize = feature.text.parse().expect("a record index");
-            (*input, files[*input].records[index].clone())
+        ),
+        MergeError::Sink => failure.expect("the sink's refusal"),
+    };
+    let mut write = |record: evidence_text::Record| {
+        out.write(&record).map_err(|error| {
+            failure = Some(error);
+            MergeError::Sink
         })
-        .collect();
-    match print::run(&files, &merged, &requested) {
-        Ok((samples, written)) => {
-            depth_out(&samples, &written)?;
-            Ok(None)
+    };
+    let kind = walk.kinds.first().copied();
+    let mut merger = SortMerger::new(
+        kind.unwrap_or(evidence_text::Kind::Depth),
+        walk.dictionary.contigs.iter().map(String::as_str),
+    );
+    let intervals = walk.intervals.as_deref();
+    let mut merge = evidence_merge(walk.records, &inputs, intervals, &walk.dictionary)?;
+    while let Some((input, mut record)) = next_evidence(&mut merge)? {
+        if let Detail::Depth(counts) = &mut record.detail {
+            // Fewer counts than the header has samples. One too many is never looked at.
+            let mut wanted = columns[input].iter().flatten();
+            if let Some(index) = wanted.find(|index| **index >= counts.len()) {
+                return Err(Thrown::non_user(
+                    "java.lang.ArrayIndexOutOfBoundsException",
+                    format!("Index {index} out of bounds for length {}", counts.len()),
+                ));
+            }
+            *counts = print::extract_samples(counts, &columns[input]);
+        } else if !samples.is_empty() && !samples.contains(&record.sample) {
+            continue;
         }
-        Err(error) => {
-            header_only()?;
-            Err(user(
-                "org.broadinstitute.hellbender.exceptions.UserException",
-                error.message(),
-            ))
+        if let Err(error) = merger.write(record, &mut write) {
+            return Err(refused(error, failure));
         }
     }
+    if let Err(error) = merger.resolve(&mut write) {
+        return Err(refused(error, failure));
+    }
+    out.finish()?;
+    Ok(None)
 }
 
 /// `SiteDepthtoBAF`: per-sample allele depths at a set of sites turned into B-allele fractions.
@@ -26563,17 +26745,12 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
 ///   there is none or when it names another feature type;
 /// * **the sink writes no header**: a `.baf.txt` is records and nothing else.
 ///
-/// Refusals of the port's own: a sites VCF whose dictionary differs from the walk's, since the
-/// reference raises an `AssertionError` whose message prints `SAMSequenceRecord.toString`; a sites
-/// VCF with no contig lines, whose missing dictionary the reference dereferences; a depth or BAF
-/// file that is block compressed or `.bci`; and a malformed depth file. A run refused mid-walk
-/// leaves the file the sink created, empty, since what the buffered writer had flushed is
-/// unmeasured.
+/// A run refused mid-walk leaves what it had written, as the reference does, which closes its sink at
+/// the end of the walk and nowhere else.
 pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
-    use gatk_engine::multi_feature_walker as walker;
+    use gatk_tools::collect_sv_evidence::BafSites;
     use gatk_tools::site_depth_to_baf as baf;
-    use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
-    use std::io::Read;
+    use gatk_tools::sv_feature_codecs as codecs;
 
     let inputs = distinct_feature_inputs(arguments(parser, "site-depth"));
     let sites_path = argument(parser, "baf-sites-vcf").ok_or_else(|| {
@@ -26591,6 +26768,7 @@ pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
             .and_then(|value| value.parse::<f64>().ok())
             .unwrap_or(default)
     };
+    let samples = arguments(parser, "sample-names");
     let arguments = baf::Arguments {
         max_std_dev: double("max-std", 0.2),
         min_total_depth: number_or(parser, "min-total-depth", 10),
@@ -26601,160 +26779,11 @@ pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
         exception: "org.broadinstitute.hellbender.exceptions.UserException",
         message: Some(message),
     };
-    let limitation = |message: String| Thrown::non_user(PORT_LIMITATION, message);
-    let unreadable = |path: &str| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: java_absolute_path(path),
-            }
-            .message(),
-        )
-    };
+    let walk = evidence_walk(parser, "SiteDepthtoBAF", "SiteDepth", &inputs)?;
 
-    let _ = resolve_read_filters(parser, "SiteDepthtoBAF")?;
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-
-    // `SiteDepthCodec.decode` over every line, a header included: it has none to skip.
-    let unsigned = |field: &str| field.parse::<u32>().map(|value| value as i32).ok();
-    let mut files: Vec<Vec<baf::SiteDepth>> = Vec::new();
-    for input in &inputs {
-        let bytes = std::fs::read(input).map_err(|_| unreadable(input))?;
-        match codecs::find(input) {
-            Some(codecs::Codec {
-                feature_type: "SiteDepth",
-                encoding:
-                    Encoding::Text {
-                        block_compressed: false,
-                    },
-            }) => {}
-            _ => {
-                return Err(limitation(format!(
-                    "SiteDepthtoBAF reads {input}, and only plain-text site depth is ported"
-                )))
-            }
-        }
-        let mut records = Vec::new();
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            let columns: Vec<&str> = line.split('\t').collect();
-            let parsed = (columns.len() == 7)
-                .then(|| {
-                    Some(baf::SiteDepth {
-                        contig: columns[0].to_string(),
-                        position: unsigned(columns[1])?.wrapping_add(1),
-                        sample: columns[2].to_string(),
-                        counts: [
-                            unsigned(columns[3])?,
-                            unsigned(columns[4])?,
-                            unsigned(columns[5])?,
-                            unsigned(columns[6])?,
-                        ],
-                    })
-                })
-                .flatten();
-            match parsed {
-                Some(record) => records.push(record),
-                None => {
-                    return Err(limitation(format!(
-                        "{input} is a malformed site-depth file, which Tribble refuses"
-                    )))
-                }
-            }
-        }
-        files.push(records);
-    }
-
-    let intervals = feature_tool_startup(
-        parser,
-        &evidence_dictionaries(&inputs, std::iter::empty()),
-        None,
-    )?;
-    for records in &mut files {
-        records.retain(|record| {
-            in_traversal(
-                intervals.as_deref(),
-                &record.contig,
-                record.position,
-                record.position,
-            )
-        });
-    }
-
-    let lengths = |header: &Option<SamHeader>| {
-        header.as_ref().map(|header| {
-            header
-                .sequences
-                .iter()
-                .map(|record| (record.name.clone(), record.length as i64))
-                .collect::<Vec<_>>()
-        })
-    };
-    let master_lengths = lengths(&master);
-    let reference_lengths = lengths(&reference);
-    let reads_lengths = lengths(&unread_reads_dictionary(parser)?);
-    let source = |pairs: &Option<Vec<(String, i64)>>, name: &str| {
-        pairs.as_ref().map(|pairs| walker::DictSource {
-            contigs: pairs.iter().map(|(contig, _)| contig.clone()).collect(),
-            source: name.to_string(),
-        })
-    };
-    let dictionary = walker::better_dictionary(
-        source(&reference_lengths, "reference"),
-        source(&master_lengths, "sequence-dictionary"),
-    )
-    .and_then(|chosen| walker::better_dictionary(source(&reads_lengths, "read-source"), chosen))
-    .and_then(|chosen| chosen.ok_or(walker::WalkerError::NoDictionary))
-    .map_err(|error| user(error.message()))?;
-    // The chosen one is whichever `betterDictionary` kept, and it is the larger.
-    let chosen: Vec<(String, i64)> = [master_lengths, reference_lengths, reads_lengths]
-        .into_iter()
-        .flatten()
-        .find(|pairs| {
-            pairs.iter().map(|(contig, _)| contig).collect::<Vec<_>>()
-                == dictionary.contigs.iter().collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    // `onTraversalStart`: the sites VCF, then its dictionary against the walk's.
-    let raw = std::fs::read(&sites_path).map_err(|_| unreadable(&sites_path))?;
-    let text = if codecs::has_block_compressed_extension(&sites_path) {
-        let mut text = String::new();
-        flate2::read::MultiGzDecoder::new(raw.as_slice())
-            .read_to_string(&mut text)
-            .map_err(|_| limitation(format!("{sites_path} could not be inflated")))?;
-        text
-    } else {
-        String::from_utf8_lossy(&raw).into_owned()
-    };
-    let contigs: Vec<(String, i64)> = text
-        .lines()
-        .take_while(|line| line.starts_with("##"))
-        .filter_map(|line| line.strip_prefix("##contig=<"))
-        .filter_map(|fields| {
-            let fields = fields.trim_end_matches('>');
-            let mut id = None;
-            let mut length = 0i64;
-            for field in fields.split(',') {
-                match field.split_once('=') {
-                    Some(("ID", value)) => id = Some(value.to_string()),
-                    Some(("length", value)) => length = value.parse().unwrap_or(0),
-                    _ => {}
-                }
-            }
-            id.map(|id| (id, length))
-        })
-        .collect();
-    if contigs.is_empty() {
-        return Err(limitation(format!(
-            "{sites_path} declares no contigs, and the reference dereferences its null dictionary"
-        )));
-    }
-    if contigs != chosen {
-        return Err(limitation(format!(
-            "{sites_path}'s dictionary differs from the walk's, which the reference refuses with \
-             an AssertionError the port does not reproduce"
-        )));
-    }
+    let sites = open_sites(&sites_path, false)?;
+    let records = every_site(&sites)?;
+    same_dictionary(&walk.header, &sites)?;
     match codecs::find(&output) {
         None => return Err(user(codecs::no_output_codec(&output))),
         Some(codec) if codec.feature_type != "BafEvidence" => {
@@ -26764,67 +26793,54 @@ pub fn site_depth_to_baf(parser: &Parser) -> Outcome {
                 codec.feature_type
             )))
         }
-        Some(codecs::Codec {
-            encoding: Encoding::Text {
-                block_compressed: false,
-            },
-            ..
-        }) => {}
-        Some(_) => {
-            return Err(limitation(
-                "SiteDepthtoBAF writes a block-compressed or .bci file, which is not ported"
-                    .to_string(),
-            ))
-        }
+        Some(_) => {}
     }
+    let mut out = EvidenceOutput::create(parser, &output, &samples, &walk.header)?;
 
-    let sites = baf::read_sites(&text);
-    let located: Vec<Vec<walker::Located>> = files
-        .iter()
-        .map(|records| {
-            records
-                .iter()
-                .enumerate()
-                .map(|(index, record)| walker::Located {
-                    contig: record.contig.clone(),
-                    start: record.position,
-                    end: record.position,
-                    text: index.to_string(),
-                })
-                .collect()
-        })
-        .collect();
-    let empty = || write_file(&output, b"");
-    // `MergingIterator` bounds each input as the walk starts, once the sink is open.
-    for input in &inputs {
-        if let Err(refused) = require_feature_index(input, intervals.as_deref()) {
-            empty()?;
-            return Err(refused);
-        }
-    }
-    let walked = match walker::merge_with_sources(&located, &dictionary) {
-        Ok(walked) => walked,
+    // What the walk takes for the end of the sites when it is a refusal of theirs.
+    let refused = std::cell::Cell::new(None);
+    let stopped = |error: baf::BafError| (refused.take()).unwrap_or_else(|| user(error.message()));
+    let sites = BafSites::new(records).map_while(|site| match site {
+        Ok(site) => Some(baf::Site {
+            position: site.start as i32,
+            reference: site.alleles[0].display_string().into_bytes(),
+            alternate: site.alleles[1].display_string().into_bytes(),
+            contig: site.contig,
+        }),
         Err(error) => {
-            empty()?;
-            return Err(user(error.message()));
+            refused.set(Some(error));
+            None
         }
+    });
+    let mut write = |written: Vec<baf::BafEvidence>| {
+        written.into_iter().try_for_each(|evidence| {
+            out.write(&evidence_text::Record {
+                contig: evidence.contig,
+                start: evidence.position,
+                end: evidence.position,
+                sample: evidence.sample,
+                detail: evidence_text::Detail::Baf(evidence.value),
+            })
+        })
     };
-    let depths: Vec<baf::SiteDepth> = walked
-        .iter()
-        .map(|(input, feature)| {
-            files[*input][feature.text.parse::<usize>().expect("a record index")].clone()
-        })
-        .collect();
-    match baf::run(&depths, &sites, &arguments) {
-        Ok(written) => {
-            write_file(&output, baf::write(&written).as_bytes())?;
-            Ok(None)
-        }
-        Err(error) => {
-            empty()?;
-            Err(user(error.message()))
-        }
+    let mut loci = baf::BafWalk::new(sites, arguments);
+    let intervals = walk.intervals.as_deref();
+    let mut merge = evidence_merge(walk.records, &inputs, intervals, &walk.dictionary)?;
+    while let Some((_, record)) = next_evidence(&mut merge)? {
+        let evidence_text::Detail::Site(counts) = record.detail else {
+            continue;
+        };
+        let depth = baf::SiteDepth {
+            contig: record.contig,
+            position: record.start,
+            sample: record.sample,
+            counts,
+        };
+        write(loci.apply(depth).map_err(&stopped)?)?;
     }
+    write(loci.finish().map_err(&stopped)?)?;
+    out.finish()?;
+    Ok(None)
 }
 
 /// The refusal each Mutect table reader raises for a file it cannot open: the `IOException` is
@@ -26871,7 +26887,7 @@ pub fn merge_mutect_stats(parser: &Parser) -> Outcome {
     }
     let mut shards = Vec::new();
     for path in &paths {
-        let text = std::fs::read_to_string(path).map_err(|_| table_unreadable(path))?;
+        let text = gatk_tools::text_input::read_text(path).map_err(|_| table_unreadable(path))?;
         // `MutectStats.readFromFile` is a `TableReader`, which refuses a file with no column line.
         if let Err(error) = gatk_engine::tsv_table::Table::parse(&text, path) {
             if matches!(error, gatk_engine::tsv_table::TableError::NoHeader { .. }) {
@@ -26941,7 +26957,7 @@ pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
     let mut shards = Vec::new();
     for path in &inputs {
         shards.push((
-            std::fs::read_to_string(path).map_err(|_| table_unreadable(path))?,
+            gatk_tools::text_input::read_text(path).map_err(|_| table_unreadable(path))?,
             path.clone(),
         ));
     }
@@ -26968,33 +26984,25 @@ pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
 
 /// `GatherNormalArtifactData`: every shard's records in the order given, under one header.
 ///
-/// The concatenation is [`gatk_tools::mutect_gathers::gather_normal_artifact_data`]. The writer is
-/// opened before the first shard is read, so a run refused over an unreadable shard still leaves
-/// the file with its header and the records of the shards before it.
+/// A shard's records are [`gatk_tools::mutect_gathers::normal_artifact_records`]. The writer is
+/// opened before the first shard is read, so a run refused over a shard still leaves the file with
+/// its header and the records of the shards before it.
 pub fn gather_normal_artifact_data(parser: &Parser) -> Outcome {
+    use gatk_tools::mutect_gathers::{normal_artifact_header, normal_artifact_records};
+    use std::io::Write;
+
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let inputs = arguments(parser, "input");
-    let mut shards = Vec::new();
-    for path in &inputs {
-        match std::fs::read_to_string(path) {
-            Ok(text) => shards.push(text),
-            Err(_) => {
-                let texts: Vec<&str> = shards.iter().map(String::as_str).collect();
-                write_file(
-                    &output,
-                    gatk_tools::mutect_gathers::gather_normal_artifact_data(&texts).as_bytes(),
-                )?;
-                return Err(table_unreadable(path));
-            }
-        }
+    write_file(&output, normal_artifact_header().as_bytes())?;
+    let failed =
+        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+    let mut file = (std::fs::File::options().append(true).open(&output)).map_err(failed)?;
+    for path in arguments(parser, "input") {
+        let text = gatk_tools::text_input::read_text(&path).map_err(|_| table_unreadable(&path))?;
+        let records = normal_artifact_records(&text, &path).map_err(gather_error)?;
+        file.write_all(records.as_bytes()).map_err(failed)?;
     }
-    let texts: Vec<&str> = shards.iter().map(String::as_str).collect();
-    write_file(
-        &output,
-        gatk_tools::mutect_gathers::gather_normal_artifact_data(&texts).as_bytes(),
-    )?;
     Ok(Some("SUCCESS".to_string()))
 }
 
@@ -27277,7 +27285,7 @@ pub fn gather_tranches(parser: &Parser) -> Outcome {
     write_file(&output, b"")?;
     let mut all = Vec::new();
     for input in &inputs {
-        let text = std::fs::read_to_string(input)
+        let text = gatk_tools::text_input::read_text(input)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{input}: {error}")))?;
         let shard = tranches::read_vqslod_tranches(&text).map_err(|mut error| {
             // The reader was given text, so a malformed-file refusal is named here, by the path
@@ -27368,7 +27376,54 @@ fn apply_allele_filter(
 /// genotypes are DECODED, since `getDataByAllele` reads each one's `AD`, so every record is
 /// re-encoded rather than copied from the file.
 pub fn numt_filter_tool(parser: &Parser) -> Outcome {
-    use gatk_tools::numt_filter::{self as numt, Record};
+    use gatk_tools::numt_filter as numt;
+    use htsjdk_vcf::variant::VariantContext;
+
+    let double = |name: &str, default: f64| {
+        scalar(parser, name)
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(default)
+    };
+    let arguments = numt::Arguments {
+        median_autosomal_coverage: double("autosomal-coverage", 0.0),
+        max_numt_autosomal_copies: double("max-numt-autosomal-copies", 4.0),
+    };
+    let filtered = |mut record: VariantContext, cutoff: i32| {
+        let reduced = numt::Record {
+            alleles: record
+                .alleles
+                .iter()
+                .map(|allele| allele.display_string())
+                .collect(),
+            allele_depths: record
+                .genotypes
+                .iter()
+                .map(|genotype| genotype.ad.clone())
+                .collect(),
+            filters: record.filters.clone().unwrap_or_default(),
+            as_filter_status: as_filter_status(&record),
+        };
+        let applied = numt::apply(&reduced, cutoff)?;
+        let status = (applied.as_filter_status != reduced.as_filter_status)
+            .then_some(applied.as_filter_status)
+            .flatten();
+        let filtered = applied.filters.len() > reduced.filters.len();
+        apply_allele_filter(&mut record, filtered, numt::FILTER_NAME, status);
+        Ok::<_, numt::NuMTError>(record)
+    };
+    let header_of = |header: &htsjdk_vcf::VcfHeader| {
+        let description = "Allele depth is below expected coverage of NuMT in autosome";
+        with_filter_line(header, numt::FILTER_NAME, description)
+    };
+
+    let streamed = variants_streamed(parser, "NuMTFilterTool", Calls::Read, |input| {
+        let cutoff = numt::cutoff_for(&arguments).ok()?;
+        let apply = move |record| filtered(record, cutoff).ok().map(Some);
+        Some((header_of(&input.file.header), apply))
+    });
+    if let Some(finished) = streamed {
+        return finished.map(|()| None);
+    }
 
     let VariantWalkerStart {
         input,
@@ -27379,72 +27434,47 @@ pub fn numt_filter_tool(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let double = |name: &str, default: f64| {
-        scalar(parser, name)
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(default)
-    };
-    let arguments = numt::Arguments {
-        median_autosomal_coverage: double("autosomal-coverage", 0.0),
-        max_numt_autosomal_copies: double("max-numt-autosomal-copies", 4.0),
-    };
     let illegal = |message: String| Thrown::non_user("java.lang.IllegalArgumentException", message);
 
     let file = parsed_vcf(&input, &text)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut header = file.header.clone();
-    if !header.has_filter_line(numt::FILTER_NAME) {
-        header.lines.push(htsjdk_vcf::header::HeaderLine::Filter {
-            id: numt::FILTER_NAME.to_string(),
-            description: "Allele depth is below expected coverage of NuMT in autosome".to_string(),
-        });
-    }
+    let mut header = header_of(&file.header);
     let cutoff = numt::cutoff_for(&arguments).map_err(|error| illegal(format!("{error:?}")))?;
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     let mut written = Vec::new();
-    for original in kept {
-        let mut record = original.clone();
-        let allele_depths: Vec<Option<Vec<i32>>> = record
-            .genotypes
-            .iter()
-            .map(|genotype| genotype.ad.clone())
-            .collect();
-        let reduced = Record {
-            alleles: record
-                .alleles
-                .iter()
-                .map(|allele| allele.display_string())
-                .collect(),
-            allele_depths,
-            filters: record.filters.clone().unwrap_or_default(),
-            as_filter_status: as_filter_status(&record),
-        };
-        let applied = match numt::apply(&reduced, cutoff) {
-            Ok(applied) => applied,
+    let mut refusal = None;
+    for record in kept {
+        match filtered(record.clone(), cutoff) {
+            Ok(record) if keep(&record) => written.push(record),
+            Ok(_) => {}
             Err(error) => {
                 // `closeTool` runs in a `finally`, so the writer is closed over the header and the
                 // records it was already given.
-                apply_sites_only(parser, &mut header, &mut written);
-                let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
-                write_variant_output(parser, &output, &out)?;
-                return Err(illegal(error.message()));
+                refusal = Some(illegal(error.message()));
+                break;
             }
-        };
-        let filtered = applied.filters.len() > reduced.filters.len();
-        let status = (applied.as_filter_status != reduced.as_filter_status)
-            .then(|| applied.as_filter_status.clone())
-            .flatten();
-        apply_allele_filter(&mut record, filtered, numt::FILTER_NAME, status);
-        if keep(&record) {
-            written.push(record);
         }
     }
     apply_sites_only(parser, &mut header, &mut written);
-    let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &out)?;
-    Ok(None)
+    refusal.map_or(Ok(None), Err)
+}
+
+/// The header with a filter's line, which it may have already.
+fn with_filter_line(
+    header: &htsjdk_vcf::VcfHeader,
+    name: &str,
+    description: &str,
+) -> htsjdk_vcf::VcfHeader {
+    let mut header = header.clone();
+    if !header.has_filter_line(name) {
+        header.lines.push(htsjdk_vcf::header::HeaderLine::Filter {
+            id: name.to_string(),
+            description: description.to_string(),
+        });
+    }
+    header
 }
 
 /// A genotype's `AF`, as `getAttributeAsDoubleArray` reads it: `None` when the genotype has none,
@@ -27478,102 +27508,115 @@ fn genotype_allele_fractions(genotype: &htsjdk_vcf::variant::Genotype) -> Option
 /// `MTLowHeteroplasmyFilterTool`: every low-heteroplasmy allele filtered, but only once more of
 /// them than the allowance passed every other filter.
 ///
-/// The two passes are [`gatk_tools::mt_low_heteroplasmy::run`], where a golden measures them,
+/// The two passes are [`gatk_tools::mt_low_heteroplasmy`], where a golden measures them,
 /// `--low-het-threshold` included: the field is a compile-time constant the command line never
 /// reaches. The runner adds the walk. The header gains the `mt_many_low_hets` FILTER line; the
 /// second pass reads the file afresh, so a record is re-encoded only when the file failed and its
 /// genotypes were read, and is otherwise copied from the file. A first pass refused on a genotype
-/// without `AF` leaves the file closed over its header alone.
+/// without `AF` leaves the file closed over its header alone, and a second pass refused, over the
+/// records before.
 pub fn mt_low_heteroplasmy_filter_tool(parser: &Parser) -> Outcome {
-    use gatk_tools::mt_low_heteroplasmy::{self as low_het, Record};
+    use gatk_tools::mt_low_heteroplasmy as low_het;
+    use htsjdk_vcf::variant::VariantContext;
+
+    const TOOL: &str = "MTLowHeteroplasmyFilterTool";
+    let allowed = number_or(parser, "max-allowed-low-hets", 3);
+    let reduced = |record: &VariantContext| low_het::Record {
+        alternates: record
+            .alleles
+            .iter()
+            .skip(1)
+            .map(|allele| allele.display_string())
+            .collect(),
+        allele_fractions: record
+            .genotypes
+            .iter()
+            .map(genotype_allele_fractions)
+            .collect(),
+        filters: record.filters.clone().unwrap_or_default(),
+        as_filter_status: as_filter_status(record),
+    };
+    // The second pass of a file that failed.
+    let filtered = |mut record: VariantContext| {
+        // `areAllelesArtifacts` reads every record's genotypes.
+        let before = reduced(&record);
+        let after = low_het::filtered(&before)?;
+        let status = (after.as_filter_status != before.as_filter_status)
+            .then_some(after.as_filter_status)
+            .flatten();
+        let filtered = after.filters != before.filters;
+        apply_allele_filter(&mut record, filtered, low_het::FILTER_NAME, status);
+        Ok::<_, low_het::LowHetError>(record)
+    };
+    let header_of = |header: &htsjdk_vcf::VcfHeader| {
+        let description = "All low heteroplasmy sites are filtered when at least x low het sites \
+                           pass all other filters";
+        with_filter_line(header, low_het::FILTER_NAME, description)
+    };
+
+    let streamed = || {
+        let mut counted = 0;
+        StreamedVariants::open(parser, TOOL, Calls::Read)?.each(|record| {
+            counted += i32::from(low_het::is_counted(&reduced(&record)).ok()?);
+            Some(())
+        })?;
+        let failed = counted > allowed;
+        let calls = if failed { Calls::Read } else { Calls::Copied };
+        variants_streamed(parser, TOOL, calls, |input| {
+            let apply = move |record| match failed {
+                true => filtered(record).ok().map(Some),
+                false => Some(Some(record)),
+            };
+            Some((header_of(&input.file.header), apply))
+        })
+    };
+    if let Some(finished) = streamed() {
+        return finished.map(|()| None);
+    }
 
     let VariantWalkerStart {
         input,
         text,
         intervals,
         ..
-    } = variant_walker_startup(parser, "MTLowHeteroplasmyFilterTool")?;
+    } = variant_walker_startup(parser, TOOL)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let arguments = low_het::Arguments {
-        max_allowed_low_hets: number_or(parser, "max-allowed-low-hets", 3),
-    };
-
     let file = parsed_vcf(&input, &text)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut header = file.header.clone();
-    if !header.has_filter_line(low_het::FILTER_NAME) {
-        header.lines.push(htsjdk_vcf::header::HeaderLine::Filter {
-            id: low_het::FILTER_NAME.to_string(),
-            description: "All low heteroplasmy sites are filtered when at least x low het sites \
-                          pass all other filters"
-                .to_string(),
-        });
-    }
-    // The records as the module reads them, from clones: the first pass's decoding does not reach
-    // the second pass, which reads the file again.
-    let reduced: Vec<Record> = kept
-        .iter()
-        .map(|record| {
-            let copy = (*record).clone();
-            Record {
-                alternates: copy
-                    .alleles
-                    .iter()
-                    .skip(1)
-                    .map(|allele| allele.display_string())
-                    .collect(),
-                allele_fractions: copy
-                    .genotypes
-                    .iter()
-                    .map(genotype_allele_fractions)
-                    .collect(),
-                filters: copy.filters.clone().unwrap_or_default(),
-                as_filter_status: as_filter_status(&copy),
-            }
-        })
-        .collect();
+    let mut header = header_of(&file.header);
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    let results = match low_het::run(&reduced, &arguments) {
-        Ok(results) => results,
-        Err(error) => {
-            let mut none: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-            apply_sites_only(parser, &mut header, &mut none);
-            let out = htsjdk_vcf::vcf_file::write_vcf(&header, &none)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            write_variant_output(parser, &output, &out)?;
-            let class = match error {
-                low_het::LowHetError::NoAlleleFraction => "java.lang.NullPointerException",
-                low_het::LowHetError::Filter(_) => "java.lang.IllegalArgumentException",
-            };
-            return Err(Thrown::non_user(class, error.message()));
-        }
-    };
-    // The file failed exactly when a record changed: failing takes more unfiltered low sites than
-    // the allowance, and each of those is then an artifact.
-    let failed = results != reduced;
     let mut written = Vec::new();
-    for ((original, before), after) in kept.iter().zip(&reduced).zip(&results) {
-        let mut record = (*original).clone();
-        if failed {
-            // `areAllelesArtifacts` reads every record's genotypes once the file has failed.
-            record.genotypes.decode();
-            let filtered = after.filters != before.filters;
-            let status = (after.as_filter_status != before.as_filter_status)
-                .then(|| after.as_filter_status.clone())
-                .flatten();
-            apply_allele_filter(&mut record, filtered, low_het::FILTER_NAME, status);
+    let mut passes = || -> Result<(), low_het::LowHetError> {
+        let mut counted = 0;
+        for record in &kept {
+            // A copy: what the first pass decodes does not reach the second, which reads the file
+            // again.
+            counted += i32::from(low_het::is_counted(&reduced(&(*record).clone()))?);
         }
-        if keep(&record) {
-            written.push(record);
+        for record in &kept {
+            let mut record = (*record).clone();
+            if counted > allowed {
+                record = filtered(record)?;
+            }
+            if keep(&record) {
+                written.push(record);
+            }
         }
-    }
+        Ok(())
+    };
+    let outcome = passes();
     apply_sites_only(parser, &mut header, &mut written);
-    let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &out)?;
-    Ok(None)
+    outcome.map(|()| None).map_err(|error| {
+        let class = match error {
+            low_het::LowHetError::NoAlleleFraction => "java.lang.NullPointerException",
+            low_het::LowHetError::Filter(_) => "java.lang.IllegalArgumentException",
+        };
+        Thrown::non_user(class, error.message())
+    })
 }
 
 /// `FeatureManager`'s inputs: a `LinkedHashMap` keyed by `FeatureInput`, whose equality is the raw
@@ -27594,256 +27637,19 @@ fn distinct_feature_inputs(values: Vec<String>) -> Vec<String> {
 /// The walk is [`gatk_engine::multi_feature_walker`], oracle-backed through this very tool. The
 /// runner adds its startup, which is the SV evidence tools' own (the inputs opened, then the
 /// dictionary chosen), and prints each feature's `toString` as the walk reaches it, so a walk
-/// refused part way has already printed what came before. Only depth evidence is read; any other
-/// feature type is a refusal of the port's own.
+/// refused part way has already printed what came before.
 pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
-    use gatk_engine::multi_feature_walker as walker;
-    use gatk_tools::condense_depth_evidence as depth;
-    use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
     use std::io::Write;
 
     let inputs = distinct_feature_inputs(arguments(parser, "feature"));
-    let _ = resolve_read_filters(parser, "ExampleMultiFeatureWalker")?;
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-    // The feature's own `toString()`, which `apply` prints.
-    fn shown(record: &gatk_tools::sv_evidence_text::Evidence) -> String {
-        use gatk_tools::sv_evidence_text::Evidence;
-        match record {
-            Evidence::Pair {
-                contig,
-                start,
-                start_strand,
-                end_contig,
-                end,
-                end_strand,
-                sample,
-            } => format!(
-                "{contig}\t{start}\t{end}\t{sample}\t{end_contig}\t{start_strand}\t{end_strand}"
-            ),
-            Evidence::Split {
-                contig,
-                position,
-                right,
-                count,
-                sample,
-            } => format!("{contig}\t{position}\t{sample}\t{count}\t{right}"),
-            Evidence::Baf {
-                contig,
-                position,
-                value,
-                sample,
-            } => format!(
-                "{contig}\t{position}\t{sample}\t{}",
-                gatk_barclay::java_double_to_string(*value)
-            ),
-        }
+    let walk = evidence_walk(parser, "ExampleMultiFeatureWalker", "Feature", &inputs)?;
+    let intervals = walk.intervals.as_deref();
+    let mut merge = evidence_merge(walk.records, &inputs, intervals, &walk.dictionary)?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    while let Some((_, feature)) = next_evidence(&mut merge)? {
+        let _ = writeln!(out, "{feature}");
     }
-    let mut located: Vec<Vec<walker::Located>> = Vec::new();
-    // Each `.bci` header's name and dictionary, which the walk merges.
-    let mut binary_dictionaries: Vec<(&str, Vec<(String, i32)>)> = Vec::new();
-    for input in &inputs {
-        let bytes = std::fs::read(input).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: java_absolute_path(input),
-                }
-                .message(),
-            )
-        })?;
-        let (feature_type, bytes) = match codecs::find(input) {
-            Some(codecs::Codec {
-                feature_type,
-                encoding: Encoding::Text { block_compressed },
-            }) => {
-                let bytes = if block_compressed {
-                    gatk_engine::bgzf::decompress_all(&bytes).map_err(|error| {
-                        Thrown::non_user(PORT_LIMITATION, format!("{input}: {error}"))
-                    })?
-                } else {
-                    bytes
-                };
-                (feature_type, bytes)
-            }
-            Some(codecs::Codec {
-                feature_type,
-                encoding: Encoding::Bci,
-            }) => {
-                let Some(kind) = gatk_tools::sv_evidence_text::Kind::of_feature_type(feature_type)
-                else {
-                    return Err(Thrown::non_user(
-                        PORT_LIMITATION,
-                        format!(
-                            "ExampleMultiFeatureWalker reads {input}, a {feature_type} .bci, \
-                             which is not ported"
-                        ),
-                    ));
-                };
-                let bci = gatk_tools::sv_bci::read(&bytes, kind)
-                    .map_err(|error| bci_error(input, error))?;
-                binary_dictionaries.push((input, bci.dictionary));
-                located.push(
-                    bci.records
-                        .iter()
-                        .map(|record| {
-                            let (contig, position) = record.locus();
-                            walker::Located {
-                                contig: contig.to_string(),
-                                start: position,
-                                end: position,
-                                text: shown(record),
-                            }
-                        })
-                        .collect(),
-                );
-                continue;
-            }
-            None => {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!(
-                    "ExampleMultiFeatureWalker reads {input}, which no SV evidence codec claims"
-                ),
-                ))
-            }
-        };
-        if feature_type != "DepthEvidence" {
-            use gatk_tools::sv_evidence_text as text;
-            let Some(kind) = text::Kind::of_feature_type(feature_type) else {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!("ExampleMultiFeatureWalker reads {input}, whose {feature_type} is not ported"),
-                ));
-            };
-            let mut features = Vec::new();
-            for line in String::from_utf8_lossy(&bytes).lines() {
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let record = text::decode(kind, line).map_err(|problem| {
-                    Thrown::non_user(
-                        PORT_LIMITATION,
-                        format!(
-                            "{input} is a malformed {feature_type} file ({problem}), which \
-                             Tribble refuses"
-                        ),
-                    )
-                })?;
-                let shown = shown(&record);
-                let (contig, position) = record.locus();
-                features.push(walker::Located {
-                    contig: contig.to_string(),
-                    start: position,
-                    end: position,
-                    text: shown,
-                });
-            }
-            located.push(features);
-            continue;
-        }
-        let (_, records) = depth::read(&String::from_utf8_lossy(&bytes)).map_err(|problem| {
-            Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "{input} is a malformed depth-evidence file ({problem}), which Tribble refuses"
-                ),
-            )
-        })?;
-        located.push(
-            records
-                .iter()
-                .map(|record| walker::Located {
-                    contig: record.contig.clone(),
-                    start: record.start,
-                    end: record.end,
-                    text: std::iter::once(format!(
-                        "{}\t{}\t{}",
-                        record.contig, record.start, record.end
-                    ))
-                    .chain(record.counts.iter().map(|count| count.to_string()))
-                    .collect::<Vec<_>>()
-                    .join("\t"),
-                })
-                .collect(),
-        );
-    }
-    let intervals = feature_tool_startup(
-        parser,
-        &evidence_dictionaries(
-            &inputs,
-            binary_dictionaries.iter().map(|(_, contigs)| contigs),
-        ),
-        None,
-    )?;
-    let reads = unread_reads_dictionary(parser)?;
-    let source = |header: Option<SamHeader>, name: &str| {
-        header.map(|header| walker::DictSource {
-            contigs: header
-                .sequences
-                .iter()
-                .map(|record| record.name.clone())
-                .collect(),
-            source: name.to_string(),
-        })
-    };
-    let user = |message: String| Thrown {
-        failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException",
-        message: Some(message),
-    };
-    // `setDictionaryAndSamples`: the master, the reference, the reads, then each `.bci` header's.
-    let mut chosen = walker::better_dictionary(
-        source(reference, "reference"),
-        source(master, "sequence-dictionary"),
-    )
-    .and_then(|chosen| walker::better_dictionary(source(reads, "read-source"), chosen))
-    .map_err(|error| user(error.message()))?;
-    for (input, contigs) in &binary_dictionaries {
-        chosen = walker::better_dictionary(
-            Some(walker::DictSource {
-                contigs: contigs.iter().map(|(name, _)| name.clone()).collect(),
-                source: input.to_string(),
-            }),
-            chosen,
-        )
-        .map_err(|error| user(error.message()))?;
-    }
-    let dictionary = chosen
-        .ok_or(walker::WalkerError::NoDictionary)
-        .map_err(|error| user(error.message()))?;
-    // `MergingIterator` bounds each input as the walk starts.
-    for input in &inputs {
-        require_feature_index(input, intervals.as_deref())?;
-    }
-    for features in &mut located {
-        features.retain(|feature| {
-            in_traversal(
-                intervals.as_deref(),
-                &feature.contig,
-                feature.start,
-                feature.end,
-            )
-        });
-    }
-    // The merge is computed whole, so what a refused walk had printed is the features the heap
-    // handed over before the one that went backwards: the prefix of the order up to the refusal.
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    match walker::merge(&located, &dictionary) {
-        Ok(features) => {
-            for feature in &features {
-                let _ = writeln!(out, "{}", feature.text);
-            }
-            Ok(None)
-        }
-        Err(error) => {
-            let printed = walker::merge_prefix(&located, &dictionary);
-            for feature in &printed {
-                let _ = writeln!(out, "{}", feature.text);
-            }
-            Err(user(error.message()))
-        }
-    }
+    Ok(None)
 }
 
 /// `CalculateAverageCombinedAnnotations`: GenomicsDB's summed annotations divided by the number of
@@ -27857,6 +27663,20 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
 pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
     use gatk_tools::calculate_average_combined_annotations as average;
 
+    let annotations = arguments(parser, "summed-annotation-to-divide");
+    let streamed = || {
+        let output = argument(parser, "output")?;
+        let tool = "CalculateAverageCombinedAnnotations";
+        let input = StreamedVariants::open(parser, tool, Calls::Copied)?;
+        let header = average::header_with_averages(&input.file.header, &annotations).ok()?;
+        let writer = write_streamed(parser, &input, &output, false, header, |record| {
+            average::apply(record, &annotations).ok().map(Some)
+        });
+        put_in_place(parser, writer?)
+    };
+    if let Some(written) = streamed() {
+        return written.map(|()| None);
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -27866,10 +27686,12 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let annotations = arguments(parser, "summed-annotation-to-divide");
     let refused = |error: average::AverageError| Thrown {
-        failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException",
+        failure: match error {
+            average::AverageError::Java(..) => Failure::Other,
+            _ => Failure::User,
+        },
+        exception: error.java_class(),
         message: Some(error.message()),
     };
 
@@ -27880,7 +27702,7 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
     let mut written = Vec::new();
     let mut failure = None;
     for record in kept {
-        match average::apply(record, &annotations) {
+        match average::apply(record.clone(), &annotations) {
             Ok(out) => {
                 if keep(&out) {
                     written.push(out);
@@ -28008,51 +27830,232 @@ impl<'a> OverlapIndex<'a> {
     }
 }
 
-/// A feature input queried at each record of a traversal: held whole, or read beside it.
-enum FeatureLookup<'a> {
-    Whole(OverlapIndex<'a>),
-    Streamed(Box<crate::vcf_stream::Window<'a>>),
+/// A feature input of variants, as `FeatureManager` opens it: a VCF's records are left in the file.
+// shortcut: a BCF is held whole; query it by its index's blocks when one is too large for that.
+enum SideVariants {
+    Vcf(feature_queries::VariantInput),
+    Held(String, Box<htsjdk_vcf::reader::VcfFile>),
 }
 
-impl<'a> FeatureLookup<'a> {
-    /// `input`'s records, which `driving`'s traversal queries: its header names the contigs in the
-    /// order the traversal takes them.
-    fn new(
-        input: &'a mut VcfInput,
-        driving: &'a htsjdk_vcf::header::VcfHeader,
-        calls: Calls,
-    ) -> Result<Self, Thrown> {
-        Ok(match input.rest.take() {
-            Some(_) if !follows(&input.path, contig_names(driving)) => {
-                return Err(streamed_run_restart());
-            }
-            Some((reader, lines)) => {
-                let body = crate::vcf_stream::Body::Stream(reader);
-                let records = crate::vcf_stream::Records::new(body, &input.file, lines);
-                let records = calls.of(records, &input.file);
-                let contigs = contig_names(driving);
-                FeatureLookup::Streamed(Box::new(crate::vcf_stream::Window::new(records, contigs)))
-            }
-            None => FeatureLookup::Whole(OverlapIndex::new(&input.file.records)),
+impl SideVariants {
+    fn open(parser: &Parser, tool: &str, path: &str) -> Result<Self, Thrown> {
+        let file = if genomicsdb_query_runner::genomicsdb_path(path).is_some() {
+            let text = genomicsdb_query_runner::genomicsdb_feature_text(parser, tool, path)?;
+            parsed_vcf(path, &text)?
+        } else if crate::bcf::is_bcf(path) {
+            feature_vcf(path)?.1
+        } else {
+            return feature_queries::VariantInput::open(path).map(SideVariants::Vcf);
+        };
+        Ok(SideVariants::Held(path.to_string(), Box::new(file)))
+    }
+
+    /// The file, whose records are there only when they are held.
+    fn file(&self) -> &htsjdk_vcf::reader::VcfFile {
+        match self {
+            SideVariants::Vcf(input) => &input.file,
+            SideVariants::Held(_, file) => file,
+        }
+    }
+
+    /// `FeatureDataSource.getSequenceDictionary`, added to `dictionaries` when there is one.
+    fn push_dictionary(&self, dictionaries: &mut Vec<Vec<htsjdk_bam::header::SequenceRecord>>) {
+        let path = match self {
+            SideVariants::Vcf(input) => &input.path,
+            SideVariants::Held(path, _) => path,
+        };
+        push_supporting_dictionary(dictionaries, &self.file().header.lines, path);
+    }
+
+    /// The same input, to be asked about each driving record; `calls` is what the tool does with
+    /// the genotypes of what it finds.
+    fn lookup(&mut self, calls: Calls) -> FeatureLookup<'_> {
+        match self {
+            SideVariants::Vcf(input) => FeatureLookup::Queried(Box::new(input.queries(calls))),
+            SideVariants::Held(path, file) => FeatureLookup::Whole(
+                Some(&path[..]).filter(|path| !has_feature_index(path)),
+                OverlapIndex::new(&file.records),
+            ),
+        }
+    }
+
+    /// The same input for the engine of a read walker or, not `for_reads`, of a variant walker,
+    /// which asks where its calls are. The engine's errors do not carry a refusal, which is left
+    /// in `refused`.
+    fn records_at(
+        self,
+        for_reads: bool,
+        refused: &Refused,
+    ) -> gatk_tools::genotype_gvcfs::RecordsAt {
+        // The queries borrow the input for as long as the run asks: one leak per side file.
+        let lookup = Box::leak(Box::new(self)).lookup(Calls::Skipped);
+        let lookup = if for_reads {
+            lookup.for_reads()
+        } else {
+            lookup
+        };
+        let (lookup, refused) = (std::cell::RefCell::new(lookup), refused.clone());
+        std::rc::Rc::new(move |contig, (start, end), at| {
+            let mut lookup = lookup.borrow_mut();
+            lookup
+                .query(contig, start as i32, end as i32)
+                .map_err(|thrown| engine_error(thrown, &refused))?;
+            Ok((lookup.over(contig, start, end).into_iter())
+                .filter(|record| record.start == at)
+                .cloned()
+                .collect())
+        })
+    }
+}
+
+/// What a query refused, for the runner of the engine that asked.
+pub(crate) type Refused = std::rc::Rc<std::cell::RefCell<Option<Thrown>>>;
+
+/// A side file of the callers, whose calls are made ahead of their turn.
+struct SideRecords {
+    path: String,
+    /// What is read ahead of the calls.
+    ahead: std::cell::RefCell<FeatureLookup<'static>>,
+    refused: Refused,
+}
+
+impl SideRecords {
+    fn open(parser: &Parser, tool: &str, path: &str, refused: &Refused) -> Result<Self, Thrown> {
+        // The queries borrow the input for as long as the run asks: one leak per side file.
+        let input = Box::leak(Box::new(SideVariants::open(parser, tool, path)?));
+        Ok(SideRecords {
+            path: path.to_string(),
+            ahead: std::cell::RefCell::new(input.lookup(Calls::Skipped)),
+            refused: refused.clone(),
         })
     }
 
-    /// Before [`Self::overlapping`] and [`Self::starting_at`] are asked about `record`.
-    fn reach(&mut self, record: &htsjdk_vcf::variant::VariantContext) -> Result<(), Thrown> {
+    /// The queries of [`OverlapInput::query`], by a reader of their own.
+    fn queried(
+        &self,
+        before: Option<&gatk_engine::interval::SimpleInterval>,
+        span: &gatk_engine::interval::SimpleInterval,
+    ) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        let answer = |lookup: &mut FeatureLookup<'_>| {
+            lookup.query(&span.contig, span.start, span.end)?;
+            Ok(overlap_sources(lookup, span))
+        };
+        if let held @ FeatureLookup::Whole(..) = &mut *self.ahead.borrow_mut() {
+            return answer(held);
+        }
+        let mut input = SideVariants::Vcf(feature_queries::VariantInput::open(&self.path)?);
+        let mut lookup = input.lookup(Calls::Skipped).for_reads();
+        if let Some(before) = before {
+            lookup.query(&before.contig, before.start, before.end)?;
+        }
+        answer(&mut lookup)
+    }
+}
+
+/// The records over `span`, with what the overlap annotator reads of them: no INFO.
+fn overlap_sources(
+    lookup: &FeatureLookup<'_>,
+    span: &gatk_engine::interval::SimpleInterval,
+) -> Vec<htsjdk_vcf::variant::VariantContext> {
+    let found = lookup.over(&span.contig, span.start.into(), span.end.into());
+    (found.into_iter())
+        .map(|record| {
+            let mut source = htsjdk_vcf::variant::VariantContext::new(
+                &record.contig,
+                record.start,
+                record.alleles.clone(),
+            );
+            source.stop = record.stop;
+            source.id.clone_from(&record.id);
+            source
+        })
+        .collect()
+}
+
+impl OverlapInput for SideRecords {
+    fn read_ahead(
+        &self,
+        span: &gatk_engine::interval::SimpleInterval,
+    ) -> Option<Vec<htsjdk_vcf::variant::VariantContext>> {
+        let mut ahead = self.ahead.borrow_mut();
+        ahead.read_ahead(&span.contig, span.start, span.end).ok()?;
+        Some(overlap_sources(&ahead, span))
+    }
+
+    fn query(
+        &self,
+        before: Option<&gatk_engine::interval::SimpleInterval>,
+        span: &gatk_engine::interval::SimpleInterval,
+    ) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, gatk_tools::genotyping_engine::EngineError>
+    {
+        self.queried(before, span)
+            .map_err(|thrown| engine_error(thrown, &self.refused))
+    }
+}
+
+/// The engine's error for a side file's refusal, which is left in `refused`: the errors do not carry
+/// one.
+fn engine_error(thrown: Thrown, refused: &Refused) -> gatk_tools::genotyping_engine::EngineError {
+    let error = gatk_tools::genotyping_engine::EngineError::Runtime {
+        class: thrown.exception.to_string(),
+        message: thrown.message.clone().unwrap_or_default(),
+    };
+    *refused.borrow_mut() = Some(thrown);
+    error
+}
+
+/// `FeatureContext.getValues` of a [`SideVariants`] at each record of a traversal.
+enum FeatureLookup<'a> {
+    /// Records that are held, of the file named when it has no index.
+    Whole(Option<&'a str>, OverlapIndex<'a>),
+    Queried(Box<feature_queries::VariantQueries<'a>>),
+}
+
+impl FeatureLookup<'_> {
+    /// The same input asked by a read walker, whose cache looks less far ahead.
+    fn for_reads(mut self) -> Self {
+        if let FeatureLookup::Queried(queries) = &mut self {
+            queries.look_ahead_for_reads();
+        }
+        self
+    }
+
+    /// The query itself, before [`Self::over`] is asked about `contig:start-end`: what refuses an
+    /// input without an index, or a line its codec does not take.
+    fn query(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
         match self {
-            FeatureLookup::Whole(_) => Ok(()),
-            FeatureLookup::Streamed(window) => window
-                .reach(&record.contig, record.start, record.stop.max(record.start))
-                .ok_or_else(streamed_run_restart),
+            FeatureLookup::Whole(unindexed, _) => {
+                unindexed.map_or(Ok(()), |path| Err(feature_queries::unindexed(path)))
+            }
+            FeatureLookup::Queried(queries) => queries.query(contig, start, end.max(start)),
         }
     }
 
-    /// Once the traversal is over: what the reference read past its last record is read too.
-    fn finish(self) -> Result<(), Thrown> {
+    /// [`Self::query`] before it is known whether a read walker asks: an answer means that the
+    /// query itself, whatever it has to read, is not refused.
+    fn read_ahead(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
         match self {
-            FeatureLookup::Whole(_) => Ok(()),
-            FeatureLookup::Streamed(window) => window.finish().ok_or_else(streamed_run_restart),
+            FeatureLookup::Whole(..) => self.query(contig, start, end),
+            FeatureLookup::Queried(queries) => queries.read_ahead(contig, start, end),
         }
+    }
+
+    /// The records overlapping `contig:start-end`, in the file's order.
+    fn over(
+        &self,
+        contig: &str,
+        start: i64,
+        end: i64,
+    ) -> Vec<&htsjdk_vcf::variant::VariantContext> {
+        match self {
+            FeatureLookup::Whole(_, index) => index.query(contig, start, end),
+            FeatureLookup::Queried(queries) => queries.found(end).collect(),
+        }
+    }
+
+    /// [`Self::query`] where `record` is, before the two below.
+    fn reach(&mut self, record: &htsjdk_vcf::variant::VariantContext) -> Result<(), Thrown> {
+        self.query(&record.contig, record.start as i32, record.stop as i32)
     }
 
     /// The records overlapping `record`, in the file's order.
@@ -28060,13 +28063,7 @@ impl<'a> FeatureLookup<'a> {
         &self,
         record: &htsjdk_vcf::variant::VariantContext,
     ) -> Vec<&htsjdk_vcf::variant::VariantContext> {
-        match self {
-            FeatureLookup::Whole(index) => index.query(&record.contig, record.start, record.stop),
-            FeatureLookup::Streamed(window) => window
-                .sites()
-                .filter(|site| site.start <= record.stop && site.stop >= record.start)
-                .collect(),
-        }
+        self.over(&record.contig, record.start, record.stop)
     }
 
     /// The records that start where `record` does, in the file's order.
@@ -28075,24 +28072,12 @@ impl<'a> FeatureLookup<'a> {
         record: &htsjdk_vcf::variant::VariantContext,
     ) -> Vec<&htsjdk_vcf::variant::VariantContext> {
         match self {
-            FeatureLookup::Whole(index) => index.starting_at(&record.contig, record.start),
-            FeatureLookup::Streamed(window) => window
-                .sites()
+            FeatureLookup::Whole(_, index) => index.starting_at(&record.contig, record.start),
+            FeatureLookup::Queried(queries) => (queries.found(record.stop))
                 .filter(|site| site.start == record.start)
                 .collect(),
         }
     }
-}
-
-/// The contigs a VCF header declares, in its order.
-fn contig_names(header: &htsjdk_vcf::header::VcfHeader) -> impl Iterator<Item = &str> {
-    header.lines.iter().filter_map(|line| match line {
-        htsjdk_vcf::header::HeaderLine::Contig { fields, .. } => fields
-            .iter()
-            .find(|(key, _)| key == "ID")
-            .map(|(_, value)| value.as_str()),
-        _ => None,
-    })
 }
 
 /// `FilterVariantTranches`: a CNN-scored VCF filtered at the scores its own resource sites reach.
@@ -28116,8 +28101,8 @@ fn contig_names(header: &htsjdk_vcf::header::VcfHeader) -> impl Iterator<Item = 
 /// writer in a `finally`. A score written as a list is a `ClassCastException` in the reference and
 /// a refusal of the port's own here.
 ///
-/// The driving file is read once a pass and the resources beside the first, unless a file or the
-/// traversal is not in order: then all of them are held.
+/// The driving file is read once a pass, unless it or the traversal is not in order: then it is
+/// held.
 pub fn filter_variant_tranches(parser: &Parser) -> Outcome {
     streamed_walk(parser, |stream| filter_variant_tranches_run(parser, stream))
 }
@@ -28172,36 +28157,9 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
     };
 
     // The resources are feature inputs, opened at startup.
-    let read_resource = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: java_absolute_path(path),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            let mut inflated = String::new();
-            std::io::Read::read_to_string(
-                &mut flate2::read::MultiGzDecoder::new(bytes.as_slice()),
-                &mut inflated,
-            )
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-            inflated
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let file = parsed_vcf(path, &text)?;
-        Ok((text, file))
-    };
-    let mut resources = Vec::new();
-    for path in distinct_feature_inputs(arguments(parser, "resource")) {
-        let input = VcfInput::open(&path, stream, read_resource)?;
-        resources.push((path, input));
-    }
+    let mut resources = (distinct_feature_inputs(arguments(parser, "resource")).iter())
+        .map(|path| SideVariants::open(parser, "FilterVariantTranches", path))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let snp_tranches =
         tranches::validate_tranches(&doubles("snp-tranche", 99.95)).map_err(refused)?;
@@ -28288,16 +28246,9 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
     // The first pass.
     let (mut scored_snps, mut scored_indels) = (0usize, 0usize);
     let (mut snp_scores, mut indel_scores): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-    // Each resource by locus, and whether it is indexed, worked out once: every scored record
-    // scanned every resource record, and asked the file system for its index each time.
-    let mut lookups: Vec<(&str, bool, FeatureLookup)> = resources
-        .iter_mut()
-        .map(|(path, input)| {
-            let indexed = has_feature_index(path);
-            let lookup = FeatureLookup::new(input, &file.header, Calls::Skipped)?;
-            Ok((path.as_str(), indexed, lookup))
-        })
-        .collect::<Result<_, Thrown>>()?;
+    let mut lookups: Vec<FeatureLookup> = (resources.iter_mut())
+        .map(|input| input.lookup(Calls::Skipped))
+        .collect();
     for record in pass(Calls::Skipped)? {
         let record = record?;
         let record = record.as_ref();
@@ -28312,17 +28263,11 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
             _ => {}
         }
         let reference = record.reference().display_string();
-        'resources: for (path, indexed, overlaps) in &mut lookups {
-            // `FeatureDataSource` asks for the index at a source's FIRST query, which is the first
-            // scored record that reaches this resource.
-            if !*indexed {
+        'resources: for overlaps in &mut lookups {
+            if let Err(refused) = overlaps.reach(record) {
                 header_only(&header)?;
-                return Err(Thrown::user(format!(
-                    "Input {path} must support random access to enable queries by interval. If \
-                     it's a file, please index it using the bundled tool IndexFeatureFile"
-                )));
+                return Err(refused);
             }
-            overlaps.reach(record)?;
             for other in overlaps.overlapping(record) {
                 let other_reference = other.reference().display_string();
                 let other_alternates: Vec<String> = other
@@ -28362,9 +28307,6 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
                 }
             }
         }
-    }
-    for (_, _, resource) in lookups {
-        resource.finish()?;
     }
     let (snp_cutoffs, indel_cutoffs) = match tranches::cutoffs(
         &snp_scores,
@@ -28506,10 +28448,19 @@ pub fn downsample_by_duplicate_set(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    match downsample::downsample_with(&source, &options, &filter, level, deflater, &arguments)
-        .map_err(reads_traversal_error)?
-    {
+    let run = downsample::downsample_to(
+        &source,
+        &options,
+        &filter,
+        &arguments,
+        &temporary_directory(parser),
+        |header, reads| {
+            let index = options.create_output_bam_index;
+            write_read_stream(parser, &output, header, reads, index)
+        },
+    )
+    .map_err(reads_traversal_error)?;
+    match run {
         // `getAttributeAsString` renders a numeric array through `Object.toString`, whose
         // identity hash is the JVM's and not the file's.
         None => Err(Thrown::non_user(
@@ -28517,9 +28468,9 @@ pub fn downsample_by_duplicate_set(parser: &Parser) -> Outcome {
             "DownsampleByDuplicateSet met an MI tag that is a numeric array, which the reference \
              renders as an identity hash. This message is the port's own and not GATK's.",
         )),
-        Some(((bytes, bai), error)) => {
+        Some((written, error)) => {
             // `closeTool` closes the writer whether or not the walk threw.
-            write_bam(parser, &output, &bytes, bai)?;
+            written?;
             match error {
                 None => Ok(Some("SUCCESS".to_string())),
                 Some(error @ downsample::DownsampleError::NotSortedByMoleculeId) => {
@@ -28576,7 +28527,7 @@ pub fn ase_read_counter(parser: &Parser) -> Outcome {
 
     let mut variants = Vec::new();
     for path in &variant_paths {
-        let file = parsed_vcf(path, &feature_text(path)?)?;
+        let (_, file) = feature_vcf(path)?;
         variants.push((path.clone(), file.records));
     }
     let mut reference = match argument(parser, "reference") {
@@ -28822,7 +28773,7 @@ fn java_variant_context_string(
         format!("{}:{}-{}", record.contig, record.start, record.stop)
     };
     let qual = if record.has_log10_p_error() {
-        format!("{:.2}", record.phred_scaled_qual())
+        gatk_engine::java_format::format_decimals(record.phred_scaled_qual(), 2)
     } else {
         ".".to_string()
     };
@@ -28864,8 +28815,7 @@ fn java_variant_context_string(
         .join(", ");
     let genotypes = match record.genotypes.unparsed() {
         Some(text) => text.to_string(),
-        None if record.genotypes.is_empty() => "[]".to_string(),
-        None => "[...]".to_string(),
+        None => decoded_genotypes(record),
     };
     format!(
         "[VC {source} @ {position} Q{qual} of type={} alleles=[{alleles}] attr={{{attributes}}} GT={genotypes} filters={}",
@@ -29027,18 +28977,7 @@ fn open_recal_stream(
     crate::vcf_stream::LineReader,
     usize,
 )> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let first = std::io::BufRead::fill_buf(&mut file).ok()?;
-    let mut reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            true,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
+    let (_, mut reader) = open_feature_stream(path).ok()?;
     let (text, lines) = reader.read_header().ok()?;
     let header = htsjdk_vcf::reader::read_vcf(&text).ok()?;
     Some((header, reader, lines))
@@ -29123,30 +29062,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     };
     let recal_file = match recal_header {
         Some(_) => None,
-        None => Some({
-            let recal_bytes = std::fs::read(&recal_path).map_err(|_| {
-                Thrown::user(
-                    index_feature_file::Refusal::CouldNotReadInputFile {
-                        path: java_absolute_path(&recal_path),
-                    }
-                    .message(),
-                )
-            })?;
-            let recal_text = if gatk_tools::read_walker_refusal::is_block_compressed(&recal_bytes) {
-                let mut inflated = String::new();
-                std::io::Read::read_to_string(
-                    &mut flate2::read::MultiGzDecoder::new(recal_bytes.as_slice()),
-                    &mut inflated,
-                )
-                .map_err(|error| {
-                    Thrown::non_user(PORT_FAILURE, format!("{recal_path}: {error}"))
-                })?;
-                inflated
-            } else {
-                String::from_utf8_lossy(&recal_bytes).into_owned()
-            };
-            parsed_vcf(&recal_path, &recal_text)?
-        }),
+        None => Some(feature_vcf(&recal_path)?.1),
     };
     let recal_indexed = has_feature_index(&recal_path);
     // `getValues(recal, vc.getStart())` keeps the records starting where the variant starts: keyed
@@ -29214,7 +29130,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                     "Cannot invoke \"org.broadinstitute.hellbender.engine.GATKPath.toPath()\" because \"f\" is null",
                 ));
             };
-            let text = std::fs::read_to_string(&path).map_err(|_| {
+            let text = gatk_tools::text_input::read_text(&path).map_err(|_| {
                 Thrown::user(format!(
                     "Couldn't read file {path}. Error was: Can't read tranches file with exception: {path}"
                 ))
@@ -29369,7 +29285,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
         apply_sites_only(parser, &mut header, &mut written);
         let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        write_variant_output(parser, &output, &out)
+        write_variant_output_indexed_by(parser, &output, &out, driving.index_contigs())
     };
     // One record's `apply`: what it writes, if anything, or what it throws.
     let streamed = readers.is_some();
@@ -29522,15 +29438,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
         Ok(Some(out))
     };
 
-    // Streamed only where the whole-file writer would write the same bytes from the header alone.
-    let index_dictionary_known =
-        !flag(parser, "create-output-variant-index") || driving_index_dictionary(&header).is_some();
-    if readers.is_some()
-        && (crate::bcf::is_bcf(&output)
-            || number_or(parser, "max-variants-per-shard", 0) > 0
-            || std::fs::metadata(&output).is_ok_and(|meta| !meta.is_file())
-            || !index_dictionary_known)
-    {
+    if readers.is_some() && !streams_to(parser, &output, &header) {
         return Err(restart());
     }
     let mut stream_header = header.clone();
@@ -29574,6 +29482,9 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
             )
         }
     };
+    if let (Some(sink), Some(contigs)) = (&mut sink, driving.index_contigs()) {
+        sink.index_by(contigs);
+    }
     let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
     let mut line = String::new();
     for item in records {
@@ -29621,6 +29532,16 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     Ok(None)
 }
 
+/// Whether an output written a record at a time ([`vcf_stream::VcfStream`]) has the bytes the
+/// whole-file writer gives it.
+fn streams_to(parser: &Parser, output: &str, header: &htsjdk_vcf::VcfHeader) -> bool {
+    variant_format(output) != Some(VariantFormat::Bcf)
+        && number_or(parser, "max-variants-per-shard", 0) <= 0
+        && !std::fs::metadata(output).is_ok_and(|meta| !meta.is_file())
+        && (!flag(parser, "create-output-variant-index")
+            || driving_index_dictionary(header).is_some())
+}
+
 /// `SVStratify`: every SV record labelled with the stratum its type, size and track overlap put it
 /// in, written to one file or to one file per stratum.
 ///
@@ -29639,7 +29560,14 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
 ///   with its header;
 /// * **every failure inside `apply` is the walker's `GATKException`**, the multiple-match refusal
 ///   included, since the traversal wraps whatever `apply` throws.
+///
+/// The records are read, labelled and written one at a time, and whatever stops that starts the run
+/// again with the inputs read whole, which refuses in the reference's order.
 pub fn sv_stratify(parser: &Parser) -> Outcome {
+    streamed_first(|stream| sv_stratify_run(parser, stream))
+}
+
+fn sv_stratify_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::sv_stratify as stratify;
 
     let _ = resolve_read_filters(parser, "SVStratify")?;
@@ -29649,11 +29577,15 @@ pub fn sv_stratify(parser: &Parser) -> Outcome {
             "Argument variant was missing: Argument 'variant' is required",
         ));
     }
-    let driving = multi_variant::open(
-        inputs,
-        !flag(parser, "disable-sequence-dictionary-validation"),
-        intervals_specified(parser),
-    )?;
+    let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
+    let (driving, readers) = if stream {
+        let (driving, readers) = multi_variant::open_streamed(inputs, cross_validate)
+            .ok_or_else(streamed_run_restart)?;
+        (driving, Some(readers))
+    } else {
+        let queried = intervals_specified(parser);
+        (multi_variant::open(inputs, cross_validate, queried)?, None)
+    };
     let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
@@ -29758,61 +29690,103 @@ pub fn sv_stratify(parser: &Parser) -> Outcome {
             apply_sites_only(parser, &mut header, &mut records);
             let out = htsjdk_vcf::vcf_file::write_vcf(&header, &records)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            write_variant_output(parser, path, &out)?;
+            write_variant_output_indexed_by(parser, path, &out, driving.index_contigs())?;
         }
         Ok::<(), Thrown>(())
     };
 
-    let (kept, failure) = driving.merged(intervals.as_deref())?;
-    for (input, record) in kept {
-        let wrapped = || {
-            gatk(format!(
+    // `apply`: the record under each stratum it falls in, with the writer it goes to.
+    let apply = |input: usize, mut record: htsjdk_vcf::variant::VariantContext| {
+        let genotypes = std::mem::replace(&mut record.genotypes, Vec::new().into());
+        let created = gatk_tools::sv_call_record::create(&record, &sequences);
+        record.genotypes = genotypes;
+        let written = created.ok().and_then(|sv| {
+            let sv = sv.stratify_record();
+            stratify::apply(&engine, &sv, thresholds, allow_multiple, split_output).ok()
+        });
+        let Some(written) = written else {
+            return Err(gatk(format!(
                 "Exception thrown at {}:{} {}",
                 record.contig,
                 record.start,
-                java_variant_context_string(record, driving.inputs[input].input.name())
-            ))
+                java_variant_context_string(&record, driving.inputs[input].input.name())
+            )));
         };
-        let mut bare = record.clone();
-        bare.genotypes = Vec::new().into();
-        let sv = match gatk_tools::sv_call_record::create(&bare, &sequences) {
-            Ok(sv) => sv,
-            Err(_) => {
-                close(&writers)?;
-                return Err(wrapped());
-            }
-        };
-        let written = match stratify::apply(
-            &engine,
-            &sv.stratify_record(),
-            thresholds,
-            allow_multiple,
-            split_output,
-        ) {
-            Ok(written) => written,
-            Err(_) => {
-                close(&writers)?;
-                return Err(wrapped());
-            }
-        };
-        for entry in written {
+        let labelled = written.into_iter().map(move |entry| {
             let mut labelled = record.clone();
+            let stratum = htsjdk_vcf::variant::Value::Str(entry.stratum);
             match labelled
                 .attributes
                 .iter_mut()
                 .find(|(key, _)| key == "STRAT")
             {
-                Some(slot) => slot.1 = htsjdk_vcf::variant::Value::Str(entry.stratum.clone()),
-                None => labelled.attributes.push((
-                    "STRAT".to_string(),
-                    htsjdk_vcf::variant::Value::Str(entry.stratum.clone()),
-                )),
+                Some(slot) => slot.1 = stratum,
+                None => labelled.attributes.push(("STRAT".to_string(), stratum)),
             }
+            (entry.file, labelled)
+        });
+        Ok(labelled)
+    };
+
+    if let Some(readers) = readers {
+        let mut header = header.clone();
+        apply_sites_only(parser, &mut header, &mut []);
+        // The whole writer knows no `--lenient`, which a `RecordSink` does.
+        if flag(parser, "lenient")
+            || !writers
+                .iter()
+                .all(|(_, path, _)| streams_to(parser, path, &header))
+        {
+            return Err(streamed_run_restart());
+        }
+        let mut sinks: Vec<(&String, RecordSink)> = writers
+            .iter()
+            .map(|(stratum, path, _)| {
+                let mut sink = RecordSink::open(parser, path, &header);
+                let out = sink.out.as_mut().expect("an unfinished file");
+                if let Some(contigs) = driving.index_contigs() {
+                    out.index_by(contigs);
+                }
+                (stratum, sink)
+            })
+            .collect();
+        let records = driving.stream(readers, intervals.as_deref());
+        for item in records.ok_or_else(streamed_run_restart)? {
+            let applied = item
+                .map_err(|_| streamed_run_restart())
+                .and_then(|(input, record)| apply(input, record));
+            let written = applied.is_ok_and(|mut records| {
+                records.all(|(file, record)| {
+                    let sink = sinks.iter_mut().find(|(stratum, _)| **stratum == file);
+                    let (_, sink) = sink.expect("a writer per stratum");
+                    sink.write(&mut vec![record], &|_| true)
+                })
+            });
+            if !written {
+                return Err(streamed_run_restart());
+            }
+        }
+        for (_, sink) in sinks {
+            sink.finish()?;
+        }
+        return Ok(None);
+    }
+
+    let (kept, failure) = driving.merged(intervals.as_deref())?;
+    for (input, record) in kept {
+        let records = match apply(input, record.clone()) {
+            Ok(records) => records,
+            Err(error) => {
+                close(&writers)?;
+                return Err(error);
+            }
+        };
+        for (file, record) in records {
             let target = writers
                 .iter_mut()
-                .find(|(stratum, _, _)| *stratum == entry.file)
+                .find(|(stratum, _, _)| *stratum == file)
                 .expect("a writer per stratum");
-            target.2.push(labelled);
+            target.2.push(record);
         }
     }
     close(&writers)?;
@@ -29823,10 +29797,11 @@ pub fn sv_stratify(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// An SV record as `SVConcordance` holds it: the converted call, and what the annotator reads.
+/// An eval record as `SVConcordance` holds it until its truth is known: where it sorts, the
+/// converted call, and the record itself.
 struct SvConcordanceItem {
+    key: (usize, i32),
     call: gatk_tools::sv_call_record::SvCallRecord,
-    record: gatk_tools::sv_concordance::Record,
     variant: htsjdk_vcf::variant::VariantContext,
 }
 
@@ -29846,8 +29821,10 @@ struct SvConcordanceItem {
 ///   record is matched in every stratum it falls in and in the default group
 ///   ([`gatk_tools::sv_concordance::Engine`]): the highest group that matched is written, with
 ///   `STRAT` naming every group and the linkage's measurements as the `TRUTH_*` fields;
-/// * **the records are held until the walk ends**, in the order they finished, and then sorted by
-///   the eval header's contig order and the start, stably;
+/// * **the records are sorted by the eval header's contig order and the start**, stably from the
+///   order they finished in. Two sorted files are read as the walk needs them, and a record is
+///   written once no eval record that sorts before it is waiting; whatever stops that starts the
+///   whole run again with both files read first, which refuses in the reference's order;
 /// * **the record written is `getVariantBuilder`'s**, not the input line: the fields the record owns
 ///   are written again, a passing record comes out unfiltered, and a null annotation is absent.
 ///
@@ -29856,6 +29833,10 @@ struct SvConcordanceItem {
 /// before the configurations are read, and the records only on success, so every refusal after the
 /// dictionaries leaves a file holding the header alone.
 pub fn sv_concordance(parser: &Parser) -> Outcome {
+    streamed_first(|stream| sv_concordance_run(parser, stream))
+}
+
+fn sv_concordance_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::sv_call_record as svr;
     use gatk_tools::sv_concordance as conc;
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
@@ -29872,40 +29853,13 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    let read_vcf = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: path.to_string(),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let file = parsed_vcf(path, &text)?;
-        Ok((text, file))
-    };
-    let (truth_text, truth_file) = read_vcf(&truth_path)?;
-    let (eval_text, eval_file) = read_vcf(&eval_path)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
 
     // The engine's own validation. The walker's two VCFs are plain strings and not `FeatureInput`s,
     // so `FeatureManager` finds no features and neither is compared with anything here.
-    let truth_dictionary = vcf_dictionary(&truth_text);
-    let eval_dictionary = vcf_dictionary(&eval_text);
+    let truth_dictionary = vcf_dictionary(&truth_input.text);
+    let eval_dictionary = vcf_dictionary(&eval_input.text);
     let intervals =
         concordance_walker_startup(parser, &truth_path, &eval_path, truth_dictionary.clone())?;
     let master = master_dictionary(parser)?;
@@ -29937,16 +29891,13 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         cluster_del_with_dup: false,
         ..sv_cluster_linkage(parser)
     };
-    let common: Vec<String> = eval_file
-        .header
-        .samples
-        .iter()
-        .filter(|sample| truth_file.header.samples.contains(sample))
+    let common: Vec<String> = (eval_input.file.header.samples.iter())
+        .filter(|sample| truth_input.file.header.samples.contains(sample))
         .cloned()
         .collect();
 
     // The header: the eval file's, with the tool's lines added to its set.
-    let mut header = eval_file.header.clone();
+    let mut header = eval_input.file.header.clone();
     let compound = |key: &str, id: &str, number: Cardinality, line_type: LineType, text: &str| {
         HeaderLine::Compound {
             key: key.to_string(),
@@ -30155,8 +30106,13 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
         write_variant_output(parser, &output, &out)
     };
+    if stream && (flag(parser, "lenient") || !streams_to(parser, &output, &header)) {
+        return Err(streamed_run_restart());
+    }
     let refuse = |error: Thrown| -> Outcome {
-        finish(&[])?;
+        if !stream {
+            finish(&[])?;
+        }
         Err(error)
     };
     // `SortingCollection.newInstance`.
@@ -30223,52 +30179,11 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
     let mut engine = conc::Engine::new(&groups, linkage, &sequences);
 
     // The walk.
-    let truth: Vec<ConcordanceLocus> = truth_file
-        .records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| {
-            in_traversal(
-                intervals.as_deref(),
-                &record.contig,
-                record.start as i32,
-                record.stop as i32,
-            )
-        })
-        .map(|(index, record)| ConcordanceLocus {
-            index,
-            contig: record.contig.clone(),
-            start: record.start as i32,
-            filtered: record.is_filtered(),
-        })
-        .collect();
-    let eval: Vec<ConcordanceLocus> = eval_file
-        .records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| {
-            in_traversal(
-                intervals.as_deref(),
-                &record.contig,
-                record.start as i32,
-                record.stop as i32,
-            )
-        })
-        .map(|(index, record)| ConcordanceLocus {
-            index,
-            contig: record.contig.clone(),
-            start: record.start as i32,
-            filtered: record.is_filtered(),
-        })
-        .collect();
     let walk_dictionary: Vec<String> = truth_dictionary
         .sequences
         .iter()
         .map(|sequence| sequence.name.clone())
         .collect();
-    let steps =
-        gatk_engine::concordance_walker::concordance(&truth, &eval, &walk_dictionary, |_, _| true);
-
     let refused = |error: svr::SvRecordError| Thrown {
         failure: if error.is_user() {
             Failure::User
@@ -30290,9 +30205,9 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         .flat_map(|group| [group.depth, group.mixed, group.pesr])
         .any(|parameters| parameters.sample_overlap > 0.0);
     // The concordance side of a record: the call the linkage reads and the genotypes as indices.
-    let item = |variant: &htsjdk_vcf::variant::VariantContext,
-                call: gatk_tools::sv_call_record::SvCallRecord|
-     -> Result<SvConcordanceItem, Thrown> {
+    let record_of = |variant: &htsjdk_vcf::variant::VariantContext,
+                     call: &gatk_tools::sv_call_record::SvCallRecord|
+     -> Result<conc::Record, Thrown> {
         let carriers = if reads_samples {
             let alt = variant
                 .alleles
@@ -30352,7 +30267,7 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             }),
             _ => None,
         };
-        let record = conc::Record {
+        Ok(conc::Record {
             alleles: variant.alleles.to_vec(),
             call: gatk_tools::sv_cluster::CallRecord {
                 id: call.id.clone(),
@@ -30371,85 +30286,8 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             },
             genotypes,
             allele_counts,
-        };
-        Ok(SvConcordanceItem {
-            call,
-            record,
-            variant: variant.clone(),
         })
     };
-
-    // Every record added, numbered as the engine numbers them, and the eval records in the order
-    // they finished, which is the sorting buffer's.
-    let mut items: Vec<SvConcordanceItem> = Vec::new();
-    let mut finished: Vec<conc::Finished> = Vec::new();
-    for step in steps {
-        let mut add = |index: usize, is_truth: bool| -> Result<(), Thrown> {
-            let variant = if is_truth {
-                &truth_file.records[truth[index].index]
-            } else {
-                &eval_file.records[eval[index].index]
-            };
-            let call = svr::create(variant, &sequences).map_err(refused)?;
-            if is_truth {
-                // `minimizeTruthFootprint`: rebuilt WITH the dictionary, genotypes cut to
-                // alleles, `CN` and `ECN`.
-                svr::validate_coordinates(&call, &sequences).map_err(refused)?;
-                let mut stripped = variant.clone();
-                let genotypes: Vec<htsjdk_vcf::variant::Genotype> = variant
-                    .genotypes
-                    .iter()
-                    .map(|genotype| {
-                        let mut kept = htsjdk_vcf::variant::Genotype::new(
-                            &genotype.sample_name,
-                            genotype.alleles.clone(),
-                        );
-                        kept.extended = genotype
-                            .extended
-                            .iter()
-                            .filter(|(key, _)| key == "CN" || key == "ECN")
-                            .cloned()
-                            .collect();
-                        kept
-                    })
-                    .collect();
-                stripped.genotypes = genotypes.into();
-                let truth = item(&stripped, call)?;
-                engine
-                    .add_truth(truth.record.clone())
-                    .map_err(engine_error)?;
-                items.push(truth);
-            } else {
-                // `getMatches` is not wrapped either, so its own refusal reaches the user.
-                let matched: Vec<String> = strata
-                    .matches(&call.stratify_record(), thresholds)
-                    .map_err(|error| illegal_state(error.message()))?
-                    .iter()
-                    .map(|stratum| stratum.name.clone())
-                    .collect();
-                let eval = item(variant, call)?;
-                engine
-                    .add_eval(eval.record.clone(), &matched)
-                    .map_err(engine_error)?;
-                items.push(eval);
-            }
-            Ok(())
-        };
-        let outcome = step
-            .truth
-            .map_or(Ok(()), |index| add(index, true))
-            .and_then(|()| step.eval.map_or(Ok(()), |index| add(index, false)))
-            .and_then(|()| engine.flush(false).map_err(engine_error));
-        match outcome {
-            Ok(done) => finished.extend(done),
-            // The sorting buffer is only written on success, so the file holds the header alone.
-            Err(error) => return refuse(error),
-        }
-    }
-    match engine.flush(true) {
-        Ok(done) => finished.extend(done),
-        Err(error) => return refuse(engine_error(error)),
-    }
 
     // `SortingCollection` over `getVCFRecordComparator`: by the eval header's contig order and
     // the start, stably, so two records that start together keep the order they finished in.
@@ -30460,74 +30298,144 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             .position(|sequence| sequence.name == contig)
             .unwrap_or(usize::MAX)
     };
-    let mut written: Vec<(
-        gatk_tools::sv_call_record::SvCallRecord,
+    let mut stream_header = header.clone();
+    apply_sites_only(parser, &mut stream_header, &mut []);
+    let mut sink = stream.then(|| RecordSink::open(parser, &output, &stream_header));
+    // The eval records whose truth is not known yet, by the engine's numbers, and the finished ones
+    // by where they sort and when they finished.
+    let mut waiting: std::collections::BTreeMap<u64, SvConcordanceItem> = Default::default();
+    let mut sorted: std::collections::BTreeMap<
+        ((usize, i32), u64),
         htsjdk_vcf::variant::VariantContext,
-    )> = finished
-        .iter()
-        .map(|done| {
-            let eval = &items[done.id as usize];
-            let matched = done
-                .truth
-                .map(|(id, result)| (&items[id as usize].record, result));
-            let annotation = conc::annotate(&eval.record, matched, &common);
-            sv_concordance_output(eval, &annotation, &common, &done.strata)
-        })
-        .collect();
-    written.sort_by_key(|(call, _)| (contig_index(&call.contig_a), call.position_a));
-    let written: Vec<htsjdk_vcf::variant::VariantContext> =
-        written.into_iter().map(|(_, variant)| variant).collect();
-    finish(&written)?;
-    // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
-    Ok(None)
+    > = Default::default();
+    let mut done = 0u64;
+    let mut written_to = (0usize, i32::MIN);
+    let mut held = 0usize;
+    let mut settle = |engine: &mut conc::Engine,
+                      waiting: &mut std::collections::BTreeMap<u64, SvConcordanceItem>,
+                      force: bool|
+     -> Result<(), Thrown> {
+        for finished in engine.flush(force).map_err(engine_error)? {
+            let eval = waiting.remove(&finished.id).expect("a waiting eval record");
+            let matched = finished.truth.map(|(id, result)| (engine.item(id), result));
+            let annotation = conc::annotate(engine.item(finished.id), matched, &common);
+            // A file that goes back needs the whole sort.
+            if eval.key < written_to {
+                return Err(streamed_run_restart());
+            }
+            sorted.insert(
+                (eval.key, done),
+                sv_concordance_output(eval, annotation, &common, &finished.strata),
+            );
+            done += 1;
+        }
+        held += 1;
+        if held == 1024 {
+            held = 0;
+            engine.release();
+        }
+        let Some(sink) = &mut sink else {
+            return Ok(());
+        };
+        let first = waiting.first_key_value().map(|(_, eval)| eval.key);
+        while let Some(entry) = sorted.first_entry() {
+            let key = entry.key().0;
+            if first.is_some_and(|first| key > first) {
+                break;
+            }
+            written_to = key;
+            if !sink.write(&mut vec![entry.remove()], &|_| true) {
+                return Err(streamed_run_restart());
+            }
+        }
+        Ok(())
+    };
+    let truth_records = truth_input.traversed(intervals.as_deref(), Calls::Read)?;
+    let eval_records = eval_input.traversed(intervals.as_deref(), Calls::Read)?;
+    let walked = gatk_engine::concordance_walker::concordance_stream(
+        truth_records,
+        eval_records,
+        &walk_dictionary,
+        |_, _| true,
+        |truth, eval, _| {
+            if let Some(mut variant) = truth {
+                let call = svr::create(&variant, &sequences).map_err(refused)?;
+                // `minimizeTruthFootprint`: rebuilt WITH the dictionary, genotypes cut to
+                // alleles, `CN` and `ECN`.
+                svr::validate_coordinates(&call, &sequences).map_err(refused)?;
+                for genotype in variant.genotypes.iter_mut() {
+                    (genotype.extended).retain(|(key, _)| key == "CN" || key == "ECN");
+                }
+                engine
+                    .add_truth(record_of(&variant, &call)?)
+                    .map_err(engine_error)?;
+            }
+            if let Some(variant) = eval {
+                let call = svr::create(&variant, &sequences).map_err(refused)?;
+                // `getMatches` is not wrapped either, so its own refusal reaches the user.
+                let matched: Vec<String> = strata
+                    .matches(&call.stratify_record(), thresholds)
+                    .map_err(|error| illegal_state(error.message()))?
+                    .iter()
+                    .map(|stratum| stratum.name.clone())
+                    .collect();
+                let id = engine
+                    .add_eval(record_of(&variant, &call)?, &matched)
+                    .map_err(engine_error)?;
+                let key = (contig_index(&call.contig_a), call.position_a);
+                waiting.insert(id, SvConcordanceItem { key, call, variant });
+            }
+            settle(&mut engine, &mut waiting, false)
+        },
+    )
+    .and_then(|()| settle(&mut engine, &mut waiting, true));
+    if let Err(error) = walked {
+        if let Some(sink) = sink {
+            return sink.restart();
+        }
+        // The sorting buffer is only written on success, so the file holds the header alone.
+        return refuse(error);
+    }
+    match sink {
+        Some(sink) => sink.finish(),
+        None => {
+            finish(&sorted.into_values().collect::<Vec<_>>())?;
+            // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
+            Ok(None)
+        }
+    }
 }
 
 /// One eval record written back: its genotypes and attributes annotated, then `getVariantBuilder`.
 fn sv_concordance_output(
-    item: &SvConcordanceItem,
-    annotation: &gatk_tools::sv_concordance::Annotation,
+    item: SvConcordanceItem,
+    annotation: gatk_tools::sv_concordance::Annotation,
     common: &[String],
     strata: &[String],
-) -> (
-    gatk_tools::sv_call_record::SvCallRecord,
-    htsjdk_vcf::variant::VariantContext,
-) {
+) -> htsjdk_vcf::variant::VariantContext {
     use htsjdk_vcf::variant::Value;
-    let is_cnv = item.call.sv_type == gatk_tools::sv_stratify::SvType::Cnv;
-    let genotypes: Vec<htsjdk_vcf::variant::Genotype> = item
-        .variant
-        .genotypes
-        .iter()
-        .map(|genotype| {
-            let mut genotype = genotype.clone();
-            if common.contains(&genotype.sample_name) {
-                if is_cnv {
-                    let value = annotation
-                        .truth_copy_number_equal
-                        .iter()
-                        .find(|(sample, _)| *sample == genotype.sample_name)
-                        .and_then(|(_, equal)| *equal)
-                        .map(|equal| Value::Int(if equal { 1 } else { 0 }))
-                        .unwrap_or(Value::Missing);
-                    genotype
-                        .extended
-                        .push(("TRUTH_CN_EQUAL".to_string(), value));
-                } else if let Some(Some(state)) = annotation
-                    .contingency
-                    .iter()
-                    .find(|(sample, _)| *sample == genotype.sample_name)
-                    .map(|(_, state)| state.clone())
-                {
-                    genotype
-                        .extended
-                        .push(("CONC_ST".to_string(), Value::Str(state)));
-                }
+    let mut call = item.call;
+    let is_cnv = call.sv_type == gatk_tools::sv_stratify::SvType::Cnv;
+    // The annotator went over these same genotypes in this order.
+    let annotated = annotation
+        .contingency
+        .into_iter()
+        .zip(annotation.truth_copy_number_equal);
+    let genotypes: Vec<htsjdk_vcf::variant::Genotype> = (item.variant.genotypes)
+        .into_vec()
+        .into_iter()
+        .zip(annotated)
+        .map(|(mut genotype, ((sample, state), (_, equal)))| {
+            if let Some(state) = state {
+                (genotype.extended).push(("CONC_ST".to_string(), Value::Str(state)));
+            } else if is_cnv && common.contains(&sample) {
+                let value = equal.map_or(Value::Missing, |equal| Value::Int(i64::from(equal)));
+                (genotype.extended).push(("TRUTH_CN_EQUAL".to_string(), value));
             }
             genotype
         })
         .collect();
 
-    let mut call = item.call.clone();
     let mut put = |key: &str, value: Option<Value>| {
         call.attributes.retain(|(name, _)| name != key);
         if let Some(value) = value {
@@ -30626,14 +30534,8 @@ fn sv_concordance_output(
             strata.iter().map(|name| Value::Str(name.clone())).collect(),
         )),
     );
-    let filters = item.variant.filters.clone().unwrap_or_default();
-    let variant = gatk_tools::sv_call_record::to_variant(
-        &call,
-        item.variant.alleles.clone(),
-        genotypes,
-        &filters,
-    );
-    (call, variant)
+    let filters = item.variant.filters.unwrap_or_default();
+    gatk_tools::sv_call_record::to_variant(&call, item.variant.alleles, genotypes, &filters)
 }
 
 /// Two compound header lines under the same key and ID, which is how `VCFHeader.addMetaDataLine`
@@ -30689,7 +30591,7 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
     let donor = required("bam-with-header")?;
     let output = required("output")?;
 
-    let header = donor_header(&donor)?;
+    let header = reads_input::file_header(donor.as_ref(), ValidationStringency::Silent)?;
 
     let writing = || Thrown::user(format!("Error writing to {}", java_absolute_path(&output)));
     let mut out = std::fs::File::create(&output).map_err(|_| writing())?;
@@ -30699,69 +30601,37 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
     out.write_all(&block).map_err(|_| writing())?;
     // `FileUtils.copyFile(File, OutputStream)` opens the shard only now, so a missing one leaves
     // the header block in the file.
-    let bytes = std::fs::read(&shard).map_err(|_| writing())?;
-    out.write_all(&bytes).map_err(|_| writing())?;
+    let mut shard = std::fs::File::open(&shard).map_err(|_| writing())?;
+    std::io::copy(&mut shard, &mut out).map_err(|_| writing())?;
     out.write_all(&EMPTY_GZIP_BLOCK).map_err(|_| writing())?;
     // `doWork` returns null, so `handleResult` prints nothing.
     Ok(None)
 }
 
-/// `SamReaderFactory.makeDefault().validationStringency(SILENT).open(file).getFileHeader()`.
-///
-/// Measured on the reference rather than read from htsjdk: a gzip or BGZF stream whose content is
-/// not `BAM\1` is read as SAM text, like an uncompressed one, and SAM text's header is its leading
-/// `@` lines, so a VCF, an empty file and a bare word all give the empty header.
-fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
-    use std::io::Read;
-
-    let unreadable = |reason: &str| {
-        Thrown::non_user(
-            "htsjdk.samtools.util.RuntimeIOException",
-            format!("java.io.FileNotFoundException: {donor} ({reason})"),
-        )
-    };
-    let path = std::path::Path::new(donor);
-    if path.is_dir() {
-        return Err(unreadable("Is a directory"));
+/// `SAMTextHeaderCodec.decode`, which reads a text's leading `@` lines.
+fn text_header(
+    mut input: impl std::io::BufRead,
+    stringency: ValidationStringency,
+) -> std::io::Result<Result<SamHeader, Thrown>> {
+    let mut leading = Vec::new();
+    while input.fill_buf()?.starts_with(b"@") {
+        input.read_until(b'\n', &mut leading)?;
     }
-    let bytes = std::fs::read(path).map_err(|_| unreadable("No such file or directory"))?;
-    if bytes.starts_with(b"CRAM") {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "A CRAM donor is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let content = if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut plain = Vec::new();
-        flate2::read::MultiGzDecoder::new(bytes.as_slice())
-            .read_to_end(&mut plain)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error}")))?;
-        plain
-    } else {
-        bytes
-    };
-    if content.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC) {
-        return htsjdk_bam::reader::BamReader::new(&content)
-            .map(|reader| reader.header.text)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error:?}")));
-    }
-    let text = String::from_utf8_lossy(&content);
-    let leading: String = text
-        .lines()
-        .take_while(|line| line.starts_with('@'))
-        .map(|line| format!("{line}\n"))
-        .collect();
+    let leading = String::from_utf8_lossy(&leading);
     // `SAMTextHeaderCodec.decode` fills a `new SAMFileHeader()`, whose constructor has already set
     // `VN:1.6`: a text with no `@HD` keeps that line, and one with an `@HD` overwrites it in place.
-    let parsed = htsjdk_bam::reader::parse_header_text(&leading);
-    let mut header = SamHeader::default();
-    for (key, value) in parsed.attributes.iter() {
-        header.attributes.set(key, value);
-    }
-    Ok(SamHeader {
-        attributes: header.attributes,
-        ..parsed
-    })
+    let decoded = decode_header(&leading)
+        .and_then(|(header, errors)| report(&errors, None, stringency).map(|()| header));
+    Ok(decoded.map_err(reads_traversal_error).map(|parsed| {
+        let mut header = SamHeader::default();
+        for (key, value) in parsed.attributes.iter() {
+            header.attributes.set(key, value);
+        }
+        SamHeader {
+            attributes: header.attributes,
+            ..parsed
+        }
+    }))
 }
 
 /// `SVCluster`: SV records grouped by the canonical linkage and each group written as one record.
@@ -30787,8 +30657,12 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
 /// a collapse included: a cluster is collapsed inside `apply` of the record that closed it, and at
 /// the end only by the final flush.
 pub fn sv_cluster(parser: &Parser) -> Outcome {
+    streamed_first(|stream| sv_cluster_run(parser, stream))
+}
+
+fn sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::sv_cluster_engine as engine;
-    let walker = SvClusterWalker::start(parser, "SVCluster", Vec::new())?;
+    let walker = SvClusterWalker::start(parser, "SVCluster", Vec::new(), stream)?;
     if !defragments_cnvs(parser) {
         let engine = walker.engine(sv_cluster_linkage(parser));
         return walker.cluster(engine);
@@ -30827,6 +30701,10 @@ fn defragments_cnvs(parser: &Parser) -> bool {
 /// Each stratum's engine closes its clusters as `SVCluster`'s does, at a new contig of its own
 /// included, and the engines are flushed at the end in the `HashMap` order the strata already have.
 pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
+    streamed_first(|stream| grouped_sv_cluster_run(parser, stream))
+}
+
+fn grouped_sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::grouped_sv_cluster as grouped;
     use htsjdk_vcf::variant::Value;
 
@@ -30839,7 +30717,7 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
         description: "Stratum ID".to_string(),
         extra: Vec::new(),
     };
-    let mut walker = SvClusterWalker::start(parser, "GroupedSVCluster", vec![strat_line])?;
+    let mut walker = SvClusterWalker::start(parser, "GroupedSVCluster", vec![strat_line], stream)?;
     let config = argument(parser, "stratify-config").ok_or_else(|| {
         Thrown::command_line(
             "Argument stratify-config was missing: Argument 'stratify-config' is required",
@@ -30919,7 +30797,7 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
                         member.genotypes,
                         &member.filters,
                     )
-                    .map_err(|_| walker.wrapped(record, true))
+                    .map_err(|_| walker.wrapped(record, true))?;
             }
             1 => {
                 let name = matches[0].name.clone();
@@ -30932,10 +30810,13 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
                     .iter_mut()
                     .find(|(stratum, _)| *stratum == name)
                     .expect("a bucket per stratum");
-                walker.add_and_build(&mut bucket.1, member, record)
+                walker.add_and_build(&mut bucket.1, member, record)?;
             }
-            _ => Err(walker.wrapped(record, true)),
+            _ => return Err(walker.wrapped(record, true)),
         }
+        walker.settle(record, || {
+            buckets.iter().filter_map(|(_, engine)| engine.first_held())
+        })
     });
     if let Err(error) = traversed {
         return walker.refuse(error);
@@ -30970,7 +30851,7 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
 fn read_clustering_config(
     path: &str,
 ) -> Result<Vec<gatk_tools::grouped_sv_cluster::StratumParameters>, Thrown> {
-    let text = std::fs::read_to_string(path).map_err(|_| {
+    let text = gatk_tools::text_input::read_text(path).map_err(|_| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "IO error while reading config table",
@@ -31063,6 +30944,12 @@ struct SvClusterWalker<'p> {
     input: String,
     /// The driving variants, until [`Self::traverse`] walks them.
     driving: Option<multi_variant::DrivingVariants>,
+    /// Of a streamed run: each input's records left in its file, and the output written as its
+    /// records are settled.
+    readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+    sink: Option<vcf_stream::VcfStream>,
+    /// Where the output has been written to: every record that starts before it.
+    settled: (usize, i64),
     intervals: Option<Vec<gatk_engine::interval::SimpleInterval>>,
     output: String,
     algorithm: gatk_tools::sv_cluster::Algorithm,
@@ -31100,6 +30987,7 @@ impl<'p> SvClusterWalker<'p> {
         parser: &'p Parser,
         tool: &str,
         extra: Vec<htsjdk_vcf::header::HeaderLine>,
+        stream: bool,
     ) -> Result<Self, Thrown> {
         use gatk_tools::sv_collapser as collapser;
         use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
@@ -31112,7 +31000,15 @@ impl<'p> SvClusterWalker<'p> {
             ));
         }
         let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
-        let driving = multi_variant::open(inputs, cross_validate, intervals_specified(parser))?;
+        let (driving, readers) = if stream {
+            multi_variant::open_streamed(inputs, cross_validate).ok_or_else(streamed_run_restart)?
+        } else {
+            let queried = intervals_specified(parser);
+            (
+                multi_variant::open(inputs, cross_validate, queried)?,
+                Vec::new(),
+            )
+        };
         let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
         // Under `-L` each input is asked for an index here, before the writer exists, as the data
         // source's construction does.
@@ -31247,10 +31143,23 @@ impl<'p> SvClusterWalker<'p> {
         });
         let mut written = header.clone();
         apply_sites_only(parser, &mut written, &mut []);
+        if stream && !streams_to(parser, &output, &written) {
+            return Err(streamed_run_restart());
+        }
+        let sink = stream.then(|| {
+            let mut sink = vcf_stream::VcfStream::open(parser, &output, &written.write());
+            if let Some(dictionary) = &index_dictionary {
+                sink.index_by(dictionary.clone());
+            }
+            sink
+        });
         Ok(SvClusterWalker {
             parser,
             input: String::new(),
             driving: Some(driving),
+            readers,
+            sink,
+            settled: (0, i64::MIN),
             intervals,
             output,
             algorithm,
@@ -31289,6 +31198,16 @@ impl<'p> SvClusterWalker<'p> {
             .iter()
             .map(|input| input.input.name().to_string())
             .collect();
+        if self.sink.is_some() {
+            let readers = std::mem::take(&mut self.readers);
+            let records = driving.stream(readers, self.intervals.as_deref());
+            for item in records.ok_or_else(streamed_run_restart)? {
+                let (input, record) = item.map_err(|_| streamed_run_restart())?;
+                self.input.clone_from(&names[input]);
+                apply(self, std::borrow::Cow::Owned(record))?;
+            }
+            return Ok(());
+        }
         let (order, failure) = driving.merged(self.intervals.as_deref())?;
         for (input, record) in order {
             self.input.clone_from(&names[input]);
@@ -31318,7 +31237,7 @@ impl<'p> SvClusterWalker<'p> {
     /// `SVClusterWalker.apply` up to `applyRecord`: the conversion, and `--fast-mode`'s carriers.
     ///
     /// A record the traversal owns gives its genotypes up rather than copying them: it is a
-    /// streamed run's, whose refusals are never shown (see [`Self::streamed_or_whole`]).
+    /// streamed run's, whose refusals are never shown.
     fn member(
         &self,
         record: &mut std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>,
@@ -31382,7 +31301,8 @@ impl<'p> SvClusterWalker<'p> {
     ) -> Outcome {
         let traversed = self.traverse(|walker, mut record| {
             let member = walker.member(&mut record)?;
-            walker.add_and_build(&mut engine, member, &record)
+            walker.add_and_build(&mut engine, member, &record)?;
+            walker.settle(&record, || engine.first_held())
         });
         if let Err(error) = traversed.and_then(|()| self.build_all(engine.flush())) {
             return self.refuse(error);
@@ -31493,10 +31413,54 @@ impl<'p> SvClusterWalker<'p> {
         self.pending.push(gatk_tools::sv_call_record::to_variant(
             &call, alleles, genotypes, filters,
         ));
-        if self.pending.len() >= 1024 {
+        if self.sink.is_none() && self.pending.len() >= 1024 {
             self.encode_pending();
         }
         Ok(())
+    }
+
+    /// Of a streamed run, once in a while: the records built are written up to where one still to
+    /// come may start, which is `record`, just applied, or the first call an engine still holds.
+    fn settle<'m, I: IntoIterator<Item = &'m gatk_tools::sv_collapser::Member>>(
+        &mut self,
+        record: &htsjdk_vcf::variant::VariantContext,
+        held: impl FnOnce() -> I,
+    ) -> Result<(), Thrown> {
+        if self.sink.is_none() || self.pending.len() < 1024 {
+            return Ok(());
+        }
+        let first = (held().into_iter())
+            .map(|member| {
+                let call = &member.call;
+                (
+                    self.contig_index(&call.contig_a),
+                    i64::from(call.position_a),
+                )
+            })
+            .fold((self.contig_index(&record.contig), record.start), Ord::min);
+        self.encode_pending();
+        self.write_settled(first)
+    }
+
+    /// The records built that sort before `end`, written: by contig then start, stably.
+    fn write_settled(&mut self, end: (usize, i64)) -> Result<(), Thrown> {
+        self.built
+            .sort_by_key(|(contig, start, _)| (*contig, *start));
+        let sink = self.sink.as_mut().expect("a streamed run");
+        let settled = (self.built).partition_point(|(contig, start, _)| (*contig, *start) < end);
+        for (contig, start, line) in self.built.drain(..settled) {
+            // A record that belongs among the ones already written needs the whole sort.
+            let (true, Ok(line)) = ((contig, start) >= self.settled, line) else {
+                return Err(streamed_run_restart());
+            };
+            sink.write_line(&line);
+        }
+        self.settled = self.settled.max(end);
+        Ok(())
+    }
+
+    fn contig_index(&self, contig: &str) -> usize {
+        (self.sequences.iter().position(|(name, _)| name == contig)).unwrap_or(usize::MAX)
     }
 
     /// The pending records encoded, each to its own line, in the order they were built.
@@ -31511,11 +31475,7 @@ impl<'p> SvClusterWalker<'p> {
         let mut pending = std::mem::take(&mut self.pending);
         apply_sites_only(self.parser, &mut self.written.clone(), &mut pending);
         for record in pending {
-            let contig = self
-                .sequences
-                .iter()
-                .position(|(name, _)| *name == record.contig)
-                .unwrap_or(usize::MAX);
+            let contig = self.contig_index(&record.contig);
             let start = record.start;
             let mut line = String::new();
             let encoded = match encoder.encode_into(&record, &mut line) {
@@ -31530,8 +31490,11 @@ impl<'p> SvClusterWalker<'p> {
     }
 
     /// `closeTool` after a refusal: the writer was opened with its header, and the sorting buffer
-    /// is never flushed into it.
-    fn refuse(&self, error: Thrown) -> Outcome {
+    /// is never flushed into it. A streamed run leaves the refusal to the whole one.
+    fn refuse(&mut self, error: Thrown) -> Outcome {
+        if self.sink.is_some() {
+            return Err(error);
+        }
         self.write(Vec::new())?;
         Err(error)
     }
@@ -31552,6 +31515,14 @@ impl<'p> SvClusterWalker<'p> {
     /// record in that order the writer refuses is the refusal, and nothing is written.
     fn finish(&mut self) -> Result<(), Thrown> {
         self.encode_pending();
+        if self.sink.is_some() {
+            let written = self.write_settled((usize::MAX, i64::MAX));
+            let sink = self.sink.take().expect("a streamed run");
+            if written.is_err() || !self.built.is_empty() {
+                return Err(streamed_run_restart());
+            }
+            return sink.finish();
+        }
         let mut built = std::mem::take(&mut self.built);
         built.sort_by_key(|(contig, start, _)| (*contig, *start));
         let mut out = self.written.write();
@@ -31573,7 +31544,7 @@ type PloidyTable = Vec<(String, Vec<(String, i32)>)>;
 
 /// `PloidyTable`: the first column names the sample, every other one a contig.
 fn read_ploidy_table(path: &str) -> Result<PloidyTable, Thrown> {
-    let text = std::fs::read_to_string(path).map_err(|_| {
+    let text = gatk_tools::text_input::read_text(path).map_err(|_| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "IO error while reading ploidy table",
@@ -31715,22 +31686,27 @@ pub(crate) fn encode_refusal(error: htsjdk_vcf::encoder::EncodeError) -> Thrown 
     }
 }
 
-/// [`java_variant_context_string`] once the genotypes have been decoded, which is
-/// `toStringDecodeGenotypes`: `GT=` is `GenotypesContext.toString()`, each genotype in sample-name
-/// order as `[sample alleles GQ DP AD PL FT {attributes}]`, the alleles of an unphased genotype
-/// sorted reference first, and every field that is absent left out.
-fn java_variant_context_string_decoded(
-    record: &htsjdk_vcf::variant::VariantContext,
-    source: &str,
-) -> String {
-    let lazy = java_variant_context_string(record, source);
+/// `GenotypesContext.toString()`: each genotype in sample-name order as
+/// `[sample alleles GQ DP AD PL FT {attributes}]`, the alleles of an unphased genotype sorted
+/// reference first, and every field that is absent left out.
+fn decoded_genotypes(record: &htsjdk_vcf::variant::VariantContext) -> String {
     let mut genotypes: Vec<&htsjdk_vcf::variant::Genotype> = record.genotypes.iter().collect();
     genotypes.sort_by(|a, b| a.sample_name.cmp(&b.sample_name));
     let rendered: Vec<String> = genotypes
         .iter()
         .map(|genotype| gatk_tools::variant_annotator_engine::java_genotype_string(genotype))
         .collect();
-    let decoded = format!("[{}]", rendered.join(","));
+    format!("[{}]", rendered.join(","))
+}
+
+/// [`java_variant_context_string`] once the genotypes have been decoded, which is
+/// `toStringDecodeGenotypes`.
+fn java_variant_context_string_decoded(
+    record: &htsjdk_vcf::variant::VariantContext,
+    source: &str,
+) -> String {
+    let lazy = java_variant_context_string(record, source);
+    let decoded = decoded_genotypes(record);
     // Everything but the genotypes is the lazy form's.
     let (head, tail) = lazy
         .split_once(" GT=")
@@ -31832,7 +31808,7 @@ fn load_stratification_engine(
             .map_err(|error| bad_input(error.message()));
     };
 
-    let table_text = std::fs::read_to_string(config)
+    let table_text = gatk_tools::text_input::read_text(config)
         .map_err(|_| gatk("IO error while reading config table".to_string()))?;
     let table =
         gatk_engine::tsv_table::Table::parse(&table_text, config).map_err(|error| Thrown {
@@ -31913,10 +31889,13 @@ fn load_stratification_engine(
 /// * **the consequences are added to the record's own attributes**, each a sorted list of names,
 ///   and `PREDICTED_INTERGENIC` is written whenever a GTF was given, as a flag that a `false` drops.
 pub fn sv_annotate(parser: &Parser) -> Outcome {
-    use gatk_tools::sv_annotate as annotate;
-    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
-    use htsjdk_vcf::variant::Value;
-
+    let streamed = variants_streamed(parser, "SVAnnotate", Calls::Copied, |input| {
+        let (header, annotator) = sv_annotator(parser, &input.file.header).ok()?;
+        Some((header, move |record| annotator(record).ok().map(Some)))
+    });
+    if let Some(written) = streamed {
+        return written.map(|()| None);
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -31926,13 +31905,58 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    let file = parsed_vcf(&input, &text)?;
+    let (mut header, annotator) = sv_annotator(parser, &file.header)?;
+
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
+    let mut failure = None;
+    for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
+        match annotator(record.clone()) {
+            Ok(annotated) => written.push(annotated),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    apply_sites_only(parser, &mut header, &mut written);
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
+    write_variant_output(parser, &output, &out)?;
+    match failure {
+        Some(error) => Err(error),
+        // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
+        None => Ok(None),
+    }
+}
+
+/// `SVAnnotate.onTraversalStart` over the input's header: the output's, and `apply`, which gives a
+/// record back with its consequences.
+#[allow(clippy::type_complexity)]
+fn sv_annotator(
+    parser: &Parser,
+    header_in: &htsjdk_vcf::VcfHeader,
+) -> Result<
+    (
+        htsjdk_vcf::VcfHeader,
+        impl Fn(
+            htsjdk_vcf::variant::VariantContext,
+        ) -> Result<htsjdk_vcf::variant::VariantContext, Thrown>,
+    ),
+    Thrown,
+> {
+    use gatk_tools::sv_annotate as annotate;
+    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
+    use htsjdk_vcf::variant::Value;
+
     let promoter_window = scalar(parser, "promoter-window-length")
         .and_then(|value| value.parse().ok())
         .unwrap_or(1000);
     let max_breakend_len = scalar(parser, "max-breakend-as-cnv-length")
         .and_then(|value| value.parse().ok())
         .unwrap_or(-1);
-    let illegal = |message: String| Thrown::non_user("java.lang.IllegalArgumentException", message);
+    fn illegal(message: String) -> Thrown {
+        Thrown::non_user("java.lang.IllegalArgumentException", message)
+    }
     let refused = |error: annotate::AnnotateError| match error {
         annotate::AnnotateError::CpxWithoutIntervals
         | annotate::AnnotateError::CpxWithoutType
@@ -31941,17 +31965,18 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
             Thrown::non_user("java.lang.NumberFormatException", error.message())
         }
         annotate::AnnotateError::InvalidInterval { .. } => illegal(error.message()),
+        annotate::AnnotateError::Thrown(thrown) => thrown,
     };
 
-    let file = parsed_vcf(&input, &text)?;
-    let contigs: Vec<String> = sequence_dictionary_of(&file.header)
+    let contigs: Vec<String> = sequence_dictionary_of(header_in)
         .into_iter()
         .map(|(name, _)| name)
         .collect();
 
     // `onTraversalStart`: the GTF, then the BED, then the writer.
     let read = |path: &str| {
-        std::fs::read_to_string(path).map_err(|_| {
+        let text = gatk_engine::feature_intervals::read_feature_text(path.as_ref(), path);
+        text.ok_or_else(|| {
             Thrown::user(
                 index_feature_file::Refusal::CouldNotReadInputFile {
                     path: java_absolute_path(path),
@@ -31961,20 +31986,22 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         })
     };
     let gtf = argument(parser, "protein-coding-gtf");
-    let transcripts = match &gtf {
-        Some(path) => annotate::transcripts_from_gtf(&read(path)?, &contigs),
-        None => Vec::new(),
+    let gtf = match &gtf {
+        Some(path) => {
+            let transcripts = annotate::transcripts_from_gtf(&read(path)?, &contigs);
+            Some(annotate::GtfIntervalTrees::new(transcripts, promoter_window).map_err(refused)?)
+        }
+        None => None,
     };
-    for transcript in &transcripts {
-        annotate::promoter_interval(transcript, promoter_window).map_err(refused)?;
-    }
     let bed = argument(parser, "non-coding-bed");
     let non_coding = match &bed {
-        Some(path) => annotate::non_coding_from_bed(&read(path)?, &contigs).map_err(refused)?,
-        None => Vec::new(),
+        Some(path) => Some(annotate::non_coding_tree(
+            annotate::non_coding_from_bed(&read(path)?, &contigs).map_err(refused)?,
+        )),
+        None => None,
     };
 
-    let mut header = file.header.clone();
+    let mut header = header_in.clone();
     let list = |id: &str, text: &str| HeaderLine::Compound {
         key: "INFO".to_string(),
         id: id.to_string(),
@@ -32016,149 +32043,125 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
             .any(|existing| same_compound_id(existing, line))
     });
     header.lines.extend(added);
-    header
-        .lines
-        .extend(default_tool_vcf_header_lines(parser, "SVAnnotate"));
 
-    let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
-        let mut header = header.clone();
-        let mut records = written.to_vec();
-        apply_sites_only(parser, &mut header, &mut records);
-        let out = write_vcf_honouring_lenient(parser, &header, &records)?;
-        write_variant_output(parser, &output, &out)
-    };
-    let attribute = |record: &htsjdk_vcf::variant::VariantContext, key: &str| {
-        record
-            .attributes
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.clone())
-    };
-    let text_of = |value: &Value| match value {
-        Value::Str(text) => text.clone(),
-        other => other.format().unwrap_or_default(),
-    };
-
-    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for record in kept {
-        let outcome = (|| -> Result<htsjdk_vcf::variant::VariantContext, Thrown> {
-            // `getSVType`.
-            let alternates = record.alternate_alleles();
-            if alternates.len() > 1 {
-                let names: Vec<String> = alternates.iter().map(|a| a.display_string()).collect();
-                return Err(illegal(format!(
-                    "Expected single ALT allele, found multiple: [{}]",
-                    names.join(", ")
-                )));
-            }
-            let alt = alternates[0].display_string();
-            let is_breakpoint = alt.len() > 1 && (alt.contains('[') || alt.contains(']'));
-            let sv_type = if is_breakpoint {
-                if attribute(record, "CPX_INTERVALS").is_some() {
-                    annotate::SvType::Cpx
-                } else {
-                    annotate::SvType::Bnd
-                }
-            } else if alternates[0].is_symbolic() {
-                let symbol = alt.replace(['<', '>'], "");
-                let first = symbol.split(':').next().unwrap_or_default().to_string();
-                annotate::sv_type_named(&first).ok_or_else(|| {
-                    illegal(format!(
-                        "No enum constant org.broadinstitute.hellbender.tools.spark.sv.utils.GATKSVVCFConstants.StructuralVariantAnnotationType.{first}"
-                    ))
-                })?
-            } else {
-                return Err(illegal(format!(
-                    "Unexpected ALT allele: {alt}. Expected breakpoint or symbolic ALT allele representing a structural variant record."
-                )));
-            };
-            // `getComplexSubtype`.
-            let complex_type = match attribute(record, "CPX_TYPE") {
-                None => None,
-                Some(value) => {
-                    let name = text_of(&value);
-                    if !gatk_tools::sv_call_record::COMPLEX_SUBTYPES.contains(&name.as_str()) {
-                        let error =
-                            gatk_tools::sv_call_record::SvRecordError::InvalidComplexSubtype {
-                                subtype: name,
-                            };
-                        return Err(illegal(error.message()));
-                    }
-                    annotate::complex_subtype(&name)
-                }
-            };
-            let int = |key: &str, default: i32| -> Result<i32, Thrown> {
-                match attribute(record, key) {
-                    None | Some(Value::Missing) => Ok(default),
-                    Some(value) => {
-                        let text = text_of(&value);
-                        text.parse().map_err(|_| {
-                            Thrown::non_user(
-                                "java.lang.NumberFormatException",
-                                format!("For input string: \"{text}\""),
-                            )
-                        })
-                    }
-                }
-            };
-            let variant = annotate::Variant {
-                id: record.id.clone(),
-                contig: record.contig.clone(),
-                position: record.start as i32,
-                end: record.stop as i32,
-                sv_type,
-                sv_length: int("SVLEN", 0)?,
-                contig2: attribute(record, "CHR2").map(|value| text_of(&value)),
-                end2: match attribute(record, "END2") {
-                    None => None,
-                    Some(_) => Some(int("END2", record.start as i32)?),
-                },
-                strands: attribute(record, "STRANDS").map(|value| text_of(&value)),
-                complex_type,
-                complex_intervals: match attribute(record, "CPX_INTERVALS") {
-                    None => Vec::new(),
-                    Some(Value::List(items)) => items.iter().map(text_of).collect(),
-                    Some(value) => vec![text_of(&value)],
-                },
-            };
-            let annotation = annotate::annotate_structural_variant(
-                &variant,
-                &transcripts,
-                &non_coding,
-                gtf.is_some(),
-                bed.is_some(),
-                promoter_window,
-                max_breakend_len,
-            )
-            .map_err(refused)?;
-            let mut out = record.clone();
-            for (consequence, names) in annotation.consequences {
-                out.attributes.retain(|(key, _)| *key != consequence);
-                out.attributes.push((
-                    consequence,
-                    Value::List(names.into_iter().map(Value::Str).collect()),
-                ));
-            }
-            if let Some(intergenic) = annotation.intergenic {
-                out.attributes
-                    .retain(|(key, _)| key != annotate::INTERGENIC);
-                out.attributes
-                    .push((annotate::INTERGENIC.to_string(), Value::Bool(intergenic)));
-            }
-            Ok(out)
-        })();
-        match outcome {
-            Ok(annotated) => written.push(annotated),
-            Err(error) => {
-                finish(&written)?;
-                return Err(error);
-            }
+    let annotator = move |record: htsjdk_vcf::variant::VariantContext| {
+        let attribute = |record: &htsjdk_vcf::variant::VariantContext, key: &str| {
+            record
+                .attributes
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        };
+        let text_of = |value: &Value| match value {
+            Value::Str(text) => text.clone(),
+            other => other.format().unwrap_or_default(),
+        };
+        // `getSVType`.
+        let alternates = record.alternate_alleles();
+        if alternates.len() > 1 {
+            let names: Vec<String> = alternates.iter().map(|a| a.display_string()).collect();
+            return Err(illegal(format!(
+                "Expected single ALT allele, found multiple: [{}]",
+                names.join(", ")
+            )));
         }
-    }
-    finish(&written)?;
-    // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
-    Ok(None)
+        let alt = alternates[0].display_string();
+        let is_breakpoint = alt.len() > 1 && (alt.contains('[') || alt.contains(']'));
+        let sv_type = if is_breakpoint {
+            if attribute(&record, "CPX_INTERVALS").is_some() {
+                annotate::SvType::Cpx
+            } else {
+                annotate::SvType::Bnd
+            }
+        } else if alternates[0].is_symbolic() {
+            let symbol = alt.replace(['<', '>'], "");
+            let first = symbol.split(':').next().unwrap_or_default().to_string();
+            annotate::sv_type_named(&first).ok_or_else(|| {
+                illegal(format!(
+                    "No enum constant org.broadinstitute.hellbender.tools.spark.sv.utils.GATKSVVCFConstants.StructuralVariantAnnotationType.{first}"
+                ))
+            })?
+        } else {
+            return Err(illegal(format!(
+                "Unexpected ALT allele: {alt}. Expected breakpoint or symbolic ALT allele representing a structural variant record."
+            )));
+        };
+        // `getComplexSubtype`.
+        let complex_type = match attribute(&record, "CPX_TYPE") {
+            None => None,
+            Some(value) => {
+                let name = text_of(&value);
+                if !gatk_tools::sv_call_record::COMPLEX_SUBTYPES.contains(&name.as_str()) {
+                    let error = gatk_tools::sv_call_record::SvRecordError::InvalidComplexSubtype {
+                        subtype: name,
+                    };
+                    return Err(illegal(error.message()));
+                }
+                annotate::complex_subtype(&name)
+            }
+        };
+        let int = |key: &str, default: i32| -> Result<i32, Thrown> {
+            match attribute(&record, key) {
+                None | Some(Value::Missing) => Ok(default),
+                Some(value) => {
+                    let text = text_of(&value);
+                    text.parse().map_err(|_| {
+                        Thrown::non_user(
+                            "java.lang.NumberFormatException",
+                            format!("For input string: \"{text}\""),
+                        )
+                    })
+                }
+            }
+        };
+        let variant = annotate::Variant {
+            id: record.id.clone(),
+            contig: record.contig.clone(),
+            position: record.start as i32,
+            end: record.stop as i32,
+            sv_type,
+            sv_length: int("SVLEN", 0)?,
+            contig2: attribute(&record, "CHR2").map(|value| text_of(&value)),
+            end2: match attribute(&record, "END2") {
+                None => None,
+                Some(_) => Some(int("END2", record.start as i32)?),
+            },
+            strands: attribute(&record, "STRANDS").map(|value| text_of(&value)),
+            complex_type,
+            complex_intervals: match attribute(&record, "CPX_INTERVALS") {
+                None => Vec::new(),
+                Some(Value::List(items)) => items.iter().map(text_of).collect(),
+                Some(value) => vec![text_of(&value)],
+            },
+        };
+        if gtf.is_some() || non_coding.is_some() {
+            annotate::off_the_trees(&variant, max_breakend_len, gtf.is_some(), &contigs)
+                .map_err(refused)?;
+        }
+        let annotation = annotate::annotate_structural_variant(
+            &variant,
+            gtf.as_ref(),
+            non_coding.as_ref(),
+            max_breakend_len,
+        )
+        .map_err(refused)?;
+        let mut out = record;
+        for (consequence, names) in annotation.consequences {
+            out.attributes.retain(|(key, _)| *key != consequence);
+            out.attributes.push((
+                consequence,
+                Value::List(names.into_iter().map(Value::Str).collect()),
+            ));
+        }
+        if let Some(intergenic) = annotation.intergenic {
+            out.attributes
+                .retain(|(key, _)| key != annotate::INTERGENIC);
+            out.attributes
+                .push((annotate::INTERGENIC.to_string(), Value::Bool(intergenic)));
+        }
+        Ok(out)
+    };
+    Ok((header, annotator))
 }
 
 /// `ReferenceBlockConcordance`: two GVCFs' reference blocks as three histograms.
@@ -32191,8 +32194,8 @@ fn reference_block_concordance_run(parser: &Parser, stream: bool) -> Outcome {
     let eval_histogram = required("eval-block-histogram")?;
     let concordance_histogram = required("confidence-concordance-histogram")?;
 
-    let mut truth_input = VcfInput::open(&truth_path, stream, read_concordance_vcf)?;
-    let mut eval_input = VcfInput::open(&eval_path, stream, read_concordance_vcf)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
     let traversal = truth_input.dictionary();
     let dictionary: Vec<String> = traversal
         .sequences
@@ -32461,10 +32464,14 @@ pub fn combine_segment_breakpoints(parser: &Parser) -> Outcome {
 /// * **every record's one genotype carries EVERY allele of the site** and the M2 depths, or MC3's
 ///   `NREF`/`NALT` where M2 has no record.
 pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
+    streamed_first(|stream| merge_mutect2_calls_run(parser, stream))
+}
+
+fn merge_mutect2_calls_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_engine::concordance_walker::ConcordanceState;
     use gatk_tools::merge_mutect2_mc3 as mc3;
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
-    use htsjdk_vcf::variant::Value;
+    use htsjdk_vcf::variant::{Value, VariantContext};
 
     let _ = resolve_read_filters(parser, "MergeMutect2CallsWithMC3")?;
     let required = |name: &str| {
@@ -32477,44 +32484,17 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
     let truth_path = required("truth")?;
     let eval_path = required("evaluation")?;
     let output = required("output")?;
-    let read_vcf = |path: &str| -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: path.to_string(),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        parsed_vcf(path, &text)
-    };
-    let truth_file = read_vcf(&truth_path)?;
-    let eval_file = read_vcf(&eval_path)?;
-    let truth_dictionary = vcf_dictionary(&truth_file.header.write());
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
+    let truth_dictionary = vcf_dictionary(&truth_input.text);
     let intervals = concordance_walker_startup(parser, &truth_path, &eval_path, truth_dictionary)?;
-    let dictionary: Vec<String> = sequence_dictionary_of(&truth_file.header)
+    let dictionary: Vec<String> = sequence_dictionary_of(&truth_input.file.header)
         .into_iter()
         .map(|(name, _)| name)
         .collect();
 
     // `onTraversalStart`.
-    let tumor = eval_file
-        .header
+    let tumor = (eval_input.file.header)
         .lines
         .iter()
         .find_map(|line| match line {
@@ -32527,7 +32507,7 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
                 "Cannot invoke \"htsjdk.variant.vcf.VCFHeaderLine.getValue()\" because the return value of \"htsjdk.variant.vcf.VCFHeader.getMetaDataLine(String)\" is null",
             )
         })?;
-    let mut header = truth_file.header.clone();
+    let mut header = truth_input.file.header.clone();
     let compound = |key: &str, id: &str, number: Cardinality, line_type: LineType, text: &str| {
         HeaderLine::Compound {
             key: key.to_string(),
@@ -32577,62 +32557,14 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
     }
     header.samples = vec![tumor.clone()];
 
-    // The walk, with no filter on either side.
-    let loci = |file: &htsjdk_vcf::reader::VcfFile| -> Vec<ConcordanceLocus> {
-        file.records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| {
-                in_traversal(
-                    intervals.as_deref(),
-                    &record.contig,
-                    record.start as i32,
-                    record.stop as i32,
-                )
-            })
-            .map(|(index, record)| ConcordanceLocus {
-                index,
-                contig: record.contig.clone(),
-                start: record.start as i32,
-                filtered: record.is_filtered(),
-            })
-            .collect()
+    let missing_genotype = || {
+        Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"htsjdk.variant.variantcontext.Genotype.getAD()\" because the return value of \"htsjdk.variant.variantcontext.VariantContext.getGenotype(String)\" is null",
+        )
     };
-    // The walk answers with positions in these lists, which `-L` has thinned out of the files.
-    let truth_loci = loci(&truth_file);
-    let eval_loci = loci(&eval_file);
-    let steps = gatk_engine::concordance_walker::concordance(
-        &truth_loci,
-        &eval_loci,
-        &dictionary,
-        |truth, eval| {
-            let truth = &truth_file.records[truth.index];
-            let eval = &eval_file.records[eval.index];
-            match truth.alternate_alleles().first() {
-                None => false,
-                Some(alternate) => {
-                    truth.reference() == eval.reference()
-                        && eval.alternate_alleles().contains(alternate)
-                }
-            }
-        },
-    );
-
-    let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
-        let mut header = header.clone();
-        let mut records = written.to_vec();
-        apply_sites_only(parser, &mut header, &mut records);
-        let out = write_vcf_honouring_lenient(parser, &header, &records)?;
-        write_variant_output(parser, &output, &out)
-    };
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for step in steps {
-        let truth = step
-            .truth
-            .map(|index| &truth_file.records[truth_loci[index].index]);
-        let eval = step
-            .eval
-            .map(|index| &eval_file.records[eval_loci[index].index]);
+    // What a step of the walk writes.
+    let merged = |truth: Option<&VariantContext>, eval: Option<&VariantContext>, state| {
         let int_attribute = |record: &htsjdk_vcf::variant::VariantContext, key: &str| {
             record
                 .attributes
@@ -32643,16 +32575,11 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
                 .unwrap_or(0)
         };
         let depths = match eval {
-            Some(eval) => {
-                let Some(genotype) = eval.genotypes.iter().find(|g| g.sample_name == tumor) else {
-                    finish(&written)?;
-                    return Err(Thrown::non_user(
-                        "java.lang.NullPointerException",
-                        "Cannot invoke \"htsjdk.variant.variantcontext.Genotype.getAD()\" because the return value of \"htsjdk.variant.variantcontext.VariantContext.getGenotype(String)\" is null",
-                    ));
-                };
-                genotype.ad.clone()
-            }
+            Some(eval) => (eval.genotypes.iter())
+                .find(|genotype| genotype.sample_name == tumor)
+                .ok_or_else(missing_genotype)?
+                .ad
+                .clone(),
             None => {
                 let truth = truth.expect("a step with no eval has truth");
                 Some(vec![
@@ -32681,7 +32608,7 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
                 .push((mc3::CENTERS_KEY.to_string(), Value::List(centers)));
             out
         };
-        let record = match step.state {
+        let record = match state {
             ConcordanceState::TruePositive => Some(with_center(truth.expect("truth"))),
             ConcordanceState::FalsePositive => {
                 let m2 = eval.expect("eval");
@@ -32701,7 +32628,9 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
             ConcordanceState::FilteredTrueNegative => None,
             ConcordanceState::FilteredFalseNegative => {
                 let mut out = with_center(truth.expect("truth"));
+                // The codec's `new HashSet<>(filters)`, whose order the list takes.
                 let filters = eval.expect("eval").filters.clone().unwrap_or_default();
+                let filters = gatk_engine::java_hash::hash_set_order(&filters).unwrap_or(filters);
                 out.attributes.push((
                     mc3::M2_FILTERS_KEY.to_string(),
                     Value::List(filters.into_iter().map(Value::Str).collect()),
@@ -32709,12 +32638,52 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
                 Some(out)
             }
         };
-        if let Some(mut record) = record {
+        Ok::<_, Thrown>(record.map(|mut record| {
             record.genotypes = vec![genotype].into();
-            written.push(record);
-        }
+            record
+        }))
+    };
+
+    if stream && !streams_to(parser, &output, &header) {
+        return Err(streamed_run_restart());
     }
-    finish(&written)?;
+
+    // The walk, with no filter on either side.
+    apply_sites_only(parser, &mut header, &mut []);
+    let mut sink = stream.then(|| RecordSink::open(parser, &output, &header));
+    let mut written: Vec<VariantContext> = Vec::new();
+    let walked = gatk_engine::concordance_walker::concordance_stream(
+        truth_input.traversed(intervals.as_deref(), Calls::Skipped)?,
+        eval_input.traversed(intervals.as_deref(), Calls::Read)?,
+        &dictionary,
+        |truth, eval| match truth.alternate_alleles().first() {
+            None => false,
+            Some(alternate) => {
+                truth.reference() == eval.reference()
+                    && eval.alternate_alleles().contains(alternate)
+            }
+        },
+        |truth, eval, state| {
+            written.extend(merged(truth.as_ref(), eval.as_ref(), state)?);
+            if let Some(sink) = &mut sink {
+                if !sink.write(&mut written, &|_| true) {
+                    return Err(streamed_run_restart());
+                }
+            }
+            Ok(())
+        },
+    );
+    if let Some(sink) = sink {
+        return match walked {
+            Ok(()) => sink.finish(),
+            Err(_) => sink.restart(),
+        };
+    }
+    // `closeTool` closes the writer over what it was given, whatever ended the walk.
+    apply_sites_only(parser, &mut header, &mut written);
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
+    write_variant_output(parser, &output, &out)?;
+    walked?;
     // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
     Ok(None)
 }
@@ -32735,9 +32704,30 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
 ///   filters when none did.
 pub fn filter_funcotations(parser: &Parser) -> Outcome {
     use gatk_tools::filter_funcotations as ff;
-    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
-    use htsjdk_vcf::variant::Value;
 
+    // The two passes are two readings of the file.
+    let streamed = variants_streamed(parser, "FilterFuncotations", Calls::Copied, |input| {
+        let (header, filters) = FuncotationFilters::start(parser, &input.file.header).ok()?;
+        let mut hets = ff::CompoundHets::new(filters.reference);
+        input.each(|record| {
+            let transcripts = filters.transcripts_of(&record).ok()?;
+            hets.add(
+                &filters.variant_of(&record, &transcripts).ok()?,
+                &transcripts,
+            );
+            Some(())
+        })?;
+        let compound = hets.variants();
+        Some((header, move |record| {
+            let transcripts = filters.transcripts_of(&record).ok()?;
+            let variant = filters.variant_of(&record, &transcripts).ok()?;
+            let out = filters.apply(record, &variant, &transcripts, &compound);
+            out.ok().map(Some)
+        }))
+    });
+    if let Some(written) = streamed {
+        return written.map(|()| None);
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -32747,58 +32737,8 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let reference = match scalar(parser, "ref-version").as_deref() {
-        Some("hg38") => ff::Reference::Hg38,
-        Some("hg19") => ff::Reference::Hg19,
-        _ => ff::Reference::B37,
-    };
-    let source = match scalar(parser, "allele-frequency-data-source").as_deref() {
-        Some("gnomad") => ff::AlleleFrequencySource::Gnomad,
-        _ => ff::AlleleFrequencySource::Exac,
-    };
-
     let file = parsed_vcf(&input, &text)?;
-    let description = file.header.lines.iter().find_map(|line| match line {
-        HeaderLine::Compound {
-            key,
-            id,
-            description,
-            ..
-        } if key == "INFO" && id == "FUNCOTATION" => Some(description.clone()),
-        _ => None,
-    });
-    let Some(description) = description else {
-        return Err(bad_input(
-            "Could not extract Funcotation keys from FUNCOTATION field in input VCF header."
-                .to_string(),
-        ));
-    };
-    let keys =
-        gatk_tools::funcotator::extract_funcotator_keys_from_header_description(&description);
-    let mut header = file.header.clone();
-    if !header.has_filter_line(ff::NOT_CLINSIG_FILTER) {
-        header.lines.push(HeaderLine::Filter {
-            id: ff::NOT_CLINSIG_FILTER.to_string(),
-            description: "Filter for clinically insignificant variants.".to_string(),
-        });
-    }
-    let clinsig = HeaderLine::Compound {
-        key: "INFO".to_string(),
-        id: ff::CLINSIG_INFO_KEY.to_string(),
-        number: Cardinality::Fixed(1),
-        line_type: LineType::String,
-        description:
-            "Rule(s) which caused this annotation to be flagged as clinically significant."
-                .to_string(),
-        extra: Vec::new(),
-    };
-    if !header
-        .lines
-        .iter()
-        .any(|line| same_compound_id(line, &clinsig))
-    {
-        header.lines.push(clinsig);
-    }
+    let (header, filters) = FuncotationFilters::start(parser, &file.header)?;
     let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
         let mut header = header.clone();
         let mut records = written.to_vec();
@@ -32807,60 +32747,189 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
         write_variant_output(parser, &output, &out)
     };
 
-    // `createAlleleToFuncotationMapFromFuncotationVcfAttribute`, one list per alternate, then the
-    // transcripts of all of them.
-    let transcripts_of =
-        |record: &htsjdk_vcf::variant::VariantContext| -> Result<Vec<ff::Funcotations>, Thrown> {
-            let values: Vec<String> = match record
-                .attributes
+    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
+    // The first pass: every record's transcripts, for the compound het rule.
+    let mut first_pass: Vec<(ff::Variant, Vec<ff::Funcotations>)> = Vec::new();
+    for record in &kept {
+        let read = filters.transcripts_of(record).and_then(|transcripts| {
+            let variant = filters.variant_of(record, &transcripts)?;
+            Ok((variant, transcripts))
+        });
+        match read {
+            Ok(read) => first_pass.push(read),
+            Err(error) => {
+                finish(&[])?;
+                return Err(error);
+            }
+        }
+    }
+    let compound = ff::compound_het_variants(&first_pass, filters.reference);
+
+    // The second pass.
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
+    for (record, (variant, transcripts)) in kept.iter().zip(&first_pass) {
+        match filters.apply((*record).clone(), variant, transcripts, &compound) {
+            Ok(out) => written.push(out),
+            Err(error) => {
+                finish(&written)?;
+                return Err(error);
+            }
+        }
+    }
+    finish(&written)?;
+    // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
+    Ok(None)
+}
+
+/// What `FilterFuncotations` reads from its arguments and its input's header, and its two passes'
+/// work on one record.
+struct FuncotationFilters {
+    keys: Vec<String>,
+    reference: gatk_tools::filter_funcotations::Reference,
+    source: gatk_tools::filter_funcotations::AlleleFrequencySource,
+}
+
+impl FuncotationFilters {
+    /// The output's header, and the filters.
+    fn start(
+        parser: &Parser,
+        header_in: &htsjdk_vcf::VcfHeader,
+    ) -> Result<(htsjdk_vcf::VcfHeader, Self), Thrown> {
+        use gatk_tools::filter_funcotations as ff;
+        use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
+
+        let reference = match scalar(parser, "ref-version").as_deref() {
+            Some("hg38") => ff::Reference::Hg38,
+            Some("hg19") => ff::Reference::Hg19,
+            _ => ff::Reference::B37,
+        };
+        let source = match scalar(parser, "allele-frequency-data-source").as_deref() {
+            Some("gnomad") => ff::AlleleFrequencySource::Gnomad,
+            _ => ff::AlleleFrequencySource::Exac,
+        };
+        let description = header_in.lines.iter().find_map(|line| match line {
+            HeaderLine::Compound {
+                key,
+                id,
+                description,
+                ..
+            } if key == "INFO" && id == "FUNCOTATION" => Some(description.clone()),
+            _ => None,
+        });
+        let Some(description) = description else {
+            return Err(bad_input(
+                "Could not extract Funcotation keys from FUNCOTATION field in input VCF header."
+                    .to_string(),
+            ));
+        };
+        let keys =
+            gatk_tools::funcotator::extract_funcotator_keys_from_header_description(&description);
+        let mut header = header_in.clone();
+        if !header.has_filter_line(ff::NOT_CLINSIG_FILTER) {
+            header.lines.push(HeaderLine::Filter {
+                id: ff::NOT_CLINSIG_FILTER.to_string(),
+                description: "Filter for clinically insignificant variants.".to_string(),
+            });
+        }
+        let clinsig = HeaderLine::Compound {
+            key: "INFO".to_string(),
+            id: ff::CLINSIG_INFO_KEY.to_string(),
+            number: Cardinality::Fixed(1),
+            line_type: LineType::String,
+            description:
+                "Rule(s) which caused this annotation to be flagged as clinically significant."
+                    .to_string(),
+            extra: Vec::new(),
+        };
+        if !header
+            .lines
+            .iter()
+            .any(|line| same_compound_id(line, &clinsig))
+        {
+            header.lines.push(clinsig);
+        }
+        let filters = FuncotationFilters {
+            keys,
+            reference,
+            source,
+        };
+        Ok((header, filters))
+    }
+
+    /// `createAlleleToFuncotationMapFromFuncotationVcfAttribute`, one list per alternate, then the
+    /// transcripts of all of them.
+    fn transcripts_of(
+        &self,
+        record: &htsjdk_vcf::variant::VariantContext,
+    ) -> Result<Vec<gatk_tools::filter_funcotations::Funcotations>, Thrown> {
+        use gatk_tools::filter_funcotations as ff;
+        use htsjdk_vcf::variant::Value;
+        let values: Vec<String> = match record
+            .attributes
+            .iter()
+            .find(|(name, _)| name == "FUNCOTATION")
+            .map(|(_, value)| value)
+        {
+            None => Vec::new(),
+            Some(Value::List(items)) => items
                 .iter()
-                .find(|(name, _)| name == "FUNCOTATION")
-                .map(|(_, value)| value)
-            {
-                None => Vec::new(),
-                Some(Value::List(items)) => items
-                    .iter()
-                    .map(|item| item.format().unwrap_or_default())
-                    .collect(),
-                Some(value) => vec![value.format().unwrap_or_default()],
-            };
-            if values.len() != record.alternate_alleles().len() {
-                return Err(Thrown::non_user(
+                .map(|item| item.format().unwrap_or_default())
+                .collect(),
+            Some(value) => vec![value.format().unwrap_or_default()],
+        };
+        if values.len() != record.alternate_alleles().len() {
+            return Err(Thrown::non_user(
                 "org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException",
                 "Could not parse FUNCOTATION field properly.",
             ));
-            }
-            let mut transcripts = Vec::new();
-            for value in values {
-                for transcript in value.split("]#[").filter(|part| !part.is_empty()) {
-                    let mut fields: Vec<&str> = transcript.split('|').collect();
-                    if let Some(first) = fields.first_mut() {
-                        *first = first.strip_prefix('[').unwrap_or(first);
-                    }
-                    if let Some(last) = fields.last_mut() {
-                        *last = last.strip_suffix(']').unwrap_or(last);
-                    }
-                    if fields.len() != keys.len() {
-                        return Err(Thrown::non_user(
+        }
+        let mut transcripts = Vec::new();
+        for value in values {
+            for transcript in value.split("]#[").filter(|part| !part.is_empty()) {
+                let mut fields: Vec<&str> = transcript.split('|').collect();
+                if let Some(first) = fields.first_mut() {
+                    *first = first.strip_prefix('[').unwrap_or(first);
+                }
+                if let Some(last) = fields.last_mut() {
+                    *last = last.strip_suffix(']').unwrap_or(last);
+                }
+                if fields.len() != self.keys.len() {
+                    return Err(Thrown::non_user(
                         "org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException",
                         format!(
                             "Cannot parse the funcotation attribute.  Num values: {}   Num keys: {}",
                             fields.len(),
-                            keys.len()
+                            self.keys.len()
                         ),
                     ));
-                    }
-                    let pairs: Vec<(&str, &str)> = keys
-                        .iter()
-                        .map(String::as_str)
-                        .zip(fields.iter().copied())
-                        .collect();
-                    transcripts.push(ff::Funcotations::new(&pairs));
                 }
+                let pairs: Vec<(&str, &str)> = self
+                    .keys
+                    .iter()
+                    .map(String::as_str)
+                    .zip(fields.iter().copied())
+                    .collect();
+                transcripts.push(ff::Funcotations::new(&pairs));
             }
-            Ok(transcripts)
+        }
+        Ok(transcripts)
+    }
+
+    /// The record as the rules see it. Its genotypes are read only for a gene the `AR` rules ask
+    /// about: a record whose genotypes were read is written with its FORMAT sorted anew, and any
+    /// other as the file has it.
+    fn variant_of(
+        &self,
+        record: &htsjdk_vcf::variant::VariantContext,
+        transcripts: &[gatk_tools::filter_funcotations::Funcotations],
+    ) -> Result<gatk_tools::filter_funcotations::Variant, Thrown> {
+        use gatk_tools::filter_funcotations as ff;
+        let genotypes = if ff::names_recessive_gene(transcripts, self.reference) {
+            (record.genotypes.try_get())
+                .map_err(|error| Thrown::of_class(error.class, error.message))?
+        } else {
+            &[]
         };
-    let variant_of = |record: &htsjdk_vcf::variant::VariantContext| {
         let het = |g: &htsjdk_vcf::variant::Genotype| {
             g.alleles.len() > 1
                 && g.alleles.iter().all(|a| !a.is_no_call())
@@ -32873,7 +32942,7 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
                     .all(|a| !a.is_no_call() && !a.is_reference())
                 && g.alleles.iter().all(|a| *a == g.alleles[0])
         };
-        ff::Variant {
+        Ok(ff::Variant {
             contig: record.contig.clone(),
             start: record.start as i32,
             end: record.stop as i32,
@@ -32883,59 +32952,40 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
                 .iter()
                 .map(|a| a.display_string())
                 .collect(),
-            het_count: record.genotypes.iter().filter(|g| het(g)).count() as i32,
-            hom_var_count: record.genotypes.iter().filter(|g| hom_var(g)).count() as i32,
-        }
-    };
-
-    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    // The first pass: every record's transcripts, for the compound het rule.
-    let mut first_pass: Vec<(ff::Variant, Vec<ff::Funcotations>)> = Vec::new();
-    for record in &kept {
-        match transcripts_of(record) {
-            Ok(transcripts) => first_pass.push((variant_of(record), transcripts)),
-            Err(error) => {
-                finish(&[])?;
-                return Err(error);
-            }
-        }
+            het_count: genotypes.iter().filter(|g| het(g)).count() as i32,
+            hom_var_count: genotypes.iter().filter(|g| hom_var(g)).count() as i32,
+        })
     }
-    let compound = ff::compound_het_variants(&first_pass, reference);
 
-    // The second pass.
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for (record, (variant, transcripts)) in kept.iter().zip(&first_pass) {
+    /// The second pass over a record, whose `CLINSIG` and filter are the rules it matches.
+    fn apply(
+        &self,
+        mut record: htsjdk_vcf::variant::VariantContext,
+        variant: &gatk_tools::filter_funcotations::Variant,
+        transcripts: &[gatk_tools::filter_funcotations::Funcotations],
+        compound: &[gatk_tools::filter_funcotations::VariantKey],
+    ) -> Result<htsjdk_vcf::variant::VariantContext, Thrown> {
+        use gatk_tools::filter_funcotations as ff;
         let matching =
-            match ff::matching_filters(transcripts, variant, reference, source, &compound) {
-                Ok(matching) => matching,
-                Err(error) => {
-                    finish(&written)?;
-                    return Err(Thrown::non_user(
-                        "java.lang.NumberFormatException",
-                        error.message(),
-                    ));
-                }
-            };
+            ff::matching_filters(transcripts, variant, self.reference, self.source, compound)
+                .map_err(|error| {
+                    Thrown::non_user("java.lang.NumberFormatException", error.message())
+                })?;
         let (value, significant) = ff::clinsig(&matching);
-        let mut out = (*record).clone();
-        out.attributes
-            .retain(|(name, _)| name != ff::CLINSIG_INFO_KEY);
-        out.attributes
-            .push((ff::CLINSIG_INFO_KEY.to_string(), Value::Str(value)));
-        out.filters = if significant {
-            Some(Vec::new())
-        } else {
-            let mut filters = out.filters.clone().unwrap_or_default();
-            if !filters.iter().any(|f| f == ff::NOT_CLINSIG_FILTER) {
-                filters.push(ff::NOT_CLINSIG_FILTER.to_string());
-            }
-            Some(filters)
-        };
-        written.push(out);
+        (record.attributes).retain(|(name, _)| name != ff::CLINSIG_INFO_KEY);
+        record.attributes.push((
+            ff::CLINSIG_INFO_KEY.to_string(),
+            htsjdk_vcf::variant::Value::Str(value),
+        ));
+        let mut filters = record.filters.take().unwrap_or_default();
+        if significant {
+            filters.clear();
+        } else if !filters.iter().any(|f| f == ff::NOT_CLINSIG_FILTER) {
+            filters.push(ff::NOT_CLINSIG_FILTER.to_string());
+        }
+        record.filters = Some(filters);
+        Ok(record)
     }
-    finish(&written)?;
-    // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
-    Ok(None)
 }
 
 /// `AnalyzeCovariates`: up to three BQSR reports folded into the csv the plotting script reads.
@@ -33022,8 +33072,7 @@ pub fn analyze_covariates(parser: &Parser) -> Outcome {
         Vec::new();
     for (role, value) in [("BQSR", &bqsr), ("Before", &before), ("After", &after)] {
         let Some(path) = value else { continue };
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+        let text = read_recalibration_table(path)?;
         let report = gatk_engine::recalibration_report::RecalibrationReport::parse(&text)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
         parsed_reports.push((role, report));
@@ -33177,6 +33226,7 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument orf was missing: Argument 'orf' is required")
     })?;
     let defaults = asm::Settings::default();
+    let write_rejected_reads = flag(parser, "write-rejected-reads");
     let settings = asm::Settings {
         min_q: number_or(parser, "min-q", defaults.min_q),
         min_length: number_or(parser, "min-length", defaults.min_length),
@@ -33193,7 +33243,7 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
             .unwrap_or(defaults.codon_translation),
         paired_mode: flag(parser, "paired-mode"),
         dont_ignore_disjoint_pairs: flag(parser, "dont-ignore-disjoint-pairs"),
-        write_rejected_reads: flag(parser, "write-rejected-reads"),
+        write_rejected_reads,
     };
     let thrown = |error: asm::AsmError| match error {
         asm::AsmError::User(message) => Thrown::user(message),
@@ -33216,15 +33266,27 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
     };
     let mut run = asm::Run::start(settings, coordinate_sorted, contigs, &bases).map_err(thrown)?;
 
-    let reads = source.iter_all().map_err(reads_traversal_error)?;
-    run.traverse(reads).map_err(thrown)?;
-
-    // `onTraversalSuccess`: the eight reports in their order, then the rejected reads' writer is
-    // closed.
-    for (suffix, text) in run.reports().map_err(thrown)? {
-        write_file(&format!("{prefix}{suffix}"), text.as_bytes())?;
-    }
-    if let Some(rejected) = run.rejected_reads() {
+    // The pass goes on as its rejected reads are asked for, by the writer or by the loop. What
+    // stops it, the input's refusal before the tool's own, is kept for after the writer.
+    let refusal = std::cell::RefCell::new(None);
+    let mut reads = source.records_all().map_err(reads_traversal_error)?;
+    let pass = run.traverse(std::iter::from_fn(|| match reads.next()? {
+        Ok(read) => Some(read),
+        Err(error) => {
+            *refusal.borrow_mut() = Some(reads_traversal_error(error));
+            None
+        }
+    }));
+    let stopped = || (refusal.borrow().is_some()).then(|| Err(gatk_tools::sam_output::refused()));
+    let mut rejected = pass
+        .map(|read| {
+            read.map_err(|error| {
+                refusal.borrow_mut().get_or_insert_with(|| thrown(error));
+                gatk_tools::sam_output::refused()
+            })
+        })
+        .chain(std::iter::once_with(stopped).flatten());
+    let written = if write_rejected_reads {
         let command_line = crate::command_line::expanded("AnalyzeSaturationMutagenesis", parser);
         let options = gatk_tools::sam_output::Options {
             intervals: Vec::new(),
@@ -33238,16 +33300,21 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
         let mut out_header =
             gatk_tools::sam_output::header_for_sam_writer(&header, asm::TOOL_NAME, &options);
         out_header.attributes.set("SO", "unsorted");
-        let (level, deflater) = output_compression(parser);
-        let (bytes, bai) = gatk_tools::sam_output::write_records_with(
-            &out_header,
-            rejected,
-            false,
-            level,
-            deflater,
-        )
-        .map_err(reads_traversal_error)?;
-        write_bam(parser, &format!("{prefix}.rejected.bam"), &bytes, bai)?;
+        let output = format!("{prefix}.rejected.bam");
+        write_read_stream(parser, &output, &out_header, &mut rejected, false)
+    } else {
+        rejected.by_ref().for_each(drop);
+        Ok(None)
+    };
+    drop(rejected);
+    if let Some(refusal) = refusal.into_inner() {
+        return Err(refusal);
+    }
+    written?;
+
+    // `onTraversalSuccess`: the eight reports in their order.
+    for (suffix, text) in run.reports().map_err(thrown)? {
+        write_file(&format!("{prefix}{suffix}"), text.as_bytes())?;
     }
     Ok(None)
 }
@@ -33751,21 +33818,6 @@ pub fn bwa_mem_index_image_creator(parser: &Parser) -> Outcome {
     })?;
     let output = argument(parser, "output").unwrap_or_else(|| tool::default_output(&input));
 
-    // `CommandLineProgram.instanceMainPostParseArgs` judges `--tmp-dir` before `doWork` runs:
-    // it must be a directory this process can read and write.
-    if let Some(tmp) = argument(parser, "tmp-dir") {
-        let usable = std::fs::metadata(&tmp)
-            .map(|m| m.is_dir() && !m.permissions().readonly())
-            .unwrap_or(false);
-        if !usable {
-            return Err(Thrown::user(format!(
-                "Failure working with the tmp directory {tmp}. Try changing the tmp dir with with \
-                 --tmp-dir on the command line.  Exact error was should exist and have read/write \
-                 access"
-            )));
-        }
-    }
-
     // `assertLooksLikeFastaFile`: the extension, then a non-empty readable regular file, then a
     // `>` as the first non-space character.
     tool::check_extension(&input)
@@ -33869,10 +33921,17 @@ pub use interpreter_tools_runner::{
     score_variant_annotations, train_variant_annotations_model,
 };
 
+#[path = "runners_cram_decode.rs"]
+mod cram_decode;
 /// `FilterAlignmentArtifacts`: calls whose supporting reads map as well elsewhere.
 #[path = "runners_filter_alignment_artifacts.rs"]
 mod filter_alignment_artifacts_runner;
+#[path = "runners_known_sites.rs"]
+mod known_sites;
+#[path = "runners_reads_input.rs"]
+pub(crate) mod reads_input;
 pub use filter_alignment_artifacts_runner::filter_alignment_artifacts;
+use reads_input::open_reads;
 
 /// `StructuralVariantDiscoverer`: a read walker over the alignments of assembled contigs.
 ///
@@ -33980,7 +34039,7 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
     // The traversal: every read the filters keep, in file order.
     let filter = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let reads: Vec<ContigRead> = records
         .iter()
         .map(|record| {
@@ -34034,7 +34093,7 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
             .query(&trimmed.contig, trimmed.start, trimmed.end)
             .map_err(|error| SvError::new(PORT_FAILURE, format!("{error:?}")))
     };
-    let variants = svd::discover(
+    let Some(variants) = svd::discover(
         &reads,
         &dictionary,
         &canonical,
@@ -34042,7 +34101,13 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
         &arguments,
         &mut bases,
     )
-    .map_err(thrown)?;
+    .map_err(thrown)?
+    else {
+        spark_runners::sv_discovery_with_complex(
+            parser, TOOL, &header, &records, &canonical, &output,
+        )?;
+        return Ok(None);
+    };
 
     let default_lines: Vec<String> = default_tool_vcf_header_lines(parser, TOOL)
         .iter()
@@ -34090,7 +34155,9 @@ mod on_the_fly_index_tests {
 }
 
 #[cfg(test)]
-mod dbsnp_cursor_tests {
+mod records_at_tests {
+    use super::*;
+
     /// The sites come in the reference's order, whatever the file's: a contig the file lacks, or
     /// one asked about ahead of its first record, where htsjdk's index holds 0, loses no record.
     #[test]
@@ -34119,13 +34186,20 @@ mod dbsnp_cursor_tests {
             let path = path.display().to_string();
             let args = ["IndexFeatureFile", "-I", &path].map(str::to_string);
             assert_eq!(crate::run(&args).status, 0);
-            let cursor = super::dbsnp_cursor(&path).expect("a cursor");
-            let found =
-                |contig, start| cursor.starting_at(contig, start).expect("no refusal").len();
-            assert_eq!(found("chr1", 40_000), usize::from(order[0] == "chr1"));
-            assert_eq!(found("chr2", 40_000), on_chr2, "{order:?}");
-            assert_eq!(found("chr10", 5_000), 0, "{order:?}");
-            assert_eq!(found("chr10", 40_000), 1, "{order:?}");
+            for for_reads in [false, true] {
+                let input = feature_queries::VariantInput::open(&path).expect("a VCF");
+                let records = SideVariants::Vcf(input).records_at(for_reads, &Refused::default());
+                let found = |contig, start| {
+                    records(contig, (start - 200, start + 200), start)
+                        .expect("no refusal")
+                        .len()
+                };
+                assert_eq!(found("chr1", 40_000), usize::from(order[0] == "chr1"));
+                assert_eq!(found("chr2", 40_000), on_chr2, "{order:?}");
+                assert_eq!(found("chr10", 5_000), 0, "{order:?}");
+                assert_eq!(found("chr10", 40_000), 1, "{order:?}");
+                assert_eq!(found("chr10", 40_001), 0, "{order:?}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -34254,11 +34328,105 @@ mod dictionary_path_tests {
             ("/r/hg38.fasta.gz", "/r/hg38.dict"),
             ("/r/hg38.fasta", "/r/hg38.dict"),
             ("/r/chr1.fa.gz", "/r/chr1.dict"),
-            ("/r/hg38.20.21.2bit", "/r/hg38.20.21.dict"),
         ] {
             assert_eq!(super::dictionary_path(reference).unwrap(), dictionary);
         }
         assert!(super::dictionary_path("/r/out").is_err());
+    }
+
+    /// What UpdateVCFSequenceDictionary of GATK 4.7.0.0 says of these `--source-dictionary` files:
+    /// the end of the name as it is written picks the reader.
+    #[test]
+    fn a_dictionary_is_read_as_the_name_of_its_file_says() {
+        let dir = std::env::temp_dir().join(format!("gatk-rs-dictionary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).display().to_string();
+        let lines = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:9\n";
+        let intervals = format!("{lines}chr1\t1\t5\t+\ta\nchr7\t1\t5\t+\tb\n");
+        let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let vcf = format!("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=9>\n{columns}");
+        for name in ["a.dict", "a.sam", "b.DICT", "a.xyz", "c.fasta.dict"] {
+            std::fs::write(at(name), lines).unwrap();
+        }
+        for name in ["a.fas", "c.fasta", "lone.fasta"] {
+            std::fs::write(at(name), ">chr1\nACGTACGTA\n").unwrap();
+        }
+        std::fs::write(at("a.interval_list"), &intervals).unwrap();
+        for (name, text) in [("a.interval_list.gz", &*intervals), ("a.vcf.bgz", &*vcf)] {
+            let bytes = gatk_engine::bgzf::compress(text.as_bytes(), 5).unwrap();
+            std::fs::write(at(name), bytes).unwrap();
+        }
+        let header = htsjdk_bam::reader::parse_header_text(lines);
+        let mut none = htsjdk_cram::reader::FastaReference::open(&dir.join("a.fas"));
+        let cram = htsjdk_cram::writer::write_cram(&header, &[], "a", &mut none).unwrap();
+        std::fs::write(at("a.cram"), cram).unwrap();
+
+        let strict = super::ValidationStringency::Strict;
+        let extracted =
+            |path: &str| super::extracted_dictionary(path, strict).map(Option::unwrap_or_default);
+        let accepted = "a.dict a.sam a.cram a.fas c.fasta a.interval_list a.interval_list.gz \
+                        a.vcf.bgz";
+        for name in accepted.split_whitespace() {
+            let sequences = extracted(&at(name)).ok().unwrap();
+            assert_eq!(sequences.len(), 1, "{name}");
+            assert_eq!((&*sequences[0].name, sequences[0].length), ("chr1", 9));
+        }
+        let folder = dir.display();
+        let unknown = "from extension. Current implementation understands the following types: \
+            [FASTA: [.fa.gz, .fna.gz, .txt, .fasta.gz, .fa, .fas, .fasta, .fna, .txt.gz, .fas.gz], \
+            DICTIONARY: [.dict], CRAM: [.cram], SAM: [.bam, .sam], VCF: [.bcf, .vcf.gz, .vcf.bgz, \
+            .vcf], INTERVAL_LIST: [.interval_list.gz, .interval_list]]";
+        for (name, message) in [
+            (
+                "a.xyz",
+                format!("Cannot figure out type of file file://{folder}/a.xyz {unknown}"),
+            ),
+            (
+                "b.DICT",
+                format!("Cannot figure out type of file file://{folder}/b.DICT {unknown}"),
+            ),
+            (
+                "lone.fasta",
+                format!(
+                    "Could not find dictionary next to reference file file://{folder}/lone.fasta"
+                ),
+            ),
+            (
+                "no.dict",
+                format!("Could not open sequence dictionary file: {folder}/no.dict"),
+            ),
+            ("no.fasta", format!("Error opening file: {folder}/no.fasta")),
+            (
+                "no.interval_list",
+                format!("Error opening file: {folder}/no.interval_list"),
+            ),
+            (
+                "no.bam",
+                format!(
+                    "java.io.FileNotFoundException: {folder}/no.bam (No such file or directory)"
+                ),
+            ),
+            (
+                "no.cram",
+                format!("Cannot read non-existent file: file://{folder}/no.cram"),
+            ),
+            (
+                "no.vcf",
+                format!(
+                    "Unable to parse header with error: {folder}/no.vcf, for input source: \
+                     file://{folder}/no.vcf"
+                ),
+            ),
+        ] {
+            let thrown = extracted(&at(name)).err().unwrap();
+            assert_eq!(thrown.message.as_deref(), Some(&*message));
+        }
+        // Picard's tools ask `SamReaderFactory`, which looks inside and at no name.
+        for name in ["a.xyz", "a.cram"] {
+            let header = super::reads_input::file_header(at(name).as_ref(), strict);
+            assert_eq!(header.ok().unwrap().sequences.len(), 1, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -34281,5 +34449,34 @@ mod counts_column_line_tests {
         );
         assert!(refusal("@HD\tVN:1.6\n@SQ\tSN:1\tLN:100\n").contains("at line 2:"));
         assert!(counts_column_line("c.tsv", "@HD\tVN:1.6\nCONTIG\tSTART\tEND\tCOUNT\n").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tar_entry_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn an_entry_of_a_tar_gz_is_found_by_its_name_and_read_to_its_end() {
+        let long = format!("{}/nodes.dmp", "d".repeat(120));
+        let entries = [
+            ("empty".to_string(), Vec::new()),
+            ("names.dmp".to_string(), vec![b'n'; 1500]),
+            (long.clone(), b"long".to_vec()),
+            ("nodes.dmp".to_string(), vec![b'o'; 512]),
+        ];
+        let path = std::env::temp_dir().join("gatk-cli-tar-entry.tar.gz");
+        std::fs::write(&path, tar_gz(&entries)).expect("a scratch file");
+        let path = path.to_string_lossy();
+        for (name, held) in &entries {
+            let Ok(mut entry) = tar_gz_entry(&path, name) else {
+                panic!("{name} is there");
+            };
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("a whole entry");
+            assert_eq!(&data, held, "{name}");
+        }
+        assert!(tar_gz_entry(&path, "merged.dmp").is_err());
     }
 }

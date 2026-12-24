@@ -10,14 +10,16 @@
 use std::io::Write;
 use std::path::Path;
 
-use gatk_engine::bgzf::WriterExt as _;
-
-use gatk_tools::index_feature_file::{self, TabixStream};
+use gatk_engine::bgzf::ThreadedWriter;
+use gatk_tools::index_feature_file::{self, DisqTabix, TabixStream};
+use htsjdk_tribble::index_write::Feature;
 use md5::{Digest, Md5};
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE};
-use gatk_tools::output_file::Scratch;
+use gatk_tools::output_file::{variant_format, Scratch, VariantFormat};
+
+use super::spark_runners::evidence_task_failure as task_failure;
 
 /// The file's bytes as they reach it, counted and, when asked, digested.
 struct Counted {
@@ -43,7 +45,7 @@ impl Write for Counted {
 
 enum Body {
     Plain(Counted),
-    Block(Box<gatk_engine::bgzf::Writer<Counted>>),
+    Block(Box<ThreadedWriter<Counted, Feature>>),
     /// A `.bcf`, which [`crate::bcf::write_text`] writes from the whole text.
     Bcf {
         text: String,
@@ -56,8 +58,24 @@ enum Index {
     None,
     Tribble(super::OnTheFlyIndex),
     Tabix(Box<TabixStream>),
-    /// `FeatureManager` knows no codec for the name: the refusal `build_tabix` gives.
-    Refused(index_feature_file::Refusal),
+    /// Disq's, and where the first record is, once that is known.
+    Disq(Box<DisqTabix>, Option<u64>),
+}
+
+impl Index {
+    /// Adds the features whose place became known, in their order.
+    fn add(&mut self, placed: impl IntoIterator<Item = (Feature, u64)>) {
+        for (feature, offset) in placed {
+            match self {
+                Index::Tabix(index) => index.add(feature, offset as i64),
+                Index::Disq(index, first) => {
+                    let first = *first.get_or_insert(offset);
+                    index.add(&feature, (offset - first) as i64);
+                }
+                Index::None | Index::Tribble(_) => {}
+            }
+        }
+    }
 }
 
 pub(crate) struct VcfStream {
@@ -68,65 +86,93 @@ pub(crate) struct VcfStream {
     index: Index,
     dictionary: Vec<(String, i32)>,
     level: u32,
+    spark: bool,
     /// An empty INFO list element is written `.`: see `docs/known-limits.md` section 5.
     lists: gatk_engine::vcf_text::ListFiller,
     /// The first write that failed, reported when the file is finished.
     failed: Option<std::io::Error>,
 }
 
-impl VcfStream {
-    /// The output opened and its header written, with the md5 and index the arguments ask for.
-    pub(crate) fn open(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
-        Self::open_as(parser, output, header_text, false)
-    }
+/// The threads that compress an output's blocks: four keep up with what a tool's own make.
+pub(super) fn compressing_threads() -> usize {
+    gatk_tools::in_order::threads().min(4)
+}
 
-    /// [`Self::open`] for `VariantsSparkSink`'s single file, [`super::spark_runners`]'
-    /// `write_spark_vcf`: the header in blocks of its own, an index only beside a block compressed
-    /// file, and no md5.
-    pub(crate) fn open_spark(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
-        Self::open_as(parser, output, header_text, true)
-    }
+/// What the arguments say of an output, to open it later and on any thread.
+pub(crate) struct Opening {
+    index: bool,
+    /// `write_variant_file`'s dictionary, without which there is no index, or why it cannot be had.
+    dictionary: Result<Option<Vec<(String, i32)>>, String>,
+    md5: bool,
+    level: u32,
+    spark: bool,
+}
 
-    fn open_as(parser: &Parser, output: &str, header_text: &str, spark: bool) -> VcfStream {
-        let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
-        // `write_variant_file`'s dictionary, without which there is no index.
+impl Opening {
+    /// `spark` for `VariantsSparkSink`'s single file, which Disq joins from its parts: the header in
+    /// blocks of its own, an index only beside a block compressed file, no md5, and the name taken
+    /// from what had it.
+    pub(crate) fn of(parser: &Parser, header_text: &str, spark: bool) -> Opening {
         let own = super::header_dictionary(header_text);
-        let best = if spark {
+        let dictionary = if spark {
             Ok(Some(own))
         } else {
             super::best_index_dictionary(parser, own, None)
+                .map_err(|thrown| thrown.message.unwrap_or_default())
         };
-        let (dictionary, failed) = match best {
-            Ok(dictionary) => (dictionary, None),
-            Err(thrown) => {
-                let message = thrown.message.unwrap_or_default();
-                (None, Some(std::io::Error::other(message)))
-            }
+        Opening {
+            index: super::flag(parser, "create-output-variant-index"),
+            dictionary,
+            md5: super::flag(parser, "create-output-variant-md5"),
+            level: super::output_compression(parser).0,
+            spark,
+        }
+    }
+}
+
+impl VcfStream {
+    /// The output opened and its header written, with the md5 and index the arguments ask for.
+    pub(crate) fn open(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
+        Self::open_as(
+            &Opening::of(parser, header_text, false),
+            output,
+            header_text,
+        )
+    }
+
+    /// [`Self::open`] for a Spark tool.
+    pub(crate) fn open_spark(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
+        Self::open_as(&Opening::of(parser, header_text, true), output, header_text)
+    }
+
+    pub(crate) fn open_as(opening: &Opening, output: &str, header_text: &str) -> VcfStream {
+        let (level, spark) = (opening.level, opening.spark);
+        let format = variant_format(output);
+        let block_compressed = if spark {
+            // The caller has refused any other name.
+            !output.ends_with(".vcf")
+        } else {
+            format == Some(VariantFormat::BlockCompressed)
         };
-        let create_index = super::flag(parser, "create-output-variant-index")
-            && (!spark || block_compressed)
-            && dictionary.is_some();
-        let create_md5 = super::flag(parser, "create-output-variant-md5") && !spark;
-        let (level, _) = super::output_compression(parser);
+        let (dictionary, failed) = match &opening.dictionary {
+            Ok(dictionary) => (dictionary.clone(), None),
+            Err(message) => (None, Some(std::io::Error::other(message.clone()))),
+        };
+        let create_index = opening.index && (!spark || block_compressed) && dictionary.is_some();
+        let create_md5 = opening.md5 && !spark;
+        // The name alone says which, as htsjdk has it: what the output holds is about to go, and a
+        // pipe has nothing to read.
         let index = if !create_index {
             Index::None
+        } else if spark {
+            let contigs = dictionary.iter().flatten().map(|(name, _)| name.clone());
+            Index::Disq(Box::new(DisqTabix::new(contigs.collect())), None)
+        } else if block_compressed {
+            let path = super::java_absolute_path(output);
+            let codec = index_feature_file::Codec::Vcf;
+            Index::Tabix(Box::new(TabixStream::new(codec, &path)))
         } else {
-            match index_feature_file::index_kind(output) {
-                index_feature_file::IndexKind::Tabix => {
-                    let path = if spark {
-                        output.to_string()
-                    } else {
-                        super::java_absolute_path(output)
-                    };
-                    match index_feature_file::codec_for(output) {
-                        Some(codec) => Index::Tabix(Box::new(TabixStream::new(codec, &path))),
-                        None => {
-                            Index::Refused(index_feature_file::Refusal::NoSuitableCodecs { path })
-                        }
-                    }
-                }
-                _ => Index::Tribble(super::OnTheFlyIndex::new()),
-            }
+            Index::Tribble(super::OnTheFlyIndex::new())
         };
         let mut stream = VcfStream {
             output: output.to_string(),
@@ -134,11 +180,12 @@ impl VcfStream {
             index,
             dictionary: dictionary.unwrap_or_default(),
             level,
+            spark,
             lists: gatk_engine::vcf_text::ListFiller::new(header_text),
             failed,
         };
         match Scratch::create(Path::new(output)) {
-            Ok((scratch, _)) if !spark && crate::bcf::is_bcf(output) => {
+            Ok((scratch, _)) if !spark && format == Some(VariantFormat::Bcf) => {
                 stream.index = Index::None;
                 let body = Body::Bcf {
                     text: String::new(),
@@ -154,7 +201,8 @@ impl VcfStream {
                     md5: create_md5.then(Md5::new),
                 };
                 let body = if block_compressed {
-                    Body::Block(Box::new(gatk_engine::bgzf::writer(counted, level)))
+                    let threads = compressing_threads();
+                    Body::Block(Box::new(ThreadedWriter::new(counted, level, threads)))
                 } else {
                     Body::Plain(counted)
                 };
@@ -166,7 +214,7 @@ impl VcfStream {
             stream.write_line(line);
         }
         if let (true, Some((_, Body::Block(writer)))) = (spark, &mut stream.body) {
-            if let Err(error) = writer.flush() {
+            if let Err(error) = writer.end_block() {
                 stream.failed.get_or_insert(error);
             }
         }
@@ -195,18 +243,13 @@ impl VcfStream {
                 counted.write_all(line.as_bytes())
             }
             Body::Block(writer) => {
-                if let Index::Tabix(index) = &mut self.index {
+                if !matches!(self.index, Index::None) {
                     if let Some(feature) =
                         index_feature_file::feature_of_line(line, index_feature_file::Codec::Vcf)
                     {
-                        match writer.file_pointer() {
-                            Ok(offset) => index.add(feature, offset as i64),
-                            Err(error) => {
-                                self.failed = Some(error);
-                                return;
-                            }
-                        }
+                        writer.mark(feature);
                     }
+                    self.index.add(writer.placed());
                 }
                 writer.write_all(line.as_bytes())
             }
@@ -222,7 +265,7 @@ impl VcfStream {
 
     /// The file closed and put in place, then its md5, then its index: the order and the
     /// refusals of [`super::write_variant_file`].
-    pub(crate) fn finish(self) -> Result<(), Thrown> {
+    pub(crate) fn finish(mut self) -> Result<(), Thrown> {
         let output = self.output;
         let could_not = |error: std::io::Error| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
@@ -241,12 +284,12 @@ impl VcfStream {
                 let dictionary = create_index.then_some(self.dictionary);
                 return crate::bcf::write_text(&output, &text, dictionary.as_deref(), create_md5);
             }
-            Body::Block(mut writer) => {
+            Body::Block(writer) => {
                 // The index ends where the last block ends, before the empty block that closes
                 // the file.
-                writer.flush().map_err(could_not)?;
-                let end = writer.file_pointer().map_err(could_not)?;
-                ((*writer).finish().map_err(could_not)?, Some(end as i64))
+                let (counted, placed, end) = writer.finish().map_err(could_not)?;
+                self.index.add(placed);
+                (counted, Some(end as i64))
             }
         };
         let Counted {
@@ -256,9 +299,18 @@ impl VcfStream {
         } = counted;
         file.flush().map_err(could_not)?;
         drop(file);
-        scratch
-            .put_in_place(Path::new(&output))
-            .map_err(could_not)?;
+        if let Index::Disq(index, _) = &self.index {
+            // Disq's tasks make the index as they write the records, before any file has its name.
+            if let Some(cause) = index.refusal() {
+                return Err(task_failure(cause));
+            }
+        }
+        let place = if self.spark {
+            Scratch::take_name
+        } else {
+            Scratch::put_in_place
+        };
+        place(scratch, Path::new(&output)).map_err(could_not)?;
         if let Some(md5) = md5 {
             let digest = u128::from_be_bytes(md5.finalize().into());
             super::write_file(
@@ -266,22 +318,32 @@ impl VcfStream {
                 format!("{digest:032x}").as_bytes(),
             )?;
         }
-        let companion = index_feature_file::default_output(&output);
-        if !matches!(self.index, Index::None) {
+        if !self.spark && !matches!(self.index, Index::None) {
             index_can_follow(&output)?;
         }
-        let index = match self.index {
+        let end = end.unwrap_or(0);
+        let (index, companion) = match self.index {
             Index::None => return Ok(()),
-            Index::Tribble(index) => index.finish(
-                &self.dictionary,
-                &super::java_absolute_path(&output),
-                written as i64,
-                super::modified_millis(&output),
-            ),
-            Index::Tabix(index) => index
-                .finish(end.unwrap_or(0), self.level)
-                .map_err(refused)?,
-            Index::Refused(refusal) => return Err(refused(refusal)),
+            Index::Tribble(index) => {
+                let index = index.finish(
+                    &self.dictionary,
+                    &super::java_absolute_path(&output),
+                    written as i64,
+                    super::modified_millis(&output),
+                );
+                (index, format!("{output}.idx"))
+            }
+            Index::Tabix(index) => {
+                let index = index.finish(end, self.level).map_err(refused)?;
+                (index, format!("{output}.tbi"))
+            }
+            Index::Disq(index, first) => {
+                // Without a record they start where they end.
+                let first = first.unwrap_or(end as u64);
+                let index = (index.finish(first, end - first as i64, self.level))
+                    .map_err(|cause| task_failure(&cause))?;
+                (index, format!("{output}.tbi"))
+            }
         };
         std::fs::write(&companion, index).map_err(|error| {
             Thrown::non_user(
@@ -297,10 +359,7 @@ pub(super) fn index_can_follow(output: &str) -> Result<(), Thrown> {
     if !std::fs::metadata(output).is_ok_and(|meta| !meta.is_file()) {
         return Ok(());
     }
-    if [".vcf", ".vcf.gz", ".vcf.bgz"]
-        .iter()
-        .any(|end| output.ends_with(end))
-    {
+    if variant_format(output) != Some(VariantFormat::Stream) {
         return Err(Thrown::non_user(
             "htsjdk.samtools.util.RuntimeIOException",
             format!(

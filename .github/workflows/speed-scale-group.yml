@@ -18,10 +18,14 @@ on:
       platform:
         required: true
         type: string
+      steps:
+        required: true
+        type: string
 
 jobs:
   group:
     name: ${{ inputs.group }}
+    if: ${{ contains(format(' {0}', inputs.steps), format(' {0}/', inputs.group)) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 355
     steps:
@@ -70,21 +74,32 @@ jobs:
           done
           chmod +x /tmp/port/gatk-rs /tmp/port/MarkDuplicates
 
+      - name: h5py, which reads an HDF5 output back as its tree of datasets
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq python3-h5py
+          python3 -c "import h5py; print(h5py.version.version)"
+
       - name: Record the host CPU and memory
         run: lscpu | grep -E 'Model name|Architecture|Flags' | cut -c1-200; nproc; free -g
 
       - id: steps
+        env:
+          STEPS: ${{ inputs.steps }}
         run: |
-          echo "args=$(python3 -c "import json;print(' '.join('--step ' + s['name'] for s in json.load(open('tools/speed/scale.json'))['steps'] if s['group'] == '${{ inputs.group }}'))")" >> "$GITHUB_OUTPUT"
+          echo "args=$(printf '%s\n' $STEPS | sed -n 's|^${{ inputs.group }}/|--step |p' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
 
       - name: Measure the group
         # Three runs per side per step, alternating which goes first, and fewer where the job's
         # 355 minutes would not hold them (290 of them are given to the steps): the JSON keeps
-        # every run, and the table prints the median with the range.
+        # every run, and the table prints the median with the range. The nightly run and a pull
+        # request have no inputs, so they measure 4 threads only.
+        env:
+          OTHER_THREADS: ${{ github.event.inputs.other_threads }}
         run: |
           python3 tools/speed/bench.py --scale --platform ${{ inputs.platform }} --port /tmp/port/gatk-rs --data /tmp/scale-data \
             --results scale-results ${{ steps.steps.outputs.args }} \
-            --job-budget 17400 \
+            --job-budget 17400 ${OTHER_THREADS:+--other-threads $OTHER_THREADS} \
             --out /tmp/scale-${{ inputs.group }}.json | tee /tmp/scale-${{ inputs.group }}.txt
           cat /tmp/scale-${{ inputs.group }}.txt >> "$GITHUB_STEP_SUMMARY"
 

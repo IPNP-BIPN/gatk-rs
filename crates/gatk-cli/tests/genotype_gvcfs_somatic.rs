@@ -5,6 +5,8 @@
 //! GATK ranks them by the scores of the record's alleles at their positions in the kept list, so it
 //! keeps T and AG and drops C, whose TLOD is the highest: broadinstitute/gatk#9645. The port keeps
 //! the same calls until that fix ships.
+//!
+//! It gives the record no rsID with `--dbsnp`: `regenotypeSomaticVC` does not annotate.
 
 fn scratch() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join("gatk-cli-genotype-gvcfs-somatic");
@@ -39,8 +41,18 @@ fn the_max_alternate_cut_keeps_what_gatk_4_7_keeps() {
          ./.:40,5,25,10,20,0:0.050,0.250,0.100,0.200,0.00:100:1.00,30.00,10.00,20.00,-1.00\n",
     )
     .expect("the input");
+    let dbsnp = dir.join("dbsnp.vcf").to_string_lossy().into_owned();
+    std::fs::write(
+        &dbsnp,
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=20>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         chr1\t1\trs1\tA\tT\t.\t.\t.\n",
+    )
+    .expect("the known sites");
+    let index = ["IndexFeatureFile", "-I", &dbsnp].map(String::from);
+    assert_eq!(gatk_cli::run(&index).status, 0);
     let output = dir.join("out.vcf");
-    let args: Vec<String> = [
+    let args = [
         "GenotypeGVCFs",
         "-V",
         &input.to_string_lossy(),
@@ -53,15 +65,18 @@ fn the_max_alternate_cut_keeps_what_gatk_4_7_keeps() {
         "--max-alternate-alleles",
         "2",
     ]
-    .iter()
-    .map(|arg| arg.to_string())
-    .collect();
-    let outcome = gatk_cli::run(&args);
-    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
-    let written = std::fs::read_to_string(&output).expect("the output");
-    let records: Vec<&str> = written.lines().filter(|l| !l.starts_with('#')).collect();
-    assert_eq!(
-        records,
-        ["chr1\t1\t.\tA\tT,AG\t.\tPASS\tDP=100\tGT:AD:AF:DP:TLOD\t0/./1/2:40,10,20:0.100,0.200:100:10.00,20.00"]
-    );
+    .map(String::from);
+    for args in [
+        args.to_vec(),
+        [&args[..], &["--dbsnp".into(), dbsnp]].concat(),
+    ] {
+        let outcome = gatk_cli::run(&args);
+        assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+        let written = std::fs::read_to_string(&output).expect("the output");
+        let records: Vec<&str> = written.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            records,
+            ["chr1\t1\t.\tA\tT,AG\t.\tPASS\tDP=100\tGT:AD:AF:DP:TLOD\t0/./1/2:40,10,20:0.100,0.200:100:10.00,20.00"]
+        );
+    }
 }

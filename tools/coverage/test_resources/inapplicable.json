@@ -6,6 +6,17 @@
   "ApplyBQSRIntegrationTest#testApplyBQSRPath[0]": "Its output is a path on a Jimfs in-memory file system inside the test's JVM; no process outside it can be handed that path.",
   "CollectMultipleMetricsSparkIntegrationTest#testCustomCollectorAPI[0]": "It plugs a test-only collector class into the tool through the Java API; the command line has no way to name it.",
   "CollectMultipleMetricsSparkIntegrationTest#testCustomCollectorAPI[1]": "It plugs a test-only collector class into the tool through the Java API; the command line has no way to name it.",
-  "CollectMultipleMetricsSparkIntegrationTest#testCustomCollectorAPI[2]": "It plugs a test-only collector class into the tool through the Java API; the command line has no way to name it."
+  "CollectMultipleMetricsSparkIntegrationTest#testCustomCollectorAPI[2]": "It plugs a test-only collector class into the tool through the Java API; the command line has no way to name it.",
+  "PileupSparkIntegrationTest#testFeaturesPileupHdfs[0]": "Its input or output lives on an HDFS cluster that runs inside the test's JVM; no process outside it can be handed that path.",
+  "PileupSparkIntegrationTest#testFeaturesPileupHdfs[1]": "Its input or output lives on an HDFS cluster that runs inside the test's JVM; no process outside it can be handed that path.",
+  "PrintReadsSparkIntegrationTest#testReadAndWriteCRAMAndReferenceOnHDFS": "Its input or output lives on an HDFS cluster that runs inside the test's JVM; no process outside it can be handed that path.",
+  "CpxVariantReInterpreterSparkIntegrationTest#testRunHDFS[0]": "Its input or output lives on an HDFS cluster that runs inside the test's JVM; no process outside it can be handed that path.",
+  "DiscoverVariantsFromContigAlignmentsSAMSparkIntegrationTest#testDiscoverVariantsRunnableMiniCluster[0]": "Its input or output lives on an HDFS cluster that runs inside the test's JVM; no process outside it can be handed that path.",
+  "FindBreakpointEvidenceSparkIntegrationTest#testFindBreakpointRunnableMiniCluster[0]": "Its input or output lives on an HDFS cluster that runs inside the test's JVM; no process outside it can be handed that path.",
+  "StructuralVariationDiscoveryPipelineSparkIntegrationTest#testSVDiscoverPipelineRunnableMiniCluster[0]": "Its input or output lives on an HDFS cluster that runs inside the test's JVM; no process outside it can be handed that path.",
+  "CommandLineProgramIntegrationTest#testTmpDirArgument": "It runs a program class that the test itself defines; no tool of GATK's answers to that name.",
+  "ReadAnonymizerIntegrationTest#testTmpDirArgument": "It runs a program class that the test itself defines; no tool of GATK's answers to that name.",
+  "LocusWalkerByIntervalUnitTest#testOverlappingBasesCoverageInformation": "It runs a program class that the test itself defines; no tool of GATK's answers to that name.",
+  "MainTest#testClpOmitFromCommandLine.1": "It runs a program class that the test itself defines; no tool of GATK's answers to that name."
  }
 }

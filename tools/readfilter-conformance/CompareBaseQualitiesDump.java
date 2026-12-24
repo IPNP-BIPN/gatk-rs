@@ -137,7 +137,7 @@ public class CompareBaseQualitiesDump {
         final Path bam = dir.resolve(label + ".bam");
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             for (int i = 0; i < qualities.length; i++) {
                 writer.addAlignment(read(header, names[i], 10 + i * 10, qualities[i], flags[i]));
             }

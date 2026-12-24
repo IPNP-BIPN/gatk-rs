@@ -14,13 +14,15 @@ pub mod model;
 pub mod vcf;
 pub mod weights;
 
-use self::encode::ReadTensorEncoder;
+use self::encode::{Fasta, ReadTensorEncoder};
 use self::model::Trace;
 use self::vcf::{Header, Record};
 use self::weights::Weights;
+use crate::output_file::Scratch;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::reads::ReadsDataSource;
-use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 /// The arguments the Java half hands to the script.
@@ -79,52 +81,95 @@ fn parse_score(text: &str) -> f32 {
     }
 }
 
-/// What a VCF is once its header has been read.
+/// `VariantFile(path)`: a VCF's header, then its records as they are asked for.
 struct Variants {
     header: Header,
-    records: Vec<Record>,
+    lines: Lines,
 }
 
-/// `VariantFile(path)`, and a pass over all of it.
-fn read_variants(path: &str) -> Result<Variants, Stop> {
-    let bytes = std::fs::read(path).map_err(|e| Stop::Python(format!("OSError: {path}: {e}")))?;
-    if bytes.starts_with(b"BCF") {
-        return Err(Stop::Limitation(format!(
-            "{path} is BCF, and this port reads VCF"
-        )));
+/// The lines of a file, plain or block compressed.
+struct Lines {
+    path: String,
+    reader: Box<dyn BufRead>,
+}
+
+impl Lines {
+    fn failed(path: &str, error: std::io::Error) -> Stop {
+        Stop::Python(format!("OSError: {path}: {error}"))
     }
-    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .map_err(|e| Stop::Python(format!("OSError: {path}: {e:?}")))?
-    } else {
-        bytes
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let mut meta = Vec::new();
-    let mut columns = None;
-    let mut body = Vec::new();
-    for line in text.lines() {
-        if columns.is_some() {
-            if !line.is_empty() {
-                body.push(line);
-            }
-        } else if line.starts_with("#CHROM") {
-            columns = Some(line);
-        } else if line.starts_with("##") {
-            meta.push(line);
+
+    fn open(path: &str) -> Result<Lines, Stop> {
+        let failed = |error| Lines::failed(path, error);
+        let mut file = BufReader::new(File::open(path).map_err(failed)?);
+        let magic = file.fill_buf().map_err(failed)?;
+        if magic.starts_with(b"BCF") {
+            return Err(Stop::Limitation(format!(
+                "{path} is BCF, and this port reads VCF"
+            )));
         }
+        let reader: Box<dyn BufRead> = if magic.starts_with(&[0x1f, 0x8b]) {
+            Box::new(BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file)))
+        } else {
+            Box::new(file)
+        };
+        Ok(Lines {
+            path: path.to_string(),
+            reader,
+        })
     }
-    let Some(columns) = columns else {
-        return Err(Stop::Python(format!(
+}
+
+impl Iterator for Lines {
+    type Item = Result<String, Stop>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut line = Vec::new();
+        match self.reader.read_until(b'\n', &mut line) {
+            Err(error) => return Some(Err(Lines::failed(&self.path, error))),
+            Ok(0) => return None,
+            Ok(_) => {}
+        }
+        if line.pop_if(|byte| *byte == b'\n').is_some() {
+            line.pop_if(|byte| *byte == b'\r');
+        }
+        Some(Ok(String::from_utf8_lossy(&line).into_owned()))
+    }
+}
+
+impl Variants {
+    fn open(path: &str) -> Result<Variants, Stop> {
+        let mut lines = Lines::open(path)?;
+        let mut meta = Vec::new();
+        for line in lines.by_ref() {
+            let line = line?;
+            if line.starts_with("#CHROM") {
+                let meta: Vec<&str> = meta.iter().map(String::as_str).collect();
+                let header = Header::parse(&meta, &line);
+                return Ok(Variants { header, lines });
+            }
+            if line.starts_with("##") {
+                meta.push(line);
+            }
+        }
+        Err(Stop::Python(format!(
             "ValueError: file `{path}` does not have valid header (mode=`r`) - is it VCF/BCF format?"
-        )));
-    };
-    let header = Header::parse(&meta, columns);
-    let mut records = Vec::with_capacity(body.len());
-    for line in body {
-        records.push(Record::parse(&header, line).map_err(Stop::Python)?);
+        )))
     }
-    Ok(Variants { header, records })
+
+    /// What `DataLoader` puts in one batch: no record at the end of the file.
+    fn batch(&mut self, size: i32) -> Result<Vec<Record>, Stop> {
+        self.by_ref().take(size as usize).collect()
+    }
+}
+
+impl Iterator for Variants {
+    type Item = Result<Record, Stop>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let kept = |line: &Result<String, Stop>| !matches!(line, Ok(line) if line.is_empty());
+        let line = self.lines.find(kept)?;
+        Some(line.and_then(|line| Record::parse(&self.header, &line).map_err(Stop::Python)))
+    }
 }
 
 /// `htslib`'s two names for a BAM's index, in the order it looks.
@@ -227,7 +272,7 @@ pub fn score_batch(
 /// `variant_representation` for each record of a batch.
 fn encode_batch(
     encoder: &mut Encoder,
-    contigs: &std::collections::HashMap<String, Vec<u8>>,
+    reference: &mut Fasta,
     header: &Header,
     records: &[Record],
 ) -> Result<Batch, Stop> {
@@ -245,7 +290,7 @@ fn encode_batch(
             Encoder::Reference => {
                 batch
                     .tensor
-                    .extend(encode::reference_tensor(contigs, record)?);
+                    .extend(encode::reference_tensor(reference, record)?);
             }
             Encoder::Reads { reads, encoder } => {
                 let Some(reads) = reads else {
@@ -256,7 +301,7 @@ fn encode_batch(
                 let fetched = fetch(reads, record)?;
                 batch
                     .tensor
-                    .extend(encoder.encode(contigs, record, fetched)?);
+                    .extend(encoder.encode(reference, record, fetched)?);
             }
         }
     }
@@ -273,9 +318,12 @@ pub fn run(arguments: &Arguments) -> Result<(), Stop> {
         )));
     }
 
-    // `TensorReader.from_files`, in its order.
-    let variants = read_variants(&arguments.variant)?;
-    let contigs = encode::read_fasta(&arguments.reference)?;
+    // `TensorReader.from_files`, in its order. It goes over all of the variants once, so that a
+    // record it cannot read stops it here.
+    for record in Variants::open(&arguments.variant)? {
+        record?;
+    }
+    let mut reference = Fasta::open(&arguments.reference)?;
     let mut encoder = if arguments.read_tensor {
         let input = arguments.input.clone().unwrap_or_default();
         if !Path::new(&input).exists() {
@@ -322,68 +370,65 @@ pub fn run(arguments: &Arguments) -> Result<(), Stop> {
         )));
     }
 
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut scored = String::new();
-    let mut printed = Vec::with_capacity(variants.records.len());
-    let tmp_file = arguments.tmp_file.clone();
-    let flush = |text: &str| {
-        if let Some(path) = &tmp_file {
-            let _ = std::fs::write(path, text);
+    let threads = crate::in_order::threads();
+    let mut variants = Variants::open(&arguments.variant)?;
+    // Whatever becomes of this file, the run goes on.
+    let tmp_file = arguments.tmp_file.as_ref();
+    let mut tmp_file = tmp_file.and_then(|path| File::create(path).map(BufWriter::new).ok());
+    let mut printed = Vec::new();
+    loop {
+        let records = variants.batch(arguments.batch_size)?;
+        if records.is_empty() {
+            break;
         }
-    };
-    let batches = variants.records.chunks(arguments.batch_size as usize);
-    for records in batches {
-        let batch = match encode_batch(&mut encoder, &contigs, &variants.header, records) {
-            Ok(batch) => batch,
-            Err(stop) => {
-                flush(&scored);
-                return Err(stop);
-            }
-        };
+        let batch = encode_batch(&mut encoder, &mut reference, &variants.header, &records)?;
         let mut trace = Trace::default();
         let scores = score_batch(&weights, arguments.read_tensor, &batch, threads, &mut trace);
         for (record, score) in records.iter().zip(&scores) {
             let text = format_score(*score);
-            let _ = writeln!(
-                scored,
-                "{}\t{}\t{}\t[{}]\t{}",
-                record.contig,
-                record.pos,
-                record.reference,
-                record.alternates.join(", "),
-                text
-            );
-            printed.push(text);
+            if let Some(tmp_file) = &mut tmp_file {
+                let _ = writeln!(
+                    tmp_file,
+                    "{}\t{}\t{}\t[{}]\t{}",
+                    record.contig,
+                    record.pos,
+                    record.reference,
+                    record.alternates.join(", "),
+                    text
+                );
+            }
+            printed.push(parse_score(&text));
         }
     }
-    flush(&scored);
+    drop(tmp_file);
 
-    create_output_vcf(arguments, variants, &printed)
+    create_output_vcf(arguments, &printed)
 }
 
-/// `create_output_vcf.py`.
-fn create_output_vcf(
-    arguments: &Arguments,
-    variants: Variants,
-    printed: &[String],
-) -> Result<(), Stop> {
+/// `create_output_vcf.py`: the VCF once more, with the score each record was printed with.
+fn create_output_vcf(arguments: &Arguments, printed: &[f32]) -> Result<(), Stop> {
     let label = if arguments.read_tensor {
         "CNN_2D"
     } else {
         "CNN_1D"
     };
-    let Variants {
-        mut header,
-        records,
-    } = variants;
+    let variants = Variants::open(&arguments.variant)?;
+    let mut header = variants.header.clone();
     header.add_info(label, SCORE_DESCRIPTION);
-    let mut text = header.format_text();
+
+    let output = Path::new(&arguments.output);
+    let failed = |error| Lines::failed(&arguments.output, error);
+    let (scratch, file) = Scratch::create(output).map_err(failed)?;
+    let mut file = BufWriter::new(file);
+    file.write_all(header.format_text().as_bytes())
+        .map_err(failed)?;
     let mut stop = None;
-    if records.is_empty() {
+    if printed.is_empty() {
         // `next(scoredVariants)` on nothing, and the header is all that was written.
         stop = Some("StopIteration".to_string());
     }
-    for (mut record, score) in records.into_iter().zip(printed) {
+    for (record, score) in variants.zip(printed) {
+        let mut record = record?;
         // `re.sub('[\[\]]', '', ...)` takes a breakend's brackets out of one side of the test.
         if record.alternates.iter().any(|alt| alt.contains(['[', ']'])) {
             stop = Some(format!(
@@ -392,17 +437,17 @@ fn create_output_vcf(
             ));
             break;
         }
-        record.set_float(label, parse_score(score));
+        record.set_float(label, *score);
         match record.format_line(&header) {
-            Ok(line) => text.push_str(&line),
+            Ok(line) => file.write_all(line.as_bytes()).map_err(failed)?,
             Err(why) => {
                 stop = Some(format!("OSError: {why}"));
                 break;
             }
         }
     }
-    std::fs::write(&arguments.output, text)
-        .map_err(|e| Stop::Python(format!("OSError: {}: {e}", arguments.output)))?;
+    file.flush().map_err(failed)?;
+    scratch.put_in_place(output).map_err(failed)?;
     match stop {
         Some(why) => Err(Stop::Python(why)),
         None => Ok(()),
@@ -424,8 +469,8 @@ pub fn weights_directory() -> Option<String> {
 
 /// `encode_batch`, for the comparison with the reference's dump.
 pub fn encode_for_comparison(arguments: &Arguments) -> Result<Vec<(Vec<Record>, Batch)>, Stop> {
-    let variants = read_variants(&arguments.variant)?;
-    let contigs = encode::read_fasta(&arguments.reference)?;
+    let mut variants = Variants::open(&arguments.variant)?;
+    let mut reference = Fasta::open(&arguments.reference)?;
     let mut encoder = match (&arguments.input, arguments.read_tensor) {
         (Some(input), true) => {
             let index = find_index(input).ok_or_else(|| Stop::Python("no index".to_string()))?;
@@ -440,11 +485,14 @@ pub fn encode_for_comparison(arguments: &Arguments) -> Result<Vec<(Vec<Record>, 
         _ => Encoder::Reference,
     };
     let mut out = Vec::new();
-    for records in variants.records.chunks(arguments.batch_size as usize) {
-        let batch = encode_batch(&mut encoder, &contigs, &variants.header, records)?;
-        out.push((records.to_vec(), batch));
+    loop {
+        let records = variants.batch(arguments.batch_size)?;
+        if records.is_empty() {
+            return Ok(out);
+        }
+        let batch = encode_batch(&mut encoder, &mut reference, &variants.header, &records)?;
+        out.push((records, batch));
     }
-    Ok(out)
 }
 
 #[cfg(test)]

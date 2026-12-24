@@ -50,6 +50,11 @@ pub const QUANTIZING_LEVELS: i32 = 16;
 pub type ContigBases<'a> =
     dyn FnMut(&str, usize, usize) -> Result<(Vec<u8>, usize), BaseRecalibratorError> + 'a;
 
+/// The known sites as the counting pass asks for them: those that overlap the one-based closed
+/// span of the named contig, once for each window of the reference and from the thread that counts
+/// the window's first read. Others beside them do no harm.
+pub type SitesIn<'a> = dyn Fn(&str, i32, i32) -> std::sync::Arc<KnownSites> + Sync + 'a;
+
 /// What the tool stops with.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BaseRecalibratorError {
@@ -58,6 +63,16 @@ pub enum BaseRecalibratorError {
 }
 
 impl BaseRecalibratorError {
+    /// The Java class the reference throws.
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            BaseRecalibratorError::Engine(error) => error.java_class(),
+            BaseRecalibratorError::Reads(_) => {
+                "org.broadinstitute.hellbender.exceptions.UserException"
+            }
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             BaseRecalibratorError::Engine(error) => error.message(),
@@ -79,40 +94,37 @@ impl BaseRecalibratorError {
 /// be read fails on the reads and not on the reference. A row that hands a BAM the wrong index and
 /// a reference the reads' contig is missing from answers the read failure, which is what the
 /// reference answers.
-#[allow(clippy::too_many_arguments)]
 pub fn base_recalibrator(
-    source: &ReadsDataSource,
+    header: &htsjdk_bam::header::SamHeader,
+    records: impl Iterator<Item = Result<BamRecord, ReadsError>>,
     contig_bases: &mut ContigBases<'_>,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
     quantizing_levels: i32,
-    filter: &dyn Fn(&BamRecord) -> bool,
-    intervals: &[SimpleInterval],
 ) -> Result<String, BaseRecalibratorError> {
-    base_recalibrator_on(
-        source,
+    base_recalibrator_counted(
+        header,
+        records.map(|record| record.map_err(BaseRecalibratorError::Reads)),
         contig_bases,
         known_sites,
         arguments,
         quantizing_levels,
-        filter,
-        intervals,
         default_workers(),
         BATCH,
         WINDOW,
     )
 }
 
-/// [`base_recalibrator`] on `workers` counting threads in batches of `batch` reads, against
-/// reference windows of `window` bases, which is how the test holds the threaded and windowed path
-/// to the one-thread path on the golden's reads. Fewer than two workers, or BAQ on, counts on the
-/// traversal's thread.
+/// [`base_recalibrator`] of a source's reads on `workers` counting threads in batches of `batch`
+/// reads, against reference windows of `window` bases, which is how the test holds the threaded and
+/// windowed path to the one-thread path on the golden's reads. Fewer than two workers, or BAQ on,
+/// counts on the traversal's thread.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn base_recalibrator_on(
     source: &ReadsDataSource,
     contig_bases: &mut ContigBases<'_>,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
     quantizing_levels: i32,
     filter: &dyn Fn(&BamRecord) -> bool,
@@ -152,8 +164,9 @@ fn default_workers() -> usize {
         .unwrap_or(0)
 }
 
-/// Past this many counting threads, decoding the BAM on one thread is the limit.
-const MAX_WORKERS: usize = 6;
+/// Past this many counting threads, decoding the BAM on one thread is the limit: two keep up with
+/// it on chr20, and each more holds tables and batches of its own.
+const MAX_WORKERS: usize = 3;
 /// Reads per batch handed to a counting thread.
 const BATCH: usize = 1024;
 
@@ -163,7 +176,7 @@ fn base_recalibrator_counted<R: std::borrow::Borrow<BamRecord> + Send>(
     header: &htsjdk_bam::header::SamHeader,
     records: impl Iterator<Item = Result<R, BaseRecalibratorError>>,
     contig_bases: &mut ContigBases<'_>,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
     quantizing_levels: i32,
     workers: usize,
@@ -195,45 +208,27 @@ fn base_recalibrator_counted<R: std::borrow::Borrow<BamRecord> + Send>(
     report(engine, arguments, quantizing_levels)
 }
 
-/// The table over reads something else has already chosen, which is what a pipeline hands
-/// `BaseRecalibratorSparkFn`.
-pub fn table_of_reads(
-    header: &htsjdk_bam::header::SamHeader,
-    records: &[BamRecord],
-    contig_bases: &mut ContigBases<'_>,
-    known_sites: &KnownSites,
-    arguments: &EngineArguments,
-    quantizing_levels: i32,
-) -> Result<String, BaseRecalibratorError> {
-    let engine = count_here(
-        header,
-        records.iter().map(Ok),
-        contig_bases,
-        Bases::new(arguments, WINDOW),
-        known_sites,
-        arguments,
-    )?;
-    report(engine, arguments, quantizing_levels)
-}
-
 /// The counting pass on this thread, read by read in the traversal's order.
 fn count_here<R: std::borrow::Borrow<BamRecord>>(
     header: &htsjdk_bam::header::SamHeader,
     records: impl Iterator<Item = Result<R, BaseRecalibratorError>>,
     contig_bases: &mut ContigBases<'_>,
     mut fetched: Bases,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
 ) -> Result<BaseRecalibrationEngine, BaseRecalibratorError> {
     let mut engine = BaseRecalibrationEngine::new(arguments.clone(), header)
         .map_err(BaseRecalibratorError::Engine)?;
+    let mut overlapping = Vec::new();
     for record in records {
         let record = record?;
         let record = record.borrow();
         let bases = fetched.of(record, header, contig_bases)?;
-        let overlapping = known_sites.overlapping(record, header);
+        bases
+            .sites(known_sites)
+            .overlapping(record, header, &mut overlapping);
         engine
-            .process_read_in(record, header, &bases.view(), &overlapping)
+            .process_read_spans(record, header, &bases.view(), &overlapping)
             .map_err(BaseRecalibratorError::Engine)?;
     }
     Ok(engine)
@@ -241,9 +236,10 @@ fn count_here<R: std::borrow::Borrow<BamRecord>>(
 
 /// The counting pass on `workers` threads, with the same tables as [`count_here`].
 ///
-/// This thread decodes and hands batches of reads round robin to the workers; each worker counts
-/// its reads into tables of its own, and their counts are added together at the end. That is
-/// exact, so the split cannot show: the tables are indexed by key, so arrival order is nothing,
+/// This thread decodes and queues batches of reads, which the workers take as they are free;
+/// each counts its reads into tables of its own, and their counts are added together at the end.
+/// That is exact, so the split cannot show: the tables are indexed by key, so arrival order is
+/// nothing,
 /// and without BAQ every increment is a whole error or none, whose sums do not round (the caller
 /// keeps BAQ on one thread; `RecalDatum::absorb` says why). GATK counts on one thread and so
 /// fails at the first read that fails; so does this: every failure carries its read's position,
@@ -254,7 +250,7 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
     mut records: impl Iterator<Item = Result<R, BaseRecalibratorError>>,
     contig_bases: &mut ContigBases<'_>,
     mut fetched: Bases,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
     workers: usize,
     batch: usize,
@@ -265,36 +261,59 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
     let mut engine = BaseRecalibrationEngine::new(arguments.clone(), header)
         .map_err(BaseRecalibratorError::Engine)?;
 
+    // One queue all the workers take from, so a batch waits only when every worker is busy: a lane
+    // per worker filled round robin stalled the traversal on whichever lane was full.
+    let (to_workers, batches) = mpsc::sync_channel::<Vec<Item<R>>>(2 * workers);
+    let batches = std::sync::Mutex::new(batches);
+    // Counted batches come back to the traversal, which drops their reads and fills them again:
+    // reads made on this thread and freed on the workers, a few GB a second, left the freed pages
+    // resident (chr20's peak RSS went from 200 MB to 300-900 MB, varying with the load).
+    let (to_refill, emptied) = mpsc::channel::<Vec<Item<R>>>();
     let (counted, here) = std::thread::scope(|scope| {
+        let batches = &batches;
         let lanes: Vec<_> = (0..workers)
             .map(|_| {
-                let (to_worker, batches) = mpsc::sync_channel::<Vec<Item<R>>>(2);
-                let worker = scope.spawn(move || {
+                let to_refill = to_refill.clone();
+                scope.spawn(move || {
                     // Built from the arguments and header the engine above was built from, so it
                     // cannot fail where that one did not.
                     let mut engine = BaseRecalibrationEngine::new(arguments.clone(), header)
                         .expect("the engine above was built from the same arguments");
                     let mut failed = None;
-                    for items in batches {
-                        // After a failure the lane is drained, not closed, so the traversal never
+                    let mut overlapping = Vec::new();
+                    // A worker holds the queue only while it waits for a batch.
+                    let next = || {
+                        batches
+                            .lock()
+                            .expect("a counting thread panicked")
+                            .recv()
+                            .ok()
+                    };
+                    while let Some(items) = next() {
+                        // After a failure the queue is still drained, so the traversal never
                         // blocks on it.
-                        if failed.is_some() {
-                            continue;
-                        }
-                        for (position, record, bases) in items {
-                            let record = record.borrow();
-                            let overlapping = known_sites.overlapping(record, header);
-                            if let Err(error) =
-                                engine.process_read_in(record, header, &bases.view(), &overlapping)
-                            {
-                                failed = Some((position, BaseRecalibratorError::Engine(error)));
+                        for (position, record, bases) in &items {
+                            if failed.is_some() {
                                 break;
                             }
+                            let record = record.borrow();
+                            bases
+                                .sites(known_sites)
+                                .overlapping(record, header, &mut overlapping);
+                            if let Err(error) = engine.process_read_spans(
+                                record,
+                                header,
+                                &bases.view(),
+                                &overlapping,
+                            ) {
+                                failed = Some((*position, BaseRecalibratorError::Engine(error)));
+                            }
                         }
+                        // Refused only once the traversal is over and wants no more.
+                        let _ = to_refill.send(items);
                     }
                     (engine.counted(), failed)
-                });
-                (to_worker, worker)
+                })
             })
             .collect();
 
@@ -302,7 +321,6 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
         // its position.
         let mut here = None;
         let mut items = Vec::with_capacity(batch);
-        let mut lane = 0;
         for (position, record) in records.by_ref().enumerate() {
             let record = match record {
                 Ok(record) => record,
@@ -320,22 +338,24 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
             };
             items.push((position, record, bases));
             if items.len() == batch {
-                // A send fails only if the worker panicked, which the join below reports.
-                let _ = lanes[lane]
-                    .0
-                    .send(std::mem::replace(&mut items, Vec::with_capacity(batch)));
-                lane = (lane + 1) % workers;
+                // A send fails only if every worker panicked, which the join below reports.
+                let refill = match emptied.try_recv() {
+                    Ok(mut counted) => {
+                        counted.clear();
+                        counted
+                    }
+                    Err(_) => Vec::with_capacity(batch),
+                };
+                let _ = to_workers.send(std::mem::replace(&mut items, refill));
             }
         }
         if !items.is_empty() {
-            let _ = lanes[lane].0.send(items);
+            let _ = to_workers.send(items);
         }
+        drop(to_workers);
         let counted: Vec<_> = lanes
             .into_iter()
-            .map(|(to_worker, worker)| {
-                drop(to_worker);
-                worker.join().expect("a counting thread panicked")
-            })
+            .map(|worker| worker.join().expect("a counting thread panicked"))
             .collect();
         (counted, here)
     });
@@ -368,18 +388,29 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
 struct Bases {
     whole: bool,
     window: usize,
-    current: Option<(String, std::sync::Arc<Window>)>,
+    current: Option<std::sync::Arc<Window>>,
 }
 
-/// Bases of one contig from the zero-based `start` on.
+/// Bases of one contig from the zero-based `start` on, and the known sites on them.
 #[derive(Default)]
 struct Window {
+    contig: String,
     start: usize,
+    /// Where the window was asked to end, which can be past the contig's end.
+    end: usize,
     bases: Vec<u8>,
     contig_length: usize,
+    sites: std::sync::OnceLock<std::sync::Arc<KnownSites>>,
 }
 
 impl Window {
+    fn sites(&self, known_sites: &SitesIn<'_>) -> &KnownSites {
+        self.sites.get_or_init(|| {
+            let place = |place: usize| i32::try_from(place).unwrap_or(i32::MAX);
+            known_sites(&self.contig, place(self.start + 1), place(self.end))
+        })
+    }
+
     fn view(&self) -> ReferenceWindow<'_> {
         ReferenceWindow {
             bases: &self.bases,
@@ -426,8 +457,8 @@ impl Bases {
         let to = usize::try_from(gatk_engine::read_utils::end(record))
             .unwrap_or(0)
             .max(from);
-        if let Some((name, window)) = &self.current {
-            if name == contig && (self.whole || window.holds(from, to)) {
+        if let Some(window) = &self.current {
+            if window.contig == contig && (self.whole || window.holds(from, to)) {
                 return Ok(window.clone());
             }
         }
@@ -438,11 +469,14 @@ impl Bases {
         };
         let (bases, contig_length) = contig_bases(contig, start, end)?;
         let window = std::sync::Arc::new(Window {
+            contig: contig.to_string(),
             start: start.min(contig_length),
+            end,
             bases,
             contig_length,
+            sites: Default::default(),
         });
-        self.current = Some((contig.to_string(), window.clone()));
+        self.current = Some(window.clone());
         Ok(window)
     }
 }
@@ -457,7 +491,7 @@ fn report(
     engine
         .finalize_data()
         .map_err(BaseRecalibratorError::Engine)?;
-    let quantization = quantization_info(&engine, quantizing_levels);
+    let quantization = quantization_info(&engine, quantizing_levels)?;
     Ok(output_recalibration_report(
         &arguments.covariates,
         quantizing_levels,
@@ -467,7 +501,19 @@ fn report(
     ))
 }
 
-/// The known sites, sorted by contig and start so that one read's are found by binary search.
+/// `new SimpleInterval(read)`: the contig and aligned span of a read, where they are valid.
+pub fn span<'a>(
+    record: &BamRecord,
+    header: &'a htsjdk_bam::header::SamHeader,
+) -> Option<(&'a str, i32, i32)> {
+    let contig = usize::try_from(record.reference_index)
+        .ok()
+        .and_then(|index| header.sequences.get(index))?;
+    let (start, end) = (record.alignment_start, record.alignment_end());
+    (start >= 1 && end >= start).then_some((contig.name.as_str(), start, end))
+}
+
+/// Known sites, sorted by contig and start so that one read's are found by binary search.
 /// Scanning them all for every read was 1.7 million dbSNP sites times 17.7 million reads on chr20.
 ///
 /// Each site is kept as its two coordinates under its contig's name, not as a `SimpleInterval`:
@@ -525,48 +571,52 @@ impl KnownSites {
     /// `new SimpleInterval(read)`, its aligned span, which is the walker's `FeatureContext` and
     /// `JoinReadsWithVariants`' query alike. A site in a soft clip alone is not one of them, and a
     /// read whose span is no valid interval is handed none. The engine ORs them into one mask, so
-    /// their order does not matter.
+    /// their order does not matter. They are all on the read's contig, so `out` holds their
+    /// `(start, end)` only.
     fn overlapping(
         &self,
         record: &BamRecord,
         header: &htsjdk_bam::header::SamHeader,
-    ) -> Vec<SimpleInterval> {
-        let Some(contig) = usize::try_from(record.reference_index)
-            .ok()
-            .and_then(|index| header.sequences.get(index))
-        else {
-            return Vec::new();
-        };
-        let start = record.alignment_start;
-        let end = record.alignment_end();
-        if start < 1 || end < start {
-            return Vec::new();
+        out: &mut Vec<(i32, i32)>,
+    ) {
+        out.clear();
+        if let Some((contig, start, end)) = span(record, header) {
+            self.spans_in(contig, start, end, out);
         }
-        self.in_span(&contig.name, start, end)
     }
 
+    #[cfg(test)]
     fn in_span(&self, contig: &str, start: i32, end: i32) -> Vec<SimpleInterval> {
-        assert!(
-            self.sorted,
-            "the known sites are searched before they are sorted"
-        );
-        let Some(sites) = self.by_contig.get(contig) else {
-            return Vec::new();
-        };
-        let earliest = i64::from(start) - sites.longest;
-        let first = sites
-            .sites
-            .partition_point(|&(site_start, _)| i64::from(site_start) < earliest);
-        sites.sites[first..]
-            .iter()
-            .take_while(|&&(site_start, _)| site_start <= end)
-            .filter(|&&(_, site_end)| site_end >= start)
-            .map(|&(start, end)| SimpleInterval {
+        let mut spans = Vec::new();
+        self.spans_in(contig, start, end, &mut spans);
+        spans
+            .into_iter()
+            .map(|(start, end)| SimpleInterval {
                 contig: contig.to_string(),
                 start,
                 end,
             })
             .collect()
+    }
+
+    fn spans_in(&self, contig: &str, start: i32, end: i32, out: &mut Vec<(i32, i32)>) {
+        assert!(
+            self.sorted,
+            "the known sites are searched before they are sorted"
+        );
+        let Some(sites) = self.by_contig.get(contig) else {
+            return;
+        };
+        let earliest = i64::from(start) - sites.longest;
+        let first = sites
+            .sites
+            .partition_point(|&(site_start, _)| i64::from(site_start) < earliest);
+        out.extend(
+            sites.sites[first..]
+                .iter()
+                .take_while(|&&(site_start, _)| site_start <= end)
+                .filter(|&&(_, site_end)| site_end >= start),
+        );
     }
 }
 
@@ -575,7 +625,10 @@ impl KnownSites {
 ///
 /// It is built from the **finalised** tables, so the empirical qualities it bins are the ones the
 /// rounding left behind.
-fn quantization_info(engine: &BaseRecalibrationEngine, levels: i32) -> QuantizationInfo {
+fn quantization_info(
+    engine: &BaseRecalibrationEngine,
+    levels: i32,
+) -> Result<QuantizationInfo, BaseRecalibratorError> {
     let mut histogram = vec![0i64; 94];
     for (_, datum) in engine.tables.quality_score_table().all_leaves() {
         let empirical =
@@ -584,12 +637,12 @@ fn quantization_info(engine: &BaseRecalibrationEngine, levels: i32) -> Quantizat
             histogram[empirical] += datum.borrow().num_observations();
         }
     }
-    match QualQuantizer::new(&histogram, levels, MIN_USABLE_Q_SCORE) {
-        Ok(quantizer) => QuantizationInfo::new(quantizer.original_to_quantized_map, histogram),
-        // `nLevels = 0` is the reference's own null dereference; the tool never passes it, because
-        // its argument's default is sixteen.
-        Err(_) => QuantizationInfo::new(vec![0; 94], histogram),
-    }
+    let quantizer = QualQuantizer::new(&histogram, levels, MIN_USABLE_Q_SCORE)
+        .map_err(|error| BaseRecalibratorError::Engine(EngineError::Quantizer(error)))?;
+    Ok(QuantizationInfo::new(
+        quantizer.original_to_quantized_map,
+        histogram,
+    ))
 }
 
 #[cfg(test)]

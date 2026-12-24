@@ -22,10 +22,7 @@ const DIVERGED_INFERENCE_EXIT_CODE: i32 = 239;
 
 /// `String.format("%e", value)`.
 fn percent_e(value: f64) -> String {
-    if !value.is_finite() {
-        return gatk_engine::pair_hmm_likelihood_engine::java_scientific(value);
-    }
-    gatk_engine::java_format::format_scientific_upper(value, 6).replace('E', "e")
+    gatk_engine::java_format::format_scientific(value, 6)
 }
 
 fn double(parser: &Parser, name: &str, default: f64) -> f64 {
@@ -154,26 +151,6 @@ fn advi_arguments(parser: &Parser, defaults: &[f64; 19]) -> Vec<String> {
     arguments
 }
 
-/// `IOUtils.assertFileIsReadable(IOUtils.getPath(path))`.
-fn assert_file_is_readable(path: &str) -> Result<(), Thrown> {
-    let refuse = |why: &str| {
-        Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: {why}",
-            java_absolute_path(path)
-        ))
-    };
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Err(refuse("It doesn't exist."));
-    };
-    if !metadata.is_file() {
-        return Err(refuse("It isn't a regular file"));
-    }
-    if std::fs::File::open(path).is_err() {
-        return Err(refuse("It is not readable, check the file permissions"));
-    }
-    Ok(())
-}
-
 /// `CopyNumberArgumentValidationUtils.validateInputs(File...)`: a file must be readable, and
 /// anything else is let through.
 fn validate_input(path: Option<&str>) -> Result<(), Thrown> {
@@ -195,7 +172,7 @@ fn validate_paths(
         return Err(illegal(duplicates));
     }
     for path in &inputs {
-        assert_file_is_readable(path)?;
+        feature_file_refusal(path)?;
     }
     for path in files {
         validate_input(path.as_deref())?;
@@ -267,7 +244,7 @@ fn resolve_intervals(
     parser: &Parser,
     first: &str,
 ) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
-    assert_file_is_readable(first)?;
+    feature_file_refusal(first)?;
     let specified = intervals_specified(parser);
     if specified {
         validate_copy_number_intervals(parser)?;
@@ -554,7 +531,8 @@ fn annotated_subset(
 ) -> Result<String, Thrown> {
     tables::can_read_file(path)?;
     let spans = tables::read_interval_spans(path)?.1;
-    let text = std::fs::read_to_string(path).map_err(|error| Thrown::user(error.to_string()))?;
+    let text =
+        gatk_tools::text_input::read_text(path).map_err(|error| Thrown::user(error.to_string()))?;
     let mut lines = text.lines().filter(|line| !line.starts_with('@'));
     let columns: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
     // `CopyNumberAnnotations.ANNOTATIONS`, in that order, each read as a double.

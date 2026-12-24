@@ -267,7 +267,7 @@ fn simple_interval(contig: &str, start: i32, end: i32) -> Result<Span, Thrown> {
 /// `new RecordCollectionReader(path)`, `findAndProcessHeaderLine` and the reader's lines.
 fn read_table(path: &str) -> Result<Table, Thrown> {
     can_read_file(path)?;
-    let text = std::fs::read_to_string(path).map_err(|_| {
+    let text = crate::text_input::read_text(path).map_err(|_| {
         Thrown::user(format!(
             "Couldn't read file {}. Error was: The input file cannot be read.  Check the \
              permissions.",

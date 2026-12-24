@@ -30,6 +30,8 @@
 //! The vestigial `kr` and `ti` layouts are refused as a port limitation, and so is a read group
 //! that is not flow-based, which the reference turns into a `NullPointerException`.
 
+pub use gatk_annotation::flow::base_array_to_key;
+use gatk_annotation::flow::base_array_to_key_and_flows;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -132,9 +134,6 @@ pub(crate) fn platform(pl: &str) -> Option<&'static str> {
 }
 
 /// `FlowBasedReadUtils.getReadGroupInfo`: a read without flow tags is refused first.
-///
-/// A group that is not flow-based yields a null flow order, which the matrix construction
-/// dereferences; the port refuses it instead.
 pub fn read_group_info(
     read: &BamRecord,
     header: &SamHeader,
@@ -149,40 +148,64 @@ pub fn read_group_info(
         ));
     }
     let Some(group) = gatk_engine::read_group::resolve(read, header) else {
-        return Err(FlowReadError::limitation(
-            "a flow read whose read group the header does not declare".to_string(),
-        ));
+        // `Utils.nonNull(name)`, or the null `hdr.getReadGroup(name)` answers.
+        return Err(if read.tags.get(Tag::new(b"RG")).is_none() {
+            FlowReadError::thrown(
+                "java.lang.IllegalArgumentException",
+                "Null object is not allowed here.".to_string(),
+            )
+        } else {
+            FlowReadError::thrown(
+                "java.lang.NullPointerException",
+                "Cannot invoke \"htsjdk.samtools.SAMReadGroupRecord.getPlatform()\" because \
+                 \"readGroup\" is null"
+                    .to_string(),
+            )
+        });
     };
     let flow_order = group.attributes.get("FO");
     let platform = group.attributes.get("PL").and_then(platform);
-    match (platform, flow_order) {
-        (Some("ULTIMA"), None) => Err(FlowReadError::thrown(
-            "java.lang.RuntimeException",
-            format!(
-                "Malformed Ultima read group identified, aborting: SAMReadGroupRecord{{ID: {}}}",
-                group.id
-            ),
-        )),
-        (Some(_), Some(order)) => {
-            let max_class = match group.attributes.get("mc") {
-                None => MAX_CLASS,
-                Some(text) => text.parse::<i32>().map_err(|_| {
-                    FlowReadError::thrown(
-                        "java.lang.NumberFormatException",
-                        format!("For input string: \"{text}\""),
-                    )
-                })?,
-            };
-            Ok(ReadGroupInfo {
-                flow_order: order.to_string(),
-                max_class,
-            })
-        }
-        _ => Err(FlowReadError::limitation(format!(
-            "read group {} is not a flow-based read group with a flow order",
-            group.id
-        ))),
+    if platform == Some("ULTIMA") && flow_order.is_none() {
+        return Err(malformed_ultima(group));
     }
+    let max_class = match group.attributes.get("mc").filter(|_| platform.is_some()) {
+        None => MAX_CLASS,
+        Some(text) => text.parse::<i32>().map_err(|_| {
+            FlowReadError::thrown(
+                "java.lang.NumberFormatException",
+                format!("For input string: \"{text}\""),
+            )
+        })?,
+    };
+    // Neither a group of another platform nor an old one has a flow order to give, and the
+    // matrix's construction reads it.
+    match flow_order.filter(|_| platform.is_some()) {
+        Some(order) => Ok(ReadGroupInfo {
+            flow_order: order.to_string(),
+            max_class,
+        }),
+        None => Err(FlowReadError::thrown(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"String.getBytes()\" because \"flowOrder\" is null".to_string(),
+        )),
+    }
+}
+
+/// What `new ReadGroupInfo` throws over an Ultima group without a flow order, the group in it as
+/// `AbstractSAMHeaderRecord.toString` prints one: its attributes, without its identifier.
+pub(crate) fn malformed_ultima(group: &htsjdk_bam::header::ReadGroup) -> FlowReadError {
+    let attributes: Vec<String> = group
+        .attributes
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    FlowReadError::thrown(
+        "java.lang.RuntimeException",
+        format!(
+            "Malformed Ultima read group identified, aborting: SAMReadGroupRecord{{{}}}",
+            attributes.join(", ")
+        ),
+    )
 }
 
 /// `FlowBasedReadUtils.isFlowPlatform`: flow tags, and a read group of a flow platform. The Ultima
@@ -202,34 +225,12 @@ pub fn has_flow_tags(read: &BamRecord) -> bool {
         .any(|name| read.tags.get(Tag::new(name)).is_some())
 }
 
-/// `FlowBasedKeyCodec.baseArrayToKey`, `None` where the period guard trips.
-pub fn base_array_to_key(bases: &[u8], flow_order: &str) -> Option<Vec<i32>> {
-    let flow = flow_order.as_bytes();
-    let period = flow.len();
-    let mut result = Vec::new();
-    let mut loc = 0usize;
-    let mut flow_number = 0usize;
-    let mut period_guard = 0usize;
-    while loc < bases.len() {
-        let flow_base = flow[flow_number % period];
-        if bases[loc] != flow_base && bases[loc] != b'N' {
-            result.push(0);
-            period_guard += 1;
-            if period_guard > period {
-                return None;
-            }
-        } else {
-            let mut count = 0;
-            while loc < bases.len() && (bases[loc] == flow_base || bases[loc] == b'N') {
-                loc += 1;
-                count += 1;
-            }
-            result.push(count);
-            period_guard = 0;
-        }
-        flow_number += 1;
-    }
-    Some(result)
+/// `flowOrder` as a read or a haplotype holds it: the base each flow of its key reads.
+pub fn cycled(flow_order: &str, flows: usize) -> Vec<u8> {
+    let order = flow_order.as_bytes();
+    let mut bases = order.repeat(flows.div_ceil(order.len().max(1)));
+    bases.truncate(flows);
+    bases
 }
 
 /// A flow read's key and matrix.
@@ -239,22 +240,82 @@ pub struct FlowRead {
     /// `flowOrder`: the base each flow of the key reads, the order cycled to the key's length.
     pub flow_order: Vec<u8>,
     pub max_hmer: i32,
-    /// `flowMatrix[hmer][flow]`, `maxHmer + 1` rows of `key.len()` columns.
-    pub matrix: Vec<Vec<f64>>,
+    /// `flowMatrix[hmer][flow]`: `maxHmer + 1` rows of `key.len()` cells, one after the other.
+    matrix: Vec<f64>,
     per_hmer_min_error_prob: f64,
     /// `validKey`, which a base clipping that leaves too short a read turns off.
     pub valid: bool,
 }
 
+/// What `applyClipping` leaves of a read: some of its flows, and of the first and the last of them
+/// perhaps not every base.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clipping {
+    pub flows: std::ops::Range<usize>,
+    /// How many bases the first flow loses, whose cells `shiftColumnUp` moves up by as many rows.
+    first_loses: i32,
+    last_loses: i32,
+}
+
 impl FlowRead {
     /// `getProb`: the cell for an hmer of that length, capped at one.
     pub fn prob(&self, flow: usize, hmer: i32) -> f64 {
-        let prob = self.matrix[hmer.min(self.max_hmer) as usize][flow];
+        debug_assert!(flow < self.key.len());
+        let prob = self.matrix[hmer.min(self.max_hmer) as usize * self.key.len() + flow];
         if prob <= 1.0 {
             prob
         } else {
             1.0
         }
+    }
+
+    /// The clipping that takes nothing.
+    pub fn unclipped(&self) -> Clipping {
+        Clipping {
+            flows: 0..self.key.len(),
+            first_loses: 0,
+            last_loses: 0,
+        }
+    }
+
+    /// [`prob`](Self::prob) of the read `clipping` would leave, for the `flow`th of its flows.
+    pub fn clipped_prob(&self, clipping: &Clipping, flow: usize, hmer: i32) -> f64 {
+        let flow = clipping.flows.start + flow;
+        let mut row = hmer.min(self.max_hmer);
+        if flow == clipping.flows.start {
+            row += clipping.first_loses;
+        }
+        if flow + 1 == clipping.flows.end {
+            row += clipping.last_loses;
+        }
+        // Rows moved up leave zeros.
+        if row > self.max_hmer {
+            return 0.0;
+        }
+        self.prob(flow, row)
+    }
+
+    /// The matrix by its rows: the flows' cells for no base, for one, and so on.
+    pub fn rows(&self) -> impl Iterator<Item = &[f64]> {
+        self.matrix.chunks_exact(self.key.len().max(1))
+    }
+
+    /// [`rows`](Self::rows), to change them.
+    fn rows_mut(&mut self) -> impl Iterator<Item = &mut [f64]> {
+        self.matrix.chunks_exact_mut(self.key.len().max(1))
+    }
+
+    /// Keeps the flows `from..to` alone: their hmers, their bases and their columns.
+    fn keep_flows(&mut self, from: usize, to: usize) {
+        let (flows, kept) = (self.key.len(), to - from);
+        let rows = self.max_hmer as usize + 1;
+        for row in 0..rows {
+            let start = row * flows + from;
+            self.matrix.copy_within(start..start + kept, row * kept);
+        }
+        self.matrix.truncate(rows * kept);
+        self.key = self.key[from..to].to_vec();
+        self.flow_order = self.flow_order[from..to].to_vec();
     }
 
     /// `new FlowBasedRead(read, flowOrder, maxHmer, fbargs)`.
@@ -290,9 +351,7 @@ impl FlowRead {
     /// `SYNTHESIS`: every row of the matrix reversed, the key reversed, and the flow order
     /// reverse-complemented.
     pub fn flip_to_synthesis(&mut self) {
-        for row in self.matrix.iter_mut() {
-            row.reverse();
-        }
+        self.rows_mut().for_each(<[f64]>::reverse);
         self.key.reverse();
         self.flow_order.reverse();
         for base in self.flow_order.iter_mut() {
@@ -329,12 +388,7 @@ impl FlowRead {
         while self.key[length - 1 - right] == 0 {
             right += 1;
         }
-        let end = length - right;
-        self.key = self.key[left..end].to_vec();
-        self.flow_order = self.flow_order[left..end].to_vec();
-        for row in self.matrix.iter_mut() {
-            *row = row[left..end].to_vec();
-        }
+        self.keep_flows(left, length - right);
         Ok(())
     }
 
@@ -350,33 +404,44 @@ impl FlowRead {
         read_length: i32,
         minimal_read_length: i32,
     ) -> Result<(), FlowReadError> {
-        let (clip_left, left_hmer_clip) = find_clipping(clip_left_base, &self.key);
-        let reversed: Vec<i32> = self.key.iter().rev().copied().collect();
-        let (clip_right, right_hmer_clip) = find_clipping(clip_right_base, &reversed);
-        if read_length - clip_left_base - clip_right_base < minimal_read_length {
-            self.valid = false;
-        } else {
-            self.apply_clipping(
-                clip_left,
-                left_hmer_clip,
-                clip_right,
-                right_hmer_clip,
-                spread,
-            )?;
-            self.valid = true;
+        let clipping = self.base_clipping(
+            clip_left_base,
+            clip_right_base,
+            read_length,
+            minimal_read_length,
+        )?;
+        self.valid = clipping.is_some();
+        if let Some(clipping) = clipping {
+            self.apply_clipping(&clipping, spread);
         }
         Ok(())
     }
 
-    /// `applyClipping`: whole flows off each end, then the hmer clip off the flow left at the edge.
-    fn apply_clipping(
-        &mut self,
-        mut clip_left: i32,
-        left_hmer_clip: i32,
-        mut clip_right: i32,
-        right_hmer_clip: i32,
-        spread: bool,
-    ) -> Result<(), FlowReadError> {
+    /// The clipping [`apply_base_clipping`](Self::apply_base_clipping) applies, or `None` where it
+    /// marks the read invalid.
+    pub fn base_clipping(
+        &self,
+        clip_left_base: i32,
+        clip_right_base: i32,
+        read_length: i32,
+        minimal_read_length: i32,
+    ) -> Result<Option<Clipping>, FlowReadError> {
+        if read_length - clip_left_base - clip_right_base < minimal_read_length {
+            return Ok(None);
+        }
+        let key = self.key.iter().copied();
+        let left = find_clipping(clip_left_base, key.clone());
+        let right = find_clipping(clip_right_base, key.rev());
+        self.clipping(left, right).map(Some)
+    }
+
+    /// What `applyClipping` leaves, given how many flows go off each end and how many bases of the
+    /// flow that is then at the edge.
+    fn clipping(
+        &self,
+        (mut clip_left, left_hmer_clip): (i32, i32),
+        (mut clip_right, right_hmer_clip): (i32, i32),
+    ) -> Result<Clipping, FlowReadError> {
         let length = self.key.len() as i32;
         if clip_left < 0 || clip_right < 0 || clip_left >= length || clip_right >= length {
             return Err(FlowReadError::thrown(
@@ -399,24 +464,20 @@ impl FlowRead {
                 ),
             ));
         }
-        let key_at = |key: &[i32], at: i32| -> Result<i32, FlowReadError> {
-            if at < 0 || at >= key.len() as i32 {
-                Err(FlowReadError::out_of_bounds(at as i64, key.len()))
-            } else {
-                Ok(key[at as usize])
-            }
+        let (left_edge, right_edge) = (clip_left, length - 1 - clip_right);
+        let left_at = |at: i32| -> Result<i32, FlowReadError> {
+            let hmer = usize::try_from(at).ok().and_then(|at| self.key.get(at));
+            let hmer = hmer.ok_or_else(|| FlowReadError::out_of_bounds(at as i64, self.key.len()));
+            Ok(hmer? - if at == left_edge { left_hmer_clip } else { 0 })
         };
-        self.key[clip_left as usize] -= left_hmer_clip;
-        let mut shift_left = true;
-        while key_at(&self.key, clip_left)? == 0 {
+        while left_at(clip_left)? == 0 {
             clip_left += 1;
-            shift_left = false;
         }
-        self.key[(length - clip_right - 1) as usize] -= right_hmer_clip;
-        let mut shift_right = true;
-        while key_at(&self.key, length - 1 - clip_right)? == 0 {
+        let right_at = |at: i32| -> Result<i32, FlowReadError> {
+            Ok(left_at(at)? - if at == right_edge { right_hmer_clip } else { 0 })
+        };
+        while right_at(length - 1 - clip_right)? == 0 {
             clip_right += 1;
-            shift_right = false;
         }
         let end = length - clip_right;
         if clip_left > end {
@@ -425,45 +486,45 @@ impl FlowRead {
                 format!("{clip_left} > {end}"),
             ));
         }
-        let (from, to) = (clip_left as usize, end as usize);
-        self.key = self.key[from..to].to_vec();
-        self.flow_order = self.flow_order[from..to].to_vec();
-        for row in self.matrix.iter_mut() {
-            *row = row[from..to].to_vec();
+        // `getKeyToBase` sets the first element of an array as long as the key that is left.
+        if clip_left == end {
+            return Err(FlowReadError::out_of_bounds(0, 0));
         }
-        if shift_left {
-            self.shift_column_up(0, left_hmer_clip)?;
-        }
-        if shift_right {
-            let last = self.key.len() as i64 - 1;
-            if last < 0 {
-                return Err(FlowReadError::out_of_bounds(last, 0));
-            }
-            self.shift_column_up(last as usize, right_hmer_clip)?;
+        // An edge that has moved on is at a flow that keeps all its bases.
+        let (first_kept, last_kept) = (clip_left == left_edge, end - 1 == right_edge);
+        Ok(Clipping {
+            flows: clip_left as usize..end as usize,
+            first_loses: if first_kept { left_hmer_clip } else { 0 },
+            last_loses: if last_kept { right_hmer_clip } else { 0 },
+        })
+    }
+
+    /// `applyClipping`: whole flows off each end, then bases off the hmers left at the edges.
+    fn apply_clipping(&mut self, clipping: &Clipping, spread: bool) {
+        self.keep_flows(clipping.flows.start, clipping.flows.end);
+        if let Some(last) = self.key.len().checked_sub(1) {
+            self.lose_bases(0, clipping.first_loses);
+            self.lose_bases(last, clipping.last_loses);
         }
         if spread {
             self.spread(find_first_non_zero(&self.key));
             self.spread(find_last_non_zero(&self.key));
         }
-        Ok(())
     }
 
-    /// `shiftColumnUp`.
-    fn shift_column_up(&mut self, column: usize, shift: i32) -> Result<(), FlowReadError> {
-        if self.key.is_empty() {
-            return Err(FlowReadError::out_of_bounds(column as i64, 0));
+    /// Takes `lost` bases off a flow's hmer. Its cells move up by as many rows (`shiftColumnUp`),
+    /// and leave zeros.
+    fn lose_bases(&mut self, flow: usize, lost: i32) {
+        self.key[flow] -= lost;
+        let flows = self.key.len();
+        for row in 0..=self.max_hmer {
+            let from = row + lost;
+            self.matrix[row as usize * flows + flow] = if from <= self.max_hmer {
+                self.matrix[from as usize * flows + flow]
+            } else {
+                0.0
+            };
         }
-        let rows = self.matrix.len() as i32;
-        for i in 0..(rows - shift).max(0) {
-            self.matrix[i as usize][column] = self.matrix[(i + shift) as usize][column];
-        }
-        for i in (rows - shift)..rows {
-            if i < 0 {
-                return Err(FlowReadError::out_of_bounds(i as i64, rows as usize));
-            }
-            self.matrix[i as usize][column] = 0.0;
-        }
-        Ok(())
     }
 
     /// `spreadFlowLengthProbsAcrossCountsAtFlow`.
@@ -473,13 +534,14 @@ impl FlowRead {
         };
         let call = self.key[flow];
         let number_to_fill = self.max_hmer - call + 1;
+        let cell = |hmer: i32| hmer as usize * self.key.len() + flow;
         let mut total = 0.0;
         for i in call..=self.max_hmer {
-            total += self.matrix[i as usize][flow];
+            total += self.matrix[cell(i)];
         }
         let fill = (total / number_to_fill as f64).max(self.per_hmer_min_error_prob);
         for i in call..=self.max_hmer {
-            self.matrix[i as usize][flow] = fill;
+            self.matrix[cell(i)] = fill;
         }
     }
 
@@ -528,12 +590,14 @@ impl FlowRead {
                 return Err(FlowReadError::out_of_bounds(hmer2 as i64, rows));
             }
             let hmer2 = hmer2 as usize;
-            for pos in 0..self.key.len() {
-                if self.matrix[hmer][pos] > self.matrix[hmer2][pos] {
-                    self.matrix[hmer2][pos] = self.matrix[hmer][pos];
+            let flows = self.key.len();
+            for pos in 0..flows {
+                let (from, to) = (hmer * flows + pos, hmer2 * flows + pos);
+                if self.matrix[from] > self.matrix[to] {
+                    self.matrix[to] = self.matrix[from];
                 }
                 if hmer > hmer2 {
-                    self.matrix[hmer][pos] = 0.0;
+                    self.matrix[from] = 0.0;
                 }
             }
         }
@@ -541,34 +605,21 @@ impl FlowRead {
     }
 }
 
-/// `FlowBasedReadUtils.findLeftClipping` over a key (or `findRightClipping` over the reversed
-/// key): the flow the clip stops in, and how many of that flow's bases it takes.
-pub fn find_clipping(base_clipping: i32, key: &[i32]) -> (i32, i32) {
+/// `FlowBasedReadUtils.findLeftClipping` over a key's hmers, or `findRightClipping` over them from
+/// the last: the flow the clip stops in, and how many of that flow's bases it takes.
+pub fn find_clipping(base_clipping: i32, key: impl Iterator<Item = i32>) -> (i32, i32) {
     if base_clipping == 0 {
         return (0, 0);
     }
-    let flow2base = key_to_base(key);
-    let mut stop_clip = 0usize;
-    for i in 0..flow2base.len() {
-        if flow2base[i] + key[i] >= base_clipping {
-            stop_clip = i;
-            break;
+    // `FlowBasedKeyCodec.getKeyToBase`: the index of the last base before the flow.
+    let mut base = -1;
+    for (flow, hmer) in key.enumerate() {
+        if base + hmer >= base_clipping {
+            return (flow as i32, base_clipping - base - 1);
         }
+        base += hmer;
     }
-    let base = flow2base.get(stop_clip).copied().unwrap_or(-1);
-    (stop_clip as i32, base_clipping - base - 1)
-}
-
-/// `FlowBasedKeyCodec.getKeyToBase`: for each flow, the index of the last base before it.
-pub fn key_to_base(key: &[i32]) -> Vec<i32> {
-    let mut result = vec![0i32; key.len()];
-    if !result.is_empty() {
-        result[0] = -1;
-    }
-    for i in 1..result.len() {
-        result[i] = result[i - 1] + key[i - 1];
-    }
-    result
+    (0, base_clipping)
 }
 
 fn find_first_non_zero(key: &[i32]) -> Option<usize> {
@@ -584,6 +635,11 @@ fn phred_to_prob(q: f64) -> f64 {
     gatk_engine::math_utils::java_math_pow(std::hint::black_box(10.0f64), -q / 10.0)
 }
 
+/// [`phred_to_prob`] of each quality, which is a signed byte.
+static QUALITY_PROBS: std::sync::LazyLock<[f64; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|quality| phred_to_prob(f64::from(quality as u8 as i8)))
+});
+
 /// `readFlowMatrix`, the production path, then `applyFilteringFlowMatrix`.
 fn read_flow_matrix(
     read: &BamRecord,
@@ -591,7 +647,10 @@ fn read_flow_matrix(
     max_hmer: i32,
     args: &FlowArguments,
 ) -> Result<FlowRead, FlowReadError> {
-    let key = base_array_to_key(&read.read_bases, flow_order).ok_or_else(|| {
+    // The key, and the flow of each base.
+    let mut base_flows = Vec::with_capacity(read.read_bases.len());
+    let each = |flow| base_flows.push(flow);
+    let key = base_array_to_key_and_flows(&read.read_bases, flow_order, each).ok_or_else(|| {
         FlowReadError::thrown(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             format!(
@@ -609,14 +668,15 @@ fn read_flow_matrix(
         per_hmer_min_error_prob = total_min_error_prob / max_hmer as f64;
     }
 
+    let flows = key.len();
     let rows = max_hmer as usize + 1;
-    let mut matrix = vec![vec![per_hmer_min_error_prob; key.len()]; rows];
+    let mut matrix = vec![per_hmer_min_error_prob; rows * flows];
 
-    let tp: Vec<i8> = match read.tags.get(Tag::new(FLOW_MATRIX_TAG)) {
+    let tp: &[i8] = match read.tags.get(Tag::new(FLOW_MATRIX_TAG)) {
         Some(TagValue::ByteArray {
             values,
             unsigned: false,
-        }) => values.clone(),
+        }) => values,
         _ => {
             return Err(FlowReadError::limitation(
                 "a tp tag that is not a signed byte array".to_string(),
@@ -658,67 +718,68 @@ fn read_flow_matrix(
         }
     }
 
-    // SAMRecord.getBaseQualities() is signed bytes.
-    let mut probs = vec![0.0; quals.len()];
-    let mut t0_probs = vec![0.0; quals.len()];
-    for i in 0..quals.len() {
-        probs[i] = phred_to_prob(f64::from(quals[i] as i8));
-        if special_zero {
-            let t0 = t0.as_ref().expect("checked above");
+    let quality_probs = &*QUALITY_PROBS;
+    let mut t0_probs = Vec::new();
+    if special_zero {
+        let t0 = t0.as_ref().expect("checked above");
+        for i in 0..quals.len() {
             let value = *t0
                 .get(i)
                 .ok_or_else(|| FlowReadError::out_of_bounds(i as i64, t0.len()))?;
             // SAMUtils.fastqToPhred narrows to a byte.
-            t0_probs[i] = phred_to_prob(f64::from(value as i8));
+            t0_probs.push(quality_probs[usize::from(value as u8)]);
         }
     }
 
-    let mut qual_ofs = 0usize;
-    for i in 0..key.len() {
-        let run = key[i];
-        if run > 0 {
-            // parseSingleHmer
-            for at in qual_ofs..qual_ofs + run as usize {
-                let offset = *tp
-                    .get(at)
-                    .ok_or_else(|| FlowReadError::out_of_bounds(at as i64, tp.len()))?;
-                if offset != 0 {
-                    let loc = (run + i32::from(offset)).min(max_hmer).max(0) as usize;
-                    let prob = *probs
-                        .get(at)
-                        .ok_or_else(|| FlowReadError::out_of_bounds(at as i64, probs.len()))?;
-                    if matrix[loc][i] == per_hmer_min_error_prob {
-                        matrix[loc][i] = prob;
-                    } else {
-                        matrix[loc][i] += prob;
-                    }
-                }
+    // `parseSingleHmer`, base after base: an offset of zero leaves its cell as it is, by a choice
+    // between two values and not by a branch, which half the time would be guessed wrong.
+    for (at, flow) in base_flows.iter().enumerate() {
+        let offset = *tp
+            .get(at)
+            .ok_or_else(|| FlowReadError::out_of_bounds(at as i64, tp.len()))?;
+        let Some(quality) = quals.get(at) else {
+            if offset == 0 {
+                continue;
             }
-        }
-        if run == 0 && special_zero {
-            // parseZeroQuals
-            if qual_ofs != 0 && qual_ofs != t0_probs.len() {
+            return Err(FlowReadError::out_of_bounds(at as i64, quals.len()));
+        };
+        let prob = quality_probs[usize::from(*quality)];
+        let loc = (key[*flow] + i32::from(offset)).min(max_hmer).max(0) as usize;
+        let cell = &mut matrix[loc * flows + flow];
+        let named = if *cell == per_hmer_min_error_prob {
+            prob
+        } else {
+            *cell + prob
+        };
+        *cell = if offset == 0 { *cell } else { named };
+    }
+    if special_zero {
+        // `parseZeroQuals`, for each flow that read no base.
+        let mut qual_ofs = 0usize;
+        for (i, run) in key.iter().enumerate() {
+            if *run == 0 && qual_ofs != 0 && qual_ofs != t0_probs.len() {
                 let mut prob0 = t0_probs[qual_ofs - 1].min(t0_probs[qual_ofs]);
                 if prob0 <= total_min_error_prob * 3.0 {
                     prob0 = 0.0;
                 }
-                matrix[1][i] = matrix[1][i].max(prob0);
+                matrix[flows + i] = matrix[flows + i].max(prob0);
             }
+            qual_ofs += *run as usize;
         }
-        let mut total_error_prob = 0.0;
-        for row in matrix.iter().take(max_hmer as usize) {
-            total_error_prob += row[i];
+    }
+    // Each flow's sum over the hmers, added up in their order, a row of the matrix at a time.
+    let mut total_error_probs = vec![0.0; flows];
+    for row in matrix.chunks_exact(flows.max(1)).take(max_hmer as usize) {
+        for (total, prob) in total_error_probs.iter_mut().zip(row) {
+            *total += prob;
         }
-        let call_prob = MINIMAL_CALL_PROB.max(1.0 - total_error_prob);
-        matrix[run.min(max_hmer) as usize][i] = call_prob;
-        qual_ofs += run as usize;
+    }
+    for (i, total) in total_error_probs.iter().enumerate() {
+        matrix[key[i].min(max_hmer) as usize * flows + i] = MINIMAL_CALL_PROB.max(1.0 - total);
     }
 
-    let flow_order_bytes = flow_order.as_bytes();
     let mut flow_read = FlowRead {
-        flow_order: (0..key.len())
-            .map(|i| flow_order_bytes[i % flow_order_bytes.len()])
-            .collect(),
+        flow_order: cycled(flow_order, flows),
         key,
         max_hmer,
         matrix,
@@ -750,29 +811,29 @@ impl FlowRead {
         let min = self.per_hmer_min_error_prob;
         let rows = self.max_hmer as usize + 1;
         let flows = self.key.len();
+        let at = |hmer: usize, flow: usize| hmer * flows + flow;
+        let (key, matrix) = (&self.key, &mut self.matrix);
         if args.disallow_larger_probs {
-            for row in self.matrix.iter_mut() {
-                for cell in row.iter_mut() {
-                    if *cell > 1.0 {
-                        *cell = 1.0;
-                    }
+            for cell in matrix.iter_mut() {
+                if *cell > 1.0 {
+                    *cell = 1.0;
                 }
             }
         }
         if args.remove_longer_than_one_indels {
             for i in 0..flows {
                 for j in 0..rows {
-                    if (j as i32 - self.key[i]).abs() > 1 {
-                        self.matrix[j][i] = min;
+                    if (j as i32 - key[i]).abs() > 1 {
+                        matrix[at(j, i)] = min;
                     }
                 }
             }
         }
         if args.remove_one_to_zero_probs {
             for i in 0..flows {
-                if self.key[i] == 0 {
-                    for row in &mut self.matrix[1..rows] {
-                        row[i] = min;
+                if key[i] == 0 {
+                    for j in 1..rows {
+                        matrix[at(j, i)] = min;
                     }
                 }
             }
@@ -780,8 +841,8 @@ impl FlowRead {
         if args.lump_probs {
             for i in 0..self.max_hmer as usize {
                 for j in 0..flows {
-                    let fkey = self.key[j];
-                    if self.matrix[i][j] <= min {
+                    let fkey = key[j];
+                    if matrix[at(i, j)] <= min {
                         continue;
                     }
                     let target = if (i as i32 - fkey) < -1 {
@@ -794,44 +855,50 @@ impl FlowRead {
                     if target as usize >= rows {
                         return Err(FlowReadError::out_of_bounds(target as i64, rows));
                     }
-                    let value = self.matrix[i][j];
-                    self.matrix[target as usize][j] += value;
-                    self.matrix[i][j] = min;
+                    let value = matrix[at(i, j)];
+                    matrix[at(target as usize, j)] += value;
+                    matrix[at(i, j)] = min;
                 }
             }
         }
-        // clipProbs
+        // `clipProbs`, of every cell but the calls': all the cells are gone through alike, and the
+        // calls put back.
         let threshold = min * 3.0;
-        for i in 0..self.max_hmer as usize {
-            for j in 0..flows {
-                if self.matrix[i][j] <= threshold && self.key[j] != i as i32 {
-                    self.matrix[i][j] = min;
-                }
-            }
+        let called = |(flow, hmer): (usize, &i32)| at((*hmer).min(self.max_hmer) as usize, flow);
+        let calls: Vec<f64> = key
+            .iter()
+            .enumerate()
+            .map(|call| matrix[called(call)])
+            .collect();
+        for cell in &mut matrix[..at(self.max_hmer as usize, 0)] {
+            *cell = if *cell <= threshold { min } else { *cell };
+        }
+        for (call, prob) in key.iter().enumerate().zip(calls) {
+            matrix[called(call)] = prob;
         }
         if args.symmetric_indels {
             for i in 0..flows {
-                let idx = self.key[i];
+                let idx = key[i];
                 if idx > 1 && idx < self.max_hmer {
                     let idx = idx as usize;
-                    let prob = (self.matrix[idx - 1][i] + self.matrix[idx + 1][i]) / 2.0;
-                    self.matrix[idx - 1][i] = prob;
-                    self.matrix[idx + 1][i] = prob;
+                    let prob = (matrix[at(idx - 1, i)] + matrix[at(idx + 1, i)]) / 2.0;
+                    matrix[at(idx - 1, i)] = prob;
+                    matrix[at(idx + 1, i)] = prob;
                 }
             }
         }
         if args.only_ins_or_del {
             for i in 0..flows {
-                let idx = self.key[i];
+                let idx = key[i];
                 if idx > 1 && idx < self.max_hmer {
                     let idx = idx as usize;
-                    if self.matrix[idx - 1][i] > min && self.matrix[idx + 1][i] > min {
-                        let fix = if self.matrix[idx - 1][i] > self.matrix[idx + 1][i] {
+                    if matrix[at(idx - 1, i)] > min && matrix[at(idx + 1, i)] > min {
+                        let fix = if matrix[at(idx - 1, i)] > matrix[at(idx + 1, i)] {
                             idx + 1
                         } else {
                             idx - 1
                         };
-                        self.matrix[fix][i] = min;
+                        matrix[at(fix, i)] = min;
                     }
                 }
             }
@@ -839,12 +906,12 @@ impl FlowRead {
         if args.retain_max_n_probs {
             let hmers = self.max_hmer as usize;
             for i in 0..flows {
-                let column: Vec<f64> = (0..hmers).map(|j| self.matrix[j][i]).collect();
-                let k = ((self.key[i] + 1) / 2) as usize;
+                let column: Vec<f64> = (0..hmers).map(|j| matrix[at(j, i)]).collect();
+                let k = ((key[i] + 1) / 2) as usize;
                 let kth = find_kth_largest(&column, k + 1);
-                for row in &mut self.matrix[..hmers] {
-                    if row[i] < kth {
-                        row[i] = min;
+                for j in 0..hmers {
+                    if matrix[at(j, i)] < kth {
+                        matrix[at(j, i)] = min;
                     }
                 }
             }
@@ -860,4 +927,30 @@ fn find_kth_largest(nums: &[f64], k: usize) -> f64 {
     sorted.sort_by(|a, b| b.total_cmp(a));
     let at = k.min(sorted.len()).saturating_sub(1);
     sorted[at]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A clipping that leaves no flow is refused by `getKeyToBase`, before `shiftColumnUp` looks for
+    /// a last column, whichever end it is that keeps its edge.
+    #[test]
+    fn a_clipping_that_leaves_no_flow_is_refused_at_the_first() {
+        let read = |key: &[i32]| FlowRead {
+            key: key.to_vec(),
+            flow_order: cycled("TGCA", key.len()),
+            max_hmer: 12,
+            matrix: vec![0.0; 13 * key.len()],
+            per_hmer_min_error_prob: 0.0,
+            valid: true,
+        };
+        let refused = Err(FlowReadError::out_of_bounds(0, 0));
+        // The second flow loses two bases to the left clip, and its other three to the right one.
+        assert_eq!(read(&[4, 5]).clipping((1, 2), (0, 3)), refused);
+        // The second flow loses both its bases to the left clip, and one more to the right one.
+        assert_eq!(read(&[4, 2, 3]).clipping((1, 2), (1, 1)), refused);
+        let left = read(&[4, 5]).clipping((1, 2), (0, 2)).unwrap();
+        assert_eq!(left.flows, 1..2);
+    }
 }

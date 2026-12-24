@@ -430,6 +430,8 @@ pub fn find_joint_alignments(
                     .clone()
             })
             .collect();
+        // Java's set tells alignments apart by identity. Those of equal values overlap the same
+        // others, so the leftmost of them is the one kept every time and values say as much.
         if !out.contains(&group) {
             out.push(group);
         }
