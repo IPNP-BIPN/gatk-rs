@@ -55,13 +55,12 @@ through its codecs' rules, with these gaps, none of them silent:
   `PortLimitation`: `VariantFiltration --mask g.seg` is exit 0 in GATK 4.7.0.0 and exit 3 in the
   port, and so are `g.refseq`, `g.pileup`, `g.counts.tsv`, `g.rd.txt` and `g.baf.txt`. Pileup
   `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
-  a `PortLimitation`.
+  a `PortLimitation`, since GATK prints it as `htsjdk.tribble.bed.FullBEDFeature@6b14e7fb`, a number
+  that changes from run to run.
 - A line its codec refuses ends the run wherever it is in the side files still read whole, VariantEval
   `--gold-standard` and GroundTruthScorer `--features-file`. GATK reads them by the index and never
-  meets a line its queries stay short of. Mutect2 reads a plain `.vcf` given as
-  `--germline-resource` or `--panel-of-normals` over the whole of each interval, and a `.vcf.gz` near
-  the loci it asks for: `Mutect2 -L c1:500-1300 --germline-resource x.vcf`, where the record at
-  c1:1008 has the `QUAL` `50x`, is exit 3 in the port and exit 0 in GATK 4.7.0.0.
+  meets a line its queries stay short of: `VariantEval -L c1:500-1300 --gold-standard late.vcf`,
+  whose record at c1:4353 has the `QUAL` `4x`, is exit 0 in GATK 4.7.0.0 and exit 3 in the port.
 - A genotype that does not parse (`0/7` with one alternate, at c1:1008) is refused by CombineGVCFs and
   VariantEval in GATK's class and exit code, but GATK's "Exception thrown at" names the record after
   it (c1:1221), at which these walkers handle the ones before. In a VariantEval `--comp` or `--dbsnp`
@@ -81,9 +80,39 @@ with `DB=3` writes `DB` in GATK 4.7.0.0 and `DB=3` in the port, as every tool th
 The encoder is htsjdk-rs's, at the revision pinned in `Cargo.toml`. Its index takes a `POS` of `-1`,
 where GATK's `IndexFeatureFile` and the Picard tools are exit 3 ("Start must be greater than 0!").
 
-**`IndexFeatureFile` indexes VCF, BCF, BED, GTF and pileup.** GATK 4.7.0.0 also indexes an
-interval_list, a `.table`, a GFF3, a RefSeq table, a `.seg`, `.counts.tsv`, `.rd.txt` and `.baf.txt`
-(exit 0 on each); the port refuses them, exit 2, "no suitable codecs found".
+**`IndexFeatureFile` indexes VCF, BCF, BED, GTF, pileup, `.counts.tsv` and SV evidence.** GATK
+4.7.0.0 also indexes an interval_list, a `.table`, a GFF3, a RefSeq table and a `.seg` (exit 0 on
+each); the port refuses them, exit 2, "no suitable codecs found".
+
+**Odd values and malformed files that end otherwise.** Measured on GATK 4.7.0.0, with the exit codes
+of GATK and of the port:
+
+| input | GATK | port |
+|---|---|---|
+| a FORMAT number with a Java suffix or in hexadecimal: `GQ` `5f` or `0x1p3` (`SelectVariants -sn`, `VariantAnnotator`, `CombineGVCFs`, …) | 0 | 3, `NumberFormatException` |
+| a block-compressed VCF named `.vcf` (`CountVariants`, `SelectVariants`, `MakeSitesOnlyVcf`) | 3 | 0, it is read |
+| a `VariantFiltration --mask` named `mid#.bed`: GATK reads the index's path as a URI | 3, "URI has a fragment component" | 0, it is read |
+| a record past the end of its contig, c1:39999 of 30000 (`VariantEval`) | 3 | 0 |
+| a genotype-select over a `DP` of `abc` (`SelectVariants -select-genotype`) | 2 | 3 |
+| a genotype allele of `-1` where the samples are not in alphabetical order (`IndexFeatureFile`) | 3 | 2 |
+
+**The same refusal, told otherwise.** The exit code and what is wrong are GATK's; a detail of the text
+is not:
+
+- The line number of a malformed record in a file asked for region by region counts the lines as the
+  queries read them again. `FastaAlternateReferenceMaker` on a record at c1:12558 that lacks a
+  genotype says "line number 312" in GATK 4.7.0.0 and 61 in the port; `ASEReadCounter` and
+  `HaplotypeCaller --alleles` differ in the same way. The message is right about the record in both.
+- A file with two defects may be refused for the other one. `FilterMutectCalls` on a VCF without
+  `TLOD` and with a malformed line is a `NullPointerException` in GATK, which comes to the first record
+  before it reads the bad line, and the malformed line in the port. `SelectVariants -L … -sn a` on a
+  record whose `END` no longer fits, followed by one with a genotype `0/7`, names the genotype in GATK
+  and the `END` in the port.
+- `CombineGVCFs` and `VariantEval` name, after "Exception thrown at", another record of the group.
+
+**Bytes beside a VCF.** `--create-output-variant-md5` with a `.vcf.gz` output gives the digest of the
+compressed bytes, which are another library's than Java's: the digest is right for its file and is not
+GATK's. The entries of `CollectF1R2Counts`' tar come in another order.
 
 **A run refused part way leaves no output.** GATK opens its output before the first record and leaves
 there what it had written: `VariantFiltration` with a `--mask` whose line at c1:482000 does not parse
