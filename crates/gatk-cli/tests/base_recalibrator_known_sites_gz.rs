@@ -474,3 +474,50 @@ fn a_file_edited_after_it_was_indexed_gives_what_its_index_finds() {
         }
     }
 }
+
+/// The line of c1:430000 says 600000 since the file was indexed: past the last interval, and in the
+/// block of the first. The queries of the later intervals start behind it, and GATK 4.7.0.0 counts
+/// 22 records. A walk that stops at that line counts 21.
+#[test]
+fn a_line_moved_past_the_last_interval_does_not_end_the_walk() {
+    let dir = scratch("gatk-cli-moved-past-the-end");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let positions = (300_000..=440_000).step_by(500).chain([440_100, 479_800]);
+    let positions = positions.chain((480_000..650_000).step_by(500));
+    let sound = positions.fold(
+        "##fileformat=VCFv4.2\n##contig=<ID=c1,length=1000000>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+            .to_string(),
+        |text, at| text + &format!("c1\t{at}\trs{at}\tA\tC\t50\tPASS\tAF=0.1;AC=1;AN=10\n"),
+    );
+    let edited = sound.replace("c1\t430000\t", "c1\t600000\t");
+    assert_eq!(sound.len(), edited.len());
+    let run = |args: &[&str]| {
+        let run = gatk_cli::run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert_eq!(run.status, 0, "{args:?}: {}", run.stderr);
+    };
+    for name in ["moved.vcf", "moved.vcf.gz"] {
+        let input = path(name);
+        let write = |text: &str| {
+            let bytes = match name.ends_with(".gz") {
+                true => bgzip(text),
+                false => text.as_bytes().to_vec(),
+            };
+            std::fs::write(&input, bytes).expect("the variants");
+        };
+        write(&sound);
+        run(&["IndexFeatureFile", "-I", &input]);
+        write(&edited);
+        let count = path("count.txt");
+        let mut args = vec!["CountVariants", "-V", &input, "-O", &count];
+        for interval in ["c1:400000-410000", "c1:440050-440300", "c1:479600-479900"] {
+            args.extend(["-L", interval]);
+        }
+        run(&args);
+        assert_eq!(
+            std::fs::read_to_string(&count).expect("a count"),
+            "22",
+            "{name}"
+        );
+    }
+}
