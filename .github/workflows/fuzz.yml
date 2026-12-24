@@ -1,7 +1,7 @@
 name: Fuzz shard
 on:
   push:
-    branches: [measure/fuzz-shard1]
+    branches: [measure/fuzz-shards]
 permissions:
   contents: read
 env:
@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1]
+        shard: [0, 2, 4]
     steps:
       - uses: actions/checkout@v7
 
