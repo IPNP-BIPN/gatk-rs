@@ -366,6 +366,28 @@ public class JexlVariantsDump {
             vc.getGenotype('A').getAD().5 == 2
             vc.getGenotype('A').0
             ZZ.size() == 1
+            'NaN' < 2.0
+            'NaN' + 1.0 > 2.0
+            'Infinity' < 2.0
+            'Infinity' + 1.0 > 2.0
+            '-Infinity' < 2.0
+            '-Infinity' + 1.0 > 2.0
+            '+NaN' < 2.0
+            '+NaN' + 1.0 > 2.0
+            '1d' < 2.0
+            '1d' + 1.0 > 2.0
+            '1.5f' < 2.0
+            '1.5f' + 1.0 > 2.0
+            '0x1p3' < 2.0
+            '0x1p3' + 1.0 > 2.0
+            ' 2 ' < 2.0
+            ' 2 ' + 1.0 > 2.0
+            'nan' < 2.0
+            'nan' + 1.0 > 2.0
+            'inf' < 2.0
+            'inf' + 1.0 > 2.0
+            '1e' < 2.0
+            '1e' + 1.0 > 2.0
             """;
 
     public static void main(final String[] args) throws Exception {

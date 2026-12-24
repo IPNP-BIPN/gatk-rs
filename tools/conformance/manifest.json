@@ -9208,7 +9208,7 @@
         {
           "dump": "JexlVariantsDump",
           "golden": "crates/gatk-cli/tests/data/jexl_variants.txt.gz",
-          "why": "281 expressions over 24 records of two samples, each through SelectVariants (record, genotype, record after a subset) and VariantFiltration (record, genotype), and ten command lines with several expressions."
+          "why": "303 expressions over 24 records of two samples, each through SelectVariants (record, genotype, record after a subset) and VariantFiltration (record, genotype), and ten command lines with several expressions."
         }
       ]
     }
