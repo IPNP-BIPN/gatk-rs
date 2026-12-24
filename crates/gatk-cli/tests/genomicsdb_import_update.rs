@@ -329,3 +329,35 @@ fn consolidated_batches_are_one_batch() {
     }
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// The third column of a sample map names the input's index, which need not lie beside the input.
+#[test]
+fn a_sample_map_names_the_index_of_an_input_that_has_none_beside_it() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root =
+        std::env::temp_dir().join(format!("gatk-cli-genomicsdb-index-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("elsewhere")).expect("a scratch directory");
+    let root = root.canonicalize().expect("a scratch directory");
+    let input = gvcf(&root, "A");
+    let index = root.join("elsewhere/A.idx").display().to_string();
+    std::fs::rename(format!("{input}.idx"), &index).expect("an index");
+    let map = root.join("map.txt").display().to_string();
+    for (named, status) in [(format!("\t{index}"), 0), (String::new(), 2)] {
+        std::fs::write(&map, format!("A\t{input}{named}\n")).expect("a sample map");
+        let workspace = root.join(format!("ws{status}")).display().to_string();
+        let run = import(&[
+            "--sample-name-map",
+            &map,
+            "-L",
+            "chr1:1-100",
+            "--genomicsdb-workspace-path",
+            &workspace,
+        ]);
+        assert_eq!(run.status, status, "{}", run.stderr);
+        assert_eq!(run.stderr.contains("An index is required"), status == 2);
+    }
+    std::fs::remove_dir_all(&root).expect("a scratch directory");
+}
