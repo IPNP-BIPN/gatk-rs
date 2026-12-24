@@ -1174,18 +1174,23 @@ fn a_bam_whose_references_go_back_is_not_indexed() {
             writer.write(record).expect("a record");
         }
         std::fs::write(&bam, writer.finish().expect("the BAM")).expect("the BAM file");
+        let index = scratch("index").with_extension("sbi");
+        let output = index.to_string_lossy();
         for args in [
-            &["BuildBamIndex", "-I", &bam, "-O", "{out}"][..],
+            &["BuildBamIndex", "-I", &bam, "-O", &output][..],
             &[
                 "CreateHadoopBamSplittingIndex",
                 "-I",
                 &bam,
                 "-O",
-                "{out}",
+                &output,
                 "--create-bai",
             ],
         ] {
             let (status, stderr, _) = run("index", sam, args);
+            assert_eq!(index.exists(), expected == 0, "{}", args[0]);
+            let _ = std::fs::remove_file(&index);
+            let _ = std::fs::remove_file(index.with_extension("bai"));
             assert_eq!(status, expected, "{}: {stderr}", args[0]);
             assert_eq!(
                 stderr.contains(refusal),

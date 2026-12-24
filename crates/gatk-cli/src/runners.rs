@@ -2754,7 +2754,9 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
     // user error.
     let output = argument(parser, "output").unwrap_or_else(|| sbi::default_output(&input));
     let not_created = || Thrown::user("Couldn't create splitting index");
-    let mut file = std::fs::File::create(&output).map_err(|_| not_created())?;
+    let place = std::path::Path::new(&output);
+    let scratch = gatk_tools::output_file::Scratch::create(place);
+    let (scratch, mut file) = scratch.map_err(|_| not_created())?;
     let (mut entries, records, next_start) = record_offsets(bam, granularity as u64)?;
     entries.push(next_start);
     let index = sbi::write(bytes, records, granularity as u64, &entries);
@@ -2783,6 +2785,9 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
             )
         })?;
     }
+    // A run that is refused the other index leaves neither.
+    drop(file);
+    scratch.put_in_place(place).map_err(|_| not_created())?;
     // The tool returns nothing, so `handleResult` prints nothing.
     // What `doWork` returns, which `handleResult` prints after `Tool returned:`.
     Ok(Some("0".to_string()))
