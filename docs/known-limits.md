@@ -98,7 +98,6 @@ of GATK and of the port:
 | `SelectVariants -select 'vc.isSNP()'` over a record whose FORMAT holds GT but not first, whose genotypes the expression does not need | 0 | 3, "Saw GT field at position 2" |
 | the same over it with `vc.getGenotype("s1").isHet()` | 2, "Invalid JEXL expression detected for select-0" | 3, "Saw GT field at position 2" |
 | an input named by a URI with a host, `-V file://localhost/v.vcf` | 3, "URI has an authority component" | 2, "Couldn't read file" |
-| a VCF edited after it was indexed, so that its lines are out of order or not where the index has them, read through that index by `--alleles`, Mutect2 (`--germline-resource`, `--panel-of-normals`), `FastaAlternateReferenceMaker`, GroundTruthScorer `--features-file` or `GenomicsDBImport`: GATK's queries miss some of its records | 0 with part of the records, or 2 from GenomicsDB, "Error initializing GenomicsDBImporter" | 3, "cannot be read as its index says" |
 
 **The same refusal, told otherwise.** The exit code and what is wrong are GATK's; a detail of the text
 is not:
@@ -302,6 +301,24 @@ piled up in the middle of a contig:
 - the same with `--disable-tool-default-read-filters true`, a read that starts with a deletion: 1 record
   (`chr1:1-4500`) and 0.
 - without `-ERC GVCF`, the same two reads: the same records, 5 and 0.
+
+**A VCF edited after it was indexed is refused where GATK answers with part of it.** Its lines are out
+of order, or not where the index has them, and GATK's queries then miss some records in silence. Where
+the port does not ask such a file in GATK's order it ends 3, "cannot be read as its index says", and the
+message says to sort and index the file again. Benjamin decided on 2026-12-24 to keep the refusal: a
+result that is short without a word is not one to copy.
+
+| the file is read by | GATK 4.7.0.0, on small edited files and their `.vcf.gz` |
+|---|---|
+| `HaplotypeCaller --alleles` | 0; 208 calls for the sound file's 209 on two of them |
+| `Mutect2 --alleles` | 0; 208 calls for 209 on one |
+| `Mutect2 --germline-resource`, `--panel-of-normals` | 0; with a panel, 61 calls for 79 on one |
+| `FastaAlternateReferenceMaker -V`, `--snp-mask` | 0; 22 bases otherwise on one |
+| `GenomicsDBImport -V` | 0 with part of the file, or 2, "Error initializing GenomicsDBImporter" |
+| `GroundTruthScorer --features-file` | 3 in other words, on the two files tried |
+
+The other inputs of features (`--known-sites`, `--mask`, `--dbsnp`, `--resource`, `-V` with `-L`) are read
+through the index and answer as GATK does, the missed records included.
 
 ## 6. Covering arrays that compare refusals only
 
