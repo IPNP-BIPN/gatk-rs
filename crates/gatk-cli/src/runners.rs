@@ -18635,6 +18635,16 @@ fn shift_error(error: gatk_tools::shift_fasta::ShiftError) -> Thrown {
 /// so the filter chain the command line resolved is SELECTED and never consulted: a
 /// `--read-filter` on this tool changes what `--disable-read-filter` lists and nothing else.
 pub fn transfer_read_tags(parser: &Parser) -> Outcome {
+    if arguments(parser, "input").is_empty() {
+        // The parser lets it out, and `directlyAccessEngineReadsDataSource` has nothing to give.
+        resolve_read_filters(parser, "TransferReadTags")?;
+        feature_tool_startup(parser, &[], None)?;
+        let refusal = "Attempted to retrieve null reads!";
+        return Err(Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            refusal,
+        ));
+    }
     let ReadWalkerStart {
         source,
         header,
@@ -31187,9 +31197,16 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         intervals,
         ..
     } = variant_walker_startup(parser, "SVAnnotate")?;
-    let output = argument(parser, "output").ok_or_else(|| {
-        Thrown::command_line("Argument output was missing: Argument 'output' is required")
-    })?;
+    let Some(output) = argument(parser, "output") else {
+        // The parser lets it out ("defaults to STDOUT"), and `createVCFWriter(null)` refuses once the
+        // GTF and the BED are read, before the first record is.
+        let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
+        sv_annotator(parser, &driving_vcf(&input, &text[..end], None)?.header)?;
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Null object is not allowed here.",
+        ));
+    };
     let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let (mut header, annotator) = sv_annotator(parser, &file.header)?;
 

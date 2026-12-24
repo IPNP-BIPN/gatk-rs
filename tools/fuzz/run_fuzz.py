@@ -119,10 +119,12 @@ def fuzz(tool, workdir, iterations, timeout):
 def both_sides(tool, args, port, workdir, config):
     """Run one case on the reference and on the port; return both outcomes, reference first."""
     positional, tagged, lists, keep = config
-    code, text, error = run_array.run_oracle(tool, args, workdir, positional, tagged, lists)
-    reference = run_array.outcome(code, text, error, keep)
-    code, text, error = run_array.run_port(port, tool, args, workdir, positional, tagged, lists)
-    return reference, run_array.outcome(code, text, error, keep)
+    reference = run_array.run_oracle(tool, args, workdir, positional, tagged, lists)
+    ours = run_array.run_port(port, tool, args, workdir, positional, tagged, lists)
+    # The pinned image has no R: GATK refuses there after its outputs, and the port skips the plot of a
+    # tool whose outputs stand without it (docs/plots.md). Those outputs are what is compared.
+    keep = keep or (ours[0] == 0 and "Unable to execute Rscript command" in reference[2])
+    return run_array.outcome(*reference, keep), run_array.outcome(*ours, keep)
 
 
 def minimize(tool, args, varied, port, workdir, config, original):
