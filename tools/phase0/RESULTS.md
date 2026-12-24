@@ -3,8 +3,9 @@
 Runs: [51532797572](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/51532797572) (passes 1 and 2) and
 [51539361932](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/51539361932) (pass 3) and
 [51543098169](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/51543098169) (pass 4),
-[51546467424](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/51546467424) (pass 5) and
-[51548355077](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/51548355077) (pass 6), artifact `phase0`.
+[51546467424](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/51546467424) (pass 5),
+[51548355077](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/51548355077) (pass 6) and
+[51554109211](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/51554109211) (pass 7), artifact `phase0`.
 Run 51528985701 measured only the port (GATK did not start in the pinned image) and is void for GATK.
 Commands: `measure.py`, by case name. A measurement, not a golden. `.idx` files differ everywhere and were not compared further.
 Every row is measured unless it says deduced, read or not verified. The census of refusals is in `census/`: 66 direct
@@ -42,7 +43,9 @@ sites, 55 calls of helpers, 323 lines of the widest net. Only the refusals of th
 | B1 HaplotypeCallerSpark VCF, several partitions | R6.B1.default.vcf.* | two runs differ in QD (a random draw above 35, taken in the order of the threads: deduced) | same but for QD | QD not reproducible there; its Java line and witness are still to write |
 | B1 PileupSpark, sharded duplicates, several partitions | R5.B1.pileup, R5.B1.sharded-dup | exit 0 | same bytes | not reproduced on these files |
 | B2 VCF edited after indexing | B2.*.fwd | two calls and one base the port does not write | **HaplotypeCaller and FastaAlternateReferenceMaker answer otherwise, no message** | the refusal is in goal/perf-vcf, not in main |
-| B2 Mutect2, GenomicsDBImport | B2.m2-pon.fwd, B2.gdb.i_fwd | same as the port | same | these files do not show it; GroundTruthScorer not verified |
+| B2 Mutect2, GenomicsDBImport | B2.m2-pon.fwd, B2.gdb.i_fwd | same as the port | same | these files do not show it |
+| B2 GroundTruthScorer, records moved past the interval | R7.B2.scorer.allup | exit 0, 28 reads scored | **exit 0, 27 reads, no message** | the refusal is in goal/perf-vcf, not in main |
+| B2 GroundTruthScorer, records moved into the interval | R7.B2.scorer.alldown | exit 0, 27 reads scored, the moved records not seen | **exit 0, 17 reads, no message** | as above. Four smaller edits (up, down, swap, head) change neither answer |
 | B4 the 8 Spark debug files | R3.B4.*, R4.B4.parts.* | exit 0. Default partitions, two runs: stable but for the vertex ids of `--graph-output`. `--bam-partition-size 1000000`, three runs: all empty but the graph. No histogram file | PortLimitation, "no stable bytes" | open: no two runs differ beyond the ids, so the refusal is not proven |
 | B4 walker's `--debug-genotyper-output`, `--graph-output` | R3.B4.walker.* | | last digits, vertex ids | explained: `calls-log10-cpu` and `identity-hashes` in limits.json (deduced for these rows) |
 | B4 interval list, update path | B4.interval-list | exit 0, same list | same | already works, the fixture is missing |
