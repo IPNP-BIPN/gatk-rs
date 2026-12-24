@@ -1169,6 +1169,256 @@ Three more cuts brought it under 0.5x the CPU and 0.25x the memory, each checked
   the decoded span (CPU 13.5 to 10.4 s);
 - without BAQ the reference is read by windows of a megabase, not a contig at a time (186 to
   126 MB; chr1 would have held 249 MB). The golden suite also runs against a one-base window.
+
+## 14. The region callers on several threads
+
+**Ratio.** GATK's `HaplotypeCaller` and `Mutect2` call their regions on one thread. Before this
+entry the port did as well, except for its Spark tool's shards.
+
+**Where the time goes.** Assembly and the PairHMM are nearly all of a region's time and need nothing
+from another region. The rest is a chain: reads in order, loci in order, records in order.
+
+**The optimisation.** One pool of threads walks windows of loci and calls regions, up to the
+annotated records. The reads are read ahead, and the output is written, on a thread each. What is
+left on the calling thread is the downsampler, the cut of the regions and the order of the output.
+
+**Why it cannot move a byte.** [hc-m2-threads.md](../hc-m2-threads.md) lists what a region leaves to
+the next. A region that needed any of it is genotyped again in its turn, and what cannot be undone
+stays in turn or on one thread.
+
+**The suites that prove it.** `thread_independence.py`, on the covering arrays at 1 and 4 threads
+and on NA12878 chr20:10-14 Mb at 1, 2, 4 and all threads; the tests of `in_order.rs`.
+
+**Result.** HG002 chr20:1-3000000, macOS arm64, 8 threads, medians of five runs that alternate with
+the build before this entry, whose callers used the threads for the PairHMM and the reads alone:
+
+| | Wall | CPU |
+|---|---:|---:|
+| `HaplotypeCaller` | 3.44 → 0.95 s | 7.14 → 5.93 s |
+| `HaplotypeCaller -ERC GVCF` | 4.79 → 1.21 s | 11.49 → 8.92 s |
+| `Mutect2` | 3.93 → 1.09 s | 8.47 → 6.95 s |
+
+It costs memory, the regions and the reads in flight: 129 to 144 MiB before, 217 to 225 after. Entry
+18 gives most of it back.
+
+## 15. The joint callers on several threads
+
+**Ratio.** Entry 12's: one thread for the port as for GATK.
+
+**Where the time goes.** Decoding the input's lines, the annotations and the output's text, a record
+at a time; in `GenomicsDBImport`, half of it in the deflate of TileDB's tiles.
+
+**The optimisation.** Each input is cut into pieces of whole lines, which the threads inflate,
+decode and, for the tools that take one record at a time, call. The merge stays in order on the
+calling thread, and the merged records are made and encoded on the threads. A thread writes; the
+output's blocks are deflated beside it. `ReblockGVCF` reblocks pieces too, cut at a variant that
+nothing before it reaches, and the query of a workspace is cut between two records.
+`GenomicsDBImport` makes its cells and tiles on the threads, and keeps the columns a thread has just
+deflated, which come back between samples.
+
+**Why it cannot move a byte.** Pieces and records are numbered and taken in their order. Blocks are
+cut where one thread cuts them, so the compressed file and its index are the same too. A piece that
+starts from a guess (no reference block open, or the calls that go on over its first column) is
+checked against what the piece before it left, and done again in its turn when they differ.
+
+**The suites that prove it.** The goldens of these tools; `bgzf`'s test of the threaded writer
+against the serial one; whole files compared at 1 and 8 threads.
+
+**Result.** Three 1000 Genomes samples, chr20:1-8000000, measured as entry 14: `CombineGVCFs` 12.40
+→ 1.33 s of wall, `GenotypeGVCFs` 2.05 → 0.37 s, from a workspace 3.76 → 1.18 s, `ReblockGVCF` 1.31
+→ 0.36 s, `GenomicsDBImport` 3.58 → 0.95 s. The CPU of `GenotypeGVCFs` and `ReblockGVCF` went up
+with it, 2.04 → 2.75 and 1.30 → 2.86 s; what entries 19 and 20 take off is in the last table.
+
+## 16. The pair-HMM on the cells that count
+
+**Ratio.** Entry 12's.
+
+**Where the time goes.** The Java-order kernel was 40 % of HaplotypeCaller's CPU. It computes every
+cell of a read against every haplotype, though nearly all of a likelihood comes from the few
+diagonals next to where the read lies.
+
+**The optimisation.** `pair_hmm_band`, for 3 to 31 haplotypes. A pass over the read in bytes,
+against the letters that any of its haplotypes has at each column, gives an upper bound of every
+cell of all the haplotypes at once; a pass back chooses the diagonals. The Java-order recurrence
+then runs on these alone, twice side by side: once with nothing coming in from outside, once with
+the bounds.
+
+**Why it cannot move a byte.** The recurrence adds and multiplies numbers that are not negative, and
+rounding keeps their order, so the whole matrix's sum lies between the two. The caller sees its
+`StrictMath.log10`: where both ends have the same, that is the answer. Where they have not, the band
+is widened once, then the whole matrix is computed. A likelihood that `normalizeLikelihoods` raises,
+or of a read that the filter drops, need only be shown to be low enough. The results file, the debug
+output and a disabled cap keep the whole matrices.
+
+**The suites that prove it.** `pair_hmm_band`'s tests hold every cell of the whole matrices against
+its bound, and the normalised answers against the Java-order kernel's bits, on random regions with
+repeats, `N`, low and varying gap qualities, and reads that go past the haplotypes.
+
+**Result.** On pairs of HG002 chr20 with 3 to 31 haplotypes, 0.52 to 0.66 of the cycles of the
+kernel it replaces. AVX-512 keeps its eight-lane kernel, which it was not measured against.
+
+## 17. The active regions, one read after the other
+
+**Ratio.** Entry 12's.
+
+**Where the time goes.** Each locus had its pileup made, an element for each read, only to add up
+the same few numbers for each element. With several samples each pileup was split as well, and the
+header looked through for each read's sample once more for every sample: over half of the CPU of
+`HaplotypeCaller` on three samples.
+
+**The optimisation.** The reads of a window add to the sums of the loci they cover, a run of bases
+at a time. `HaplotypeCaller` keeps one set of sums for each sample, `Mutect2` the alternates and the
+F1R2 counts of each. The reference model of a GVCF is added up in the same way.
+
+**Why it cannot move a byte.** The sums are floating point, so their order counts: the reads are
+taken in the order a pileup holds them, one sample's after the other's, and add the very terms the
+elements did. A window that is not sorted, or has a read without bases, is walked by pileups, which
+tell what becomes of it. So is one with pileup detection or `--ploidy-regions`.
+
+**The suites that prove it.** `hc_is_active` and the tests in `mutect2.rs` and
+`reference_confidence_model.rs` hold both ways against each other on random reads of several
+samples; `hc_is_active`'s golden is GATK's.
+
+**Result.** `HaplotypeCaller` on three samples, chr20:5000000-5400000: 390 → 192 G instructions.
+`Mutect2` on several tumour samples with F1R2 counts: 273 → 231 G. One sample is in the table at the
+end of entry 22.
+
+## 18. The callers' reference in pieces
+
+**Ratio.** Memory, not time: 62 of the 213 MiB of `HaplotypeCaller`'s peak on 8 threads were one
+contig's bases.
+
+**Where the memory goes.** The callers read a contig's bases whole, 62 MiB for chr20 and 238 MiB for
+chr1, to look at a few hundred at a time.
+
+**The optimisation.** `SharedReference` reads the reference 262,144 bases at a time and holds the
+six pieces used last, for all the threads. A stretch across a border is put together from two.
+
+**Why it cannot move a byte.** The bases are the same; only where they are held changes. What asks
+past a contig's end gets what the whole contig gave, the bases up to the end.
+
+**The suites that prove it.** `region_callers_against_gatk` holds GATK 4.7.0.0's own records of
+reads at both ends of a contig, across the first border and with the largest region at 50, 300 and
+2,147,483,647 bases. At the last, GATK's `int` wraps: it cuts the regions at every locus, loses
+calls and writes one twice, and so does the port now.
+
+**Result.** HG002 chr20:1-3000000, peak footprint on 8 threads: 213 → 150 MiB, for the same
+instructions.
+
+## 19. `GenotypeGVCFs`, less copied and less waited for
+
+**Ratio.** Entry 12's.
+
+**Where the time goes.** A quarter in the allocator: a site's genotypes, alleles and INFO texts were
+copied at each of a dozen steps. macOS's allocator takes 28 ns for a pair of calls with one thread
+and 50 to 90 with several, so the threads of entry 15 paid for the copies twice. With
+`--include-non-variant-sites` every base merged the same records again.
+
+**The optimisation.** The merge, the frequencies, the subsetting and the annotations read the
+genotypes where they are and make one copy of what is written; the last steps change it in place.
+The likelihoods' working vectors stay with the thread. By locus, a base whose records are those of
+the base before, with none that starts there, takes the same line but for POS and REF, and the bases
+are called on the threads by stretches.
+
+**Why it cannot move a byte.** The same operations in the same order on the same numbers. A stretch
+begins with the records that reach into it, and the calls that need the base before them are made in
+their turn.
+
+**The suites that prove it.** The goldens of `GenotypeGVCFs`; `loci_called_ahead_are_the_walks`
+holds the stretches against the walk one base after the other on random records.
+
+**Result.** Three samples, chr20:1-8000000, one thread: 37.6 → 27.2 G instructions. With
+`--include-non-variant-sites` on chr20:1-1000000: 77.4 → 18.1 G.
+
+## 20. A line's columns, for `CombineGVCFs`, `GenomicsDBImport` and `ReblockGVCF`
+
+**Ratio.** Entry 12's.
+
+**Where the time goes.** `str::split(char)`: 24 % of CombineGVCFs, 16 % of GenomicsDBImport, 11 % of
+ReblockGVCF. For each field it starts a word search and then compares the character it found, and
+most fields of a reference block are one to four bytes long.
+
+**The optimisation.** `feature_reader::split_byte` reads those bytes one after the other.
+GenomicsDBImport makes a plain block's cell before it looks for values its reader would lose, which
+such a line cannot hold. A block's number is read in one pass instead of three. `CombineGVCFs`
+writes a plain block's line at once, without a record for the encoder to print.
+
+**Why it cannot move a byte.** The same fields and the same numbers accepted.
+
+**The suites that prove it.** `split_byte_is_split`,
+`a_block_held_as_its_line_is_merged_as_its_record_is`, `a_number_is_read_only_as_java_prints_it`,
+the goldens of the three tools.
+
+**Result.** One thread, chr20:1-8000000, instructions: `CombineGVCFs` 79.1 → 58.9 G,
+`GenomicsDBImport` 104.8 → 90.3 G, `ReblockGVCF` 9.3 → 8.8 G.
+
+## 21. A GenomicsDB workspace, read by the cell
+
+**Ratio.** Entry 12's.
+
+**Where the time and memory go.** Over half of `GenotypeGVCFs` on a workspace was the query. Each of
+its sixty windows kept a mebibyte that was already read. Each cell had its ALT made anew and each
+record of reference blocks alone had its alleles merged before it was found to be one that
+`GenotypeGVCFs` drops. The header looked for each contig in every line.
+
+**The optimisation.** A window lets go of what is behind each time it reads a tile. A cell keeps the
+ALT of the one before it when they are the same bytes. The records to drop are asked first, on the
+cells' own fields. The contigs are looked up in a set, and a tile's sums are kept in a register.
+
+**Why it cannot move a byte.** The windows hold every byte from the cell being read on. The question
+about a block is the one that was asked after the merge, with the same REF; a record that is not
+taken there goes the whole way as before.
+
+**The suites that prove it.** `genomicsdb_query`'s tests, among them
+`a_record_taken_as_plain_is_written_as_a_plain_line`; `genomicsdb_query_end_to_end`.
+
+**Result.** Three samples, chr20:1-8000000, one thread: 89.4 → 70.2 G instructions, 126 → 74 MiB.
+
+## 22. What the PairHMMs keep for each thread
+
+**Ratio.** Memory, not time: on the heaviest regions of chr20 (28.0-30.5 Mb, HG002 at 30x), fgkl's
+matrices were 69 of the 169 MiB that `HaplotypeCaller` had live on 4 threads.
+
+**Where the memory goes.** fgkl keeps, for each thread, a state for every read base, every lane and
+every column of the longest haplotype it has met, once for each of its kernels: `f32` and `f64`, and
+on AVX-512 the two again in AVX2's lanes, for a region's last reads. The Java-order kernel kept a
+column for each haplotype.
+
+**The optimisation.** fgkl's `f64` kernel is not run: what it would answer again is known to lie
+under 10^-64, which is enough beside a better haplotype, or to drop the read. A read of which
+neither can be said goes to the Java order. The Java-order kernel holds a column only while a
+haplotype still resumes from it, and haplotypes that resume at the same one share it.
+
+**Why it cannot move a byte.** An answer that counts is the Java order's, as before (entry 13). A
+shared column holds the bits its copies held.
+
+**The suites that prove it.** `normalised_answers_are_the_java_order_kernels`, which meets lost
+answers and reads whose every answer is lost;
+`haplotypes_sharing_prefixes_give_each_pairs_own_bits`, on every kernel the host has.
+
+**Result.** chr20:28000000-30500000, 4 threads, peak footprint: `HaplotypeCaller` 209 → 172 MiB,
+`Mutect2` 213 → 170 MiB. fgkl still keeps a state for columns no haplotype resumes from; that is a
+change to fgkl.
+
+Entries 14 to 22 together: instructions retired and peak footprint, one run each, since the machine
+was shared. HG002 chr20:1-3000000 for the callers (three 1000 Genomes samples where it says so),
+three 1000 Genomes samples, chr20:1-8000000, for the joint callers (one for `ReblockGVCF`); macOS
+arm64.
+
+| | 1 thread | | 8 threads | |
+|---|---:|---:|---:|---:|
+| `HaplotypeCaller` | 138.7 → 82.0 G | 106 → 50 MiB | 139.3 → 83.0 G | 136 → 140 MiB |
+| `HaplotypeCaller -ERC GVCF` | 220.7 → 107.8 G | 113 → 49 MiB | 221.3 → 108.5 G | 144 → 151 MiB |
+| `HaplotypeCaller`, three samples | 2969.8 → 1108.9 G | 173 → 115 MiB | 2964.6 → 1112.2 G | 193 → 262 MiB |
+| `Mutect2` | 162.3 → 102.1 G | 106 → 47 MiB | 163.1 → 102.4 G | 128 → 149 MiB |
+| `HaplotypeCallerSpark` | 193.6 → 82.2 G | 104 → 47 MiB | 196.1 → 83.4 G | 138 → 131 MiB |
+| `RampedHaplotypeCaller` | 139.1 → 82.5 G | 114 → 50 MiB | 140.0 → 83.6 G | 137 → 145 MiB |
+| `GenotypeGVCFs` | 37.7 → 26.8 G | 24 → 26 MiB | 37.8 → 27.0 G | 25 → 77 MiB |
+| `GenotypeGVCFs`, workspace | 102.8 → 70.1 G | 103 → 75 MiB | 102.6 → 74.2 G | 109 → 84 MiB |
+| `CombineGVCFs` | 253.8 → 58.8 G | 28 → 32 MiB | 254.5 → 60.1 G | 28 → 68 MiB |
+| `ReblockGVCF` | 27.4 → 8.0 G | 24 → 24 MiB | 27.5 → 8.1 G | 24 → 43 MiB |
+| `GenomicsDBImport` | 137.9 → 90.1 G | 82 → 34 MiB | 138.2 → 90.9 G | 82 → 68 MiB |
+
 ## Scale A. A reads input read whole for its dictionary (`CheckReferenceCompatibility`, the variant walkers given `-I`, `GenomicsDBImport`, the interpreter tools)
 
 **Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, NA12878 chr20 30x,

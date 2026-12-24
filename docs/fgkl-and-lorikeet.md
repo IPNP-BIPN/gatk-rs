@@ -40,6 +40,10 @@ by what underflows, under 0.006. The margin is 0.01 on each answer compared. Lon
 opening qualities under 4, go to the Java order alone. So the normalised likelihoods are the Java
 order's bit for bit, and nothing after them can move.
 
+fgkl does not recompute in double precision what it loses in single: such an answer is under 10⁻⁶⁴,
+which is enough to know that it does not count beside a better one, or that the filter drops the read.
+Where neither holds, the Java order answers. That spares each thread the second set of matrices.
+
 Checked with a build that computed every matrix both ways, and used fgkl from two haplotypes up:
 `HaplotypeCaller` and `Mutect2` over HG002 chr20, and `HaplotypeCaller` over 20 Mb of NA12878, 195,263
 matrices of 102.7 million pairs. None differs. fgkl's largest error was 3.8·10⁻⁶.
