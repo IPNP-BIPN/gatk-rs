@@ -408,11 +408,12 @@ pub(crate) fn span_of(line: &str) -> Option<(i64, i64)> {
 
 /// Hands `deliver` the lines of the VCF of `long` near the `intervals`, once each and with some of
 /// those between them, until it says to stop. `None` when it has, and where a query of one of the
-/// intervals might find something else.
+/// intervals might find something else. With a line comes whether those before it are where the
+/// index has them, with none left to come that starts before them.
 fn near(
     long: &mut LongReader,
     intervals: &[SimpleInterval],
-    deliver: &mut dyn FnMut(&str) -> bool,
+    deliver: &mut dyn FnMut(&str, bool) -> bool,
 ) -> Option<()> {
     /// How many bases apart two intervals are read without a seek.
     const TOGETHER: i32 = 1 << 16;
@@ -426,6 +427,7 @@ fn near(
         }
     }
     let mut next = 0;
+    let mut last = ("", 0);
     for (contig, start, end) in stretches {
         long.read((contig, start.into(), end.into()), &mut |offset, line| {
             if line.starts_with('#') {
@@ -437,9 +439,11 @@ fn near(
             })?;
             if offset >= next {
                 next = offset + 1;
-                if !deliver(line) {
+                let before = if last.0 == contig { last.1 } else { 0 };
+                if from < before || !deliver(line, before <= i64::from(end)) {
                     return None;
                 }
+                last = (contig, from);
             }
             Some(Line::At(from, stop))
         })?;
@@ -450,7 +454,7 @@ fn near(
 /// Whether the queries of `intervals`, sorted, find in the VCF at `path` what a scan of it does.
 pub(crate) fn follows_index(path: &str, intervals: &[SimpleInterval]) -> bool {
     LongReader::beside(path)
-        .is_some_and(|mut long| near(&mut long, intervals, &mut |_| true).is_some())
+        .is_some_and(|mut long| near(&mut long, intervals, &mut |_, _| true).is_some())
 }
 
 /// The lines of the VCF of `long` near `intervals`, sorted, read on a thread of their own. They end
@@ -463,16 +467,32 @@ pub(crate) fn lines_near(mut long: LongReader, intervals: &[SimpleInterval]) -> 
     let (sender, texts) = std::sync::mpsc::sync_channel(AHEAD);
     std::thread::spawn(move || {
         let mut some = Vec::with_capacity(TOGETHER);
-        let read = near(&mut long, &intervals, &mut |line| {
+        // How much of it the queries find as well: who is handed a line past the intervals looks no
+        // further, and would not see the error.
+        let mut sure = 0;
+        let read = near(&mut long, &intervals, &mut |line, settled| {
+            if settled {
+                sure = some.len();
+            }
+            if sure >= TOGETHER {
+                let rest = some.split_off(sure);
+                sure = 0;
+                if sender
+                    .send(Some(std::mem::replace(&mut some, rest)))
+                    .is_err()
+                {
+                    return false;
+                }
+            }
             some.extend_from_slice(line.as_bytes());
             some.push(b'\n');
-            some.len() < TOGETHER || {
-                let full = std::mem::replace(&mut some, Vec::with_capacity(TOGETHER));
-                sender.send(Some(full)).is_ok()
-            }
+            true
         });
         // Nobody waits for what a reader that is gone is sent. What comes before a line that ends the
-        // read is as the queries find it, and may be refused first.
+        // read may be refused first.
+        if read.is_none() {
+            some.truncate(sure);
+        }
         let _ = sender.send(Some(some));
         if read.is_some() {
             let _ = sender.send(None);
@@ -644,6 +664,16 @@ mod tests {
             let all = SimpleInterval::new("chr2", 1, 400_000).expect("an interval");
             let mut lines = lines_near(LongReader::beside(&path).expect("an index"), &[all]);
             assert!(lines.next_line(&mut String::new()).expect(name), "{name}");
+            // Not the moved one: past the interval, it would tell a walk to look no further.
+            let (_, start, end) = records[first];
+            let near = SimpleInterval::new("chr2", start - 20_000, end).expect("an interval");
+            let mut lines = lines_near(LongReader::beside(&path).expect("an index"), &[near]);
+            let mut line = String::new();
+            while let Ok(more) = lines.next_line(&mut line) {
+                assert!(more, "{name}: the read ends without an error");
+                let (from, _) = span_of(&line).expect("a record");
+                assert!(from <= i64::from(end), "{name}: {line}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
