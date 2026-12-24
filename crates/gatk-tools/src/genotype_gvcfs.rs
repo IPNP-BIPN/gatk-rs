@@ -46,6 +46,7 @@ use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_annotation::info_annotation::{AnnotationValue, InfoFieldAnnotation};
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::allele_list::{AlleleList, SampleList};
+use gatk_engine::feature_reader::{columns, split_byte};
 use gatk_engine::java_random::JavaRandom;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::Allele;
@@ -904,7 +905,7 @@ impl ReferenceBlock {
     /// are inert, over `samples` samples that come in the output's order.
     pub fn of(line: &str, samples: usize) -> Option<ReferenceBlock> {
         use std::fmt::Write as _;
-        let mut fields = line.split('\t');
+        let mut fields = columns(line);
         let start = fields.nth(1)?;
         let [base] = fields.nth(1)?.as_bytes() else {
             return None;
@@ -921,7 +922,7 @@ impl ReferenceBlock {
         let mut depth = 0;
         let mut columns = String::new();
         for column in fields {
-            let mut values = column.split(':');
+            let mut values = split_byte(column, b':');
             let mut next = || values.next().unwrap_or("");
             let haploid = !next().contains('/');
             // The five values are GT:DP:GQ:MIN_DP:PL, or the query's GT:GQ:MIN_DP:PL:DP.

@@ -161,16 +161,21 @@ impl Sites {
     }
 }
 
-/// `line.split('\t')` for the first columns, which are short: a search of its own for each costs
-/// more than reading their bytes.
-pub fn columns(line: &str) -> impl Iterator<Item = &str> {
-    let mut rest = Some(line);
+/// `text.split(byte)` of a record line's columns or of the values in one, which are short: the
+/// standard library's search costs more to start than their bytes to read. `byte` is an ASCII one.
+pub fn split_byte(text: &str, byte: u8) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
     std::iter::from_fn(move || {
-        let line = rest?;
-        let end = line.bytes().position(|byte| byte == b'\t');
-        rest = end.map(|end| &line[end + 1..]);
-        Some(&line[..end.unwrap_or(line.len())])
+        let text = rest?;
+        let end = text.bytes().position(|one| one == byte);
+        rest = end.map(|end| &text[end + 1..]);
+        Some(&text[..end.unwrap_or(text.len())])
     })
+}
+
+/// The columns of a record line.
+pub fn columns(line: &str) -> impl Iterator<Item = &str> {
+    split_byte(line, b'\t')
 }
 
 /// A record line's contig, start and, unless only decoding it tells, stop.
@@ -181,7 +186,7 @@ pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     let start = i64::from(start);
     let reference = fields.nth(1)?;
     let info = fields.nth(3)?;
-    let mut ends = info.split(';').filter(|field| field.starts_with("END"));
+    let mut ends = split_byte(info, b';').filter(|field| field.starts_with("END"));
     let stop = match (ends.next(), ends.next()) {
         (None, _) => Some(start + reference.len() as i64 - 1),
         (Some(end), None) => (end.strip_prefix("END="))
@@ -370,6 +375,14 @@ mod tests {
 
     const HEADER: &str = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
     const GOOD: &str = "1\t5\t.\tA\tC\t.\t.\t.\n";
+
+    #[test]
+    fn split_byte_is_split() {
+        for text in ["", ":", "a", "0/0:30:é::12", ":a:", "12,0,30", "::"] {
+            let expected: Vec<&str> = text.split(':').collect();
+            assert_eq!(split_byte(text, b':').collect::<Vec<_>>(), expected);
+        }
+    }
 
     #[test]
     fn a_sample_named_twice_is_one_sample() {

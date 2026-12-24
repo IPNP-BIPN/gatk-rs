@@ -12,6 +12,7 @@
 //! the leftovers are not reproduced.
 
 use super::*;
+use gatk_engine::feature_reader::columns;
 use gatk_tools::genomicsdb as gdb;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use std::path::{Path, PathBuf};
@@ -1277,25 +1278,28 @@ impl Row<'_> {
         let mut plain_packer = gdb::Packer::new(schema);
         let mut seen_contig = lines.seen_contig;
         let mut take = |line: &str| -> Option<Line> {
-            let mut fields = line.split('\t');
+            let mut fields = columns(line);
             let on_contig = fields.next() == Some(contig);
             let position = fields.next().and_then(|text| text.parse::<i64>().ok());
             seen_contig |= on_contig;
             if (seen_contig && !on_contig) || (on_contig && position.is_some_and(|at| at > to)) {
                 return Some(Line::Past);
             }
+            // A plain reference block line in the interval becomes its cell without being
+            // decoded: its values are numbers, which the reader keeps. A line whose position does
+            // not parse is decoded, and refused there.
+            let cell = plain.filter(|_| on_contig).and_then(|plain| {
+                plain.cell(&mut plain_packer, line, contig, self.row, *contig_offset)
+            });
+            if let Some(cell) = cell {
+                // What the decoded record's interval test lets through, read off the cell.
+                let stop = cell.end() - contig_offset + 1;
+                return (stop >= from).then_some(Line::Cell(cell));
+            }
             if let Some(key) = raw_sample_value_the_reader_loses(line, strings) {
                 return Some(Line::Lost(key));
             }
-            if !on_contig {
-                return Some(Line::OtherContig);
-            }
-            // A plain reference block line in the interval becomes its cell without being
-            // decoded. A line whose position does not parse is decoded, and refused there.
-            let cell = plain?.cell(&mut plain_packer, line, contig, self.row, *contig_offset)?;
-            // What the decoded record's interval test lets through, read off the cell.
-            let stop = cell.end() - contig_offset + 1;
-            (stop >= from).then_some(Line::Cell(cell))
+            (!on_contig).then_some(Line::OtherContig)
         };
         let mut records = Records::new(Body::Text(lines.text.lines()), file, 0);
         let mut cells = Vec::new();

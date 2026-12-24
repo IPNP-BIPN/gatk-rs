@@ -46,6 +46,7 @@ use crate::reference_confidence_merger::{
     is_unmixed_mnp_ignoring_non_ref, make_genotype_call, non_ref, MergeError, MergeNotes, Merger,
     Method,
 };
+use gatk_engine::feature_reader::{columns, split_byte};
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::encoder::is_missing_value;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
@@ -300,7 +301,7 @@ impl<'a> Blocks<'a> {
 
     /// The block of `line`, or `None` for a line to decode.
     pub fn held(&mut self, line: &str) -> Option<Held> {
-        let mut columns = line.split('\t');
+        let mut columns = columns(line);
         let contig = columns.next()?;
         let start: i64 = number(columns.next()?)?.into();
         let id = columns.next()?;
@@ -368,13 +369,13 @@ impl<'a> Blocks<'a> {
 
     /// Whether the encoder would write this sample column so, but for its GT, once decoded.
     fn is_as_written(&self, column: &str) -> bool {
-        let mut values = column.split(':');
+        let mut values = split_byte(column, b':');
         matches!(values.next(), Some("0/0" | "./."))
             && self.keys.iter().all(|holds| {
                 values.next().is_some_and(|value| match holds {
                     Holds::Quality => value.len() <= 2 && number(value).is_some(),
                     Holds::Integer => number(value).is_some(),
-                    Holds::Integers => value.split(',').all(|one| number(one).is_some()),
+                    Holds::Integers => split_byte(value, b',').all(|one| number(one).is_some()),
                     Holds::Text => !is_missing_value(value) && !value.contains('%'),
                 })
             })
@@ -896,7 +897,7 @@ impl Closing<'_> {
             else {
                 return None;
             };
-            let mut its = line[*at..].split('\t');
+            let mut its = split_byte(&line[*at..], b'\t');
             let its_format = its.next()?;
             if *format.get_or_insert(its_format) != its_format {
                 return None;

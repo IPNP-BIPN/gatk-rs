@@ -72,16 +72,19 @@ pub struct RefBlock {
 /// `Integer.valueOf` also reads `+7` and `007`, which would be written back as `7`. Whoever keeps
 /// the text of a line instead of its values has to know that the two are the same.
 pub fn number(text: &str) -> Option<i32> {
-    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-    let printed = digits && (text == "0" || !text.starts_with('0'));
-    // `parse` refuses what does not fit an `int`, and no text at all.
-    printed.then(|| text.parse().ok()).flatten()
+    let (value, rest) = leading_number(text)?;
+    rest.is_empty().then_some(value)
 }
 
 /// The [`number`] that `text` starts with, and what follows its digits.
 fn leading_number(text: &str) -> Option<(i32, &str)> {
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    Some((number(&text[..digits])?, &text[digits..]))
+    let (mut value, mut digits) = (0i32, 0);
+    for byte in text.bytes().take_while(u8::is_ascii_digit) {
+        value = value.checked_mul(10)?.checked_add((byte - b'0').into())?;
+        digits += 1;
+    }
+    let printed = digits == 1 || digits > 1 && !text.starts_with('0');
+    printed.then(|| (value, &text[digits..]))
 }
 
 impl RefBlock {

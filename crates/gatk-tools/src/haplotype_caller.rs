@@ -1015,6 +1015,13 @@ fn region_failure(error: RegionAssemblyError) -> HaplotypeCallerError {
 /// else is `BaseUtils.convertIUPACtoN`'s strict refusal, which prints the base as the signed byte
 /// Java concatenates.
 pub fn iupac_to_n(read: &mut BamRecord) -> Result<(), String> {
+    // Nearly every read holds these five alone; without a way out of it, the loop is a vector one.
+    let plain = (read.read_bases.iter()).fold(true, |plain, &base| {
+        plain & ((base == b'A') | (base == b'C') | (base == b'G') | (base == b'T') | (base == b'N'))
+    });
+    if plain {
+        return Ok(());
+    }
     for base in read.read_bases.iter_mut() {
         match IUPAC_CLASS[usize::from(*base)] {
             IUPAC_KEPT => {}

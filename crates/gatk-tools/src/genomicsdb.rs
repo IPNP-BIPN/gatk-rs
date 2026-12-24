@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gatk_engine::feature_reader::{columns, split_byte};
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
@@ -1323,7 +1324,7 @@ impl PlainCells {
                 .then(|| text.parse::<i64>().ok())
                 .flatten()
         };
-        let mut fields = line.split('\t');
+        let mut fields = columns(line);
         let [chrom, pos, id, reference, alternate, qual, filter, info, format, sample] =
             std::array::from_fn(|_| fields.next().unwrap_or(""));
         if fields.next().is_some()
@@ -1340,9 +1341,9 @@ impl PlainCells {
         }
         let start = number(pos)?;
         let end = number(info.strip_prefix("END=")?)?;
-        let mut values = sample.strip_prefix("0/0:")?.split(':');
+        let mut values = split_byte(sample.strip_prefix("0/0:")?, b':');
         let [dp, gq, min_dp, pl] = std::array::from_fn(|_| values.next().unwrap_or(""));
-        let mut likelihoods = pl.split(',');
+        let mut likelihoods = split_byte(pl, b',');
         let pl: [&str; 3] = std::array::from_fn(|_| likelihoods.next().unwrap_or(""));
         if values.next().is_some() || likelihoods.next().is_some() {
             return None;

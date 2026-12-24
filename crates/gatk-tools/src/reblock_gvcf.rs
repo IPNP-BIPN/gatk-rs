@@ -26,7 +26,7 @@
 use std::borrow::Cow;
 
 use gatk_annotation::catalogue::{Entry, Kind};
-use gatk_engine::genotype_index::{genotypes_in_canonical_order, subsetted_pl_indices};
+use gatk_engine::genotype_index::{canonical_genotypes, subsetted_pl_indices};
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::attributes::as_double;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
@@ -192,16 +192,14 @@ fn alleles_of_genotype_index(
     index: usize,
     alleles: &[Allele],
 ) -> Result<Vec<Allele>, EngineError> {
-    let genotype = genotypes_in_canonical_order(ploidy, alleles.len().max(1))
-        .into_iter()
-        .nth(index)
-        .ok_or_else(|| EngineError::Runtime {
-            class: "java.lang.IndexOutOfBoundsException".to_string(),
-            message: format!("genotype index {index} out of range for ploidy {ploidy}"),
-        })?;
+    let genotypes = canonical_genotypes(ploidy, alleles.len().max(1));
+    let genotype = genotypes.get(index).ok_or_else(|| EngineError::Runtime {
+        class: "java.lang.IndexOutOfBoundsException".to_string(),
+        message: format!("genotype index {index} out of range for ploidy {ploidy}"),
+    })?;
     genotype
-        .into_iter()
-        .map(|allele| {
+        .iter()
+        .map(|&allele| {
             alleles
                 .get(allele)
                 .cloned()

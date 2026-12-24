@@ -25,7 +25,7 @@ pub fn fill_empty_list_elements(line: &str, is_list: impl Fn(&str) -> bool) -> C
         return Cow::Borrowed(line);
     }
     let body = line.strip_suffix('\n').unwrap_or(line);
-    let Some(info) = body.split('\t').nth(7) else {
+    let Some(info) = crate::feature_reader::columns(body).nth(7) else {
         return Cow::Borrowed(line);
     };
     // Beside a comma there is an empty element where the value starts, ends or has another comma.

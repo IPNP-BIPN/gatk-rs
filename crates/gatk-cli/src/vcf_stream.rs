@@ -5,7 +5,7 @@
 //! (the `Eager` branch of `read_vcf_with`) as an iterator: the same counter, the same `#` lines
 //! skipped without a count, and the same lazy genotype context over the line's own text.
 
-use gatk_engine::feature_reader::{decode_line_with, line_span, ordinary};
+use gatk_engine::feature_reader::{columns, decode_line_with, line_span, ordinary, split_byte};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::variant_source::intervals_for_traversal;
 use htsjdk_vcf::genotype_parse::{
@@ -665,7 +665,7 @@ impl Stretch {
 
 /// The value of a line's one `END`.
 fn only_end(line: &str) -> Option<i64> {
-    let mut ends = (line.split('\t').nth(7)?.split(';')).filter(|field| field.starts_with("END"));
+    let mut ends = split_byte(columns(line).nth(7)?, b';').filter(|field| field.starts_with("END"));
     let end = ends.next()?.strip_prefix("END=")?;
     let end: i32 = end.parse().ok()?;
     ends.next().is_none().then_some(i64::from(end))
