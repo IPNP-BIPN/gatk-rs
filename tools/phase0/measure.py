@@ -15,9 +15,9 @@ ST = I + "/st"
 BROAD = json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"]
 # image: how GATK is started in it
 IMAGES = {
-    "pinned": ("gatk-rs-oracle:4.7.0.0", "/opt/gatk/gatk"),
-    "gomp": ("gatk-rs-oracle-gomp:4.7.0.0", "/opt/gatk/gatk"),
-    "broad": (BROAD, "/gatk/gatk"),
+    "pinned": ("gatk-rs-oracle:4.7.0.0", ["python3", "/opt/gatk/gatk"]),
+    "gomp": ("gatk-rs-oracle-gomp:4.7.0.0", ["python3", "/opt/gatk/gatk"]),
+    "broad": (BROAD, ["/gatk/gatk"]),
 }
 C = []
 
@@ -43,6 +43,9 @@ for mode, extra in (("pd", PD), ("d378", D378)):
             c(f"A3.{mode}.{image}.{kernel}", "HaplotypeCaller", *BAM, "-L", "20:10000000-10100000", *extra, *J, "-O", "o.vcf",
               "--pdhmm-results-file", "pd.txt", "--dragen-pd-pair-hmm-implementation", kernel, image=image,
               sides="gp" if image == "pinned" else "g")
+for level in ("SCALAR", "AVX2"):  # what GKL runs on a CPU without AVX-512, or without AVX at all
+    c(f"A3.pd.gomp.AVX.{level}", "HaplotypeCaller", *BAM, "-L", "20:10000000-10100000", *PD, *J, "-O", "o.vcf", "--pdhmm-results-file", "pd.txt",
+      "--dragen-pd-pair-hmm-implementation", "AVX_LOGLESS_CACHING", "--native-dragen-pd-pair-avx-level", level, image="gomp", sides="g")
 c("A3.gvcf.gomp.FASTEST_AVAILABLE", "HaplotypeCaller", *BAM, "-L", "20:10000000-10100000", *D378, *J, "-O", "o.g.vcf", "-ERC", "GVCF",
   "--dragen-pd-pair-hmm-implementation", "FASTEST_AVAILABLE", image="gomp", sides="g")
 c("A3.gvcf.gomp.LOGLESS_CACHING", "HaplotypeCaller", *BAM, "-L", "20:10000000-10100000", *D378, *J, "-O", "o.g.vcf", "-ERC", "GVCF",
@@ -194,11 +197,11 @@ def start(side, image, args, d, log):
     args = [x.replace("IN/", d + "/IN/", 1) if x.startswith("IN/") else x for x in args]
     if args[0].endswith("Spark") and side == "g":
         args += ["--spark-master", "local[2]"]
-    args += ["--TMP_DIR" if args[0] in ("FilterVcf", "VcfFormatConverter") else "--tmp-dir", d + "/tmp"]
+    args += ["--TMP_DIR" if args[0] in ("FilterVcf", "VcfFormatConverter") else "--tmp-dir", "/tmp" if args[0] == "NVScoreVariants" else d + "/tmp"]
     if side == "g":
         tag, gatk = IMAGES[image]
         root = os.path.commonpath([SRC, B])
-        shell = shlex.join([gatk, "--java-options", "-Xmx5g", *args])
+        shell = shlex.join([*gatk, "--java-options", "-Xmx5g", *args])
         cmd = ["docker", "run", "--rm", "--platform", "linux/amd64", "-e", "SPARK_LOCAL_IP=127.0.0.1", "-v", f"{root}:{root}", "-w", d,
                "--entrypoint", "bash", tag, "-lc" if image == "broad" else "-c", shell]
     else:

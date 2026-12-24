@@ -53,6 +53,10 @@ jobs:
         run: |
           mkdir -p work/in && tar xzf tools/phase0/in.tgz -C work/in
           python3 tools/phase0/measure.py gatk-src target/release/gatk-rs work 2>&1 | tee work/summary.txt
+      - name: The native kernel against the Java one, bit by bit
+        if: always()
+        run: |
+          docker run --rm --platform linux/amd64 -v "$PWD:$PWD" -w "$PWD" --entrypoint bash gatk-rs-oracle-gomp:4.7.0.0 -c 'mkdir /tmp/k && javac -cp "$ORACLE_CP" -d /tmp/k tools/phase0/PdhmmBits.java && java -Xmx5g -cp "$ORACLE_CP:/tmp/k" org.broadinstitute.hellbender.utils.pairhmm.PdhmmBits work/out/A3.pd.gomp.LOGLESS_CACHING/g/pd.txt' 2>&1 | tee work/bits.txt
       - name: Pack the answers
         if: always()
         run: |
