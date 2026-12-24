@@ -19,7 +19,7 @@ use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE};
 use gatk_tools::output_file::{variant_format, Scratch, VariantFormat};
 
-use super::spark_runners::evidence_task_failure as task_failure;
+use super::spark_runners::job_aborted;
 
 /// The file's bytes as they reach it, counted and, when asked, digested.
 struct Counted {
@@ -301,7 +301,7 @@ impl VcfStream {
         if let Index::Disq(index, _) = &self.index {
             // Disq's tasks make the index as they write the records, before any file has its name.
             if let Some(cause) = index.refusal() {
-                return Err(task_failure(cause));
+                return Err(job_aborted(cause));
             }
         }
         let place = if self.spark {
@@ -340,7 +340,7 @@ impl VcfStream {
                 // Without a record they start where they end.
                 let first = first.unwrap_or(end as u64);
                 let index = (index.finish(first, end - first as i64, self.level))
-                    .map_err(|cause| task_failure(&cause))?;
+                    .map_err(|cause| job_aborted(&cause))?;
                 (index, format!("{output}.tbi"))
             }
         };
