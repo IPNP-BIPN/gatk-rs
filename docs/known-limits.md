@@ -88,6 +88,19 @@ once the run is over: the exit code and the message are the same, there is no ne
 was there stays as it was. Two refusals leave what GATK leaves: `VariantFiltration`'s of a record with
 a `FILTER` the header does not declare, and `FilterVariantTranches`' of resources that overlap nothing.
 
+**After a walk that fails, the port leaves no output: the Spark tools and the tools that read reads.**
+A Spark job makes a folder before its tasks run, `OUTPUT.parts/` for reads and variants and the
+output's own name for text, and a job that fails leaves it there, empty. In 201 refused runs with the
+same exit code on both sides, GATK leaves:
+
+| What GATK leaves | Runs | The port |
+|---|---|---|
+| the empty folder | 144 | nothing |
+| the empty folder and `MarkDuplicatesSpark`'s metrics file | 3 | nothing |
+| a walker's output up to the refusal, which looks complete and is not | 34 | nothing |
+| an index of `BuildBamIndex` or `CreateHadoopBamSplittingIndex`, empty or cut short | 11 | nothing |
+| the records of `HaplotypeCaller`, `Mutect2`, `Pileup` or `DepthOfCoverage` before the read | 9 | these too, up to another record: section 5 |
+
 ## 2. The reference's own tests
 
 `tools/coverage/test_resources.py` replays the tool runs GATK 4.7.0.0's tests make, on both sides:
