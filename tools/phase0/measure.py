@@ -225,15 +225,18 @@ c("R6.B1.markdup", "MarkDuplicatesSpark", "-I", BAM[BAM.index("-I") + 1], "-O", 
 
 # Seventh pass (R7), B2: GroundTruthScorer over a features file edited after it was indexed
 GT = L + "/groundTruth"
-for e in ("ok", "up", "down", "swap"):
+EDITS = ("ok", "up", "down", "swap", "allup", "alldown", "head")
+for e in EDITS:
     c("R7.B2.scorer." + e, "GroundTruthScorer", "-R", L + "/Homo_sapiens_assembly38.fasta.gz", "-I", GT + "/gt_scorer_input.bam",
       "--output-csv", "o.csv", "--intervals", "chr9:71000-74000", "--likelihood-calculation-engine", "FlowBased", "--features-file", f"{I}/sc.{e}.vcf")
+c("R7.B2.scorer.none", "GroundTruthScorer", "-R", L + "/Homo_sapiens_assembly38.fasta.gz", "-I", GT + "/gt_scorer_input.bam",
+  "--output-csv", "o.csv", "--intervals", "chr9:71000-74000", "--likelihood-calculation-engine", "FlowBased")
 
 
 def edited_features():
     """The same bytes indexed by GATK, then edited in place without moving a line's first byte."""
     text = subprocess.run(["tabix", "-h", GT + "/dbsnp.chr9.vcf.gz", "chr9:1-99999"], capture_output=True, text=True, check=True).stdout
-    for e in ("ok", "up", "down", "swap"):
+    for e in EDITS:
         path = f"{I}/sc.{e}.vcf"
         open(path, "w").write(text)
         print("index", path, start("g", "pinned", ["IndexFeatureFile", "-I", path], B + "/index", f"sc.{e}.log"), flush=True)
@@ -251,6 +254,15 @@ def edited_features():
         elif e == "swap":
             n, m = next((n, m) for n in near for m in far if len(lines[n]) == len(lines[m]))
             note = f"{pos(n)} and {pos(m)}"; lines[n], lines[m] = lines[m], lines[n]
+        elif e == "allup":
+            for i, n in enumerate(near):
+                lines[n] = move(n, 99000 + i)
+        elif e == "alldown":
+            for i, n in enumerate(far[:290]):
+                lines[n] = move(n, 71001 + 10 * i)
+        elif e == "head":
+            # the record before the first near one: a scan that stops past the interval stops here
+            n = near[0] - 1; note = f"{pos(n)} to 98000"; lines[n] = move(n, 98000)
         assert len("".join(lines)) == len(text)
         open(path, "r+").write("".join(lines))
         print("edit", e, note, len(records), "records", len(near), "near", flush=True)
