@@ -70,18 +70,36 @@ pub const HAPLOTYPE_DOMINANCE_KEY: &str = "HAPDOM";
 pub enum ComplexityError {
     /// `NoSuchElementException("No value present")`: an allele no haplotype carries.
     NoCarrier,
-    /// `NullPointerException`: a haplotype without an event map, or a read with no best allele.
-    NullPointer,
-    /// `getAllele(-1)`: reference mode over a matrix without a reference haplotype.
+    /// `hap.getEventMap().getEvents()` on a haplotype whose event map was never built (golden case
+    /// `no-event-map`).
+    NoEventMap,
+    /// `haplotypeSupportCounts.get(null).increment()`: a read with no best allele. Only a matrix
+    /// without haplotypes has one, and no caller annotates over such a matrix, so GATK was not
+    /// asked for this one.
+    NoBestAllele,
+    /// `getAllele(-1)`: reference mode over a matrix without a reference haplotype (golden case
+    /// `no-reference-haplotype`). Row 68 of HaplotypeCaller's t=3 array ends this way, in GATK too.
     NoReference,
 }
 
 impl ComplexityError {
-    /// The class and message GATK stops with.
+    /// The class and message GATK stops with: none of them is a user error, so the tool ends with
+    /// exit code 3 and this text in its trace. A null pointer's message is the one the JVM makes from
+    /// the bytecode (JEP 358, on by default since Java 15).
     pub fn thrown(&self) -> (&'static str, &'static str) {
         match self {
             Self::NoCarrier => ("java.util.NoSuchElementException", "No value present"),
-            Self::NullPointer => ("java.lang.NullPointerException", "null"),
+            Self::NoEventMap => (
+                "java.lang.NullPointerException",
+                "Cannot invoke \"org.broadinstitute.hellbender.utils.haplotype.EventMap.getEvents()\" \
+                 because the return value of \
+                 \"org.broadinstitute.hellbender.utils.haplotype.Haplotype.getEventMap()\" is null",
+            ),
+            Self::NoBestAllele => (
+                "java.lang.NullPointerException",
+                "Cannot invoke \"org.apache.commons.lang3.mutable.MutableInt.increment()\" \
+                 because the return value of \"java.util.Map.get(Object)\" is null",
+            ),
             Self::NoReference => (
                 "java.lang.IllegalArgumentException",
                 "the index cannot be negative: -1",
@@ -94,8 +112,12 @@ impl ComplexityError {
 /// `HAPCOMP`, `getRight()` is `HAPDOM` (`AssemblyComplexity.java:50-52`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Complexity {
+    /// `HEC`: one support count for each group of haplotypes, so its length is the number of groups
+    /// and not of alleles.
     pub equivalence_counts: Vec<i32>,
+    /// `HAPCOMP`: one distance for each alternate allele, in the context's order.
     pub edit_distances: Vec<i32>,
+    /// `HAPDOM`: one share for each alternate allele, between 0 and 1.
     pub dominance: Vec<f64>,
 }
 
@@ -138,7 +160,7 @@ pub fn annotate_with_event_maps<E: Clone + PartialEq>(
     // `hap.getEventMap().getEvents()` is reached for every haplotype.
     let maps: Vec<&EventMap> = haplotypes
         .iter()
-        .map(|h| h.event_map().ok_or(ComplexityError::NullPointer))
+        .map(|h| h.event_map().ok_or(ComplexityError::NoEventMap))
         .collect::<Result<_, _>>()?;
     let vc_start = vc.start as i32;
 
@@ -147,15 +169,15 @@ pub fn annotate_with_event_maps<E: Clone + PartialEq>(
     //     haplotypeLikelihoods.bestAllelesBreakingTies()
     //     .forEach(bestHaplotype -> haplotypeSupportCounts.get(bestHaplotype.allele).increment());
     //
-    // A read with no best allele makes `get(null)` return null, hence `NullPointer`. `None` is
+    // A read with no best allele makes `get(null)` return null, hence `NoBestAllele`. `None` is
     // passed for the tie-break priorities because the reference calls the no-argument overload.
     // Best-read support for each haplotype.
     let mut support = vec![0i32; n];
     for best in likelihoods.best_alleles_breaking_ties(None) {
-        let allele = best.allele.as_ref().ok_or(ComplexityError::NullPointer)?;
+        let allele = best.allele.as_ref().ok_or(ComplexityError::NoBestAllele)?;
         let index = likelihoods
             .index_of_allele(allele)
-            .ok_or(ComplexityError::NullPointer)?;
+            .ok_or(ComplexityError::NoBestAllele)?;
         support[index] += 1;
     }
 
