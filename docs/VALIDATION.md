@@ -323,7 +323,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | VariantEval | gatk-rs | oracle-backed | 258 suite | 0 suite | 83/83 on an older array | 2 | 4303 probes (+4), 0/35 diverge | 45/46 | 15 | 0 | none | tests, t=2 |
 | VariantFiltration | gatk-rs | oracle-backed | 1643 suite | 0 suite | 23/23 on an older array; t=3: 71/71 (100.0%) | 3 | 2450 probes (+0), 0/11 diverge | 31/31 | 5 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | t=2 |
 | VariantRecalibrator | gatk-rs | oracle-backed | 287 suite | 0 suite | 27/27 on an older array; t=3: 84/84 on an older array | 3 | 4323 probes (+0), 0/16 diverge | 18/19 | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | tests, t=2, t=3 |
-| VariantsToTable | gatk-rs | oracle-backed | 75 suite | 0 suite | 25/25 (100.0%) | 2 | 2513 probes (+11), 0/13 diverge | 22/23 | 4 | 0 | none | tests |
+| VariantsToTable | gatk-rs | oracle-backed | 77 suite | 0 suite | 25/25 (100.0%) | 2 | 2513 probes (+11), 0/13 diverge | 22/23 | 4 | 0 | none | tests |
 | VcfFormatConverter | gatk-rs | oracle-backed | 13 suite | 0 suite | 31/31 (100.0%) | 2 | 884 probes (+13), 0/7 diverge | not measured | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | VcfToAdpc | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | VcfToIntervalList | gatk-rs | oracle-backed | 12 suite | 0 suite | 12/12 (100.0%) | 2 | 879 probes (+13), 0/5 diverge | not measured | 4 | 0 | none | tests |
