@@ -2995,7 +2995,7 @@ impl OnTheFlyIndex {
     pub(crate) fn add_line(&mut self, line: &str) {
         let body = line.trim_end_matches('\n');
         if !body.starts_with('#') {
-            let mut columns = body.split('\t');
+            let mut columns = gatk_engine::vcf_text::columns(body);
             let columns = [(); 8].map(|()| columns.next());
             if let [Some(contig), Some(start), _, Some(reference), _, _, _, Some(info)] = columns {
                 if let Ok(start) = start.parse::<i32>() {
@@ -3003,9 +3003,7 @@ impl OnTheFlyIndex {
                         self.record.contig = contig.to_string();
                     }
                     self.record.start = start;
-                    let mut fields = info.split(';');
-                    self.record.end = fields
-                        .find_map(|field| field.strip_prefix("END="))
+                    self.record.end = gatk_engine::vcf_text::end_value(info)
                         .and_then(|value| value.parse().ok())
                         .unwrap_or(start + reference.len() as i32 - 1);
                     self.creator.add_feature(&self.record, self.at);
@@ -23600,7 +23598,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             let unparsed = original
                 .genotypes
                 .unparsed()
-                .filter(|_| !touches_genotypes)
+                .filter(|_| !touches_genotypes && !copied)
                 .map(|text| text.to_string());
             // `apply` drains BEFORE it looks at the record, which is what lets a record trimmed onto a
             // later start be written first.
@@ -23619,12 +23617,13 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             }
             check_variant_interval(original)?;
             // The rest looks at the record `fullyDecode` makes.
-            let decoded;
+            let mut decoded = None;
             let (original, names) = if let Some((declared, index)) = &declared {
-                decoded = fully_decode_indexed(original, declared, index)
+                let made = fully_decode_indexed(original, declared, index)
                     .map_err(|error| Thrown::non_user(error.class, error.message))?;
-                bridged = crate::variant_bridge::site_to_engine(&decoded);
-                (&decoded, Names::new(&decoded, None))
+                let decoded = &*decoded.insert(made);
+                bridged = crate::variant_bridge::site_to_engine(decoded);
+                (decoded, Names::new(decoded, None))
             } else {
                 (original, names)
             };
@@ -23701,7 +23700,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             }
 
             if copied {
-                let mut vc = original.clone();
+                let mut vc = decoded.unwrap_or_else(|| reached.into_owned());
                 let dropped = &output_arguments.info_annotations_to_drop;
                 vc.attributes.retain(|(key, _)| !dropped.contains(key));
                 pending.add(subset, (vc, None));

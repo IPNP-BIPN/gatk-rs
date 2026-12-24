@@ -80,7 +80,7 @@ impl LineReader {
     /// The next line into `line`, without its `\n` or `\r\n`; `false` at the end.
     pub fn next_line(&mut self, line: &mut String) -> std::io::Result<bool> {
         self.bytes.clear();
-        let read = self.reader.read_until(b'\n', &mut self.bytes)?;
+        let read = gatk_engine::vcf_text::read_line(&mut self.reader, &mut self.bytes)?;
         if read == 0 {
             return Ok(false);
         }

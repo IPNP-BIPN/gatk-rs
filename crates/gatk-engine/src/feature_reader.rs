@@ -194,7 +194,7 @@ impl Sites {
 
 /// A record line's contig, start and, unless only decoding it tells, stop.
 pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
-    let mut fields = line.split('\t');
+    let mut fields = crate::vcf_text::columns(line);
     let contig = fields.next()?;
     let start: i32 = fields.next()?.parse().ok()?;
     let start = i64::from(start);
@@ -226,7 +226,7 @@ pub fn ordinary(line: &str, genotypes: bool) -> bool {
     let named = |allele: &str| {
         allele == "*" || (allele.len() > 2 && allele.starts_with('<') && allele.ends_with('>'))
     };
-    let mut fields = line.split('\t');
+    let mut fields = crate::vcf_text::columns(line);
     let mut next = || fields.next().unwrap_or("");
     let (contig, start, id, reference) = (next(), next(), next(), next());
     let (alternates, quality, filter, info) = (next(), next(), next(), next());

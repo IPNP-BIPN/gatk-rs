@@ -325,7 +325,7 @@ impl LongReader {
                     let mut text = BufReader::new(Read::take(&mut *file, block.size as u64));
                     loop {
                         line.clear();
-                        let read = text.read_until(b'\n', &mut line).ok()?;
+                        let read = gatk_engine::vcf_text::read_line(&mut text, &mut line).ok()?;
                         if read == 0 {
                             break;
                         }
@@ -348,7 +348,7 @@ impl LongReader {
             loop {
                 offset = reader.virtual_pos();
                 line.clear();
-                reader.read_until(b'\n', &mut line).ok()?;
+                gatk_engine::vcf_text::read_line(reader, &mut line).ok()?;
                 // `TabixReader` leaves out a last line that nothing ends.
                 if line.pop() != Some(b'\n') {
                     break;
