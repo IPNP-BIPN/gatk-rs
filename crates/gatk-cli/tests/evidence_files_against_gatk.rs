@@ -109,14 +109,17 @@ fn every_case_is_the_reference_s_answer() {
             Some(error) => {
                 let (class, message) = error.split_once(':').expect("class:message");
                 let message = message.replace(theirs, &ours);
+                // The dump catches what `Main` does not: an `Error` ends GATK's process with 1.
+                let status = match class {
+                    "java.lang.AssertionError" => 1,
+                    _ => main_entry::exit_status(Failure::Other),
+                };
                 if fields[&("kind", *case)] == "user" {
                     (main_entry::exit_status(Failure::User), message)
                 } else if message == "null" {
                     // `Throwable.toString`, which leaves out a message there is none of.
-                    let status = main_entry::exit_status(Failure::Other);
                     (status, format!("{class}\n"))
                 } else {
-                    let status = main_entry::exit_status(Failure::Other);
                     (status, format!("{class}: {message}"))
                 }
             }
