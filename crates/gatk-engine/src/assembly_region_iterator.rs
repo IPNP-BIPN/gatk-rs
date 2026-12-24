@@ -601,12 +601,15 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
     /// end before the region after it are dropped, so a stretch nobody reads holds none.
     pub fn next_unfilled(&mut self) -> Option<Result<TraversedRegion, RegionError>> {
         let cut = self.ready.pop_front()?;
-        let from = self.ready.front().map_or(i32::MIN, |next| next.padded.0);
+        let next = self.ready.front().map_or(i32::MIN, |next| next.padded.0);
+        // A region that starts before the one ahead of it finds only what overlaps them both, as
+        // `previousRegionReads` leaves it.
+        let (from, to) = (next.max(cut.padded.0), cut.padded.1);
         self.previous_region_reads
-            .retain(|read| read_utils::end(read) >= from);
+            .retain(|read| read_utils::end(read) >= from && read_utils::start(read) <= to);
         while let Some(read) = self
             .drawn
-            .pop_front_if(|read| read_utils::start(read) <= cut.padded.1)
+            .pop_front_if(|read| read_utils::start(read) <= to)
         {
             if read_utils::end(&read) >= from {
                 self.previous_region_reads.push(read);
