@@ -172,6 +172,7 @@
         "AnnotateVcfWithBamDepth",
         "ApplyVQSR",
         "BQSRPipelineSpark",
+        "BaseRecalibratorSpark",
         "BwaSpark",
         "CalculateGenotypePosteriors",
         "CollectAllelicCountsSpark",
@@ -664,8 +665,9 @@
         "`CreateExtendedIlluminaManifest` (263) in `Generated on:`; htsjdk 5.0.0's `Log` (184) heads a line",
         "with `yyyy-MM-dd HH:mm:ss`, and its `AbstractIndex` (262 and 281) writes `Files.getLastModifiedTime` of",
         "the file it indexes. picard-rs's CI runs Picard twice on one row for each of the first three",
-        "(`tools/coverage/prove_masks.py`): the answers differ without the mask and agree with it. For the",
-        "index's stamp, `array-wall-clock`'s witnesses do the same here."
+        "(`tools/coverage/prove_masks.py`): the answers differ without the mask and agree with it. The",
+        "index's stamp was measured the same way on VcfFormatConverter's row 0, by a witness not in that CI",
+        "yet; `array-wall-clock`'s witnesses prove GATK's here."
       ]
     },
     {
@@ -686,7 +688,8 @@
         "`stderr-frame` takes those lines off an answer that is a tool's standard error, `run-frame` off the log",
         "of a run that ends in a code of its own (CheckFingerprint's EXIT_CODE_WHEN_EXPECTED_SAMPLE_NOT_FOUND).",
         "picard-rs's CI proves the first (`tools/coverage/prove_masks.py`, CheckTerminatorBlock's row 0): two",
-        "runs of Picard differ without the mask and agree with it. The second rests on the lines above."
+        "runs of Picard differ without the mask and agree with it. The second was measured the same way, on",
+        "CheckFingerprint asked for a sample the genotypes lack, by a witness not in that CI yet."
       ]
     },
     {
