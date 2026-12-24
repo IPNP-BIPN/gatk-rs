@@ -137,6 +137,12 @@ def note(rule):
 PAST_THE_INTERPRETER = True
 PORT_WITH_R = "gatk-rs-port-with-r:4.7.0.0"
 BROAD = json.loads((REPO / "tools" / "conformance" / "manifest.json").read_text())["oracle_with_r"]
+# The images a replayed command may name in `image` for its reference. "gomp" is the pinned one with
+# libgomp1 (tools/coverage/oracle-gomp), without which GKL's AVX code and MUMmer do not load. Only a
+# command that names one of those runs there: FASTEST_AVAILABLE takes another implementation in it,
+# so no golden comes from it. "broad" is the Broad's, for a test of a tool whose array stops at the
+# interpreter it lacks in the pinned one.
+NAMED_IMAGES = {"gomp": "gatk-rs-oracle-gomp:4.7.0.0", "broad": BROAD["image"]}
 # The htsget server a tool under `$htsget_server` reaches, pinned in the manifest. It runs beside the
 # rows on a docker network of its own, as `htsget`; SERVER holds what each row then adds to its
 # container (the network, the certificate's mount) and the reference's trust store, or None.
@@ -387,8 +393,8 @@ def clear(out_dir):
             pass
 
 
-def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
-    """Run one row in the container. Returns (exit code, output as text or digest, error line)."""
+def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setup="", image=None):
+    """Run one row in the container, the pinned one or that of `NAMED_IMAGES[image]`. Returns (exit code, output as text or digest, error line)."""
     out_dir = workdir / "out"
     out_dir.mkdir(exist_ok=True)
     clear(out_dir)
@@ -399,8 +405,9 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setu
     # claim is defined against, and the wrapper is what fixes the parser to Barclay.
     trust = f" {TRUST}" if SERVER else ""
     command = f'{ENVIRONMENT if environment(tool) else ""}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}java {JAVA_OPENS}{trust} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc'
-    image = [IMAGE, command]
-    if past_the_interpreter(tool):
+    broad = past_the_interpreter(tool) or image == "broad"
+    image = [NAMED_IMAGES[image] if image else IMAGE, command]
+    if broad:
         image = [
             "-e", f"ORACLE_CP={BROAD['classpath']}", "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}",
             "--entrypoint", "sh", BROAD["image"], "-c", command,
@@ -1113,15 +1120,19 @@ def past_the_interpreter(tool):
 
 
 def build_port_with_r():
-    """PORT_WITH_R, from tools/coverage/port-with-r; docker's cache makes a second build free."""
+    build_image(PORT_WITH_R, "port-with-r")
+
+
+def build_image(name, folder):
+    """An image on top of the pinned one, from tools/coverage/<folder>; docker's cache makes a second build free."""
     result = subprocess.run(
-        ["docker", "build", "--platform", PLATFORM, "-t", PORT_WITH_R, str(REPO / "tools" / "coverage" / "port-with-r")],
+        ["docker", "build", "--platform", PLATFORM, "-t", name, str(REPO / "tools" / "coverage" / folder)],
         capture_output=True,
         text=True,
     )
     if result.returncode != 0:
         print(result.stderr[-2000:])
-        raise SystemExit("could not build the port's image with R")
+        raise SystemExit(f"could not build {name}")
 
 
 def htsget_files(tool):
@@ -1470,6 +1481,13 @@ def error_line_masked(line, picard=False):
     return line
 
 
+def port_program(binary, tool):
+    """How the port is called in the container `run_port` gives the tool: the Broad's glibc is older
+    than the one the binary is linked against, so there the pinned image's loader starts it."""
+    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if past_the_interpreter(tool) == "python" else ""
+    return f"{loader}/work/port-binary/{Path(binary).name}"
+
+
 def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
     """Run the port binary on the same row, IN THE CONTAINER, at the same paths.
 
@@ -1492,8 +1510,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     copies, row_args = writable_copies(tool, row_args)
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
     python = past_the_interpreter(tool) == "python"
-    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if python else ""
-    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{loader}/work/port-binary/{binary.name} {tool} {cli}"
+    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{port_program(binary, tool)} {tool} {cli}"
     broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else IMAGE, command]
     if python:
         broad = [
