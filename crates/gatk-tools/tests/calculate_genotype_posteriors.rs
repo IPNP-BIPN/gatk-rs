@@ -794,6 +794,7 @@ fn an_odd_genotype_is_called_or_refused_as_gatk_does() {
         ),
         ("A G . . MLEAC=. GT ./. ./.", number(".")),
         ("A G . . AC=x GT ./. ./.", number("x")),
+        ("A G . . AN=. GT ./. ./.", number(".")),
         ("A G . . AN=1.5 GT ./. ./.", number("1.5")),
     ] {
         assert_eq!(posteriors(columns), Err(expected), "{columns}");
@@ -802,7 +803,7 @@ fn an_odd_genotype_is_called_or_refused_as_gatk_does() {
     let prior = |columns| posteriors(columns).expect(columns).1;
     assert_eq!(
         prior("A G . . . GT:FT 1/1:q 1/1:q"),
-        prior("A G . . AN=. GT ./. ./.")
+        prior("A G . . . GT ./. ./.")
     );
     assert_ne!(
         prior("A G . . . GT:FT 1/1:PASS 1/1:PASS"),

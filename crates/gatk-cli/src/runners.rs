@@ -1710,7 +1710,6 @@ fn merged_reads(
             master_dictionary(parser)?.as_ref(),
             reference_dictionary(parser)?.as_ref(),
             &merged.merged.header,
-            cram_input(parser),
         )?;
         return Err(Thrown::non_user(
             PORT_LIMITATION,
@@ -1805,13 +1804,7 @@ fn read_walker_startup_with(
         None => (Vec::new(), false),
     };
 
-    reads_input::validate_reads_dictionaries(
-        parser,
-        master.as_ref(),
-        reference.as_ref(),
-        &header,
-        cram_input(parser),
-    )?;
+    reads_input::validate_reads_dictionaries(parser, master.as_ref(), reference.as_ref(), &header)?;
 
     // `setTraversalBounds`, which the traversal calls before it reads anything -- if the traversal
     // is a WALKER's. `ReadWalker.traverse` and `LocusWalker.traverse` make that call; a `GATKTool`

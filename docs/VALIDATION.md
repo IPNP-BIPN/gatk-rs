@@ -125,7 +125,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 23/23 (100.0%) | 2 | 2431 probes (+4), 0/10 diverge | 2/2 | 4 | 0 | none | yes |
 | CountReads | gatk-rs | oracle-backed | 36851 suite | 6 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 38/38 | 5 | 0 | none | yes |
 | CountReadsSpark | gatk-rs | oracle-backed | 24 | 1 | 20/20 (100.0%) | 2 | 2036 probes (+16), 0/10 diverge | 19/19 | 5 | 0 | none | yes |
-| CountVariants | gatk-rs | oracle-backed | 36432 suite | 12 suite | 32/32 (100.0%) | 2 | 2299 probes (+2), 0/9 diverge | 10/10 | 9 | 0 | none | yes |
+| CountVariants | gatk-rs | oracle-backed | 36434 suite | 12 suite | 32/32 (100.0%) | 2 | 2299 probes (+2), 0/9 diverge | 10/10 | 9 | 0 | none | yes |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 21/21 (100.0%) | 2 | 1680 probes (+19), 0/13 diverge | 28/28 | 7 | 0 | none | yes |
 | CpxVariantReInterpreterSpark | gatk-rs | oracle-backed | 81 | 24 | 18/18 on an older array | 2 | 3835 probes (+3), 0/9 diverge | 0/1 | 10 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests, t=2 |
 | CreateBafRegressMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -259,7 +259,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintDistantMates | gatk-rs | oracle-backed | 87 suite | 0 suite | 19/19 (100.0%) | 2 | 2227 probes (+0), 0/9 diverge | no invocation | 4 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | yes, same calls |
 | PrintFileDiagnostics | gatk-rs | oracle-backed | 2407 suite | 0 suite | 6/6 on an older array | 2 | 968 probes (+0), 0/4 diverge | 1/3 | 5 | 0 | none | tests, t=2 |
 | PrintReadCounts | gatk-rs | oracle-backed | 98 suite | 0 suite | 18/18 (100.0%) | 2 | 2351 probes (+1), 0/9 diverge | 2/3 | 5 | 0 | none | tests |
-| PrintReads | gatk-rs | oracle-backed | 39299 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 144/147 (4 inapplicable) | 6 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | tests |
+| PrintReads | gatk-rs | oracle-backed | 39301 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 144/147 (4 inapplicable) | 6 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | tests |
 | PrintReadsHeader | gatk-rs | oracle-backed | 34 suite | 0 suite | 19/19 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 1/1 | 4 | 0 | none | yes |
 | PrintReadsSpark | gatk-rs | oracle-backed | 83 | 11 | 25/25 (100.0%) | 2 | 2332 probes (+4), 0/11 diverge | 69/69 (1 unextracted, 2 inapplicable) | 6 | 0 | none | tests |
 | PrintSVEvidence | gatk-rs | oracle-backed | 997 suite | 0 suite | 17/17 on an older array | 2 | 2287 probes (+0), 0/9 diverge | 8/8 | 8 | 0 | none | t=2 |
@@ -322,7 +322,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | VariantAnnotator | gatk-rs | oracle-backed | 13 suite | 0 suite | 132/132 on an older array | 2 | 5682 probes (+3), 0/37 diverge | 11/11 | 13 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | t=2 |
 | VariantEval | gatk-rs | oracle-backed | 258 suite | 0 suite | 83/83 on an older array | 2 | 4303 probes (+4), 0/35 diverge | 45/46 | 15 | 0 | none | tests, t=2 |
 | VariantFiltration | gatk-rs | oracle-backed | 1643 suite | 0 suite | 23/23 on an older array; t=3: 71/71 (100.0%) | 3 | 2450 probes (+0), 0/11 diverge | 31/31 | 5 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | t=2 |
-| VariantRecalibrator | gatk-rs | oracle-backed | 285 suite | 0 suite | 27/27 on an older array; t=3: 84/84 on an older array | 3 | 4323 probes (+0), 0/16 diverge | 18/19 | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | tests, t=2, t=3 |
+| VariantRecalibrator | gatk-rs | oracle-backed | 287 suite | 0 suite | 27/27 on an older array; t=3: 84/84 on an older array | 3 | 4323 probes (+0), 0/16 diverge | 18/19 | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | tests, t=2, t=3 |
 | VariantsToTable | gatk-rs | oracle-backed | 75 suite | 0 suite | 25/25 (100.0%) | 2 | 2513 probes (+11), 0/13 diverge | 22/23 | 4 | 0 | none | tests |
 | VcfFormatConverter | gatk-rs | oracle-backed | 13 suite | 0 suite | 31/31 (100.0%) | 2 | 884 probes (+13), 0/7 diverge | not measured | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | VcfToAdpc | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |

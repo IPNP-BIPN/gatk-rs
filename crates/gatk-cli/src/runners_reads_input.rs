@@ -315,50 +315,20 @@ pub(crate) fn missing_index(parser: &Parser, reason: &str) -> Thrown {
     ))
 }
 
-/// `GATKTool.validateSequenceDictionaries` for reads, a reference and a master dictionary, which
-/// the argument turns off wholesale. A CRAM input asks more of both: the master and the reference
-/// must hold every contig the reads do.
+/// [`validate_dictionaries`] for a tool that reads reads, whose `getBestAvailableSequenceDictionary`
+/// is the master's, the reference's or theirs.
 pub(crate) fn validate_reads_dictionaries(
     parser: &Parser,
     master: Option<&SamHeader>,
     reference: Option<&SamHeader>,
     reads: &SamHeader,
-    cram: bool,
 ) -> Result<(), Thrown> {
-    if flag(parser, "disable-sequence-dictionary-validation") {
-        return Ok(());
-    }
-    let check = |name1: &str, dict1: &SamHeader, name2: &str, dict2: &SamHeader, superset: bool| {
-        gatk_tools::sequence_dictionary::validate(
-            name1,
-            &dict1.sequences,
-            name2,
-            &dict2.sequences,
-            superset,
-            false,
-        )
-        .map_err(|refusal| Thrown {
-            failure: Failure::User,
-            exception: refusal.java_class(),
-            message: Some(refusal.message()),
-        })
-    };
-    if let Some(master) = master {
-        check("master sequence dictionary", master, "reads", reads, cram)?;
-        if let Some(reference) = reference {
-            check(
-                "master sequence dictionary",
-                master,
-                "reference",
-                reference,
-                cram,
-            )?;
-        }
-    }
-    if let Some(reference) = reference {
-        check("reference", reference, "reads", reads, cram)?;
-    }
-    Ok(())
+    validate_dictionaries(
+        parser,
+        [master, reference, Some(reads)],
+        &argument_dictionaries(parser),
+        master.or(reference).or(Some(reads)),
+    )
 }
 
 /// A scratch BAM in the temporary directory, removed when dropped. The source has opened it by
