@@ -7555,15 +7555,32 @@ pub(crate) fn unread_vcf(
             format!("Unable to parse header with error: {message}, for input source: {source}"),
         );
     };
+    let at = failure.records.len();
     let mut lines = text.lines().filter(|line| !line.starts_with('#'));
-    let line = lines.nth(failure.records.len()).unwrap_or_default();
+    let line = lines.nth(at).unwrap_or_default();
     // Sorted samples' genotypes are parsed where a tool first looks at them, with no reader there
-    // to name its file.
+    // to name its file, and once the reader is a record further, whose place it then tells.
     let header = &text[..header_end(text).unwrap_or(text.len())];
     let later = gatk_engine::feature_reader::read_vcf(header).is_ok_and(|file| {
         let mut sites = Records::new(Body::Text(line.lines()), &file, 0).sites();
-        sites.all(|record| record.is_ok())
+        !line.is_empty() && sites.all(|record| record.is_ok())
     });
+    if later {
+        use gatk_engine::feature_reader::{read_vcf_with, GenotypeParsing};
+        let mut seen = 0;
+        let read: String = (text.split_inclusive('\n'))
+            .take_while(|line| {
+                seen += usize::from(!line.starts_with('#'));
+                seen <= at + 2
+            })
+            .collect();
+        let read = read_vcf_with(&read, GenotypeParsing::Deferred);
+        if let Some(record) = read.as_ref().ok().and_then(|file| file.records.get(at)) {
+            if let Err(error) = record.genotypes.try_get() {
+                return unread_genotypes(record, error);
+            }
+        }
+    }
     let last = (failure.records.last()).map(|last| (&last.contig[..], last.start, last.stop));
     let source = (!later).then_some(source);
     unread_line(

@@ -20,13 +20,13 @@ pub fn read_vcf_with(text: &str, parsing: GenotypeParsing) -> Result<VcfFile, Re
     let text = &*samples_named_once(text);
     let mut read = htsjdk_vcf::reader::read_vcf_with(text, parsing);
     if read.is_err() {
-        let lines = text.split_inclusive('\n');
+        let lines = text.split('\n');
         let plain: Vec<_> = lines.map(|line| plainly_spelt(line).ok_or(line)).collect();
         if plain.iter().any(Result::is_ok) {
-            let plain: String = (plain.iter())
+            let plain: Vec<&str> = (plain.iter())
                 .map(|line| line.as_deref().unwrap_or_else(|line| line))
                 .collect();
-            read = htsjdk_vcf::reader::read_vcf_with(&plain, parsing);
+            read = htsjdk_vcf::reader::read_vcf_with(&plain.join("\n"), parsing);
         }
     }
     let records = match &mut read {

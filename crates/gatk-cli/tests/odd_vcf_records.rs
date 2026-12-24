@@ -106,6 +106,28 @@ fn a_contig_the_reference_or_the_truth_lacks_is_refused() {
     );
 }
 
+/// Sorted samples' genotypes are parsed when a tool looks at them, and the codec is by then at the
+/// record after: the refusal gives its line, and quotes its columns.
+#[test]
+fn a_late_refusal_is_where_the_reader_is() {
+    let bad = "chr1\t20\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t0/1:3:4\n";
+    let refusal = |line: usize, values: &str| {
+        format!(
+            "htsjdk.tribble.TribbleException: The provided VCF file is malformed at approximately \
+             line number {line}: There are too many keys for the sample A, keys = GT:DP\t{values}"
+        )
+    };
+    let last = refusal(9, "0/1:3:4, values = 20");
+    let before = refusal(10, "0/1:3, values = 900");
+    for (case, after, expected) in [("late-last", "", last), ("late", LATER, before)] {
+        let input = vcf(case, &[GOOD, bad, after]);
+        let output = format!("{input}.out.vcf");
+        let (status, stderr) = run(&line("FixVcfHeader", "-I", &input, &["-O", &output]));
+        assert_eq!(status, 3, "{stderr}");
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+}
+
 /// The command line `tool` `flag` `input` `more`.
 fn line<'a>(tool: &'a str, flag: &'a str, input: &'a str, more: &[&'a str]) -> Vec<&'a str> {
     [&[tool, flag, input][..], more].concat()
@@ -118,6 +140,7 @@ fn every_tool_words_a_refused_record_as_its_reader_does() {
     let good = "chr1\t10\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t0/1:3\t0/1:3\n";
     let malformed = "htsjdk.tribble.TribbleException: The provided VCF file is malformed at \
                      approximately line number 9: ";
+    let few = "htsjdk.tribble.TribbleException: Line 8: there aren't enough columns for line ";
     let refused = [
         (
             "chr1\t20\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t7/1:3\t0/1:3\n",
@@ -145,6 +168,12 @@ fn every_tool_words_a_refused_record_as_its_reader_does() {
         (
             "chr1\t20\t.\tA\tC\t50\t.\tEND=3000000000\tGT:DP\t0/1:3\t0/1:3\n",
             format!("{malformed}the END value in the INFO field is not valid"),
+        ),
+        ("\n", format!("{few} (we expected 9 tokens, and saw 1 )")),
+        // Its last column is not to be taken for the start of the next line.
+        (
+            "chr1\t20\t.\tA\tC\t50\n",
+            format!("{few}chr1\t20\t.\tA\tC\t50 (we expected 9 tokens, and saw 6 )"),
         ),
     ];
     let whole = vcf("whole", &[GOOD]);
