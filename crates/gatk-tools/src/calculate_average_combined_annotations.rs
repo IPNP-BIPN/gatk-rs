@@ -31,6 +31,7 @@
 //! a `RAW_GT_COUNT` of fewer than three counts each end it with Java's own exception.
 
 use crate::variant_recalibrator_model::java_parse_double;
+use htsjdk_vcf::attributes::parse_vcf_double;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Value, VariantContext};
 use std::collections::BTreeMap;
@@ -137,7 +138,8 @@ fn parse_double(text: &str) -> Result<f64, AverageError> {
     })
 }
 
-/// `getAttributeAsDouble(annot, 0)` of an attribute that is there.
+/// `getAttributeAsDouble(annot, 0)` of an attribute that is there: `VCFUtils.parseVcfDouble` takes
+/// the format's own spellings of no number and of infinity too.
 fn as_double(value: &Value) -> Result<f64, AverageError> {
     let cast = |class: &str, module: &str| {
         let message = format!(
@@ -151,7 +153,10 @@ fn as_double(value: &Value) -> Result<f64, AverageError> {
         Value::Int(number) => Ok(*number as f64),
         Value::Bool(_) => cast("java.lang.Boolean", "java.base"),
         Value::List(_) => cast("java.util.ArrayList", "java.base"),
-        value => parse_double(&render(value)),
+        value => {
+            let text = render(value);
+            parse_vcf_double(&text).or_else(|_| parse_double(&text))
+        }
     }
 }
 

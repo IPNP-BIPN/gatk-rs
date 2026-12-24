@@ -31398,7 +31398,12 @@ fn sv_annotator(
             position: record.start as i32,
             end: record.stop as i32,
             sv_type,
-            sv_length: int("SVLEN", 0)?,
+            // `getSVSegments` asks for it in a breakend's branch only.
+            sv_length: if sv_type == annotate::SvType::Bnd {
+                int("SVLEN", 0)?
+            } else {
+                0
+            },
             contig2: attribute(&record, "CHR2").map(|value| text_of(&value)),
             end2: match attribute(&record, "END2") {
                 None => None,

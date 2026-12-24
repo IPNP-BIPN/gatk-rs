@@ -197,4 +197,7 @@ fn what_is_no_number_stops_the_run() {
         .collect();
     assert_eq!(declared.len(), 1);
     assert!(declared[0].ends_with("Description=\"was here\">"));
+    // `VCFUtils.parseVcfDouble`, where the counts go through Java's own.
+    let written = line("RAW_GT_COUNT=1,1,1;SUM=nan").expect("an average");
+    assert!(written.ends_with("\tAVERAGE_SUM=NaN;RAW_GT_COUNT=1,1,1;SUM=nan\n"));
 }

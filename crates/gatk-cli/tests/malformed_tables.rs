@@ -204,8 +204,12 @@ fn a_malformed_gtf_is_refused_where_it_is_read() {
     write("genes.dict", contigs);
     write(
         "sv.vcf",
+        // A deletion's SVLEN is never asked for.
         "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n\
-         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n\
+         ##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"l\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         chr1\t20\td\tN\t<DEL>\t.\t.\tEND=30;SVLEN=.\n",
     );
     let gtf = at("genes.gtf");
     let index = format!("IndexFeatureFile -I {gtf}");
