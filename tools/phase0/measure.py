@@ -216,6 +216,13 @@ for shuffle in ([], ["--shuffle"]):
         c(f"R5.B1.strict{''.join(shuffle)}.{n}", "HaplotypeCallerSpark", *BAM, "-L", "20:10000000-10100000", "-O", "o.g.vcf", "-ERC", "GVCF", "--strict", *shuffle,
           "--bam-partition-size", "1000000", sides="gp" if n == "1" else "g")
 
+# Sixth pass (R6): the default mode over several partitions, and the other tools that dedupe or call there
+for name, out, *more in (("vcf", "o.vcf"), ("gvcf", "o.g.vcf", "-ERC", "GVCF")):
+    for n in "12":
+        c(f"R6.B1.default.{name}.{n}", "HaplotypeCallerSpark", *BAM, "-L", "20:10000000-10100000", "-O", out, *more,
+          "--bam-partition-size", "1000000", sides="gp" if n == "1" else "g")
+c("R6.B1.markdup", "MarkDuplicatesSpark", "-I", BAM[BAM.index("-I") + 1], "-O", "o.bam", "-M", "m.txt", "--bam-partition-size", "4000000")
+
 ASIDE = re.compile(rb"##(GATKCommandLine|source)|# |@PG|#.*(Started|Date)")
 
 
