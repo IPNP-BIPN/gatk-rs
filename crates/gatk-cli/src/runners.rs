@@ -7519,11 +7519,12 @@ pub fn gather_bqsr_reports(parser: &Parser) -> Outcome {
 
 /// A tool's run with its files read as the walk needs them. Whatever stops that run before it has
 /// filled an output runs the tool again with its files read whole first, whose refusals are the
-/// reference's in its order.
+/// reference's in its order. One that is not the port's own says what the walk met first, which a
+/// file read whole would hide behind a later line that does not parse.
 fn streamed_first(run: impl Fn(bool) -> Outcome) -> Outcome {
     let filled = output_file::filled();
     run(true).or_else(|refusal| {
-        if output_file::filled() > filled {
+        if output_file::filled() > filled || !refusal.exception.starts_with("gatk_rs::") {
             return Err(refusal);
         }
         run(false)
@@ -7762,11 +7763,23 @@ fn driven<'a>(
     calls: Calls,
 ) -> Result<Driven<'a>, Thrown> {
     let records = calls.of(driving_records(path, file, intervals)?, file);
-    Ok(Box::new(records.map(|record| {
-        record
-            .map(std::borrow::Cow::Owned)
-            .map_err(|_| streamed_run_restart())
-    })))
+    let records = handed_over(records, intervals.is_some());
+    Ok(Box::new(
+        records.map(|record| record.map(std::borrow::Cow::Owned)),
+    ))
+}
+
+/// The records handed over as the reference's readers do, each once the one after it is read, and
+/// under a query the one after that: what a tool refuses of a record comes after what they refuse.
+fn handed_over<'a>(
+    records: crate::vcf_stream::Records<'a>,
+    queried: bool,
+) -> Box<dyn Iterator<Item = Result<htsjdk_vcf::variant::VariantContext, Thrown>> + 'a> {
+    let read = read_ahead(records.map(|record| record.map_err(|_| streamed_run_restart())));
+    match queried {
+        true => Box::new(read_ahead(read)),
+        false => Box::new(read),
+    }
 }
 
 /// The records of a variant walker's run: [`driven`], or those of the file held whole.
@@ -7849,7 +7862,7 @@ impl VcfInput {
                 let body = crate::vcf_stream::Body::Stream(reader);
                 let records = crate::vcf_stream::Records::new(body, &self.file, lines);
                 let records = calls.of(records, &self.file);
-                Box::new(records.map(|record| record.map_err(|_| streamed_run_restart())))
+                handed_over(records, false)
             }
             None => Box::new(std::mem::take(&mut self.file.records).into_iter().map(Ok)),
         }
@@ -7872,9 +7885,7 @@ impl VcfInput {
                 records_again(&self.path, &self.file, intervals)?,
                 &self.file,
             );
-            return Ok(Box::new(
-                records.map(|record| record.map_err(|_| streamed_run_restart())),
-            ));
+            return Ok(handed_over(records, true));
         }
         let records = &self.file.records;
         let reached = reached_indices(records, intervals, &self.path)?;

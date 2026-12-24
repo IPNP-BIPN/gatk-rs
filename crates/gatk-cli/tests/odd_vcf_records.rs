@@ -1010,3 +1010,32 @@ fn a_fully_decoded_record_is_written_as_it_is_declared() {
         }
     }
 }
+
+/// Of two faults the walk names the one it meets first: what the tool refuses of a record, unless
+/// the reader has met a line that does not parse by then, one record ahead, or two under `-L`.
+#[test]
+fn the_first_of_two_faults_is_the_one_refused() {
+    let output = std::env::temp_dir().join("gatk-cli-odd-vcf-two-faults.table");
+    let output = output.to_string_lossy();
+    let missing = (2, "Missing field DP in vc");
+    let unread = (3, "unparsable vcf record with allele X");
+    for (between, whole, queried) in [
+        (2, missing, missing),
+        (1, missing, unread),
+        (0, unread, unread),
+    ] {
+        let mut records = vec![GOOD.replace("DP=5", "AC=1")];
+        records.extend((0..between).map(|at| GOOD.replace("\t10\t", &format!("\t{}\t", 20 + at))));
+        let sound = [records.concat(), LATER.to_string()].concat();
+        // The index is that of the file whose lines all parse.
+        let input = vcf(&format!("two-faults-{between}"), &[&sound]);
+        let text = format!("{HEADER}{}", sound.replace("\t900\t.\tA", "\t900\t.\tX"));
+        std::fs::write(&input, text).expect("the input");
+        for (more, (status, message)) in [(&[][..], whole), (&["-L", "chr1"], queried)] {
+            let table = ["VariantsToTable", "-V", &input, "-F", "DP", "-O", &output];
+            let (ended, stderr) = run(&[&table[..], &["--error-if-missing-data"], more].concat());
+            assert_eq!(ended, status, "{between} {more:?}: {stderr}");
+            assert!(stderr.contains(message), "{between} {more:?}: {stderr}");
+        }
+    }
+}

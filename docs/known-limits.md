@@ -107,7 +107,11 @@ is not:
   queries read them again. `FastaAlternateReferenceMaker` on a record at c1:12558 that lacks a
   genotype says "line number 312" in GATK 4.7.0.0 and 61 in the port; `ASEReadCounter` and
   `HaplotypeCaller --alleles` differ in the same way. The message is right about the record in both.
-- A file with two defects may be refused for the other one. `FilterMutectCalls` on a VCF without
+- A file with two defects may be refused for the other one, by the tools that decode their records in
+  pieces: a piece is read whole before its first record is looked at. In 340 such files the exit code
+  is GATK's in all and the defect named in 247. `VariantFiltration` on a record with an undeclared
+  `FILTER`, followed by a line that does not parse, names the `FILTER` in GATK and the line in the
+  port. `FilterMutectCalls` on a VCF without
   `TLOD` and with a malformed line is a `NullPointerException` in GATK, which comes to the first record
   before it reads the bad line, and the malformed line in the port. `SelectVariants -L … -sn a` on a
   record whose `END` no longer fits, followed by one with a genotype `0/7`, names the genotype in GATK
@@ -118,12 +122,27 @@ is not:
 compressed bytes, which are another library's than Java's: the digest is right for its file and is not
 GATK's. The entries of `CollectF1R2Counts`' tar come in another order.
 
-**A run refused part way leaves no output.** GATK opens its output before the first record and leaves
-there what it had written: `VariantFiltration` with a `--mask` whose line at c1:482000 does not parse
-is exit 3 with a VCF of 84 records, up to c1:417000, and its index. The port puts an output in place
-once the run is over: the exit code and the message are the same, there is no new file, and one that
-was there stays as it was. Two refusals leave what GATK leaves: `VariantFiltration`'s of a record with
-a `FILTER` the header does not declare, and `FilterVariantTranches`' of resources that overlap nothing.
+**After a walk that fails, the port leaves no output.** GATK opens its output before the first record
+and closes it whatever happens. What it leaves is a finished file, with its index, its `.md5` and the
+last block of a `.vcf.gz`, that holds only the records its tool was given before the failure, in place
+of the file that had the name. Nothing in it says that it is short. How short depends on how many
+records each layer reads ahead. Of a VCF of 412 records whose 300th does not parse:
+
+| Tool | Records GATK leaves | With `-L` |
+|---|---|---|
+| VariantFiltration, GenotypeGVCFs | 298 | 297 |
+| VariantAnnotator, LeftAlignAndTrimVariants, CalculateGenotypePosteriors, ReblockGVCF, UpdateVCFSequenceDictionary | 298 | not measured |
+| SelectVariants | 297 | 296 |
+| RemoveNearbyIndels | 297 | not measured |
+| CombineGVCFs | 296 | 295 |
+| VariantsToTable, rows | 298 | 297 |
+
+They are 299 where the tool or its writer refuses the record itself. The port puts an output in place
+once the run is over: the exit code is the same, there is no new file, none of it goes to
+`/dev/stdout`, and a file that had the name stays as it was. That is on purpose: the partial file
+looks complete, is not, and costs the user the one they had. In 164 failed runs measured on both sides
+the port left a file in one, which is GATK's: `VariantFiltration` of a record with a `FILTER` the
+header does not declare. `FilterVariantTranches` leaves GATK's too when its resources overlap nothing.
 
 ## 2. The reference's own tests
 
