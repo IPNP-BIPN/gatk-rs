@@ -90,6 +90,8 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
         missing = test_resources.not_fetched(gatk, test_resources.resources([invocation]))
         if missing:
             raise SystemExit("not fetched, see `test_resources.py lfs-include`:\n  " + "\n  ".join(missing))
+        if invocation.get("image") == "gomp":
+            run_array.build_image(run_array.NAMED_IMAGES["gomp"], "oracle-gomp")
         run_array.FIXTURES_DIR = str(gatk)
         run_array.MOUNTS = ["-v", f"{test_resources.INPUTS}:{test_resources.INPUTS_MOUNT}:ro"]
         keep_output = False

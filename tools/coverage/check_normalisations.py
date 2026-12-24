@@ -155,6 +155,37 @@ assert as_mq_answer("AS_FS=57.52,")[0] != as_mq_answer("AS_FS=57.52,.")[0]
 assert as_mq_answer("XAS_MQ=1,")[0] != as_mq_answer("XAS_MQ=1,.")[0]
 assert as_mq_answer("AS_MQ=57.52,", "0" * 32)[0] != port[0]
 
+# The .md5 of a dated VCF is read as that of the text without the date. A record that differs, a
+# digest that is not the file's, and the .md5 of a VCF without a date still differ.
+def dated_md5(date, position=10, md5=None, info="DP=3"):
+    with tempfile.TemporaryDirectory() as tmp:
+        vcf = Path(tmp) / "o.vcf"
+        line = f'##GATKCommandLine=<ID=HaplotypeCaller,Version="4.7.0.0",Date="{date}">\n' if date else ""
+        vcf.write_text(f"##fileformat=VCFv4.2\n{line}#CHROM\tPOS\nchr1\t{position}\t.\tA\tC,<NON_REF>\t.\t.\t{info}\tGT\t0/1\n")
+        (Path(tmp) / "o.vcf.md5").write_text(md5 or hashlib.md5(vcf.read_bytes()).hexdigest())
+        # The digest's own line: whatever fires there is not the VCF's doing.
+        answer, rules = fired(lambda: run_array.md5_of_dated(vcf.with_name("o.vcf.md5"), (Path(tmp) / "o.vcf.md5").read_bytes()))
+        assert answer is None or run_array.OFF or f"o.vcf.md5: {answer}" in run_array.read_output(Path(tmp)).split("\n"), answer
+        filled = "as-mq-missing-element" in rules
+        answer, rules = fired(lambda: run_array.read_output(Path(tmp)))
+        return answer.split("o.vcf.md5: ")[1], "md5-of-dated" in rules, filled
+
+
+noon, later = "December 24, 2026 at 12:00:00 PM UTC", "December 24, 2026 at 1:00:01 PM UTC"
+assert dated_md5(noon) == dated_md5(later) and dated_md5(noon)[1], dated_md5(noon)
+run_array.OFF = "md5-of-dated"
+assert dated_md5(noon)[0] != dated_md5(later)[0], "the rule is not what makes them agree"
+run_array.OFF = None
+assert dated_md5(noon)[0] != dated_md5(later, 11)[0], "a record that differs is hidden"
+assert dated_md5(noon, md5="0" * 32) == ("0" * 32, False, False), "a wrong digest passes"
+assert dated_md5(None)[0] != dated_md5(None, 11)[0] and not dated_md5(None)[1], "the rule goes over a VCF without a date"
+# An empty AS_MQ element filled in that text is the other rule at work: noted, and without it the two differ.
+empty, dot = (lambda: dated_md5(noon, info="AS_MQ=57.52,")), (lambda: dated_md5(later, info="AS_MQ=57.52,."))
+assert empty()[0] == dot()[0] and empty()[1:] == (True, True) and dot()[1:] == (True, False), (empty(), dot())
+run_array.OFF = "as-mq-missing-element"
+assert empty()[0] != dot()[0] and empty()[1], "the filling hides behind md5-of-dated"
+run_array.OFF = None
+
 # A dated VCF's tabix is compared whole: the same record behind dates of two widths, in one block or
 # in two, resolves to one position, and an index that points elsewhere still differs.
 def dated_tabix(date, split, offset=0):
