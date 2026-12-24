@@ -208,16 +208,22 @@ impl AnnotationEngine {
         original: &VariantContext,
         random: &mut JavaRandom,
     ) -> Result<VariantContext, EngineError> {
-        let mut attributes = vc.attributes.clone();
+        // Each annotation reads the record as it came, so what they write is put in after the last.
+        let mut finalized = Vec::new();
         let saved: Vec<(String, Value)> = self
             .raw_keys_to_keep
             .iter()
             .filter_map(|key| attribute(&vc, key).map(|value| ((*key).to_string(), value.clone())))
             .collect();
         for entry in self.info_annotations().filter(|entry| entry.is_reducible()) {
-            for (key, value) in finalize_raw_data(entry, &vc, original, random, self.allow_old_rms)?
-            {
-                put(&mut attributes, &key, value);
+            let values = finalize_raw_data(entry, &vc, original, random, self.allow_old_rms)?;
+            finalized.push((entry, values));
+        }
+        let mut out = vc;
+        let attributes = &mut out.attributes;
+        for (entry, values) in finalized {
+            for (key, value) in values {
+                put(attributes, &key, value);
             }
             if !self.keep_combined {
                 let raw_keys = entry.raw_keys.unwrap_or(&[]);
@@ -228,10 +234,8 @@ impl AnnotationEngine {
             attributes.retain(|(key, _)| !MANUAL_RAW_KEYS.contains(&key.as_str()));
         }
         for (key, value) in saved {
-            put(&mut attributes, &key, value);
+            put(attributes, &key, value);
         }
-        let mut out = vc;
-        out.attributes = attributes;
         Ok(out)
     }
 

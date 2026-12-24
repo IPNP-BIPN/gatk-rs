@@ -521,10 +521,9 @@ pub(crate) fn make_genotype_call_with_priors(
             let best = max_element_index(gls);
             let called: Vec<Allele> = canonical_genotypes(ploidy, targets.len())
                 .get(best)
-                .cloned()
-                .unwrap_or_default()
                 .into_iter()
-                .map(|index| targets[index].clone())
+                .flatten()
+                .map(|index| targets[*index].clone())
                 .collect();
             let gq = gq_log10_from_likelihoods(best, gls);
             if called.contains(&non_ref()) {
@@ -703,21 +702,29 @@ pub fn subset_alleles_with_priors(
         Ok(new)
     };
     let mut out = Vec::with_capacity(genotypes.len());
+    // The ploidy of the genotype before, which nearly every one shares, and what follows from it.
+    let mut shape: Option<(usize, Vec<usize>, usize)> = None;
     for g in genotypes {
         let ploidy = if g.ploidy() > 0 {
             g.ploidy()
         } else {
             default_ploidy
         };
-        let indices = subsetted_pl_indices(ploidy, &kept)?;
-        let expected = genotype_count(ploidy, original_alleles.len())?;
+        let (_, indices, expected) = match shape.take().filter(|(of, ..)| *of == ploidy) {
+            Some(same) => shape.insert(same),
+            None => shape.insert((
+                ploidy,
+                subsetted_pl_indices(ploidy, &kept)?,
+                genotype_count(ploidy, original_alleles.len())?,
+            )),
+        };
 
         let mut new_likelihoods: Option<Vec<f64>> = None;
         let mut new_log10_gq = f64::NEG_INFINITY;
         if let Some(pl) = &g.pl {
-            if pl.len() == expected {
-                let original: Vec<f64> = pl.iter().map(|p| *p as f64 / -10.0).collect();
-                let subset: Vec<f64> = indices.iter().map(|index| original[*index]).collect();
+            if pl.len() == *expected {
+                let likelihood = |index: &usize| pl[*index] as f64 / -10.0;
+                let subset: Vec<f64> = indices.iter().map(likelihood).collect();
                 let scaled = scale_log_space(&subset);
                 new_log10_gq = if scaled.len() > 1 {
                     gq_log10_from_likelihoods(max_element_index(&scaled), &scaled)
@@ -731,13 +738,12 @@ pub fn subset_alleles_with_priors(
             new_log10_gq = -0.1 * gq as f64;
         }
 
-        let mut built = g.clone();
-        built
-            .extended
-            .retain(|(key, _)| !matches!(key.as_str(), "PP" | "GP" | "PG"));
         let mut removed_allele_fraction = false;
-        let mut remapped: Vec<(String, Value)> = Vec::new();
-        for (key, value) in &built.extended {
+        let mut remapped: Vec<(String, Value)> = Vec::with_capacity(g.extended.len());
+        for (key, value) in &g.extended {
+            if matches!(key.as_str(), "PP" | "GP" | "PG") {
+                continue;
+            }
             if !allele_based_length_annotations.contains(key) {
                 remapped.push((key.clone(), value.clone()));
             } else if key == "F1R2" || key == "F2R1" {
@@ -748,13 +754,19 @@ pub fn subset_alleles_with_priors(
                 removed_allele_fraction = true;
             }
         }
-        built.extended = remapped;
-        built.pl = None;
-        built.gq = None;
-        if new_log10_gq != f64::NEG_INFINITY && g.gq.is_some() {
-            built.gq = Some(gq_of_log10(new_log10_gq));
-        }
-        built.pl = new_likelihoods.as_deref().map(pls_of);
+        let mut built = Genotype {
+            sample_name: g.sample_name.clone(),
+            alleles: g.alleles.clone(),
+            phased: g.phased,
+            gq: (g.gq.filter(|_| new_log10_gq != f64::NEG_INFINITY))
+                .map(|_| gq_of_log10(new_log10_gq)),
+            dp: g.dp,
+            // Counted again below, unless the call takes it away.
+            ad: g.ad.as_ref().map(|_| Vec::new()),
+            pl: new_likelihoods.as_deref().map(pls_of),
+            filters: g.filters.clone(),
+            extended: remapped,
+        };
 
         make_genotype_call_with_priors(
             g.ploidy(),
@@ -1061,9 +1073,7 @@ impl GenotypingEngine {
         // The reduction to `--max-alternate-alleles`: the AF calculation sees only the most likely
         // alternates, with the genotypes matched to them, while everything after it still reads
         // the ORIGINAL record.
-        let (reduced_alleles, reduced_genotypes) = if self.configuration.max_alternate_alleles
-            < vc.alleles.len() - 1
-        {
+        let reduced = if self.configuration.max_alternate_alleles < vc.alleles.len() - 1 {
             let keep =
                 most_likely_alleles(vc, default_ploidy, self.configuration.max_alternate_alleles)?;
             let genotypes = if keep.len() == 1 {
@@ -1077,21 +1087,25 @@ impl GenotypingEngine {
                     SubsetMethod::BestMatchToOriginal,
                 )?
             };
-            (keep, genotypes)
+            Some((keep, genotypes))
         } else {
-            (vc.alleles.clone(), vc.genotypes.to_vec())
+            None
+        };
+        let (reduced_alleles, reduced_genotypes) = match &reduced {
+            Some((alleles, genotypes)) => (&alleles[..], &genotypes[..]),
+            None => (&vc.alleles[..], &vc.genotypes[..]),
         };
         let result = self.calculator.calculate_with_ploidy(
             &vc.contig,
             vc.start,
-            &reduced_alleles,
-            &reduced_genotypes,
+            reduced_alleles,
+            reduced_genotypes,
             default_ploidy,
         )?;
         self.uncovered |=
             reduced_alleles.iter().any(is_span_del) && !self.is_covered_by_deletion(vc);
         let (alternatives, mle_counts, monomorphic) =
-            self.output_allele_subset(&result, &reduced_alleles, vc, forced);
+            self.output_allele_subset(&result, reduced_alleles, vc, forced);
 
         // `+ 0.0` turns a -0.0 into 0.0, twice, as the reference writes it.
         let log10_confidence = if !monomorphic || self.configuration.annotate_all_sites_with_pls {
@@ -1165,7 +1179,7 @@ impl GenotypingEngine {
         }
         out.attributes = self.compose_call_attributes(
             vc,
-            &reduced_alleles,
+            reduced_alleles,
             &mle_counts,
             &result,
             &output_alleles,

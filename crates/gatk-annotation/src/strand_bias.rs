@@ -74,6 +74,8 @@
 //! - `|table| ...` is a lambda; `F: Fn(..) -> String` says a parameter is one.
 //! - `match` is a `switch` the compiler checks covers every case.
 
+use std::borrow::Cow;
+
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::fisher_exact;
 use htsjdk_bam::record::BamRecord;
@@ -288,18 +290,19 @@ fn strand_counts(
 
 /// A parsed field value back as text, so that every shape can be split on the comma; the
 /// reference's `o.toString()` on a list element.
-fn render_value(value: &Value) -> String {
+fn render_value(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::Str(text) => text.clone(),
-        Value::Int(number) => number.to_string(),
-        Value::Double(number) => number.to_string(),
-        Value::Bool(flag) => flag.to_string(),
-        Value::Missing => ".".to_string(),
-        Value::List(values) => values
-            .iter()
-            .map(render_value)
-            .collect::<Vec<_>>()
-            .join(","),
+        Value::Str(text) => text.into(),
+        Value::Int(number) => number.to_string().into(),
+        Value::Double(number) => number.to_string().into(),
+        Value::Bool(flag) => flag.to_string().into(),
+        Value::Missing => ".".into(),
+        Value::List(values) => match &values[..] {
+            [one] => render_value(one),
+            _ => (values.iter().map(render_value).collect::<Vec<_>>())
+                .join(",")
+                .into(),
+        },
     }
 }
 

@@ -36,7 +36,7 @@
 //! value that is a `Double` in one input keeps its `Double` rendering: `0.0` becomes `0.00`, and any
 //! negative value takes `formatVCFDouble`'s exponent branch, `-0.524` becoming `-5.240e-01`.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 
 use gatk_annotation::catalogue::Entry;
 use gatk_engine::genotype_index::{
@@ -471,11 +471,15 @@ pub fn value_to_string(value: &Value) -> String {
     }
 }
 
-/// `VariantContext.getAttributeAsList(key)`: a list is its elements, anything else one element.
-fn attribute_as_list(value: &Value) -> Vec<String> {
+/// `String.join(",", VariantContext.getAttributeAsList(key))`: a list is its elements, anything else
+/// one element.
+fn attribute_as_joined_list(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::List(items) => items.iter().map(value_to_string).collect(),
-        other => vec![value_to_string(other)],
+        Value::Str(text) => text.into(),
+        Value::List(items) => (items.iter().map(value_to_string).collect::<Vec<_>>())
+            .join(",")
+            .into(),
+        other => value_to_string(other).into(),
     }
 }
 
@@ -577,9 +581,9 @@ pub const MUTECT_FILTERING_INFO: [&str; 4] = ["MMQ", "MBQ", "MPOS", "MFRL"];
 const SOMATIC_FORMAT_TO_KEEP: [&str; 4] = ["OCM", "PGT", "PID", "PS"];
 
 /// One key's collected values, which are either raw strings for a reducible annotation or numbers.
-enum Collected {
+enum Collected<'a> {
     /// The allele list each raw string was written against, and the string.
-    Reducible(Vec<(Vec<Allele>, String)>),
+    Reducible(Vec<(&'a [Allele], Cow<'a, str>)>),
     Numbers(Vec<Numeric>),
 }
 
@@ -622,8 +626,8 @@ impl Merger<'_> {
             && vc.alleles[1] == non_ref()
             && vc.attributes.iter().all(|(key, value)| {
                 let text = match value {
-                    Value::Str(text) => std::borrow::Cow::Borrowed(text.as_str()),
-                    other => std::borrow::Cow::Owned(value_to_string(other)),
+                    Value::Str(text) => Cow::Borrowed(text.as_str()),
+                    other => Cow::Owned(value_to_string(other)),
                 };
                 !self.is_reducible_raw_key(key)
                     && !text.contains(',')
@@ -723,10 +727,11 @@ impl Merger<'_> {
 
         let mut ids: Vec<String> = Vec::new();
         let mut depth: i64 = 0;
-        let mut collected: Vec<(String, Collected)> = Vec::new();
-        let mut genotypes: Vec<Genotype> = Vec::new();
+        let mut collected: Vec<(&str, Collected)> = Vec::new();
+        let mut genotypes: Vec<Genotype> =
+            Vec::with_capacity(remapped.iter().map(|pair| pair.vc.genotypes.len()).sum());
         for pair in &remapped {
-            genotypes.extend(self.merge_genotypes(pair.vc, &pair.new_alleles, &alleles)?);
+            self.merge_genotypes(pair.vc, &pair.new_alleles, &alleles, &mut genotypes)?;
             depth += vc_depth(pair.vc)?;
             if start != pair.vc.start {
                 continue;
@@ -766,10 +771,10 @@ impl Merger<'_> {
 
     /// `addReferenceConfidenceAttributes`: each INFO field of a record that starts here, collected
     /// either as raw data for a requested reducible annotation or as numbers for the median.
-    fn add_attributes(
+    fn add_attributes<'v>(
         &self,
-        pair: &Remapped,
-        collected: &mut Vec<(String, Collected)>,
+        pair: &'v Remapped,
+        collected: &mut Vec<(&'v str, Collected<'v>)>,
         notes: &mut MergeNotes,
     ) {
         for (key, value) in &pair.vc.attributes {
@@ -779,11 +784,11 @@ impl Merger<'_> {
             {
                 continue;
             }
-            let slot = match collected.iter().position(|(existing, _)| existing == key) {
+            let slot = match collected.iter().position(|(existing, _)| *existing == key) {
                 Some(index) => index,
                 None => {
                     collected.push((
-                        key.clone(),
+                        key,
                         if self.is_reducible_raw_key(key) {
                             Collected::Reducible(Vec::new())
                         } else {
@@ -795,10 +800,13 @@ impl Merger<'_> {
             };
             match &mut collected[slot].1 {
                 Collected::Reducible(values) => {
-                    values.push((pair.new_alleles.clone(), attribute_as_list(value).join(",")));
+                    values.push((&pair.new_alleles, attribute_as_joined_list(value)));
                 }
                 Collected::Numbers(values) => {
-                    let text = value_to_string(value);
+                    let text = match value {
+                        Value::Str(text) => Cow::Borrowed(text.as_str()),
+                        other => value_to_string(other).into(),
+                    };
                     if !text.contains(',') {
                         match parse_numeric(self.header, key, &text) {
                             Some(number) => values.push(number),
@@ -831,7 +839,7 @@ impl Merger<'_> {
         &self,
         depth: i64,
         alleles: &[Allele],
-        mut collected: Vec<(String, Collected)>,
+        mut collected: Vec<(&str, Collected)>,
     ) -> Result<Vec<(String, Value)>, MergeError> {
         let mut attributes: Vec<(String, Value)> = Vec::new();
         let put = |attributes: &mut Vec<(String, Value)>, key: &str, value: Value| {
@@ -854,14 +862,15 @@ impl Merger<'_> {
                 let Some(position) = collected.iter().position(|(key, _)| key == raw_key) else {
                     continue;
                 };
-                let raw: Vec<(Vec<Allele>, String)> = match &collected[position].1 {
-                    Collected::Reducible(values) => values.clone(),
+                // Every raw key of this annotation leaves `collected` below.
+                let raw = match &mut collected[position].1 {
+                    Collected::Reducible(values) => std::mem::take(values),
                     Collected::Numbers(_) => Vec::new(),
                 };
                 for (key, value) in combine_raw_data(entry.name, alleles, &raw)? {
                     put(&mut attributes, &key, value);
                 }
-                collected.retain(|(key, _)| !raw_keys.contains(&key.as_str()));
+                collected.retain(|(key, _)| !raw_keys.contains(key));
             }
         }
 
@@ -880,7 +889,9 @@ impl Merger<'_> {
                     .filter(|value| matches!(value, Numeric::Integer(_)))
                     .count();
                 if integers != 0 && integers != values.len() {
-                    return Err(MergeError::MixedMedian { key });
+                    return Err(MergeError::MixedMedian {
+                        key: key.to_string(),
+                    });
                 }
                 values.sort_by(|a, b| match (a, b) {
                     (Numeric::Integer(x), Numeric::Integer(y)) => x.cmp(y),
@@ -891,7 +902,7 @@ impl Merger<'_> {
             };
             put(
                 &mut attributes,
-                &key,
+                key,
                 match chosen {
                     Numeric::Integer(number) => Value::Int(number as i64),
                     Numeric::Double(number) => Value::Double(number),
@@ -916,11 +927,24 @@ impl Merger<'_> {
         vc: &VariantContext,
         remapped: &[Allele],
         targets: &[Allele],
-    ) -> Result<Vec<Genotype>, MergeError> {
-        let mut merged = Vec::with_capacity(vc.genotypes.len());
+        merged: &mut Vec<Genotype>,
+    ) -> Result<(), MergeError> {
         for original in vc.genotypes.iter() {
             let ploidy = original.ploidy();
-            let mut genotype = original.clone();
+            // What is made again below is not copied: the alleles, whose no-calls for what
+            // `excludeFromAnnotations` takes `makeGenotypeCall` overwrites, and unless somatic PL and AD.
+            let copied = |list: &Option<Vec<i32>>| list.as_ref().filter(|_| self.somatic).cloned();
+            let mut genotype = Genotype {
+                sample_name: original.sample_name.clone(),
+                alleles: Vec::new(),
+                phased: original.phased,
+                gq: original.gq,
+                dp: original.dp,
+                ad: copied(&original.ad),
+                pl: copied(&original.pl),
+                filters: original.filters.clone(),
+                extended: original.extended.clone(),
+            };
             if !self.somatic {
                 if original.pl.is_some() || original.ad.is_some() {
                     let relevant = indexes_of_relevant_alleles_for_gvcf(
@@ -945,9 +969,6 @@ impl Merger<'_> {
                     if let Some(ad) = &original.ad {
                         genotype.ad = Some(remap_list(ad, &relevant, 0, 0));
                     }
-                }
-                if exclude_from_annotations(original) {
-                    genotype.alleles = vec![Allele::no_call(); ploidy];
                 }
             } else {
                 genotype.extended.clear();
@@ -1017,7 +1038,7 @@ impl Merger<'_> {
             );
             merged.push(genotype);
         }
-        Ok(merged)
+        Ok(())
     }
 
     /// `setPerSampleSomaticAttributes`: a genotype's own value remapped when it has one, the
@@ -1208,13 +1229,6 @@ pub fn is_no_call(genotype: &Genotype) -> bool {
     genotype.is_no_call()
 }
 
-/// `GenotypeGVCFsEngine.excludeFromAnnotations`: a hom-ref or no-call with no depth and a GQ of 0.
-fn exclude_from_annotations(genotype: &Genotype) -> bool {
-    (is_hom_ref(genotype) || is_no_call(genotype))
-        && genotype.dp.is_none_or(|dp| dp == 0)
-        && genotype.gq == Some(0)
-}
-
 /// `Genotype.isNonInformative()`: no PL, or every PL zero.
 fn is_non_informative(genotype: &Genotype) -> bool {
     genotype
@@ -1379,7 +1393,7 @@ pub fn make_genotype_call(
 fn combine_raw_data(
     name: &str,
     alleles: &[Allele],
-    raw: &[(Vec<Allele>, String)],
+    raw: &[(&[Allele], Cow<str>)],
 ) -> Result<Vec<(String, Value)>, MergeError> {
     use gatk_annotation::{
         allele_specific_rank_sum as rank_sum, allele_specific_site_statistics as site,
@@ -1401,7 +1415,7 @@ fn combine_raw_data(
             )])
         }
         "RawGtCount" => {
-            let texts: Vec<String> = raw.iter().map(|(_, text)| text.clone()).collect();
+            let texts: Vec<String> = raw.iter().map(|(_, text)| text.to_string()).collect();
             let combined = raw_gt_count::combine_raw_data(&texts)?;
             Ok(vec![("RAW_GT_COUNT".to_string(), Value::Str(combined))])
         }

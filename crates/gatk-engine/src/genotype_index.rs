@@ -393,13 +393,14 @@ pub fn subsetted_pl_indices(
 ) -> Result<Vec<usize>, GenotypeIndexError> {
     // `?` passes the refusal straight to the caller, Java's `throws` at this call.
     let count = genotype_count(ploidy, kept.len())?;
-    let mut out = vec![0; count];
+    let (mut out, mut old) = (vec![0; count], Vec::with_capacity(ploidy));
     // `.iter().enumerate()` yields (position, genotype) pairs, the Java's `newGAC.index()` and
     // `newGAC`; the list is built once per shape on this thread.
     for (new_index, genotype) in canonical_genotypes(ploidy, kept.len()).iter().enumerate() {
         // `kept[*allele]` is `newToOldAlleleMap[newAllele]`; `*` reads the value behind the
         // reference the iterator hands out.
-        let mut old: Vec<usize> = genotype.iter().map(|allele| kept[*allele]).collect();
+        old.clear();
+        old.extend(genotype.iter().map(|allele| kept[*allele]));
         out[new_index] = index_of_sorted_alleles(&mut old);
     }
     Ok(out)
