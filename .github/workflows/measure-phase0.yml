@@ -27,7 +27,7 @@ jobs:
           test "$(git -C gatk-src rev-parse HEAD)" = "$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["sha"])')"
           cd gatk-src && git lfs install --local
           p=src/test/resources/large
-          git lfs pull --include "$p/CEUTrio.HiSeq.WGS.b37.NA12878.20.21.bam*,$p/human_g1k_v37.20.21.fasta,$p/human_g1k_v37.20.21.fasta.fai,$p/human_g1k_v37.20.21.dict,$p/Homo_sapiens_assembly38.dict,$p/Homo_sapiens_assembly38.fasta.gz*,$p/featureMapping/*,$p/multiSampleSubsetted.bam*,$p/VQSR/recalibrated_chr20_start.vcf*"
+          git lfs pull --include "$p/CEUTrio.HiSeq.WGS.b37.NA12878.20.21.bam*,$p/human_g1k_v37.20.21.fasta,$p/human_g1k_v37.20.21.fasta.fai,$p/human_g1k_v37.20.21.dict,$p/Homo_sapiens_assembly38.dict,$p/Homo_sapiens_assembly38.fasta.gz*,$p/featureMapping/*,$p/groundTruth/gt_scorer_input.bam*,$p/groundTruth/dbsnp.chr9.vcf.gz*,$p/multiSampleSubsetted.bam*,$p/VQSR/recalibrated_chr20_start.vcf*"
       - uses: actions/cache/restore@v6
         with:
           path: /tmp/oracle-image.tar
@@ -61,7 +61,7 @@ jobs:
           mkdir weights && chmod 777 weights
           docker run --rm --platform linux/amd64 -v "$PWD/tools/nvscorevariants:/tool:ro" -v "$PWD/weights:/out" --entrypoint bash "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')" -lc 'python3 /tool/extract_weights.py /out'
           export GATK_RS_NVSCORE_WEIGHTS="$PWD/weights"
-          ONLY='R6\.' python3 tools/phase0/measure.py gatk-src target/release/gatk-rs work 2>&1 | tee work/summary.txt
+          ONLY='R7\.' python3 tools/phase0/measure.py gatk-src target/release/gatk-rs work 2>&1 | tee work/summary.txt
       - name: Pack the answers
         if: always()
         run: |

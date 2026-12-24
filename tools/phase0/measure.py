@@ -223,6 +223,39 @@ for name, out, *more in (("vcf", "o.vcf"), ("gvcf", "o.g.vcf", "-ERC", "GVCF")):
           "--bam-partition-size", "1000000", sides="gp" if n == "1" else "g")
 c("R6.B1.markdup", "MarkDuplicatesSpark", "-I", BAM[BAM.index("-I") + 1], "-O", "o.bam", "-M", "m.txt", "--bam-partition-size", "4000000")
 
+# Seventh pass (R7), B2: GroundTruthScorer over a features file edited after it was indexed
+GT = L + "/groundTruth"
+for e in ("ok", "up", "down", "swap"):
+    c("R7.B2.scorer." + e, "GroundTruthScorer", "-R", L + "/Homo_sapiens_assembly38.fasta.gz", "-I", GT + "/gt_scorer_input.bam",
+      "--output-csv", "o.csv", "--intervals", "chr9:71000-74000", "--likelihood-calculation-engine", "FlowBased", "--features-file", f"{I}/sc.{e}.vcf")
+
+
+def edited_features():
+    """The same bytes indexed by GATK, then edited in place without moving a line's first byte."""
+    text = subprocess.run(["tabix", "-h", GT + "/dbsnp.chr9.vcf.gz", "chr9:1-99999"], capture_output=True, text=True, check=True).stdout
+    for e in ("ok", "up", "down", "swap"):
+        path = f"{I}/sc.{e}.vcf"
+        open(path, "w").write(text)
+        print("index", path, start("g", "pinned", ["IndexFeatureFile", "-I", path], B + "/index", f"sc.{e}.log"), flush=True)
+        lines = text.splitlines(True)
+        pos = lambda n: int(lines[n].split("\t")[1])
+        move = lambda n, to: "\t".join([lines[n].split("\t")[0], str(to)] + lines[n].split("\t")[2:])
+        records = [n for n, l in enumerate(lines) if l[0] != "#"]
+        near = [n for n in records if 71000 <= pos(n) <= 74000]
+        far = [n for n in records if 76000 <= pos(n)]
+        note = ""
+        if e == "up":
+            n = near[0]; note = f"{pos(n)} to 99000"; lines[n] = move(n, 99000)
+        elif e == "down":
+            n = far[0]; note = f"{pos(n)} to 72500"; lines[n] = move(n, 72500)
+        elif e == "swap":
+            n, m = next((n, m) for n in near for m in far if len(lines[n]) == len(lines[m]))
+            note = f"{pos(n)} and {pos(m)}"; lines[n], lines[m] = lines[m], lines[n]
+        assert len("".join(lines)) == len(text)
+        open(path, "r+").write("".join(lines))
+        print("edit", e, note, len(records), "records", len(near), "near", flush=True)
+
+
 ASIDE = re.compile(rb"##(GATKCommandLine|source)|# |@PG|#.*(Started|Date)")
 
 
@@ -328,6 +361,8 @@ def main():
         if f.startswith("g.") and not f.endswith(".idx") or f in ("noalt.vcf", "in.vcf", "none.vcf"):
             print("index", f, start("g", "pinned", ["IndexFeatureFile", "-I", f"{I}/{f}"], B + "/index", f + ".log"), flush=True)
     done, only = {}, re.compile(os.environ.get("ONLY", ""))
+    if only.match("R7.B2.scorer.ok"):
+        edited_features()
     for case in C:
         if not only.match(case["id"]):
             continue
