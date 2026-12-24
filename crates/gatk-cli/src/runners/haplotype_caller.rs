@@ -1854,13 +1854,13 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 strict_order: false,
             };
             // A file beside the calls is each shard's own, as are the loci and the reads pileup
-            // detection gathers, and the shards of a shuffle are in no order.
-            // shortcut: each of these is called by an engine of its own, which knows no deletion of
-            // the shard before; carry the engine over if a run ever disagrees.
+            // detection gathers, and the shards of a shuffle are in no order. One engine calls them
+            // all, as `assemblyFunction` makes one for a partition.
             let apart = shuffle
                 || arguments.leaves_files()
                 || arguments.pileup_detection.use_pileup_detection;
             let at_once = if apart { 1 } else { shards.len().max(1) };
+            let mut engines = None;
             let outcome = gatk_tools::in_order::write_behind(
                 |made| streamed.take(made),
                 |emit| {
@@ -1874,6 +1874,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                             &resources,
                             &mut contig_bases,
                             &mut random,
+                            &mut engines,
                             assembly_variants.as_ref().map(|(_, queue)| queue),
                             &digest,
                             emit,
@@ -1924,6 +1925,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                         &resources,
                         &mut contig_bases,
                         &mut random,
+                        &mut None,
                         assembly_variants.as_ref().map(|(_, queue)| queue),
                         &digest,
                         emit,

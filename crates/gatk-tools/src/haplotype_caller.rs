@@ -58,8 +58,7 @@ use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 pub struct HaplotypeCallerArguments {
     pub region: AssemblyRegionArgs,
     /// Each traversal interval is a shard of its own, its regions cut as if the others were not
-    /// there, as HaplotypeCallerSpark cuts them; else a contig's intervals are one shard. One engine
-    /// calls them all, as one does a partition's.
+    /// there, as HaplotypeCallerSpark cuts them; else a contig's intervals are one shard.
     pub intervals_apart: bool,
     pub is_active: IsActiveArguments,
     /// `--ploidy-regions`: each interval with the ploidy its name gives.
@@ -256,12 +255,18 @@ fn thrown_class(message: &str) -> Option<&str> {
     (qualified && !class.contains(' ')).then_some(class)
 }
 
+/// The genotyping engine, and the one of each `--ploidy-regions` ploidy.
+pub type Engines = (
+    GenotypingEngine,
+    std::collections::BTreeMap<usize, GenotypingEngine>,
+);
+
 /// The run: `reads` already filtered and in coordinate order, `intervals` the traversal
 /// intervals, and `contig_bases` a contig's whole sequence by name. What `digest` makes of each
 /// region's calls, on any thread, goes to `sink` in the regions' order as they are made, so that a
 /// writer can take them without the run's calls ever being held together (#1452). Hom-ref sites
 /// come as [`RefRecord::Sites`], for the GVCF block combiner to fold without building their
-/// records.
+/// records. `engines` are left as the run leaves them, for the next one to go on with.
 #[allow(clippy::too_many_arguments)]
 pub fn call_variants_to<T: Send>(
     reads: &WalkerReads<'_>,
@@ -272,6 +277,7 @@ pub fn call_variants_to<T: Send>(
     resources: &VariantResources,
     contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
+    engines: &mut Option<Engines>,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     digest: &(dyn Fn(Vec<RefRecord>) -> T + Sync),
     sink: &mut dyn FnMut(T),
@@ -348,6 +354,7 @@ pub fn call_variants_to<T: Send>(
         resources,
         contig_bases,
         random,
+        engines,
         pd_engine.as_ref(),
         results.as_ref(),
         bamout.as_ref(),
@@ -397,6 +404,7 @@ fn call_variants_into<T: Send>(
     resources: &VariantResources,
     contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
+    engines: &mut Option<Engines>,
     pd_engine: Option<&gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine>,
     pd_results: Option<&std::sync::Mutex<String>>,
     bamout: Option<&std::sync::Mutex<crate::haplotype_bam_writer::HaplotypeBamWriter>>,
@@ -462,6 +470,9 @@ fn call_variants_into<T: Send>(
             arguments.calling.annotate_all_sites_with_pls,
         );
         custom_evaluators.insert(ploidy, local);
+    }
+    if let Some(before) = engines.take() {
+        (engine, custom_engines) = before;
     }
     let mut assembler = assembler_from(
         &arguments.assembler,
@@ -953,6 +964,7 @@ fn call_variants_into<T: Send>(
             },
         )?;
     }
+    *engines = Some((engine, custom_engines));
     // `tearRamps`: the zip is written as the engine shuts down.
     if let (Some(ramp), Some((_, path))) = (&off_ramp, &arguments.off_ramp) {
         ramp.lock()

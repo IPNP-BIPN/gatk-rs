@@ -821,6 +821,76 @@ fn a_malformed_read_past_the_last_locus_ends_the_regions() {
     }
 }
 
+/// One engine calls the shards of a partition, and knows in each the deletions of those before it:
+/// the allele a deletion from 4996 to 5005 spans is kept past the shard's end, at 5000. Recorded
+/// for a file like this one, with the same alleles from HaplotypeCaller.
+#[test]
+fn a_deletion_reaches_into_the_next_shard() {
+    let dir = scratch("span");
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let mut seed = 1u64;
+    let mut bases = String::new();
+    for _ in 0..10_000 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        bases.push(char::from(b"ACGT"[(seed >> 60) as usize & 3]));
+    }
+    let header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:10000\n@RG\tID:g1\tSM:s\n";
+    let snp = if &bases[5002..5003] == "A" { "C" } else { "A" };
+    let mut sam = header.to_string();
+    for i in 0..60 {
+        let start = 4900 + i;
+        let (from, before) = (start - 1, 4996 - start);
+        let (cigar, read) = match i % 2 {
+            0 => (
+                format!("{before}M10D{}M", 150 - before),
+                bases[from..4995].to_string() + &bases[5005..from + 160],
+            ),
+            _ => (
+                "150M".to_string(),
+                bases[from..5002].to_string() + snp + &bases[5003..from + 150],
+            ),
+        };
+        let qualities = "I".repeat(150);
+        sam += &format!(
+            "r{i}\t0\tchr1\t{start}\t60\t{cigar}\t*\t0\t0\t{read}\t{qualities}\tRG:Z:g1\n"
+        );
+    }
+    for (name, text) in [
+        ("in.sam", sam),
+        ("ref.fasta", format!(">chr1\n{bases}\n")),
+        (
+            "ref.fasta.fai",
+            "chr1\t10000\t6\t10000\t10001\n".to_string(),
+        ),
+        (
+            "ref.dict",
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:10000\n".to_string(),
+        ),
+    ] {
+        std::fs::write(path(name), text).expect("an input");
+    }
+    for extra in [
+        &[][..],
+        &["--shuffle", "true"],
+        &["--pileup-detection", "true"],
+    ] {
+        let [reads, reference, calls] = ["in.sam", "ref.fasta", "out.vcf"].map(path);
+        let mut args = vec!["HaplotypeCallerSpark", "-I", &reads, "-R", &reference];
+        args.extend(["-O", &calls]);
+        args.extend(extra);
+        let (status, stderr, _) = run("span-run", "", &args);
+        assert_eq!(status, 0, "{extra:?}: {stderr}");
+        let text = std::fs::read_to_string(&calls).expect("the calls");
+        let site = text.lines().find(|line| line.starts_with("chr1\t5003\t"));
+        let alternates = site.and_then(|site| site.split('\t').nth(4));
+        assert_eq!(alternates, Some(&*format!("*,{snp}")), "{extra:?}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Disq reads every line of SAM text, and keeps the mapped reads that an interval overlaps and,
 /// under `unmapped`, the ones without a place. An index also gives the reads that its bins hold with
 /// no base on the reference.
