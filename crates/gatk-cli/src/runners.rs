@@ -3083,8 +3083,8 @@ pub(crate) fn tribble_on_the_fly(
 /// The gather compares dictionaries, sample lists and record positions: nothing it decides needs
 /// an allele parsed.
 ///
-/// `leading` reads a block compressed shard only as far as its first record: a block copy looks
-/// at no more, as `getHeader` and the validation's first records do, so the rest is never inflated.
+/// `leading` reads a shard only as far as its first record: a block copy looks at no more, as
+/// `getHeader` and the validation's first records do, and the rest is not even inflated.
 fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Shard, Thrown> {
     let unreadable = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(name, false));
     let text = if crate::bcf::is_bcf(name) {
@@ -3092,7 +3092,13 @@ fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Sh
         crate::bcf::read_as_text(name)?
     } else if leading {
         let file = std::fs::File::open(name).map_err(|_| unreadable())?;
-        let mut reader = gatk_engine::bgzf::Reader::new(std::io::BufReader::new(file));
+        let mut file = std::io::BufReader::new(file);
+        let magic = std::io::BufRead::fill_buf(&mut file).map_err(|_| unreadable())?;
+        let mut reader: Box<dyn std::io::BufRead> =
+            match gatk_tools::read_walker_refusal::is_block_compressed(magic) {
+                true => Box::new(gatk_engine::bgzf::Reader::new(file)),
+                false => Box::new(file),
+            };
         let mut text = Vec::new();
         loop {
             let block =
@@ -3120,36 +3126,17 @@ fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Sh
         }
     };
 
-    let mut dictionary = Vec::new();
-    let mut samples = Vec::new();
+    let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
+    let header = gathered_shard(name, &text[..end])?.header;
     let mut records = Vec::new();
-    for line in text.lines() {
-        if line.starts_with("##") {
-            if let Some(body) = line.strip_prefix("##contig=<") {
-                if let Some(id) = body
-                    .trim_end_matches('>')
-                    .split(',')
-                    .find_map(|field| field.strip_prefix("ID="))
-                {
-                    dictionary.push(id.to_string());
-                }
-            }
-        } else if line.starts_with("#CHROM") {
-            // The samples are every column past FORMAT, which is the ninth.
-            samples = line.split('\t').skip(9).map(str::to_string).collect();
-            // Java's `split` drops trailing empty strings, so a trailing tab names no sample.
-            while samples.last().is_some_and(|name: &String| name.is_empty()) {
-                samples.pop();
-            }
-        } else if !line.is_empty() {
-            let mut fields = line.split('\t');
-            let contig = fields.next().unwrap_or_default().to_string();
-            let position = fields.next().and_then(|text| text.parse::<i32>().ok());
-            if position.is_none() {
-                gathered_shard(name, &text)?;
-            }
-            records.push((contig, position.unwrap_or(0)));
+    for line in text[end..].lines().filter(|line| !line.is_empty()) {
+        let mut fields = line.split('\t');
+        let contig = fields.next().unwrap_or_default().to_string();
+        let position = fields.next().and_then(|text| text.parse::<i32>().ok());
+        if position.is_none() {
+            gathered_shard(name, &text)?;
         }
+        records.push((contig, position.unwrap_or(0)));
     }
     Ok(gatk_tools::gather_vcfs::Shard {
         // `Path.toUri()`, which is how the reference names a file in its messages.
@@ -3159,8 +3146,8 @@ fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Sh
                 .unwrap_or_else(|_| name.into())
                 .display()
         ),
-        dictionary,
-        samples,
+        dictionary: gatk_tools::picard_gather_vcfs::dictionary(&header).unwrap_or_default(),
+        samples: header.samples,
         records,
     })
 }
@@ -3281,6 +3268,47 @@ fn gather_blocks(inputs: &[String], output: &str) -> Result<(), Thrown> {
     out.flush().map_err(io)
 }
 
+/// `GatherVcfsCloud.gatherConventionally`, a record at a time. `None` on any refusal, having written
+/// nothing, for the whole run to refuse in its own words and order.
+fn gathered_streaming(
+    parser: &Parser,
+    inputs: &[String],
+    output: &str,
+    arguments: &gatk_tools::gather_vcfs::Arguments,
+) -> Option<()> {
+    let plain = |path: &String| {
+        !crate::bcf::is_bcf(path) && std::fs::metadata(path).is_ok_and(|file| file.is_file())
+    };
+    // What is refused below is asked again, which a pipe must not be.
+    if gatk_tools::output_file::special(output.as_ref()) || !inputs.iter().all(plain) {
+        return None;
+    }
+    crate::picard::output_type(output).ok()?;
+    let shards = (inputs.iter())
+        .map(|input| gather_shard(input, true).ok())
+        .collect::<Option<Vec<_>>>()?;
+    gatk_tools::gather_vcfs::check(&shards, arguments).ok()?;
+    let (text, _) = crate::picard::vcf_lines(&inputs[0])?.read_header().ok()?;
+    let header = gatk_engine::feature_reader::read_vcf(&text).ok()?.header;
+    let index = flag(parser, "create-output-variant-index");
+    let writer = VariantStreamWriter::create_as(parser, output, &header.write(), index, false);
+    let (mut writer, encoder) = (writer.ok()?, htsjdk_vcf::encoder::VcfEncoder::new(&header));
+    writer.refuse_unstreamed_tabix = true;
+    let place = |record: &htsjdk_vcf::variant::VariantContext| {
+        (record.contig.to_string(), record.start as i32)
+    };
+    let dictionary = &shards[0].dictionary;
+    crate::picard::in_turn(
+        inputs,
+        |next, last| {
+            let (next, last) = (place(next), place(last));
+            gatk_tools::gather_vcfs::follows(&next, &last, dictionary, arguments) == Ok(true)
+        },
+        |record| writer.write(&encoder, record).ok(),
+    )?;
+    writer.finish(parser).ok()
+}
+
 /// `GatherVcfsCloud.doWork`: the shards' records, in order, under the first shard's header.
 ///
 /// CONVENTIONAL decodes and encodes the records again; BLOCK copies the compressed blocks.
@@ -3312,6 +3340,8 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         }
     }
 
+    crate::picard::assert_writable(&output)?;
+
     let gather_type = match scalar(parser, "gather-type").as_deref() {
         Some("BLOCK") => GatherType::Block,
         Some("CONVENTIONAL") => GatherType::Conventional,
@@ -3332,22 +3362,28 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         output_is_block_compressed: has_block_compressed_extension(&output),
         inputs_are_block_compressed: (inputs.iter())
             .all(|input| has_block_compressed_extension(input)),
+        create_index: flag(parser, "create-output-variant-index"),
         ..Arguments::default()
     };
     // Only shards that are BGZF are read just to their first record; any other is read whole,
     // and refused as it was.
     let leading = block_arguments.copies_blocks() && inputs.iter().all(starts_block_compressed);
-
-    let mut shards = Vec::new();
-    for input in &inputs {
-        shards.push(gather_shard(input, leading)?);
-    }
     let arguments_for_gather = Arguments {
         gather_type,
         ignore_safety_checks: flag(parser, "ignore-safety-checks"),
         disable_contig_ordering_check: flag(parser, "disable-contig-ordering-check"),
         ..block_arguments
     };
+    if !arguments_for_gather.copies_blocks()
+        && gathered_streaming(parser, &inputs, &output, &arguments_for_gather).is_some()
+    {
+        return Ok(None);
+    }
+
+    let mut shards = Vec::new();
+    for input in &inputs {
+        shards.push(gather_shard(input, leading)?);
+    }
 
     gatk_tools::gather_vcfs::gather(&shards, &arguments_for_gather).map_err(|error| {
         let class = error.java_class();
@@ -3384,27 +3420,27 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     }
 
     crate::picard::output_type(&output)?;
-    // Each shard decoded and encoded again, one shard in memory at a time, under the first header.
+    // What the run above left: a pipe, a BCF, and whatever is refused.
     let mut first = None;
+    let mut text = String::new();
     for input in &inputs {
         let file = gathered_shard(input, &crate::picard::vcf_text(input)?)?;
-        let (header, writer) = match &mut first {
-            Some(first) => first,
-            None => {
-                let text = file.header.write();
-                let index = flag(parser, "create-output-variant-index");
-                let writer = VariantStreamWriter::create_as(parser, &output, &text, index, false)?;
-                first.insert((file.header.clone(), writer))
-            }
-        };
+        let (header, lists) = first.get_or_insert_with(|| {
+            text = file.header.write();
+            let lists = gatk_engine::vcf_text::ListFiller::new(&text);
+            (file.header.clone(), lists)
+        });
         let encoder = htsjdk_vcf::encoder::VcfEncoder::new(header);
+        let mut line = String::new();
         for record in &file.records {
-            writer.write(&encoder, record)?;
+            line.clear();
+            (encoder.encode_into(record, &mut line)).map_err(encode_refusal)?;
+            line.push('\n');
+            text.push_str(&lists.line(&line));
         }
     }
-    if let Some((_, writer)) = first {
-        writer.finish(parser)?;
-    }
+    let index = flag(parser, "create-output-variant-index");
+    crate::picard::write_vcf(parser, &output, &text, index)?;
     Ok(None)
 }
 

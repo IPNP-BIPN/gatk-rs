@@ -124,6 +124,17 @@ pub struct Sequence {
 }
 
 impl Sequence {
+    /// A dictionary of these names, with no length known.
+    pub fn named(names: &[&str]) -> Vec<Sequence> {
+        let sequence = |(index, name): (usize, &&str)| Sequence {
+            name: name.to_string(),
+            length: 0,
+            index,
+            assembly: None,
+        };
+        names.iter().enumerate().map(sequence).collect()
+    }
+
     fn rendered(&self) -> String {
         format!(
             "SAMSequenceRecord(name={},length={},dict_index={},assembly={},alternate_names=[])",
@@ -255,7 +266,7 @@ fn compare(
     })
 }
 
-fn comparator_of(header: &VcfHeader) -> VariantContextComparator {
+pub fn comparator_of(header: &VcfHeader) -> VariantContextComparator {
     // The comparator refuses a list that holds anything but contigs, so it is handed those alone.
     let contigs: Vec<HeaderLine> = header
         .lines
@@ -382,10 +393,8 @@ fn check_and_reorder(shards: Vec<Shard>, args: &Arguments) -> Result<Vec<Shard>,
     Ok(shards)
 }
 
-/// `gatherConventionally`, which is every run where the block copying path was not chosen.
-fn gather_conventionally(shards: &[Shard], args: &Arguments) -> Result<String, Failure> {
-    let first = shards.first().expect("at least one input");
-    let mut header = first.header.clone();
+/// The first file's header with the comment.
+pub fn gathered_header(mut header: VcfHeader, args: &Arguments) -> VcfHeader {
     // `addMetaDataLine` keys an unstructured line by its key, so only the first comment lands.
     if let Some(comment) = args.comments.first() {
         header.lines.push(HeaderLine::Unstructured {
@@ -393,6 +402,13 @@ fn gather_conventionally(shards: &[Shard], args: &Arguments) -> Result<String, F
             value: comment.clone(),
         });
     }
+    header
+}
+
+/// `gatherConventionally`, which is every run where the block copying path was not chosen.
+fn gather_conventionally(shards: &[Shard], args: &Arguments) -> Result<String, Failure> {
+    let first = shards.first().expect("at least one input");
+    let header = gathered_header(first.header.clone(), args);
     let comparator = comparator_of(&header);
 
     let mut records: Vec<VariantContext> = Vec::new();
