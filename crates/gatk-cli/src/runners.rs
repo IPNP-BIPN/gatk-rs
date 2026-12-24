@@ -31187,9 +31187,16 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         intervals,
         ..
     } = variant_walker_startup(parser, "SVAnnotate")?;
-    let output = argument(parser, "output").ok_or_else(|| {
-        Thrown::command_line("Argument output was missing: Argument 'output' is required")
-    })?;
+    let Some(output) = argument(parser, "output") else {
+        // The parser lets it out ("defaults to STDOUT"), and `createVCFWriter(null)` refuses once the
+        // GTF and the BED are read, before the first record is.
+        let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
+        sv_annotator(parser, &driving_vcf(&input, &text[..end], None)?.header)?;
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Null object is not allowed here.",
+        ));
+    };
     let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let (mut header, annotator) = sv_annotator(parser, &file.header)?;
 
