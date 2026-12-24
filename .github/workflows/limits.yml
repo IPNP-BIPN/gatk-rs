@@ -1,0 +1,78 @@
+name: Limit proofs
+on:
+  push:
+    branches: [measure/limit-proofs]
+permissions:
+  contents: read
+jobs:
+  limit-proofs:
+    name: The known limits, re-proven on native x86-64
+    # Each limit in tools/reports/limits.json that lifts a suite's comparison rule rests on a proof
+    # that the reference does not reproduce itself there. Some of those proofs were measured under
+    # emulation on an arm64 laptop; this re-measures them on the runner: every suite and witness
+    # runs twice, and must agree with the rules on and differ with each one off. On main and on demand only.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: The Broad's image, where a witness under `$past_the_interpreter` runs its reference
+        # A limit on a covering-array mask is proven on witness rows (prove_limits.py), and the
+        # scorer's runs python, which only that image carries. 8.5 GB unpacked.
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
+
+      - name: The pinned GATK sources, without their LFS payloads
+        # A witness can be one of GATK's own tests, as `test-resources` replays them.
+        run: |
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["sha"])')
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/gatk.git gatk-src
+          test "$(git -C gatk-src rev-parse HEAD)" = "$sha"
+          python3 -c 'import json; print(*(w["test"] + "[%d]" % w["index"] for l in json.load(open("tools/reports/limits.json"))["limits"] for w in l.get("witness", []) if "test" in w), sep="\n")' > /tmp/witness-tests
+          python3 tools/coverage/test_resources.py lfs-include --only /tmp/witness-tests > /tmp/lfs-include
+          echo "lfs_key=$(sha256sum /tmp/lfs-include | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
+        with:
+          path: gatk-src/.git/lfs
+          key: gatk-test-resources-lfs-${{ env.lfs_key }}
+
+      - name: The LFS files the witnesses' tests name
+        run: |
+          cd gatk-src
+          git lfs install --local
+          git lfs pull --include "$(cat /tmp/lfs-include)"
+
+      - name: h5py, which reads a witness's HDF5 output back
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq python3-h5py
+
+      - name: Run each limit's suites twice, and each array limit's witnesses
+        run: |
+          lscpu | grep -E 'Model name|Architecture'
+          python3 tools/reports/prove_limits.py --gatk gatk-src --out limit-proofs.json
+
+      - name: Publish the proofs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: limit-proofs
+          path: limit-proofs.json
+          if-no-files-found: ignore
+
