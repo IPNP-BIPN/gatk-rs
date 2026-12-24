@@ -99,7 +99,7 @@ NORMALISATIONS = {
     "match-type-order": ("mask", "the order of CompareDuplicatesSpark's MatchType counts, a HashSet of enums"),
     "scorer-pickle": ("mask", "a scorer pickle's frames and its script's temporary-file digits"),
     "bwa-image-addresses": ("mask", "a BWA-MEM index image's pointers and structure padding"),
-    "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's or a MAF's GATKCommandLine Date"),
+    "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's, a BCF's or a MAF's GATKCommandLine Date"),
     "assembly-seconds": ("mask", "how many seconds each local assembly took, in FindBreakpointEvidenceSpark's intervals"),
     "maf-header-order": ("decode", "a MAF's `source` and `GATKCommandLine` lines put in one order when they stand as "
                                    "their hash codes say"),
@@ -559,9 +559,22 @@ def read_output(out_dir, row_args=()):
             text = without_start_time(raw.decode("utf-8"))
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
         except UnicodeDecodeError:
+            masked = bcf_without_date(raw)
+            if masked != raw and note("start-time"):
+                parts.append(f"{name}: BCF sha256={hashlib.sha256(masked).hexdigest()} (command line date masked)")
+                continue
             digest = hashlib.sha256(raw).hexdigest()
             parts.append(f"{name}: BINARY sha256={digest} bytes={len(raw)}")
     return "\n".join(parts)
+
+
+def bcf_without_date(raw):
+    """A BCF's bytes with its command line's date out, and out of the header's length; others as they are."""
+    if raw[:3] != b"BCF":
+        return raw
+    end = 9 + int.from_bytes(raw[5:9], "little")
+    header = COMMAND_LINE_DATE.sub(r"\1\2", raw[9:end].decode("latin-1")).encode("latin-1")
+    return raw[:5] + len(header).to_bytes(4, "little") + header + raw[end:]
 
 
 AS_MQ = re.compile(rb"(?m)^((?:[^#\t\n][^\t\n]*\t)(?:[^\t\n]*\t){6}(?:[^\t\n]*;)?AS_MQ=)([0-9.,NaInfity-]*)(?=[;\t\n])")

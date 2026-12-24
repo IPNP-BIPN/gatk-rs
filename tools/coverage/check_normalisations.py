@@ -49,6 +49,17 @@ text, rules = fired(lambda: run_array.without_start_time("# Started on: Mon Dec 
 assert rules == {"start-time"} and "<start time>" in text, (text, rules)
 _, rules = fired(lambda: run_array.without_start_time("no clock here\n"))
 assert rules == set(), rules
+
+# A BCF's date goes, with its share of the header's length, and nothing else does.
+def bcf(date, record):
+    header = b'##GATKCommandLine=<ID=X,Date="' + date + b'">\n\0'
+    return b"BCF\2\1" + len(header).to_bytes(4, "little") + header + record
+
+
+early, late = bcf(b"9:59", b"\xff1"), bcf(b"10:00", b"\xff1")
+assert run_array.bcf_without_date(early) == run_array.bcf_without_date(late) == bcf(b"", b"\xff1")
+assert run_array.bcf_without_date(early) != run_array.bcf_without_date(bcf(b"9:59", b"\xff2"))
+
 line, rules = fired(lambda: run_array.first_error("12:34:56.789 A USER ERROR has occurred: bad"))
 assert rules == {"error-log-time"} and line == "A USER ERROR has occurred: bad", (line, rules)
 _, rules = fired(lambda: run_array.identity_hashes_masked("x.dot", "a_id_123_seq (45)"))

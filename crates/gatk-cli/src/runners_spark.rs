@@ -5944,10 +5944,11 @@ fn save_spark_metrics(parser: &Parser, text: &str) -> Result<(), Thrown> {
     create_file(&output, text.as_bytes())
 }
 
-/// The `saveResults` of the three Spark metrics tools with a `--chart`: the metrics, then the
-/// chart where the file holds a histogram, its title the input and the library of a single read
-/// group. `CollectBaseDistributionByCycleSpark` writes metrics and no histogram, so the reference
-/// never draws its chart, and neither does this.
+/// The `saveResults` of the two Spark metrics tools that draw their `--chart`: the metrics, then the
+/// chart, its title the input and the library of a single read group. The reference adds a histogram
+/// to the file even when no base was counted, so its check for "no valid bases" never holds: the
+/// script runs on a file without a table and fails. `CollectBaseDistributionByCycleSpark` adds
+/// metrics and no histogram, so its chart is never drawn.
 fn save_spark_metrics_and_chart(
     parser: &Parser,
     text: &str,
@@ -5958,9 +5959,6 @@ fn save_spark_metrics_and_chart(
     let Some(chart) = argument(parser, "chart") else {
         return Ok(());
     };
-    if !text.contains("\n## HISTOGRAM") {
-        return Ok(());
-    }
     let subtitle = match &header.read_groups[..] {
         [group] => group.attributes.get("LB").unwrap_or_default().to_string(),
         _ => String::new(),
