@@ -96,6 +96,18 @@ fn a_contig_the_reference_or_the_truth_lacks_is_refused() {
         assert_eq!(status, expected, "{stderr}");
         assert!(stderr.contains(what), "{stderr}");
     }
+    // Reads that know one contig, asked at a site of another.
+    let reads = format!("{input}.sam");
+    std::fs::write(
+        &reads,
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000000\n@RG\tID:r\tSM:A\n",
+    )
+    .expect("reads");
+    let mixing = ["-I", &reads, "-O", &output];
+    let (status, stderr) = run(&line("CalculateMixingFractions", "-V", &input, &mixing));
+    assert_eq!(status, 2, "{stderr}");
+    let unknown = "Contig chr2 not present in reads sequence dictionary";
+    assert!(stderr.contains(unknown), "{stderr}");
     let summary = ["--evaluation", &input, "--summary", &output];
     let longer = vcf("known-contig-longer", &[GOOD, LATER]);
     let (status, stderr) = run(&line("Concordance", "--truth", &longer, &summary));

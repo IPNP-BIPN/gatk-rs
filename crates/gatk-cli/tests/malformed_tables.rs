@@ -41,6 +41,7 @@ fn a_malformed_table_is_refused_by_its_reader() {
         format!("PrintReadCounts -F @IN --output-prefix {out} --sequence-dictionary {dictionary}");
     let condense =
         format!("CondenseDepthEvidence -F @IN -O {out}.rd.txt --sequence-dictionary {dictionary}");
+    let contamination = format!("CalculateContamination -I @IN -O {out}");
     let merge = format!("MergeAnnotatedRegions --segments @IN -R {reference} -O {out}");
 
     let table = |line: usize, what: &str| {
@@ -121,6 +122,26 @@ fn a_malformed_table_is_refused_by_its_reader() {
             format!("{SAM}{COUNTS}chr1\t1\t9\t3.0\n"),
             2,
             "Unknown file is malformed: Line = chr1\t1\t9\t3.0 is not formatted correctly."
+                .to_string(),
+        ),
+        (
+            &print,
+            "d.counts.tsv",
+            format!("{SAM}{COUNTS}chr1\t1\t9\t-3\n"),
+            3,
+            "java.lang.IllegalArgumentException: Can't construct SimpleCount with negative count \
+             at chr1:1-9."
+                .to_string(),
+        ),
+        (
+            &contamination,
+            "a.pileups",
+            "contig\tposition\tref_count\talt_count\tother_alt_count\tallele_frequency\n\
+             chr1\t10\t20\t18\t0\t0.1\n"
+                .to_string(),
+            3,
+            "java.lang.IllegalStateException: some data line value remains undefined: e.g. column \
+             'sample' index 0"
                 .to_string(),
         ),
         (

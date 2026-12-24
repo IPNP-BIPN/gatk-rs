@@ -4982,7 +4982,15 @@ fn calculate_mixing_fractions_run(parser: &Parser, stream: bool) -> Outcome {
         let sites: Vec<_> = reached
             .filter_map(|variant| Some((variant.contig.as_str(), site(variant)?)))
             .collect();
-        for (_, (sample, ..)) in &sites {
+        let reads = unread_reads_dictionary(parser)?.unwrap_or_default();
+        for (contig, (sample, ..)) in &sites {
+            // `convertSimpleIntervalToQueryInterval`, of the locus a site asks the reads for.
+            if !reads.sequences.iter().any(|known| known.name == *contig) {
+                let unknown = contig.to_string();
+                return Err(reads_traversal_error(
+                    gatk_engine::reads::ReadsError::ContigNotInDictionary(unknown),
+                ));
+            }
             counts.entry(sample.clone()).or_default();
         }
         let index = gatk_tools::site_index::SiteIndex::new(
@@ -18002,9 +18010,16 @@ pub fn calculate_contamination(parser: &Parser) -> Outcome {
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
     }
 
+    // `DataLine.unpack`: a table without its `SAMPLE` line has nothing for the first column.
+    let sample = sample.ok_or_else(|| {
+        Thrown::non_user(
+            "java.lang.IllegalStateException",
+            "some data line value remains undefined: e.g. column 'sample' index 0",
+        )
+    })?;
     let text = gatk_engine::contamination_tables::write_contamination(&[
         gatk_engine::contamination_tables::ContaminationRecord {
-            sample: sample.unwrap_or_default(),
+            sample,
             contamination: answer.contamination,
             error: answer.error,
         },
