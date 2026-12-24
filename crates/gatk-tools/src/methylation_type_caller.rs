@@ -30,7 +30,7 @@
 //! the contig gets one.
 
 use gatk_engine::base_utils;
-use gatk_engine::context::ReferenceContext;
+use gatk_engine::context::{ContextError, ReferenceContext};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::read;
@@ -43,7 +43,7 @@ use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Value, VariantContext};
 
-use crate::locus_walker::LocusWalkerError;
+use crate::locus_walker::{LocusWalkerError, Options};
 
 /// `GATKVCFConstants.UNCONVERTED_BASE_COVERAGE_KEY`.
 pub const UNCONVERTED_BASE_COVERAGE_KEY: &str = "UNCONVERTED_BASE_COV";
@@ -70,6 +70,8 @@ pub enum MethylationError {
     Reads(ReadsError),
     /// The loci could not be traversed.
     Loci(LocusWalkerError),
+    /// The bases at a locus could not be had.
+    Bases(ContextError),
 }
 
 impl MethylationError {
@@ -82,6 +84,7 @@ impl MethylationError {
             MethylationError::Reference(text) => text.clone(),
             MethylationError::Reads(error) => format!("{error:?}"),
             MethylationError::Loci(error) => format!("{error:?}"),
+            MethylationError::Bases(error) => format!("{error:?}"),
         }
     }
 }
@@ -163,6 +166,7 @@ pub fn methylation_type_caller(
     intervals: Option<&[SimpleInterval]>,
     default_lines: Vec<HeaderLine>,
     sites_only: bool,
+    options: Options,
     filter: &dyn Fn(&BamRecord) -> bool,
 ) -> Result<String, MethylationError> {
     let header = source.header().clone();
@@ -173,13 +177,12 @@ pub fn methylation_type_caller(
         records.push(record);
         Ok::<(), std::convert::Infallible>(())
     };
-    if each_record(source, reference, intervals, filter, keep).is_none() {
+    if each_record(source, reference, intervals, options, filter, keep).is_none() {
         records.clear();
         let reads = crate::read_walker::traverse(source, intervals.unwrap_or(&[]), &|_| true)
             .map_err(MethylationError::Reads)?;
         // The filter is the CALLER's: a command line adds to the tool's defaults and can invert or
         // disable them, and a row that keeps no read at all writes a header and nothing else.
-        let options = crate::locus_walker::Options::default();
         let applied = crate::locus_walker::traverse(
             &reads,
             &header,
@@ -205,10 +208,10 @@ pub fn each_record<E>(
     source: &ReadsDataSource,
     reference: &mut ReferenceFileSource,
     intervals: Option<&[SimpleInterval]>,
+    options: Options,
     filter: &dyn Fn(&BamRecord) -> bool,
     mut write: impl FnMut(VariantContext) -> Result<(), E>,
 ) -> Option<Result<(), E>> {
-    let options = crate::locus_walker::Options::default();
     if !crate::locus_walker::streams(&options) {
         return None;
     }
@@ -256,7 +259,7 @@ pub fn apply(
 ) -> Result<Option<VariantContext>, MethylationError> {
     let bases = reference_context
         .bases_of(reference, &site(context))
-        .map_err(|error| MethylationError::Reference(format!("{error:?}")))?;
+        .map_err(MethylationError::Bases)?;
     let Some(&reference_base) = bases.first() else {
         return Ok(None);
     };

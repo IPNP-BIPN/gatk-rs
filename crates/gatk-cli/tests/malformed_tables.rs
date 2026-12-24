@@ -249,13 +249,35 @@ fn a_malformed_gtf_is_refused_where_it_is_read() {
         assert_eq!(status, 0, "{line}: {stderr}");
     }
 
+    // `createVCFWriter(null)`, after the GTF and before the first record (fuzzer, CI run 51471346784).
+    write(
+        "bad.vcf",
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\tx\n",
+    );
+    let nowhere = |vcf: &str| format!("SVAnnotate -V {} --protein-coding-gtf {gtf}", at(vcf));
+    for vcf in ["sv.vcf", "bad.vcf"] {
+        let (status, stderr) = run(&nowhere(vcf));
+        assert_eq!(status, 3, "{vcf}: {stderr}");
+        assert!(
+            stderr.contains("Null object is not allowed here."),
+            "{stderr}"
+        );
+    }
+
     // The last line is an exon of chr2.
     let end = good.rfind("90").expect("the end of the last line");
     write(
         "genes.gtf",
         &(good[..end].to_string() + "9o" + &good[end + 2..]),
     );
-    for line in [&index, &bed, &annotate, &format!("{bed} -L chr2")] {
+    for line in [
+        &index,
+        &bed,
+        &annotate,
+        &nowhere("sv.vcf"),
+        &format!("{bed} -L chr2"),
+    ] {
         let (status, stderr) = run(line);
         assert_eq!(status, 2, "{line}: {stderr}");
         let refusal =

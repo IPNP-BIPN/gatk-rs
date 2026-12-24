@@ -116,17 +116,18 @@ NORMALISATIONS = {
                                       "and the .md5 of that VCF taken over the text so read"),
 }
 FIRED = set()
+OFF = None  # a rule left out: `tools/reports/prove_limits.py` reads GATK's runs without it to prove it
 ROW = threading.local()  # `fired`: the same for the one replayed row this thread is on, when a replay sets it
 
 
 def note(rule):
-    """Record that a declared normalisation changed something on this run."""
+    """Record that a declared normalisation changes something on this run, and say whether to apply it."""
     if rule not in NORMALISATIONS:
         raise KeyError(f"undeclared normalisation {rule!r}: declare it in NORMALISATIONS")
     FIRED.add(rule)
     if hasattr(ROW, "fired"):
         ROW.fired.add(rule)
-    return True
+    return rule != OFF
 
 
 def masks():
@@ -484,9 +485,9 @@ def read_output(out_dir, row_args=()):
         raw = path.read_bytes()
         name = path.relative_to(out_dir).as_posix()
         if path in fragments:
-            raw, name = fragments[path]
-            if name != path.relative_to(out_dir).as_posix() or path.name in ("vcfheader.vcf", "__array_schema.tdb"):
-                note("genomicsdb-names")
+            stable = fragments[path]
+            if stable[1] == name and path.name not in ("vcfheader.vcf", "__array_schema.tdb") or note("genomicsdb-names"):
+                raw, name = stable
             parts.append(f"{name}: sha256={hashlib.sha256(raw).hexdigest()} bytes={len(raw)}")
             continue
         if name.endswith(".tar.gz") and note("tar-members"):
@@ -504,16 +505,14 @@ def read_output(out_dir, row_args=()):
             continue
         if name.endswith(".idx"):
             masked = tribble_index_masked(raw)
-            if masked is not None:
-                note("tribble-mtime")
+            if masked is not None and note("tribble-mtime"):
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: TRIBBLE INDEX sha256={digest} bytes={len(raw)} (mtime masked)")
                 continue
-        if name.endswith((".data.rds", ".ggplot.rds", ".af_combined.png")):
+        if name.endswith((".data.rds", ".ggplot.rds", ".af_combined.png")) and note("r-exports-skipped"):
             # What the rewritten plot scripts add (#807), which the reference does not write: the
             # exports, whose numbers suite `r-plots` measures against the reference's own traced
             # ones, and AlleleFrequencyQC's combined figure. The same list as r_plots_end_to_end.rs.
-            note("r-exports-skipped")
             continue
         if name.endswith((".vcf.gz", ".vcf.bgz")) and raw[:2] == b"\x1f\x8b":
             # A block compressed VCF whose header holds the run's wall clock: its blocks cannot be
@@ -529,17 +528,15 @@ def read_output(out_dir, row_args=()):
         if name.endswith(".pdf") and raw[:5] == b"%PDF-" and note("pdf-shape"):
             parts.append(f"{name}: {pdf_shape(raw)}")
             continue
-        if name.endswith(".scorer.pkl"):
+        if name.endswith(".scorer.pkl") and note("scorer-pickle"):
             # The masked length: the script's random digits are not always the same count.
             masked = scorer_masked(raw)
-            note("scorer-pickle")
             digest = hashlib.sha256(masked).hexdigest()
             parts.append(f"{name}: SCORER sha256={digest} bytes={len(masked)} (frames and the script's digits masked)")
             continue
         if name.endswith(".img"):
             masked = bwa_image_masked(raw)
-            if masked is not None:
-                note("bwa-image-addresses")
+            if masked is not None and note("bwa-image-addresses"):
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)")
                 continue
@@ -900,9 +897,7 @@ def tribble_index_masked(raw):
 
 def identity_hashes_masked(name, text):
     masked = _identity_hashes_masked(name, text)
-    if masked != text:
-        note("identity-hashes")
-    return masked
+    return masked if masked != text and note("identity-hashes") else text
 
 
 def _identity_hashes_masked(name, text):
@@ -1044,9 +1039,8 @@ def tar_gz_members(raw):
             text = f"BINARY sha256={hashlib.sha256(content).hexdigest()} bytes={len(content)}"
         if member.name.endswith(".alt_histogram"):
             sorted_text = histogram_columns_sorted(text)
-            if sorted_text != text:
-                note("histogram-columns")
-            text = sorted_text
+            if sorted_text != text and note("histogram-columns"):
+                text = sorted_text
         rendered.append(f"[{member.name}: {text}]")
     return "TAR.GZ " + " ".join(rendered)
 
@@ -1433,12 +1427,10 @@ def without_start_time(text):
     masked = STARTED_ON.sub("# Started on: <start time>", text)
     masked = COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", masked)
     masked = MAF_DATE.sub(r"\g<1><date>\g<2>", masked)
-    if masked != text:
-        note("start-time")
-    timed = ASSEMBLY_SECONDS.sub(r"\1<seconds>\2", masked)
-    if timed != masked:
-        note("assembly-seconds")
-    return timed
+    if masked != text and note("start-time"):
+        text = masked
+    timed = ASSEMBLY_SECONDS.sub(r"\1<seconds>\2", text)
+    return timed if timed != text and note("assembly-seconds") else text
 
 
 # log4j's `%d{HH:mm:ss.SSS}` at the head of a GATK log line.
@@ -1492,9 +1484,8 @@ def error_line_masked(line, picard=False):
     ):
         if applies:
             masked = pattern.sub(replacement, line)
-            if masked != line:
-                note(rule)
-            line = masked
+            if masked != line and note(rule):
+                line = masked
     return line
 
 
@@ -1604,9 +1595,8 @@ def match_types_sorted(stdout):
     for at, line in enumerate(lines):
         block = lines[at + 1 : at + 1 + len(MATCH_TYPES)]
         if line == "#" * 30 and {entry.split(": ")[0] for entry in block} == MATCH_TYPES:
-            if block != sorted(block):
-                note("match-type-order")
-            lines[at + 1 : at + 1 + len(MATCH_TYPES)] = sorted(block)
+            if block != sorted(block) and note("match-type-order"):
+                lines[at + 1 : at + 1 + len(MATCH_TYPES)] = sorted(block)
     return "\n".join(lines)
 
 

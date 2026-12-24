@@ -38,12 +38,23 @@
         "did). Measured 2026-12-21 with the same jar on native arm64: seven runs with `--cpus 1` wrote one",
         "set of hashes, eight with 4 wrote three, and every 1-CPU run differed from every 4-CPU one on",
         "129 of 215 lines. The proof (`tools/reports/prove_limits.py`) therefore runs the dump once as",
-        "it is and once under HotSpot's other generator (`-XX:hashCode=0`): what moves is what identity",
-        "hashes decide. No port can be byte-identical to a reference its machine's CPUs change."
+        "it is and once with one hash for every object (`-XX:hashCode=2`): what moves is what identity",
+        "hashes decide. No port can be byte-identical to a reference its machine's CPUs change. The",
+        "arrays' mask is proven the same way, on HaplotypeCaller's row 7."
       ],
       "java_options": [
         "",
-        "-XX:+UnlockExperimentalVMOptions -XX:hashCode=0"
+        "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+      ],
+      "witness": [
+        {
+          "tool": "HaplotypeCaller",
+          "row": 7,
+          "java_options": [
+            "",
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+          ]
+        }
       ]
     },
     {
@@ -97,10 +108,21 @@
         "runs at `local[4]` gave eleven sets of bits and ranks 6 and 7; two identical runs in one",
         "container wrote HDF5 panels differing in 268 bytes (#1270). `docs/a-rank-is-not-a-byte.md`,",
         "`docs/spark-parallel.md`, suites `create-read-count-panel-of-normals`,",
-        "`create-read-count-panel-rank` and `create-read-count-panel-arpack`."
+        "`create-read-count-panel-rank` and `create-read-count-panel-arpack`. The witness runs one",
+        "array row with 1 and with 4 CPUs (`tools/reports/prove_limits.py`)."
       ],
       "rules": [
         "run_array:panel-solver"
+      ],
+      "witness": [
+        {
+          "tool": "CreateReadCountPanelOfNormals",
+          "row": 0,
+          "cpus": [
+            1,
+            4
+          ]
+        }
       ]
     },
     {
@@ -128,10 +150,17 @@
       "proof": [
         "BWA's serialiser writes in-process pointers through JNI, which address-space layout",
         "randomisation moves on every run: one reference built twice in one process gives two images",
-        "of the same length differing in nine bytes. `docs/pointers-that-reach-the-output.md`."
+        "of the same length differing in nine bytes. `docs/pointers-that-reach-the-output.md`. The",
+        "witness builds the image of one array row twice (`tools/reports/prove_limits.py`)."
       ],
       "rules": [
         "run_array:bwa-image-addresses"
+      ],
+      "witness": [
+        {
+          "tool": "BwaMemIndexImageCreator",
+          "row": 0
+        }
       ]
     },
     {
@@ -145,10 +174,17 @@
         "Two reference runs on the same input wrote 134 files of which 133 are identical; what",
         "differs is the fragment and `genomicsdb_meta` file names (a UUID, a thread id and the wall",
         "clock), `Date` in `vcfheader.vcf` and the absolute path in `__array_schema.tdb` (suite",
-        "`genomicsdb-import`, #1400)."
+        "`genomicsdb-import`, #1400). The witness imports one array row twice",
+        "(`tools/reports/prove_limits.py`)."
       ],
       "rules": [
         "run_array:genomicsdb-names"
+      ],
+      "witness": [
+        {
+          "tool": "GenomicsDBImport",
+          "row": 0
+        }
       ]
     },
     {
@@ -190,6 +226,7 @@
         "FilterMutectCalls",
         "FilterVariantTranches",
         "FilterVcf",
+        "FindBreakpointEvidenceSpark",
         "FixVcfHeader",
         "FlowFeatureMapper",
         "FuncotateSegments",
@@ -249,15 +286,19 @@
         "VCF's or a MAF's header ends in `Date=` and `ZonedDateTime.now()`, log4j heads a line with",
         "`%d{HH:mm:ss.SSS}` and htsjdk's `Log` with `yyyy-MM-dd HH:mm:ss`, and a Tribble index records",
         "`Files.getLastModifiedTime` of the file it indexes, which the row has just written. Each witness",
-        "row below is the reference run twice in the pinned image by `tools/reports/prove_limits.py`: what",
-        "it wrote differs, and what the array compares does not. The `source` and `GATKCommandLine` lines of",
+        "below, an array row or one of GATK's own tests, is the reference run twice in the pinned image by",
+        "`tools/reports/prove_limits.py`: the two answers differ with one of the masks left out, and agree",
+        "with it. The `source` and `GATKCommandLine` lines of",
         "a MAF change places with that date, and no mask hides it: the array computes the order GATK's",
         "`HashSet` gives them from their own texts and refuses the other (`maf-header-order`).",
         "`FermiLiteAssemblyHandler` rounds two readings of `System.currentTimeMillis` to seconds, and",
         "`AlignedAssemblyOrExcuse` writes them to the `--breakpoint-intervals` file. On",
         "`StructuralVariationDiscoveryPipelineSparkIntegrationTest#testSVDiscoverPipelineRunnableLocal`,",
         "x86-64, 2026-12-22, GATK wrote `produced 7 contigs in 1 secs.` and the port `in 0 secs.`: nothing",
-        "else differed, and the count of contigs is still compared."
+        "else differed, and the count of contigs is still compared. An assembly that short reads 0 twice",
+        "on one machine, so its witness gives the second run a sliver of a CPU, and both JVMs four",
+        "processors to count: under emulation the test's two assemblies took 0 and 0 seconds with 4 CPUs,",
+        "1 and 1 with 0.4, 3 and 2 with 0.2, and nothing else moved."
       ],
       "witness": [
         {
@@ -266,11 +307,8 @@
         },
         {
           "tool": "PileupSpark",
-          "row": 2
-        },
-        {
-          "tool": "HaplotypeCaller",
-          "row": 8
+          "row": 2,
+          "exit": 3
         },
         {
           "tool": "FuncotateSegments",
@@ -286,44 +324,20 @@
         },
         {
           "tool": "GatherVcfs",
-          "row": 3
-        }
-      ]
-    },
-    {
-      "id": "array-spark-task",
-      "title": "A Spark refusal names the task, stage and TID the scheduler reached",
-      "tools": [
-        "BQSRPipelineSpark",
-        "BwaSpark",
-        "CollectAllelicCountsSpark",
-        "CpxVariantReInterpreterSpark",
-        "DiscoverVariantsFromContigAlignmentsSAMSpark",
-        "ExtractSVEvidenceSpark",
-        "HaplotypeCallerSpark",
-        "MarkDuplicatesSpark",
-        "PileupSpark",
-        "PrintVariantsSpark",
-        "ReadsPipelineSpark",
-        "RevertSamSpark",
-        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
-      ],
-      "rules": [
-        "run_array:error-spark-task"
-      ],
-      "verdict": "byte-identical in the refusal's message; the task, stage and TID numbers in front of it are set aside",
-      "proof": [
-        "`Executor` logs `Exception in task <p>.<a> in stage <s>.<a> (TID <n>)`, numbered by the",
-        "partitions `local[*]` cut and the jobs run before, so by the host's CPU count. The",
-        "witness runs the reference twice with 1 and 4 CPUs (`tools/reports/prove_limits.py`)."
-      ],
-      "witness": [
+          "row": 3,
+          "exit": 4
+        },
         {
-          "tool": "PileupSpark",
-          "row": 2,
+          "tool": "FindBreakpointEvidenceSpark",
+          "test": "FindBreakpointEvidenceSparkIntegrationTest#testFindBreakpointRunnableLocal",
+          "index": 0,
           "cpus": [
-            1,
-            4
+            4,
+            0.05
+          ],
+          "java_options": [
+            "-XX:ActiveProcessorCount=4",
+            "-XX:ActiveProcessorCount=4"
           ]
         }
       ]
@@ -345,22 +359,26 @@
         "CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an",
         "enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a",
         "`HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the",
-        "reference twice (`tools/reports/prove_limits.py`), LocalAssembler's second time under HotSpot's",
-        "other identity-hash generator (`-XX:hashCode=0`): on native x86-64 eight runs with the same CPUs",
+        "reference twice (`tools/reports/prove_limits.py`), the second time with one identity",
+        "hash for every object (`-XX:hashCode=2`): on native x86-64 eight runs with the same CPUs",
         "drew one order (run 50627869058, AMD EPYC 9V74), and so did runs with 1 and with 4 CPUs (run",
         "50667221613, Xeon 8573C)."
       ],
       "witness": [
         {
           "tool": "CollectF1R2Counts",
-          "row": 0
+          "row": 0,
+          "java_options": [
+            "",
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+          ]
         },
         {
           "tool": "LocalAssembler",
           "row": 0,
           "java_options": [
             "",
-            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=0"
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
           ]
         }
       ]
@@ -563,7 +581,19 @@
         "gatk-rs-oracle:4.7.0.0 (x86-64, Temurin 17.0.19) writes -16.521042908945788 for read V:10;",
         "the same jar on arm64 (eclipse-temurin:17-jre, 17.0.21.1, native) writes -16.521042908945844,",
         "which is the port's, and the two Java runs differ on no other line of the matrix's 104.",
-        "The reference does not reproduce itself across CPUs, so no port can match both."
+        "The reference does not reproduce itself across CPUs, so no port can match both. The witness",
+        "runs one array row on x86-64 as it is and with `-XX:DisableIntrinsic=_dlog10`, which makes",
+        "HotSpot compute what it does on arm64 (`tools/reports/prove_limits.py`)."
+      ],
+      "witness": [
+        {
+          "tool": "HaplotypeBasedVariantRecaller",
+          "row": 14,
+          "java_options": [
+            "",
+            "-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10"
+          ]
+        }
       ]
     },
     {
