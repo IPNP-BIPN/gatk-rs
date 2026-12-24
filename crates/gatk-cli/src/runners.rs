@@ -33444,7 +33444,7 @@ pub fn local_assembler(parser: &Parser) -> Outcome {
 /// `VariantRecalibrator`, whose runner is long enough to live in a file of its own.
 /// The Spark tools (X.1), whose startup is `GATKSparkTool`'s rather than a walker's.
 #[path = "runners_spark.rs"]
-mod spark_runners;
+pub(crate) mod spark_runners;
 /// `HtsgetReader.doWork`: the request, its answer, and each block of the answer in turn.
 ///
 /// `HttpUtils.getClient` retries a 5xx four times, and that retry is here because a server that

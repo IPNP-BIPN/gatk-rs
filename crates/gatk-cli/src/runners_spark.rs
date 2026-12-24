@@ -2455,8 +2455,9 @@ fn sv_partitioned_metadata(
     builder.finish().map_err(sv_metadata_failure)
 }
 
+/// A failure of a task, which the log names once the run ends by it: one that was only read ahead of
+/// what ended it is not in there, whatever the threads.
 pub(super) fn evidence_task_failure(message: &str) -> Thrown {
-    eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
     Thrown::non_user(
         "org.apache.spark.SparkException",
         format!("{TASK_FAILED}{message}"),
@@ -2465,6 +2466,13 @@ pub(super) fn evidence_task_failure(message: &str) -> Thrown {
 
 /// What a job whose task threw starts its message with, over the exception's class and message.
 const TASK_FAILED: &str = "Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: ";
+
+/// The executor's line for what ends the run, if that is a task's failure.
+pub(crate) fn log_task_failure(thrown: &Thrown) {
+    if (thrown.message.as_ref()).is_some_and(|message| message.starts_with(TASK_FAILED)) {
+        eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
+    }
+}
 
 /// What the driver throws over an exception of a task.
 pub(super) fn task_failed(cause: Thrown) -> Thrown {
@@ -2499,6 +2507,7 @@ fn write_job(thrown: Thrown) -> Thrown {
     let Some(cause) = thrown.message.as_ref().and_then(cause) else {
         return thrown;
     };
+    log_task_failure(&thrown);
     eprintln!("ERROR Utils - Aborting task\n{cause}");
     Thrown::non_user("org.apache.spark.SparkException", "Job aborted.")
 }
@@ -3852,15 +3861,7 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
     if max_dust <= 0 {
         return Err(illegal("provided DUST filter score is non positive"));
     }
-    let task_failure = |message: String| {
-        eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
-        Thrown::non_user(
-            "org.apache.spark.SparkException",
-            format!(
-                "Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: {message}"
-            ),
-        )
-    };
+    let task_failure = |message: String| evidence_task_failure(&message);
     if k < 4 {
         return Err(task_failure(
             "org.broadinstitute.hellbender.exceptions.GATKException: kmer size must be at least 4 \
@@ -5222,11 +5223,8 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         return Err(thrown);
     }
     if ungrouped {
-        eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
-        return Err(Thrown::non_user(
-            "org.apache.spark.SparkException",
-            "Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: \
-             java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\" because the \
+        return Err(evidence_task_failure(
+            "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\" because the \
              return value of \"org.broadinstitute.hellbender.utils.read.GATKRead.getReadGroup()\" \
              is null",
         ));

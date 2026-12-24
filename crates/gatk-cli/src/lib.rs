@@ -197,6 +197,7 @@ pub fn run(args: &[String]) -> Outcome {
                         // `UserException` is decorated with the banner, and anything else is
                         // printed as `handleNonUserException` prints it, which is the exception's
                         // CLASS in front of its message and no banner at all (#1020).
+                        runners::spark_runners::log_task_failure(&thrown);
                         stderr.push_str(&thrown.report());
                         Outcome {
                             stdout,
