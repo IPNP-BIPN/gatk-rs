@@ -1793,6 +1793,10 @@ fn read_walker_startup_with(
         .or_else(|| reference.clone())
         .unwrap_or_else(|| header.clone());
     if best.sequences.is_empty() && intervals_specified(parser) {
+        // A reference whose file names no contig has a null dictionary, not an empty one.
+        if master.is_none() && reference.is_some() {
+            return Err(Thrown::user(NO_DICTIONARY_FOR_INTERVALS));
+        }
         let refusal = gatk_tools::read_walker_refusal::Refusal::EmptyDictionary;
         return Err(Thrown::non_user(refusal.exception(), refusal.message()));
     }
@@ -18902,9 +18906,6 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
         if !table_arguments.show_filtered && record.is_filtered() {
             return Ok(());
         }
-        if table_arguments.read_genotypes() {
-            (record.genotypes.try_get()).map_err(|error| unread_genotypes(record, error))?;
-        }
         emitted += 1;
         gatk_tools::variants_to_table::extract_fields(
             record,
@@ -18926,6 +18927,7 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
                 };
                 Thrown::user(format!("Missing field {field} in vc Unknown at {record}"))
             }
+            Refusal::Genotypes(error) => unread_genotypes(record, error),
             Refusal::NullPointer(message) => {
                 Thrown::non_user("java.lang.NullPointerException", message)
             }
@@ -25913,6 +25915,9 @@ fn tool_startup(
             [only] => Some(only.clone()),
             _ => last,
         });
+    // The dictionary of a reference whose file names no contig is null.
+    let nameless = (reference.as_ref()).is_some_and(|header| header.sequences.is_empty());
+    let best = best.filter(|header| !(nameless && header.sequences.is_empty()));
     let intervals = match &best {
         Some(header) => interval_arguments(parser, header)?.map(|parameters| parameters.intervals),
         None if !arguments(parser, "intervals").is_empty()
@@ -25970,12 +25975,7 @@ fn validate_dictionaries(
                 &right.sequences,
                 superset,
                 false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })?;
+            )?;
         }
     }
     Ok(())
@@ -29236,12 +29236,7 @@ fn sv_concordance_run(parser: &Parser, stream: bool) -> Outcome {
         &truth_dictionary.sequences,
         false,
         true,
-    )
-    .map_err(|refusal| Thrown {
-        failure: Failure::User,
-        exception: refusal.java_class(),
-        message: Some(refusal.message()),
-    })?;
+    )?;
     let sequences: Vec<(String, i32)> = dictionary
         .sequences
         .iter()

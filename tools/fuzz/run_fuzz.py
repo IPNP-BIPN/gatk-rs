@@ -123,7 +123,11 @@ def both_sides(tool, args, port, workdir, config):
     ours = run_array.run_port(port, tool, args, workdir, positional, tagged, lists)
     # The pinned image has no R: GATK refuses there after its outputs, and the port skips the plot of a
     # tool whose outputs stand without it (docs/plots.md). Those outputs are what is compared.
-    keep = keep or (ours[0] == 0 and "Unable to execute Rscript command" in reference[2])
+    if ours[0] == 0 and "Unable to execute Rscript command" in reference[2]:
+        keep = True
+        # What `doWork` returns is printed after the plot, so GATK did not get there. The arrays, which
+        # run these tools beside an R, compare it.
+        ours = (ours[0], ours[1].split("\nstdout: Tool returned:\n")[0], ours[2])
     return run_array.outcome(*reference, keep), run_array.outcome(*ours, keep)
 
 

@@ -776,3 +776,37 @@ fn gzipped_dragstr_parameters_are_refused() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The record in VariantsToTable's message: its genotypes are the file's text until a column reads
+/// one, and are written out after. The rows are GATK's, over the input the same dump holds.
+#[test]
+fn a_missing_field_prints_the_genotypes_as_far_as_they_were_read() {
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../gatk-tools/tests/data/variants_to_table.txt.gz");
+    let mut text = String::new();
+    let packed = flate2::read::GzDecoder::new(std::fs::File::open(golden).unwrap());
+    std::io::Read::read_to_string(&mut { packed }, &mut text).unwrap();
+    let row = |kind: &str, label: &str| {
+        let head = format!("{kind}\t{label}\t");
+        let found = text.lines().find_map(|line| line.strip_prefix(&head));
+        found.unwrap().replace("\\t", "\t").replace("\\n", "\n")
+    };
+    let dir = std::env::temp_dir().join(format!("replay-table-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vcf = dir.join("in.vcf").display().to_string();
+    let out = dir.join("out.table").display().to_string();
+    std::fs::write(&vcf, row("input", "records")).unwrap();
+    for (label, fields) in [
+        ("missing-is-an-error", ["-F", "POS", "-F", "ZZ"]),
+        ("missing-before-the-genotypes", ["-ASF", "ZZ", "-GF", "GT"]),
+        ("missing-after-a-count", ["-F", "HET", "-F", "ZZ"]),
+    ] {
+        let mut arguments = vec!["VariantsToTable", "-V", &vcf, "-O", &out];
+        arguments.extend(fields);
+        arguments.extend(["--error-if-missing-data", "true"]);
+        let expected = row("error", label);
+        let (_, message) = expected.split_once(':').unwrap();
+        assert_eq!(refusal(&arguments), (2, message.to_string()), "{label}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

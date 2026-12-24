@@ -231,6 +231,22 @@ impl From<gatk_engine::concordance_walker::UnknownContig> for Thrown {
     }
 }
 
+impl From<crate::sequence_dictionary::DictionaryRefusal> for Thrown {
+    fn from(refusal: crate::sequence_dictionary::DictionaryRefusal) -> Self {
+        let (exception, message) = (refusal.java_class(), refusal.message());
+        match refusal {
+            crate::sequence_dictionary::DictionaryRefusal::Undetected { .. } => {
+                Self::non_user(exception, message)
+            }
+            _ => Self {
+                failure: Failure::User,
+                exception,
+                message: Some(message),
+            },
+        }
+    }
+}
+
 /// `mainEntry`'s catch blocks, in the order they are written.
 pub fn exit_status(failure: Failure) -> i32 {
     match failure {
