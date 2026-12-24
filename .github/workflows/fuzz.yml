@@ -1,0 +1,89 @@
+name: Fuzz shard
+on:
+  push:
+    branches: [measure/fuzz-hang]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  fuzz:
+    name: "Differential fuzzing, seeded from the covering arrays (shard ${{ matrix.shard }}/8)"
+    # V.6. The arrays cover pairs of argument values; this measures which of the reference's
+    # branches those pairs reach, mutates one argument at a time to reach more, and replays every
+    # case it keeps against the port. The number goes to tools/fuzz/measured.json, frozen from this
+    # job's artefacts like every other measurement. A divergence fails the shard after its findings
+    # are written, as does a shard that cannot fuzz anything at all; the budget is a fixed number
+    # of iterations, and the probes reached are what measured.json reports.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [7]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: nasm, which gkl-igzip needs to build
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq nasm python3-h5py
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the port binary, in the shipped profile (as in `argument-coverage`)
+        run: cargo build --profile dist -p gatk-cli
+
+      - name: Room for the Broad's image, which the replay of a tool that needs no python pulls
+        run: sudo rm -rf /usr/local/lib/android
+
+      - name: Fuzz the reference and replay against the port
+        run: |
+          mkdir -p tools/fuzz/findings
+          python3 -u tools/fuzz/run_fuzz.py --tool SvDiscoverFromLocalAssemblyContigAlignmentsSpark --iterations 30 \
+            --port target/dist/gatk-rs > >(tee tools/fuzz/findings/run.log) 2>&1 &
+          run=$!
+          for i in $(seq 1 90); do
+            sleep 10
+            kill -0 $run 2>/dev/null || { wait $run; exit $?; }
+          done
+          for again in 1 2; do
+            docker ps --no-trunc --format '{{.ID}} {{.Status}} {{.Command}}'
+            for c in $(docker ps -q); do
+              docker top $c
+              docker exec $c sh -c 'jstack -l $(pgrep java | head -1) || kill -3 $(pgrep java | head -1)' > tools/fuzz/findings/jstack.$again.txt 2>&1 || true
+              docker logs --tail 80 $c > tools/fuzz/findings/logs.$again.txt 2>&1 || true
+            done
+            sleep 20
+          done
+          echo "::error::still running after 15 minutes"; exit 1
+
+      - name: Publish the findings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-findings-${{ matrix.shard }}
+          path: tools/fuzz/findings/
+          if-no-files-found: ignore
+
