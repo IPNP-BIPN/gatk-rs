@@ -419,7 +419,7 @@
       "tools": [
         "Mutect2"
       ],
-      "verdict": "the calls, their statistics and the F1R2 counts are the reference's; of a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` the port keeps as many reads as GATK, another draw, as between two runs of GATK. Nothing is masked, so the replays of `testDreamTumorNormal[2]`, `[3]` and `[7]` stay differences. The last digits of `filteringStats.tsv` in those tests, and of the orientation model in `[7]`, are `host-libm`'s",
+      "verdict": "the calls, their statistics and the F1R2 counts are the reference's; of a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` the port keeps as many reads as GATK, another draw, as between two runs of GATK. Nothing is masked, so `testPermutectDataset` and the steps of `testDreamTumorNormal` from Mutect2 on, which all hold its dataset, stay differences. The orientation models and `filteringStats.tsv` of the steps after Mutect2 are not this limit's",
       "proof": [
         "`FeaturizedReadSets` (line 80 at 4.7.0.0) calls `Collections.shuffle` on the reads and gives it no",
         "generator. Run 51222987938, x86-64: each step of `testDreamTumorNormal[2]` is replayed after the",
@@ -428,7 +428,11 @@
         "`1 60 29 0 1 30 71 318` in the second and `4 60 30 1 0 19 82 121` in the third. The port draws from",
         "a seed of its own and writes `4 60 31 1 0 41 60 209` each time. Of what Mutect2 itself writes in",
         "`[2]`, `[3]` and `[7]` the dataset alone differs. broadinstitute/gatk#9591 (open) gives the shuffle",
-        "a seeded generator."
+        "a seeded generator. The cause removed (2026-12-24, arm64): with the shuffle of GATK 4.7.0.0 drawing",
+        "from the port's seed and nothing else changed, every file of `testPermutectDataset` and of the",
+        "Mutect2 step of `testDreamTumorNormal[2]`, `[3]` and `[7]` is the port's, and so is the dataset in",
+        "the last three steps of each of its eight cases; without the seed `testPermutectDataset` differs, in",
+        "two of its datasets alone."
       ]
     },
     {
@@ -629,7 +633,9 @@
         "RampedHaplotypeCaller, `testOfframp[0]` (2026-12-24, x86-64 image, GATK as it is, GATK with that",
         "option, and the port at c123148a8): the calls are the same in all three. Of the 11,835 lines of the",
         "off-ramp file, 227 of the port's are not those of GATK as it is, and each of them is the line that",
-        "GATK writes with the option."
+        "GATK writes with the option. `testOfframp[2]`, run the same way: the calls are the same in all three,",
+        "and the three members of the port's off-ramp zip are, byte for byte, those GATK writes with the option;",
+        "`haplotypes.bam` and its index are not those of GATK as it is."
       ]
     },
     {
