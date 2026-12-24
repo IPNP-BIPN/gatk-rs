@@ -1326,7 +1326,7 @@ fn a_sharded_output_is_held_to_its_order() {
 }
 
 /// The order of duplicates too, by what `SAMRecordDuplicateComparator` compares of a file: a reverse
-/// read stands at its end. Which of the two is in order is from the source.
+/// read stands at its end. Recorded for PrintReads and PrintReadsSpark.
 #[test]
 fn a_sharded_output_is_held_to_the_duplicate_order() {
     let read = |name: &str, flag: i32, start: usize| {
@@ -1337,22 +1337,27 @@ fn a_sharded_output_is_held_to_the_duplicate_order() {
         )
     };
     let header = SHORT.replace("SO:coordinate", "SO:duplicate");
-    let args = "PrintReadsSpark -I {in} -O {out} --sharded-output true";
-    let args: Vec<_> = args.split(' ').collect();
-    for (reads, expected) in [
-        ([read("a", 0, 100), read("b", 0, 200)], 0),
-        ([read("a", 0, 200), read("b", 0, 100)], 3),
-        // Its end, 109, is after 105.
-        ([read("a", 16, 100), read("b", 0, 105)], 3),
-        ([read("a", 0, 105), read("b", 16, 100)], 0),
+    // A job's failure leaves its cause in the log.
+    for (args, said) in [
+        (
+            "PrintReadsSpark -I {in} -O {out} --sharded-output true",
+            WRITING,
+        ),
+        ("PrintReads -I {in} -O {bam}", "Sort order is duplicate."),
     ] {
-        let sam = header.clone() + &reads.concat();
-        let (status, stderr, _) = run_bam("duplicates", &sam, |_| {}, &args);
-        assert_eq!(status, expected, "{reads:?}: {stderr}");
-        let said =
-            "Alignments added out of order in SAMFileWriterImpl.addAlignment for null. Sort \
-                    order is duplicate.";
-        assert_eq!(stderr.contains(said), expected == 3, "{stderr}");
+        let args: Vec<_> = args.split(' ').collect();
+        for (reads, expected) in [
+            ([read("a", 0, 100), read("b", 0, 200)], 0),
+            ([read("a", 0, 200), read("b", 0, 100)], 3),
+            // Its end, 109, is after 105.
+            ([read("a", 16, 100), read("b", 0, 105)], 3),
+            ([read("a", 0, 105), read("b", 16, 100)], 0),
+        ] {
+            let sam = header.clone() + &reads.concat();
+            let (status, stderr, _) = run_bam("duplicates", &sam, |_| {}, &args);
+            assert_eq!(status, expected, "{reads:?}: {stderr}");
+            assert_eq!(stderr.contains(said), expected == 3, "{stderr}");
+        }
     }
 }
 

@@ -7241,13 +7241,6 @@ impl Written {
         }
     }
 
-    fn name(&self) -> std::borrow::Cow<'_, str> {
-        match self {
-            Written::Given(record) => record.read_name.as_str().into(),
-            Written::Sorted(read) => String::from_utf8_lossy(read.name()),
-        }
-    }
-
     fn into_record(self) -> BamRecord {
         match self {
             Written::Given(record) => *record,
