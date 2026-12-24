@@ -38,6 +38,10 @@ const LEAST_GAP_OPEN: u8 = 4;
 /// Where the best answer is below this, `f64` may underflow in either kernel.
 const UNDERFLOW: f64 = -500.0;
 
+/// What fgkl loses in single precision is below this in log10, within [`MARGIN`]: a sum it accepts
+/// is 10^-28 or more, scaled by 2^120.
+const LOST: f64 = -28.0 - 120.0 * std::f64::consts::LOG10_2;
+
 /// The fewest haplotypes worth it: with fewer, most answers are computed twice.
 pub const FEWEST_HAPLOTYPES: usize = 16;
 
@@ -68,8 +72,12 @@ fn parse(value: &str) -> Result<PairHmm, String> {
     let (backend, precision) = value
         .split_once('-')
         .ok_or("expected <widest|scalar|neon|avx2|avx512>-<float|double>")?;
+    let precision = precision.parse::<Precision>()?;
     let config = Config {
-        precision: precision.parse::<Precision>()?,
+        precision,
+        // A lost answer nearly never counts ([`LOST`]), and a thread's second set of matrices, in
+        // `f64`, would stay as large as those of its largest region.
+        double_fallback: precision == Precision::Double,
         backend: match backend {
             "widest" => None,
             name => Some(name.parse::<Backend>()?),
@@ -84,7 +92,8 @@ fn parse(value: &str) -> Result<PairHmm, String> {
 ///
 /// fgkl answers every pair. The normalisation raises to `cap` below the read's best answer all
 /// that is lower, and the filter drops a read whose best answer is under `least`, so those answers
-/// need only be known within [`MARGIN`]. Every other one is computed again in the Java order.
+/// need only be known within [`MARGIN`], or to be under [`LOST`]. Every other one is computed again
+/// in the Java order.
 /// `barred` is the haplotype the normalisation does not take for the best, the reference where it
 /// is not symmetric: the filter counts it all the same.
 ///
@@ -132,28 +141,27 @@ pub fn reads_likelihoods_to_normalize(
         .iter()
         .flat_map(|flat| flat.chunks(haplotypes.len()));
     for (r, row) in rows.enumerate() {
-        for (values, &value) in out.iter_mut().zip(row) {
-            values[r] = value;
-        }
         let (mut best, mut any) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
         for (a, &value) in row.iter().enumerate() {
-            any = any.max(value);
+            let at_most = if value.is_nan() { LOST } else { value };
+            out[a][r] = at_most;
+            any = any.max(at_most);
+            // The best of answers that are all lost is not known.
             if barred != Some(a) {
                 best = best.max(value);
             }
         }
-        let floor = if best <= UNDERFLOW {
-            f64::NEG_INFINITY
-        } else if any < least(&reads[r]) - MARGIN {
+        let floor = if any > UNDERFLOW && any < least(&reads[r]) - MARGIN {
             continue;
+        } else if best <= UNDERFLOW {
+            f64::NEG_INFINITY
         } else {
             // Both the best answer and the one compared may be off.
             best + cap - 2.0 * MARGIN
         };
         let mut wanted = vec![0; haplotypes.len().div_ceil(64)];
-        for (a, &value) in row.iter().enumerate() {
-            // A NaN is computed again too.
-            if value.partial_cmp(&floor) != Some(std::cmp::Ordering::Less) {
+        for (a, values) in out.iter().enumerate() {
+            if values[r] >= floor {
                 wanted[a / 64] |= 1 << (a % 64);
             }
         }
@@ -246,11 +254,12 @@ mod tests {
             let reads: Vec<(Vec<u8>, Vec<u8>)> = (0..1 + draw(40))
                 .map(|_| {
                     let haplotype = &haplotypes[draw(haplotypes.len())];
-                    let from = draw(150);
+                    let from = draw(90);
                     let stranger = draw(8) == 0;
-                    (haplotype[from..from + 20 + draw(45)].iter())
+                    (haplotype[from..from + 20 + draw(105)].iter())
                         .map(|&base| {
-                            let quality = [2, 6, 12, 25, 30, 37, 40][draw(7)];
+                            let quality =
+                                [2, 6, 12, 25, 30, 37, 40][if stranger { 6 } else { draw(7) }];
                             let wrong = stranger || draw(200) == 0;
                             (if wrong { b"ACGTN"[draw(5)] } else { base }, quality)
                         })
@@ -281,7 +290,8 @@ mod tests {
             let mut java = vec![0.0; views.len() * reads.len()];
             reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut java);
             let mut out = vec![vec![0.0; reads.len()]; views.len()];
-            let (cap, least) = ([-4.5, -1.0][draw(2)], -8.0);
+            // Under -100, a read whose every answer is lost is not dropped.
+            let (cap, least) = ([-4.5, -1.0][draw(2)], [-8.0, -8.0, -100.0][draw(3)]);
             let barred = [None, Some(draw(views.len()))][draw(2)];
             assert!(reads_likelihoods_to_normalize(
                 &views,
@@ -320,6 +330,8 @@ mod tests {
             left > 1000 && dropped > 20 && kept > 200,
             "{left} {dropped} {kept}"
         );
+        let lost = kernel().fallback_pairs();
+        assert!(lost > 500, "{lost} answers lost");
     }
 
     #[test]
