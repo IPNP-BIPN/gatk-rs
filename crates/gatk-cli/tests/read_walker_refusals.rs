@@ -298,6 +298,20 @@ fn reads_of_two_samples_are_refused_or_put_in_order() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `TransferReadTags` is a `GATKTool`, whose parser lets `--input` out: it stops where it asks for the
+/// reads, before the unmapped ones are opened. Class, message and status are GATK 4.7.0.0's.
+#[test]
+fn a_missing_input_the_parser_lets_out_is_refused_by_the_tool() {
+    let line = "TransferReadTags --unmapped-sam none.bam --read-tags XX -O none.out.bam";
+    let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+    let run = gatk_cli::run(&args);
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    let refusal =
+        "org.broadinstitute.hellbender.exceptions.GATKException: Attempted to retrieve null \
+                   reads!";
+    assert!(run.stderr.contains(refusal), "{}", run.stderr);
+}
+
 /// A CRAM's reference must hold every contig of the reads, which is asked with the other
 /// dictionaries: after the master's, and after the intervals. The answers are GATK 4.7.0.0's over
 /// the same files.

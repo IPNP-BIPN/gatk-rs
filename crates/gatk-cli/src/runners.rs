@@ -18635,6 +18635,16 @@ fn shift_error(error: gatk_tools::shift_fasta::ShiftError) -> Thrown {
 /// so the filter chain the command line resolved is SELECTED and never consulted: a
 /// `--read-filter` on this tool changes what `--disable-read-filter` lists and nothing else.
 pub fn transfer_read_tags(parser: &Parser) -> Outcome {
+    if arguments(parser, "input").is_empty() {
+        // The parser lets it out, and `directlyAccessEngineReadsDataSource` has nothing to give.
+        resolve_read_filters(parser, "TransferReadTags")?;
+        feature_tool_startup(parser, &[], None)?;
+        let refusal = "Attempted to retrieve null reads!";
+        return Err(Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            refusal,
+        ));
+    }
     let ReadWalkerStart {
         source,
         header,
