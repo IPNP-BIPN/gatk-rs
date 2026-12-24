@@ -1341,7 +1341,7 @@
         {
           "dump": "JexlFilterDump",
           "golden": "crates/gatk-readfilter/tests/data/jexl_filter.txt.gz",
-          "why": "From the pinned container on a real x86-64 runner: 186 evaluations and 186 filter decisions over 6 reads. It corrected the port on the sharpest point: an absent tag does not evaluate to null. Interpreter.visit(ASTIdentifier) throws JexlException.Variable when the value is null and context.has(name) is false, and setLenient(false) makes the engine strict, so even ZZ == null throws rather than answering true. An absent tag can never be tested for. Since 2026-12-23 the dump also runs the engine by itself: 3,449 expressions over sixteen typed values, 443 of them written out and 3,006 drawn from the grammar, each with its value and class or the message of its exception. That corrected the port on and, or, not and the other operators in words, which it refused, on % of a negative integer, on the truth of a text, and on chained comparisons, which JEXL does not parse."
+          "why": "From the pinned container on a real x86-64 runner: 186 evaluations and 186 filter decisions over 6 reads. It corrected the port on the sharpest point: an absent tag does not evaluate to null. Interpreter.visit(ASTIdentifier) throws JexlException.Variable when the value is null and context.has(name) is false, and setLenient(false) makes the engine strict, so even ZZ == null throws rather than answering true. An absent tag can never be tested for. Since 2026-12-23 the dump also runs the engine by itself: 4,374 expressions over sixteen typed values, 443 of them written out and 3,931 drawn from the grammar, each with its value and class or the message of its exception; one message that commons-jexl throws while it makes it is recorded as that. That corrected the port on and, or, not and the other operators in words, which it refused, on % of a negative integer, on the truth of a text, and on chained comparisons, which JEXL does not parse."
         }
       ]
     },
@@ -2242,7 +2242,7 @@
         {
           "dump": "MethylationTypeCallerDump",
           "golden": "crates/gatk-tools/tests/data/methylation_type_caller.txt.gz",
-          "why": "74 rows: two input BAMs with their indexes, the reference bases, and four runs of which three are comparable line by line while the fourth contributes only its masked command-line header. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 31601435587, and byte for byte what an Apple Silicon laptop produced. Refrozen under GATK 4.7.0.0 from the candidate artefact of run 42877040393."
+          "why": "91 rows: two input BAMs with their indexes, the reference bases, and five runs of which four are comparable line by line, one of them under --max-depth-per-sample 2, while the other contributes only its masked command-line header. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 31601435587, and byte for byte what an Apple Silicon laptop produced. Refrozen under GATK 4.7.0.0 from the candidate artefact of run 42877040393."
         }
       ]
     },

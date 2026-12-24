@@ -17085,6 +17085,7 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
 /// `--add-output-vcf-command-line` adds `##source` and `##GATKCommandLine`, and the second carries
 /// the run's own DATE, which is why the suite's comparable runs turn it off.
 pub fn methylation_type_caller(parser: &Parser) -> Outcome {
+    use gatk_engine::context::ContextError;
     use gatk_tools::methylation_type_caller as caller;
 
     let ReadWalkerStart {
@@ -17144,7 +17145,13 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         VariantStreamWriter::create(parser, &output, &vcf_header.write(), dictionary.clone())?;
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&vcf_header);
     let write = |record| writer.write(&encoder, &record);
-    if let Some(written) = caller::each_record(&source, &mut reference, bounds, &filter, write) {
+    let options = gatk_tools::locus_walker::Options {
+        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
+        ..gatk_tools::locus_walker::Options::default()
+    };
+    if let Some(written) =
+        caller::each_record(&source, &mut reference, bounds, options, &filter, write)
+    {
         written?;
         writer.finish(parser)?;
         return Ok(None);
@@ -17156,9 +17163,18 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         bounds,
         default_lines,
         sites_only,
+        options,
         &filter,
     )
     .map_err(|error| match error {
+        caller::MethylationError::Bases(ContextError::ContigNotInReference(contig)) => {
+            Thrown::user(format!(
+                "Contig {contig} not present in the sequence dictionary {}\n",
+                gatk_tools::sequence_dictionary::pretty_print(
+                    &gatk_tools::reference_walker::dictionary(&reference).sequences
+                )
+            ))
+        }
         caller::MethylationError::Reads(error) => reads_traversal_error(error),
         caller::MethylationError::Loci(error) => locus_traversal_error(error),
         error => Thrown::user(error.message()),
@@ -20514,10 +20530,6 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
         if !record.attributes.iter().any(|(key, _)| key == "QUALapprox") {
             return Ok(());
         }
-        (record.genotypes.try_get()).map_err(|error| genotyping::EngineError::Runtime {
-            class: error.class.to_string(),
-            message: error.message,
-        })?;
         let (called, db) = engine.finalize_genotype(record, database_output.is_some(), random)?;
         if let Some(db) = db {
             database.push(db);
@@ -31201,7 +31213,7 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         // The parser lets it out ("defaults to STDOUT"), and `createVCFWriter(null)` refuses once the
         // GTF and the BED are read, before the first record is.
         let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
-        sv_annotator(parser, &driving_vcf(&input, &text[..end], None)?.header)?;
+        let _ = sv_annotator(parser, &driving_vcf(&input, &text[..end], None)?.header)?;
         return Err(Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "Null object is not allowed here.",

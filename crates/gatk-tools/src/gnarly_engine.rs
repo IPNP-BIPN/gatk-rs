@@ -484,8 +484,16 @@ impl GnarlyEngine {
         }
         let maximum_allele_count = vc.alleles.len();
         let concrete_alternates = maximum_allele_count.saturating_sub(2);
-        let mut out = Vec::with_capacity(vc.genotypes.len());
-        for g in vc.genotypes.iter() {
+        // The first look: a site under the floor never comes here, and is written as it was read.
+        let genotypes = vc
+            .genotypes
+            .try_get()
+            .map_err(|error| EngineError::Runtime {
+                class: error.class.to_string(),
+                message: error.message,
+            })?;
+        let mut out = Vec::with_capacity(genotypes.len());
+        for g in genotypes.iter() {
             let mut built = g.clone();
             if g.alleles.contains(&non_ref()) {
                 built.alleles = vec![Allele::no_call(); g.ploidy()];
