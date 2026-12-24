@@ -89,7 +89,7 @@ fn run(reference: &[u8], case: &[&str], reads: &[Vec<&str>]) -> Vec<String> {
     let context = CallRegionContext {
         header: &header,
         samples: &samples,
-        contig_bases: reference,
+        contig_bases: gatk_engine::reference::ContigBases::Whole(reference),
         assembly: &RegionAssemblyArguments::default(),
         assembler: &assembler,
         aligner: &SmithWatermanJavaAligner,

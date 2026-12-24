@@ -61,6 +61,7 @@ use gatk_engine::pileup::PileupElement;
 use gatk_engine::read_pileup::sample_name;
 use gatk_engine::read_realignment::realign_reads_to_their_best_haplotype;
 use gatk_engine::read_threading_assembler::ReadThreadingAssembler;
+use gatk_engine::reference::{ContigBases, SharedReference};
 use gatk_engine::smith_waterman::SmithWatermanJavaAligner;
 use gatk_engine::somatic_likelihoods::{
     allele_fractions_posterior, effective_log_multinomial_weights, log_dirichlet_normalization,
@@ -226,9 +227,6 @@ fn samples_of(header: &SamHeader) -> Vec<String> {
     crate::haplotype_caller::samples_from_header(header)
 }
 
-/// Hands out a contig's bases; shared, so a request does not copy the contig.
-pub type ContigBases<'a> = dyn FnMut(&str) -> Result<std::sync::Arc<Vec<u8>>, String> + 'a;
-
 /// The run: `reads` already filtered and in coordinate order.
 #[allow(clippy::too_many_arguments)]
 pub fn call_variants(
@@ -238,7 +236,7 @@ pub fn call_variants(
     arguments: &Mutect2Arguments,
     resources: &Resources,
     annotator: &AnnotatorEngine,
-    contig_bases: &mut ContigBases<'_>,
+    reference: &SharedReference,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     emit: &mut dyn FnMut(Vec<VariantContext>),
@@ -260,7 +258,7 @@ pub fn call_variants(
         arguments,
         resources,
         annotator,
-        contig_bases,
+        reference,
         random,
         bamout.as_ref(),
         region_out.as_ref(),
@@ -290,7 +288,7 @@ fn call_variants_with(
     arguments: &Mutect2Arguments,
     resources: &Resources,
     annotator: &AnnotatorEngine,
-    contig_bases: &mut ContigBases<'_>,
+    reference: &SharedReference,
     random: &mut JavaRandom,
     bamout: Option<&std::sync::Mutex<crate::haplotype_bam_writer::HaplotypeBamWriter>>,
     region_out: Option<&std::sync::Mutex<String>>,
@@ -352,8 +350,15 @@ fn call_variants_with(
     };
     for group in group_intervals_by_contig(intervals) {
         let contig = group[0].contig.clone();
-        let bases = contig_bases(&contig).map_err(|message| failure("UserException", message))?;
-        let bases = bases.as_slice();
+        let bases = (reference.contig(&contig)).ok_or_else(|| {
+            failure(
+                "UserException",
+                format!("contig {contig} is not in the reference"),
+            )
+        })?;
+        // One that cannot be read to its end is refused before anything is called.
+        (bases.bases(bases.length(), bases.length()))
+            .map_err(|message| failure("UserException", message))?;
         // `region.getAlignmentData()`, kept only with pileup detection. Mutect2's `isActive` never
         // sets an original active probability, so every locus scores zero.
         let detection = &arguments.pileup_detection;
@@ -409,8 +414,9 @@ fn call_variants_with(
             if let Some(answers) = answers {
                 return (window.answered(answers), looked);
             }
+            let mut base_at = bases.one_by_one();
             let walked = window.walk(&partition, header, &mut |locus, context| {
-                let ref_base = bases[locus.start as usize - 1];
+                let ref_base = base_at(locus.start);
                 if let Some(context) = context.filter(|_| detection.use_pileup_detection) {
                     (looked.loci).extend(crate::pileup_based_alleles::LocusSummary::new(
                         context,
@@ -457,7 +463,7 @@ fn call_variants_with(
             f1r2.as_ref().map(|f1r2| f1r2.mark()),
             callable_sites,
         );
-        let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.len() as i32)
+        let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.length())
             .map_err(|e| failure("IllegalArgumentException", format!("{e:?}")))?;
         // A region's preparation runs on every core unless it writes to the assembly variants'
         // queue or a debug stream, and its genotyping with it unless a call hangs on those before
@@ -837,7 +843,7 @@ fn activity(
     tumor: &mut PileupQualBuffer,
     normal: &mut PileupQualBuffer,
     callable_sites: &mut u64,
-    f1r2: Option<(&mut crate::collect_f1r2_counts::Collector, &[u8])>,
+    f1r2: Option<(&mut crate::collect_f1r2_counts::Collector, ContigBases<'_>)>,
 ) -> Activity {
     let Some(context) = context.filter(|c| !c.pileup.elements.is_empty()) else {
         return Activity::Known(0.0);
@@ -849,7 +855,9 @@ fn activity(
     let is_normal = |pe: &&PileupElement<'_>| is_normal(pe.read, header, arguments);
     // `f1R2CountsCollector.process(tumorPileup, ref)`.
     if let Some((collector, bases)) = f1r2 {
-        let kmer = kmer_around(bases, context.position);
+        let position = context.position;
+        let around = bases.bases(position - 1, position + 1);
+        let kmer = around.ok().and_then(|around| kmer_around(&around, 1));
         let elements: Vec<crate::collect_f1r2_counts::Element> = pileup
             .iter()
             .filter(|pe| !is_normal(pe))
@@ -883,9 +891,10 @@ fn activity(
     )
 }
 
-/// `getKmerAround(position, 1)`: none where the contig's end cuts it short.
-fn kmer_around(bases: &[u8], position: i32) -> Option<crate::collect_f1r2_counts::Context> {
-    let first = usize::try_from(position - 2).ok()?;
+/// `getKmerAround(position, 1)` of the base `at` in `bases`: none where the contig's end cuts it
+/// short.
+fn kmer_around(bases: &[u8], at: usize) -> Option<crate::collect_f1r2_counts::Context> {
+    let first = at.checked_sub(1)?;
     let kmer = bases.get(first..first + 3)?;
     Some(std::array::from_fn(|i| kmer[i].to_ascii_uppercase()))
 }
@@ -901,14 +910,14 @@ fn is_normal(read: &BamRecord, header: &SamHeader, arguments: &Mutect2Arguments)
 /// [`activity`] of each locus of `interval`, and whether a read covers it: what its pileups add up
 /// to, added up one read after the other ([`pieces_of`]).
 ///
-/// `reads`, in the order of the pileups, hold all those over the interval, `bases` are the
-/// contig's, `forced` says where a usable given record is, and `f1r2` counts for the only tumour
+/// `reads`, in the order of the pileups, hold all those over the interval, `contig_bases` are
+/// the contig's, `forced` says where a usable given record is, and `f1r2` counts for the only tumour
 /// sample there is.
 #[allow(clippy::too_many_arguments)]
 fn activities(
     reads: &[&BamRecord],
     interval: &SimpleInterval,
-    bases: &[u8],
+    contig_bases: ContigBases<'_>,
     header: &SamHeader,
     arguments: &Mutect2Arguments,
     forced: impl Fn(&str, i32) -> bool,
@@ -918,6 +927,11 @@ fn activities(
 ) -> Result<Vec<(bool, Activity)>, MalformedRead> {
     use crate::collect_f1r2_counts::{Element, Site};
     let loci = (interval.start..=interval.end).count();
+    // The reference there and one base around, `first_base` of them before the interval.
+    let before = (interval.start - 1).max(1);
+    let after = (interval.end + 1).min(contig_bases.length());
+    let bases = (contig_bases.bases(before, after)).expect("the reference is readable");
+    let first_base = (interval.start - before) as usize;
     // The tumour's reads over each locus, and the normal's.
     let mut depths = vec![[0usize; 2]; loci];
     // What the tumour's elements add up to for its F1R2 counts.
@@ -941,7 +955,7 @@ fn activities(
                     depths[usize::from(of_normal)] += 1;
                 }
                 // Here only a base that is not the reference's can be an alternate.
-                let ref_bases = &bases[run.locus as usize - 1..][..run.bases.len()];
+                let ref_bases = &bases[first_base + at..][..run.bases.len()];
                 for (i, (base, ref_base)) in run.bases.iter().zip(ref_bases).enumerate() {
                     if base != ref_base {
                         look(at + i, &run.element(i).1, *ref_base);
@@ -958,7 +972,7 @@ fn activities(
             Piece::One(position, element) => {
                 let at = (position - interval.start) as usize;
                 depths[at][usize::from(of_normal)] += 1;
-                look(at, &element, bases[position as usize - 1]);
+                look(at, &element, bases[first_base + at]);
                 if let Some(args) = counted {
                     sites[at].add(&Element::from_pileup(&element, None), args);
                 }
@@ -988,7 +1002,7 @@ fn activities(
             *callable_sites += 1;
         }
         if let Some(f1r2) = &mut f1r2 {
-            f1r2.process_site(0, &sites[at], kmer_around(bases, position));
+            f1r2.process_site(0, &sites[at], kmer_around(&bases, first_base + at));
         }
         let answer = activity_of(
             depth,
@@ -1438,7 +1452,7 @@ fn germline_alt_allele_frequencies(
 struct RegionContext<'a> {
     header: &'a SamHeader,
     samples: &'a [String],
-    contig_bases: &'a [u8],
+    contig_bases: ContigBases<'a>,
     arguments: &'a Mutect2Arguments,
     assembly: &'a RegionAssemblyArguments,
     assembler: &'a ReadThreadingAssembler,
@@ -1497,7 +1511,10 @@ fn reference_model_for_no_variation(
     )
     .map_err(|e| calling(format!("{e:?}")))?;
     let padded = region.padded_span().clone();
-    let ref_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
+    let ref_bases = &context
+        .contig_bases
+        .bases(padded.start, padded.end)
+        .map_err(calling)?;
     somatic_ref_confidence(
         ref_bases,
         region.span(),
@@ -1650,7 +1667,10 @@ fn prepare_region(
         events = crate::pileup_based_alleles::events_for_trimming(&events, &given, &[]);
     }
     let padded = region.padded_span().clone();
-    let padded_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
+    let padded_bases = &context
+        .contig_bases
+        .bases(padded.start, padded.end)
+        .map_err(calling)?;
     let trimmed = context
         .trimmer
         .trim(&region, &events, padded_bases, padded.start)
@@ -1745,7 +1765,10 @@ fn prepare_region(
     let threshold = arguments.flow_collapse_hmer_size;
     if threshold > 0
         && crate::haplotype_collapsing::needs_collapsing(
-            &context.contig_bases[padded.start as usize - 1..padded.end as usize],
+            &context
+                .contig_bases
+                .bases(padded.start, padded.end)
+                .map_err(calling)?,
             threshold,
         )
     {
@@ -1833,10 +1856,11 @@ fn genotype_region(
     };
     let arguments = context.arguments;
     let padded = region.padded_span().clone();
-    let window = (
-        i64::from(padded.start),
-        &context.contig_bases[padded.start as usize - 1..padded.end as usize],
-    );
+    let bases = context
+        .contig_bases
+        .bases(padded.start, padded.end)
+        .map_err(calling)?;
+    let window = (i64::from(padded.start), &bases[..]);
     // Kept for the reference model, the only one to read them once genotyping has the matrix.
     let realigned: Vec<BamRecord> = if arguments.emit_reference_confidence {
         likelihoods.sample_evidence(0).unwrap_or(&[]).to_vec()
@@ -2011,7 +2035,7 @@ fn call_mutations(
         .group_by_fragment_with(arguments.independent_mates)
         .map_err(|e| illegal(format!("{e:?}")))?;
     let has_normal = !arguments.normal_samples.is_empty();
-    let contig_length = context.contig_bases.len() as i32;
+    let contig_length = context.contig_bases.length();
     let alt_pseudocount = if arguments.min_af == 0.0 {
         1.0
     } else {
@@ -2642,12 +2666,12 @@ const MIN_FRACTION_OF_MATCHING_BASES: f64 = 0.9;
 /// `PalindromeArtifactClipReadTransformer.apply`, Mutect2's post-filter transformer unless
 /// `--ignore-itr-artifacts`: a properly paired read whose clip or insertion on the side facing its
 /// mate is, with five more bases, the reverse complement of the reference just inside the adaptor
-/// boundary (nine tenths of the bases matching) has that clip hard-clipped away. `contig` is the
-/// read's contig's whole sequence, `None` when the dictionary does not hold it.
-pub fn palindrome_artifact_clip(
+/// boundary (nine tenths of the bases matching) has that clip hard-clipped away. `contig` finds
+/// the read's contig, `None` when the dictionary does not hold it.
+pub fn palindrome_artifact_clip<'a>(
     read: BamRecord,
     header: &SamHeader,
-    contig: Option<&[u8]>,
+    contig: impl FnOnce() -> Option<ContigBases<'a>>,
 ) -> Result<BamRecord, String> {
     let Some(boundary) = read_utils::adaptor_boundary(&read) else {
         return Ok(read);
@@ -2679,10 +2703,10 @@ pub fn palindrome_artifact_clip(
     } else {
         boundary + compared
     };
-    let Some(bases) = contig else {
+    let Some(bases) = contig() else {
         return Ok(read);
     };
-    if ref_start < 1 || ref_end > bases.len() as i32 {
+    if ref_start < 1 || ref_end > bases.length() {
         return Ok(read);
     }
     if (upstream && ref_start < read_utils::start(&read))
@@ -2692,8 +2716,8 @@ pub fn palindrome_artifact_clip(
     }
     let mut matches = 0i32;
     let mut index = if upstream { compared - 1 } else { length - 1 };
-    for position in ref_start..=ref_end {
-        let complement = match bases[position as usize - 1] {
+    for base in bases.bases(ref_start, ref_end)? {
+        let complement = match base {
             b'A' | b'a' => b'T',
             b'C' | b'c' => b'G',
             b'G' | b'g' => b'C',
@@ -2954,7 +2978,7 @@ mod tests {
             let answers = activities(
                 &in_order,
                 &interval,
-                &reference,
+                ContigBases::Whole(&reference),
                 &header,
                 &arguments,
                 forced,
@@ -2979,7 +3003,9 @@ mod tests {
                         &mut tumor,
                         &mut normal,
                         &mut expected_callable,
-                        expected_f1r2.as_mut().map(|f1r2| (f1r2, &reference[..])),
+                        expected_f1r2
+                            .as_mut()
+                            .map(|f1r2| (f1r2, ContigBases::Whole(&reference))),
                     )
                 };
                 assert_eq!(

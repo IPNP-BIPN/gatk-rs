@@ -69,7 +69,7 @@ fn run(reference: &[u8], case: &[&str], reads: &[Vec<&str>]) -> Vec<String> {
         &RegionAssemblyArguments::default(),
         &header,
         &samples,
-        reference,
+        gatk_engine::reference::ContigBases::Whole(reference),
         &assembler,
         &SmithWatermanJavaAligner,
     ) {
