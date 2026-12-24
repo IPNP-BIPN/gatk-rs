@@ -963,6 +963,9 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     };
     let traverses_unmapped = source.traverses_unmapped();
     let mut source = source;
+    if spark {
+        source.read_by_disq();
+    }
     let header = if pipeline {
         let (reads, reads_header) = super::spark_runners::reads_pipeline_reads(
             parser, &source, &header, &intervals, &filters,
