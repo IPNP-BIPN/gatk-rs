@@ -219,17 +219,17 @@ impl AnnotationEngine {
             Some(window) if !hom_ref_site => window(&vc.contig, start, end),
             _ => (vc.start, Vec::new()),
         };
-        let mut attributes = vc.attributes.clone();
+        let mut annotated = Vec::new();
         for entry in self.info_annotations() {
             if hom_ref_site && !annotation_should_be_skipped_for_hom_ref_sites(entry) {
                 continue;
             }
-            for (key, value) in self.annotate(entry, &vc, (window.0, &window.1), random)? {
-                put(&mut attributes, &key, value);
-            }
+            annotated.extend(self.annotate(entry, &vc, (window.0, &window.1), random)?);
         }
         let mut out = vc;
-        out.attributes = attributes;
+        for (key, value) in annotated {
+            put(&mut out.attributes, &key, value);
+        }
         // `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`.
         if let Some(dbsnp) = &self.dbsnp {
             let sources = dbsnp(&out.contig, (start, end), out.start)?;
@@ -1145,17 +1145,12 @@ fn exclude_from_annotations(genotype: &Genotype) -> bool {
 }
 
 /// `assignNoCallsAnnotationExcludedGenotypes`.
-fn assign_no_calls_annotation_excluded(genotypes: &[Genotype]) -> Vec<Genotype> {
-    genotypes
-        .iter()
-        .map(|genotype| {
-            let mut out = genotype.clone();
-            if exclude_from_annotations(genotype) {
-                out.alleles = vec![Allele::no_call(); genotype.ploidy()];
-            }
-            out
-        })
-        .collect()
+fn assign_no_calls_annotation_excluded(genotypes: &mut [Genotype]) {
+    for genotype in genotypes {
+        if exclude_from_annotations(genotype) {
+            genotype.alleles.fill(Allele::no_call());
+        }
+    }
 }
 
 /// `getAnyAttribute(MIN_DP)` read as an int, which is what `parseInt` accepts.
@@ -1175,24 +1170,24 @@ fn int_of(value: &Value) -> Result<i32, EngineError> {
 
 /// `cleanupGenotypeAnnotations(vc, createRefGTs, keepSB)`.
 pub fn cleanup_genotype_annotations(
-    vc: &VariantContext,
+    vc: &mut VariantContext,
     create_ref_gts: bool,
     keep_sb: bool,
-) -> Result<Vec<Genotype>, EngineError> {
-    let mut recovered = Vec::with_capacity(vc.genotypes.len());
-    for old in vc.genotypes.iter() {
-        let mut built = old.clone();
-        let mut attrs = std::mem::take(&mut built.extended);
-        let mut depth = old.dp.unwrap_or(0);
+) -> Result<(), EngineError> {
+    let is_variant = vc.is_variant();
+    for genotype in vc.genotypes.iter_mut() {
+        let hom_var = genotype.is_hom_var();
+        let attrs = &mut genotype.extended;
+        let mut depth = genotype.dp.unwrap_or(0);
         if let Some(position) = attrs.iter().position(|(key, _)| key == MIN_DP_FORMAT_KEY) {
             depth = int_of(&attrs[position].1)?;
-            built.dp = Some(depth);
+            genotype.dp = Some(depth);
             attrs.remove(position);
         }
         if !keep_sb {
             attrs.retain(|(key, _)| key != STRAND_BIAS_BY_SAMPLE_KEY);
         }
-        if old.is_hom_var() {
+        if hom_var {
             if let Some(slot) = attrs
                 .iter_mut()
                 .find(|(key, _)| key == HAPLOTYPE_CALLER_PHASING_GT_KEY)
@@ -1200,35 +1195,31 @@ pub fn cleanup_genotype_annotations(
                 slot.1 = Value::Str(PHASED_HOM_VAR_STRING.to_string());
             }
         }
-        if old.ad.is_none() && vc.is_variant() && depth > 0 {
+        if genotype.ad.is_none() && is_variant && depth > 0 {
             let mut ad = vec![0; vc.alleles.len()];
             ad[0] = depth;
-            built.ad = Some(ad);
+            genotype.ad = Some(ad);
         }
         if create_ref_gts {
-            if depth > 0 && old.gq.is_some() {
-                let gq = old.gq.unwrap_or(0);
-                if gq > 0 {
-                    built.alleles = vec![vc.reference().clone(); old.ploidy()];
-                } else {
-                    built.alleles = vec![Allele::no_call(); old.ploidy()];
-                }
-                built.gq = None;
-                attrs.push((
+            let gq = genotype.gq.take();
+            let called = depth > 0 && gq.is_some_and(|gq| gq > 0);
+            let allele = if called {
+                vc.alleles[0].clone()
+            } else {
+                Allele::no_call()
+            };
+            genotype.alleles.fill(allele);
+            match gq.filter(|_| depth > 0) {
+                Some(gq) => genotype.extended.push((
                     REFERENCE_GENOTYPE_QUALITY.to_string(),
                     Value::Int(gq as i64),
-                ));
-            } else {
-                built.alleles = vec![Allele::no_call(); old.ploidy()];
-                built.gq = None;
-                built.dp = None;
+                )),
+                None => genotype.dp = None,
             }
-            built.pl = None;
+            genotype.pl = None;
         }
-        built.extended = attrs;
-        recovered.push(built);
     }
-    Ok(recovered)
+    Ok(())
 }
 
 /// `ReferenceConfidenceVariantContextMerger.generateAnnotationValueVector` over
@@ -1476,33 +1467,25 @@ impl Engine<'_> {
     }
 
     /// `subsetAlleleSpecificFormatFields`.
-    fn subset_allele_specific_format_fields(
-        &self,
-        genotypes: &[Genotype],
-        relevant: &[usize],
-    ) -> Vec<Genotype> {
-        genotypes
-            .iter()
-            .map(|genotype| {
-                let mut out = genotype.clone();
-                for (key, value) in out.extended.iter_mut() {
-                    let number = self.output_header.lines.iter().find_map(|line| match line {
-                        HeaderLine::Compound {
-                            key: kind,
-                            id,
-                            number,
-                            ..
-                        } if kind == "FORMAT" && id == key => Some(*number),
-                        _ => None,
-                    });
-                    match number {
-                        Some(Cardinality::Fixed(1)) | None => {}
-                        Some(number) => *value = annotation_value_vector(&number, value, relevant),
-                    }
-                }
-                out
-            })
-            .collect()
+    fn subset_allele_specific_format_fields(&self, genotypes: &mut [Genotype], relevant: &[usize]) {
+        for (key, value) in genotypes
+            .iter_mut()
+            .flat_map(|genotype| &mut genotype.extended)
+        {
+            let number = self.output_header.lines.iter().find_map(|line| match line {
+                HeaderLine::Compound {
+                    key: kind,
+                    id,
+                    number,
+                    ..
+                } if kind == "FORMAT" && id == key => Some(*number),
+                _ => None,
+            });
+            match number {
+                Some(Cardinality::Fixed(1)) | None => {}
+                Some(number) => *value = annotation_value_vector(&number, value, relevant),
+            }
+        }
     }
 
     /// `regenotypeVC(originalVC, ref, features, includeNonVariants)`.
@@ -1513,7 +1496,7 @@ impl Engine<'_> {
         include_non_variants: bool,
         random: &mut JavaRandom,
     ) -> Result<Option<VariantContext>, EngineError> {
-        let result = if original.is_variant() && attribute_int(&original, "DP", 0) > 0 {
+        let mut result = if original.is_variant() && attribute_int(&original, "DP", 0) > 0 {
             let engine = if include_non_variants {
                 &mut self.forced
             } else {
@@ -1538,17 +1521,13 @@ impl Engine<'_> {
                 let with_annotations =
                     self.annotations
                         .finalize_annotations(with_genotyping, &original, random)?;
-                let trimmed = crate::variant_trim::reverse_trim_alleles(with_annotations).map_err(
-                    |message| EngineError::Runtime {
+                let mut trimmed = crate::variant_trim::reverse_trim_alleles(with_annotations)
+                    .map_err(|message| EngineError::Runtime {
                         class: "java.lang.IllegalStateException".to_string(),
                         message,
-                    },
-                )?;
-                let genotypes =
-                    self.subset_allele_specific_format_fields(&trimmed.genotypes, &relevant);
-                let mut out = trimmed;
-                out.genotypes = GenotypesContext::new(genotypes);
-                out
+                    })?;
+                self.subset_allele_specific_format_fields(&mut trimmed.genotypes, &relevant);
+                trimmed
             } else {
                 return Ok(None);
             }
@@ -1557,26 +1536,16 @@ impl Engine<'_> {
         };
 
         if is_polymorphic_in_samples(&result) && attribute_int(&result, "DP", 0) > 0 {
-            let genotypes =
-                GenotypesContext::new(assign_no_calls_annotation_excluded(&result.genotypes));
-            let mut prepared = result;
-            prepared.genotypes = genotypes;
-            let annotated = (self.annotations).annotate_context(prepared, site, false, random)?;
-            let cleaned = cleanup_genotype_annotations(&annotated, false, self.arguments.keep_sb)?;
-            let mut out = annotated;
-            out.genotypes = GenotypesContext::new(cleaned);
-            Ok(Some(out))
+            assign_no_calls_annotation_excluded(&mut result.genotypes);
+            let mut annotated = (self.annotations).annotate_context(result, site, false, random)?;
+            cleanup_genotype_annotations(&mut annotated, false, self.arguments.keep_sb)?;
+            Ok(Some(annotated))
         } else if include_non_variants {
-            let genotypes =
-                GenotypesContext::new(cleanup_genotype_annotations(&result, true, false)?);
-            let mut preannotated = result;
-            preannotated.genotypes = genotypes;
-            Ok(Some(self.annotations.annotate_context(
-                preannotated,
-                site,
-                true,
-                random,
-            )?))
+            cleanup_genotype_annotations(&mut result, true, false)?;
+            let annotated = self
+                .annotations
+                .annotate_context(result, site, true, random);
+            annotated.map(Some)
         } else {
             Ok(None)
         }
@@ -1955,8 +1924,9 @@ mod tests {
                 "T,<NON_REF>",
                 "*,<NON_REF>",
                 "T,*,<NON_REF>",
-                "T",
-            ][below(7) as usize];
+            ][below(6) as usize];
+            // Both walks refuse a record without `<NON_REF>`, and that ends a round.
+            let alternates = if below(200) == 0 { "T" } else { alternates };
             let count = alternates.split(',').count();
             let block = alternates == "<NON_REF>";
             let reference = match below(4) {
@@ -2053,7 +2023,8 @@ mod tests {
                 &priors,
             );
         let mut draw = JavaRandom::new(11);
-        let (mut waited, mut again, mut walked, mut drew, mut lone) = (0, 0, 0, 0, 0);
+        let (mut waited, mut again, mut walked, mut drew) = (0, 0, 0, 0);
+        let (mut lone, mut refused) = (0, 0);
         for round in 0..200 {
             let text = drawn_gvcf(&mut draw);
             let file = htsjdk_vcf::reader::read_vcf(&text).unwrap();
@@ -2084,11 +2055,14 @@ mod tests {
                     keep_combined: false,
                     raw_keys_to_keep: Vec::new(),
                     dbsnp: None,
-                    founder_ids: Vec::new(),
+                    pedigree: PedigreeArguments::default(),
+                    flow_order: None,
+                    window: None,
                     allow_old_rms: false,
                 },
                 arguments: Arguments {
                     include_non_variants: every_site,
+                    by_locus: true,
                     keep_sb: false,
                 },
                 output_header: &file.header,
@@ -2193,7 +2167,7 @@ mod tests {
                     assert_eq!(expected, ahead, "round {round}");
                     assert_eq!(random, in_order, "round {round}");
                 }
-                (Err(_), Err(_)) => {}
+                (Err(_), Err(_)) => refused += 1,
                 (expected, ahead) => panic!("{round}: {:?} {:?}", expected.err(), ahead.err()),
             }
         }
@@ -2202,6 +2176,9 @@ mod tests {
             waited > 100 && again > 1000 && lone > 300,
             "{waited} {again} {lone}"
         );
-        assert!(walked > 5000 && drew > 10, "{walked} {drew}");
+        assert!(
+            walked > 5000 && drew > 10 && refused > 5,
+            "{walked} {drew} {refused}"
+        );
     }
 }

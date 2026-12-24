@@ -356,13 +356,14 @@ impl AlleleFrequencyCalculator {
         self.fit(alleles, genotypes, default_ploidy)
     }
 
-    /// `log10NormalizedGenotypePosteriors`.
+    /// `log10NormalizedGenotypePosteriors`, left in `posteriors`.
     fn posteriors(
         &self,
         g: &Genotype,
         shape: &Shape,
         log10_allele_frequencies: &[f64],
-    ) -> Result<Vec<f64>, AfCalcError> {
+        posteriors: &mut Vec<f64>,
+    ) -> Result<(), AfCalcError> {
         let approximate;
         let likelihood: &dyn Fn(usize) -> f64 = match &g.pl {
             Some(pl) if pl.len() == shape.genotypes.len() => &|index| pl[index] as f64 / -10.0,
@@ -379,24 +380,20 @@ impl AlleleFrequencyCalculator {
                 &|index| approximate[index]
             }
         };
-        let mut posteriors: Vec<f64> = shape
-            .genotypes
-            .iter()
-            .enumerate()
-            .map(|(index, counts)| {
-                let prior: f64 = counts
-                    .iter()
-                    .map(|&(allele, count)| count as f64 * log10_allele_frequencies[allele])
-                    .sum();
-                shape.log10_combinations[index] + likelihood(index) + prior
-            })
-            .collect();
+        posteriors.clear();
+        posteriors.extend(shape.genotypes.iter().enumerate().map(|(index, counts)| {
+            let prior: f64 = counts
+                .iter()
+                .map(|&(allele, count)| count as f64 * log10_allele_frequencies[allele])
+                .sum();
+            shape.log10_combinations[index] + likelihood(index) + prior
+        }));
         // `MathUtils.normalizeLog10`, in place.
-        let sum = log10_sum_log10(&posteriors);
-        for posterior in &mut posteriors {
+        let sum = log10_sum_log10(posteriors);
+        for posterior in posteriors {
             *posterior -= sum;
         }
-        Ok(posteriors)
+        Ok(())
     }
 
     /// `effectiveAlleleCounts`.
@@ -405,12 +402,13 @@ impl AlleleFrequencyCalculator {
         genotypes: &[Genotype],
         shapes: &mut Shapes,
         log10_allele_frequencies: &[f64],
+        posteriors: &mut Vec<f64>,
     ) -> Result<Vec<f64>, AfCalcError> {
         let allele_count = log10_allele_frequencies.len();
         let mut log10_result = vec![f64::NEG_INFINITY; allele_count];
         for g in genotypes.iter().filter(|g| is_usable(g)) {
             let shape = shapes.get(g.ploidy(), allele_count);
-            let posteriors = self.posteriors(g, shape, log10_allele_frequencies)?;
+            self.posteriors(g, shape, log10_allele_frequencies, posteriors)?;
             for (index, counts) in shape.genotypes.iter().enumerate() {
                 for (&(allele, _), log10_count) in counts.iter().zip(&shape.log10_counts[index]) {
                     log10_result[allele] =
@@ -445,14 +443,23 @@ impl AlleleFrequencyCalculator {
             })
             .collect();
 
-        let mut shapes = Shapes::default();
+        thread_local! {
+            static SHAPES: std::cell::Cell<Shapes> = std::cell::Cell::default();
+        }
+        // Few shapes make up a file, and one allocates several times a genotype.
+        let mut shapes = SHAPES.take();
+        let (mut posteriors, mut absent) = (Vec::new(), Vec::new());
         let mut allele_counts = vec![0.0; allele_count];
         let flat = -jmath::math::log10(allele_count as f64);
         let mut log10_allele_frequencies = vec![flat; allele_count];
         let mut maximum_difference = f64::INFINITY;
         while maximum_difference > CONVERGENCE {
-            let new_counts =
-                self.effective_allele_counts(genotypes, &mut shapes, &log10_allele_frequencies)?;
+            let new_counts = self.effective_allele_counts(
+                genotypes,
+                &mut shapes,
+                &log10_allele_frequencies,
+                &mut posteriors,
+            )?;
             // `Arrays.stream(...).map(Math::abs).max()`, which is NaN-propagating only through
             // `Math.max`'s own rules; every count here is finite.
             maximum_difference = allele_counts
@@ -479,7 +486,7 @@ impl AlleleFrequencyCalculator {
                 g.ploidy()
             };
             let shape = shapes.get(g.ploidy(), allele_count);
-            let posteriors = self.posteriors(g, shape, &log10_allele_frequencies)?;
+            self.posteriors(g, shape, &log10_allele_frequencies, &mut posteriors)?;
             match span_del_index {
                 None => log10_p_no_variant += posteriors[0],
                 Some(span_del) => {
@@ -502,22 +509,25 @@ impl AlleleFrequencyCalculator {
                 continue;
             }
             let shape = shapes.get(ploidy, allele_count);
-            let mut absent: Vec<Vec<f64>> = vec![Vec::new(); allele_count];
-            for (index, counts) in shape.genotypes.iter().enumerate() {
-                for (allele, buffer) in absent.iter_mut().enumerate() {
-                    if !counts.iter().any(|&(present, _)| present == allele) {
-                        buffer.push(posteriors[index]);
-                    }
-                }
-            }
-            for (allele, buffer) in absent.iter().enumerate() {
-                log10_p_of_zero_counts_by_allele[allele] += java_min_zero(log10_sum_log10(buffer));
+            for (allele, log10_p) in log10_p_of_zero_counts_by_allele.iter_mut().enumerate() {
+                absent.clear();
+                absent.extend(
+                    (shape.genotypes.iter().zip(&posteriors))
+                        .filter(|(counts, _)| !counts.iter().any(|&(present, _)| present == allele))
+                        .map(|(_, posterior)| *posterior),
+                );
+                *log10_p += java_min_zero(log10_sum_log10(&absent));
             }
         }
         if allele_count == 2 && span_del_index.is_none() {
             log10_p_of_zero_counts_by_allele[1] = log10_p_no_variant;
         }
 
+        shapes
+            .by_ploidy
+            .retain(|(.., shape)| shape.genotypes.len() <= 100);
+        shapes.by_ploidy.truncate(8);
+        SHAPES.set(shapes);
         let integer_counts: Vec<i32> = allele_counts
             .iter()
             .map(|&x| jmath::math::round(x) as i32)
@@ -541,7 +551,7 @@ fn java_min_zero(x: f64) -> f64 {
     crate::math_utils::java_min(0.0, x)
 }
 
-/// The shapes met so far, keyed by ploidy, for one allele count.
+/// The shapes met so far, keyed by ploidy and allele count.
 #[derive(Default)]
 struct Shapes {
     by_ploidy: Vec<(usize, usize, Shape)>,
