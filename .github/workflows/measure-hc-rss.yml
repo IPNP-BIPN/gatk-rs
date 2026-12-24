@@ -1,0 +1,71 @@
+name: Measure HaplotypeCaller's memory
+
+# A throwaway: where HaplotypeCaller's resident memory goes on x86-64 with AVX-512, by fgkl's vector
+# width, with and without its patch, and with fewer glibc arenas. Not for main.
+
+on:
+  push:
+    branches: [measure/hc-rss]
+
+permissions:
+  contents: read
+  # The BAM and the two earlier binaries are artifacts of other runs.
+  actions: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: The CPU, which must have AVX-512 (some runners do not; start the job again then)
+        run: |
+          lscpu; free -g; nproc
+          grep -qw avx512f /proc/cpuinfo || { echo "::error::no AVX-512 here: run the job again"; exit 1; }
+
+      - uses: actions/checkout@v7
+
+      - name: Room on the disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm time
+
+      # The recalibrated HG002 chr20 (30x) that GATK made in the run on c01f84209. Kept until 27
+      # December 2026, 01:37 UTC.
+      - uses: actions/download-artifact@v8
+        with: {name: giab-oracle-prep, path: /tmp/prep, run-id: 51471346581, github-token: "${{ github.token }}"}
+      - uses: actions/download-artifact@v8
+        with: {name: giab-data, path: /tmp/data, run-id: 51471346581, github-token: "${{ github.token }}"}
+      - uses: actions/download-artifact@v8
+        with: {name: giab-port-binary, path: /tmp/bin/c01f84209, run-id: 51471346581, github-token: "${{ github.token }}"}
+      - uses: actions/download-artifact@v8
+        with: {name: giab-port-binary, path: /tmp/bin/1ae8d1404, run-id: 51293753420, github-token: "${{ github.token }}"}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+
+      - name: The head, then the head with the patched fgkl
+        run: |
+          mkdir -p /tmp/bin/head /tmp/bin/patched
+          cargo build --release --locked -p gatk-cli
+          cp target/release/gatk-rs /tmp/bin/head/
+          rev=$(sed -n 's/^fgkl-pairhmm = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
+          git clone -q https://github.com/fulcrumgenomics/fgkl /tmp/fgkl
+          git -C /tmp/fgkl checkout -q "$rev"
+          git -C /tmp/fgkl apply "$PWD/fgkl.patch"
+          cargo build --release -p gatk-cli \
+            --config 'patch."https://github.com/fulcrumgenomics/fgkl".fgkl-pairhmm.path="/tmp/fgkl/crates/pairhmm"'
+          cargo tree -p gatk-engine --depth 1 \
+            --config 'patch."https://github.com/fulcrumgenomics/fgkl".fgkl-pairhmm.path="/tmp/fgkl/crates/pairhmm"' \
+            | grep '/tmp/fgkl'
+          cp target/release/gatk-rs /tmp/bin/patched/
+
+      - name: Measure
+        run: bash measure.sh /tmp/bin /tmp/data/chr20.fasta /tmp/prep/ApplyBQSR/bqsr.bam /tmp/out
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: hc-rss
+          path: /tmp/out/*.txt

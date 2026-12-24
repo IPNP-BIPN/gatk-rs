@@ -1,0 +1,248 @@
+From 9f0dd76f19b574e1ce2c2c7f9cdbfc8f57d202c8 Mon Sep 17 00:00:00 2001
+From: Benjamin Demaille <41732816+BenjaminDEMAILLE@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:21:42 +0100
+Subject: [PATCH] PairHMM: keep snapshots only for the columns haplotypes start
+ from
+
+A workspace sized a snapshot for every column of the longest haplotype, though only the columns
+where a later haplotype starts are written or read. The workspace is kept per thread and per kernel
+instantiation and never shrinks. Snapshots are now indexed by slot, one per such column.
+---
+ CHANGELOG.md                    |  4 +++
+ crates/pairhmm/src/kernel.rs    | 46 +++++++++++++++++++++------------
+ crates/pairhmm/src/pd_kernel.rs | 40 ++++++++++++++++++----------
+ 3 files changed, 61 insertions(+), 29 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a4bcc44..d7b42f3 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,10 @@ Notable changes to fgkl, newest first. The format follows [Keep a Changelog](htt
+ 
+ ## [Unreleased]
+ 
++### Changed
++
++- PairHMM and PD-HMM: a thread's workspace holds a snapshot only for the columns where haplotypes branch, not for every column of the longest haplotype it has seen. Results are bit-identical.
++
+ ## [0.2.0] - 2026-09-27
+ 
+ ### Changed
+diff --git a/crates/pairhmm/src/kernel.rs b/crates/pairhmm/src/kernel.rs
+index 35e20da..815a6a3 100644
+--- a/crates/pairhmm/src/kernel.rs
++++ b/crates/pairhmm/src/kernel.rs
+@@ -437,8 +437,10 @@ struct Workspace<S: Simd> {
+     acc: AlignedVec<S::Elem>,
+     row_prev: RowBuf<S::Elem>,
+     row_cur: RowBuf<S::Elem>,
+-    /// Indexed by column; slot 0 is the virtual column before the haplotype.
++    /// Indexed by slot; slot 0 is the virtual column before the haplotype.
+     snapshots: Vec<Snapshot<S::Elem>>,
++    /// Per column, its slot if a haplotype starts from it: the slots ascend with the columns.
++    slots: Vec<usize>,
+     /// Per column, how many haplotypes still to come start from that column.
+     lcp_counts: Vec<u32>,
+     /// Columns of the current haplotype whose state must be snapshotted.
+@@ -470,6 +472,7 @@ impl<S: Simd> Workspace<S> {
+             row_prev: RowBuf::new(),
+             row_cur: RowBuf::new(),
+             snapshots: Vec::new(),
++            slots: Vec::new(),
+             lcp_counts: Vec::new(),
+             snap_cols: Vec::new(),
+             bwd_prev: RowBuf::new(),
+@@ -538,10 +541,26 @@ impl<S: Simd> Workspace<S> {
+         self.row_prev.resize(cols * FORWARD_STATES * lanes);
+         self.row_cur.resize(cols * FORWARD_STATES * lanes);
+         self.acc.resize(lanes, S::Elem::ZERO);
+-        if self.snapshots.len() < cols {
+-            self.snapshots.resize_with(cols, Snapshot::new);
++        self.lcp_counts.clear();
++        self.lcp_counts.resize(cols, 0);
++        for k in 1..haps.len() {
++            if !haps.dup[k] {
++                self.lcp_counts[haps.lcp[k]] += 1;
++            }
++        }
++        // Only the columns a haplotype starts from get a snapshot: the workspace is kept per thread,
++        // and one for every column of the longest haplotype takes megabytes that are never read.
++        self.slots.clear();
++        self.slots.resize(cols, 0);
++        let mut kept = 1;
++        for q in (1..cols).filter(|&q| self.lcp_counts[q] > 0) {
++            self.slots[q] = kept;
++            kept += 1;
++        }
++        if self.snapshots.len() < kept {
++            self.snapshots.resize_with(kept, Snapshot::new);
+         }
+-        for snap in &mut self.snapshots[..cols] {
++        for snap in &mut self.snapshots[..kept] {
+             snap.resize((rows + 1) * lanes, lanes);
+         }
+         // The virtual column before the haplotype: nothing but the initial deletion probability
+@@ -553,13 +572,6 @@ impl<S: Simd> Workspace<S> {
+         origin.y[..lanes].fill(S::Elem::INITIAL_CONSTANT);
+         origin.acc.fill(S::Elem::ZERO);
+         origin.hap_len = 1;
+-        self.lcp_counts.clear();
+-        self.lcp_counts.resize(cols, 0);
+-        for k in 1..haps.len() {
+-            if !haps.dup[k] {
+-                self.lcp_counts[haps.lcp[k]] += 1;
+-            }
+-        }
+         if !haps.plan.sweeps.is_empty() {
+             self.bwd_prev.resize(cols * BACKWARD_STATES * lanes);
+             self.bwd_cur.resize(cols * BACKWARD_STATES * lanes);
+@@ -621,13 +633,15 @@ impl<S: Simd> Workspace<S> {
+             row_prev,
+             row_cur,
+             snapshots,
++            slots,
+             snap_cols,
+             join_m,
+             join_y,
+             ..
+         } = self;
+-        let (before, after) = snapshots.split_at_mut(start + 1);
+-        let src = &before[start];
++        let from = slots[start];
++        let (before, after) = snapshots.split_at_mut(from + 1);
++        let src = &before[from];
+         let src_m: &[S::Elem] = &src.m;
+         let src_x: &[S::Elem] = &src.x;
+         let src_y: &[S::Elem] = &src.y;
+@@ -653,7 +667,7 @@ impl<S: Simd> Workspace<S> {
+         }
+         let mut acc_v = S::load(src_acc).mul(scale);
+         for &q in snap_cols.iter() {
+-            let snap = &mut after[q - start - 1];
++            let snap = &mut after[slots[q] - from - 1];
+             snap.hap_len = hap_len;
+             zero.store(&mut snap.m[..lanes]);
+             zero.store(&mut snap.x[..lanes]);
+@@ -697,7 +711,7 @@ impl<S: Simd> Workspace<S> {
+                             &mut rowsum,
+                         );
+                     }
+-                    let snap = &mut after[q - start - 1];
++                    let snap = &mut after[slots[q] - from - 1];
+                     state.m_left.store(&mut snap.m[i * lanes..]);
+                     state.x_left.store(&mut snap.x[i * lanes..]);
+                     state.y_left.store(&mut snap.y[i * lanes..]);
+@@ -734,7 +748,7 @@ impl<S: Simd> Workspace<S> {
+                     );
+                 }
+                 for &q in snap_cols.iter() {
+-                    let snap = &mut after[q - start - 1];
++                    let snap = &mut after[slots[q] - from - 1];
+                     let col = &cur[q * stride..][..stride];
+                     snap.m[i * lanes..][..lanes].copy_from_slice(&col[..lanes]);
+                     snap.x[i * lanes..][..lanes].copy_from_slice(&col[lanes..2 * lanes]);
+diff --git a/crates/pairhmm/src/pd_kernel.rs b/crates/pairhmm/src/pd_kernel.rs
+index 89e2ac0..e6debb7 100644
+--- a/crates/pairhmm/src/pd_kernel.rs
++++ b/crates/pairhmm/src/pd_kernel.rs
+@@ -437,8 +437,10 @@ struct Workspace<S: Simd> {
+     acc: AlignedVec<S::Elem>,
+     row_prev: RowBuf<S::Elem>,
+     row_cur: RowBuf<S::Elem>,
+-    /// Indexed by column; slot 0 is the virtual column before the haplotype.
++    /// Indexed by slot; slot 0 is the virtual column before the haplotype.
+     snapshots: Vec<Snapshot<S::Elem>>,
++    /// Per column, its slot if a haplotype starts from it: the slots ascend with the columns.
++    slots: Vec<usize>,
+     /// Per column, how many haplotypes still to come start from that column.
+     lcp_counts: Vec<u32>,
+     /// Columns of the current haplotype whose state must be snapshotted.
+@@ -462,6 +464,7 @@ impl<S: Simd> Workspace<S> {
+             row_prev: RowBuf::new(),
+             row_cur: RowBuf::new(),
+             snapshots: Vec::new(),
++            slots: Vec::new(),
+             lcp_counts: Vec::new(),
+             snap_cols: Vec::new(),
+             first_runs: Vec::new(),
+@@ -502,10 +505,24 @@ impl<S: Simd> Workspace<S> {
+         self.row_prev.resize(cols * lanes);
+         self.row_cur.resize(cols * lanes);
+         self.acc.resize(lanes, S::Elem::ZERO);
+-        if self.snapshots.len() < cols {
+-            self.snapshots.resize_with(cols, Snapshot::new);
++        self.lcp_counts.clear();
++        self.lcp_counts.resize(cols, 0);
++        for &p in &haps.lcp[1..] {
++            self.lcp_counts[p] += 1;
++        }
++        // Only the columns a haplotype starts from get a snapshot: the workspace is kept per thread,
++        // and one for every column of the longest haplotype takes megabytes that are never read.
++        self.slots.clear();
++        self.slots.resize(cols, 0);
++        let mut kept = 1;
++        for q in (1..cols).filter(|&q| self.lcp_counts[q] > 0) {
++            self.slots[q] = kept;
++            kept += 1;
++        }
++        if self.snapshots.len() < kept {
++            self.snapshots.resize_with(kept, Snapshot::new);
+         }
+-        for snap in &mut self.snapshots[..cols] {
++        for snap in &mut self.snapshots[..kept] {
+             snap.resize((rows + 1) * lanes, lanes);
+         }
+         // The virtual column before the haplotype: nothing but the initial deletion probability
+@@ -521,11 +538,6 @@ impl<S: Simd> Workspace<S> {
+         origin.y[..lanes].fill(S::Elem::INITIAL_CONSTANT);
+         origin.acc.fill(S::Elem::ZERO);
+         origin.hap_len = 1;
+-        self.lcp_counts.clear();
+-        self.lcp_counts.resize(cols, 0);
+-        for &p in &haps.lcp[1..] {
+-            self.lcp_counts[p] += 1;
+-        }
+     }
+ 
+     /// Runs haplotype `k` from column `start`, whose state comes from the snapshot at that
+@@ -547,6 +559,7 @@ impl<S: Simd> Workspace<S> {
+             row_prev,
+             row_cur,
+             snapshots,
++            slots,
+             snap_cols,
+             first_runs,
+             later_runs,
+@@ -554,8 +567,9 @@ impl<S: Simd> Workspace<S> {
+         } = self;
+         cut_runs(&haps.first_row[k], start, snap_cols, first_runs);
+         cut_runs(&haps.later_rows[k], start, snap_cols, later_runs);
+-        let (before, after) = snapshots.split_at_mut(start + 1);
+-        let src = &before[start];
++        let from = slots[start];
++        let (before, after) = snapshots.split_at_mut(from + 1);
++        let src = &before[from];
+         let trans: &[S::Elem] = trans;
+         let prior: &[S::Elem] = prior;
+         let end_mul: &[S::Elem] = end_mul;
+@@ -576,7 +590,7 @@ impl<S: Simd> Workspace<S> {
+         }
+         let mut acc_v = S::load(&src.acc).mul(scale);
+         for &q in snap_cols.iter() {
+-            let snap = &mut after[q - start - 1];
++            let snap = &mut after[slots[q] - from - 1];
+             snap.hap_len = hap_len;
+             zero.store(&mut snap.m[..lanes]);
+             zero.store(&mut snap.x[..lanes]);
+@@ -631,7 +645,7 @@ impl<S: Simd> Workspace<S> {
+                     &mut rowsum,
+                 );
+                 if *at_snap {
+-                    let snap = &mut after[seg.hi - start - 1];
++                    let snap = &mut after[slots[seg.hi] - from - 1];
+                     st.m_left.store(&mut snap.m[i * lanes..]);
+                     st.x_left.store(&mut snap.x[i * lanes..]);
+                     st.y_left.store(&mut snap.y[i * lanes..]);
+-- 
+2.54.0 (Apple Git-157)
+
