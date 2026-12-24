@@ -242,7 +242,7 @@ compared like an array row (`run_array.py`'s runners and masks):
 ```sh
 pip install tree-sitter==0.26.1 tree-sitter-java==0.23.5     # extract only
 tools/coverage/test_resources/record.sh ../gatk-4.7.0.0 gatk-package-4.7.0.0-local.jar /tmp/recording
-python3 tools/coverage/test_resources.py record /tmp/recording
+python3 tools/coverage/test_resources.py record --gatk gatk-src /tmp/recording
 python3 tools/coverage/test_resources.py extract --gatk ../gatk-4.7.0.0 \
   --constants ../htsjdk-5.0.0/src/main/java --constants ../picard-3.5.0/src/main/java
 python3 tools/coverage/test_resources.py run --gatk ../gatk-4.7.0.0 --port target/release/gatk-rs --tool CountReads

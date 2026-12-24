@@ -1708,7 +1708,6 @@ fn merged_reads(
             master_dictionary(parser)?.as_ref(),
             reference_dictionary(parser)?.as_ref(),
             &merged.merged.header,
-            cram_input(parser),
         )?;
         return Err(Thrown::non_user(
             PORT_LIMITATION,
@@ -1803,13 +1802,7 @@ fn read_walker_startup_with(
         None => (Vec::new(), false),
     };
 
-    reads_input::validate_reads_dictionaries(
-        parser,
-        master.as_ref(),
-        reference.as_ref(),
-        &header,
-        cram_input(parser),
-    )?;
+    reads_input::validate_reads_dictionaries(parser, master.as_ref(), reference.as_ref(), &header)?;
 
     // `setTraversalBounds`, which the traversal calls before it reads anything -- if the traversal
     // is a WALKER's. `ReadWalker.traverse` and `LocusWalker.traverse` make that call; a `GATKTool`
@@ -16925,6 +16918,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
     };
 
     let filter = read_filter(parser, &filters, &header)?;
+    let lean = lean(parser, &filters);
     let command_line = crate::command_line::expanded("ClipReads", parser);
     let options = gatk_tools::sam_output::Options {
         intervals: intervals.clone(),
@@ -16952,6 +16946,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
             &options,
             &arguments_for_clip,
             &filter,
+            lean,
             &tmp_dir(parser),
             level,
             deflater,

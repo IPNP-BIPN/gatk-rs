@@ -252,7 +252,12 @@
         "row below is the reference run twice in the pinned image by `tools/reports/prove_limits.py`: what",
         "it wrote differs, and what the array compares does not. The `source` and `GATKCommandLine` lines of",
         "a MAF change places with that date, and no mask hides it: the array computes the order GATK's",
-        "`HashSet` gives them from their own texts and refuses the other (`maf-header-order`)."
+        "`HashSet` gives them from their own texts and refuses the other (`maf-header-order`).",
+        "`FermiLiteAssemblyHandler` rounds two readings of `System.currentTimeMillis` to seconds, and",
+        "`AlignedAssemblyOrExcuse` writes them to the `--breakpoint-intervals` file. On",
+        "`StructuralVariationDiscoveryPipelineSparkIntegrationTest#testSVDiscoverPipelineRunnableLocal`,",
+        "x86-64, 2026-12-22, GATK wrote `produced 7 contigs in 1 secs.` and the port `in 0 secs.`: nothing",
+        "else differed, and the count of contigs is still compared."
       ],
       "witness": [
         {
@@ -373,9 +378,28 @@
         "arm64 (Java 17.0.21.1): the command of `DepthOfCoverageIntegrationTest`'s",
         "`testGeneListAllGenesCompletelyCoveredByIntervals`, run seven times, as it is, twice, and with",
         "`-XX:+UnlockExperimentalVMOptions -XX:hashCode=N` for N = 5 (the default), 0, 2, 3 and 1. The first",
-        "three give one order of `sample_gene_summary` and each of the other four an order of its own: gene",
-        "SLC35E2B's 1425331 comes before its 1530856, and after it with N = 1. Sorted, the rows of all seven",
-        "are the same. The same jar on x86-64 gives another order again, of the same rows."
+        "three give one order of `sample_gene_summary` and each of the other four an order of its own.",
+        "With N = 2, which gives every object the same hash, all six files GATK writes are byte for byte the",
+        "port's (d97b05b66). Sorted, the rows of all seven are the same. The same jar on x86-64 gives",
+        "another order again, of the same rows."
+      ]
+    },
+    {
+      "id": "permutect-shuffle",
+      "title": "Mutect2 cuts a Permutect dataset's large read sets by a shuffle without a seed",
+      "tools": [
+        "Mutect2"
+      ],
+      "verdict": "the calls, their statistics and the F1R2 counts are the reference's; of a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` the port keeps as many reads as GATK, another draw, as between two runs of GATK. Nothing is masked, so the replays of `testDreamTumorNormal[2]`, `[3]` and `[7]` stay differences. The last digits of `filteringStats.tsv` in those tests, and of the orientation model in `[7]`, are `host-libm`'s",
+      "proof": [
+        "`FeaturizedReadSets` (line 80 at 4.7.0.0) calls `Collections.shuffle` on the reads and gives it no",
+        "generator. Run 51222987938, x86-64: each step of `testDreamTumorNormal[2]` is replayed after the",
+        "steps before it, so GATK runs one and the same Mutect2 command once for each, in a JVM of its own.",
+        "Line 91 of its dataset, the numbers of one read, begins `4 60 31 1 1 28 73 358` in the first,",
+        "`1 60 29 0 1 30 71 318` in the second and `4 60 30 1 0 19 82 121` in the third. The port draws from",
+        "a seed of its own and writes `4 60 31 1 0 41 60 209` each time. Of what Mutect2 itself writes in",
+        "`[2]`, `[3]` and `[7]` the dataset alone differs. broadinstitute/gatk#9591 (open) gives the shuffle",
+        "a seeded generator."
       ]
     },
     {
@@ -548,7 +572,8 @@
       "decision": true,
       "tools": [
         "HaplotypeCaller",
-        "Mutect2"
+        "Mutect2",
+        "RampedHaplotypeCaller"
       ],
       "verdict": "a decision: on every CPU the port writes what GATK writes on arm64, and on x86-64 with HotSpot's log10 intrinsic off; GATK's default on x86-64 differs from both on isolated lines, which nothing masks",
       "proof": [
@@ -559,7 +584,33 @@
         "Mutect2, chr20 at 30x (run 51103554407): one line of 98,399, chr20:29328067, whose ECNTH is 6",
         "in GATK on x86-64 and 1 on arm64. GATK 4.7.0.0 on x86-64 run with",
         "`-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10` writes the port's line at",
-        "each of them. Upstream declined StrictMath for its cost (broadinstitute/gatk#8338)."
+        "each of them. Upstream declined StrictMath for its cost (broadinstitute/gatk#8338).",
+        "RampedHaplotypeCaller, `testOfframp[0]` (2026-12-24, x86-64 image, GATK as it is, GATK with that",
+        "option, and the port at c123148a8): the calls are the same in all three. Of the 11,835 lines of the",
+        "off-ramp file, 227 of the port's are not those of GATK as it is, and each of them is the line that",
+        "GATK writes with the option."
+      ]
+    },
+    {
+      "id": "host-libm",
+      "title": "The last digits of FilterMutectCalls' and LearnReadOrientationModel's learned priors depend on the machine's exp, log and pow",
+      "tools": [
+        "FilterMutectCalls",
+        "LearnReadOrientationModel"
+      ],
+      "verdict": "the calls are the same; the learned priors differ from their 12th digit on. Nothing is masked, so the replays of `testDreamTumorNormal[2]` and `[7]` stay differences",
+      "proof": [
+        "The Java specification lets Math.exp, log and pow be off by one ulp. On x86-64 HotSpot has a stub",
+        "for each; on arm64 its exp and pow are fdlibm's. The port takes the platform's exp and pow. Both",
+        "tools iterate to their priors, which carries that ulp into printed digits.",
+        "Measured 2026-12-24 on what `testDreamTumorNormal[2]` and `[7]` give the two tools. On arm64, GATK",
+        "4.7.0.0 with `-XX:DisableIntrinsic=_dexp,_dlog,_dlog10,_dpow` against a build of the port with fdlibm's",
+        "four functions: no bit differs in the 612 and 2,475 alleles the model learns from, nor in its",
+        "weights and priors after each of the 25 and 30 iterations, and `filteringStats.tsv`, the calls and",
+        "the orientation priors are the same. The port as it is differs there in 8 and 19 lines of the first.",
+        "On x86-64 GATK differs from itself with `-XX:-UseLibmIntrinsic` in 6 and 20 lines of",
+        "`filteringStats.tsv` and in 30 and 28 of the 66 orientation priors, and in no call; the port",
+        "(c123148a8) differs from GATK as it is in 5 and 19, in 0 and 4, and in no call."
       ]
     }
   ],

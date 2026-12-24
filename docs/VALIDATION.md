@@ -125,7 +125,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 23/23 (100.0%) | 2 | 2431 probes (+4), 0/10 diverge | 2/2 | 4 | 0 | none | yes |
 | CountReads | gatk-rs | oracle-backed | 36851 suite | 6 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 38/38 | 5 | 0 | none | yes |
 | CountReadsSpark | gatk-rs | oracle-backed | 24 | 1 | 20/20 (100.0%) | 2 | 2036 probes (+16), 0/10 diverge | 19/19 | 5 | 0 | none | yes |
-| CountVariants | gatk-rs | oracle-backed | 36432 suite | 12 suite | 32/32 (100.0%) | 2 | 2299 probes (+2), 0/9 diverge | 10/10 | 9 | 0 | none | yes |
+| CountVariants | gatk-rs | oracle-backed | 36434 suite | 12 suite | 32/32 (100.0%) | 2 | 2299 probes (+2), 0/9 diverge | 10/10 | 9 | 0 | none | yes |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 21/21 (100.0%) | 2 | 1680 probes (+19), 0/13 diverge | 28/28 | 7 | 0 | none | yes |
 | CpxVariantReInterpreterSpark | gatk-rs | oracle-backed | 81 | 24 | 18/18 on an older array | 2 | 3835 probes (+3), 0/9 diverge | 0/1 | 10 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests, t=2 |
 | CreateBafRegressMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -160,7 +160,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | FilterAlignmentArtifacts | gatk-rs | oracle-backed | 271 suite | 0 suite | 24/24 (100.0%) | 2 | 5014 probes (+0), 0/6 diverge | 0/1 | 11 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | tests |
 | FilterFuncotations | gatk-rs | oracle-backed | 10 suite | 0 suite | 18/18 on an older array | 2 | 3015 probes (+17), 0/11 diverge | 18/18 | 6 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | t=2 |
 | FilterIntervals | gatk-rs | oracle-backed | 11 suite | 0 suite | 11/11 (100.0%) | 2 | 2380 probes (+29), 0/10 diverge | 30/30 | 5 | 0 | none | yes |
-| FilterMutectCalls | gatk-rs | oracle-backed | 320 suite | 0 suite | 25/25 on an older array; t=3: 67/67 (100.0%) | 3 | 4489 probes (+8), 0/16 diverge | 29/33 | 12 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | tests, t=2 |
+| FilterMutectCalls | gatk-rs | oracle-backed | 320 suite | 0 suite | 25/25 on an older array; t=3: 67/67 (100.0%) | 3 | 4489 probes (+8), 0/16 diverge | 29/33 | 12 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate), [host-libm](#host-libm) | tests, t=2 |
 | FilterSamReads | picard-rs | oracle-backed | not vendored | not vendored | 26/26 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | FilterVariantTranches | gatk-rs | oracle-backed | 60 suite | 0 suite | 19/19 on an older array | 2 | 2610 probes (+5), 0/10 diverge | 0/0 (3 inapplicable) | 6 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | t=2 |
 | FilterVcf | gatk-rs | oracle-backed | 20 suite | 0 suite | 22/22 (100.0%) | 2 | 996 probes (+13), 0/9 diverge | not measured | 9 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
@@ -209,7 +209,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | IntervalListToBed | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | IntervalListTools | picard-rs | oracle-backed | not vendored | not vendored | 34/34 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | JointGermlineCNVSegmentation | gatk-rs | oracle-backed | 258 suite | 0 suite | 23/23 on an older array | 2 | 4420 probes (+2), 0/13 diverge | 5/5 | 9 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | t=2 |
-| LearnReadOrientationModel | gatk-rs | oracle-backed | 22 suite | 0 suite | 12/12 (100.0%) | 2 | 1836 probes (+2), 0/6 diverge | 9/10 | 2 | 0 | none | tests |
+| LearnReadOrientationModel | gatk-rs | oracle-backed | 22 suite | 0 suite | 12/12 (100.0%) | 2 | 1836 probes (+2), 0/6 diverge | 9/10 | 2 | 0 | none; limit [host-libm](#host-libm) | tests |
 | LeftAlignAndTrimVariants | gatk-rs | oracle-backed | 128 suite | 0 suite | 22/22 (100.0%) | 2 | 2811 probes (+3), 0/15 diverge | 9/9 | 4 | 0 | none; limit [array-wall-clock](#array-wall-clock) | yes |
 | LeftAlignIndels | gatk-rs | oracle-backed | 90 suite | 0 suite | 19/19 (100.0%) | 2 | 2391 probes (+0), 0/7 diverge | 1/1 | 6 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | yes, same calls |
 | LiftOverHaplotypeMap | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -235,7 +235,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | MergeVcfs | gatk-rs | oracle-backed | 38 suite | 0 suite | 27/27 (100.0%) | 2 | 912 probes (+13), 0/9 diverge | not measured | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | MethylationTypeCaller | gatk-rs | oracle-backed | 74 suite | 0 suite | 21/21 on an older array | 2 | 2712 probes (+42), 0/12 diverge | 0/1 | 6 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests, t=2 |
 | ModelSegments | gatk-rs | oracle-backed | 21 suite | 0 suite | 19/19 (100.0%) | 2 | 3526 probes (+1), 0/15 diverge | 36/36 | 6 | 0 | none | yes |
-| Mutect2 | gatk-rs | oracle-backed | 621 suite | 76 suite | 39/39 on an older array; t=3: 170/170 on an older array | 3 | 13843 probes (+12), 0/29 diverge | 15/25 (1 excluded) | 13 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [array-identity-hash-order](#array-identity-hash-order), [as-mq-missing-element](#as-mq-missing-element), [bgzf-deflate](#bgzf-deflate), [calls-log10-cpu](#calls-log10-cpu) | tests, t=2, t=3 |
+| Mutect2 | gatk-rs | oracle-backed | 621 suite | 76 suite | 39/39 on an older array; t=3: 170/170 on an older array | 3 | 13843 probes (+12), 0/29 diverge | 15/25 (1 excluded) | 13 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [array-identity-hash-order](#array-identity-hash-order), [permutect-shuffle](#permutect-shuffle), [as-mq-missing-element](#as-mq-missing-element), [bgzf-deflate](#bgzf-deflate), [calls-log10-cpu](#calls-log10-cpu) | tests, t=2, t=3 |
 | NVScoreVariants | gatk-rs | oracle-backed | 1373 suite | 0 suite | 10/10 (100.0%) | 2 | 966 probes (+2), 0/4 diverge | 3/3 | 4 | 0 | none; limit [nvscorevariants-bits](#nvscorevariants-bits) | yes |
 | NonNFastaSize | picard-rs | oracle-backed | not vendored | not vendored | 7/7 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | NormalizeFasta | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -259,14 +259,14 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintDistantMates | gatk-rs | oracle-backed | 87 suite | 0 suite | 19/19 (100.0%) | 2 | 2227 probes (+0), 0/9 diverge | no invocation | 4 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | yes, same calls |
 | PrintFileDiagnostics | gatk-rs | oracle-backed | 2407 suite | 0 suite | 6/6 on an older array | 2 | 968 probes (+0), 0/4 diverge | 1/3 | 5 | 0 | none | tests, t=2 |
 | PrintReadCounts | gatk-rs | oracle-backed | 98 suite | 0 suite | 18/18 (100.0%) | 2 | 2351 probes (+1), 0/9 diverge | 2/3 | 5 | 0 | none | tests |
-| PrintReads | gatk-rs | oracle-backed | 39299 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 144/147 (4 inapplicable) | 6 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | tests |
+| PrintReads | gatk-rs | oracle-backed | 39301 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 144/147 (4 inapplicable) | 6 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | tests |
 | PrintReadsHeader | gatk-rs | oracle-backed | 34 suite | 0 suite | 19/19 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 1/1 | 4 | 0 | none | yes |
 | PrintReadsSpark | gatk-rs | oracle-backed | 83 | 11 | 25/25 (100.0%) | 2 | 2332 probes (+4), 0/11 diverge | 69/69 (1 unextracted, 2 inapplicable) | 6 | 0 | none | tests |
 | PrintSVEvidence | gatk-rs | oracle-backed | 997 suite | 0 suite | 17/17 on an older array | 2 | 2287 probes (+0), 0/9 diverge | 8/8 | 8 | 0 | none | t=2 |
 | PrintVariantsSpark | gatk-rs | oracle-backed | 19 | 5 | 27/27 (100.0%) | 2 | 2245 probes (+2), 0/9 diverge | 0/0 (1 inapplicable) | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | yes |
 | QualityScoreDistribution | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | QualityScoreDistributionSpark | gatk-rs | oracle-backed | 6 | 2 | 23/23 on an older array | 2 | 2138 probes (+4), 0/14 diverge | 1/8 | 4 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests, t=2 |
-| RampedHaplotypeCaller | gatk-rs | oracle-backed | 612 suite | 50 suite | 58/58 on an older array | 2 | 14204 probes (+0), 0/38 diverge | 3/5 | 16 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | tests, t=2 |
+| RampedHaplotypeCaller | gatk-rs | oracle-backed | 612 suite | 50 suite | 58/58 on an older array | 2 | 14204 probes (+0), 0/38 diverge | 3/5 | 16 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate), [calls-log10-cpu](#calls-log10-cpu) | tests, t=2 |
 | ReadAnonymizer | gatk-rs | oracle-backed | 83 suite | 0 suite | 22/22 (100.0%) | 2 | 2296 probes (+1), 0/9 diverge | 1/1 (1 unextracted) | 6 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | tests |
 | ReadsPipelineSpark | gatk-rs | oracle-backed | 133 | 48 | 57/57 on an older array | 2 | 13633 probes (+6), 0/31 diverge | 0/0 (1 inapplicable) | 14 | 8 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | t=2, held-out |
 | ReblockGVCF | gatk-rs | oracle-backed | 255 suite | 0 suite | 62/62 on an older array | 2 | 5208 probes (+1), 0/21 diverge | 33/36 | 13 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests, t=2 |
@@ -322,7 +322,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | VariantAnnotator | gatk-rs | oracle-backed | 13 suite | 0 suite | 132/132 on an older array | 2 | 5682 probes (+3), 0/37 diverge | 11/11 | 13 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | t=2 |
 | VariantEval | gatk-rs | oracle-backed | 258 suite | 0 suite | 83/83 on an older array | 2 | 4303 probes (+4), 0/35 diverge | 45/46 | 15 | 0 | none | tests, t=2 |
 | VariantFiltration | gatk-rs | oracle-backed | 1643 suite | 0 suite | 23/23 on an older array; t=3: 71/71 (100.0%) | 3 | 2450 probes (+0), 0/11 diverge | 31/31 | 5 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | t=2 |
-| VariantRecalibrator | gatk-rs | oracle-backed | 285 suite | 0 suite | 27/27 on an older array; t=3: 84/84 on an older array | 3 | 4323 probes (+0), 0/16 diverge | 18/19 | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | tests, t=2, t=3 |
+| VariantRecalibrator | gatk-rs | oracle-backed | 287 suite | 0 suite | 27/27 on an older array; t=3: 84/84 on an older array | 3 | 4323 probes (+0), 0/16 diverge | 18/19 | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | tests, t=2, t=3 |
 | VariantsToTable | gatk-rs | oracle-backed | 75 suite | 0 suite | 25/25 (100.0%) | 2 | 2513 probes (+11), 0/13 diverge | 22/23 | 4 | 0 | none | tests |
 | VcfFormatConverter | gatk-rs | oracle-backed | 13 suite | 0 suite | 31/31 (100.0%) | 2 | 884 probes (+13), 0/7 diverge | not measured | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock) | tests |
 | VcfToAdpc | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -403,7 +403,7 @@ Above 2^53 Java 17's pre-Schubfach converter stops producing the shortest decima
 
 Verdict: byte-identical outside a metrics file's `# Started on` value, a MAF or segment file's `Date`, that of a `GATKCommandLine` header line, a log line's date and time of day, the seconds a local assembly took and a Tribble index's record of when the file the row wrote was last modified.
 
-`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`, `MafOutputRenderer.writeHeader` stamps `new Date()` after `| Date`, the `GATKCommandLine` line of a VCF's or a MAF's header ends in `Date=` and `ZonedDateTime.now()`, log4j heads a line with `%d{HH:mm:ss.SSS}` and htsjdk's `Log` with `yyyy-MM-dd HH:mm:ss`, and a Tribble index records `Files.getLastModifiedTime` of the file it indexes, which the row has just written. Each witness row below is the reference run twice in the pinned image by `tools/reports/prove_limits.py`: what it wrote differs, and what the array compares does not. The `source` and `GATKCommandLine` lines of a MAF change places with that date, and no mask hides it: the array computes the order GATK's `HashSet` gives them from their own texts and refuses the other (`maf-header-order`).
+`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`, `MafOutputRenderer.writeHeader` stamps `new Date()` after `| Date`, the `GATKCommandLine` line of a VCF's or a MAF's header ends in `Date=` and `ZonedDateTime.now()`, log4j heads a line with `%d{HH:mm:ss.SSS}` and htsjdk's `Log` with `yyyy-MM-dd HH:mm:ss`, and a Tribble index records `Files.getLastModifiedTime` of the file it indexes, which the row has just written. Each witness row below is the reference run twice in the pinned image by `tools/reports/prove_limits.py`: what it wrote differs, and what the array compares does not. The `source` and `GATKCommandLine` lines of a MAF change places with that date, and no mask hides it: the array computes the order GATK's `HashSet` gives them from their own texts and refuses the other (`maf-header-order`). `FermiLiteAssemblyHandler` rounds two readings of `System.currentTimeMillis` to seconds, and `AlignedAssemblyOrExcuse` writes them to the `--breakpoint-intervals` file. On `StructuralVariationDiscoveryPipelineSparkIntegrationTest#testSVDiscoverPipelineRunnableLocal`, x86-64, 2026-12-22, GATK wrote `produced 7 contigs in 1 secs.` and the port `in 0 secs.`: nothing else differed, and the count of contigs is still compared.
 
 ### array-spark-task
 
@@ -427,7 +427,15 @@ CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holdin
 
 Verdict: the same rows, with the transcripts of a gene that end together in another order; nothing is masked, so the replay of `testGeneListAllGenesCompletelyCoveredByIntervals` stays a difference.
 
-The genes being covered are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode`, so the map's order is that of `System.identityHashCode`. Measured 2026-12-23 with the 4.7.0.0 jar on native arm64 (Java 17.0.21.1): the command of `DepthOfCoverageIntegrationTest`'s `testGeneListAllGenesCompletelyCoveredByIntervals`, run seven times, as it is, twice, and with `-XX:+UnlockExperimentalVMOptions -XX:hashCode=N` for N = 5 (the default), 0, 2, 3 and 1. The first three give one order of `sample_gene_summary` and each of the other four an order of its own: gene SLC35E2B's 1425331 comes before its 1530856, and after it with N = 1. Sorted, the rows of all seven are the same. The same jar on x86-64 gives another order again, of the same rows.
+The genes being covered are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode`, so the map's order is that of `System.identityHashCode`. Measured 2026-12-23 with the 4.7.0.0 jar on native arm64 (Java 17.0.21.1): the command of `DepthOfCoverageIntegrationTest`'s `testGeneListAllGenesCompletelyCoveredByIntervals`, run seven times, as it is, twice, and with `-XX:+UnlockExperimentalVMOptions -XX:hashCode=N` for N = 5 (the default), 0, 2, 3 and 1. The first three give one order of `sample_gene_summary` and each of the other four an order of its own. With N = 2, which gives every object the same hash, all six files GATK writes are byte for byte the port's (d97b05b66). Sorted, the rows of all seven are the same. The same jar on x86-64 gives another order again, of the same rows.
+
+### permutect-shuffle
+
+**Mutect2 cuts a Permutect dataset's large read sets by a shuffle without a seed.** Tools: Mutect2.
+
+Verdict: the calls, their statistics and the F1R2 counts are the reference's; of a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` the port keeps as many reads as GATK, another draw, as between two runs of GATK. Nothing is masked, so the replays of `testDreamTumorNormal[2]`, `[3]` and `[7]` stay differences. The last digits of `filteringStats.tsv` in those tests, and of the orientation model in `[7]`, are `host-libm`'s.
+
+`FeaturizedReadSets` (line 80 at 4.7.0.0) calls `Collections.shuffle` on the reads and gives it no generator. Run 51222987938, x86-64: each step of `testDreamTumorNormal[2]` is replayed after the steps before it, so GATK runs one and the same Mutect2 command once for each, in a JVM of its own. Line 91 of its dataset, the numbers of one read, begins `4 60 31 1 1 28 73 358` in the first, `1 60 29 0 1 30 71 318` in the second and `4 60 30 1 0 19 82 121` in the third. The port draws from a seed of its own and writes `4 60 31 1 0 41 60 209` each time. Of what Mutect2 itself writes in `[2]`, `[3]` and `[7]` the dataset alone differs. broadinstitute/gatk#9591 (open) gives the shuffle a seeded generator.
 
 ### array-scorer-pickle
 
@@ -471,11 +479,19 @@ LoglessPairHMM returns Math.log10(sum) - Math.log10(2^1020). HotSpot's Math.log1
 
 ### calls-log10-cpu
 
-**A few of GATK's calls depend on the CPU's Math.log10.** Tools: HaplotypeCaller, Mutect2.
+**A few of GATK's calls depend on the CPU's Math.log10.** Tools: HaplotypeCaller, Mutect2, RampedHaplotypeCaller.
 
 Verdict: a decision: on every CPU the port writes what GATK writes on arm64, and on x86-64 with HotSpot's log10 intrinsic off; GATK's default on x86-64 differs from both on isolated lines, which nothing masks.
 
-The Java specification lets Math.log10 be off by one ulp; HotSpot's x86-64 intrinsic uses that and fdlibm's, on arm64, gives StrictMath's value. Where two haplotypes or events tie, that ulp decides. HaplotypeCaller, chr20-22 of HG002, HG003 and HG004 (run 50142457040): 12 sites, 11 of them in PL, GQ, QUAL or a count and one with its two alternate alleles in the other order. Mutect2, chr20 at 30x (run 51103554407): one line of 98,399, chr20:29328067, whose ECNTH is 6 in GATK on x86-64 and 1 on arm64. GATK 4.7.0.0 on x86-64 run with `-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10` writes the port's line at each of them. Upstream declined StrictMath for its cost (broadinstitute/gatk#8338).
+The Java specification lets Math.log10 be off by one ulp; HotSpot's x86-64 intrinsic uses that and fdlibm's, on arm64, gives StrictMath's value. Where two haplotypes or events tie, that ulp decides. HaplotypeCaller, chr20-22 of HG002, HG003 and HG004 (run 50142457040): 12 sites, 11 of them in PL, GQ, QUAL or a count and one with its two alternate alleles in the other order. Mutect2, chr20 at 30x (run 51103554407): one line of 98,399, chr20:29328067, whose ECNTH is 6 in GATK on x86-64 and 1 on arm64. GATK 4.7.0.0 on x86-64 run with `-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10` writes the port's line at each of them. Upstream declined StrictMath for its cost (broadinstitute/gatk#8338). RampedHaplotypeCaller, `testOfframp[0]` (2026-12-24, x86-64 image, GATK as it is, GATK with that option, and the port at c123148a8): the calls are the same in all three. Of the 11,835 lines of the off-ramp file, 227 of the port's are not those of GATK as it is, and each of them is the line that GATK writes with the option.
+
+### host-libm
+
+**The last digits of FilterMutectCalls' and LearnReadOrientationModel's learned priors depend on the machine's exp, log and pow.** Tools: FilterMutectCalls, LearnReadOrientationModel.
+
+Verdict: the calls are the same; the learned priors differ from their 12th digit on. Nothing is masked, so the replays of `testDreamTumorNormal[2]` and `[7]` stay differences.
+
+The Java specification lets Math.exp, log and pow be off by one ulp. On x86-64 HotSpot has a stub for each; on arm64 its exp and pow are fdlibm's. The port takes the platform's exp and pow. Both tools iterate to their priors, which carries that ulp into printed digits. Measured 2026-12-24 on what `testDreamTumorNormal[2]` and `[7]` give the two tools. On arm64, GATK 4.7.0.0 with `-XX:DisableIntrinsic=_dexp,_dlog,_dlog10,_dpow` against a build of the port with fdlibm's four functions: no bit differs in the 612 and 2,475 alleles the model learns from, nor in its weights and priors after each of the 25 and 30 iterations, and `filteringStats.tsv`, the calls and the orientation priors are the same. The port as it is differs there in 8 and 19 lines of the first. On x86-64 GATK differs from itself with `-XX:-UseLibmIntrinsic` in 6 and 20 lines of `filteringStats.tsv` and in 30 and 28 of the 66 orientation priors, and in no call; the port (c123148a8) differs from GATK as it is in 5 and 19, in 0 and 4, and in no call.
 
 
 ## What each array draws on and leaves out
