@@ -74,6 +74,27 @@ impl Dir {
     }
 }
 
+/// A site under the floor is written with the genotypes it was read with, a missing last field and
+/// all: nothing looked at them.
+#[test]
+fn a_kept_site_under_the_floor_keeps_its_genotypes_text() {
+    let dir = Dir::new("floor");
+    let called = "500.6\t.\tDP=30;MLEAC=1,0;MLEAF=0.500,0.00;RAW_MQandDP=108000,30\tGT:AD:DP:GQ:PL:SB\t0/1:15,15,0:30:99:508,0,508,553,553,1106:8,7,8,7";
+    let under = ".\t.\tDP=30;QUALapprox=10;RAW_MQandDP=108000,30;VarDP=30\tGT:AD:DP:GQ:PL:SB\t0/1:15,15,0:30:99:508,0,508,553,553,1106:.";
+    let declared = "##INFO=<ID=QUALapprox,Number=1,Type=Integer,Description=\"QUAL\">\n\
+        ##INFO=<ID=RAW_MQandDP,";
+    let text = gvcf(called, under).replace("##INFO=<ID=RAW_MQandDP,", declared);
+    let vardp = "##INFO=<ID=VarDP,Number=1,Type=Integer,Description=\"DP\">\n##contig=<ID=chr1,";
+    let input = dir.write("floor.g.vcf", &text.replace("##contig=<ID=chr1,", vardp));
+    let (status, stderr, records) = dir.run("GnarlyGenotyper", &input, &["--keep-all-sites"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(
+        records[1],
+        "chr1\t20\t.\tA\tT,<NON_REF>\t.\tLowQual\tAC_adj=0;DP=30;MQ=60.00;QUALapprox=10;VarDP=30\t\
+         GT:AD:DP:GQ:PL:SB\t0/1:15,15,0:30:99:508,0,508,553,553,1106:."
+    );
+}
+
 const TOOLS: [&str; 4] = [
     "GenotypeGVCFs",
     "ReblockGVCF",

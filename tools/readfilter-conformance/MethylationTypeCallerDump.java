@@ -98,6 +98,8 @@ public class MethylationTypeCallerDump {
                 new String[] {"--add-output-vcf-command-line", "false"});
         // The default, whose header carries the date the run happened.
         run(dir, bisulfite, fasta, "with-command-line", new String[] {});
+        run(dir, bisulfite, fasta, "max-depth",
+                new String[] {"--add-output-vcf-command-line", "false", "--max-depth-per-sample", "2"});
     }
 
     static void emitFixture(final Path dir, final Path bam, final String label) throws Exception {
