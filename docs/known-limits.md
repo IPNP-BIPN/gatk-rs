@@ -193,7 +193,8 @@ contig, and refuses any other. So `HaplotypeCallerSpark`, `ReadsPipelineSpark` a
 `PrintVariantsSpark` do all the work, end 3 ("Sequence … added out of order") and leave no VCF when
 a contig without a variant lies between two that have one. Contigs before the first variant or after
 the last may be empty. GATK 4.7.0.0 does so for the three tools (measured), and the port does the
-same (`DisqTabix` in `index_feature_file.rs`).
+same (`DisqTabix` in `index_feature_file.rs`), except that its message names the variant by its
+place, where GATK prints the whole record.
 
 - **To avoid it.** `--create-output-variant-index false`, then `IndexFeatureFile` on the file.
 - **Upstream.** Fixed in htsjdk 6.0.0: samtools/htsjdk#1806 rewrites the class without the refusal,
