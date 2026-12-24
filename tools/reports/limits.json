@@ -561,6 +561,122 @@
         "`-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10` writes the port's line at",
         "each of them. Upstream declined StrictMath for its cost (broadinstitute/gatk#8338)."
       ]
+    },
+    {
+      "id": "picard-arrays-clock",
+      "title": "picard-rs's covering arrays: a metrics file, a header and a log line carry the wall clock",
+      "tools": [
+        "AccumulateVariantCallingMetrics",
+        "CalculateFingerprintMetrics",
+        "CheckFingerprint",
+        "CheckIlluminaDirectory",
+        "ClusterCrosscheckMetrics",
+        "CollectAlignmentSummaryMetrics",
+        "CollectArraysVariantCallingMetrics",
+        "CollectBaseDistributionByCycle",
+        "CollectDuplicateMetrics",
+        "CollectGcBiasMetrics",
+        "CollectHiSeqXPfFailMetrics",
+        "CollectHsMetrics",
+        "CollectIlluminaBasecallingMetrics",
+        "CollectIlluminaLaneMetrics",
+        "CollectIndependentReplicateMetrics",
+        "CollectInsertSizeMetrics",
+        "CollectJumpingLibraryMetrics",
+        "CollectMultipleMetrics",
+        "CollectOxoGMetrics",
+        "CollectQualityYieldMetrics",
+        "CollectQualityYieldMetricsFlow",
+        "CollectQualityYieldMetricsSNVQ",
+        "CollectRawWgsMetrics",
+        "CollectRnaSeqMetrics",
+        "CollectRrbsMetrics",
+        "CollectSamErrorMetrics",
+        "CollectSequencingArtifactMetrics",
+        "CollectTargetedPcrMetrics",
+        "CollectUmiPrevalenceMetrics",
+        "CollectVariantCallingMetrics",
+        "CollectWgsMetrics",
+        "CollectWgsMetricsWithNonZeroCoverage",
+        "CompareGtcFiles",
+        "CompareMetrics",
+        "CompareSAMs",
+        "ConvertSequencingArtifactToOxoG",
+        "CreateBafRegressMetricsFile",
+        "CreateExtendedIlluminaManifest",
+        "CreateVerifyIDIntensityContaminationMetricsFile",
+        "CrosscheckFingerprints",
+        "CrosscheckReadGroupFingerprints",
+        "DownsampleSam",
+        "EstimateLibraryComplexity",
+        "ExtractFingerprint",
+        "ExtractIlluminaBarcodes",
+        "FindMendelianViolations",
+        "GenotypeConcordance",
+        "GtcToVcf",
+        "IdentifyContaminant",
+        "IlluminaBasecallsToFastq",
+        "IlluminaBasecallsToSam",
+        "LiftoverVcf",
+        "MarkDuplicates",
+        "MarkDuplicatesWithMateCigar",
+        "MarkIlluminaAdapters",
+        "MeanQualityByCycle",
+        "QualityScoreDistribution",
+        "SimpleMarkDuplicatesWithMateCigar",
+        "UmiAwareMarkDuplicatesWithMateCigar"
+      ],
+      "rules": [
+        "picard-rs:run_array:start-time",
+        "picard-rs:run_array:line-prefixes",
+        "picard-rs:run_array:error-log-time"
+      ],
+      "verdict": "byte-identical outside a metrics file's `# Started on` line, the `##fileDate` line of the VCFs that ExtractFingerprint, IdentifyContaminant and GtcToVcf write, the `Generated on:` line of CreateExtendedIlluminaManifest's report, and an htsjdk log line's date and time of day",
+      "proof": [
+        "Picard 3.5.0's `CommandLineProgram` takes `new Date()` as a run starts and writes it as `# Started on`",
+        "(lines 214 and 216); `FingerprintUtils` (97) and `GtcToVcf` (555) put `new Date()` in `##fileDate`,",
+        "`CreateExtendedIlluminaManifest` (263) in `Generated on:`, and htsjdk 5.0.0's `Log` (184) heads a line",
+        "with `yyyy-MM-dd HH:mm:ss`. picard-rs proves each mask in its own CI (`tools/coverage/prove_masks.py`):",
+        "Picard runs one row twice, and the two answers differ without the mask and agree with it."
+      ]
+    },
+    {
+      "id": "picard-arrays-log-frame",
+      "title": "picard-rs's covering arrays: CheckIlluminaDirectory answers on standard error, between the lines that wrap every run",
+      "tools": [
+        "CheckIlluminaDirectory"
+      ],
+      "rules": [
+        "picard-rs:run_array:stderr-frame"
+      ],
+      "verdict": "byte-identical in every line the tool logs; the bracketed command, host and elapsed-time lines, the memory footer, the help pointer, the start-up log and the frames of a stack trace are set aside",
+      "proof": [
+        "`CommandLineProgram` prints `new Date()`, the user, the host and the JVM before a run (lines 253 and",
+        "268), then the elapsed minutes and `Runtime.totalMemory()` (292 and 293). picard-rs proves the mask in",
+        "its own CI (`tools/coverage/prove_masks.py`), on CheckTerminatorBlock's row 0: Picard runs it twice, and",
+        "the two answers differ without the mask and agree with it."
+      ]
+    },
+    {
+      "id": "picard-arrays-hash-order",
+      "title": "picard-rs's covering arrays: a metrics header lists METRIC_ACCUMULATION_LEVEL in the order of a `HashSet`",
+      "tools": [
+        "CollectGcBiasMetrics",
+        "CollectInsertSizeMetrics",
+        "CollectMultipleMetrics",
+        "CollectRnaSeqMetrics",
+        "CollectRrbsMetrics"
+      ],
+      "rules": [
+        "picard-rs:run_array:hashset-order"
+      ],
+      "verdict": "byte-identical once the levels a metrics header names for METRIC_ACCUMULATION_LEVEL are put in alphabetical order; the metrics below it are compared as written",
+      "proof": [
+        "`METRIC_ACCUMULATION_LEVEL` is a `HashSet` (htsjdk's `CollectionUtil.makeSet`) of enum constants, whose",
+        "hash is an identity hash, and the header's command line prints it in that set's order. picard-rs proves",
+        "the mask in its own CI (`tools/coverage/prove_masks.py`): Picard runs CollectInsertSizeMetrics' row 1",
+        "with 1 CPU and with 4, and the two headers differ without the mask and agree with it."
+      ]
     }
   ],
   "$comment": "The PORT_LIMITATION sites that stay, and why. A site stays only if GATK 4.7.0.0 gives no stable bytes for that run (an unseeded generator, an identity hash, a clock, a host name, memory the reference does not own), or if the run needs a service outside the machine (a Spark cluster, Google Cloud Storage, HDFS, a remote GenomicsDB workspace). Each entry names the file and a phrase of the port's message, which outlive line numbers. Every other site is a feature to port: see the inventory in the body of IPNP-BIPN/gatk-rs#1579.",
