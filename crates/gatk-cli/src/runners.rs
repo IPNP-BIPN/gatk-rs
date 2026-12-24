@@ -31201,7 +31201,7 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         // The parser lets it out ("defaults to STDOUT"), and `createVCFWriter(null)` refuses once the
         // GTF and the BED are read, before the first record is.
         let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
-        sv_annotator(parser, &driving_vcf(&input, &text[..end], None)?.header)?;
+        let _ = sv_annotator(parser, &driving_vcf(&input, &text[..end], None)?.header)?;
         return Err(Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "Null object is not allowed here.",
