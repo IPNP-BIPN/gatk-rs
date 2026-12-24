@@ -1040,7 +1040,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let mut reference =
+    let reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
@@ -1490,26 +1490,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         flow_order_for_annotations: annotation_flow_order.clone(),
     };
 
-    // The contig asked for last is kept: a Spark run asks for it again at every shard.
-    let mut last_contig: Option<(String, std::sync::Arc<Vec<u8>>)> = None;
-    let mut contig_bases = |contig: &str| -> Result<std::sync::Arc<Vec<u8>>, String> {
-        if let Some((_, bases)) = last_contig.as_ref().filter(|(name, _)| name == contig) {
-            return Ok(bases.clone());
-        }
-        let length = reference
-            .sequences()
-            .iter()
-            .find(|(name, _)| name == contig)
-            .map(|(_, length)| *length as i32)
-            .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
-        let bases = std::sync::Arc::new(
-            reference
-                .query(contig, 1, length)
-                .map_err(|error| format!("{error:?}"))?,
-        );
-        last_contig = Some((contig.to_string(), bases.clone()));
-        Ok(bases)
-    };
+    let reference = gatk_engine::reference::SharedReference::new(reference);
     let mut random = gatk_random();
     // `--debug-assembly-variants-out`'s queue, ordered by the reads' dictionary.
     let assembly_variants = argument(parser, "debug-assembly-variants-out").map(|path| {
@@ -1868,7 +1849,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                             &arguments,
                             &annotator,
                             &resources,
-                            &mut contig_bases,
+                            &reference,
                             &mut random,
                             assembly_variants.as_ref().map(|(_, queue)| queue),
                             &digest,
@@ -1903,7 +1884,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                         &arguments,
                         &annotator,
                         &resources,
-                        &mut contig_bases,
+                        &reference,
                         &mut random,
                         assembly_variants.as_ref().map(|(_, queue)| queue),
                         &digest,

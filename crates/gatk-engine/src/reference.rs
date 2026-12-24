@@ -219,6 +219,117 @@ impl ReferenceFileSource {
     }
 }
 
+/// A reference that any thread asks for any part of a contig: a few pieces of it are held, the ones
+/// asked for last.
+pub struct SharedReference {
+    sequences: Vec<(String, usize)>,
+    held: std::sync::Mutex<Held>,
+}
+
+struct Held {
+    source: ReferenceFileSource,
+    /// Contig by its index, piece of it by its number, and the piece's bases: the last asked for is
+    /// the last.
+    pieces: Vec<(usize, i32, Vec<u8>)>,
+}
+
+/// The size of a [`SharedReference`]'s pieces, and how many it holds: the callers' windows and the
+/// regions in the making stand within a few hundred kilobases.
+const PIECE: i32 = 1 << 18;
+const PIECES: usize = 6;
+
+impl SharedReference {
+    pub fn new(source: ReferenceFileSource) -> Self {
+        SharedReference {
+            sequences: source.sequences().to_vec(),
+            held: std::sync::Mutex::new(Held {
+                source,
+                pieces: Vec::new(),
+            }),
+        }
+    }
+
+    /// A contig of it, `None` for one it does not have.
+    pub fn contig(&self, name: &str) -> Option<ContigBases<'_>> {
+        let index = self.sequences.iter().position(|(other, _)| other == name)?;
+        Some(ContigBases::Of(self, index))
+    }
+}
+
+/// A contig's bases: all of them, or a contig of a [`SharedReference`] by its index.
+#[derive(Clone, Copy)]
+pub enum ContigBases<'a> {
+    Whole(&'a [u8]),
+    Of(&'a SharedReference, usize),
+}
+
+impl<'a> ContigBases<'a> {
+    pub fn length(&self) -> i32 {
+        match self {
+            ContigBases::Whole(bases) => bases.len() as i32,
+            ContigBases::Of(reference, index) => reference.sequences[*index].1 as i32,
+        }
+    }
+
+    /// [`ReferenceFileSource::query`] of `[start, stop]`, which has at least one base.
+    pub fn bases(&self, start: i32, stop: i32) -> Result<Vec<u8>, String> {
+        let length = self.length();
+        if start < 1 || stop < start || stop > length {
+            return Err(format!(
+                "{start}-{stop} is not inside a contig of {length} bases"
+            ));
+        }
+        let (reference, index) = match *self {
+            ContigBases::Whole(bases) => {
+                return Ok(bases[start as usize - 1..stop as usize].to_vec())
+            }
+            ContigBases::Of(reference, index) => (reference, index),
+        };
+        let mut held = reference.held.lock().expect("a query does not panic");
+        let Held { source, pieces } = &mut *held;
+        let mut bases = Vec::with_capacity((stop - start + 1) as usize);
+        for number in (start - 1) / PIECE..=(stop - 1) / PIECE {
+            let first = number * PIECE + 1;
+            let known = (pieces.iter()).position(|piece| (piece.0, piece.1) == (index, number));
+            match known {
+                Some(at) => pieces[at..].rotate_left(1),
+                None => {
+                    let name = &reference.sequences[index].0;
+                    let last = first.saturating_add(PIECE - 1).min(length);
+                    let piece =
+                        (source.query(name, first, last)).map_err(|error| format!("{error:?}"))?;
+                    if pieces.len() == PIECES {
+                        pieces.remove(0);
+                    }
+                    pieces.push((index, number, piece));
+                }
+            }
+            let piece = &pieces.last().expect("the piece asked for").2;
+            let to = (stop - first + 1) as usize;
+            bases.extend_from_slice(&piece[(start - first).max(0) as usize..to.min(piece.len())]);
+        }
+        Ok(bases)
+    }
+
+    /// The bases one at a time, for loci that mostly move forward.
+    pub fn one_by_one(self) -> impl FnMut(i32) -> u8 + use<'a> {
+        let (mut from, mut held) = (0, Vec::new());
+        move |position| {
+            let at = |from: i32, held: &Vec<u8>| {
+                (usize::try_from(position - from).ok()).and_then(|at| held.get(at).copied())
+            };
+            at(from, &held).unwrap_or_else(|| {
+                let stop = position.saturating_add((1 << 12) - 1).min(self.length());
+                from = position;
+                held = self
+                    .bases(position, stop)
+                    .expect("the reference is readable");
+                held[0]
+            })
+        }
+    }
+}
+
 /// `StringUtil.toUpperCase` then `BaseUtils.convertIUPACtoN`, which is what every query goes
 /// through before a tool sees it.
 ///
@@ -240,6 +351,60 @@ pub fn upper_case_and_flatten_iupac(bases: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Any part of a contig, in any order, is what the file's query answers.
+    #[test]
+    fn a_shared_reference_answers_as_the_file() {
+        let dir = std::env::temp_dir().join(format!("shared-reference-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.fasta");
+        let lengths = [PIECE * 2 + 5, 3, PIECE];
+        let (mut text, mut index) = (String::new(), String::new());
+        for (contig, length) in lengths.iter().enumerate() {
+            text += &format!(">c{contig}\n");
+            index += &format!("c{contig}\t{length}\t{}\t70\t71\n", text.len());
+            let bases: Vec<u8> = (0..*length)
+                .map(|at| b"ACGTacgtNRy"[(at as usize * 7 + at as usize / 11 + contig) % 11])
+                .collect();
+            for line in bases.chunks(70) {
+                text += std::str::from_utf8(line).unwrap();
+                text.push('\n');
+            }
+        }
+        std::fs::write(&path, text).unwrap();
+        std::fs::write(dir.join("r.fasta.fai"), index).unwrap();
+        let mut file = ReferenceFileSource::open(&path).unwrap();
+        let shared = SharedReference::new(ReferenceFileSource::open(&path).unwrap());
+        assert!(shared.contig("other").is_none());
+        for round in 0..3 {
+            for (contig, length) in lengths.into_iter().enumerate() {
+                let name = format!("c{contig}");
+                let bases = shared.contig(&name).unwrap();
+                assert_eq!(bases.length(), length);
+                let cuts = [
+                    1,
+                    2,
+                    PIECE - 1,
+                    PIECE,
+                    PIECE + 1,
+                    2 * PIECE + 1,
+                    length,
+                    length + 1,
+                ];
+                for start in cuts.into_iter().chain([0, -round]) {
+                    for stop in cuts {
+                        assert_eq!(
+                            bases.bases(start, stop).ok(),
+                            file.query(&name, start, stop).ok(),
+                            "{name}:{start}-{stop}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(shared.held.lock().unwrap().pieces.len() <= PIECES);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// GATK's own block-compressed reference reads as its plain twin does.
     #[test]
