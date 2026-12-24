@@ -1865,6 +1865,15 @@ impl<'a> Fragment<'a> {
 fn delta_decode(tile: &[u8], stride: usize, values: &mut Vec<i64>) {
     values.clear();
     values.extend((tile.as_chunks::<8>().0.iter()).map(|chunk| i64::from_le_bytes(*chunk)));
+    if stride == 1 {
+        // The sum stays in a register, where the loop below reads back what it has just written.
+        let mut sum = 0i64;
+        for value in values {
+            sum = sum.wrapping_add(*value);
+            *value = sum;
+        }
+        return;
+    }
     for at in stride..values.len() {
         values[at] = values[at].wrapping_add(values[at - stride]);
     }
