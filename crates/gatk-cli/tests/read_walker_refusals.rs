@@ -363,4 +363,18 @@ fn a_crams_reference_is_checked_where_gatk_checks_it() {
         assert_eq!(run.status, main_entry::exit_status(Failure::User), "{line}");
         assert!(run.stderr.contains(refusal), "{line}: {}", run.stderr);
     }
+
+    // A variant walker asks for the reads at a variant: with none to apply, no container is decoded
+    // and the reference is not asked for a contig it lacks. Found by the fuzzer (CI run 51471346784).
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=100>\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    std::fs::write(dir.join("none.vcf"), header).expect("the fixture");
+    for tool in ["AnnotateVcfWithBamDepth", "CalculateMixingFractions"] {
+        let line = format!(
+            "{tool} -I reads.cram -R other.fasta -V none.vcf -O out.vcf \
+             --disable-sequence-dictionary-validation true"
+        );
+        let run = run(&line);
+        assert_eq!(run.status, 0, "{line}: {}", run.stderr);
+    }
 }

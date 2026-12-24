@@ -5002,7 +5002,7 @@ fn calculate_mixing_fractions_run(parser: &Parser, stream: bool) -> Outcome {
                 .enumerate()
                 .map(|(i, (contig, (_, start, _)))| (*contig, *start, i)),
         );
-        each_input_read(parser, &resolved, |contig, read| {
+        each_input_read(parser, &resolved, !sites.is_empty(), |contig, read| {
             let (low, high) = mixing::overlapped_starts(read);
             for i in index.starting_in(contig, low, high) {
                 let (sample, start, alt_base) = &sites[i].1;
@@ -5142,16 +5142,21 @@ fn annotate_vcf_with_expected_allele_fraction_run(parser: &Parser, stream: bool)
 
 /// Every read of every `-I`, in order, through the tool's read filters, with the name of the
 /// contig its reference index points at (empty when none): what a variant walker that counts the
-/// reads at its sites walks, a read at a time.
+/// reads at its sites walks, a read at a time. None is read when no site is `asked` for: the
+/// reference queries its reads at a site, and one it never reaches cannot be refused.
 fn each_input_read(
     parser: &Parser,
     resolved: &[gatk_tools::filter_resolution::ResolvedFilter],
+    asked: bool,
     mut each: impl FnMut(&str, &htsjdk_bam::record::BamRecord),
 ) -> Result<(), Thrown> {
     for path in arguments(parser, "input") {
         let source = open_reads(parser, std::path::Path::new(&path), None)?;
         let header = source.header().clone();
         let filter = read_filter(parser, resolved, &header)?;
+        if !asked {
+            continue;
+        }
         for read in gatk_tools::read_walker::traverse_iter(&source, &[], false, &filter)
             .map_err(reads_traversal_error)?
         {
@@ -5281,7 +5286,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
     let file = match gatk_engine::feature_reader::read_vcf(&text) {
         Ok(file) => file,
         Err(_) => {
-            each_input_read(parser, &resolved, |_, _| {})?;
+            each_input_read(parser, &resolved, true, |_, _| {})?;
             driving_vcf(&input, &text, intervals.as_deref())?
         }
     };
@@ -5391,7 +5396,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
             }
         }
     }
-    each_input_read(parser, &resolved, |contig, read| {
+    each_input_read(parser, &resolved, !records.is_empty(), |contig, read| {
         let read = counted(contig, read);
         for index in sites.starting_in(contig, read.start, read.end) {
             if depth::counts_towards_depth(&read, records[index]) {
