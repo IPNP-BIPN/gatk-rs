@@ -156,6 +156,17 @@ fn non_ref() -> Allele {
     Allele::create(b"<NON_REF>", false).expect("the symbolic <NON_REF>")
 }
 
+/// `vc` with these alleles, and neither attributes nor genotypes.
+fn with_alleles(vc: &VariantContext, alleles: Vec<Allele>) -> VariantContext {
+    VariantContext {
+        stop: vc.stop,
+        id: vc.id.clone(),
+        log10_p_error: vc.log10_p_error,
+        filters: vc.filters.clone(),
+        ..VariantContext::new(&vc.contig, vc.start, alleles)
+    }
+}
+
 fn is_span_del(allele: &Allele) -> bool {
     !allele.is_reference() && allele.display_string() == htsjdk_vcf::allele::SPAN_DEL_STRING
 }
@@ -394,7 +405,7 @@ impl Reblocker {
     }
 
     /// `removeVCFFormatAnnotations`.
-    fn remove_format_annotations(&self, vc: VariantContext) -> VariantContext {
+    fn remove_format_annotations(&self, mut vc: VariantContext) -> VariantContext {
         let genotype = &vc.genotypes[0];
         if genotype.extended.is_empty() {
             return vc;
@@ -403,9 +414,8 @@ impl Reblocker {
         rebuilt
             .extended
             .retain(|(key, _)| !self.arguments.format_annotations_to_remove.contains(key));
-        let mut out = vc.clone();
-        out.genotypes = GenotypesContext::new(vec![rebuilt]);
-        out
+        vc.genotypes = GenotypesContext::new(vec![rebuilt]);
+        vc
     }
 
     /// `regenotypeVC(originalVC)`.
@@ -559,8 +569,7 @@ impl Reblocker {
         }
         let mut attributes = Vec::new();
         let genotype = self.change_call_to_hom_ref_versus_non_ref(low_quality, &mut attributes)?;
-        let mut builder = low_quality.clone();
-        builder.alleles = vec![genotype.alleles[0].clone(), non_ref()];
+        let mut builder = with_alleles(low_quality, vec![genotype.alleles[0].clone(), non_ref()]);
         builder.genotypes = GenotypesContext::new(vec![genotype]);
         if let Some((contig, end)) = self.vcf_output_end() {
             if low_quality.contig == contig && low_quality.start <= end {
@@ -716,8 +725,7 @@ impl Reblocker {
         reference: &mut dyn ReferenceBase,
     ) -> Result<Option<VariantContext>, EngineError> {
         let genotype = self.called_genotype(variant)?;
-        let mut builder = variant.clone();
-        builder.attributes = Vec::new();
+        let mut builder = with_alleles(variant, variant.alleles.clone());
         builder.genotypes = GenotypesContext::new(vec![genotype.clone()]);
 
         let to_drop = self.alleles_to_drop(variant, &genotype);
@@ -776,7 +784,7 @@ impl Reblocker {
             self.add_ref_block_if_necessary(variant, &to_drop, &builder, depth, reference)?;
         }
 
-        let mut updated = builder.clone();
+        let mut updated = builder;
         let non_ref_index = updated.alleles.iter().position(|a| *a == non_ref());
         let fixed = remove_non_ref_ads(&mut updated, non_ref_index)?;
         let final_genotype = if self.arguments.add_filters_to_format_field {
@@ -795,15 +803,14 @@ impl Reblocker {
         } else {
             fixed
         };
-        builder.genotypes = GenotypesContext::new(vec![final_genotype]);
-
         let mut attributes = Vec::new();
         self.compose_updated_annotations(&mut attributes, variant, &relevant, &updated)?;
-        builder.attributes = attributes;
+        updated.genotypes = GenotypesContext::new(vec![final_genotype]);
+        updated.attributes = attributes;
         if !self.arguments.keep_filters {
-            builder.filters = None;
+            updated.filters = None;
         }
-        Ok(Some(builder))
+        Ok(Some(updated))
     }
 
     /// `addRefBlockIfNecessary`.
