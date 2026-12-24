@@ -369,12 +369,16 @@ fn the_transcript_version_is_stripped_by_name() {
         transcript_id_without_version_number(transcript),
         "ENST00000000001"
     );
-    // Only a trailing dot and digits go: a name that ends on letters is left alone.
     assert_eq!(
         transcript_id_without_version_number(NO_TRANSCRIPT),
         NO_TRANSCRIPT
     );
-    assert_eq!(transcript_id_without_version_number("ENST1.2.3"), "ENST1.2");
+    // GATK's own cases, `testGetTranscriptIdWithoutVersionNumber`.
+    assert_eq!(transcript_id_without_version_number(""), "");
+    for version in ["", ".2", ".2_4"] {
+        let id = format!("ENST00000641515{version}");
+        assert_eq!(transcript_id_without_version_number(&id), "ENST00000641515");
+    }
 }
 
 /// A reference version with no data-source directory is refused by name.

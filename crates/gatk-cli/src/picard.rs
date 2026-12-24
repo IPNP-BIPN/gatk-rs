@@ -15,8 +15,12 @@
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
+use gatk_tools::output_file::{variant_format, VariantFormat};
+use gatk_tools::tool_declarations::Declaration;
+use htsjdk_bgzf::read::is_valid_block_header;
+use std::io::{BufRead, BufReader};
 
-use crate::runners::{flag, scalar};
+use crate::runners::{argument, flag, java_path_uri, scalar};
 
 mod add_comments_to_bam;
 mod build_bam_index;
@@ -30,7 +34,7 @@ mod merge_vcfs;
 mod rename_sample_in_vcf;
 mod set_nm_and_uq_tags;
 mod set_nm_md_and_uq_tags;
-mod sort_vcf;
+pub(crate) mod sort_vcf;
 mod split_vcfs;
 mod update_vcf_sequence_dictionary;
 mod vcf_format_converter;
@@ -170,6 +174,12 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             stderr.push('\n');
             Ok(1)
         }
+        // `instanceMain` puts the parsed command line in a `StringHeader`, which refuses a newline:
+        // a value holding one that the parser let through (the legacy parser does) ends the run.
+        Ok(_) if args.iter().any(|arg| arg.contains('\n')) => Err(thrown(
+            "java.lang.IllegalArgumentException",
+            "Supplied String contains illegal character '\n'.".to_string(),
+        )),
         // `instanceMain`, after `parseArgs`: `BlockCompressedOutputStream.setDefaultCompressionLevel`
         // refuses a level outside `Deflater`'s 0 to 9.
         Ok(parser)
@@ -184,15 +194,13 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             ))
         }
         Ok(parser) => {
-            let _ = gatk_tools::tool_stdout::take();
-            let result = Thrown::catch(|| work(&parser, &mut stderr));
+            let result = crate::run_capturing(|| work(&parser, &mut stderr), &mut stdout);
             // `instanceMain`'s `finally`: a non-zero return earns the FAQ link, the run's last line.
             if matches!(result, Ok(code) if code != 0) && !flag(&parser, "QUIET") {
                 stderr.push_str(
                     "To get help, see http://broadinstitute.github.io/picard/index.html#GettingHelp\n",
                 );
             }
-            stdout.push_str(&gatk_tools::tool_stdout::take());
             result
         }
     };
@@ -240,11 +248,140 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
     })
 }
 
+/// `CommandLineSyntaxTranslater.isLegacyPicardStyle`: a `NAME=value` word, and no `-` word (a
+/// command line with both is taken as the new syntax, whose values may hold an `=`).
+fn is_legacy_style(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| !arg.starts_with('-') && arg.contains('='))
+        && !args.iter().any(|arg| arg.starts_with('-'))
+}
+
+/// The words of a legacy command line as `LegacyCommandLineArgumentParser.parseArguments` pairs
+/// them: a `NAME=` with nothing after the `=` takes the next word as its value.
+fn legacy_words(args: &[String]) -> Vec<String> {
+    let mut words = Vec::with_capacity(args.len());
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        match arg.split_once('=') {
+            Some((_, "")) if iter.peek().is_some() => {
+                words.push(format!("{arg}{}", iter.next().unwrap()))
+            }
+            _ => words.push(arg.clone()),
+        }
+    }
+    words
+}
+
+/// The declaration a legacy `NAME` resolves to: `parseOption` upper-cases it and looks it up among
+/// the full and short names.
+fn legacy_declaration<'a>(declarations: &'a [Declaration], key: &str) -> Option<&'a Declaration> {
+    declarations.iter().find(|declaration| {
+        declaration.long_name.eq_ignore_ascii_case(key)
+            || declaration
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(key))
+    })
+}
+
+/// What `LegacyCommandLineArgumentParser` refuses before it converts a value, with its own words:
+/// an unknown name, a single-valued argument given twice, `null` for a required one, a word with
+/// no `=` (none of these tools takes a positional argument), then, in declaration order, a
+/// required argument left out or a list given too few times.
+///
+/// shortcut: a value that does not convert is refused by Barclay, in Barclay's words, and
+/// `OPTIONS_FILE` is not read; port them if a replay compares one.
+fn legacy_refusal(declarations: &[Declaration], args: &[String]) -> Option<String> {
+    let mut set: Vec<&str> = Vec::new();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for word in legacy_words(args) {
+        let Some((key, value)) = word.split_once('=') else {
+            return Some(format!("ERROR: Invalid argument '{word}'."));
+        };
+        let key = key.to_uppercase();
+        let Some(declaration) = legacy_declaration(declarations, &key) else {
+            return Some(format!("ERROR: Unrecognized option: {key}"));
+        };
+        if !declaration.collection && set.contains(&declaration.long_name) {
+            return Some(format!(
+                "ERROR: Option '{key}' cannot be specified more than once."
+            ));
+        }
+        if value == "null" && declaration.required {
+            return Some(format!(
+                "ERROR: non-null value must be provided for '{key}'."
+            ));
+        }
+        set.push(declaration.long_name);
+        let count = counts.entry(declaration.long_name).or_default();
+        *count = if value == "null" { 0 } else { *count + 1 };
+    }
+    for declaration in declarations {
+        let mutex_set = declaration.mutex.iter().any(|name| set.contains(name));
+        if declaration.collection
+            && (counts.get(declaration.long_name).copied().unwrap_or(0) as i64)
+                < declaration.min_elements as i64
+        {
+            return Some(format!(
+                "ERROR: Option '{}' must be specified at least {} times.",
+                declaration.long_name, declaration.min_elements
+            ));
+        }
+        if !declaration.collection
+            && declaration.required
+            && !set.contains(&declaration.long_name)
+            && !mutex_set
+        {
+            return Some(format!(
+                "ERROR: Option '{}' is required.",
+                declaration.long_name
+            ));
+        }
+    }
+    None
+}
+
+/// A legacy command line as the words Barclay reads the same way: each `NAME=value` becomes
+/// `--FULL value`, NAME resolved as [`legacy_declaration`] does, and a `Boolean`'s value as
+/// `new Boolean(value)` builds it (the legacy parser's `constructFromString`): true for `true` in
+/// any case, false for any other word.
+fn legacy_to_posix(declarations: &[Declaration], args: &[String]) -> Vec<String> {
+    let mut words = Vec::with_capacity(args.len() * 2);
+    for word in legacy_words(args) {
+        let Some((key, value)) = word.split_once('=') else {
+            words.push(word);
+            continue;
+        };
+        let Some(declaration) = legacy_declaration(declarations, key) else {
+            words.extend([format!("--{key}"), value.to_string()]);
+            continue;
+        };
+        let boolean = matches!(declaration.type_name, "Boolean" | "boolean");
+        let value = if boolean && value != "null" {
+            value.eq_ignore_ascii_case("true").to_string()
+        } else {
+            value.to_string()
+        };
+        words.extend([format!("--{}", declaration.long_name), value]);
+    }
+    words
+}
+
 /// The tool's Barclay parser over the command line, or the message its refusal printed.
 fn parse(name: &str, args: &[String]) -> Result<Parser, String> {
     let list = gatk_tools::tool_declarations::declarations(name)
         .expect("the declarations of a Picard tool with a runner");
     let mut parser = crate::parser_for(name, list);
+    let translated;
+    let args = if is_legacy_style(args) {
+        if let Some(refusal) = legacy_refusal(list, args) {
+            return Err(refusal);
+        }
+        translated = legacy_to_posix(list, args);
+        &translated
+    } else {
+        args
+    };
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     parser
         .parse_arguments(&borrowed)
@@ -261,12 +398,23 @@ pub(crate) fn thrown(class: &str, message: String) -> Thrown {
 /// `FileExtensions.VCF_LIST`.
 const VCF_LIST: &[&str] = &[".vcf", ".vcf.gz", ".bcf", ".vcf.bgz"];
 
+/// `HtsPath.toPath` and `IOUtil.getPath`: a `file:` URI names the path it carries.
+/// shortcut: no percent-decoding of the URI, upgrade if a test passes an escaped character.
+fn hts_path(word: &str) -> String {
+    match word.strip_prefix("file:") {
+        Some(rest) if rest.starts_with("///") => rest[2..].to_string(),
+        Some(rest) if rest.starts_with('/') && !rest.starts_with("//") => rest.to_string(),
+        _ => word.to_string(),
+    }
+}
+
 /// `IOUtil.unrollPaths`: a name with a VCF extension is an input, any other is a file listing
 /// more of them, and the order given is the order kept.
 pub(crate) fn unroll_paths(inputs: &[String]) -> Result<Vec<String>, Thrown> {
     let mut stack: Vec<String> = inputs.to_vec();
     let mut output = Vec::new();
     while let Some(path) = stack.pop() {
+        let path = hts_path(&path);
         let name = std::path::Path::new(&path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -358,7 +506,9 @@ pub(crate) fn assert_writable(path: &str) -> Result<(), Thrown> {
                 absolute(path)
             ));
         }
-        if std::fs::OpenOptions::new().append(true).open(file).is_err() {
+        // A pipe opened to be asked would end its reader.
+        let special = gatk_tools::output_file::special(file);
+        if !special && std::fs::OpenOptions::new().append(true).open(file).is_err() {
             return refuse(format!(
                 "File exists but is not writable: {}",
                 absolute(path)
@@ -393,6 +543,10 @@ pub(crate) fn assert_writable(path: &str) -> Result<(), Thrown> {
 
 /// A VCF's whole text, block-compressed or not, as `VCFFileReader` reads it.
 pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
+    whole_text(path).map(gatk_tools::feature_codec::declare_pl)
+}
+
+fn whole_text(path: &str) -> Result<String, Thrown> {
     if crate::bcf::is_bcf(path) {
         return crate::bcf::read_as_text(path);
     }
@@ -400,15 +554,82 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
     let bytes = std::fs::read(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        let inflated = gatk_engine::bgzf::decompress_all(&bytes).map_err(|error| {
+        let refused = |error: String| {
             Thrown::non_user(
                 "htsjdk.tribble.TribbleException",
-                format!("{path}: {error:?}"),
+                format!("{path}: {error}"),
             )
-        })?;
+        };
+        if !is_valid_block_header(&bytes) {
+            return crate::runners::gunzip(&bytes).map_err(|error| refused(error.to_string()));
+        }
+        let inflated = gatk_engine::bgzf::decompress_all(&bytes)
+            .map_err(|error| refused(format!("{error:?}")))?;
         return Ok(String::from_utf8_lossy(&inflated).into_owned());
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The bytes of `file`, inflated when they start with the gzip magic: a block at a time, or, when
+/// they are not in blocks, as the `GZIPInputStream` of a file without a tabix index does.
+fn inflating(
+    mut file: std::io::BufReader<std::fs::File>,
+) -> std::io::Result<Box<dyn BufRead + Send>> {
+    let first = file.fill_buf()?;
+    Ok(if !first.starts_with(&[0x1f, 0x8b]) {
+        Box::new(file)
+    } else if is_valid_block_header(first) {
+        Box::new(BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file)))
+    } else {
+        Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)))
+    })
+}
+
+/// The header of the VCF at `path`, without its records but for a BCF.
+pub(crate) fn vcf_header(path: &str) -> Result<String, Thrown> {
+    if !crate::bcf::is_bcf(path) {
+        if let Some((header, _)) = vcf_lines(path).and_then(|mut lines| lines.read_header().ok()) {
+            return Ok(header);
+        }
+    }
+    vcf_text(path)
+}
+
+/// `VCFWriter.rejectVCFV43Headers`, of a tool that hands the writer of the VCFs `outputs` the header
+/// as the reader of `input` gave it. A header made of another one's lines knows no version.
+/// shortcut: a pipe is not read twice, so its version is not looked at.
+pub(crate) fn header_as_read(input: &str, outputs: &[&str]) -> Result<(), Thrown> {
+    if outputs
+        .iter()
+        .all(|output| variant_format(output) == Some(VariantFormat::Bcf))
+        || crate::bcf::is_bcf(input)
+        || gatk_tools::output_file::special(std::path::Path::new(input))
+    {
+        return Ok(());
+    }
+    match vcf_header(input) {
+        Ok(header) if header.starts_with("##fileformat=VCFv4.3") => Err(thrown(
+            "java.lang.IllegalArgumentException",
+            "Writing VCF version VCF4_3 is not implemented".to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `refusal` as `VCFFileReader` words it: where the codec refused one of the `inputs`, the reader
+/// adds which and where.
+pub(crate) fn read_refusal(inputs: &[String], refusal: Thrown) -> Thrown {
+    let read = inputs.iter().find_map(|input| {
+        // A pipe is not read twice.
+        if gatk_tools::output_file::special(std::path::Path::new(input)) {
+            return None;
+        }
+        let text = vcf_text(input).ok()?;
+        let failure = gatk_engine::feature_reader::read_vcf(&text).err()?;
+        (failure.error.class() == refusal.exception)
+            .then(|| crate::runners::unread_vcf(&java_path_uri(input), &text, failure))
+    });
+    read.unwrap_or(refusal)
 }
 
 /// [`vcf_text`] cut after the header and the first `records` record lines, read no further.
@@ -417,22 +638,10 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
 /// first record has decoded its first two and never sees the rest. A record line is one that does
 /// not start with `#`; an empty one counts, as the codec's line counter does.
 pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
-    let mut file = std::io::BufReader::new(
-        std::fs::File::open(path)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?,
-    );
-    let first = std::io::BufRead::fill_buf(&mut file)
+    let bytes = (std::fs::File::open(path).map(BufReader::new))
+        .and_then(inflating)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-    let mut reader = if first.starts_with(&[0x1f, 0x8b]) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            false,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
+    let mut reader = crate::vcf_stream::LineReader::new(bytes, false);
     let (mut text, mut line, mut seen) = (String::new(), String::new(), 0);
     while seen < records
         && reader.next_line(&mut line).map_err(|error| {
@@ -459,20 +668,23 @@ pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
 /// The lines of the text [`vcf_text`] reads, read as they are needed; `None` when the file
 /// cannot be opened, which the whole-text path then refuses in its own words.
 ///
-/// A file starting with the gzip magic is inflated by the reader `decompress_all` runs serially,
-/// which refuses the same files, and both are decoded lossily, line by line here, which is the
-/// same text because a newline is never part of a multi-byte sequence.
+/// A block compressed file is inflated by the reader `decompress_all` runs serially, which refuses
+/// the same files, and both are decoded lossily, line by line here, which is the same text because
+/// a newline is never part of a multi-byte sequence.
 pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
-    use std::io::BufRead;
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let reader: Box<dyn BufRead> = if file.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]) {
-        Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-            file,
-        )))
-    } else {
-        Box::new(file)
-    };
-    Some(crate::vcf_stream::LineReader::new(reader, false))
+    let bytes = inflating(BufReader::new(std::fs::File::open(path).ok()?)).ok()?;
+    Some(crate::vcf_stream::LineReader::new(bytes, false))
+}
+
+/// The end of a file that `check_termination` looks at: the last block's worth, or all of it.
+pub(crate) fn last_block_bytes(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+    let length = file.metadata()?.len();
+    let tail = length.min(htsjdk_bgzf::MAX_COMPRESSED_BLOCK_SIZE as u64);
+    let mut bytes = vec![0; tail as usize];
+    file.seek(std::io::SeekFrom::Start(length - tail))?;
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// [`write_vcf_with_dictionary`] fed one record at a time, for a Picard tool that need not hold
@@ -487,6 +699,51 @@ pub(crate) struct VcfStream<'a> {
     encoder: htsjdk_vcf::encoder::VcfEncoder<'a>,
 }
 
+/// What `VariantContextWriterBuilder.build()` writes to `output`, or its refusal of one whose
+/// format nothing says.
+pub(crate) fn output_type(output: &str) -> Result<VariantFormat, Thrown> {
+    variant_format(output).ok_or_else(|| {
+        thrown(
+            "java.lang.IllegalArgumentException",
+            "Output format type is not set, or could not be inferred from the output path. If a \
+             path was used, does it have a valid VCF extension (.vcf, .vcf.gz, .vcf.bgz, .bcf)?"
+                .to_string(),
+        )
+    })
+}
+
+/// Whether `build()` wants a dictionary for the index: a tabix one does without, and it does not
+/// look for a pipe's.
+fn index_needs_dictionary(format: VariantFormat) -> bool {
+    matches!(format, VariantFormat::Vcf | VariantFormat::Bcf)
+}
+
+/// The writer of a [`VcfStream`], after the header's text.
+pub(crate) fn line_writer(
+    parser: &Parser,
+    output: &str,
+    header: &str,
+    index: bool,
+    dictionary: Option<Vec<(String, i32)>>,
+) -> Option<crate::runners::VariantStreamWriter> {
+    let format = output_type(output).ok()?;
+    let has_dictionary = header
+        .lines()
+        .take_while(|line| line.starts_with("##"))
+        .any(|line| line.starts_with("##contig="));
+    if index && index_needs_dictionary(format) && !has_dictionary {
+        return None;
+    }
+    // shortcut: a caller answers a refused index by writing the whole text again, which a pipe
+    // would receive twice; hand it `finish`'s refusal to stream to a pipe too.
+    if gatk_tools::output_file::special(std::path::Path::new(output)) {
+        return None;
+    }
+    let writer =
+        crate::runners::VariantStreamWriter::create_as(parser, output, header, index, false);
+    Some(writer.ok()?.picard(dictionary))
+}
+
 impl<'a> VcfStream<'a> {
     pub(crate) fn create(
         parser: &Parser,
@@ -495,26 +752,8 @@ impl<'a> VcfStream<'a> {
         index: bool,
         dictionary: Option<Vec<(String, i32)>>,
     ) -> Option<Self> {
-        let text = header.write();
-        let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
-        let has_dictionary = text
-            .lines()
-            .take_while(|line| line.starts_with("##"))
-            .any(|line| line.starts_with("##contig="));
-        if index && !block_compressed && !has_dictionary {
-            return None;
-        }
-        // shortcut: a caller answers a refused index by writing the whole text again, which a pipe
-        // would receive twice; hand it `finish`'s refusal to stream to a pipe too.
-        if crate::runners::vcf_stream::special(output) {
-            return None;
-        }
-        let writer =
-            crate::runners::VariantStreamWriter::create_as(parser, output, &text, index, false)
-                .ok()?
-                .picard(dictionary);
         Some(VcfStream {
-            writer,
+            writer: line_writer(parser, output, &header.write(), index, dictionary)?,
             encoder: htsjdk_vcf::encoder::VcfEncoder::new(header),
         })
     }
@@ -541,6 +780,20 @@ impl<'a> VcfStream<'a> {
     pub(crate) fn finish_or_refuse(self, parser: &Parser) -> Result<(), Thrown> {
         self.writer.finish(parser)
     }
+}
+
+/// `SamReaderFactory.makeDefault().getFileHeader(SEQUENCE_DICTIONARY).getSequenceDictionary()`: a
+/// BAM's, a CRAM's or SAM text's, whatever the file's name. Any other file, a VCF or a FASTA, is text
+/// without a header, whose dictionary is empty.
+pub(crate) fn given_dictionary(
+    parser: &Parser,
+) -> Result<Option<Vec<htsjdk_bam::header::SequenceRecord>>, Thrown> {
+    use crate::runners::reads_input::{file_header, stringency};
+    let Some(path) = argument(parser, "SEQUENCE_DICTIONARY") else {
+        return Ok(None);
+    };
+    let header = file_header(absolute(&path).as_ref(), stringency(parser))?;
+    Ok(Some(header.sequences))
 }
 
 /// `VCFHeader.setSequenceDictionary` on a header that has no contig lines: the dictionary's, in
@@ -583,20 +836,18 @@ pub(crate) fn write_vcf_with_dictionary(
     index: bool,
     dictionary: Option<&[htsjdk_bam::header::SequenceRecord]>,
 ) -> Result<(), Thrown> {
-    let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+    let format = output_type(output)?;
     let has_dictionary = text
         .lines()
         .take_while(|line| line.starts_with("##"))
         .any(|line| line.starts_with("##contig="));
-    // `VariantContextWriterBuilder.build()`: a Tribble index needs a dictionary, a tabix one does
-    // not.
-    if index && !block_compressed && !has_dictionary {
+    if index && index_needs_dictionary(format) && !has_dictionary {
         return Err(Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "A reference dictionary is required for creating Tribble indices on the fly",
         ));
     }
-    if index && block_compressed {
+    if index && format == VariantFormat::BlockCompressed {
         let (level, _) = crate::runners::output_compression(parser);
         let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())
@@ -769,6 +1020,65 @@ pub(crate) fn compression_level(parser: &Parser) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_uri_names_its_path() {
+        assert_eq!(super::hts_path("file:/tmp/a.vcf"), "/tmp/a.vcf");
+        assert_eq!(super::hts_path("file:///tmp/a.vcf"), "/tmp/a.vcf");
+        assert_eq!(super::hts_path("a.vcf"), "a.vcf");
+    }
+
+    #[test]
+    fn a_legacy_command_line_reads_as_picard_reads_it() {
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(super::is_legacy_style(&words(&["I=a.vcf", "O=b.vcf"])));
+        // Both syntaxes at once is the new one, as in `isLegacyPicardStyle`.
+        assert!(!super::is_legacy_style(&words(&[
+            "--INPUT", "a.vcf", "X=1"
+        ])));
+        let list = gatk_tools::tool_declarations::declarations("SortVcf").unwrap();
+        assert_eq!(
+            super::legacy_to_posix(
+                list,
+                &words(&[
+                    "i=a=b.vcf",
+                    "OUTPUT=c.vcf",
+                    "CREATE_INDEX=FALSE",
+                    "CREATE_INDEX=yes"
+                ])
+            ),
+            words(&[
+                "--INPUT",
+                "a=b.vcf",
+                "--OUTPUT",
+                "c.vcf",
+                "--CREATE_INDEX",
+                "false",
+                "--CREATE_INDEX",
+                "false"
+            ])
+        );
+        let parsed = super::parse(
+            "SortVcf",
+            &words(&["I=a.vcf", "O=", "c.vcf", "CREATE_INDEX=TRUE"]),
+        )
+        .unwrap();
+        assert!(crate::runners::flag(&parsed, "CREATE_INDEX"));
+        let refused = |list: &[&str]| {
+            super::parse("SortVcf", &words(list))
+                .err()
+                .unwrap_or_default()
+        };
+        assert_eq!(refused(&["I=a.vcf"]), "ERROR: Option 'OUTPUT' is required.");
+        assert_eq!(
+            refused(&["I=a.vcf", "O=b", "nope=1"]),
+            "ERROR: Unrecognized option: NOPE"
+        );
+        assert_eq!(
+            refused(&["I=a.vcf", "O=b", "o=c"]),
+            "ERROR: Option 'O' cannot be specified more than once."
+        );
+    }
+
     #[test]
     fn every_picard_tool_parses_its_whole_argument_surface() {
         for tool in [

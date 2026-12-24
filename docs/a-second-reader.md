@@ -43,6 +43,7 @@ one the index answers for is then picked by querying each reference's first and 
 | --- | --- | --- | --- |
 | `check_terminator_block.txt.gz` | noodles refuses a block: `block data checksum mismatch` | **noodles is stricter than the reference.** The dump corrupts a payload on purpose. htsjdk's `BlockGunzipper` checks CRCs only when asked, and htsjdk-bgzf does the same on purpose | 1 |
 | `apply_vqsr_site_filtering.txt.gz` | `InvalidValue("VQSLOD", InvalidFloat)` | **An input malformed on purpose** (`VQSLOD=nonsense`). htsjdk decodes INFO lazily, and the golden holds the reference's answer | 1 |
+| `hc_resources.txt.gz` | `InvalidValue("AC", InvalidInteger)` and `MissingValue("AC")`, the same for `AN` | **Inputs malformed on purpose** (`AC=4.0`, `AC` with no value, `AN=40,41`, `AN` with no value). htsjdk decodes INFO lazily, and the golden holds GATK's answer to each | 4 |
 | `mutect2_gvcf.txt.gz` | `InvalidValue("AS_MQ", EmptyValue)` | **A gap in the specification, which GATK fills itself.** It writes `AS_MQ=57.52,`, an empty value for `<NON_REF>`. The specification has no empty element, so noodles refuses it; the port writes the reference's bytes | 1 |
 | 15 VCF records | FT: htsjdk-rs `[""]`, noodles `PASS` | **htsjdk-rs's bug.** A genotype `FT=PASS` reads as `Some("")`, where htsjdk's `GenotypeBuilder.filters(emptyList)` leaves `null`. `is_filtered()` agrees with htsjdk; the field does not | 15 |
 

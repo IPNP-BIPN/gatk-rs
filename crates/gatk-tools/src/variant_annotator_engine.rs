@@ -29,6 +29,9 @@
 //! with its FORMAT keys recomputed and sorted, even when nothing was asked for; only a record the
 //! walker skips, over an ambiguous reference base, keeps the file's own genotype text.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use gatk_annotation::allele_pseudo_depth as a_pd;
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_annotation::info_annotation::{AnnotationValue, InfoFieldAnnotation};
@@ -44,7 +47,7 @@ use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::Cardinality;
 use htsjdk_vcf::variant::{Value, VariantContext};
 
-use crate::genotype_gvcfs::{attribute, attribute_int, put, value_of};
+use crate::genotype_gvcfs::{put, qual_by_depth, value_of};
 use crate::genotyping_engine::EngineError;
 
 /// `VCFConstants.DBSNP_KEY`.
@@ -158,7 +161,42 @@ pub struct PedigreeArguments {
     pub depth_threshold: i32,
 }
 
+impl PedigreeArguments {
+    /// `PedigreeAnnotation.getFounderGenotypes`: every genotype, or only the founders' when there are
+    /// founders. Those are looked up by name, and htsjdk's lookup answers with the last genotype of a
+    /// name: a sample that GenotypeGVCFs wrote twice into a record it walks by locus counts once.
+    pub(crate) fn founders<'a>(&self, vc: &'a VariantContext) -> Cow<'a, VariantContext> {
+        if self.founder_ids.is_empty() {
+            return Cow::Borrowed(vc);
+        }
+        // Where the last genotype of each name is: a later one takes the place of an earlier one.
+        let last: HashMap<&str, usize> = (vc.genotypes.iter().enumerate())
+            .map(|(at, genotype)| (genotype.sample_name.as_str(), at))
+            .collect();
+        let mut kept: Vec<usize> = (self.founder_ids.iter())
+            .filter_map(|founder| last.get(founder.as_str()).copied())
+            .collect();
+        kept.sort_unstable();
+        // `--founder-id` may name one sample twice, which the reference's set holds once.
+        kept.dedup();
+        let mut subset = vc.clone();
+        subset.genotypes =
+            GenotypesContext::new(kept.iter().map(|at| vc.genotypes[*at].clone()).collect());
+        Cow::Owned(subset)
+    }
+}
+
 impl Engine {
+    /// Whether an annotation answers from what earlier calls left: see `pseudo_depth`.
+    pub fn remembers(&self) -> bool {
+        self.resolved.iter().any(|e| e.name == "AllelePseudoDepth")
+    }
+
+    /// Whether an annotation may draw from the generator, as a `QD` too high does.
+    pub fn draws(&self) -> bool {
+        (self.resolved.iter()).any(|e| matches!(e.name, "QualByDepth" | "AS_QualByDepth"))
+    }
+
     fn info(&self) -> impl Iterator<Item = &'static Entry> + '_ {
         self.resolved
             .iter()
@@ -395,7 +433,7 @@ impl Engine {
                     put(attributes, &expression.full_name, Value::Str(text));
                 }
                 field => {
-                    let Some(value) = attribute(source, field) else {
+                    let Some(value) = gatk_engine::variant_getters::attribute(source, field) else {
                         continue;
                     };
                     let count = expression.count;
@@ -499,7 +537,7 @@ fn java_length(allele: &Allele) -> usize {
     }
 }
 
-fn to_values(pairs: Vec<(String, AnnotationValue)>) -> Vec<(String, Value)> {
+pub(crate) fn to_values(pairs: Vec<(String, AnnotationValue)>) -> Vec<(String, Value)> {
     pairs
         .into_iter()
         .map(|(key, value)| (key, value_of(value)))
@@ -519,13 +557,11 @@ fn annotate_raw(
     use gatk_annotation::allele_specific_site_statistics as as_site;
     use gatk_annotation::allele_specific_strand_bias::{self as as_sb, AsStrandBias};
     let rank_sum = |kind: AsRankSum| -> Result<Vec<(String, Value)>, EngineError> {
-        Ok(as_rank::annotate_raw_data(kind, vc, Some(site.likelihoods))
-            .map_err(|error| EngineError::Runtime {
-                class: "java.lang.IllegalStateException".to_string(),
-                message: format!("{error:?}"),
-            })?
-            .map(|(key, text)| vec![(key, Value::Str(text))])
-            .unwrap_or_default())
+        Ok(
+            as_rank::annotate_raw_data(kind, vc, Some(site.likelihoods))?
+                .map(|(key, text)| vec![(key, Value::Str(text))])
+                .unwrap_or_default(),
+        )
     };
     let strand_bias = |kind: AsStrandBias| -> Vec<(String, Value)> {
         as_sb::annotate_raw_data(kind, vc, Some(site.likelihoods))
@@ -575,7 +611,7 @@ fn annotate_raw(
     }
 }
 
-fn annotate_info(
+pub(crate) fn annotate_info(
     entry: &Entry,
     vc: &VariantContext,
     site: &Site<'_>,
@@ -583,21 +619,6 @@ fn annotate_info(
     pedigree: &PedigreeArguments,
     flow_order: Option<&str>,
 ) -> Result<Vec<(String, Value)>, EngineError> {
-    // `getFounderGenotypes`: every genotype, or only the founders' when there are founders.
-    let founders_only = |vc: &VariantContext| -> VariantContext {
-        if pedigree.founder_ids.is_empty() {
-            return vc.clone();
-        }
-        let mut subset = vc.clone();
-        subset.genotypes = GenotypesContext::new(
-            vc.genotypes
-                .iter()
-                .filter(|g| pedigree.founder_ids.contains(&g.sample_name))
-                .cloned()
-                .collect(),
-        );
-        subset
-    };
     use gatk_annotation as a;
     let likelihoods = Some(site.likelihoods);
     let from_trait = |annotation: &dyn InfoFieldAnnotation| {
@@ -643,17 +664,17 @@ fn annotate_info(
         "CountNs" => from_trait(&a::coverage::CountNs),
         "Coverage" => from_trait(&a::coverage::Coverage),
         "ExcessHet" => {
-            let founders = founders_only(vc);
+            let founders = pedigree.founders(vc);
             if !founders.genotypes.is_empty() && founders.is_variant() {
                 no_likelihoods(&founders)?;
             }
-            string("ExcessHet", a::heterozygosity::excess_het(&founders))
+            string("ExcessHet", a::heterozygosity::excess_het(&founders)?)
         }
-        "FisherStrand" => from_trait(&a::strand_bias::FisherStrand),
+        "FisherStrand" => to_values(a::strand_bias::FisherStrand.annotate(vc, likelihoods)?),
         "FragmentLength" => per_allele(&a::per_allele::FragmentLength, vc, site)?,
         "GenotypeSummaries" => from_trait(&a::site_statistics::GenotypeSummaries),
         "InbreedingCoeff" => {
-            let founders = founders_only(vc);
+            let founders = pedigree.founders(vc);
             if founders.genotypes.len() >= a::heterozygosity::INBREEDING_MIN_SAMPLES
                 && founders.is_variant()
             {
@@ -661,7 +682,7 @@ fn annotate_info(
             }
             string(
                 "InbreedingCoeff",
-                a::heterozygosity::inbreeding_coeff(&founders),
+                a::heterozygosity::inbreeding_coeff(&founders)?,
             )
         }
         "LikelihoodRankSumTest" => to_values(a::rank_sum::annotate(
@@ -696,14 +717,7 @@ fn annotate_info(
                 likelihoods,
             ))
         }
-        "QualByDepth" => {
-            let raw =
-                attribute(vc, "QUALapprox").map(|_| attribute_int(vc, "QUALapprox", 0) as i32);
-            string(
-                "QD",
-                a::site_statistics::qual_by_depth(vc, likelihoods, raw, random),
-            )
-        }
+        "QualByDepth" => string("QD", qual_by_depth(vc, likelihoods, random)?),
         "RMSMappingQuality" => from_trait(&a::mapping_quality::RmsMappingQuality),
         "RawGtCount" => from_trait(&a::raw_gt_count::RawGtCount),
         "ReadPosRankSumTest" => from_trait(&a::rank_sum::ReadPosRankSumTest),
@@ -717,7 +731,7 @@ fn annotate_info(
             )),
         )],
         "SampleList" => from_trait(&a::sample_list::SampleList),
-        "StrandOddsRatio" => from_trait(&a::strand_bias::StrandOddsRatio),
+        "StrandOddsRatio" => to_values(a::strand_bias::StrandOddsRatio.annotate(vc, likelihoods)?),
         "TandemRepeat" => {
             let (start, bases) = site.window;
             // `Arrays.copyOfRange(refBases, startIndex, refBases.length)`, which refuses a start
@@ -754,7 +768,7 @@ fn annotate_info(
         )],
         "AS_InbreedingCoeff" => string(
             "AS_InbreedingCoeff",
-            a::allele_specific_site_statistics::as_inbreeding_coefficient(vc),
+            a::allele_specific_site_statistics::as_inbreeding_coefficient(vc)?,
         ),
         // `FlowAnnotatorBase`'s members. The flow order is the default `TGCA` here: the reads are
         // not flow based and `--flow-order-for-annotations` is not carried, which is also why
@@ -774,17 +788,17 @@ fn annotate_info(
             pedigree.parent_gq_threshold,
             pedigree.depth_threshold,
         )
+        .ok_or_else(|| EngineError::Runtime {
+            class: "java.lang.IndexOutOfBoundsException".to_string(),
+            message: "Index 1 out of bounds for length 1".to_string(),
+        })?
         .into_iter()
         .map(|(key, ids)| (key, Value::List(ids.into_iter().map(Value::Str).collect())))
         .collect(),
-        "TransmittedSingleton" => a::pedigree::transmitted_singleton(
-            vc,
-            &pedigree.trios,
-            attribute_int(vc, "AC", 0) as i32,
-        )
-        .into_iter()
-        .map(|(key, ids)| (key, Value::List(ids.into_iter().map(Value::Str).collect())))
-        .collect(),
+        "TransmittedSingleton" => a::pedigree::transmitted_singleton(vc, &pedigree.trios)?
+            .into_iter()
+            .map(|(key, ids)| (key, Value::List(ids.into_iter().map(Value::Str).collect())))
+            .collect(),
         "VariantType" | "GcContent" | "HmerIndelLength" | "HmerIndelNuc" | "HmerMotifs"
         | "IndelClassify" | "IndelLength" | "CycleSkipStatus" => {
             flow_values(entry.name, vc, site, flow_order)?
@@ -830,16 +844,12 @@ fn annotate_jumbo_info<E: Clone + PartialEq>(
                 .collect();
             let complexity =
                 ac::annotate_with_event_maps(vc, likelihoods, &by_allele, reference_mode).map_err(
-                    |error| EngineError::Runtime {
-                        class: match error {
-                            ac::ComplexityError::NoCarrier => "java.util.NoSuchElementException",
-                            ac::ComplexityError::NullPointer => "java.lang.NullPointerException",
-                            ac::ComplexityError::NoReference => {
-                                "java.lang.IndexOutOfBoundsException"
-                            }
+                    |error| {
+                        let (class, message) = error.thrown();
+                        EngineError::Runtime {
+                            class: class.to_string(),
+                            message: message.to_string(),
                         }
-                        .to_string(),
-                        message: format!("{error:?}"),
                     },
                 )?;
             Ok(vec![
@@ -882,24 +892,18 @@ fn flow_values(
         bases: site.window.1,
     };
     let computed = flow::annotate(vc, &window, flow_order.unwrap_or(flow::DEFAULT_FLOW_ORDER));
+    let refused = |refusal: flow::Refusal| EngineError::Runtime {
+        class: refusal.java_class().to_string(),
+        message: refusal.message(),
+    };
     if name == "CycleSkipStatus" {
         // Computed whatever the flow order, so a motif list that ran off the window throws; written
         // only with an actual flow order, which the annotation requires.
-        return match computed.cycle_skip {
-            Err(flow::CycleSkipError::MissingMotifList) => Err(EngineError::Runtime {
-                class: "java.lang.NullPointerException".to_string(),
-                message: "Cannot invoke \"java.util.List.get(int)\"".to_string(),
-            }),
-            Err(flow::CycleSkipError::KeyFromNullMotif) => Err(EngineError::Runtime {
-                class: "org.broadinstitute.hellbender.exceptions.GATKException".to_string(),
-                message: "baseArrayToKey periodGuard tripped".to_string(),
-            }),
-            Ok(css) if flow_order.is_some() => Ok(vec![(
-                "X_CSS".to_string(),
-                Value::List(css.into_iter().map(Value::Str).collect()),
-            )]),
-            Ok(_) => Ok(Vec::new()),
-        };
+        let css = computed.cycle_skip.map_err(refused)?;
+        let css = Value::List(css.into_iter().map(Value::Str).collect());
+        return Ok((flow_order.map(|_| ("X_CSS".to_string(), css)))
+            .into_iter()
+            .collect());
     }
     let strings = |values: &[String]| Value::List(values.iter().cloned().map(Value::Str).collect());
     let optional_strings = |values: &[Option<String>]| {
@@ -923,48 +927,37 @@ fn flow_values(
                     .collect(),
             ),
         )),
-        "HmerIndelLength" => out.push((
-            "X_HIL".to_string(),
-            Value::List(
-                computed
-                    .hmer_indel_length
-                    .iter()
-                    .map(|n| Value::Int(i64::from(*n)))
-                    .collect(),
-            ),
-        )),
-        "HmerIndelNuc" => out.push((
-            "X_HIN".to_string(),
-            optional_strings(&computed.hmer_indel_nuc),
-        )),
+        "HmerIndelLength" => {
+            if let Some(hmer) = computed.hmer.map_err(refused)? {
+                let lengths = hmer.length.iter().map(|n| Value::Int(i64::from(*n)));
+                out.push(("X_HIL".to_string(), Value::List(lengths.collect())));
+            }
+        }
+        "HmerIndelNuc" => {
+            if let Some(hmer) = computed.hmer.map_err(refused)? {
+                out.push(("X_HIN".to_string(), optional_strings(&hmer.nuc)));
+            }
+        }
         "HmerMotifs" => {
             if let Some(left) = &computed.left_motif {
                 out.push(("X_LM".to_string(), strings(left)));
             }
-            if let Some(right) = &computed.right_motif {
+            if let Some(right) = &computed.right_motif.map_err(refused)? {
                 out.push(("X_RM".to_string(), optional_strings(right)));
             }
         }
         "GcContent" => {
             if let Some(gc) = computed.gc_content {
-                out.push(("X_GCC".to_string(), Value::Str(java_float_string(gc))));
+                let text = jmath::to_string::float_to_string(gc);
+                out.push(("X_GCC".to_string(), Value::Str(text)));
             }
         }
         _ => {
-            if let Some(kind) = computed.variant_type {
-                out.push(("VARIANT_TYPE".to_string(), Value::Str(kind)));
-            }
+            let kind = computed.variant_type.map_err(refused)?;
+            out.push(("VARIANT_TYPE".to_string(), Value::Str(kind)));
         }
     }
     Ok(out)
-}
-
-/// `Float.toString`, which the encoder reaches for a `Float` attribute.
-fn java_float_string(value: f32) -> String {
-    if value == value.trunc() && value.abs() < 1e7 {
-        return format!("{value:.1}");
-    }
-    format!("{value}")
 }
 
 /// `GenotypeUtils.computeDiploidGenotypeCounts`' refusal of a called genotype with a GQ and no

@@ -105,11 +105,11 @@ public class CramOutputDump {
     /** The corpus's reads sorted by name, a header that is not coordinate-sorted over the same reference. */
     static void writeQueryname(final Path input, final Path output) throws Exception {
         try (final htsjdk.samtools.SamReader reader = htsjdk.samtools.SamReaderFactory.makeDefault()
-                .open(input.toFile())) {
+                .open(input)) {
             final htsjdk.samtools.SAMFileHeader header = reader.getFileHeader().clone();
             header.setSortOrder(htsjdk.samtools.SAMFileHeader.SortOrder.queryname);
             try (final htsjdk.samtools.SAMFileWriter writer = new htsjdk.samtools.SAMFileWriterFactory()
-                    .makeBAMWriter(header, false, output.toFile())) {
+                    .makeBAMWriter(header, false, output)) {
                 for (final htsjdk.samtools.SAMRecord record : reader) {
                     writer.addAlignment(record);
                 }

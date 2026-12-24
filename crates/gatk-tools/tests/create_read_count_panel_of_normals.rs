@@ -583,6 +583,26 @@ fn a_surviving_zero_is_imputed_to_its_intervals_median() {
     assert!(zeros(&left.values) >= zeros(&imputed.values));
 }
 
+/// A panel's only sample is its own median everywhere, and 0/0 where it counts nothing: its zeros are
+/// no zeros to the filters, and the medians leave them out.
+#[test]
+fn a_panel_of_one_sample_that_has_zeros_keeps_every_interval() {
+    let counts = Matrix::new(&[vec![4.0, 0.0, 2.0, 0.0, 4.0]]);
+    let arguments = Arguments {
+        minimum_interval_median_percentile: 0.0,
+        ..Arguments::default()
+    };
+    let panel = preprocess(&counts, &arguments);
+    assert_eq!(
+        panel.panel_interval_fractional_medians,
+        [0.4, 0.0, 0.2, 0.0, 0.4]
+    );
+    let mut values = panel.values;
+    assert_eq!(standardize(&mut values), Ok(()));
+    assert_eq!(values.row(0)[0], 0.0);
+    assert!(values.row(0)[1].is_nan());
+}
+
 /// The decomposition reconstructs the panel it was given: U S V' with V = P'U S^-1 recovered as
 /// the panel's own projection, on a full-rank 3 x 4 panel.
 #[test]

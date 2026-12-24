@@ -16,6 +16,8 @@
 //! `org.broadinstitute.hellbender.tools.walkers.vqsr.scalable.data.LabeledVariantAnnotationsDatum`
 //! in GATK 4.6.2.0.
 
+use htsjdk_vcf::attributes::parse_vcf_double;
+use htsjdk_vcf::genotype_likelihoods::parse_java_double;
 use std::collections::{BTreeMap, BTreeSet};
 
 // ================================================================================================
@@ -68,7 +70,7 @@ pub enum ContextType {
 pub fn is_symbolic(allele: &str) -> bool {
     // `Allele.wouldBeSymbolicAllele` answers false for anything one base long, so a spanning
     // deletion `*` is NOT symbolic: beside a SNP it makes a multiallelic SNP, not a MIXED site.
-    allele.len() > 1 && (allele.starts_with('<') || allele.contains('[') || allele.contains(']'))
+    htsjdk_vcf::allele::would_be_symbolic(allele.as_bytes())
 }
 
 /// `typeOfBiallelicVariant`, which is the whole of the type determination for one alternate.
@@ -190,9 +192,10 @@ pub fn decode_annotation(
             // The allele is not one of this record's, which is a refusal rather than a NaN.
             return f64::NAN;
         };
-        values.get(index).and_then(|v| parse_double(v))
+        values.get(index).and_then(|text| parse_java_double(text))
     } else {
-        record.attribute(name).and_then(parse_double)
+        let text = record.attribute(name);
+        text.and_then(|text| parse_vcf_double(text).ok())
     };
     match value {
         // An infinity is turned into a NaN, so the matrix carries no infinities at all.
@@ -200,12 +203,6 @@ pub fn decode_annotation(
         Some(value) => value,
         None => f64::NAN,
     }
-}
-
-/// `getAttributeAsDouble`, whose failures all become the default rather than a refusal.
-fn parse_double(text: &str) -> Option<f64> {
-    // `Double.parseDouble` accepts these three spellings, which Rust's parser also accepts.
-    text.trim().parse::<f64>().ok()
 }
 
 // ================================================================================================

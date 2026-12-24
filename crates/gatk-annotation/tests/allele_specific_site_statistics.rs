@@ -505,7 +505,7 @@ fn every_heterozygosity_count_and_coefficient_matches_the_reference() {
                 None => (rest, ""),
             };
             let vc = ic_context(label);
-            let ours = match as_inbreeding_coefficient(&vc) {
+            let ours = match as_inbreeding_coefficient(&vc).expect("every PL") {
                 None => String::new(),
                 Some(value) => format!("AS_InbreedingCoeff={value}[java.lang.String]"),
             };
@@ -515,7 +515,7 @@ fn every_heterozygosity_count_and_coefficient_matches_the_reference() {
             let fields: Vec<&str> = rest.split('\t').collect();
             let label = fields[0];
             let vc = ic_context(label);
-            let ours = heterozygosity_counts(&vc);
+            let ours = heterozygosity_counts(&vc).expect("every PL");
             assert_eq!(
                 ours.sample_count.to_string(),
                 fields[1],

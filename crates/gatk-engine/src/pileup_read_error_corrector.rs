@@ -1,5 +1,5 @@
 //! `--error-correction-log-odds`, ported from `tools.walkers.haplotypecaller.PileupReadErrorCorrector`
-//! (GATK 4.6.2.0).
+//! (GATK 4.7.0.0).
 //!
 //! Before assembly, a copy of the region's reads is piled up locus by locus. At each locus the
 //! plurality of A, C, G and T (the first of a tie, in that order) stands for the reference, and
@@ -44,7 +44,11 @@ pub fn correct_reads(
         reads,
         samples,
         header,
-        LocusIteratorOptions::default(),
+        // Unlike a walker's pileup, a read with the locus deleted is no evidence against the base.
+        LocusIteratorOptions {
+            include_deletions: false,
+            include_ns: false,
+        },
         states,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -125,4 +129,46 @@ pub fn correct_reads(
         }
     }
     Ok(corrected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use htsjdk_bam::header::{ReadGroup, SequenceRecord};
+    use htsjdk_bam::tag::{Tag, TagValue, Tags};
+
+    /// `Mutect2IntegrationTest.testDreamTumorNormal[3]`: reads that skip a locus are not in its
+    /// pileup, so they do not keep a lone mismatch there from being corrected.
+    #[test]
+    fn a_deletion_is_no_evidence_for_a_mismatch() {
+        let mut header = SamHeader::default();
+        header.sequences.push(SequenceRecord::new("chr1", 100));
+        let mut group = ReadGroup::new("g");
+        group.attributes.set("SM", "s");
+        header.read_groups.push(group);
+        let read = |name: String, cigar: &str, bases: &[u8]| {
+            let mut tags = Tags::new();
+            tags.insert(Tag::new(b"RG"), TagValue::Str("g".to_string()));
+            BamRecord {
+                read_name: name,
+                reference_index: 0,
+                alignment_start: 10,
+                mapping_quality: 60,
+                cigar: htsjdk_bam::text_parse::parse_cigar(cigar).expect("a cigar"),
+                read_bases: bases.to_vec(),
+                base_qualities: vec![20; bases.len()],
+                tags,
+                ..Default::default()
+            }
+        };
+        let mut reads: Vec<BamRecord> = (0..12)
+            .map(|n| read(format!("r{n}"), "11M", b"AAAAAAAAAAA"))
+            .collect();
+        reads.extend((0..8).map(|n| read(format!("d{n}"), "4M3D4M", b"AAAAAAAA")));
+        reads.push(read("m".to_string(), "11M", b"AAAAACAAAAA"));
+        let corrected = correct_reads(&reads, &header, 3.0).expect("corrected reads");
+        let last = corrected.last().expect("the mismatch");
+        assert_eq!(last.read_bases, b"AAAAAAAAAAA");
+        assert_eq!(last.base_qualities[5], GOOD_QUAL);
+    }
 }

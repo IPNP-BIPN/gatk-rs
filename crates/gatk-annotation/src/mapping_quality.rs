@@ -89,6 +89,33 @@ pub enum RawMqError {
     Malformed { raw: String },
 }
 
+/// What the user is shown. Both are `UserException.BadInput`, status 2, the malformed number too,
+/// because the Java catches it to say which annotation it was in:
+///
+/// ```java
+/// } catch (final NumberFormatException e) {
+///     throw new UserException.BadInput("malformed " + GATKVCFConstants.RAW_MAPPING_QUALITY_WITH_DEPTH_KEY + " annotation: " + rawDataString);
+/// }
+/// ```
+///
+/// `BadInput`'s constructor puts `Bad input: ` in front of what it is given.
+impl RawMqError {
+    pub fn class(&self) -> &'static str {
+        "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            RawMqError::WrongNumberOfValues { found } => format!(
+                "Bad input: Raw value for annotation has {found} values, expected {NUM_LIST_ENTRIES}"
+            ),
+            RawMqError::Malformed { raw } => {
+                format!("Bad input: malformed RAW_MQandDP annotation: {raw}")
+            }
+        }
+    }
+}
+
 /// `RMSMappingQuality.calculateRawData`: the `(sum of squares, reads used)` tuple, over every
 /// sample's reads in matrix order.
 ///
@@ -117,6 +144,11 @@ pub fn raw_mapping_quality_data(likelihoods: &AlleleLikelihoods<BamRecord>) -> (
 ///
 /// The division is `long / (double)` and the square root is `Math.sqrt`, which IEEE-754 requires
 /// to be correctly rounded, so it is the one function in this file that needs no oracle.
+/// `RMSMappingQuality.finalizeRawMQ`'s deprecated branch: `sqrt(RAW_MQ / MQ_DP)`, formatted.
+pub fn rms_from_deprecated(square_sum: f64, num_of_reads: i32) -> String {
+    format_decimals(jmath::math::sqrt(square_sum / f64::from(num_of_reads)), 2)
+}
+
 pub fn rms_from_tuple(sum_of_squares: i64, num_of_reads: i64) -> String {
     format_decimals(
         jmath::math::sqrt(sum_of_squares as f64 / num_of_reads as f64),

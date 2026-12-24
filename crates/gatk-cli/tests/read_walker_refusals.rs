@@ -235,6 +235,83 @@ fn the_statuses_are_the_reference_ones() {
     assert!(cannot_read("/x", false).ends_with("file:///x"));
 }
 
+/// Reads of two samples: `MetadataUtils.readSampleName` refuses them, and the writer of
+/// `ReadAnonymizer`, which is told that its reads are not sorted, puts those of one start in
+/// htsjdk's order: the forward strand first, then the name. By reading the Java.
+#[test]
+fn reads_of_two_samples_are_refused_or_put_in_order() {
+    let dir = scratch("two-samples");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let outcome = gatk_cli::run(&args);
+        (outcome.status, outcome.stderr)
+    };
+    let mut sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:100\n".to_string();
+    sam += "@RG\tID:x\tSM:a\n@RG\tID:y\tSM:b\n";
+    for (name, flags, start, group) in [
+        ("c", 0, 1, "x"),
+        ("a", 16, 1, "y"),
+        ("b", 0, 1, "x"),
+        ("d", 0, 9, "y"),
+    ] {
+        let place = format!("{flags}\tchr1\t{start}\t60\t4M\t*\t0\t0");
+        sam += &format!("{name}\t{place}\tACGT\tIIII\tRG:Z:{group}\n");
+    }
+    let dictionary = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100\n";
+    for (name, text) in [
+        ("in.sam", &sam[..]),
+        ("ref.fasta", &format!(">chr1\n{}\n", "ACGT".repeat(25))),
+        ("ref.fasta.fai", "chr1\t100\t6\t100\t101\n"),
+        ("ref.dict", dictionary),
+    ] {
+        std::fs::write(path(name), text).expect("the fixture");
+    }
+    let (reads, reference) = (path("in.bam"), path("ref.fasta"));
+    let (status, stderr) = run(&["PrintReads", "-I", &path("in.sam"), "-O", &reads]);
+    assert_eq!(status, 0, "{stderr}");
+
+    let given = ["-I", &reads, "-R", &reference, "-L", "chr1", "-O"];
+    let counts = path("counts.tsv");
+    let (status, stderr) = run(&[&["CollectAllelicCounts"], &given[..], &[&counts]].concat());
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = "java.lang.IllegalArgumentException: The input header contains more than one \
+                   unique sample name: a, b";
+    assert!(stderr.contains(refusal), "{stderr}");
+
+    // The two ways to the output: records as they come, and a finished text.
+    let (bam, text) = (path("out.bam"), path("out.sam"));
+    let (status, stderr) = run(&[&["ReadAnonymizer"], &given[..], &[&bam]].concat());
+    assert_eq!(status, 0, "{stderr}");
+    let (status, stderr) = run(&["PrintReads", "-I", &bam, "-O", &path("back.sam")]);
+    assert_eq!(status, 0, "{stderr}");
+    let (status, stderr) = run(&[&["ReadAnonymizer"], &given[..], &[&text]].concat());
+    assert_eq!(status, 0, "{stderr}");
+    for output in [path("back.sam"), text] {
+        let text = std::fs::read_to_string(&output).expect("the output");
+        let names: Vec<&str> = (text.lines())
+            .filter(|line| !line.starts_with('@'))
+            .map(|line| line.split('\t').next().expect("a name"))
+            .collect();
+        assert_eq!(names, ["b", "c", "a", "d"], "{output}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `TransferReadTags` is a `GATKTool`, whose parser lets `--input` out: it stops where it asks for the
+/// reads, before the unmapped ones are opened. Class, message and status are GATK 4.7.0.0's.
+#[test]
+fn a_missing_input_the_parser_lets_out_is_refused_by_the_tool() {
+    let line = "TransferReadTags --unmapped-sam none.bam --read-tags XX -O none.out.bam";
+    let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+    let run = gatk_cli::run(&args);
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    let refusal =
+        "org.broadinstitute.hellbender.exceptions.GATKException: Attempted to retrieve null \
+                   reads!";
+    assert!(run.stderr.contains(refusal), "{}", run.stderr);
+}
+
 /// A CRAM's reference must hold every contig of the reads, which is asked with the other
 /// dictionaries: after the master's, and after the intervals. The answers are GATK 4.7.0.0's over
 /// the same files.
@@ -299,5 +376,19 @@ fn a_crams_reference_is_checked_where_gatk_checks_it() {
         let run = run(line);
         assert_eq!(run.status, main_entry::exit_status(Failure::User), "{line}");
         assert!(run.stderr.contains(refusal), "{line}: {}", run.stderr);
+    }
+
+    // A variant walker asks for the reads at a variant: with none to apply, no container is decoded
+    // and the reference is not asked for a contig it lacks. Found by the fuzzer (CI run 51471346784).
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=100>\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    std::fs::write(dir.join("none.vcf"), header).expect("the fixture");
+    for tool in ["AnnotateVcfWithBamDepth", "CalculateMixingFractions"] {
+        let line = format!(
+            "{tool} -I reads.cram -R other.fasta -V none.vcf -O out.vcf \
+             --disable-sequence-dictionary-validation true"
+        );
+        let run = run(&line);
+        assert_eq!(run.status, 0, "{line}: {}", run.stderr);
     }
 }

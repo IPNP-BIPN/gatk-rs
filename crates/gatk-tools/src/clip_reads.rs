@@ -79,11 +79,13 @@
 //! `String.format("%.2f", 0.0 / 0)` prints in Java and what
 //! [`gatk_engine::java_format::format_decimals`] prints here.
 
+use std::cell::{Cell, RefCell};
+
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 
-use gatk_engine::clipping::{ClipError, ClippingOp, ClippingRepresentation, ReadClipper};
+use gatk_engine::clipping::{clip_read_owned, ClipError, ClippingOp, ClippingRepresentation};
 use gatk_engine::java_exception::at;
 use gatk_engine::java_format::format_decimals;
 use gatk_engine::read;
@@ -297,6 +299,16 @@ impl ClippingData {
             .map(|index| self.seq_clip_counts[index].1)
     }
 
+    /// `accumulate`: one read of `examined_bases`, and what was clipped of it when something was.
+    fn count(&mut self, examined_bases: i32, clipped: Option<&ClippingData>) {
+        self.n_total_reads += 1;
+        self.n_total_bases += i64::from(examined_bases);
+        if let Some(data) = clipped {
+            self.n_clipped_reads += 1;
+            self.add_data(data);
+        }
+    }
+
     pub fn inc_n_q_clipped_bases(&mut self, n: i32) {
         self.n_q_clipped_bases += n as i64;
         self.n_clipped_bases += n as i64;
@@ -411,29 +423,53 @@ fn strand_aware_positions(read: &BamRecord, start: i32, stop: i32) -> (i32, i32)
     }
 }
 
+/// The scan of `clipBadQualityScores` over `qualities` from the last machine cycle on: how many of
+/// them the tail with the greatest sum holds, or `None` where every sum is below zero.
+fn longest_bad_tail<'a>(qualities: impl Iterator<Item = &'a u8>, threshold: i32) -> Option<usize> {
+    let (mut clip_sum, mut most, mut longest) = (0i32, 0i32, None);
+    for (before, quality) in qualities.enumerate() {
+        clip_sum += threshold - i32::from(*quality as i8);
+        // `>=`, not `>`: a plateau moves the clip point on, so the longest tail at the maximum wins
+        // rather than the first one to reach it.
+        if clip_sum >= most {
+            most = clip_sum;
+            longest = Some(before + 1);
+        }
+    }
+    longest
+}
+
 /// `clipBadQualityScores`: BWA's trimming scan, walked in machine-cycle order.
 fn clip_bad_quality_scores(
     read: &BamRecord,
     threshold: i32,
     data: &mut ClippingData,
 ) -> Option<ClippingOp> {
-    let read_len = read.read_bases.len() as i32;
+    let read_len = read.read_bases.len();
     let reverse = read::is_reverse_strand(read);
-    let (mut clip_sum, mut last_max, mut clip_point) = (0i32, -1i32, -1i32);
-    for i in (0..read_len).rev() {
-        let base_index = if reverse { read_len - i - 1 } else { i };
-        let qual = i32::from(at(&read.base_qualities, base_index) as i8);
-        clip_sum += threshold - qual;
-        // `>= lastMax`, not `>`: a plateau moves the clip point on, so the longest tail at the
-        // maximum wins rather than the first one to reach it.
-        if clip_sum >= 0 && clip_sum >= last_max {
-            last_max = clip_sum;
-            clip_point = base_index;
-        }
+    let qualities = &read.base_qualities;
+    if qualities.len() < read_len {
+        // The first one the scan would find missing.
+        let missing = if reverse {
+            qualities.len()
+        } else {
+            read_len - 1
+        };
+        at(qualities, missing as i32);
     }
-    if clip_point == -1 {
-        return None;
-    }
+    let qualities = &qualities[..read_len];
+    // How many bases the tail to clip holds.
+    let clipped = if reverse {
+        longest_bad_tail(qualities.iter(), threshold)
+    } else {
+        longest_bad_tail(qualities.iter().rev(), threshold)
+    };
+    let (read_len, clipped) = (read_len as i32, clipped? as i32);
+    let clip_point = if reverse {
+        clipped - 1
+    } else {
+        read_len - clipped
+    };
     let (start, stop) = if reverse {
         (0, clip_point)
     } else {
@@ -543,9 +579,12 @@ fn add_adapter_tag(read: &mut BamRecord, tag: &[u8; 2]) {
     read.tags.insert(Tag::new(tag), TagValue::Str(next));
 }
 
-/// `clipAdapter`: the ops, and the tags written onto the read.
-fn clip_adapter(read: &mut BamRecord, data: &mut ClippingData) -> Vec<ClippingOp> {
-    let mut ops = Vec::new();
+/// `clipAdapter`: the ops, and the tags to write onto the read.
+fn clip_adapter(
+    read: &BamRecord,
+    data: &mut ClippingData,
+) -> (Vec<ClippingOp>, Vec<&'static [u8; 2]>) {
+    let (mut ops, mut tags) = (Vec::new(), Vec::new());
     let length = read.read_bases.len() as i32;
     let xf = attribute_as_integer(read, FIVE_PRIME_ADAPTER_LOCATION_TAG);
     let xt = attribute_as_integer(read, THREE_PRIME_ADAPTER_LOCATION_TAG);
@@ -559,14 +598,14 @@ fn clip_adapter(read: &mut BamRecord, data: &mut ClippingData) -> Vec<ClippingOp
             stop: length,
         });
         data.inc_n_adapter_clipped_bases(length);
-        return ops;
+        return (ops, tags);
     }
     if let Some(xt) = xt.filter(|xt| *xt <= length) {
         ops.push(ClippingOp {
             start: xt - 1,
             stop: length,
         });
-        add_adapter_tag(read, THREE_PRIME_TRIMMING_TAG);
+        tags.push(THREE_PRIME_TRIMMING_TAG);
         data.inc_n_adapter_clipped_bases(length - xt + 1);
     }
     if let Some(xf) = xf.filter(|xf| *xf > 1) {
@@ -575,11 +614,47 @@ fn clip_adapter(read: &mut BamRecord, data: &mut ClippingData) -> Vec<ClippingOp
             start: 0,
             stop: xf - 2,
         });
-        add_adapter_tag(read, FIVE_PRIME_TRIMMING_TAG);
+        tags.push(FIVE_PRIME_TRIMMING_TAG);
         // `xf`, not `xf - 1`: the reference counts one more base than the op it just built covers.
         data.inc_n_adapter_clipped_bases(xf);
     }
-    ops
+    (ops, tags)
+}
+
+/// What the four clippers make of a read, which they only look at.
+struct Ops {
+    ops: Vec<ClippingOp>,
+    /// Those `clipAdapter` writes, none without an op.
+    tags: Vec<&'static [u8; 2]>,
+    data: ClippingData,
+}
+
+/// The four run in this order, and `clipRead` applies the ops in the order they were added against
+/// a read each previous op has already shortened.
+fn ops_of(
+    read: &BamRecord,
+    sequences: &[SeqToClip],
+    cycles: Option<&Vec<(i32, i32)>>,
+    arguments: &ClipArguments,
+) -> Ops {
+    let mut data = ClippingData::new(sequences);
+    let mut ops = Vec::new();
+    ops.extend(clip_bad_quality_scores(
+        read,
+        arguments.q_trimming_threshold,
+        &mut data,
+    ));
+    if let Some(cycles) = cycles {
+        ops.extend(clip_cycles(read, cycles, &mut data));
+    }
+    ops.extend(clip_sequences(read, sequences, &mut data));
+    let mut tags = Vec::new();
+    if arguments.clip_adapter {
+        let (adapter, written) = clip_adapter(read, &mut data);
+        ops.extend(adapter);
+        tags = written;
+    }
+    Ops { ops, tags, data }
 }
 
 /// What one read's pass through `apply` produced.
@@ -597,18 +672,17 @@ pub struct Clipped {
 
 /// `apply` for one read, minus the write and the accumulation.
 ///
-/// The reference builds the `ReadClipper` first and mutates its read through `getRead()` when the
-/// adapter clipper writes a tag. Here the ops are built against the read, the tags are written to
-/// the copy, and the clipper is constructed from that copy last. The two are the same because no op
-/// depends on a tag and no representation reads one: the tags decide the ops, never the reverse.
+/// The reference mutates the `ReadClipper`'s read through `getRead()` when the adapter clipper writes
+/// a tag. Here the tags are written once every op is built, which is the same: no op depends on one
+/// of them and no representation reads one.
 pub fn clip_one(
-    read: &BamRecord,
+    read: BamRecord,
     header: Option<&SamHeader>,
     sequences: &[SeqToClip],
     cycles: Option<&Vec<(i32, i32)>>,
     arguments: &ClipArguments,
 ) -> Result<Clipped, ClipReadsError> {
-    let mut working = read.clone();
+    let mut working = read;
     if matches!(
         arguments.clipping_representation,
         ClippingRepresentation::HardclipBases | ClippingRepresentation::RevertSoftclippedBases
@@ -616,30 +690,17 @@ pub fn clip_one(
         working = gatk_engine::clipping::revert_soft_clipped_bases(&working, header)?;
     }
 
-    let mut data = ClippingData::new(sequences);
-    let mut ops = Vec::new();
-    // The four run in this order, and `clipRead` applies the ops in the order they were added
-    // against a read each previous op has already shortened.
-    if let Some(op) = clip_bad_quality_scores(&working, arguments.q_trimming_threshold, &mut data) {
-        ops.push(op);
-    }
-    if let Some(cycles) = cycles {
-        ops.extend(clip_cycles(&working, cycles, &mut data));
-    }
-    ops.extend(clip_sequences(&working, sequences, &mut data));
-    if arguments.clip_adapter {
-        ops.extend(clip_adapter(&mut working, &mut data));
-    }
-
+    let Ops { ops, tags, data } = ops_of(&working, sequences, cycles, arguments);
     let examined_bases = working.read_bases.len() as i32;
     let was_clipped = !ops.is_empty();
-    let mut clipper = ReadClipper::new(&working, header);
-    for op in ops {
-        clipper.add_op(op);
+    for tag in tags {
+        add_adapter_tag(&mut working, tag);
     }
-    let clipped = clipper.clip_read(arguments.clipping_representation)?;
+    for op in ops {
+        working = clip_read_owned(working, header, op, arguments.clipping_representation)?;
+    }
     Ok(Clipped {
-        read: clipped,
+        read: working,
         data,
         was_clipped,
         examined_bases,
@@ -697,7 +758,7 @@ pub fn clip_reads_with(
 
     let mut accumulator = ClippingData::new(&sequences);
     let mut records = Vec::with_capacity(traversed.len());
-    for record in &traversed {
+    for record in traversed {
         if let Some(name) = &arguments.only_do_read {
             if &record.read_name != name {
                 continue;
@@ -716,12 +777,10 @@ pub fn clip_reads_with(
         if clipped.read.read_bases.len() as i32 >= arguments.min_read_length {
             records.push(clipped.read);
         }
-        accumulator.n_total_reads += 1;
-        accumulator.n_total_bases += clipped.examined_bases as i64;
-        if clipped.was_clipped {
-            accumulator.n_clipped_reads += 1;
-            accumulator.add_data(&clipped.data);
-        }
+        accumulator.count(
+            clipped.examined_bases,
+            clipped.was_clipped.then_some(&clipped.data),
+        );
     }
 
     if !presorted(arguments.clipping_representation) {
@@ -744,7 +803,8 @@ pub fn clip_reads_with(
 /// [`clip_reads_with`] written to `path` as the reads come, which holds neither the traversal nor
 /// the BAM; the reads of a representation that can move one are sorted.
 /// The first refusal, the traversal's or a clip's, leaves `path` as it was. Returns what was
-/// written and the statistics file's text.
+/// written and the statistics file's text. See [`crate::sam_output::copy_to`] for what a `lean`
+/// filter is.
 #[allow(clippy::too_many_arguments)]
 pub fn clip_reads_to(
     path: &std::path::Path,
@@ -752,6 +812,8 @@ pub fn clip_reads_to(
     options: &Options,
     arguments: &ClipArguments,
     filter: &dyn Fn(&BamRecord) -> bool,
+    lean: Option<&'static [[u8; 2]]>,
+    tmp_dir: &std::path::Path,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
@@ -760,6 +822,51 @@ pub fn clip_reads_to(
     let cycles = arguments.cycles().map_err(RewriteError::Refusal)?;
     let sequences = arguments.sequences_to_clip();
     let source_header = source.header();
+    let header = header_for_sam_writer(source_header, TOOL_NAME, options);
+    let index = options.create_output_bam_index;
+    if presorted(arguments.clipping_representation) {
+        // These write over a read's bases and qualities and leave its length, so that a read is
+        // counted, and dropped for being short, before it is clipped. One with no op is copied.
+        let accumulator = RefCell::new(ClippingData::new(&sequences));
+        let untouched = Cell::new(false);
+        let named = |read: &BamRecord| {
+            let only = arguments.only_do_read.as_ref();
+            only.is_none_or(|name| &read.read_name == name)
+        };
+        let kept = |read: &BamRecord| {
+            if !filter(read) || !named(read) {
+                return false;
+            }
+            let found = ops_of(read, &sequences, cycles.as_ref(), arguments);
+            untouched.set(found.ops.is_empty());
+            let length = read.read_bases.len() as i32;
+            let clipped = (!found.ops.is_empty()).then_some(&found.data);
+            accumulator.borrow_mut().count(length, clipped);
+            length >= arguments.min_read_length
+        };
+        let written = crate::sam_output::copy_to(
+            path,
+            &header,
+            source,
+            &options.intervals,
+            &kept,
+            // A sequence is looked for in the bases, and an adapter's place in the tags.
+            lean.filter(|_| sequences.is_empty() && !arguments.clip_adapter),
+            |read| untouched.get().then_some(read.flags),
+            |read| {
+                let whole = std::mem::take(read);
+                let cycles = cycles.as_ref();
+                *read = clip_one(whole, Some(source_header), &sequences, cycles, arguments)?.read;
+                Ok(())
+            },
+            index,
+            level,
+            deflater,
+            md5,
+        )?;
+        let accumulator = accumulator.into_inner();
+        return Ok((written, accumulator.to_text(arguments.clip_adapter)));
+    }
     let traversed = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
         .map_err(RewriteError::Traversal)?;
     let mut accumulator = ClippingData::new(&sequences);
@@ -777,7 +884,7 @@ pub fn clip_reads_to(
             return None;
         }
         let clipped = match clip_one(
-            &record,
+            record,
             Some(source_header),
             &sequences,
             cycles.as_ref(),
@@ -790,24 +897,17 @@ pub fn clip_reads_to(
                 return Some(Err(crate::sam_output::refused()));
             }
         };
-        accumulator.n_total_reads += 1;
-        accumulator.n_total_bases += clipped.examined_bases as i64;
-        if clipped.was_clipped {
-            accumulator.n_clipped_reads += 1;
-            accumulator.add_data(&clipped.data);
-        }
+        accumulator.count(
+            clipped.examined_bases,
+            clipped.was_clipped.then_some(&clipped.data),
+        );
         (clipped.read.read_bases.len() as i32 >= arguments.min_read_length)
             .then_some(Ok(clipped.read))
     });
-    let header = header_for_sam_writer(source_header, TOOL_NAME, options);
-    let index = options.create_output_bam_index;
-    let written = if presorted(arguments.clipping_representation) {
-        crate::sam_output::write_bam_file(path, &header, clipped, index, level, deflater, md5)
-    } else {
-        crate::sam_output::sorted_as_written(&header, clipped).and_then(|records| {
+    let written =
+        crate::sam_output::sorted_as_written(&header, clipped, tmp_dir).and_then(|records| {
             crate::sam_output::write_bam_file(path, &header, records, index, level, deflater, md5)
-        })
-    };
+        });
     let written = crate::sam_output::rewritten(written, refusal)?;
     Ok((written, accumulator.to_text(arguments.clip_adapter)))
 }
@@ -841,7 +941,7 @@ mod tests {
     fn clip(record: &BamRecord, arguments: &ClipArguments) -> Clipped {
         let sequences = arguments.sequences_to_clip();
         let cycles = arguments.cycles().unwrap();
-        clip_one(record, None, &sequences, cycles.as_ref(), arguments).unwrap()
+        clip_one(record.clone(), None, &sequences, cycles.as_ref(), arguments).unwrap()
     }
 
     #[test]

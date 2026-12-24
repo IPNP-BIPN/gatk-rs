@@ -41,8 +41,8 @@
 //! accumulates the data they would consume.
 
 use crate::allele_fraction_cluster::{
-    double_stream_sum, learn_beta_binomial, learn_binomial, AlleleFractionCluster,
-    BetaDistributionShape, Datum, ShapeError,
+    double_stream_sum, learn_beta_binomial, learn_binomial, log_odds_correction,
+    AlleleFractionCluster, BetaDistributionShape, Datum, ShapeError,
 };
 use crate::java_format::format_decimals;
 use crate::java_hash::hash_map_order;
@@ -132,6 +132,9 @@ impl Default for PriorArguments {
 pub enum RecordError {
     /// `Utils.validateArg`: `tumorADs must have one entry per allele including the ref allele`.
     AlleleDepthsMismatched,
+    /// `get(i)` of the probabilities, one per alternate that is not symbolic, by the index of the
+    /// alternate among all of them.
+    IndexOutOfBounds { index: usize, length: usize },
 }
 
 /// One alternate allele of a record, as much of it as this model looks at.
@@ -166,6 +169,21 @@ pub struct SomaticClusteringModel {
     obvious_artifact_count: i32,
     /// `clustersHaveBeenInitialized`: the quantile initialisation runs once and never again.
     clusters_have_been_initialized: bool,
+    /// The per-cluster answers already computed for a pair of counts.
+    cache: std::cell::RefCell<LikelihoodCache>,
+}
+
+/// What the clusters answered for a pair of counts, kept while their shapes and weights stay
+/// what they were: every entry is a pure function of the counts and those, so a hit is the same
+/// double the computation would give.
+#[derive(Debug, Clone, Default)]
+struct LikelihoodCache {
+    /// The shapes and weights, as bits, the entries were computed under.
+    state: Vec<u64>,
+    /// `cluster_log_likelihoods(total, alt)`.
+    log_likelihoods: std::collections::HashMap<(i32, i32), Vec<f64>>,
+    /// `logOddsCorrection(FLAT, shape, alt, ref)` per cluster, keyed by `(alt, ref)`.
+    corrections: std::collections::HashMap<(i32, i32), Vec<f64>>,
 }
 
 impl SomaticClusteringModel {
@@ -207,6 +225,7 @@ impl SomaticClusteringModel {
             data: Vec::new(),
             obvious_artifact_count: 0,
             clusters_have_been_initialized: false,
+            cache: Default::default(),
         }
     }
 
@@ -270,7 +289,42 @@ impl SomaticClusteringModel {
         log_sum_exp(&self.cluster_log_likelihoods(total_count, alt_count))
     }
 
+    /// The cache, emptied first if the clusters or their weights moved since it was filled.
+    fn cache(&self) -> std::cell::RefMut<'_, LikelihoodCache> {
+        let mut cache = self.cache.borrow_mut();
+        let state = self
+            .clusters
+            .iter()
+            .flat_map(|cluster| {
+                let shape = cluster.shape();
+                [shape.alpha().to_bits(), shape.beta().to_bits()]
+            })
+            .chain(
+                self.log_cluster_weights
+                    .iter()
+                    .map(|weight| weight.to_bits()),
+            );
+        if !cache.state.iter().copied().eq(state.clone()) {
+            cache.state = state.collect();
+            cache.log_likelihoods.clear();
+            cache.corrections.clear();
+        }
+        cache
+    }
+
     fn cluster_log_likelihoods(&self, total_count: i32, alt_count: i32) -> Vec<f64> {
+        let mut cache = self.cache();
+        if let Some(values) = cache.log_likelihoods.get(&(total_count, alt_count)) {
+            return values.clone();
+        }
+        let values = self.computed_cluster_log_likelihoods(total_count, alt_count);
+        cache
+            .log_likelihoods
+            .insert((total_count, alt_count), values.clone());
+        values
+    }
+
+    fn computed_cluster_log_likelihoods(&self, total_count: i32, alt_count: i32) -> Vec<f64> {
         self.clusters
             .iter()
             .enumerate()
@@ -289,14 +343,35 @@ impl SomaticClusteringModel {
     /// enters, and the prior that follows depends on the datum's indel length, which is why this
     /// takes `&mut self`.
     pub fn probability_of_sequencing_error(&mut self, datum: &Datum) -> Result<f64, NonFiniteSum> {
-        let log_cluster_likelihoods: Vec<f64> = self
-            .clusters
-            .iter()
-            .enumerate()
-            .map(|(index, cluster)| {
-                self.log_cluster_weights[index] + cluster.corrected_log_likelihood(datum)
-            })
-            .collect();
+        // `cluster.correctedLogLikelihood(datum)` is the datum's TLOD plus a correction that only
+        // the counts and the shape decide; the correction is what is kept.
+        let (alt, reference) = (datum.alt_count(), datum.total_count() - datum.alt_count());
+        let log_cluster_likelihoods: Vec<f64> = {
+            let mut cache = self.cache();
+            let corrections = cache
+                .corrections
+                .entry((alt, reference))
+                .or_insert_with(|| {
+                    self.clusters
+                        .iter()
+                        .map(|cluster| {
+                            log_odds_correction(
+                                BetaDistributionShape::FLAT,
+                                cluster.shape(),
+                                alt,
+                                reference,
+                            )
+                        })
+                        .collect()
+                });
+            corrections
+                .iter()
+                .enumerate()
+                .map(|(index, correction)| {
+                    self.log_cluster_weights[index] + (datum.tumor_log_odds() + correction)
+                })
+                .collect()
+        };
         let variant_log_likelihood = log_sum_exp(&log_cluster_likelihoods)?;
         let prior = self.log_prior_of_somatic_variant(datum.indel_length());
         posterior_probability_of_error(variant_log_likelihood, prior)
@@ -328,17 +403,26 @@ impl SomaticClusteringModel {
             if alternate.symbolic {
                 continue;
             }
+            let at = |values: &[f64]| {
+                (values.get(index).copied()).ok_or(RecordError::IndexOutOfBounds {
+                    index,
+                    length: values.len(),
+                })
+            };
             // The two thresholds are the same number and not the same behaviour.
-            if artifact_probabilities[index] > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
+            let artifact = at(artifact_probabilities)?;
+            if artifact > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
                 self.obvious_artifact_count += 1;
                 continue;
-            } else if non_somatic_probabilities[index] > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
+            }
+            let non_somatic = at(non_somatic_probabilities)?;
+            if non_somatic > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
                 continue;
             }
             self.data.push(Datum::new(
                 tumor_log_odds[index],
-                artifact_probabilities[index],
-                non_somatic_probabilities[index],
+                artifact,
+                non_somatic,
                 tumor_ads[index + 1],
                 total_ad,
                 indel_length(reference_length, *alternate),

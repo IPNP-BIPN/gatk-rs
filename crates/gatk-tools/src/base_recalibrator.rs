@@ -50,13 +50,16 @@ pub const QUANTIZING_LEVELS: i32 = 16;
 pub type ContigBases<'a> =
     dyn FnMut(&str, usize, usize) -> Result<(Vec<u8>, usize), BaseRecalibratorError> + 'a;
 
+/// The known sites as the counting pass asks for them: those that overlap the one-based closed
+/// span of the named contig, once for each window of the reference and from the thread that counts
+/// the window's first read. Others beside them do no harm.
+pub type SitesIn<'a> = dyn Fn(&str, i32, i32) -> std::sync::Arc<KnownSites> + Sync + 'a;
+
 /// What the tool stops with.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BaseRecalibratorError {
     Engine(EngineError),
     Reads(ReadsError),
-    /// A known-sites file with no index, which the first read's query refuses.
-    UnindexedSites(String),
 }
 
 impl BaseRecalibratorError {
@@ -64,7 +67,7 @@ impl BaseRecalibratorError {
     pub fn java_class(&self) -> &'static str {
         match self {
             BaseRecalibratorError::Engine(error) => error.java_class(),
-            BaseRecalibratorError::Reads(_) | BaseRecalibratorError::UnindexedSites(_) => {
+            BaseRecalibratorError::Reads(_) => {
                 "org.broadinstitute.hellbender.exceptions.UserException"
             }
         }
@@ -74,10 +77,6 @@ impl BaseRecalibratorError {
         match self {
             BaseRecalibratorError::Engine(error) => error.message(),
             BaseRecalibratorError::Reads(error) => format!("{error:?}"),
-            BaseRecalibratorError::UnindexedSites(path) => format!(
-                "Input {path} must support random access to enable queries by interval. If it's a \
-                 file, please index it using the bundled tool IndexFeatureFile"
-            ),
         }
     }
 }
@@ -99,7 +98,7 @@ pub fn base_recalibrator(
     header: &htsjdk_bam::header::SamHeader,
     records: impl Iterator<Item = Result<BamRecord, ReadsError>>,
     contig_bases: &mut ContigBases<'_>,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
     quantizing_levels: i32,
 ) -> Result<String, BaseRecalibratorError> {
@@ -125,7 +124,7 @@ pub fn base_recalibrator(
 pub fn base_recalibrator_on(
     source: &ReadsDataSource,
     contig_bases: &mut ContigBases<'_>,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
     quantizing_levels: i32,
     filter: &dyn Fn(&BamRecord) -> bool,
@@ -177,7 +176,7 @@ fn base_recalibrator_counted<R: std::borrow::Borrow<BamRecord> + Send>(
     header: &htsjdk_bam::header::SamHeader,
     records: impl Iterator<Item = Result<R, BaseRecalibratorError>>,
     contig_bases: &mut ContigBases<'_>,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
     quantizing_levels: i32,
     workers: usize,
@@ -215,7 +214,7 @@ fn count_here<R: std::borrow::Borrow<BamRecord>>(
     records: impl Iterator<Item = Result<R, BaseRecalibratorError>>,
     contig_bases: &mut ContigBases<'_>,
     mut fetched: Bases,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
 ) -> Result<BaseRecalibrationEngine, BaseRecalibratorError> {
     let mut engine = BaseRecalibrationEngine::new(arguments.clone(), header)
@@ -225,7 +224,9 @@ fn count_here<R: std::borrow::Borrow<BamRecord>>(
         let record = record?;
         let record = record.borrow();
         let bases = fetched.of(record, header, contig_bases)?;
-        known_sites.overlapping(record, header, &mut overlapping);
+        bases
+            .sites(known_sites)
+            .overlapping(record, header, &mut overlapping);
         engine
             .process_read_spans(record, header, &bases.view(), &overlapping)
             .map_err(BaseRecalibratorError::Engine)?;
@@ -249,7 +250,7 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
     mut records: impl Iterator<Item = Result<R, BaseRecalibratorError>>,
     contig_bases: &mut ContigBases<'_>,
     mut fetched: Bases,
-    known_sites: &KnownSites,
+    known_sites: &SitesIn<'_>,
     arguments: &EngineArguments,
     workers: usize,
     batch: usize,
@@ -296,7 +297,9 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
                                 break;
                             }
                             let record = record.borrow();
-                            known_sites.overlapping(record, header, &mut overlapping);
+                            bases
+                                .sites(known_sites)
+                                .overlapping(record, header, &mut overlapping);
                             if let Err(error) = engine.process_read_spans(
                                 record,
                                 header,
@@ -385,18 +388,29 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
 struct Bases {
     whole: bool,
     window: usize,
-    current: Option<(String, std::sync::Arc<Window>)>,
+    current: Option<std::sync::Arc<Window>>,
 }
 
-/// Bases of one contig from the zero-based `start` on.
+/// Bases of one contig from the zero-based `start` on, and the known sites on them.
 #[derive(Default)]
 struct Window {
+    contig: String,
     start: usize,
+    /// Where the window was asked to end, which can be past the contig's end.
+    end: usize,
     bases: Vec<u8>,
     contig_length: usize,
+    sites: std::sync::OnceLock<std::sync::Arc<KnownSites>>,
 }
 
 impl Window {
+    fn sites(&self, known_sites: &SitesIn<'_>) -> &KnownSites {
+        self.sites.get_or_init(|| {
+            let place = |place: usize| i32::try_from(place).unwrap_or(i32::MAX);
+            known_sites(&self.contig, place(self.start + 1), place(self.end))
+        })
+    }
+
     fn view(&self) -> ReferenceWindow<'_> {
         ReferenceWindow {
             bases: &self.bases,
@@ -443,8 +457,8 @@ impl Bases {
         let to = usize::try_from(gatk_engine::read_utils::end(record))
             .unwrap_or(0)
             .max(from);
-        if let Some((name, window)) = &self.current {
-            if name == contig && (self.whole || window.holds(from, to)) {
+        if let Some(window) = &self.current {
+            if window.contig == contig && (self.whole || window.holds(from, to)) {
                 return Ok(window.clone());
             }
         }
@@ -455,11 +469,14 @@ impl Bases {
         };
         let (bases, contig_length) = contig_bases(contig, start, end)?;
         let window = std::sync::Arc::new(Window {
+            contig: contig.to_string(),
             start: start.min(contig_length),
+            end,
             bases,
             contig_length,
+            sites: Default::default(),
         });
-        self.current = Some((contig.to_string(), window.clone()));
+        self.current = Some(window.clone());
         Ok(window)
     }
 }
@@ -484,7 +501,19 @@ fn report(
     ))
 }
 
-/// The known sites, sorted by contig and start so that one read's are found by binary search.
+/// `new SimpleInterval(read)`: the contig and aligned span of a read, where they are valid.
+pub fn span<'a>(
+    record: &BamRecord,
+    header: &'a htsjdk_bam::header::SamHeader,
+) -> Option<(&'a str, i32, i32)> {
+    let contig = usize::try_from(record.reference_index)
+        .ok()
+        .and_then(|index| header.sequences.get(index))?;
+    let (start, end) = (record.alignment_start, record.alignment_end());
+    (start >= 1 && end >= start).then_some((contig.name.as_str(), start, end))
+}
+
+/// Known sites, sorted by contig and start so that one read's are found by binary search.
 /// Scanning them all for every read was 1.7 million dbSNP sites times 17.7 million reads on chr20.
 ///
 /// Each site is kept as its two coordinates under its contig's name, not as a `SimpleInterval`:
@@ -551,18 +580,9 @@ impl KnownSites {
         out: &mut Vec<(i32, i32)>,
     ) {
         out.clear();
-        let Some(contig) = usize::try_from(record.reference_index)
-            .ok()
-            .and_then(|index| header.sequences.get(index))
-        else {
-            return;
-        };
-        let start = record.alignment_start;
-        let end = record.alignment_end();
-        if start < 1 || end < start {
-            return;
+        if let Some((contig, start, end)) = span(record, header) {
+            self.spans_in(contig, start, end, out);
         }
-        self.spans_in(&contig.name, start, end, out);
     }
 
     #[cfg(test)]

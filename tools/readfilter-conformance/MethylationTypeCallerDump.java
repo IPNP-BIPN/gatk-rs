@@ -98,6 +98,8 @@ public class MethylationTypeCallerDump {
                 new String[] {"--add-output-vcf-command-line", "false"});
         // The default, whose header carries the date the run happened.
         run(dir, bisulfite, fasta, "with-command-line", new String[] {});
+        run(dir, bisulfite, fasta, "max-depth",
+                new String[] {"--add-output-vcf-command-line", "false", "--max-depth-per-sample", "2"});
     }
 
     static void emitFixture(final Path dir, final Path bam, final String label) throws Exception {
@@ -116,7 +118,7 @@ public class MethylationTypeCallerDump {
     static void buildBisulfite(final File file) {
         final SAMFileHeader header = header("s1", null);
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // Forward reads over the CCCC run: one keeps its Cs, one has them converted to T.
             writer.addAlignment(read(header, "fwd-unconverted", 17, "10M",
                     CHR1.substring(16, 26), 0, "rg1"));
@@ -150,7 +152,7 @@ public class MethylationTypeCallerDump {
     static void buildTwoSamples(final File file) {
         final SAMFileHeader header = header("s2", "s1");
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             writer.addAlignment(read(header, "one", 17, "10M", CHR1.substring(16, 26), 0, "rg1"));
             writer.addAlignment(read(header, "two", 17, "10M",
                     convert(CHR1.substring(16, 26), 'C', 'T'), 0, "rg2"));

@@ -164,7 +164,7 @@ public class SplitNCigarReadsDump {
     static void buildSplits(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // No N at all: the read goes through untouched.
             writer.addAlignment(read(header, "no-n", 10, "10M", 0, 60));
             // One N: two pieces, 3M5S and 3S5M.
@@ -189,7 +189,7 @@ public class SplitNCigarReadsDump {
     static void buildQualities(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             writer.addAlignment(read(header, "mq-255", 10, "3M2N5M", 0, 255));
             writer.addAlignment(read(header, "mq-254", 20, "3M2N5M", 0, 254));
             writer.addAlignment(read(header, "mq-60", 30, "3M2N5M", 0, 60));
@@ -204,7 +204,7 @@ public class SplitNCigarReadsDump {
     static void buildPairs(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             final SAMRecord first = read(header, "pair", 10, "3M2N5M", 0x1 | 0x40, 60);
             first.setMateReferenceIndex(0);
             first.setMateAlignmentStart(40);
@@ -226,7 +226,7 @@ public class SplitNCigarReadsDump {
     static void buildOverhangs(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // The splice this read declares runs from 48 to 57.
             writer.addAlignment(bases(header, "splicer", 45, "3M10N7M",
                     CHR1.substring(44, 47) + CHR1.substring(57, 64), 0, 60));
@@ -242,7 +242,7 @@ public class SplitNCigarReadsDump {
     static void buildNdn(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             writer.addAlignment(read(header, "ndn", 10, "3M2N1D2N5M", 0, 60));
         }
     }
@@ -316,7 +316,7 @@ public class SplitNCigarReadsDump {
         final List<String> lines = new ArrayList<>();
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(output.toFile())) {
+                .open(output)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMProgramRecord record : header.getProgramRecords()) {
                 if (record.getCommandLine() != null) {

@@ -292,7 +292,7 @@ fn every_genotype_count_is_bit_identical_to_the_reference() {
         };
         let vc = cohort_case(label);
         let genotypes: Vec<&Genotype> = vc.genotypes.iter().collect();
-        let ours = compute_diploid_genotype_counts(&vc, &genotypes, rounded);
+        let ours = compute_diploid_genotype_counts(&vc, &genotypes, rounded).expect("every PL");
         for (index, name) in ["refs", "hets", "homs"].iter().enumerate() {
             let want: u64 = fields[2 + index].parse::<i64>().expect("bits") as u64;
             let got = match index {
@@ -334,10 +334,10 @@ fn every_cohort_annotation_answers_as_the_reference_answers() {
         let vc = cohort_case(label);
         let ours = if kind == "eh" {
             excess += 1;
-            rendered_string(key, excess_het(&vc))
+            rendered_string(key, excess_het(&vc).expect("every PL"))
         } else {
             inbreeding += 1;
-            rendered_string(key, inbreeding_coeff(&vc))
+            rendered_string(key, inbreeding_coeff(&vc).expect("every PL"))
         };
         assert_eq!(ours, expected, "{key} on {label}");
     }

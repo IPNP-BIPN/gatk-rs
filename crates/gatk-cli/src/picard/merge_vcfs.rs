@@ -12,25 +12,17 @@ use gatk_tools::main_entry::Thrown;
 use gatk_tools::merge_vcfs::{merge, merge_sorted, HeaderChecks, MergeError};
 
 use super::{
-    absolute, assert_readable, thrown, unroll_paths, vcf_lines, vcf_text, with_contigs,
-    write_vcf_with_dictionary, VcfStream,
+    absolute, assert_readable, given_dictionary, read_refusal, thrown, unroll_paths, vcf_lines,
+    vcf_text, with_contigs, write_vcf_with_dictionary, VcfStream,
 };
-use crate::runners::{argument, arguments, dictionary_from_any, flag};
+use crate::runners::{argument, arguments, flag};
 use crate::vcf_stream::{Body, Records};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
     let output = argument(parser, "OUTPUT").unwrap_or_default();
     // `SamReaderFactory.open(SEQUENCE_DICTIONARY)`, with no readability check in front of it.
-    let mut dictionary = match argument(parser, "SEQUENCE_DICTIONARY") {
-        None => None,
-        Some(path) if !std::path::Path::new(&path).exists() => {
-            return Err(thrown(
-                "htsjdk.samtools.util.RuntimeIOException",
-                format!("java.io.FileNotFoundException: {path} (No such file or directory)"),
-            ))
-        }
-        Some(path) => Some(dictionary_from_any(&path)?),
-    };
+    let mut dictionary = given_dictionary(parser)?;
+    let given = dictionary.is_some();
     let paths = unroll_paths(&arguments(parser, "INPUT"))?;
     if streamed(parser, &output, dictionary.clone(), &paths).is_some() {
         return Ok(0);
@@ -40,16 +32,17 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     for path in &paths {
         if let Err(unreadable) = assert_readable(path) {
             // The inputs before this one were opened, and checked, first.
-            return Err(header_refusal(&texts, &paths).unwrap_or(unreadable));
+            return Err(header_refusal(&texts, given, &paths).unwrap_or(unreadable));
         }
         texts.push(with_dictionary(vcf_text(path)?, &mut dictionary));
     }
 
-    let merged = match merge(&texts, &arguments(parser, "COMMENT")) {
+    let merged = match merge(&texts, given, &arguments(parser, "COMMENT")) {
         Ok(merged) => merged,
         Err(error) => {
-            return Err(header_refusal(&texts, &paths)
-                .unwrap_or_else(|| thrown(error.java_class(), error.message())))
+            return Err(header_refusal(&texts, given, &paths).unwrap_or_else(|| {
+                read_refusal(&paths, thrown(error.java_class(), error.message()))
+            }))
         }
     };
     // `setReferenceDictionary(sequenceDictionary)`: SEQUENCE_DICTIONARY when given, which is what
@@ -94,16 +87,18 @@ fn streamed(
     mut dictionary: Option<Vec<htsjdk_bam::header::SequenceRecord>>,
     paths: &[String],
 ) -> Option<()> {
-    let mut checks = HeaderChecks::default();
+    let mut checks = HeaderChecks::new(dictionary.is_some());
     let mut inputs = Vec::new();
     for path in paths {
         assert_readable(path).ok()?;
         let mut lines = vcf_lines(path)?;
         let (text, header_lines) = lines.read_header().ok()?;
         let text = with_dictionary(text, &mut dictionary);
-        let file =
-            htsjdk_vcf::reader::read_vcf_with(&text, htsjdk_vcf::reader::GenotypeParsing::Deferred)
-                .ok()?;
+        let file = gatk_engine::feature_reader::read_vcf_with(
+            &text,
+            gatk_engine::feature_reader::GenotypeParsing::Deferred,
+        )
+        .ok()?;
         checks.add(&file.header).ok()?;
         inputs.push((file, lines, header_lines));
     }
@@ -129,6 +124,7 @@ fn streamed(
         .zip(readers)
         .map(|(file, (lines, header_lines))| {
             Records::new(Body::Stream(lines), file, header_lines)
+                .deferring(file)
                 .map(|record| record.map_err(|_| Stop))
         })
         .collect();
@@ -175,8 +171,8 @@ fn sequences_of(text: &str) -> Vec<htsjdk_bam::header::SequenceRecord> {
 }
 
 /// The first header refusal over the inputs read so far, naming the input that caused it.
-fn header_refusal(texts: &[String], paths: &[String]) -> Option<Thrown> {
-    (1..=texts.len()).find_map(|end| match merge(&texts[..end], &[]) {
+fn header_refusal(texts: &[String], given: bool, paths: &[String]) -> Option<Thrown> {
+    (1..=texts.len()).find_map(|end| match merge(&texts[..end], given, &[]) {
         Err(
             error @ (MergeError::MissingDictionary
             | MergeError::IncompatibleContigs

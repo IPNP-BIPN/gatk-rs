@@ -26,9 +26,10 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::index_feature_file::{
-    build, build_tabix, build_tabix_streamed, codec_for, default_output, index_kind, IndexKind,
-    Refusal, Source,
+    build, build_from, build_tabix, build_tabix_streamed, codec_for, default_output, index_kind,
+    IndexKind, Refusal, Source,
 };
+use htsjdk_tribble::index_write::Feature;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -264,5 +265,155 @@ fn the_header_names_the_file_by_its_uri() {
         let index = build(&input(&text, "plain"), &Source::new(path), path).expect("an index");
         let header = String::from_utf8_lossy(&index[..200.min(index.len())]).to_string();
         assert!(header.contains(&format!("{uri}\0")), "{header:?}");
+    }
+}
+
+/// GATK's replayed tests index an Ensembl GTF, a Gencode one and a SAM pileup: a gene is one
+/// feature with everything under it, a comment loses the one it is in, and a pileup line is one base.
+#[test]
+fn a_gtf_is_indexed_by_gene_and_a_pileup_by_line() {
+    let gene = |span: &str| {
+        let line = |kind: &str| {
+            format!("chr1\tena\t{kind}\t{span}\t.\t+\t.\tgene_id b; gene_biotype c; gene_name d;\n")
+        };
+        ["gene", "transcript", "exon"].map(line).concat()
+    };
+    let gtf = format!(
+        "#!genome-build ASM584v2\n{}{}#!a comment\n{}",
+        gene("190\t255"),
+        gene("300\t310"),
+        gene("337\t2799")
+    );
+    // The second line's bases and qualities disagree, which an index does not look at.
+    let pileup = "chr1\t10\tA\t1\t.\tI\nchr1 12 C 2 .. I\n";
+    for (name, text, features) in [
+        (
+            "genes.gtf",
+            &gtf[..],
+            [(190, 255, "gene\t190"), (337, 2799, "gene\t300")],
+        ),
+        (
+            "reads.pileup",
+            pileup,
+            [(10, 10, "chr1\t10"), (12, 12, "chr1 12")],
+        ),
+    ] {
+        let expected: Vec<_> = features
+            .into_iter()
+            .map(|(start, end, within)| {
+                let found = text.find(within).expect("the feature's line");
+                let line = text[..found].rfind('\n').map_or(0, |end| end + 1);
+                let contig = "chr1".to_string();
+                (Feature { contig, start, end }, line as i64)
+            })
+            .collect();
+        assert_eq!(
+            build(text, &Source::new(name), name),
+            build_from(&expected, text.len() as i64, &Source::new(name), name),
+            "{name}"
+        );
+    }
+}
+
+/// `decodeLoc` makes every check of a site, and the tool wraps a `TribbleException` alone. The
+/// iterator reads a feature ahead, so the order of the last good one is not looked at.
+#[test]
+fn a_line_the_codec_refuses_is_refused() {
+    let vcf = |records: &[&str]| {
+        let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let record = |record: &&str| match record.contains('\t') {
+            true => format!("chr1\t{record}\t.\t.\n"),
+            false => format!("{record}\n"),
+        };
+        header.to_string() + &records.iter().map(record).collect::<String>()
+    };
+    let [first, back, next] = ["20\t.\tA\tC\t.", "10\t.\tA\tC\t.", "30\t.\tA\tC\t."];
+    let bad = "x\t.\tA\tC\t.";
+    let position = |line: usize| {
+        format!(
+            "TribbleException: The provided VCF file is malformed at approximately line number \
+             {line}: x is not a valid start position in the VCF format"
+        )
+    };
+    let number = |text: &str| Err(format!("For input string: \"{text}\""));
+    for (name, text, message) in [
+        ("a.vcf", vcf(&[first, bad]), Ok(position(4))),
+        (
+            "a.vcf",
+            vcf(&[first, "chr1"]),
+            Ok(
+                "TribbleException: Line 3: there aren't enough columns for line chr1 (we expected \
+                9 tokens, and saw 1 )"
+                    .to_string(),
+            ),
+        ),
+        (
+            "a.vcf",
+            "##fileformat=VCFv4.2\n".to_string(),
+            Ok(
+                "TribbleException.InvalidHeader: Your input file has a malformed header: We never \
+                saw the required CHROM header line (starting with one #) for the input VCF file"
+                    .to_string(),
+            ),
+        ),
+        ("a.vcf", vcf(&["10\t.\tA\tC\t50x"]), number("50x")),
+        ("a.bed", "chr1\t1x\t9\n".to_string(), number("1x")),
+        (
+            "a.pileup",
+            "chr1 1 A 0\n chr1 2 A 0\n".to_string(),
+            Err("The SAM pileup line had unexpected position: chr1".to_string()),
+        ),
+        (
+            "a.pileup",
+            "chr1 1 A 0\n\n".to_string(),
+            Err("Index 1 out of bounds for length 1".to_string()),
+        ),
+        (
+            "a.vcf",
+            vcf(&[first, back, next, bad]),
+            Ok(
+                "TribbleException.MalformedFeatureFile: Input file is not sorted by start \
+                position. \nWe saw a record with a start of chr1:10 after a record with a start \
+                of chr1:20, for input source: a"
+                    .to_string(),
+            ),
+        ),
+        ("a.vcf", vcf(&[first, back, bad]), Ok(position(5))),
+    ] {
+        let expected = match &message {
+            Ok(tribble) => format!(
+                "Error while trying to create index for a. Error was: htsjdk.tribble.{tribble}"
+            ),
+            Err(raw) => raw.clone(),
+        };
+        let source = Source::new("a");
+        let mut compressed = gatk_engine::bgzf::writer(Vec::new(), 2);
+        std::io::Write::write_all(&mut compressed, text.as_bytes()).expect("a vector");
+        let compressed = compressed.finish().expect("a vector");
+        let packed = format!("{name}.gz");
+        assert_eq!(
+            build_tabix_streamed(&compressed, &source, &packed, 2),
+            None,
+            "{expected}"
+        );
+        for refusal in [
+            build(&text, &source, name).unwrap_err(),
+            build_tabix(&compressed, &source, &packed, 2).unwrap_err(),
+        ] {
+            assert_eq!(refusal.message(), expected);
+            assert_eq!(refusal.is_user(), message.is_ok(), "{expected}");
+        }
+    }
+}
+
+/// `FeatureIterator` takes a feature's position before it reads what comes ahead of it.
+#[test]
+fn a_line_without_a_feature_counts_with_the_next() {
+    let bed = "#a\ntrack b\nchr1\t0\t5\n\ntrack c\nchr2\t0\t5\n";
+    let index = build(bed, &Source::new("a.bed"), "a.bed").expect("the index");
+    let index = htsjdk_tribble::index::TribbleIndex::read(&index).expect("an index");
+    for (contig, line) in [("chr1", "chr1"), ("chr2", "\ntrack c")] {
+        let blocks = index.blocks(contig, 1, 5).expect("the contig");
+        assert_eq!(blocks[0].start, bed.find(line).unwrap() as i64, "{contig}");
     }
 }

@@ -17,11 +17,35 @@ fn rows(text: &str, kind: &str) -> Vec<Vec<String>> {
 }
 
 fn unescape(field: &str) -> String {
-    field
-        .replace("\\\\", "\0")
-        .replace("\\t", "\t")
-        .replace("\\n", "\n")
-        .replace('\0', "\\")
+    let mut chars = field.chars();
+    std::iter::from_fn(|| match chars.next()? {
+        '\\' => chars.next().map(|escaped| match escaped {
+            't' => '\t',
+            'n' => '\n',
+            backslash => backslash,
+        }),
+        plain => Some(plain),
+    })
+    .collect()
+}
+
+/// What the binary prints of the invalid reads that LENIENT lets through. They go to stderr as they
+/// are read, which a run in this process cannot take back.
+fn warned(argv: &[String]) -> Vec<String> {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(argv)
+        .output()
+        .expect("the binary runs");
+    let starts = [
+        "Ignoring SAM validation error",
+        "Error parsing text SAM file.",
+        "Line: ",
+    ];
+    String::from_utf8_lossy(&run.stderr)
+        .lines()
+        .filter(|line| starts.iter().any(|start| line.starts_with(start)))
+        .map(str::to_string)
+        .collect()
 }
 
 /// What a BAM holds past its header: the bytes of each record in hexadecimal, on a line of its own.
@@ -73,10 +97,11 @@ fn every_case_is_the_reference_s_answer() {
         .display()
         .to_string();
 
-    let (errors, kinds, lines) = (
+    let (errors, kinds, lines, warnings) = (
         rows(&text, "error"),
         rows(&text, "kind"),
         rows(&text, "line"),
+        rows(&text, "warned"),
     );
     let mut wrong = Vec::new();
     for row in rows(&text, "argv") {
@@ -112,6 +137,21 @@ fn every_case_is_the_reference_s_answer() {
                 run.status, run.stderr
             ));
             continue;
+        }
+        if argv.iter().any(|argument| argument == "LENIENT") {
+            let printed = warned(argv);
+            let expected: Vec<String> = warnings
+                .iter()
+                .filter(|line| line[0] == *case)
+                .map(|line| line[1].replace(&theirs, &ours))
+                .collect();
+            let mut each = 0..printed.len().max(expected.len());
+            if let Some(at) = each.find(|at| printed.get(*at) != expected.get(*at)) {
+                let (printed, expected) = (printed.get(at), expected.get(at));
+                wrong.push(format!(
+                    "{case}: warning {at} is {printed:?} for {expected:?}"
+                ));
+            }
         }
         let mut files: Vec<&str> = lines
             .iter()
