@@ -1530,6 +1530,28 @@ fn a_read_short_of_a_quality_is_not_shuffled() {
     }
 }
 
+/// Nor a base that BAM has no code for, which a write without a shuffle turns into `N`.
+#[test]
+fn a_read_with_a_base_of_no_code_is_not_shuffled() {
+    let sam = format!("{HEADER}a\t0\t{READ}\n").replace("ACGTACGTAC", "AEGTACGTAC");
+    let refusal =
+        "java.lang.IllegalArgumentException: Bad base passed to charToCompressedBaseLow: \
+                   E(69)";
+    for (command, expected, words) in [
+        ("PrintReadsSpark", 0, ""),
+        ("RevertSamSpark", 0, ""),
+        ("RevertSamSpark --sanitize true", 3, refusal),
+        ("SortSamSpark -SO queryname", 3, WRITING),
+        ("MarkDuplicatesSpark", 3, refusal),
+    ] {
+        let args = format!("{command} -I {{in}} -O {{sam}}");
+        let args: Vec<_> = args.split_whitespace().collect();
+        let (status, stderr, _) = run("base", &sam, &args);
+        assert_eq!(status, expected, "{command}: {stderr}");
+        assert!(stderr.contains(words), "{command}: {stderr}");
+    }
+}
+
 /// The second BAM is traversed under the first's intervals, `unmapped` among them.
 #[test]
 fn both_bams_are_compared_over_the_unmapped_interval() {

@@ -4412,14 +4412,6 @@ pub fn sort_sam_spark(parser: &Parser) -> Outcome {
     };
     refuse_spark_cram_3_0(parser, &output)?;
     let (records, sketch) = sketched_reads(parser, &sorted, traversal, 15, next)?;
-    let records = records.map(|read| {
-        let read = read?;
-        let record: &BamRecord = read.borrow();
-        match not_shuffled(record) {
-            Some(refusal) => Err(evidence_task_failure(&refusal)),
-            None => Ok(read),
-        }
-    });
     write_spark_sorted(parser, &sorted, records, &output, Some(sketch))?;
     Ok(None)
 }
@@ -4671,8 +4663,7 @@ struct QualityRange {
     lowest: u8,
     highest: u8,
     standard: bool,
-    /// What `SAMRecordSparkCodec.encode` refuses the first read with, of those whose qualities are
-    /// not as many as their bases: the 10000 come to the driver encoded.
+    /// What [`not_shuffled`] says of the first read it refuses: the 10000 come to the driver encoded.
     refused: Option<String>,
 }
 
@@ -5052,6 +5043,8 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         .map(|group| (group.id.as_str(), QualityRange::NONE))
         .collect();
     let (mut any, mut refused, mut ungrouped) = (false, None, false);
+    // What `querynameSortReadsIfNecessary` refuses, once the formats are known.
+    let mut unsorted = None;
     if !sanitize {
         shelve((0, None)).map_err(sort_failure(&output))?;
     }
@@ -5083,17 +5076,16 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
                 .filter(|(group, range)| Some(*group) == id && !range.is_whole())
             {
                 range.observe(qualities);
-                if given != 0 && given != bases && range.refused.is_none() {
-                    range.refused = Some(format!(
-                        "java.lang.RuntimeException: Mismatch between read length and quals length \
-                         writing read {}; read length: {bases}; quals length: {given}",
-                        read.name()
-                    ));
+                if range.refused.is_none() {
+                    range.refused = read.not_shuffled();
                 }
             }
             given == bases
         });
         if of_equal_lengths {
+            if unsorted.is_none() && !name_grouped {
+                unsorted = read.not_shuffled();
+            }
             by_name.push(read.into()).map_err(sort_failure(&output))?;
         }
     }
@@ -5129,6 +5121,9 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
             if range.offset_applies()? {
                 illumina.insert(group.to_string());
             }
+        }
+        if let Some(refusal) = unsorted {
+            return Err(evidence_task_failure(&refusal));
         }
         let partitions = if name_grouped {
             1
@@ -6583,8 +6578,10 @@ type Glance<'r, 'a> = &'r dyn Fn(usize, Fields) -> Result<Glances<'a, Thrown>, T
 type Traverse<'r, 'a> = &'r dyn Fn(usize) -> Result<Reads<'a>, Thrown>;
 
 /// `SAMRecordSparkCodec.encode`, which every read that is shuffled goes through: what it says of
-/// qualities that are not one a base, and of a name longer than a BAM record's.
+/// qualities that are not one a base, of a name longer than a BAM record's, and of a base that has
+/// no code there.
 fn not_shuffled(read: &BamRecord) -> Option<String> {
+    use htsjdk_bam::bases::base_to_nibble;
     let (bases, quals) = (read.read_bases.len(), read.base_qualities.len());
     if quals != 0 && quals != bases {
         return Some(format!(
@@ -6594,11 +6591,19 @@ fn not_shuffled(read: &BamRecord) -> Option<String> {
         ));
     }
     let length = read.read_name.len() + 1;
-    (length > 255).then(|| {
-        format!(
+    if length > 255 {
+        return Some(format!(
             "java.lang.IllegalArgumentException: Value ({length}) to large to be written as ubyte."
-        )
-    })
+        ));
+    }
+    let bases = &read.read_bases;
+    let bad = (bases.iter()).position(|base| base_to_nibble(*base).is_none())?;
+    Some(format!(
+        "java.lang.IllegalArgumentException: Bad base passed to charToCompressedBase{}: {}({})",
+        ["High", "Low"][bad % 2],
+        bases[bad] as char,
+        bases[bad] as i8
+    ))
 }
 
 /// `MarkDuplicatesSpark.mark` as far as its verdicts, over the reads of each input, which it asks
@@ -6718,10 +6723,12 @@ fn sort_marked<'a>(
             let output = output.to_string();
             let sorted = gatk_tools::external_sort::sort_in_place(
                 marked.map(|read| {
-                    read.map(|read| match read.into() {
-                        Written::Given(read) => SortedRead::Whole(read),
-                        Written::Sorted(read) => read,
-                    })
+                    let read: Written = read?.into();
+                    match (read.not_shuffled(), read) {
+                        (Some(refusal), _) => Err(evidence_task_failure(&refusal)),
+                        (None, Written::Given(read)) => Ok(SortedRead::Whole(read)),
+                        (None, Written::Sorted(read)) => Ok(read),
+                    }
                 }),
                 SORT_BUDGET,
                 tmp_dir(parser),
@@ -7133,6 +7140,14 @@ impl Written {
         read_group_of(record, |group| {
             f(group, &record.base_qualities, record.read_bases.len())
         })
+    }
+
+    /// [`not_shuffled`], of a read that is not encoded already.
+    fn not_shuffled(&self) -> Option<String> {
+        match self {
+            Written::Given(read) | Written::Sorted(SortedRead::Whole(read)) => not_shuffled(read),
+            Written::Sorted(SortedRead::Encoded { .. }) => None,
+        }
     }
 
     fn contigs(&self) -> [i32; 2] {
@@ -7637,7 +7652,13 @@ fn take_reads(
         sorter = sorter.with_keys(SortedRead::name_keys);
     }
     for record in records {
+        // What does not encode is left whole, and a sort has it shuffled.
         let record: Written = record?.into();
+        let record = Written::Sorted(record.into());
+        let refusal = compare.and_then(|_| record.not_shuffled());
+        if let Some(refusal) = refusal {
+            return Err(evidence_task_failure(&refusal));
+        }
         sorter.push(record.into()).map_err(sort_failure(output))?;
     }
     Ok(Taken::Sorting(sorter, compare))
