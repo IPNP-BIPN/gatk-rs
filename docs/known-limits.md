@@ -122,7 +122,8 @@ copied or shipped. `conda install -c bioconda mummer4` and `brew install mummer`
 compared with 4.0.0rc1 here: the sources of `delta-filter` and `show-snps` are the same in both, and
 `nucmer`'s release notes name its SAM output and its builds. Debian's `mummer` is version 3. An
 insertion is written one base too far left, as GATK writes it: `show-snps` gives the base before it
-and GATK takes one more off.
+and GATK takes one more off. Two indels that meet by position on two contigs are one record on the
+first, as in GATK, which looks at the position alone.
 
 **All are replayed and counted**, a refusal of the port as a divergence. The ones that
 stay, and why:

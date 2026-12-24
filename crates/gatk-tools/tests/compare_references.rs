@@ -271,35 +271,51 @@ fn a_names_md5s_come_out_in_the_hash_sets_order() {
     );
 }
 
-/// `convertSnpsFileToVCF` on GATK's `testFullAlignmentMode[5]`: the table is what the bundled
-/// MUMmer 4.0.0rc1 writes for hg19mini.fasta against hg19mini_manySNPsINDELs.fasta, the records
-/// are the test's expected VCF. A padding base asked for anywhere else than at a record fails.
+/// Rows as `show-snps -rlTH` writes them, of what `convertSnpsFileToVCF` reads: position, bases, contig.
+fn snps(rows: &[(i64, &str, &str, &str)]) -> String {
+    (rows.iter())
+        .map(|(at, reference, alt, contig)| {
+            format!(
+                "{at}\t{reference}\t{alt}{}\t{contig}\t{contig}\n",
+                "\t1".repeat(9)
+            )
+        })
+        .collect()
+}
+
+/// `convertSnpsFileToVCF`: the rows of one indel are one record, and what follows it by position
+/// alone joins it, on another contig too. The replay of GATK's `testFullAlignmentMode` has the
+/// tables MUMmer writes.
 #[test]
-fn mummers_table_becomes_the_references_records() {
+fn mummers_rows_become_records() {
     use gatk_tools::compare_references::snps_to_records;
-    let golden = corpus::read_golden(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/compare_references_mummer.txt.gz"),
-    );
-    let of = |kind: &str| -> Vec<String> {
-        let rows = golden.lines().filter_map(|line| line.strip_prefix(kind));
-        rows.map(str::to_string).collect()
-    };
-    let expected = of("vcf\t");
-    let (records, failure) = snps_to_records(&of("snps\t").join("\n"), |contig, position| {
-        let at = format!("{contig}\t{position}\t.\t");
-        let row = expected.iter().find_map(|row| row.strip_prefix(&at));
-        Ok(row.expect("a record there")[..1].to_string())
-    });
+    let table = snps(&[
+        (5, "A", "g", "1"),
+        // An insertion's rows share the position of the base before it, a deletion's have their own.
+        (9, ".", "T", "1"),
+        (9, ".", "C", "1"),
+        (20, "G", ".", "1"),
+        (21, "T", ".", "1"),
+        (23, "C", ".", "1"),
+        (30, ".", "T", "1"),
+        (30, ".", "G", "2"),
+    ]);
+    let (records, failure) = snps_to_records(&table, |_, _| Ok("A".to_string()));
     assert_eq!(failure, None);
-    let written: Vec<String> = records
+    let written: Vec<_> = records
         .iter()
         .map(|record| {
             let [reference, alt] = [0, 1].map(|at| record.alleles[at].display_string());
-            let (contig, start) = (&record.contig, record.start);
-            format!("{contig}\t{start}\t.\t{reference}\t{alt}\t.\t.\t.")
+            format!("{}:{} {reference} {alt}", record.contig, record.start)
         })
         .collect();
+    let expected = [
+        "1:5 A G",
+        "1:8 A ATC",
+        "1:19 AGT A",
+        "1:22 AC A",
+        "1:29 A ATG",
+    ];
     assert_eq!(written, expected);
 }
 
@@ -308,13 +324,9 @@ fn mummers_table_becomes_the_references_records() {
 #[test]
 fn an_insertion_after_the_first_base_is_refused() {
     use gatk_tools::compare_references::snps_to_records;
-    let row = |position: i64, reference: &str, alt: &str| {
-        format!("{position}\t{reference}\t{alt}{}\n", "\t1".repeat(11))
-    };
-    let table = row(5, "A", "g") + &row(1, ".", "T");
+    let table = snps(&[(5, "A", "G", "1"), (1, ".", "T", "1")]);
     let (records, failure) = snps_to_records(&table, |_, _| Ok("A".to_string()));
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].alleles[1].display_string(), "G");
     assert_eq!(
         failure.expect("a refusal").message,
         "Invalid interval. Contig:1 start:0 end:0"
