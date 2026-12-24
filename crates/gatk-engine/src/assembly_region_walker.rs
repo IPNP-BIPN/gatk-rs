@@ -442,7 +442,8 @@ impl Window {
     /// overlapping it in stream order, whatever came before.
     ///
     /// The window without a locus, a shard's last, has the reads from its last locus on: upstream
-    /// pulls their contexts too, and is refused what they refuse.
+    /// pulls their contexts too, and is refused what they refuse. All of them are before the
+    /// window here, and the first draw goes through them.
     pub fn walk<A: PartialEq>(
         self,
         samples: &[Option<String>],
@@ -494,9 +495,6 @@ impl Window {
                             Ok::<(), std::convert::Infallible>(())
                         },
                     );
-                    if self.loci.is_empty() {
-                        failure = contexts.find_map(Result::err);
-                    }
                 }
             }
         }

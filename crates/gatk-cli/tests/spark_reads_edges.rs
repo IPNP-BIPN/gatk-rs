@@ -660,21 +660,27 @@ fn an_unmapped_read_ends_a_walk_by_locus() {
     }
 }
 
-/// A walker by region pulls the reads of the padding past its last locus, and is refused there.
+/// A walker by region pulls the reads of the padding past its last locus, and those over it to their
+/// end, and is refused there.
 #[test]
 fn a_malformed_read_past_the_last_locus_ends_the_regions() {
-    let sam = matching(120, "2D10M", 10, "RG:Z:g1");
+    let after = matching(120, "2D10M", 10, "RG:Z:g1");
+    let over = matching(95, "10M2D", 10, "RG:Z:g1");
     for (tool, expected) in [
         ("HaplotypeCaller -O {vcf}", 2),
         ("Mutect2 -O {vcf}", 2),
+        ("HaplotypeCallerSpark -O {vcf}", 3),
+        ("HaplotypeCallerSpark --strict true -O {vcf}", 0),
         ("Pileup -O {out}", 0),
     ] {
         let args = format!(
             "{tool} -I {{in}} -R {{ref}} -L chr1:50-100 --disable-tool-default-read-filters true"
         );
         let args: Vec<_> = args.split(' ').collect();
-        let (status, stderr, _) = run_bam("past", &sam, |_| {}, &args);
-        assert_eq!(status, expected, "{tool}: {stderr}");
+        for sam in [&after, &over] {
+            let (status, stderr, _) = run_bam("past", sam, |_| {}, &args);
+            assert_eq!(status, expected, "{tool}: {stderr}");
+        }
     }
 }
 

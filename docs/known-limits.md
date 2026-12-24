@@ -250,6 +250,9 @@ the port reads that one before it walks the first. With `--disable-tool-default-
 that starts with a deletion at `chr1:5025` and, at `chr1:15000`, a record that cannot be decoded or that is
 beyond the dictionary, GATK stops at the first with 2 and the port at the second with 3 (six runs:
 HaplotypeCaller with and without `-ERC GVCF`, and Mutect2, over each of the two files).
+`HaplotypeCallerSpark --strict true` does the same where the second read has a CIGAR that its `CG` tag belies
+and is the third after the read that ends the first one's shard; from the fourth on it stops at the first, as
+GATK does, and before the third both stop at the second.
 
 ## 6. Covering arrays that compare refusals only
 
