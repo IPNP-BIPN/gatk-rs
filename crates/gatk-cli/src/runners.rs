@@ -4970,21 +4970,11 @@ fn calculate_mixing_fractions_run(parser: &Parser, stream: bool) -> Outcome {
         }
     } else {
         // The sites first, then each read counted at the sites it covers, a read at a time.
-        let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
-        let sites: Vec<_> = file
-            .records
-            .iter()
-            .filter(|variant| {
-                // `-L` bounds the traversal, so a site outside it is never applied and its reads
-                // never counted -- which is one of the ways every row of the table becomes NaN.
-                spans.is_none_or(|spans| {
-                    spans.iter().any(|interval| {
-                        interval.contig == variant.contig
-                            && variant.start as i32 >= interval.start
-                            && variant.start as i32 <= interval.end
-                    })
-                })
-            })
+        // `-L` bounds the traversal, so a site outside it is never applied and its reads never
+        // counted -- which is one of the ways every row of the table becomes NaN.
+        let reached = traversal_indices(&file.records, intervals.as_deref(), &input)?;
+        let reached = reached.iter().map(|&at| &file.records[at]);
+        let sites: Vec<_> = reached
             .filter_map(|variant| Some((variant.contig.as_str(), site(variant)?)))
             .collect();
         for (_, (sample, ..)) in &sites {
@@ -5444,19 +5434,9 @@ fn count_false_positives_run(parser: &Parser, stream: bool) -> Outcome {
     let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let resolved = intervals.unwrap_or_default();
     let mut counts = counting::Counts::default();
-    if stream && !resolved.is_empty() {
-        for record in driven(&input, &file, Some(&resolved), Calls::Skipped)? {
+    if !resolved.is_empty() {
+        for record in walk(stream, &input, &file, Some(&resolved), Calls::Skipped)? {
             counts.add(&*record?);
-        }
-    } else {
-        for record in &file.records {
-            if resolved.iter().any(|interval| {
-                interval.contig == record.contig
-                    && record.stop as i32 >= interval.start
-                    && record.start as i32 <= interval.end
-            }) {
-                counts.add(record);
-            }
         }
     }
     let territory = counting::target_territory(&resolved);

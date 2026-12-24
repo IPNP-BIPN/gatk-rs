@@ -179,7 +179,8 @@ fn every_tool_words_a_refused_record_as_its_reader_does() {
     let whole = vcf("whole", &[GOOD]);
     for (at, (record, what)) in refused.iter().enumerate() {
         let input = vcf(&format!("refused{at}"), &[]);
-        let text = HEADER.replace("\tA\n", "\tb\ta\n") + good + record;
+        let later = good.replace("\t10\t", "\t900\t");
+        let text = HEADER.replace("\tA\n", "\tb\ta\n") + good + record + &later;
         std::fs::write(&input, text).expect("the input");
         let output = format!("{input}.out.vcf");
         let list = format!("{input}.interval_list");
@@ -260,6 +261,11 @@ fn a_walker_refuses_a_record_that_is_no_interval() {
     ] {
         let input = vcf(case, &[record, LATER]);
         let output = format!("{input}.out.vcf");
+        let fasta = format!("{input}.fasta");
+        std::fs::write(&fasta, format!(">chr1\n{}\n", "A".repeat(1000))).expect("a reference");
+        std::fs::write(format!("{fasta}.fai"), "chr1\t1000\t6\t1000\t1001\n").expect("its index");
+        let dictionary = fasta.replace(".fasta", ".dict");
+        std::fs::write(dictionary, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n").expect("a dictionary");
         for args in [
             &["CountVariants", "-V", &input][..],
             &["VariantsToTable", "-V", &input, "-F", "POS", "-O", &output],
@@ -273,7 +279,23 @@ fn a_walker_refuses_a_record_that_is_no_interval() {
                 "-O",
                 &output,
             ],
+            &[
+                "CountFalsePositives",
+                "--disable-sequence-dictionary-validation",
+                "-V",
+                &input,
+                "-R",
+                &fasta,
+                "-L",
+                "chr1",
+                "-O",
+                &output,
+            ],
         ] {
+            // A query passes over a record that ends before the contig begins.
+            if case == "zero" && args[0] == "CountFalsePositives" {
+                continue;
+            }
             let (status, stderr) = run(args);
             let expected =
                 format!("java.lang.IllegalArgumentException: Invalid interval. Contig:chr1 {span}");
