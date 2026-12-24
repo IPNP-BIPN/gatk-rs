@@ -704,6 +704,12 @@ fn an_output_that_cannot_be_opened_is_refused_in_gatks_words() {
             assert!(stderr.contains(&refusal), "{tool:?}: {stderr}");
         }
     }
+    let compressed = path("closed.vcf.gz");
+    std::fs::create_dir(format!("{compressed}.tbi")).expect("a directory");
+    let (status, stderr) = run(&["SelectVariants", "-V", &input, "-O", &compressed]);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = format!("{class}Unable to close index for file://{compressed}\n");
+    assert!(stderr.contains(&refusal), "{stderr}");
     let table = path("table.tsv");
     std::os::unix::fs::symlink(path("missing/t.tsv"), &table).expect("a link");
     let (status, stderr) = run(&["VariantsToTable", "-V", &input, "-F", "POS", "-O", &table]);

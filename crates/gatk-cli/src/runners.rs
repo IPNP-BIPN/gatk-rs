@@ -24798,7 +24798,8 @@ impl VariantStreamWriter {
                 exception: refusal.java_class(),
                 message: Some(refusal.message()),
             })?;
-            write_file(&format!("{output}.tbi"), &index)?;
+            write_file(&format!("{output}.tbi"), &index)
+                .map_err(|_| vcf_stream::unclosed_index(output))?;
         }
         Ok(())
     }
