@@ -104,12 +104,16 @@ although its own test does not lacks something the test has: it is listed there 
 says nothing of the port.
 
 **None of them is excluded** (`exclusions.json` is empty). 62 commands need what the usual oracle image
-lacks, and run in an image of their own, which `gatk.json` names in their `image`: `gomp`, that image
-with `libgomp.so.1`, for the 51 that ask for an AVX PairHMM (GKL's `libgkl_utils.so` needs the library,
-and without it GATK says "Machine does not support AVX PairHMM" of any machine) and the 9 of
-CompareReferences' `FULL_ALIGNMENT` (the `nucmer` that GATK unpacks from its jar needs it too), and
-`broad`, GATK's published image, for the 2 that load NVScoreVariants' models. No golden is recorded
+lacks, and run in an image of their own, which `gatk.json` names in their `image`: `broad`, GATK's
+published image, for the 51 that ask for an AVX PairHMM (GKL's `libgkl_utils.so` needs `libgomp.so.1`,
+and without it GATK says "Machine does not support AVX PairHMM" of any machine) and the 2 that load
+NVScoreVariants' models, and `gomp`, the oracle's with that library, for the 9 of CompareReferences'
+`FULL_ALIGNMENT` (the `nucmer` that GATK unpacks from its jar needs it too). No golden is recorded
 with them.
+
+GKL's AVX PairHMM takes its logarithms from the C library, so its last digits are the image's. The port
+writes those of glibc 2.35, the published image's; the `gomp` image has a later one, whose `log10f`
+differs.
 
 **CompareReferences `--base-comparison FULL_ALIGNMENT` needs MUMmer 4**, which GATK unpacks from its
 jar (4.0.0rc1, for x86-64 only) and the port looks for on the `PATH`: `nucmer`, `delta-filter` and

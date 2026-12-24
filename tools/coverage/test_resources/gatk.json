@@ -4521,8 +4521,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerSparkIntegrationTest#testNonStrictVCFModeIsConsistentWithPastResults[0]",
@@ -4550,8 +4550,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerSparkIntegrationTest#testVCFModeIsConcordantWithGATK3_8Results",
@@ -4577,8 +4577,8 @@
     "/work/out/testVCFModeIsConcordantWithGATK3Results1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerSparkIntegrationTest#testVCFModeIsConcordantWithGATK3_8ResultsAlleleSpecificAnnotations",
@@ -4609,8 +4609,8 @@
    ],
    "mkdir": [],
    "expect": "failure",
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerSparkIntegrationTest#testBrokenGVCFConfigurationsAreDisallowed[0]",
@@ -61340,7 +61340,7 @@
    "mkdir": [],
    "expect": "failure",
    "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "why": "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "CompareReferencesIntegrationTest#testFindSNPsNoOutputDir[1]",
@@ -61380,7 +61380,7 @@
    "mkdir": [],
    "expect": "failure",
    "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "why": "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "CompareReferencesIntegrationTest#testFindSNPsNonexistentOutputDir[1]",
@@ -61426,7 +61426,7 @@
    ],
    "expect": "failure",
    "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "why": "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "CompareReferencesIntegrationTest#testFindSNPsMoreThanTwoReferences[1]",
@@ -61473,7 +61473,7 @@
     "/work/out/tempDirFullAlignment1"
    ],
    "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "why": "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "CompareReferencesIntegrationTest#testFullAlignmentMode[1]",
@@ -61496,7 +61496,7 @@
     "/work/out/tempDirFullAlignment1"
    ],
    "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "why": "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "CompareReferencesIntegrationTest#testFullAlignmentMode[2]",
@@ -61519,7 +61519,7 @@
     "/work/out/tempDirFullAlignment1"
    ],
    "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "why": "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "CompareReferencesIntegrationTest#testFullAlignmentMode[3]",
@@ -61542,7 +61542,7 @@
     "/work/out/tempDirFullAlignment1"
    ],
    "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "why": "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "CompareReferencesIntegrationTest#testFullAlignmentMode[4]",
@@ -61565,7 +61565,7 @@
     "/work/out/tempDirFullAlignment1"
    ],
    "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "why": "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "CompareReferencesIntegrationTest#testFullAlignmentMode[5]",
@@ -61588,7 +61588,7 @@
     "/work/out/tempDirFullAlignment1"
    ],
    "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "why": "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "ApplyBQSRSparkIntegrationTest#testApplyBQSR[0]",
@@ -83626,8 +83626,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "DirichletAlleleDepthAndFractionIntegrationTest#testVCFModeIsConsistentWithPastResults[1]",
@@ -83655,8 +83655,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "DirichletAlleleDepthAndFractionIntegrationTest#testSitesOnlyMode",
@@ -89374,8 +89374,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testVCFModeIsConsistentWithPastResults[1]",
@@ -89401,8 +89401,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testVCFModeMinimap2IsConsistentWithPastResults",
@@ -89428,8 +89428,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testLinkedDebruijnModeIsConsistentWithPastResults[0]",
@@ -89456,8 +89456,8 @@
     "/work/out/testLinkedDebruijnModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testLinkedDebruijnModeIsConsistentWithPastResults[1]",
@@ -89484,8 +89484,8 @@
     "/work/out/testLinkedDebruijnModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testExposureOfSmithWatermanParametersIsConsistentWithPastResults[0]",
@@ -89535,8 +89535,8 @@
     "/work/out/testExposureOfSmithWatermanParametersIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testExposureOfSmithWatermanParametersIsConsistentWithPastResults[1]",
@@ -89586,8 +89586,8 @@
     "/work/out/testExposureOfSmithWatermanParametersIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testVCFModeIsConsistentWithPastResults_AlleleSpecificAnnotations[0]",
@@ -89620,8 +89620,8 @@
    ],
    "mkdir": [],
    "expect": "failure",
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testVCFModeIsConsistentWithPastResults_AlleleSpecificAnnotations[1]",
@@ -89654,8 +89654,8 @@
    ],
    "mkdir": [],
    "expect": "failure",
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testVCFModeIsConcordantWithGATK3_8Results[0]",
@@ -89681,8 +89681,8 @@
     "/work/out/testVCFModeIsConcordantWithGATK3Results1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testVCFModeIsConcordantWithGATK3_8Results[1]",
@@ -89708,8 +89708,8 @@
     "/work/out/testVCFModeIsConcordantWithGATK3Results1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testDRAGENDefaultArgIsConsistentWithPastResults[0]",
@@ -89738,8 +89738,8 @@
     "/work/out/testDragenSimpleModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testDRAGENDefaultArgIsConsistentWithPastResults[1]",
@@ -89768,8 +89768,8 @@
     "/work/out/testDragenSimpleModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testDRAGENGATKModeIsConsistentWithPastResults[0]",
@@ -89819,8 +89819,8 @@
     "/work/out/testDRAGENGATKModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testDRAGENGATKModeIsConsistentWithPastResults[1]",
@@ -89870,8 +89870,8 @@
     "/work/out/testDRAGENGATKModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testVCFModeIsConcordantWithGATK3_8ResultsAlleleSpecificAnnotations[0]",
@@ -89902,8 +89902,8 @@
    ],
    "mkdir": [],
    "expect": "failure",
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testVCFModeIsConcordantWithGATK3_8ResultsAlleleSpecificAnnotations[1]",
@@ -89934,8 +89934,8 @@
    ],
    "mkdir": [],
    "expect": "failure",
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testGVCFModeIsConsistentWithPastResults[0]",
@@ -89963,8 +89963,8 @@
     "/work/out/testGVCFModeIsConsistentWithPastResults1.g.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testGVCFModeIsConsistentWithPastResults[1]",
@@ -89992,8 +89992,8 @@
     "/work/out/testGVCFModeIsConsistentWithPastResults1.g.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testGVCFModeIsConsistentWithPastResults_AlleleSpecificAnnotations[0]",
@@ -90029,8 +90029,8 @@
     "/work/out/testGVCFModeIsConsistentWithPastResults_AlleleSpecificAnnotations1.g.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testGVCFModeIsConsistentWithPastResults_AlleleSpecificAnnotations[1]",
@@ -90066,8 +90066,8 @@
     "/work/out/testGVCFModeIsConsistentWithPastResults_AlleleSpecificAnnotations1.g.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testFRDBQDDRAGENGATKOnDRAGENProcessedFile",
@@ -90110,8 +90110,8 @@
     "/work/out/testFRDBQDDRAGENGATKOnDRAGENProcessedFile1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testGVCFModeGenotypePosteriors",
@@ -90145,8 +90145,8 @@
     "/work/out/testGVCFModeIsConsistentWithPastResults1.g.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testFloorGVCFBlocks[0]",
@@ -90189,8 +90189,8 @@
     "/work/out/testFloorGVCFBlocks1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testFloorGVCFBlocks[1]",
@@ -90233,8 +90233,8 @@
     "/work/out/testFloorGVCFBlocks1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testForceCalling[0]",
@@ -90266,8 +90266,8 @@
     "/work/out/testGenotypeGivenAllelesMode1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testForceCalling[1]",
@@ -90299,8 +90299,8 @@
     "/work/out/testGenotypeGivenAllelesMode1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testForceCalling[2]",
@@ -90332,8 +90332,8 @@
     "/work/out/testGenotypeGivenAllelesMode1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testForceCallingNotProducingNoCalls",
@@ -90365,8 +90365,8 @@
     "/work/out/testGenotypeGivenAllelesMode1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testSingleBaseIntervals",
@@ -90422,8 +90422,8 @@
     "/work/out/testBamoutProducesReasonablySizedOutput2.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testSitesOnlyMode",
@@ -90452,8 +90452,8 @@
     "/work/out/GTStrippedOutput1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testForceActiveOption",
@@ -90486,8 +90486,8 @@
     "/work/out/assemblyregions2.igv"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testOutputFileArgumentVariations[0]",
@@ -90522,8 +90522,8 @@
     "/work/out/testOutputFileArgumentVariations2.bam"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testOutputFileArgumentVariations[1]",
@@ -90558,8 +90558,8 @@
     "/work/out/testOutputFileArgumentVariations2.bam"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testOutputFileArgumentVariations[2]",
@@ -90594,8 +90594,8 @@
     "/work/out/testOutputFileArgumentVariations2.bam"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testOutputFileArgumentVariations[3]",
@@ -90630,8 +90630,8 @@
     "/work/out/testOutputFileArgumentVariations2.bam"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testHaplotypeCallerRemoveAltAlleleBasedOnHaptypeScores",
@@ -90968,8 +90968,8 @@
     "/work/out/testAssemblyRegionAndActivityProfileOutput_assemblyregions2.igv"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testMinBaseQualityScore.0",
@@ -91996,8 +91996,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testPileupCallingDefaultsConsistentWithPastResults[1]",
@@ -92028,8 +92028,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testPileupCallingDRAGENModeConsistentWithPastResultsWithIndels[0]",
@@ -92064,8 +92064,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testPileupCallingDRAGENModeConsistentWithPastResultsWithIndels[1]",
@@ -92100,8 +92100,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testPileupCallingDRAGENModeConsistentWithPastResults[0]",
@@ -92135,8 +92135,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testPileupCallingDRAGENModeConsistentWithPastResults[1]",
@@ -92170,8 +92170,8 @@
     "/work/out/testVCFModeIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testPileupCallingDRAGEN378ModeConsistentWithPastResults[0]",
@@ -92252,8 +92252,8 @@
     "/work/out/hmmResult2.txt"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "HaplotypeCallerIntegrationTest#testPairHMMResultsFile[1]",
@@ -94449,8 +94449,8 @@
     "/work/out/testExposureOfSmithWatermanParametersIsConsistentWithPastResults1.vcf"
    ],
    "mkdir": [],
-   "image": "gomp",
-   "why": "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+   "image": "broad",
+   "why": "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
   },
   {
    "id": "Mutect2IntegrationTest#testDifferentAltsInTumorAndNormal.0",

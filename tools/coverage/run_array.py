@@ -1281,6 +1281,20 @@ def port_glibc(workdir):
     return glibc
 
 
+def nvscore_weights(workdir):
+    """The two models NVScoreVariants scores with, taken from the Broad's jar as the port reads them."""
+    weights = workdir / "weights"
+    if not weights.exists():
+        weights.mkdir()
+        container_ran(subprocess.run(
+            ["docker", "run", "--rm", "--platform", PLATFORM, "-v", f"{REPO / 'tools' / 'nvscorevariants'}:/tool:ro",
+             "-v", f"{weights}:/out", BROAD["image"], "sh", "-c",
+             "python3 /tool/extract_weights.py /out && chmod -R a+rX /out"],
+            capture_output=True, text=True, check=True,
+        ))
+    return weights
+
+
 def bwa_image_masked(raw):
     """A BWA-MEM index image with its addresses and padding zeroed, or None if it is not one.
 
@@ -1576,6 +1590,8 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
             "-v", f"{port_glibc(workdir)}:/work/glibc:ro",
             "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}", "--entrypoint", "sh",
         ]
+        if tool == "NVScoreVariants":
+            broad += ["-v", f"{nvscore_weights(workdir)}:/work/weights:ro", "-e", "GATK_RS_NVSCORE_WEIGHTS=/work/weights"]
         image = [BROAD["image"], "-c", command]
     result = subprocess.run(
         [
