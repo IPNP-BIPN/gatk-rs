@@ -53,13 +53,27 @@ jobs:
           rev=$(sed -n 's/^fgkl-pairhmm = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
           git clone -q https://github.com/fulcrumgenomics/fgkl /tmp/fgkl
           git -C /tmp/fgkl checkout -q "$rev"
+          # fgkl's own benchmark, on synthetic regions: the kernel alone, before and after its patch.
+          bench() { (cd /tmp/fgkl && cargo build --release -p fgkl-pairhmm --bin pairhmm-bench && cp target/release/pairhmm-bench "/tmp/bench-$1"); }
+          bench before
           git -C /tmp/fgkl apply "$PWD/fgkl.patch"
+          bench after
           cargo build --release -p gatk-cli \
             --config 'patch."https://github.com/fulcrumgenomics/fgkl".fgkl-pairhmm.path="/tmp/fgkl/crates/pairhmm"'
           cargo tree -p gatk-engine --depth 1 \
             --config 'patch."https://github.com/fulcrumgenomics/fgkl".fgkl-pairhmm.path="/tmp/fgkl/crates/pairhmm"' \
             | grep '/tmp/fgkl'
           cp target/release/gatk-rs /tmp/bin/patched/
+          # The Java order on bands for 3 haplotypes and more, on AVX-512 too: fgkl is then never asked.
+          git apply bands.patch
+          mkdir -p /tmp/bin/bands && cargo build --release -p gatk-cli && cp target/release/gatk-rs /tmp/bin/bands/
+
+      - name: The kernel alone
+        run: |
+          for round in 1 2 3 4 5; do for build in before after; do for backend in avx512 avx2; do for precision in float double; do
+            echo "== $build $backend $precision"
+            /usr/bin/time -f '%M KiB, %U s' "/tmp/bench-$build" --reads 200 --haps 40 --iters 40 --backend $backend --precision $precision
+          done; done; done; done 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Measure
         run: bash measure.sh /tmp/bin /tmp/data/chr20.fasta /tmp/prep/ApplyBQSR/bqsr.bam /tmp/out

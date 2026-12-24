@@ -18,11 +18,11 @@ run() { # build, kernel (- for the default), arenas (- for the default), region
   awk -v a="| $1 | $2 | $3 | $4 |" -v r="$records" '{printf "%s %.0f | %.1f | %.1f | %s |\n", a, $1/1024, $2+$3, $4, r}' "$out/time" | tee -a "$table"
 }
 for round in 1 2; do
-  for build in 1ae8d1404 c01f84209 head patched; do run "$build" - - "$heavy"; done
+  for build in 1ae8d1404 c01f84209 head patched bands; do run "$build" - - "$heavy"; done
   for build in head patched; do for kernel in avx2-float avx512-float; do run "$build" "$kernel" - "$heavy"; done; done
-  for build in 1ae8d1404 c01f84209 head patched; do run "$build" - 2 "$heavy"; done
+  for build in 1ae8d1404 c01f84209 head patched bands; do run "$build" - 2 "$heavy"; done
 done
-for build in 1ae8d1404 c01f84209 head patched; do run "$build" - - chr20; done
-for build in head patched; do run "$build" - 2 chr20; done
+for build in 1ae8d1404 c01f84209 head patched bands; do run "$build" - - chr20; done
+for build in head patched bands; do run "$build" - 2 chr20; done
 rm -f "$out"/run.* "$out/time"; cat "$table" >> "$summary"
 [ "$(sort -u "$out/records.txt" | wc -l)" -eq 2 ] || { echo "::error::the records differ between runs"; sort "$out/records.txt" | uniq -c; exit 1; }

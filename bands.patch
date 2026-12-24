@@ -1,0 +1,38 @@
+diff --git a/crates/gatk-engine/src/pair_hmm_band/mod.rs b/crates/gatk-engine/src/pair_hmm_band/mod.rs
+index 16f5c4c55..eb4fa867e 100644
+--- a/crates/gatk-engine/src/pair_hmm_band/mod.rs
++++ b/crates/gatk-engine/src/pair_hmm_band/mod.rs
+@@ -19,9 +19,9 @@ use crate::pair_hmm::{
+ };
+ use bounds::{bits, Band, Bounds, NO_WORD, WORD};
+ 
+-/// The numbers of haplotypes worth it: the bounds are counted once for all the haplotypes of a read,
+-/// and among many fgkl ([`crate::pairhmm_fgkl`]) finds those that count for less.
+-pub const HAPLOTYPES: std::ops::RangeInclusive<usize> = 3..=31;
++/// The fewest haplotypes worth it: the bounds are counted once for all the haplotypes of a read. Many
++/// are combinations of a few variants, and under one read most of them are the same.
++pub const FEWEST_HAPLOTYPES: usize = 3;
+ /// The reads computed at once.
+ const LANES: usize = 4;
+ 
+@@ -652,9 +652,8 @@ pub fn reads_likelihoods_to_normalize(
+ ) -> bool {
+     // shortcut: four lanes only. AVX-512 computes whole matrices eight reads at a time, against which
+     // a band is not measured; and x86-64 needs AVX2 for the bytes. Upgrade: a run of four windows.
+-    let four = Kernel::best().lanes() == LANES;
+-    let bytes = !cfg!(target_arch = "x86_64") || Kernel::best() == Kernel::Avx2;
+-    if !(HAPLOTYPES.contains(&haplotypes.len()) && four && bytes) {
++    let vectors = !cfg!(target_arch = "x86_64") || Kernel::available().contains(&Kernel::Avx2);
++    if !(haplotypes.len() >= FEWEST_HAPLOTYPES && vectors) {
+         return false;
+     }
+     let ask = Ask::new(haplotypes, reads, cap, barred, least);
+@@ -936,7 +935,7 @@ mod tests {
+             };
+             let motif = self.bases(unit);
+             let reference: Vec<u8> = motif.into_iter().cycle().take(length).collect();
+-            let haplotypes: Vec<Vec<u8>> = (0..3 + self.below(29))
++            let haplotypes: Vec<Vec<u8>> = (0..3 + self.below(80))
+                 .map(|_| {
+                     let changes = self.below(5);
+                     self.changed(&reference, changes)
