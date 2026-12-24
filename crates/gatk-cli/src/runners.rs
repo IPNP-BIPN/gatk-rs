@@ -11899,6 +11899,7 @@ fn java_gzip(data: &[u8], level: u32) -> Vec<u8> {
 /// The three model inputs, `--contamination-table`, `--tumor-segmentation` and `--ob-priors`, are
 /// read where the engine's constructor reads them: after the header, before the stats check.
 pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
+    let _idle = gatk_tools::in_order::idle_threads();
     streamed_walk(parser, |stream| filter_mutect_calls_run(parser, stream))
 }
 

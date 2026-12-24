@@ -434,6 +434,7 @@ impl LoadedModel {
 }
 
 pub fn variant_recalibrator(parser: &Parser) -> Outcome {
+    let _idle = gatk_tools::in_order::idle_threads();
     // The run's random stream is the process's: a restart begins where the first attempt began.
     // The first attempt empties the tranches file before its traversal; the restart refuses
     // before the whole run would have, so the file goes back as it was.
