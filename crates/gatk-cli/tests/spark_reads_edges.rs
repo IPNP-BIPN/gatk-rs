@@ -592,7 +592,8 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
         // The shard of the malformed read is over once a read past it comes, and only then is it
         // piled up: a refusal met before that is the job's.
         (strict, &(good.to_string() + unmapped), 2, said),
-        (strict, &(good.to_string() + belied), 2, said),
+        // The reader is one read ahead, so that this one is met before the first of `good` is.
+        (strict, &(good.repeat(2) + belied), 2, said),
         (strict, unmapped, 3, unlike),
     ] {
         let sam = bad.clone() + after;
@@ -621,8 +622,8 @@ fn a_record_beyond_the_dictionary_is_an_illegal_argument() {
 }
 
 /// Nor an unmapped read that has a place, which no filter dropped: a walk by locus ends there, once
-/// the reads before it have been walked. That a walk which is over by then does not is from the
-/// source.
+/// the reads before it have been walked. A walker by locus can be over by then; one by region goes
+/// on to the last read.
 #[test]
 fn an_unmapped_read_ends_a_walk_by_locus() {
     let unmapped = |place: i32| {
@@ -646,11 +647,34 @@ fn an_unmapped_read_ends_a_walk_by_locus() {
         assert_eq!(status, 3, "{tool}: {stderr}");
         assert!(stderr.contains(said), "{tool}: {stderr}");
     }
-    let within = "Pileup -I {in} -R {ref} -O {out} --disable-tool-default-read-filters true";
-    for (interval, expected) in [("chr1:100-105", 0), ("chr1:100-109", 3)] {
-        let args: Vec<_> = within.split(' ').chain(["-L", interval]).collect();
+    for (tool, expected) in [
+        ("Pileup -L chr1:100-105 -O {out}", 0),
+        ("Pileup -L chr1:100-109 -O {out}", 3),
+        ("HaplotypeCaller -L chr1:100-105 -O {vcf}", 3),
+        ("Mutect2 -L chr1:100-105 -O {vcf}", 3),
+    ] {
+        let args = format!("{tool} -I {{in}} -R {{ref}} --disable-tool-default-read-filters true");
+        let args: Vec<_> = args.split(' ').collect();
         let (status, stderr, _) = run_bam("unmapped", &unmapped(104), |_| {}, &args);
-        assert_eq!(status, expected, "{interval}: {stderr}");
+        assert_eq!(status, expected, "{tool}: {stderr}");
+    }
+}
+
+/// A walker by region pulls the reads of the padding past its last locus, and is refused there.
+#[test]
+fn a_malformed_read_past_the_last_locus_ends_the_regions() {
+    let sam = matching(120, "2D10M", 10, "RG:Z:g1");
+    for (tool, expected) in [
+        ("HaplotypeCaller -O {vcf}", 2),
+        ("Mutect2 -O {vcf}", 2),
+        ("Pileup -O {out}", 0),
+    ] {
+        let args = format!(
+            "{tool} -I {{in}} -R {{ref}} -L chr1:50-100 --disable-tool-default-read-filters true"
+        );
+        let args: Vec<_> = args.split(' ').collect();
+        let (status, stderr, _) = run_bam("past", &sam, |_| {}, &args);
+        assert_eq!(status, expected, "{tool}: {stderr}");
     }
 }
 

@@ -95,8 +95,11 @@ fn run(window: Option<i32>, look: Look, ahead: usize, intervals: &[SimpleInterva
 
 /// The names of the reads over each of the window's loci, which are in the pileup's order.
 fn names_over(window: &Window, samples: &[Option<String>], header: &SamHeader) -> Vec<Vec<String>> {
-    let reads = (window.reads_as_piled_up(samples, header)).expect("reads in order, of the sample");
     let mut names = Vec::new();
+    if window.loci().is_empty() {
+        return names;
+    }
+    let reads = (window.reads_as_piled_up(samples, header)).expect("reads in order, of the sample");
     for interval in window.loci() {
         let first = names.len();
         names.resize_with(first + interval.size() as usize, Vec::new);

@@ -390,14 +390,15 @@ impl Window {
     /// locus it has what [`locus_iterator::elements_of`] gives of each.
     ///
     /// `None` if they are not in the order of their starts, or one is unmapped, of none of the samples
-    /// or lacks its bases or qualities: only [`Self::walk`] tells what becomes of these.
+    /// or lacks its bases or qualities, or the window has no locus: only [`Self::walk`] tells what
+    /// becomes of these.
     pub fn reads_as_piled_up(
         &self,
         samples: &[Option<String>],
         header: &SamHeader,
     ) -> Option<Vec<&BamRecord>> {
         let start = |read: &BamRecord| (read.reference_index, read.alignment_start);
-        if !self.reads.is_sorted_by_key(start) {
+        if self.loci.is_empty() || !self.reads.is_sorted_by_key(start) {
             return None;
         }
         let mut by_sample = vec![Vec::new(); samples.len()];
@@ -439,6 +440,9 @@ impl Window {
     /// else, whose contexts before the window are dropped. A sorted stream makes that the same
     /// pileups: every read is taken in at its own start, so the states at a locus are the reads
     /// overlapping it in stream order, whatever came before.
+    ///
+    /// The window without a locus, a shard's last, has the reads from its last locus on: upstream
+    /// pulls their contexts too, and is refused what they refuse.
     pub fn walk<A: PartialEq>(
         self,
         samples: &[Option<String>],
@@ -448,7 +452,7 @@ impl Window {
         let (first, last) = self.bounds;
         let mut answers: Vec<(u32, bool, A)> = Vec::new();
         let mut failure = None;
-        if !self.loci.is_empty() {
+        if !self.reads.is_empty() || !self.loci.is_empty() {
             match ReadStateManager::new(samples.to_vec(), DownsamplingInfo::NONE) {
                 Err(error) => failure = Some(error),
                 Ok(states) => {
@@ -490,6 +494,9 @@ impl Window {
                             Ok::<(), std::convert::Infallible>(())
                         },
                     );
+                    if self.loci.is_empty() {
+                        failure = contexts.find_map(Result::err);
+                    }
                 }
             }
         }
@@ -804,7 +811,7 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         if self.read {
             return Ok(Step::Done);
         }
-        // Past the last locus, the reads left are the padding's.
+        // Past the last locus, the reads left are the padding's, and those over that locus.
         let (mut loci, (first, mut last)) = match self.windows.front_mut() {
             Some((loci, bounds)) => (std::mem::take(loci), *bounds),
             None => (Vec::new(), (i32::MAX, i32::MAX)),
@@ -848,7 +855,9 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
             }
             None => self.read = self.windows.pop_front().is_none(),
         }
-        let next = self.windows.front().map_or(i32::MAX, |window| window.1 .0);
+        let next = (self.windows.front().map(|window| window.1 .0))
+            .or(loci.last().map(|interval| interval.end))
+            .unwrap_or(i32::MAX);
         let shared: Vec<BamRecord> = (self.gathered.iter())
             // An unmapped read is before every place, and waits for the reads ahead of it to end.
             .filter(|read| read_utils::end(read) >= next || crate::read::is_unmapped(read))
