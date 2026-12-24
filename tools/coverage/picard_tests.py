@@ -657,6 +657,7 @@ def replay(invocation, port):
     with tempfile.TemporaryDirectory(prefix="picard-tests-", ignore_cleanup_errors=True) as tmp:
         workdir = Path(tmp)
         (workdir / "tmp").mkdir()
+        run_array.ROW.fired = set()
         try:
             # Picard's tests write beside their inputs, in a checkout that is theirs; the corpus is
             # mounted read-only, so an input the tool must be able to write is a copy (`$writable`).
@@ -673,7 +674,7 @@ def replay(invocation, port):
             run_array.empty_output_in_container(workdir)
     result = {"id": invocation["id"], "tool": invocation["tool"], "reference_exit": code, "port_exit": port_code,
               "matched": ours == reference, "reproduced": reproduced(invocation, code),
-              "reference": reference[:4000], "port": ours[:4000]}
+              "normalised": run_array.masks(), "reference": reference[:4000], "port": ours[:4000]}
     if ours != reference:
         result["first_difference"] = tr.first_difference(reference, ours)
     return result
@@ -706,8 +707,9 @@ def fold(results, carried):
     """Per tool: what Picard's tests ran, what was replayed, matched, and why the rest was not.
 
     `matched` counts a row whose outputs agree AND whose reference did what the test expects; a
-    row the reference did not reproduce is `unreproduced`, never matched. A tool no test source
-    names is `{}`: no invocation to replay.
+    row the reference did not reproduce is `unreproduced`, never matched. `normalised` counts the
+    rows each mask of `run_array` went over. A tool no test source names is `{}`: no invocation to
+    replay.
     """
     data = json.loads(INVOCATIONS.read_text())
     excluded = exclusions()
@@ -715,7 +717,7 @@ def fold(results, carried):
 
     def entry(tool):
         return tools.setdefault(tool, {"extracted": 0, "replayed": 0, "matched": 0, "excluded": 0, "unextracted": 0,
-                                       "inapplicable": 0, "diverged": [], "unreproduced": []})
+                                       "inapplicable": 0, "diverged": [], "unreproduced": [], "normalised": {}})
 
     for invocation in data["invocations"]:
         if invocation["tool"] in carried:
@@ -730,6 +732,7 @@ def fold(results, carried):
     for result in results:
         found = entry(result["tool"])
         found["replayed"] += 1
+        run_array.count_masks(found, result)
         if not result.get("reproduced", True):
             found["unreproduced"].append(result["id"])
         elif result["matched"]:
@@ -811,6 +814,15 @@ def self_check():
     assert not reproduced({"expects_exception": True, "expected_exit": 0}, 0)
     assert reproduced({"expected_exit": 1}, 4) and not reproduced({"expected_exit": 0}, 2)
     assert not reproduced({"unexpected_exit": 0}, 0)
+    # Two rows, of which the first alone needs a mask to match, as its shard and its tool then say.
+    rows = []
+    for ours, theirs in (("# Started on: 1\nx", "# Started on: 2\nx"), ("x", "x")):
+        run_array.ROW.fired = set()
+        same = run_array.without_start_time(ours) == run_array.without_start_time(theirs)
+        rows.append({"id": f"T#t.{len(rows)}", "tool": "A", "matched": same, "normalised": run_array.masks()})
+    del run_array.ROW.fired
+    counted = fold(rows, {"A"})["tools"]["A"]
+    assert [r["normalised"] for r in rows] == [["start-time"], []] and counted["matched"] == 2 and counted["normalised"] == {"start-time": 1}
     assert TESTDATA.sub("/x/testdata/", "I=testdata/a O=/b/testdata/c") == "I=/x/testdata/a O=/b/testdata/c"
 
 

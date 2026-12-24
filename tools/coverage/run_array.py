@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import zlib
 from pathlib import Path
 
@@ -115,6 +116,7 @@ NORMALISATIONS = {
                                       "and the .md5 of that VCF taken over the text so read"),
 }
 FIRED = set()
+ROW = threading.local()  # `fired`: the same for the one replayed row this thread is on, when a replay sets it
 
 
 def note(rule):
@@ -122,7 +124,22 @@ def note(rule):
     if rule not in NORMALISATIONS:
         raise KeyError(f"undeclared normalisation {rule!r}: declare it in NORMALISATIONS")
     FIRED.add(rule)
+    if hasattr(ROW, "fired"):
+        ROW.fired.add(rule)
     return True
+
+
+def masks():
+    """The masks this thread's row went through since `ROW.fired` was set. One that changed both
+    sides alike is among them, so a row may do without some."""
+    return sorted(rule for rule in ROW.fired if NORMALISATIONS[rule][0] == "mask")
+
+
+def count_masks(found, result):
+    """Count a row's masks into its tool's `normalised`, which VALIDATION.md reads."""
+    for rule in result.get("normalised", []):
+        found["normalised"][rule] = found["normalised"].get(rule, 0) + 1
+    found["normalised"] = dict(sorted(found["normalised"].items()))
 
 
 # The Broad's own image of the release, which has the `python` and the `Rscript` the pinned one
