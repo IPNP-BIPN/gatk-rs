@@ -809,6 +809,37 @@ fn last_stop(records: &[Arc<Held>]) -> i64 {
 }
 
 impl Closing<'_> {
+    /// The line of `site`'s record on the end of `lines`, as the encoder writes it under a header
+    /// with samples that declares END, or `false` when it takes the [record](Self::merge) to say.
+    pub fn block_line(&self, site: &Site, lines: &mut String) -> bool {
+        use std::fmt::Write as _;
+
+        let SiteKind::Block { start, base } = site.kind else {
+            return false;
+        };
+        let first = &site.records[0];
+        let base = match (base, &first.form) {
+            (Some(base), _) => base,
+            (None, Form::Block { reference, .. }) => *reference,
+            (None, Form::Record(_)) => return false,
+        };
+        if !b"ACGTN".contains(&base) {
+            return false;
+        }
+        let (before, contig, base) = (lines.len(), first.contig(), char::from(base));
+        let _ = write!(lines, "{contig}\t{start}\t.\t{base}\t<NON_REF>\t.\t.\t");
+        let _ = match !self.base_pair_resolution && site.position != start {
+            true => write!(lines, "END={}\t", site.position),
+            false => lines.write_str(".\t"),
+        };
+        let copied = self.copied_columns(&site.records, lines);
+        match copied {
+            true => lines.push('\n'),
+            false => lines.truncate(before),
+        }
+        copied
+    }
+
     /// The record the reference writes for `site`.
     pub fn merge(&self, site: &Site) -> Result<VariantContext, Failure> {
         let block = |start: i64, base: Option<u8>, genotypes: GenotypesContext| {
@@ -836,7 +867,8 @@ impl Closing<'_> {
             Ok(merged)
         };
         if let SiteKind::Block { start, base } = site.kind {
-            if let Some(columns) = self.copied_columns(&site.records) {
+            let mut columns = String::new();
+            if self.copied_columns(&site.records, &mut columns) {
                 // Only the encoder looks at them.
                 let genotypes = GenotypesContext::lazy(Vec::new(), columns, Arc::default());
                 return block(start, base, genotypes);
@@ -881,12 +913,12 @@ impl Closing<'_> {
         Ok(record.get().expect("set just above"))
     }
 
-    /// FORMAT and the sample columns of `referenceBlockMerge` as the encoder writes them, when
-    /// every record is a line whose columns can be copied under one FORMAT: each genotype is a
-    /// no-call, and a sample without one is given that alone.
-    fn copied_columns(&self, records: &[Arc<Held>]) -> Option<String> {
+    /// FORMAT and the sample columns of `referenceBlockMerge` as the encoder writes them, on the
+    /// end of `text`, when every record is a line whose columns can be copied under one FORMAT:
+    /// each genotype is a no-call, and a sample without one is given that alone.
+    fn copied_columns(&self, records: &[Arc<Held>], text: &mut String) -> bool {
         if self.merger.call_genotypes {
-            return None;
+            return false;
         }
         let mut format = None;
         let mut columns: Vec<Option<&str>> = vec![None; self.samples];
@@ -895,28 +927,25 @@ impl Closing<'_> {
                 line, format: at, ..
             } = &held.form
             else {
-                return None;
+                return false;
             };
             let mut its = split_byte(&line[*at..], b'\t');
-            let its_format = its.next()?;
+            let its_format = its.next().unwrap_or_default();
             if *format.get_or_insert(its_format) != its_format {
-                return None;
+                return false;
             }
             // A sample two of the records carry is written as the later one's.
             for (sample, column) in self.inputs[held.input].samples.iter().zip(its) {
                 columns[*sample] = Some(column);
             }
         }
-        let format = format?;
-        let room = columns.iter().map(|column| 4 + column.map_or(3, str::len));
-        let mut text = String::with_capacity(format.len() + room.sum::<usize>());
-        text.push_str(format);
+        text.push_str(format.unwrap_or_default());
         for column in columns {
             text.push_str("\t./.");
             // What follows the three characters of the GT.
             text.push_str(column.map_or("", |column| &column[3..]));
         }
-        Some(text)
+        true
     }
 
     /// `referenceBlockMerge`'s genotypes: each kept, and called again against the block's alleles.
@@ -1131,10 +1160,17 @@ mod tests {
                 walker.finish().expect("a walk");
                 let lines = walker.sites.iter().map(|site| {
                     let merged = closing.merge(site).map_err(|error| format!("{error:?}"))?;
-                    copied += usize::from(merged.genotypes.unparsed().is_some());
-                    encoder
-                        .encode(&merged)
-                        .map_err(|error| format!("{error:?}"))
+                    let is_copied = merged.genotypes.unparsed().is_some();
+                    copied += usize::from(is_copied);
+                    let line = (encoder.encode(&merged)).map_err(|error| format!("{error:?}"));
+                    let mut direct = "before\n".to_string();
+                    assert_eq!(closing.block_line(site, &mut direct), is_copied);
+                    let expected = match (is_copied, &line) {
+                        (true, Ok(line)) => format!("before\n{line}\n"),
+                        _ => "before\n".to_string(),
+                    };
+                    assert_eq!(direct, expected);
+                    line
                 });
                 lines.collect::<Vec<Result<String, String>>>()
             };

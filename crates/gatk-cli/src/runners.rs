@@ -19547,6 +19547,13 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
                 });
                 formats.collect()
             });
+        // Whether a block's line is written with no record for the filter and the encoder to see.
+        let declares_end = header.lines.iter().any(
+            |line| matches!(line, HeaderLine::Compound { key, id, .. } if key == "INFO" && id == "END"),
+        );
+        let as_lines = (declares_end || flag(parser, "lenient"))
+            && !flag(parser, "sites-only-vcf-output")
+            && (scalar(parser, "variant-output-filtering")).is_none_or(|mode| mode == "ANYWHERE");
         let outcome = walk_streamed(
             &driving,
             readers,
@@ -19568,7 +19575,10 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
                     .collect()
             },
             |sites: Vec<combine::Site>, encoding| {
-                (sites.iter()).try_fold(String::new(), |lines, site| {
+                (sites.iter()).try_fold(String::new(), |mut lines, site| {
+                    if as_lines && closing.block_line(site, &mut lines) {
+                        return Some(lines);
+                    }
                     encoding.of([closing.merge(site).ok()?], lines)
                 })
             },
