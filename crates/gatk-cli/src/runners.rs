@@ -5918,8 +5918,13 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
                 masked = !features.over(&record.contig, start, stop)?.is_empty();
             }
             let (site, genotype) = (&site, &genotype);
-            filtration::filter_one(record, clusters, site, genotype, masked, &tool_arguments)
-                .map_err(refused_match)
+            let filtered =
+                filtration::filter_one(record, clusters, site, genotype, masked, &tool_arguments)
+                    .map_err(refused_match)?;
+            // `VariantContextBuilder.make`: the names are the user's.
+            gatk_engine::feature_reader::check_filters(filtered.filters.as_deref())
+                .map_err(|told| Thrown::non_user("java.lang.IllegalStateException", told))
+                .and(Ok(filtered))
         };
         // The alternates' results are merged by `addAlleleAndSiteFilters`, and the record's
         // genotypes are never filtered at all, because the split carries none.
@@ -21663,12 +21668,16 @@ fn variant_annotator_run(parser: &Parser, stream: bool) -> Outcome {
         }
     }
     let driving = driving_index_dictionary(&file.header);
-    let header = update_header_contig_lines(
+    // Without a reference, the contigs of the best available dictionary.
+    let header = VcfHeader {
+        lines: unique,
+        samples: samples.clone(),
+    };
+    let header = rebuild_contig_lines(
         parser,
-        VcfHeader {
-            lines: unique,
-            samples: samples.clone(),
-        },
+        header,
+        argument(parser, "reference").is_none(),
+        false,
     )?;
     let engine = va::Engine {
         resolved: resolved.clone(),

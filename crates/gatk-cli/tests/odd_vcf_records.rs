@@ -1039,3 +1039,50 @@ fn the_first_of_two_faults_is_the_one_refused() {
         }
     }
 }
+
+/// A filter's name is the user's, and the first record it is put on refuses one VCF cannot hold.
+#[test]
+fn a_filter_name_no_record_takes_is_refused() {
+    let input = vcf("filter-name", &[GOOD]);
+    let output = format!("{input}.out.vcf");
+    let run = |name, expression| {
+        let line = ["VariantFiltration", "-V", &input, "-O", &output];
+        let filter = ["--filter-name", name, "--filter-expression", expression];
+        run(&[&line[..], &filter].concat())
+    };
+    for name in ["low q", "a;b", ""] {
+        let (status, told) = run(name, "DP > 1");
+        let expected = format!(
+            "java.lang.IllegalStateException: Filter '{name}' contains an illegal character. It \
+             must conform to the regex ;'^[!-:<-~]+$"
+        );
+        assert!(status == 3 && told.contains(&expected), "{status} {told}");
+        assert_eq!(run(name, "DP > 9").0, 0, "put on no record");
+    }
+}
+
+/// Without a reference the contigs written are the best dictionary's, not lines without a length.
+#[test]
+fn an_annotated_file_has_the_lengths_of_the_dictionary_given() {
+    let input = vcf("no-length", &[GOOD]);
+    let text = std::fs::read_to_string(&input).expect("the input");
+    let start = text.find("##contig=<ID=chr1").expect("a contig");
+    let end = start + text[start..].find('\n').expect("its end");
+    let line = &text[start..end];
+    let bare = text.replacen(line, "##contig=<ID=chr1>", 1);
+    std::fs::write(&input, bare).expect("the input");
+    let (dictionary, output) = (format!("{input}.dict"), format!("{input}.out.vcf"));
+    std::fs::write(&dictionary, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:7777\n").expect("the dictionary");
+    let named = ["--sequence-dictionary", &dictionary];
+    let run = run(&[
+        &["VariantAnnotator", "-V", &input, "-O", &output][..],
+        &named,
+    ]
+    .concat());
+    assert_eq!(run.0, 0, "{}", run.1);
+    let written = std::fs::read_to_string(&output).expect("the output");
+    assert!(
+        written.contains("##contig=<ID=chr1,length=7777>\n"),
+        "{written}"
+    );
+}

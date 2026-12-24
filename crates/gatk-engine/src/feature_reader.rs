@@ -284,12 +284,16 @@ fn settle(record: &mut VariantContext) -> Result<(), String> {
             }
         }
     }
-    // `VariantContext.validateFilters`, whose message has a stray `;'`.
+    check_filters(record.filters.as_deref())
+}
+
+/// `VariantContext.validateFilters`, whose message has a stray `;'`.
+pub fn check_filters(filters: Option<&[String]>) -> Result<(), String> {
     let named = |name: &String| {
         let plain = |byte: u8| byte.is_ascii_graphic() && byte != b';';
         !name.is_empty() && name.bytes().all(plain)
     };
-    match record.filters.iter().flatten().find(|name| !named(name)) {
+    match filters.into_iter().flatten().find(|name| !named(name)) {
         Some(name) => Err(format!(
             "Filter '{name}' contains an illegal character. It must conform to the regex \
              ;'^[!-:<-~]+$"
