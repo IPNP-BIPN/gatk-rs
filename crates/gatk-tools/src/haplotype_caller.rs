@@ -113,6 +113,8 @@ pub struct HaplotypeCallerArguments {
     pub sample_name: Option<String>,
     /// `--disable-optimizations`.
     pub disable_optimizations: bool,
+    /// HaplotypeCallerSpark `--strict`, which works the activity out before it cuts a region.
+    pub strict: bool,
     /// What HaplotypeCallerSpark `--strict` cut its activity from and found no read for: their loci
     /// are inactive whatever the regions find there.
     pub shards_without_reads: Vec<SimpleInterval>,
@@ -797,6 +799,7 @@ fn call_variants_into<T: Send>(
         // The walk stops before each draw the downsampler makes, until the regions the reference
         // calls before it are called: their `QD` draws come from the same generator.
         let mut walk = RegionWalk::new(reads, shards, &arguments.region, header, downsampler, true);
+        walk.activity_alone = arguments.strict;
         call_regions(
             &mut walk,
             threads,

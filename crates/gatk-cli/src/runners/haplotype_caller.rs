@@ -1456,6 +1456,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         priors,
         sample_name: sample_name.clone(),
         disable_optimizations: flag(parser, "disable-optimizations"),
+        strict,
         shards_without_reads: Vec::new(),
         flow_collapse_hmer_size: number_or(parser, "flow-assembly-collapse-hmer-size", 0),
         flow_collapse_partial_mode: flag(parser, "flow-assembly-collapse-partial-mode"),

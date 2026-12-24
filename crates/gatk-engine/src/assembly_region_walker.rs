@@ -626,6 +626,9 @@ pub struct RegionWalk<'a, 'r> {
     header: &'a SamHeader,
     downsampler: Downsampler<'a>,
     stop_at_draws: bool,
+    /// The activity alone is walked for, as `ActivityProfileStateIterator` does: nothing pulls a
+    /// context after the one at a shard's last locus, or the first past it where that has none.
+    pub activity_alone: bool,
     /// The shards begun and not yet out of regions: the last is the one being read.
     open: std::collections::VecDeque<ShardWalk<'a, 'r>>,
 }
@@ -642,6 +645,8 @@ struct ShardWalk<'a, 'r> {
     order: Rc<std::cell::Cell<((i32, i32), bool)>>,
     /// Every read is in a window.
     read: bool,
+    /// Where the window past the last locus looks for a first context.
+    past: i32,
     /// What the stream was refused, while a window of the loci before it is out.
     failed: Option<String>,
     /// The windows handed out and not taken back.
@@ -672,6 +677,7 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
             header,
             downsampler,
             stop_at_draws,
+            activity_alone: false,
             open: Default::default(),
         }
     }
@@ -688,8 +694,11 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
             let Some(shard) = self.shards.next() else {
                 return Ok(Step::Done);
             };
-            self.open
-                .push_back(ShardWalk::new(self.reads, &shard, self.args, self.header));
+            let mut walk = ShardWalk::new(self.reads, &shard, self.args, self.header);
+            if let (true, Some(last)) = (self.activity_alone, shard.intervals.last()) {
+                walk.past = last.end;
+            }
+            self.open.push_back(walk);
         }
     }
 
@@ -801,6 +810,7 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
             carried: 0,
             order,
             read: false,
+            past: i32::MAX,
             failed: None,
             out: 0,
             cutter: Some(RegionCutter::new(shard, args, header)),
@@ -823,7 +833,7 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
             return Err(WalkerError::Reads(error));
         }
         // Past the last locus, the reads left are the padding's, and those over that locus.
-        let (mut loci, (first, mut last)) = match self.windows.front_mut() {
+        let (mut loci, (mut first, mut last)) = match self.windows.front_mut() {
             Some((loci, bounds)) => (std::mem::take(loci), *bounds),
             None => (Vec::new(), (i32::MAX, i32::MAX)),
         };
@@ -888,6 +898,9 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
             }
             None if self.failed.is_some() => {}
             None => self.read = self.windows.pop_front().is_none(),
+        }
+        if self.read {
+            first = self.past;
         }
         let next = (self.windows.front().map(|window| window.1 .0))
             .or(loci.last().map(|interval| interval.end))
