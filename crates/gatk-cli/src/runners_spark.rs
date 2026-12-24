@@ -5212,41 +5212,16 @@ fn write_reverted_streamed<T>(
     revert: impl Fn(T) -> Part,
     output: &str,
 ) -> Result<(), Thrown> {
-    // The directory the writer needs, which the reference makes only once every read is reverted:
-    // on a refusal of a read it is removed again.
-    let mut created = None;
-    if let Some(parent) = std::path::Path::new(output).parent() {
-        created = parent
-            .ancestors()
-            .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
-            .last()
-            .map(std::path::Path::to_path_buf);
-        std::fs::create_dir_all(parent).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-        })?;
-    }
-    let (read_failed, revert_failed) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+    let read_failed = std::cell::Cell::new(false);
     let parts = std::iter::once(Ok((0, None))).chain(records.by_ref().map(|record| {
         record
             .inspect_err(|_| read_failed.set(true))
-            .and_then(|record| revert(record).inspect_err(|_| revert_failed.set(true)))
+            .and_then(&revert)
     }));
-    let result = match write_spark_partitions(parser, header, Some(sort_order), parts, output) {
-        Err(thrown) if !read_failed.get() => match records.find_map(Result::err) {
-            Some(earlier) => {
-                read_failed.set(true);
-                Err(earlier)
-            }
-            None => Err(thrown),
-        },
+    match write_spark_partitions(parser, header, Some(sort_order), parts, output) {
+        Err(thrown) if !read_failed.get() => Err(records.find_map(Result::err).unwrap_or(thrown)),
         result => result,
-    };
-    if result.is_err() && (read_failed.get() || revert_failed.get()) {
-        if let Some(dir) = created {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
-    result
 }
 
 /// `writeReads(ctx, path, reads, header, false)` for an output whose directory Hadoop would make.
@@ -5258,11 +5233,6 @@ fn write_reverted(
     output: &str,
 ) -> Result<(), Thrown> {
     refuse_spark_cram_3_0(parser, output)?;
-    if let Some(parent) = std::path::Path::new(output).parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-        })?;
-    }
     write_spark_partitions(parser, header, Some(sort_order), parts, output)
 }
 
@@ -7219,15 +7189,29 @@ fn write_failure(what: &str, error: String) -> Thrown {
 }
 
 /// `output` as Disq joins it from its parts: a file of its own, which takes the name from a link or
-/// a file that has it.
+/// a file that has it. The directory it goes in is made with that of the parts, here gone again when
+/// the write fails.
 fn write_joined<T>(
     output: &str,
     write: impl FnOnce(&mut (dyn std::io::Write + Send)) -> Result<T, Thrown>,
 ) -> Result<T, Thrown> {
     let path = std::path::Path::new(output);
     let place = gatk_tools::output_file::Scratch::take_name;
-    let written = gatk_tools::sam_output::write_file(path, place, write)?;
-    written.map_err(|error| write_failure(output, error.to_string()))
+    let failed = |error: std::io::Error| write_failure(output, error.to_string());
+    let missing = |dir: &&std::path::Path| !dir.as_os_str().is_empty() && !dir.exists();
+    let above = path.ancestors().skip(1);
+    let made = above.take_while(missing).last();
+    if made.is_some() {
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(failed)?;
+    }
+    let written = gatk_tools::sam_output::write_file(path, place, write)
+        .and_then(|written| written.map_err(failed));
+    if let (Err(_), Some(made)) = (&written, made) {
+        let _ = std::fs::remove_dir_all(made);
+    }
+    written
 }
 
 /// [`write_spark_partitions`], told which of the `.bai` and the `.sbi` to write.

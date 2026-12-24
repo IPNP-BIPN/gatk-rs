@@ -1583,6 +1583,26 @@ fn a_read_with_a_base_of_no_code_is_not_shuffled() {
     }
 }
 
+/// Hadoop makes the folders a joined output lacks.
+#[test]
+fn a_spark_tool_makes_the_folder_of_its_reads() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let dir = scratch("folder");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    for (name, more) in [
+        ("no/such/o.bam", &[][..]),
+        ("nor/such/o.sam", &[]),
+        ("neither/such/o.cram", &["-R", "{ref}"]),
+    ] {
+        let output = path(name);
+        let args = [&["PrintReadsSpark", "-I", "{in}", "-O", &output], more].concat();
+        let (status, stderr, _) = run("folder", &sam, &args);
+        assert_eq!(status, 0, "{name}: {stderr}");
+        assert!(std::path::Path::new(&output).exists(), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The second BAM is traversed under the first's intervals, `unmapped` among them.
 #[test]
 fn both_bams_are_compared_over_the_unmapped_interval() {

@@ -142,6 +142,10 @@ impl VcfStream {
 
     /// [`Self::open`] for a Spark tool.
     pub(crate) fn open_spark(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
+        // Hadoop makes the directory of the parts, and the one that is in.
+        if let Some(parent) = Path::new(output).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         Self::open_as(&Opening::of(parser, header_text, true), output, header_text)
     }
 
