@@ -592,8 +592,8 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
         // The shard of the malformed read is over once a read past it comes, and only then is it
         // piled up: a refusal met before that is the job's.
         (strict, &(good.to_string() + unmapped), 2, said),
-        // The reader is one read ahead, so that this one is met before the first of `good` is.
-        (strict, &(good.repeat(2) + belied), 2, said),
+        // The reader is three reads ahead under a query.
+        (strict, &(good.repeat(4) + belied), 2, said),
         (strict, unmapped, 3, unlike),
     ] {
         let sam = bad.clone() + after;
