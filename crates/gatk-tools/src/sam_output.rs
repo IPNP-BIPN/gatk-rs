@@ -33,9 +33,11 @@ use std::rc::Rc;
 use gatk_engine::lean_record::{place, Fields, Lean};
 use gatk_engine::reads::{ask_for_contigs, decoded, ReadsDataSource, ReadsError};
 use htsjdk_bam::bin;
+use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::{ProgramRecord, SamHeader};
 use htsjdk_bam::index::{BamIndexer, Chunk};
 use htsjdk_bam::record::{BamRecord, MAX_CIGAR_ELEMENT_LENGTH, MAX_CIGAR_OPERATORS};
+use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::writer::{BamWriter, WriteError};
 use htsjdk_bgzf::BgzfWriter;
 
@@ -43,6 +45,7 @@ use gatk_engine::interval::SimpleInterval;
 
 use crate::external_sort::{ExternalSorter, SortedRead};
 use crate::output_file::Scratch;
+use crate::pathseq_score::{text_cigar, ScoreError};
 use crate::read_walker::{parts, traverse_iter};
 
 /// The arguments a read-writing tool has in common. Only those that change the output bytes.
@@ -187,6 +190,97 @@ enum Previous {
     /// The reference, one past the last for none, and the start.
     Coordinate(u32, i32),
     Name(String),
+    /// Nothing before the first read. A key that cannot be had is refused when it is compared.
+    Duplicate(Option<Result<DuplicateKey, ReadsError>>),
+}
+
+/// What `SAMRecordDuplicateComparator.fileOrderCompare` looks at of a read.
+struct DuplicateKey {
+    /// The library, the reference with none last, the unclipped 5' end and the orientation.
+    place: (String, u32, i32, u8),
+    /// The mate's reference and unclipped 5' end, when both are mapped.
+    mate: Option<(i32, i32)>,
+    paired: bool,
+    unmapped: bool,
+    mate_unmapped: bool,
+}
+
+impl DuplicateKey {
+    fn new(header: &SamHeader, read: &BamRecord) -> Result<Self, ReadsError> {
+        let has = |flag: u16| read.flags & flag != 0;
+        let (paired, unmapped, reverse) = (has(0x1), has(0x4), has(0x10));
+        let (mate_unmapped, mate_reverse) = (paired && has(0x8), has(0x20));
+        let library = gatk_engine::read_group::attribute(read, header, "LB");
+        let library = library.unwrap_or("Unknown Library").to_string();
+        // `SAMUtils.getUnclippedStart` and `getUnclippedEnd`, which ask nothing of the flags.
+        let end_of = |start: i32, end: i32, cigar: &[CigarElement], reverse: bool| {
+            let clipped = |element: &&CigarElement| matches!(element.op, Op::S | Op::H);
+            let length = |element: &CigarElement| element.length as i32;
+            match reverse {
+                true => end + (cigar.iter().rev().take_while(clipped).map(length)).sum::<i32>(),
+                false => start - (cigar.iter().take_while(clipped).map(length)).sum::<i32>(),
+            }
+        };
+        let (start, end) = (read.alignment_start, read.alignment_end());
+        let end = end_of(start, end, &read.cigar.elements, reverse);
+        let mate = if paired && !unmapped && !mate_unmapped {
+            let Some(TagValue::Str(cigar)) = read.tags.get(Tag::new(b"MC")) else {
+                return Err(ReadsError::Thrown {
+                    class: "htsjdk.samtools.SAMException",
+                    message: format!("Mate CIGAR (Tag MC) not found: {}", text_of(header, read)),
+                });
+            };
+            let cigar = text_cigar(cigar).map_err(|error| match error {
+                ScoreError::Other { class, message } => ReadsError::Thrown { class, message },
+                ScoreError::BadInput(message) => ReadsError::Malformed(message),
+            })?;
+            let cigar = Cigar::new(cigar);
+            let start = read.mate_alignment_start;
+            let end = start + cigar.reference_length() as i32 - 1;
+            let end = end_of(start, end, &cigar.elements, mate_reverse);
+            Some((read.mate_reference_index, end))
+        } else {
+            None
+        };
+        // Forward and reverse of a read alone are 2 and 5, between the pairs' and after them.
+        let orientation = match (&mate, reverse) {
+            (Some(_), false) => u8::from(mate_reverse),
+            (Some(_), true) => 3 + u8::from(mate_reverse),
+            (None, false) => 2,
+            (None, true) => 5,
+        };
+        Ok(DuplicateKey {
+            place: (library, read.reference_index as u32, end, orientation),
+            mate,
+            paired,
+            unmapped,
+            mate_unmapped,
+        })
+    }
+
+    fn file_order(&self, next: &Self) -> Ordering {
+        let mates = || match (self.mate, next.mate) {
+            (Some(mate), Some(next)) => mate.cmp(&next),
+            _ => Ordering::Equal,
+        };
+        let no_end = |key: &Self| key.unmapped && (!key.paired || key.mate_unmapped);
+        let ends = || match self.paired == next.paired {
+            true => {
+                (self.unmapped || self.mate_unmapped).cmp(&(next.unmapped || next.mate_unmapped))
+            }
+            // The paired one goes first.
+            false => next.paired.cmp(&self.paired),
+        };
+        (self.place.cmp(&next.place).then_with(mates))
+            .then(no_end(self).cmp(&no_end(next)))
+            .then_with(ends)
+    }
+}
+
+fn contig_of<'a>(header: &'a SamHeader, read: &BamRecord) -> &'a str {
+    let contig = usize::try_from(read.reference_index).ok();
+    let contig = contig.and_then(|index| header.sequences.get(index));
+    contig.map_or("*", |sequence| sequence.name.as_str())
 }
 
 impl SortCheck {
@@ -202,6 +296,7 @@ impl SortCheck {
             previous: match header.attributes.get("SO") {
                 Some("coordinate") => Previous::Coordinate(0, i32::MIN),
                 Some("queryname") => Previous::Name(String::new()),
+                Some("duplicate") => Previous::Duplicate(None),
                 _ => Previous::Unchecked,
             },
         }
@@ -221,10 +316,7 @@ impl SortCheck {
                     (*reference, *start) = next;
                     return Ok(());
                 }
-                let contig = usize::try_from(record.reference_index)
-                    .ok()
-                    .and_then(|index| self.header.sequences.get(index))
-                    .map_or("*", |sequence| sequence.name.as_str());
+                let contig = contig_of(&self.header, record);
                 ("coordinate", format!("{contig}:{}", record.alignment_start))
             }
             Previous::Name(name) => {
@@ -233,6 +325,20 @@ impl SortCheck {
                     return Ok(());
                 }
                 ("queryname", record.read_name.clone())
+            }
+            Previous::Duplicate(previous) => {
+                let key = DuplicateKey::new(&self.header, record);
+                let Some(before) = previous.take() else {
+                    *previous = Some(key);
+                    return Ok(());
+                };
+                let (before, key) = (before?, key?);
+                let sorted = before.file_order(&key).is_le();
+                *previous = Some(Ok(key));
+                if sorted {
+                    return Ok(());
+                }
+                ("duplicate", text_of(&self.header, record))
             }
         };
         // The checker keeps the read before it is asked for the one it follows, so both are one.
@@ -444,10 +550,15 @@ fn past_index(header: &SamHeader, contig: i32, first: i32, last: impl FnOnce() -
         && bin::compute_indexing_bin(first, last()).is_ok_and(|bin| bin > bins)
 }
 
+/// `SAMRecord.getSAMString`, which is its `toString` too.
+fn text_of(header: &SamHeader, read: &BamRecord) -> String {
+    let names = header.sequences.iter().map(|contig| contig.name.clone());
+    htsjdk_bam::text::sam_string(read, &names.collect::<Vec<_>>())
+}
+
 /// `BAMFileWriter.writeAlignment`'s refusal of a read that has no place in the index.
 fn not_indexed(header: &SamHeader, read: &BamRecord) -> ReadsError {
-    let names = header.sequences.iter().map(|contig| contig.name.clone());
-    let read = htsjdk_bam::text::sam_string(read, &names.collect::<Vec<_>>());
+    let read = text_of(header, read);
     ReadsError::Thrown {
         class: "htsjdk.samtools.SAMException",
         message: format!("Exception when processing alignment for BAM index {read}"),
@@ -645,8 +756,10 @@ pub fn copy_to<E>(
     }
     let parts = parts(source, intervals, false).map_err(RewriteError::Traversal)?;
     let create_index = create_index && indexes(header);
-    let mut lean = lean.map(|tags| Lean::new(Fields { bases: false, tags }));
     let mut order = SortCheck::new(header, path);
+    // The order of duplicates is by tags too, and its refusal prints the read.
+    let lean = lean.filter(|_| !matches!(order.previous, Previous::Duplicate(_)));
+    let mut lean = lean.map(|tags| Lean::new(Fields { bases: false, tags }));
     let mut refusal = None;
     // Makes of the bytes of `read` in `batch`, from `at` on, those to write.
     let mut keep = |read: &BamRecord, batch: &mut Vec<u8>, at: usize| {
