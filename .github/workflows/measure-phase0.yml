@@ -43,7 +43,7 @@ jobs:
           docker pull -q --platform linux/amd64 "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
       - run: |
           sudo apt-get update -qq || true
-          sudo apt-get install -y -qq nasm
+          sudo apt-get install -y -qq nasm tabix
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.98.0"
@@ -58,7 +58,7 @@ jobs:
           o = pysam.VariantFile(\"work/in/v22.bcf\", \"wb\", header=i.header)
           [o.write(r) for r in i]
           o.close()"'
-          ONLY='R3\.' python3 tools/phase0/measure.py gatk-src target/release/gatk-rs work 2>&1 | tee work/summary.txt
+          ONLY='R4\.' python3 tools/phase0/measure.py gatk-src target/release/gatk-rs work 2>&1 | tee work/summary.txt
       - name: Pack the answers
         if: always()
         run: |

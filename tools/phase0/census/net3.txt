@@ -1,0 +1,323 @@
+crates/gatk-cli/src/bcf.rs:34:use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+crates/gatk-cli/src/bcf.rs:144:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+crates/gatk-cli/src/bcf.rs:527:        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/lib.rs:1464:    format!("{name} is a GATK tool that this port does not carry yet. This message is the port's own and not GATK's.")
+crates/gatk-cli/src/picard.rs:17:use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
+crates/gatk-cli/src/picard.rs:140:                 on PATH, or in the directory PICARD_RS_BIN names. This message is the port's own \
+crates/gatk-cli/src/picard.rs:555:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+crates/gatk-cli/src/picard.rs:643:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+crates/gatk-cli/src/picard.rs:854:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
+crates/gatk-cli/src/picard.rs:857:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
+crates/gatk-cli/src/picard/add_comments_to_bam.rs:11:use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+crates/gatk-cli/src/picard/add_comments_to_bam.rs:43:        Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
+crates/gatk-cli/src/picard/add_comments_to_bam.rs:64:        .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?;
+crates/gatk-cli/src/picard/add_comments_to_bam.rs:76:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}.md5: {error}")))?;
+crates/gatk-cli/src/picard/add_comments_to_bam.rs:156:        let failed = |error: String| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"));
+crates/gatk-cli/src/picard/build_bam_index.rs:8:use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+crates/gatk-cli/src/picard/build_bam_index.rs:39:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/picard/filter_vcf.rs:9:use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+crates/gatk-cli/src/picard/filter_vcf.rs:221:        Thrown::non_user(PORT_FAILURE, format!("{input}: {error}"))
+crates/gatk-cli/src/picard/filter_vcf.rs:223:        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/picard/filter_vcf.rs:285:            |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"));
+crates/gatk-cli/src/picard/gather_bam_files.rs:14:use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+crates/gatk-cli/src/picard/gather_bam_files.rs:53:        Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
+crates/gatk-cli/src/picard/gather_bam_files.rs:86:                .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?;
+crates/gatk-cli/src/picard/gather_bam_files.rs:229:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))
+crates/gatk-cli/src/picard/gather_vcfs.rs:14:use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+crates/gatk-cli/src/picard/gather_vcfs.rs:143:        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+crates/gatk-cli/src/picard/gather_vcfs.rs:170:        Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
+crates/gatk-cli/src/picard/gather_vcfs.rs:172:    let unwritable = |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{error}"));
+crates/gatk-cli/src/picard/gather_vcfs.rs:201:                    Thrown::non_user(PORT_FAILURE, format!("{path}: {error:?}"))
+crates/gatk-cli/src/picard/split_vcfs.rs:14:use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+crates/gatk-cli/src/picard/split_vcfs.rs:122:            Thrown::non_user(PORT_FAILURE, format!("could not write {to}: {error}"))
+crates/gatk-cli/src/picard/split_vcfs.rs:198:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
+crates/gatk-cli/src/picard/split_vcfs.rs:201:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
+crates/gatk-cli/src/remote.rs:131:            "gatk_rs::PortLimitation: the output could not be uploaded: {error}. This message is the port's own and not GATK's.\n"
+crates/gatk-cli/src/runners.rs:38:use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
+crates/gatk-cli/src/runners.rs:279:        Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
+crates/gatk-cli/src/runners.rs:723:                PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:724:                format!("--read-filter-expression: {what} is not ported yet. This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners.rs:909:                PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:911:                    "{name} is a GATK read filter that this port does not carry yet. This message is the port's own and not GATK's."
+crates/gatk-cli/src/runners.rs:1088:                PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:1089:                format!("{name} is a GATK read filter that this port does not carry yet."),
+crates/gatk-cli/src/runners.rs:1481:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:1715:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:1717:             queryname sorted, and this tool's answer depends on it. This message is the port's own \
+crates/gatk-cli/src/runners.rs:1879:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:2141:    Thrown::non_user(PORT_FAILURE, format!("could not read {input}: {error}"))
+crates/gatk-cli/src/runners.rs:2829:                PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:3483:        PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:3484:        format!("{filter} needs a --{argument} value this port does not handle. This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners.rs:3516:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:3551:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:3609:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:3750:            Thrown::non_user(PORT_FAILURE, format!("{}: {error}", path.display()))
+crates/gatk-cli/src/runners.rs:3844:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:4127:                PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:4130:                     identity hash only the JVM knows. This message is the port's own and not \
+crates/gatk-cli/src/runners.rs:4565:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:4624:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))
+crates/gatk-cli/src/runners.rs:4681:    Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
+crates/gatk-cli/src/runners.rs:4696:            Thrown::non_user(PORT_FAILURE, error)
+crates/gatk-cli/src/runners.rs:5024:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:5222:        ReferenceError::Io(error) => Thrown::non_user(PORT_FAILURE, error),
+crates/gatk-cli/src/runners.rs:5825:            .map_err(|error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}")))?
+crates/gatk-cli/src/runners.rs:5834:                        PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:5835:                        format!("JEXL construct not ported: {what}"),
+crates/gatk-cli/src/runners.rs:6320:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:6327:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:6341:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:6342:            format!("JEXL construct not ported: {what}"),
+crates/gatk-cli/src/runners.rs:6498:        Thrown::non_user(PORT_FAILURE, format!("{}: {error}", directory.display()))
+crates/gatk-cli/src/runners.rs:6522:    written().map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:6865:    let stop = || Thrown::non_user(PORT_FAILURE, "the streamed run stopped");
+crates/gatk-cli/src/runners.rs:8558:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+crates/gatk-cli/src/runners.rs:8574:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:8604:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:8610:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:8668:                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:8839:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:10122:        PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:10331:        (comparator::Failure::Limitation(message), _) => Thrown::non_user(PORT_LIMITATION, message),
+crates/gatk-cli/src/runners.rs:10519:                    PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:11514:        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{template}: {error}"));
+crates/gatk-cli/src/runners.rs:12970:                        PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:12972:                         ported. This message is the port's own and not GATK's."
+crates/gatk-cli/src/runners.rs:13682:        .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?
+crates/gatk-cli/src/runners.rs:13866:        Thrown::non_user(PORT_FAILURE, format!("{input}: {error}"))
+crates/gatk-cli/src/runners.rs:13915:            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
+crates/gatk-cli/src/runners.rs:13941:            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?
+crates/gatk-cli/src/runners.rs:13956:                    .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
+crates/gatk-cli/src/runners.rs:13992:                .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
+crates/gatk-cli/src/runners.rs:14477:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:14478:            "--base-comparison FULL_ALIGNMENT runs the MUMmer aligner GATK carries in its jar, which this port does not carry. This message is the port's own and not GATK's.",
+crates/gatk-cli/src/runners.rs:14744:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:15130:        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+crates/gatk-cli/src/runners.rs:15135:            PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:15171:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:15172:            "the FlowBasedHMM engine is not ported. This message is the port's own and not GATK's."
+crates/gatk-cli/src/runners.rs:15315:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:15316:            "the GVCF writer of FlowFeatureMapper is not ported. This message is the port's own and not GATK's."
+crates/gatk-cli/src/runners.rs:15536:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:15544:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:15615:                            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:15616:                            format!("--copy-attr {key}: GATK writes the address of an array, which no run repeats. This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners.rs:16054:                        PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:16056:                            "{}: not read by the port. This message is the port's own and not GATK's.",
+crates/gatk-cli/src/runners.rs:16366:                    PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:16367:                    "an rq tag that is neither a float nor an integer. This message is the port's own and not GATK's."
+crates/gatk-cli/src/runners.rs:16374:                PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:16375:                "a flow read without a byte-array tp tag. This message is the port's own and not GATK's."
+crates/gatk-cli/src/runners.rs:16518:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:16520:                "{}: this port does not read it. This message is the port's own and not GATK's.",
+crates/gatk-cli/src/runners.rs:16630:        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners.rs:16721:        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners.rs:16846:                PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:16863:                    PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:16873:                Thrown::non_user(PORT_FAILURE, format!("{}: {error}", path.display()))
+crates/gatk-cli/src/runners.rs:16877:                    Thrown::non_user(PORT_FAILURE, format!("could not write {digest}: {error}"))
+crates/gatk-cli/src/runners.rs:16972:            Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
+crates/gatk-cli/src/runners.rs:17212:        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners.rs:17556:        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners.rs:17678:        return Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"));
+crates/gatk-cli/src/runners.rs:17722:                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:17970:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:18029:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+crates/gatk-cli/src/runners.rs:18040:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:18228:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners.rs:18469:                    Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
+crates/gatk-cli/src/runners.rs:18964:                        PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:18987:                |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"));
+crates/gatk-cli/src/runners.rs:19790:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:19791:            format!("{what} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners.rs:20295:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:20296:            format!("{what} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners.rs:20761:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:20762:            format!("{what} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners.rs:20984:        .map_err(|error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:20990:                return limitation(&format!("JEXL construct not ported: {what}"));
+crates/gatk-cli/src/runners.rs:21204:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:21380:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:21381:            format!("{what} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners.rs:21476:            .map_err(|error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:21495:        .map_err(|error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}")))?;
+crates/gatk-cli/src/runners.rs:21897:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:21898:            format!("{what} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners.rs:21904:    let stopped = || Thrown::non_user(PORT_FAILURE, "the streamed run stopped");
+crates/gatk-cli/src/runners.rs:23694:            return Thrown::non_user(PORT_LIMITATION, refused);
+crates/gatk-cli/src/runners.rs:24329:            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners.rs:24376:                PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:24396:                PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:24423:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
+crates/gatk-cli/src/runners.rs:24426:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?
+crates/gatk-cli/src/runners.rs:24431:        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners.rs:24498:            PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:24625:                Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners.rs:24679:        written.map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))
+crates/gatk-cli/src/runners.rs:24728:            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners.rs:24773:                PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:24799:                        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?,
+crates/gatk-cli/src/runners.rs:24828:                    PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:24940:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:24941:            format!("a HashMap order this port has not measured: {error:?}"),
+crates/gatk-cli/src/runners.rs:25137:        |error| Thrown::non_user(PORT_FAILURE, format!("could not read {reference}: {error}"));
+crates/gatk-cli/src/runners.rs:25144:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:25145:            "PathSeqBuildKmers reads a block-compressed FASTA through its .gzi, which is not ported",
+crates/gatk-cli/src/runners.rs:25179:        Thrown::non_user(PORT_FAILURE, format!("could not write {name}: {error}"))
+crates/gatk-cli/src/runners.rs:25395:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:25396:            format!("the port does not walk over {input}, whose features are {found}"),
+crates/gatk-cli/src/runners.rs:26421:        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+crates/gatk-cli/src/runners.rs:26446:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+crates/gatk-cli/src/runners.rs:26708:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{input}: {error}")))?;
+crates/gatk-cli/src/runners.rs:27874:            PORT_LIMITATION,
+crates/gatk-cli/src/runners.rs:27876:             renders as an identity hash. This message is the port's own and not GATK's.",
+crates/gatk-cli/src/runners.rs:29964:        .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
+crates/gatk-cli/src/runners.rs:32430:                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{example}: {error}")))?;
+crates/gatk-cli/src/runners.rs:33196:            PORT_FAILURE,
+crates/gatk-cli/src/runners.rs:33403:            .map_err(|error| SvError::new(PORT_FAILURE, format!("{error:?}")))
+crates/gatk-cli/src/runners/feature_queries.rs:60:        PORT_LIMITATION,
+crates/gatk-cli/src/runners/feature_queries.rs:62:            "{path} is in a format GATK reads and this port does not read here: only VCF, BCF, \
+crates/gatk-cli/src/runners/feature_queries.rs:63:             BED, interval_list, table and GFF3. This message is the port's own and not GATK's."
+crates/gatk-cli/src/runners/feature_queries.rs:224:                        _ => Thrown::non_user(PORT_FAILURE, error.message()),
+crates/gatk-cli/src/runners/funcotator.rs:368:            PORT_LIMITATION,
+crates/gatk-cli/src/runners/funcotator.rs:370:                "The data source {} is remote ({name}), and this port reads local ones only. This message is the port's own and not GATK's.",
+crates/gatk-cli/src/runners/funcotator.rs:1794:    let crowded = |error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}"));
+crates/gatk-cli/src/runners/haplotype_caller.rs:660:        PORT_LIMITATION,
+crates/gatk-cli/src/runners/haplotype_caller.rs:661:        format!("{what} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners/haplotype_caller.rs:681:                super::PORT_LIMITATION,
+crates/gatk-cli/src/runners/haplotype_caller.rs:684:                     exited, which this port does not reproduce. This message is the port's own \
+crates/gatk-cli/src/runners/haplotype_caller.rs:819:                "--{name} is a {tool} argument this port does not carry yet."
+crates/gatk-cli/src/runners/haplotype_caller.rs:870:                "the {other} likelihood engine is not ported for HaplotypeCaller."
+crates/gatk-cli/src/runners/haplotype_caller.rs:879:                "the {other} PDPairHMM is not ported; only LOGLESS_CACHING is."
+crates/gatk-cli/src/runners/haplotype_caller.rs:1998:                Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
+crates/gatk-cli/src/runners/haplotype_caller.rs:2106:                self.combining = Some(Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+crates/gatk-cli/src/runners/joint_germline_cnv.rs:586:            PORT_LIMITATION,
+crates/gatk-cli/src/runners/mutect2.rs:246:        PORT_LIMITATION,
+crates/gatk-cli/src/runners/mutect2.rs:247:        format!("{what} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners/mutect2.rs:268:                "--{name} is a Mutect2 argument this port does not carry yet."
+crates/gatk-cli/src/runners/mutect2.rs:365:                "the {other} likelihood engine is not ported for Mutect2."
+crates/gatk-cli/src/runners/mutect2.rs:374:                "the {other} PDPairHMM is not ported; only LOGLESS_CACHING is."
+crates/gatk-cli/src/runners/mutect2.rs:484:            .map_err(|e| Thrown::non_user(PORT_FAILURE, e))
+crates/gatk-cli/src/runners/mutect2.rs:947:        Err(error) if error.class == "PortLimitation" => return Err(limitation(&error.message)),
+crates/gatk-cli/src/runners/mutect2.rs:995:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}.stats: {error}")))?;
+crates/gatk-cli/src/runners/mutect2.rs:1030:                    .map(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+crates/gatk-cli/src/runners/reads_output.rs:60:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}")))
+crates/gatk-cli/src/runners/vcf_stream.rs:19:use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE};
+crates/gatk-cli/src/runners/vcf_stream.rs:271:            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners/vcf_stream.rs:350:                PORT_FAILURE,
+crates/gatk-cli/src/runners_filter_alignment_artifacts.rs:79:            PORT_LIMITATION,
+crates/gatk-cli/src/runners_filter_alignment_artifacts.rs:83:                 port's own and not GATK's."
+crates/gatk-cli/src/runners_filter_alignment_artifacts.rs:219:                    PORT_LIMITATION => error,
+crates/gatk-cli/src/runners_genomicsdb_import.rs:21:        PORT_LIMITATION,
+crates/gatk-cli/src/runners_genomicsdb_import.rs:22:        format!("{what} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners_genomicsdb_import.rs:37:            "An input or workspace on a remote file system needs a client this port does not \
+crates/gatk-cli/src/runners_genomicsdb_import.rs:50:             which this port does not carry.",
+crates/gatk-cli/src/runners_genomicsdb_import.rs:695:                 which this port does not read back.",
+crates/gatk-cli/src/runners_genomicsdb_query.rs:222:        PORT_LIMITATION,
+crates/gatk-cli/src/runners_genomicsdb_query.rs:223:        format!("{what} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners_ground_truth_reads_builder.rs:262:                    PORT_LIMITATION,
+crates/gatk-cli/src/runners_ground_truth_reads_builder.rs:263:                    format!("{path}: an unreadable translation table is not ported. This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners_ground_truth_reads_builder.rs:378:            PORT_LIMITATION,
+crates/gatk-cli/src/runners_ground_truth_reads_builder.rs:379:            "--subsampling-ratio between nought and one draws from an unseeded java.util.Random. This message is the port's own and not GATK's."
+crates/gatk-cli/src/runners_ground_truth_reads_builder.rs:549:                    PORT_LIMITATION,
+crates/gatk-cli/src/runners_ground_truth_reads_builder.rs:550:                    "a tm tag that is not a string. This message is the port's own and not GATK's."
+crates/gatk-cli/src/runners_haplotype_based_variant_recaller.rs:61:        _ => Thrown::non_user(PORT_FAILURE, text),
+crates/gatk-cli/src/runners_haplotype_based_variant_recaller.rs:314:                    PORT_LIMITATION,
+crates/gatk-cli/src/runners_haplotype_based_variant_recaller.rs:316:                     homopolymer is not ported for this tool. This message is the port's own and \
+crates/gatk-cli/src/runners_haplotype_based_variant_recaller.rs:326:                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners_haplotype_based_variant_recaller.rs:332:                            Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
+crates/gatk-cli/src/runners_haplotype_based_variant_recaller.rs:406:                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners_haplotype_based_variant_recaller.rs:413:                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+crates/gatk-cli/src/runners_interpreter_tools.rs:82:            PORT_LIMITATION,
+crates/gatk-cli/src/runners_interpreter_tools.rs:83:            format!("{what_is_not_ported} is not ported. This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners_interpreter_tools.rs:105:        PORT_LIMITATION,
+crates/gatk-cli/src/runners_interpreter_tools.rs:106:        format!("{what} is not ported. This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners_interpreter_tools.rs:555:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{tmp_dir}: {error}")))
+crates/gatk-cli/src/runners_interpreter_tools.rs:917:            PORT_LIMITATION,
+crates/gatk-cli/src/runners_interpreter_tools.rs:918:            format!("{why}. This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners_postprocess_gcnv.rs:569:                    Thrown::non_user(PORT_FAILURE, format!("REF base: {error:?}"))
+crates/gatk-cli/src/runners_postprocess_gcnv.rs:634:                PORT_FAILURE,
+crates/gatk-cli/src/runners_postprocess_gcnv.rs:644:            Thrown::non_user(PORT_FAILURE, format!("could not read {path}: {error:?}"))
+crates/gatk-cli/src/runners_reads_input.rs:364:    let failure = |error: String| Thrown::non_user(PORT_FAILURE, error);
+crates/gatk-cli/src/runners_reads_input.rs:427:            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
+crates/gatk-cli/src/runners_spark.rs:144:            PORT_LIMITATION,
+crates/gatk-cli/src/runners_spark.rs:146:                "--spark-master {master} submits the job to a cluster, which this port does not \
+crates/gatk-cli/src/runners_spark.rs:147:                 do: it runs a Spark tool as a local master does. This message is the port's own \
+crates/gatk-cli/src/runners_spark.rs:256:            PORT_LIMITATION,
+crates/gatk-cli/src/runners_spark.rs:257:            "A CRAM input to a Spark tool is a GATK feature that this port does not carry yet. \
+crates/gatk-cli/src/runners_spark.rs:258:             This message is the port's own and not GATK's.",
+crates/gatk-cli/src/runners_spark.rs:769:        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners_spark.rs:1012:                        Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
+crates/gatk-cli/src/runners_spark.rs:1062:                    if refusal.exception == PORT_LIMITATION {
+crates/gatk-cli/src/runners_spark.rs:1066:                        Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
+crates/gatk-cli/src/runners_spark.rs:1089:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners_spark.rs:1598:    let failed = |error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+crates/gatk-cli/src/runners_spark.rs:1780:            PORT_LIMITATION,
+crates/gatk-cli/src/runners_spark.rs:1781:            format!("{message} This message is the port's own and not GATK's."),
+crates/gatk-cli/src/runners_spark.rs:1783:        Failure::Port(message) => Thrown::non_user(PORT_FAILURE, message),
+crates/gatk-cli/src/runners_spark.rs:1952:                PORT_LIMITATION,
+crates/gatk-cli/src/runners_spark.rs:1955:                     and this port does not read a file as if they were. This message is the \
+crates/gatk-cli/src/runners_spark.rs:1956:                     port's own and not GATK's."
+crates/gatk-cli/src/runners_spark.rs:2069:    let failed = |error: String| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+crates/gatk-cli/src/runners_spark.rs:2544:        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners_spark.rs:2727:                Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
+crates/gatk-cli/src/runners_spark.rs:3645:    let lost = |error: String| Thrown::non_user(PORT_FAILURE, error);
+crates/gatk-cli/src/runners_spark.rs:4315:        PORT_LIMITATION,
+crates/gatk-cli/src/runners_spark.rs:4317:         this port does not reach. This message is the port's own and not GATK's.",
+crates/gatk-cli/src/runners_spark.rs:4544:            PORT_LIMITATION,
+crates/gatk-cli/src/runners_spark.rs:4546:                "a HashMap order this port has not measured: {error:?}. This message is the \
+crates/gatk-cli/src/runners_spark.rs:4547:                 port's own and not GATK's."
+crates/gatk-cli/src/runners_spark.rs:4672:                PORT_LIMITATION,
+crates/gatk-cli/src/runners_spark.rs:4675:                     which this port does not reproduce. This message is the port's own and not \
+crates/gatk-cli/src/runners_spark.rs:5128:                .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
+crates/gatk-cli/src/runners_spark.rs:5252:            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners_spark.rs:5290:            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners_spark.rs:5653:    Thrown::non_user(PORT_FAILURE, format!("could not sort the reads: {error}"))
+crates/gatk-cli/src/runners_spark.rs:6586:        Some(Err(Thrown::non_user(PORT_FAILURE, message)))
+crates/gatk-cli/src/runners_spark.rs:6951:    let lost = |error: std::io::Error| Thrown::non_user(PORT_FAILURE, error.to_string());
+crates/gatk-cli/src/runners_spark.rs:6952:    let unread = |error: ReadsError| Thrown::non_user(PORT_FAILURE, format!("{error:?}"));
+crates/gatk-cli/src/runners_spark.rs:7223:    Thrown::non_user(PORT_FAILURE, format!("could not write {what}: {error}"))
+crates/gatk-cli/src/runners_spark.rs:7680:    move |error| Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+crates/gatk-cli/src/runners_spark.rs:8031:            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners_spark.rs:8125:        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+crates/gatk-cli/src/runners_variant_recalibrator.rs:774:                    Thrown::non_user(PORT_FAILURE, format!("{tranches_path}: {error}"))
+crates/gatk-cli/src/runners_variant_recalibrator.rs:779:                        Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
+crates/gatk-cli/src/runners_variant_recalibrator.rs:793:    Err(last_error.unwrap_or_else(|| Thrown::non_user(PORT_FAILURE, "no attempt was made")))
+crates/gatk-native/java/src/main/java/io/github/ipnpbipn/gatkrs/RustNativeLibrary.java:18:    /** Overrides the bundled library with a path, for a platform the jar does not carry. */
+crates/gatk-tools/src/filter_alignment_artifacts.rs:29:use crate::main_entry::{Thrown, PORT_LIMITATION};
+crates/gatk-tools/src/filter_alignment_artifacts.rs:316:        let limitation = |error: String| Thrown::non_user(PORT_LIMITATION, error);
+crates/gatk-tools/src/filter_vcf.rs:107:            FilterError::Script(_) => crate::main_entry::PORT_LIMITATION,
+crates/gatk-tools/src/filter_vcf.rs:120:                 does not reproduce. This message is the port's own and not GATK's."
+crates/gatk-tools/src/flow_based_read.rs:330:                "the vestigial kr/ti flow matrix layouts are not ported".to_string(),
+crates/gatk-tools/src/gcnv_ploidy.rs:168:    assert!(hx >= 0, "lgamma of a negative argument is not ported");
+crates/gatk-tools/src/genomicsdb.rs:252:                             from a length this port has not measured."
+crates/gatk-tools/src/genomicsdb.rs:333:             lengths, which GenomicsDB renames with a vcf_name this port does not carry."
+crates/gatk-tools/src/genomicsdb.rs:642:                    "the multi-D field {} is also a FORMAT field, which this port has not \
+crates/gatk-tools/src/genomicsdb.rs:660:                     attribute this port has not measured.",
+crates/gatk-tools/src/genomicsdb.rs:1096:                                     reads by rules this port does not carry."
+crates/gatk-tools/src/genomicsdb.rs:2034:                 heap this port does not reproduce."
+crates/gatk-tools/src/genomicsdb.rs:2421:        .map_err(|_| "a tile is past 4 GiB, which this port does not lay out.".to_string())
+crates/gatk-tools/src/genomicsdb_query.rs:477:                        "the workspace's vidmap.json has a contig this port does not read.".into(),
+crates/gatk-tools/src/genomicsdb_query.rs:496:                        "the workspace's callset.json has a callset this port does not read."
+crates/gatk-tools/src/genotype_gvcfs.rs:426:                    "finalizing {name}'s raw data is not ported yet."
+crates/gatk-tools/src/index_feature_file.rs:986:                         own bytes. This message is the port's own and not GATK's."
+crates/gatk-tools/src/main_entry.rs:129:pub const PORT_LIMITATION: &str = "gatk_rs::PortLimitation";
+crates/gatk-tools/src/main_entry.rs:132:pub const PORT_FAILURE: &str = "gatk_rs::PortFailure";
+crates/gatk-tools/src/mark_duplicates_spark.rs:255:             message is the port's own and not GATK's.",
+crates/gatk-tools/src/model_segments_tool.rs:977:            exception: crate::main_entry::PORT_LIMITATION,
+crates/gatk-tools/src/mutect2.rs:1502:        EngineError::Limitation(what) => failure("PortLimitation", what),
+crates/gatk-tools/src/mutect2.rs:2214:                EngineError::Limitation(what) => failure("PortLimitation", what),
+crates/gatk-tools/src/mutect2.rs:2261:        EngineError::Limitation(what) => failure("PortLimitation", what),
+crates/gatk-tools/src/select_variants.rs:839:            SelectError::NotPorted(what) => format!("JEXL construct not ported: {what}"),
+crates/gatk-tools/src/select_variants.rs:852:            SelectError::NotPorted(_) => "gatk_rs::PortLimitation",
+crates/gatk-tools/src/variant_annotator_engine.rs:609:            "the raw data of {other}, which reference-confidence mode writes, is not ported."
+crates/gatk-tools/src/variant_annotator_engine.rs:808:                "the {name} annotation is not ported for VariantAnnotator yet."
+crates/gatk-tools/src/variant_annotator_engine.rs:877:            "the {name} annotation is not ported for VariantAnnotator yet."
+crates/gatk-tools/src/variant_annotator_engine.rs:1288:                "the {name} annotation is not ported for VariantAnnotator yet."
+crates/gatk-tools/src/variant_eval_engine.rs:1133:                "gatk_rs::PortLimitation",
+crates/gatk-tools/src/variant_eval_engine.rs:1134:                format!("JEXL construct not ported: {what}"),
+crates/gatk-tools/src/vcf_comparator.rs:528:             the order of. This message is the port's own and not GATK's."
+crates/gatk-tools/src/vcf_comparator.rs:1865:                "Comparing {}:{} asks for an allele the record does not carry, which this port \
+crates/gatk-tools/src/vcf_comparator.rs:1866:                 does not subset. This message is the port's own and not GATK's.",
+crates/gatk-tools/src/vcf_comparator.rs:1947:                 does not carry yet. This message is the port's own and not GATK's.",

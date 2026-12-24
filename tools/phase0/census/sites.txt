@@ -1,0 +1,66 @@
+gatk-cli/src/runners.rs:723 [jexl_read_filter] --read-filter-expression: {what} is not ported yet. This message is the port's own and not GATK's.
+gatk-cli/src/runners.rs:909 [read_filter] {name} is a GATK read filter that this port does not carry yet. This message is the port's own and not GATK's.
+gatk-cli/src/runners.rs:1088 [standard_hc_read_filter] {name} is a GATK read filter that this port does not carry yet.
+gatk-cli/src/runners.rs:1715 [merged_reads] More than one --input is read in no set order when they are not all coordinate or all \ queryname sorted, and this tool's answer depends on it. This message is the port's own \ and not GATK's.
+gatk-cli/src/runners.rs:3483 [missing_filter_argument] {filter} needs a --{argument} value this port does not handle. This message is the port's own and not GATK's.
+gatk-cli/src/runners.rs:4127 [pileup_features] --metadata {path} prints a BED feature as Object.toString renders it, an \ identity hash only the JVM knows. This message is the port's own and not \ GATK's.
+gatk-cli/src/runners.rs:5825 [variant_filtration_run] {error:?}
+gatk-cli/src/runners.rs:5834 [variant_filtration_run] JEXL construct not ported: {what}
+gatk-cli/src/runners.rs:6341 [refused_match] JEXL construct not ported: {what} | java.lang.IllegalArgumentException | Invalid JEXL expression detected
+gatk-cli/src/runners.rs:10331 [vcf_comparator_run]  (comparator::Failure::Limitation(message), _) => Thrown::non_user(PORT_LIMITATION, message), // `MultiVariantWalker.traverse` wraps whatever `apply` throws, naming the record it was // on, and the ca
+gatk-cli/src/runners.rs:12970 [calibrate_dragstr_model] CalibrateDragstrModel over reads out of coordinate order is not \ ported. This message is the port's own and not GATK's.
+gatk-cli/src/runners.rs:14477 [compare_references] --base-comparison FULL_ALIGNMENT runs the MUMmer aligner GATK carries in its jar, which this port does not carry. This message is the port's own and not GATK's. | FIND_SNPS_ONLY
+gatk-cli/src/runners.rs:15171 [flow_pairhmm_align_reads_to_haplotypes] the FlowBasedHMM engine is not ported. This message is the port's own and not GATK's. | java.lang.RuntimeException
+gatk-cli/src/runners.rs:15315 [flow_feature_mapper] the GVCF writer of FlowFeatureMapper is not ported. This message is the port's own and not GATK's. | snv-identical-bases | snv-identical-bases-after
+gatk-cli/src/runners.rs:15615 [flow_feature_mapper] --copy-attr {key}: GATK writes the address of an array, which no run repeats. This message is the port's own and not GATK's.
+gatk-cli/src/runners.rs:16054 [ground_truth_scorer] {}: not read by the port. This message is the port's own and not GATK's.
+gatk-cli/src/runners.rs:16366 [ground_truth_scorer_traverse] an rq tag that is neither a float nor an integer. This message is the port's own and not GATK's. | tp
+gatk-cli/src/runners.rs:16374 [ground_truth_scorer_traverse] a flow read without a byte-array tp tag. This message is the port's own and not GATK's.
+gatk-cli/src/runners.rs:16518 [flow_refusal] {}: this port does not read it. This message is the port's own and not GATK's.
+gatk-cli/src/runners.rs:19790 [reblock_gvcf_run] {what} This message is the port's own and not GATK's.
+gatk-cli/src/runners.rs:20295 [gnarly_genotyper_run] {what} This message is the port's own and not GATK's. | population-callset
+gatk-cli/src/runners.rs:20761 [variant_eval_report_run] {what} This message is the port's own and not GATK's. | output | Argument output was missing: Argument 'output' is required | reference
+gatk-cli/src/runners.rs:20984 [variant_eval_report_run] {error:?} | JEXL construct not ported: {what}
+gatk-cli/src/runners.rs:21380 [variant_annotator_run] {what} This message is the port's own and not GATK's. | input
+gatk-cli/src/runners.rs:21476 [variant_annotator_run] {error:?} | Reads sample '{stranger}' from readgroups tags does not match any sample in the \ variant genotypes
+gatk-cli/src/runners.rs:21495 [variant_annotator_run] {error:?} | org.broadinstitute.hellbender.exceptions.UserException
+gatk-cli/src/runners.rs:21897 [genotype_gvcfs_run] {what} This message is the port's own and not GATK's. | the streamed run stopped
+gatk-cli/src/runners.rs:23694 [fully_decoded]  return Thrown::non_user(PORT_LIMITATION, refused); } Thrown::non_user(error.class, error.message) }) } /// What `BCF2Writer` is handed for a record `SelectVariants` changed: its INFO map rebuilt as /
+gatk-cli/src/runners.rs:24940 [path_seq_build_reference_taxonomy] a HashMap order this port has not measured: {error:?} | org.broadinstitute.hellbender.exceptions.UserException$CouldNotCreateOutputFile
+gatk-cli/src/runners.rs:25144 [path_seq_build_kmers] PathSeqBuildKmers reads a block-compressed FASTA through its .gzi, which is not ported
+gatk-cli/src/runners.rs:25395 [evidence_codec] the port does not walk over {input}, whose features are {found}
+gatk-cli/src/runners.rs:27874 [downsample_by_duplicate_set] DownsampleByDuplicateSet met an MI tag that is a numeric array, which the reference \ renders as an identity hash. This message is the port's own and not GATK's.
+gatk-cli/src/runners/feature_queries.rs:60 [unread_format] {path} is in a format GATK reads and this port does not read here: only VCF, BCF, \ BED, interval_list, table and GFF3. This message is the port's own and not GATK's.
+gatk-cli/src/runners/funcotator.rs:368 [named_file] The data source {} is remote ({name}), and this port reads local ones only. This message is the port's own and not GATK's. | name
+gatk-cli/src/runners/funcotator.rs:1794 [segment_attribute_order] {error:?} | END
+gatk-cli/src/runners/haplotype_caller.rs:660 [limitation] {what} This message is the port's own and not GATK's.
+gatk-cli/src/runners/haplotype_caller.rs:681 [spark_debug_refusal] --{name} on a Spark tool writes what its buffers flushed before the JVM \ exited, which this port does not reproduce. This message is the port's own \ and not GATK's.
+gatk-cli/src/runners/joint_germline_cnv.rs:586 [model_call_intervals] {TOOL} reads {path}, which is no VCF, BED or interval list
+gatk-cli/src/runners/mutect2.rs:246 [limitation] {what} This message is the port's own and not GATK's. | Mutect2
+gatk-cli/src/runners/mutect2.rs:947 [mutect2_run] PortLimitation
+gatk-cli/src/runners_filter_alignment_artifacts.rs:79 [filter_alignment_artifacts] --bwa-mem-index-image {image} cannot be opened, and the message GATK's native \ loader prints for that is not one this port reproduces. This message is the \ port's own and not GATK's.
+gatk-cli/src/runners_genomicsdb_import.rs:21 [limitation] {what} This message is the port's own and not GATK's.
+gatk-cli/src/runners_genomicsdb_query.rs:222 [limitation] {what} This message is the port's own and not GATK's.
+gatk-cli/src/runners_ground_truth_reads_builder.rs:262 [position] {path}: an unreadable translation table is not ported. This message is the port's own and not GATK's.
+gatk-cli/src/runners_ground_truth_reads_builder.rs:378 [ground_truth_reads_builder_traverse] --subsampling-ratio between nought and one draws from an unseeded java.util.Random. This message is the port's own and not GATK's.
+gatk-cli/src/runners_ground_truth_reads_builder.rs:549 [ground_truth_reads_builder_traverse] a tm tag that is not a string. This message is the port's own and not GATK's.
+gatk-cli/src/runners_haplotype_based_variant_recaller.rs:314 [haplotype_based_variant_recaller] --flow-assembly-collapse-hmer-size over a reference with so long a \ homopolymer is not ported for this tool. This message is the port's own and \ not GATK's.
+gatk-cli/src/runners_interpreter_tools.rs:82 [stop_at] {what_is_not_ported} is not ported. This message is the port's own and not GATK's.
+gatk-cli/src/runners_interpreter_tools.rs:105 [port_limit] {what} is not ported. This message is the port's own and not GATK's. | argparse | h5py | numpy | sklearn | dill
+gatk-cli/src/runners_interpreter_tools.rs:917 [nv_score_variants] {why}. This message is the port's own and not GATK's.
+gatk-cli/src/runners_spark.rs:144 [spark_master] --spark-master {master} submits the job to a cluster, which this port does not \ do: it runs a Spark tool as a local master does. This message is the port's own \ and not GATK's.
+gatk-cli/src/runners_spark.rs:256 [spark_reads_open] A CRAM input to a Spark tool is a GATK feature that this port does not carry yet. \ This message is the port's own and not GATK's. | .bam | .sam | Cannot find format extension for {input}
+gatk-cli/src/runners_spark.rs:1780 [breakpoint_failure] {message} This message is the port's own and not GATK's.
+gatk-cli/src/runners_spark.rs:1952 [disq_reads] Disq's block guesser accepted bytes at {address} that are not a BGZF block, \ and this port does not read a file as if they were. This message is the \ port's own and not GATK's.
+gatk-cli/src/runners_spark.rs:4315 [parallel_copy_gcs_directory_into_hdfs_spark] ParallelCopyGCSDirectoryIntoHDFSSpark needs a Google Cloud Storage and an HDFS, which \ this port does not reach. This message is the port's own and not GATK's.
+gatk-cli/src/runners_spark.rs:4544 [in_hash_map_order] a HashMap order this port has not measured: {error:?}. This message is the \ port's own and not GATK's.
+gatk-cli/src/runners_spark.rs:4672 [revert_record] Read attribute {name} invalid: the reference fails this inside a Spark task, \ which this port does not reproduce. This message is the port's own and not \ GATK's.
+gatk-tools/src/filter_alignment_artifacts.rs:316 [realign] {}: {error}
+gatk-tools/src/filter_vcf.rs:107 [java_class] The input vcf must have a sequence dictionary \ in order to create indexed vcf or bcfs.
+gatk-tools/src/main_entry.rs:129 [is_user_exception] gatk_rs::PortLimitation | gatk_rs::PortFailure
+gatk-tools/src/model_segments_tool.rs:977 [copy_ratio_segments_text] a copy-ratio segment whose HashSet crowds a bucket past the measured layout
+gatk-tools/src/mutect2.rs:1502 [somatic_ref_confidence] PortLimitation
+gatk-tools/src/mutect2.rs:2214 [call_mutations] PortLimitation
+gatk-tools/src/mutect2.rs:2261 [call_mutations] PortLimitation
+gatk-tools/src/select_variants.rs:852 [java_class] gatk_rs::PortLimitation
+gatk-tools/src/variant_eval_engine.rs:1133 [jexl_matches] gatk_rs::PortLimitation | JEXL construct not ported: {what} | java.lang.IllegalArgumentException | Invalid JEXL expression detected for {}

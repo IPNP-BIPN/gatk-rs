@@ -182,6 +182,21 @@ c("R3.A5.in.bcf22", *nv(I + "/v22.bcf", "o.vcf"), image="broad", sides="g")
 for name, args, prep in (("plain", mk, None), ("update", ["GenomicsDBImport", *g("s2"), "--genomicsdb-update-workspace-path", "ws"], mk)):
     c("R3.A4.cross." + name, *args, prep=prep, then=read)
 
+# Fourth pass (R4)
+# A3: a file that prints whole doubles, under each kernel
+for kernel, more in (("FASTEST_AVAILABLE", []), ("LOGLESS_CACHING", []), ("AVX_LOGLESS_CACHING", ["--native-dragen-pd-pair-avx-level", "SCALAR"])):
+    c("R4.A3.doubles." + kernel, "HaplotypeCaller", *BAM, "-L", "20:10000000-10100000", *PD, *J, "-O", "o.vcf", "--debug-genotyper-output", "d.out",
+      "--dragen-pd-pair-hmm-implementation", kernel, *more, image="gomp", sides="gp" if kernel == "LOGLESS_CACHING" else "g")
+# A4: the same two samples, INFO DP declared in the header, and also given by the records
+for k in ("dpdecl", "dpgiven"):
+    c("R4.A4." + k, "GenomicsDBImport", *W, *g(k), "--genomicsdb-workspace-path", "ws", then=read)
+# B4: several partitions, twice
+for a, x in DBG.items():
+    if a == "alm-path":
+        x = ["--alm-path", "d.out", "--alm-interval", "20:10000000-10020000"]
+    for n in "123":
+        c(f"R4.B4.parts.{a}.{n}", "HaplotypeCallerSpark", *BAM, "-L", "20:10000000-10060000", *J, "-O", "o.vcf", *x, "--bam-partition-size", "1000000", sides="g")
+
 ASIDE = re.compile(rb"##(GATKCommandLine|source)|# |@PG|#.*(Started|Date)")
 
 
@@ -276,6 +291,11 @@ def main():
         path = f"{I}/{name}.map"
         rows = [l.split("\t") for l in open(path).read().splitlines()]
         open(path, "w").write("".join(f"{s}\t{I}/{os.path.basename(p)}\n" for s, p in rows))
+    s1 = gzip.open(I + "/s1.g.vcf.gz", "rt").read().replace("##FORMAT=<ID=GT", '##INFO=<ID=DP,Number=1,Type=Integer,Description="d">\n##FORMAT=<ID=GT', 1)
+    for k, body in (("dpdecl", s1), ("dpgiven", s1.replace("\t50\t.\t.\t", "\t50\t.\tDP=19\t"))):
+        open(f"{I}/{k}.g.vcf", "w").write(body)
+        subprocess.run(["bgzip", "-f", f"{I}/{k}.g.vcf"], check=True)
+        subprocess.run(["tabix", "-p", "vcf", f"{I}/{k}.g.vcf.gz"], check=True)
     open(I + "/none.vcf", "w").write("##fileformat=VCFv4.2\n##contig=<ID=20,length=63025520>\n##contig=<ID=21,length=48129895>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n20\t100000\t.\tA\tC\t.\t.\t.\n")
     os.makedirs(B + "/index/tmp")
     for f in sorted(os.listdir(I)):
