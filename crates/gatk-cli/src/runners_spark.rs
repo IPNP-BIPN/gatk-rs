@@ -6526,9 +6526,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
             format!("Started on: {}", java_display_now()),
         ];
         let file = metrics.take().file(&header, &headers);
-        let error = std::fs::write(&path, file).err()?;
-        let message = format!("could not write {path}: {error}");
-        Some(Err(Thrown::non_user(PORT_FAILURE, message)))
+        create_file(&path, file.as_bytes()).err().map(Err)
     });
     written_as_read(marked.chain(counted.flatten()), |marked| {
         let taken = sort_marked(parser, marked, order, &output)?;
@@ -8022,8 +8020,7 @@ fn partition_reads<'a>(
 /// `-O`, written with `print`: the text and no newline after it.
 fn spark_output(parser: &Parser, text: &str) -> Result<(), Thrown> {
     if let Some(output) = argument(parser, "output") {
-        std::fs::write(&output, text)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+        create_file(&output, text.as_bytes())?;
     }
     Ok(())
 }
@@ -8116,8 +8113,7 @@ pub fn base_recalibrator_spark(parser: &Parser) -> Outcome {
     let table = super::recalibration_table(parser, &source, &header, &intervals, &filters, false)?
         .map_err(table_task_failure)?;
     tables_combine(&header)?;
-    std::fs::write(&output, table)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+    create_file(&output, table.as_bytes())?;
     Ok(None)
 }
 

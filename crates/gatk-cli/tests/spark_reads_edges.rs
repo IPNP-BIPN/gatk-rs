@@ -1625,6 +1625,20 @@ fn a_spark_tool_makes_the_folder_of_its_reads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `BucketUtils.createFile` makes no folder: a file that cannot be created is a user's error.
+#[test]
+fn a_metrics_file_in_no_folder_is_a_users_error() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let metrics = scratch("nowhere").join("m.txt");
+    let metrics = metrics.to_string_lossy();
+    let args = "MarkDuplicatesSpark -I {in} -O {bam} -M";
+    let args: Vec<_> = args.split(' ').chain([&*metrics]).collect();
+    let (status, stderr, _) = run("metrics", &sam, &args);
+    assert_eq!(status, 2, "{stderr}");
+    let said = format!("Could not create file at path:{metrics}");
+    assert!(stderr.contains(&said), "{stderr}");
+}
+
 /// The second BAM is traversed under the first's intervals, `unmapped` among them.
 #[test]
 fn both_bams_are_compared_over_the_unmapped_interval() {
