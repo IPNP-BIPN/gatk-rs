@@ -491,11 +491,6 @@ fn malformed_in_a_task(rethrown: bool, message: &str) -> Thrown {
 /// What `SparkSharder` says of a read longer than a shard.
 const TOO_LONG: &str = "Max size of locatable exceeded.";
 
-/// The engine a Spark task built, refusing there what the walker refuses on the driver.
-fn spark_task_failure(spark: bool, message: &str) -> bool {
-    spark && message == "Unable to perform flow based operations without the flow order"
-}
-
 /// `--ploidy-regions`, read as `HaplotypeCallerEngine` reads it: each BED feature a `SimpleCount`
 /// whose name is the ploidy, then every interval checked against the reads' dictionary. Each
 /// refusal comes once the engine has opened `--debug-assembly-region-state` and
@@ -1928,7 +1923,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let failure = match called {
         Ok(()) => None,
         // Before the VCF writer exists: the run ends with nothing more written.
-        Err(error) if error.at_startup && !spark_task_failure(spark, &error.message) => {
+        Err(error) if error.at_startup => {
             return Err(Thrown::non_user(
                 java_class_name(&error.class),
                 error.message,
@@ -1939,12 +1934,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         // abort handler: a failure there fails the executor task first. Elsewhere the writer logs
         // the exception itself.
         Err(error)
-            if spark_task_failure(spark, &error.message)
-                || (spark
-                    && emit_mode == "GVCF"
-                    && !error.at_startup
-                    && error.class != MALFORMED_READ
-                    && streamed.stream.is_none()) =>
+            if spark
+                && emit_mode == "GVCF"
+                && error.class != MALFORMED_READ
+                && streamed.stream.is_none() =>
         {
             eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
             return Err(Thrown::non_user(
