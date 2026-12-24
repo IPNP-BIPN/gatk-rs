@@ -10,7 +10,7 @@
 //! the order of IDs and of the histogram annotations. What this port has not measured is refused
 //! with a reason rather than guessed at.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -857,11 +857,13 @@ impl Workspace {
                 self.add_if_missing(&mut lines, &field.vcf_name, "FILTER");
             }
         }
+        let named = |line: &String| match header_id(line) {
+            Some(("contig", name)) => Some(name.to_string()),
+            _ => None,
+        };
+        let mut named: HashSet<String> = lines.iter().filter_map(named).collect();
         for contig in &self.contigs {
-            if !lines
-                .iter()
-                .any(|line| header_id(line) == Some(("contig", &contig.name)))
-            {
+            if named.insert(contig.name.clone()) {
                 lines.push(format!(
                     "##contig=<ID={},length={}>",
                     contig.name, contig.length
@@ -1238,7 +1240,12 @@ fn cut_column(
         tiles.next_tile_into(&mut tile)?;
         Ok(tile)
     };
-    let coordinates = delta_decode(&tile("__coords", start.offsets[schema.len()])?, 2);
+    let mut coordinates = Vec::new();
+    delta_decode(
+        &tile("__coords", start.offsets[schema.len()])?,
+        2,
+        &mut coordinates,
+    );
     // END is the first attribute, or the config refused the array.
     let ends = tile(&schema[0].name, start.offsets[0])?;
     let columns = coordinates
@@ -1493,17 +1500,28 @@ impl Ints {
         self.at = 0;
     }
 
+    /// Asked for every attribute of every cell, so the tile that comes next is out of line.
+    #[inline]
     fn next(&mut self) -> Result<Option<i64>, Reason> {
-        while self.at == self.values.len() {
-            self.tile.clear();
-            if !self.tiles.next_tile_into(&mut self.tile)? {
-                return Ok(None);
-            }
-            self.values = delta_decode(&self.tile, self.stride);
-            self.at = 0;
+        if self.at == self.values.len() && !self.next_tile()? {
+            return Ok(None);
         }
         self.at += 1;
         Ok(Some(self.values[self.at - 1]))
+    }
+
+    /// The next tile that holds a value, or `false` past the last.
+    #[cold]
+    fn next_tile(&mut self) -> Result<bool, Reason> {
+        while self.at == self.values.len() {
+            self.tile.clear();
+            if !self.tiles.next_tile_into(&mut self.tile)? {
+                return Ok(false);
+            }
+            delta_decode(&self.tile, self.stride, &mut self.values);
+            self.at = 0;
+        }
+        Ok(true)
     }
 }
 
@@ -1843,20 +1861,13 @@ impl<'a> Fragment<'a> {
     }
 }
 
-/// A tile of TileDB's delta filter undone.
-fn delta_decode(tile: &[u8], stride: usize) -> Vec<i64> {
-    let mut previous = vec![0i64; stride];
-    tile.as_chunks::<8>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(index, chunk)| {
-            let slot = index % stride;
-            let value = previous[slot].wrapping_add(i64::from_le_bytes(*chunk));
-            previous[slot] = value;
-            value
-        })
-        .collect()
+/// A tile of TileDB's delta filter undone, into `values`.
+fn delta_decode(tile: &[u8], stride: usize, values: &mut Vec<i64>) {
+    values.clear();
+    values.extend((tile.as_chunks::<8>().0.iter()).map(|chunk| i64::from_le_bytes(*chunk)));
+    for at in stride..values.len() {
+        values[at] = values[at].wrapping_add(values[at - stride]);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1915,6 +1926,13 @@ fn field_data_into(
     bytes: &[u8],
     into: &mut Option<Data>,
 ) -> Result<(), Reason> {
+    if let (Known::Alt, Some(Data::Alt(alleles))) = (slot.known, &*into) {
+        let text = bytes.split(|byte| *byte == 0).next().unwrap_or(bytes);
+        let tokens = text.split(|byte| *byte == b'|');
+        if (tokens.filter(|token| !token.is_empty())).eq(alleles.iter().map(String::as_bytes)) {
+            return Ok(());
+        }
+    }
     if slot.known != Known::Alt && !field.two_dimensional() && field.parent.is_none() {
         let chunks = bytes.as_chunks::<4>().0;
         match (field.elem(), &mut *into) {
@@ -2849,7 +2867,12 @@ impl<'a> Operator<'a> {
             return false;
         }
         // The FORMAT columns written: GT first, then GQ, MIN_DP and PL in that order, and DP.
-        let mut inserted = Vec::with_capacity(3);
+        const WRITTEN: [(Known, &str); 3] = [
+            (Known::Gq, "GQ"),
+            (Known::MinDp, "MIN_DP"),
+            (Known::Pl, "PL"),
+        ];
+        let mut inserted = 0;
         let (mut gt, mut gq, mut min_dp, mut pl, mut dp) = (None, None, None, None, None);
         for slot in self.format_slots.iter().copied().chain(self.dp_info_slot) {
             if none(slot) {
@@ -2860,7 +2883,10 @@ impl<'a> Operator<'a> {
                 Known::Gt if field.vcf_name == "GT" => gt = Some((slot, field.len() == Len::PP)),
                 Known::Gq | Known::MinDp | Known::Pl => {
                     let known = config.slots[slot].known;
-                    inserted.push((known, field.vcf_name.as_str()));
+                    if WRITTEN.get(inserted) != Some(&(known, field.vcf_name.as_str())) {
+                        return false;
+                    }
+                    inserted += 1;
                     match known {
                         Known::Gq => gq = Some(slot),
                         Known::MinDp => min_dp = Some(slot),
@@ -2882,15 +2908,6 @@ impl<'a> Operator<'a> {
         else {
             return false;
         };
-        if inserted
-            != [
-                (Known::Gq, "GQ"),
-                (Known::MinDp, "MIN_DP"),
-                (Known::Pl, "PL"),
-            ]
-        {
-            return false;
-        }
         let one = |call: &Call, slot: usize| match &call.fields[slot] {
             Some(Data::Int(values)) if values.len() == 1 && number(values[0] as i64) => {
                 Some(values[0])
@@ -3038,6 +3055,28 @@ impl<'a> Operator<'a> {
         let config = self.config;
         self.handle_deletions(calls, begin);
 
+        if let Some(samples) = self.options.drop_plain_reference_blocks {
+            // Reference blocks alone: their merged REF is the first base of those that begin here.
+            let block = |call: &Call| {
+                call.valid
+                    && str_of(&call.fields[config.ref_slot]).len() == 1
+                    && matches!(alts_of(&call.fields[config.alt_slot]), [alt] if is_non_ref(alt))
+            };
+            if calls.iter().all(block) {
+                let merged_ref = (calls.iter().filter(|call| call.begin >= begin))
+                    .map(|call| str_of(&call.fields[config.ref_slot]))
+                    .find(|base| *base != "N")
+                    .unwrap_or("N");
+                if self.takes_plain_reference_block(calls, begin, end, merged_ref, samples) {
+                    #[cfg(test)]
+                    {
+                        self.plain_taken += 1;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
         // SingleVariantOperatorBase::operate: the merged REF and ALT alleles.
         let mut merged_ref = String::from("N");
         for call in calls
@@ -3097,18 +3136,6 @@ impl<'a> Operator<'a> {
         }
         let reference_block_only =
             merged_ref.len() == 1 && merged_alts.len() == 1 && merged_alts[0] == "<NON_REF>";
-        if let Some(samples) = self.options.drop_plain_reference_blocks {
-            if reference_block_only
-                && self.takes_plain_reference_block(calls, begin, end, &merged_ref, samples)
-            {
-                #[cfg(test)]
-                {
-                    self.plain_taken += 1;
-                }
-                self.luts = luts;
-                return Ok(());
-            }
-        }
         let remapping = !reference_block_only;
         let merged_alleles = merged_alts.len() + 1;
         let too_many_alts = merged_alts.len() > self.options.max_diploid_alt_alleles as usize;
@@ -4278,7 +4305,7 @@ fn unordered_order(codes: &[u64]) -> Result<Vec<usize>, Reason> {
 /// float32 cells, so a value within 1e-6 of a rounding boundary of `formatVCFDouble` could print
 /// differently; stream the raw bits if a measurement ever shows one.
 pub fn as_bcf2_decoded(header: &str, records: &str) -> String {
-    let typed = |kind: &str, of: &str| -> std::collections::HashSet<String> {
+    let typed = |kind: &str, of: &str| -> HashSet<String> {
         header
             .lines()
             .filter_map(|line| line.strip_prefix(&format!("##{kind}=<ID=")))
