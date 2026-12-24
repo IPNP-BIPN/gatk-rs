@@ -56,10 +56,9 @@ through its codecs' rules, with these gaps, none of them silent:
   exit 0 in GATK 4.7.0.0 and exit 3 in the port. Pileup `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
   a `PortLimitation`, since GATK prints it as `htsjdk.tribble.bed.FullBEDFeature@6b14e7fb`, a number
   that changes from run to run.
-- A line its codec refuses ends the run wherever it is in the side files still read whole, VariantEval
-  `--gold-standard` and GroundTruthScorer `--features-file`. GATK reads them by the index and never
-  meets a line its queries stay short of: `VariantEval -L c1:500-1300 --gold-standard late.vcf`,
-  whose record at c1:4353 has the `QUAL` `4x`, is exit 0 in GATK 4.7.0.0 and exit 3 in the port.
+- A line its codec refuses ends the run wherever it is in GroundTruthScorer's `--features-file`, which
+  is read whole. GATK reads it by the index, so by its source it would not meet a line its queries
+  stay short of; no run of GATK was made on such a file.
 - A genotype that does not parse (`0/7` with one alternate, at c1:1008) is refused by CombineGVCFs and
   VariantEval in GATK's class and exit code, but GATK's "Exception thrown at" names the record after
   it (c1:1221), at which these walkers handle the ones before. In a VariantEval `--comp` or `--dbsnp`
@@ -96,6 +95,9 @@ of GATK and of the port:
 | a genotype allele of `-1` where the samples are not in alphabetical order (`IndexFeatureFile`) | 3 | 2 |
 | `GenotypeGVCFs -L c1:1-1150` with `--include-non-variant-sites` or `--force-output-intervals`, and a malformed line at c1:3307: GATK reads ahead of the interval | 3, `Error parsing` | 0, the sites of the interval |
 | FilterMutectCalls `--stats` whose `callable` is `NaN` | 3, "logValues must be non-infinite and non-NAN" | 0 |
+| `SelectVariants -select 'vc.isSNP()'` over a record whose FORMAT holds GT but not first, whose genotypes the expression does not need | 0 | 3, "Saw GT field at position 2" |
+| the same over it with `vc.getGenotype("s1").isHet()` | 2, "Invalid JEXL expression detected for select-0" | 3, "Saw GT field at position 2" |
+| an input named by a URI with a host, `-V file://localhost/v.vcf` | 3, "URI has an authority component" | 2, "Couldn't read file" |
 | a VCF edited after it was indexed, so that its lines are out of order or not where the index has them, read through that index by `--alleles`, Mutect2 (`--germline-resource`, `--panel-of-normals`), `FastaAlternateReferenceMaker`, GroundTruthScorer `--features-file` or `GenomicsDBImport`: GATK's queries miss some of its records | 0 with part of the records, or 2 from GenomicsDB, "Error initializing GenomicsDBImporter" | 3, "cannot be read as its index says" |
 
 **The same refusal, told otherwise.** The exit code and what is wrong are GATK's; a detail of the text

@@ -330,7 +330,8 @@ pub fn unread(
                 )
             },
         ),
-        Some(source) if class.starts_with("htsjdk.tribble.") => {
+        // Not `CodecLineParsingException`, which keeps its message as it is.
+        Some(source) if class.starts_with("htsjdk.tribble.TribbleException") => {
             (class, format!("{message}, for input source: {source}"))
         }
         _ => (class, message.to_string()),

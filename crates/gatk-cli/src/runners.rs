@@ -69,7 +69,8 @@ pub mod multi_variant;
 pub use joint_germline_cnv::joint_germline_cnv_segmentation;
 
 /// The value of an argument, a `file:` URI as the path it names where the argument's class is an
-/// `HtsPath`; a `File` or a `String` takes it as a relative name.
+/// `HtsPath`; a `File` or a `String` takes it as a relative name, but for the `--variant` and the
+/// files of `-L` that GATK opens as such a path all the same.
 fn on_disk(definition: &gatk_barclay::Definition, value: &str) -> String {
     let uri = matches!(
         definition.class,
@@ -78,8 +79,13 @@ fn on_disk(definition: &gatk_barclay::Definition, value: &str) -> String {
             ..
         }
     );
-    let path = uri.then(|| gatk_tools::gatk_path::of_file_uri(value));
-    path.flatten().unwrap_or_else(|| value.to_string())
+    let name = definition.long_name();
+    let maybe = matches!(name, "intervals" | "exclude-intervals");
+    let path = (uri || maybe || name == "variant")
+        .then(|| gatk_tools::gatk_path::of_file_uri(value))
+        .flatten()
+        .filter(|path| !maybe || std::path::Path::new(path).exists());
+    path.unwrap_or_else(|| value.to_string())
 }
 
 /// The value of one named argument, as the parser left it.
@@ -7656,10 +7662,7 @@ fn unread_line(
     place: &str,
 ) -> Thrown {
     let (class, message) = feature_reader::unread(source, line, class, message, place);
-    if class == gatk_tools::main_entry::USER_EXCEPTION {
-        return Thrown::user(message);
-    }
-    Thrown::non_user(class, message)
+    Thrown::of_class(class, message)
 }
 
 /// What a tool throws that reads the genotypes of `record` once the reader has handed it over.
@@ -17727,8 +17730,14 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
     let answer = |text: Result<String, gatk_tools::get_pileup_summaries::SummariesError>| match text
     {
         Ok(text) => {
-            std::fs::write(&output, &text)
-                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+            std::fs::write(&output, &text).map_err(|error| {
+                // A `NoSuchFileException` and an `AccessDeniedException` say the path alone.
+                let said = match java_io_reason(&error).as_str() {
+                    "No such file or directory" | "Permission denied" => output.clone(),
+                    reason => format!("{output}: {reason}"),
+                };
+                could_not_create_output_file(&absolute_path(&output), &format!("exception {said}"))
+            })?;
             // `onTraversalSuccess` returns the word rather than a count, and the dispatcher prints
             // whatever a tool returns.
             Ok(Some("SUCCESS".to_string()))
@@ -20963,6 +20972,11 @@ fn variant_eval_report_run(
                 ))
             }
         }
+    }
+
+    // `AlleleFrequencyQC` hands `VariantEval` a file of its own for the report.
+    if qc.is_none() {
+        crate::picard::assert_writable(&output)?;
     }
 
     // The samples of the eval headers, filtered by `--sample` and sorted.

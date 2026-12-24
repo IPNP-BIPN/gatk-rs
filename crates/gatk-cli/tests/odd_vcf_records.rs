@@ -875,6 +875,26 @@ fn a_file_uri_is_the_path_it_names() {
     let typed = format!("--output {}", uri(&output));
     assert!(written.contains(&typed), "{written}");
     assert!(std::path::Path::new(&format!("{output}.idx")).exists());
+
+    // `-L` and `PrintVariantsSpark`'s input are Strings, of which GATK makes such a path.
+    let bed = format!("{input}.bed");
+    std::fs::write(&bed, "chr1\t5\t15\n").expect("the intervals");
+    let index = run(&["IndexFeatureFile", "-I", &input]);
+    assert_eq!(index.0, 0, "{}", index.1);
+    let sites = format!("{input}.sites.vcf");
+    let made = run(&["MakeSitesOnlyVcf", "-I", &input, "-O", &sites]);
+    assert_eq!(made.0, 0, "{}", made.1);
+    let (bed, input, sites) = (uri(&bed), uri(&input), uri(&sites));
+    for (args, records) in [
+        (&["SelectVariants", "-V", &input, "-L", &bed][..], 1),
+        (&["PrintVariantsSpark", "-V", &sites], 2),
+    ] {
+        let (status, stderr) = run(&[args, &["-O", &output]].concat());
+        assert_eq!(status, 0, "{stderr}");
+        let written = std::fs::read_to_string(&output).expect("the output");
+        let written = written.lines().filter(|line| !line.starts_with('#'));
+        assert_eq!(written.count(), records, "{}", args[0]);
+    }
 }
 
 /// A record that is skipped keeps its genotypes unread, whatever they hold.

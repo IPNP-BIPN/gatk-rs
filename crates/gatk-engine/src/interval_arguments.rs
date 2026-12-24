@@ -114,19 +114,7 @@ impl IntervalArgumentError {
 
     pub fn message(&self) -> String {
         match self {
-            // `GenomeLocParser.parseGenomeLoc`'s own wording, which the `count-variants` golden
-            // carries and a covering-array row over CountReads carries again. Only the unknown
-            // contig is measured; the other two readings keep a rendering of their own rather
-            // than borrowing a message no golden has shown them producing.
-            IntervalArgumentError::Parse(ParseError::UnknownContig(query)) => format!(
-                "Badly formed genome unclippedLoc: Query interval \"{query}\" is not valid for \
-                 this input."
-            ),
-            IntervalArgumentError::Parse(ParseError::NoLength(contig)) => format!(
-                "Badly formed genome unclippedLoc: Failed to parse Genome Location string: \
-                 {contig}: Invalid interval. Contig:{contig} start:1 end:0"
-            ),
-            IntervalArgumentError::Parse(error) => format!("{error:?}"),
+            IntervalArgumentError::Parse(error) => error.message(),
             IntervalArgumentError::EmptyIntersection { include, rule } => format!(
                 "Argument -L, --interval-set-rule has a bad value: {},{}. The specified intervals \
                  had an empty intersection",
@@ -182,10 +170,7 @@ fn file_argument_message(error: &crate::interval_args::IntervalArgumentError) ->
         working.join(path).display().to_string()
     };
     match error {
-        File::Parse(ParseError::UnknownContig(query)) => format!(
-            "Badly formed genome unclippedLoc: Query interval \"{query}\" is not valid for this \
-             input."
-        ),
+        File::Parse(error) => error.message(),
         // `vglHelper` glues its detail on with no space after the colon.
         File::MalformedGenomeLoc(detail) => format!(
             "Badly formed genome unclippedLoc: Parameters to GenomeLocParser are incorrect:{detail}"
