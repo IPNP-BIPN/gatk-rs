@@ -3125,7 +3125,9 @@ fn gather_shard(name: &str, leading: bool) -> Result<gatk_tools::gather_vcfs::Sh
     };
 
     let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
-    let header = gathered_shard(name, &text[..end])?.header;
+    let header = gatk_engine::feature_reader::read_vcf(&text[..end])
+        .map_err(|failure| unread_vcf(&java_path_uri(name), &text, failure))?
+        .header;
     let mut records = Vec::new();
     for line in text[end..].lines().filter(|line| !line.is_empty()) {
         let mut fields = line.split('\t');
@@ -23606,7 +23608,11 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
                 emit(vc)?;
             }
 
-            let mut bridged = crate::variant_bridge::site_to_engine(original);
+            let bridge = match copied {
+                true => crate::variant_bridge::place_to_engine,
+                false => crate::variant_bridge::site_to_engine,
+            };
+            let mut bridged = bridge(original);
             let names = Names::new(original, None);
             if !gatk_tools::select_variants::passes_variant_filter(
                 &bridged,
@@ -23622,7 +23628,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
                 let made = fully_decode_indexed(original, declared, index)
                     .map_err(|error| Thrown::non_user(error.class, error.message))?;
                 let decoded = &*decoded.insert(made);
-                bridged = crate::variant_bridge::site_to_engine(decoded);
+                bridged = bridge(decoded);
                 (decoded, Names::new(decoded, None))
             } else {
                 (original, names)

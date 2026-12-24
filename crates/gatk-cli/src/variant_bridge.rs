@@ -110,6 +110,14 @@ pub fn add_genotypes(record: &mut Record, vc: &VariantContext, reads: &dyn Fn(&s
 
 /// [`to_engine`] without the genotypes, which are not looked at: the reference would parse them.
 pub fn site_to_engine(vc: &VariantContext) -> Record {
+    let mut record = place_to_engine(vc);
+    let engine = |(key, value): &(String, Value)| (key.clone(), rendered(value));
+    record.variant.attributes = vc.attributes.iter().map(engine).collect();
+    record
+}
+
+/// [`site_to_engine`] without the attributes, for a record that is written as it was read.
+pub fn place_to_engine(vc: &VariantContext) -> Record {
     Record {
         variant: Variant {
             contig: vc.contig.clone(),
@@ -117,11 +125,7 @@ pub fn site_to_engine(vc: &VariantContext) -> Record {
             stop: vc.stop as i32,
             alleles: vc.alleles.iter().map(engine_allele).collect(),
             genotypes: Vec::new(),
-            attributes: vc
-                .attributes
-                .iter()
-                .map(|(key, value)| (key.clone(), rendered(value)))
-                .collect(),
+            attributes: Vec::new(),
         },
         samples: Vec::new(),
     }
