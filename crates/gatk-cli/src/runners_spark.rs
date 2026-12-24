@@ -75,7 +75,10 @@ fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thro
     }
     // `AbstractFastaSequenceFile.findSequenceDictionary`, which takes either name.
     let beside = [dictionary, format!("{path}.dict")];
-    let Some(dictionary) = (beside.iter()).find(|name| std::path::Path::new(name).exists()) else {
+    let found = (beside.iter()).find(|name| std::path::Path::new(name).exists());
+    let header = (found.map(|dictionary| dictionary_at(&path, dictionary))).transpose()?;
+    // One that names no contig is no dictionary.
+    let Some(header) = header.filter(|header| !header.sequences.is_empty()) else {
         return Err(refused(
             "org.broadinstitute.hellbender.exceptions.UserException$MissingReferenceDictFile",
             format!(
@@ -85,7 +88,7 @@ fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thro
             ),
         ));
     };
-    dictionary_at(&path, dictionary).map(Some)
+    Ok(Some(header))
 }
 
 /// `LibraryIdGenerator.UNKNOWN_LIBRARY`.
@@ -297,11 +300,7 @@ fn validate_reference_against_reads(
         cram_input(parser),
         false,
     )
-    .map_err(|refusal| Thrown {
-        failure: Failure::User,
-        exception: refusal.java_class(),
-        message: Some(refusal.message()),
-    })
+    .map_err(Thrown::from)
 }
 
 /// `SparkCommandLineProgram.doWork` up to `runTool`, for a tool that reads one input.
