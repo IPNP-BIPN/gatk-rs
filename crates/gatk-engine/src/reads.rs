@@ -1238,11 +1238,12 @@ impl ReadsDataSource {
         ReadsDataSource { validation, ..self }
     }
 
-    /// The reads come through Disq's iterators, which hold one read fewer under a query.
-    pub fn read_by_disq(&mut self) {
+    /// The reads come through Disq's iterators, which hold one read fewer under a query, and the file
+    /// is called `input` in the refusals of its blocks, as the command line has it.
+    pub fn read_by_disq(&mut self, input: &str) {
         self.by_disq = true;
-        if let Some(merge) = &mut self.merge {
-            merge.others.iter_mut().for_each(Self::read_by_disq);
+        if let Some(bam) = self.bam.get_mut() {
+            bam.compressed.name = input.into();
         }
     }
 

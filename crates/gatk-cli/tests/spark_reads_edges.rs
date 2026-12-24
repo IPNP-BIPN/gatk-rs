@@ -390,6 +390,30 @@ fn a_malformed_site_ahead_of_the_reads_stops_the_task() {
     assert!(stderr.starts_with(refusal), "{stderr}");
 }
 
+/// Recorded for `in/trunc.bam`: the file is named as the command line has it.
+#[test]
+fn a_bam_cut_short_is_named_as_it_was_given() {
+    let sam = HEADER.to_string() + &format!("a\t0\t{READ}\n").repeat(3000);
+    let (header, records) = htsjdk_bam::sam_file::read_sam(&sam).expect("the SAM text");
+    let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header).expect("a writer");
+    for record in &records {
+        writer.write(record).expect("a record");
+    }
+    let bytes = writer.finish().expect("the BAM");
+    let bam = scratch("cut").with_extension("bam");
+    std::fs::write(&bam, &bytes[..bytes.len() - 100]).expect("the BAM file");
+    let here = std::env::current_dir().expect("a working directory");
+    let mut relative: std::path::PathBuf = here.components().skip(1).map(|_| "..").collect();
+    relative.push(bam.strip_prefix("/").expect("an absolute path"));
+    let relative = relative.to_string_lossy();
+    let (status, stderr, _) = run("cut-short", "", &["CountReadsSpark", "-I", &relative]);
+    let _ = std::fs::remove_file(&bam);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal =
+        format!("htsjdk.samtools.FileTruncatedException: Premature end of file: {relative}\n");
+    assert!(stderr.contains(&refusal), "{stderr}");
+}
+
 #[test]
 fn a_pileup_refuses_reads_it_cannot_place_as_a_task() {
     for (case, sam) in [
