@@ -524,7 +524,7 @@ pub(crate) fn write(
         bytes.extend(writer.encode(record, *origin).map_err(named(*read_by))?);
     }
     output_file::write(Path::new(output), &bytes).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+        crate::runners::vcf_stream::unwritten(&java_absolute_path(output), error)
     })?;
     if md5 {
         crate::runners::write_file(

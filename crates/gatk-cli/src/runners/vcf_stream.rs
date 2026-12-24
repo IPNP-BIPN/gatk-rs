@@ -268,9 +268,7 @@ impl VcfStream {
     /// refusals of [`super::write_variant_file`].
     pub(crate) fn finish(mut self) -> Result<(), Thrown> {
         let output = self.output;
-        let could_not = |error: std::io::Error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-        };
+        let could_not = |error| unwritten(&output, error);
         if let Some(error) = self.failed {
             return Err(could_not(error));
         }
@@ -346,13 +344,36 @@ impl VcfStream {
                 (index, format!("{output}.tbi"))
             }
         };
-        std::fs::write(&companion, index).map_err(|error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {companion}: {error}"),
-            )
-        })
+        std::fs::write(&companion, index).map_err(|_| unclosed_index(&output))
     }
+}
+
+/// Why the VCF at `output` is not written: `VariantContextWriterBuilder.build`'s refusal where it
+/// cannot be opened, whatever keeps it from that. A Picard tool names a relative path as given.
+pub(crate) fn unwritten(output: &str, error: std::io::Error) -> Thrown {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::StorageFull
+        | ErrorKind::QuotaExceeded
+        | ErrorKind::FileTooLarge
+        | ErrorKind::WriteZero
+        | ErrorKind::BrokenPipe => {
+            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+        }
+        _ => Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            format!("File not found: {output}"),
+        ),
+    }
+}
+
+/// `IndexingVariantContextWriter.close`, whatever keeps the index from being written.
+pub(crate) fn unclosed_index(output: &str) -> Thrown {
+    let output = super::java_absolute_path(output);
+    Thrown::non_user(
+        "htsjdk.samtools.util.RuntimeIOException",
+        format!("Unable to close index for file://{output}"),
+    )
 }
 
 /// htsjdk writes the records to a pipe and then refuses the index it was asked for.

@@ -676,3 +676,47 @@ fn the_name_of_an_output_says_its_format() {
     let gathered = std::fs::read(&second).expect("the output");
     assert!(gathered.starts_with(b"BCF"), "a block copy");
 }
+
+/// `VariantContextWriterBuilder.build` says one thing of a VCF it cannot open and the index's writer
+/// one of an index it cannot close; the table's and the FASTA's writers make a user error of theirs.
+#[test]
+fn an_output_that_cannot_be_opened_is_refused_in_gatks_words() {
+    let path = scratch("no-output");
+    let input = path("in.vcf");
+    let missing = path("missing/o.vcf");
+    let closed = path("closed.vcf");
+    std::fs::create_dir(format!("{closed}.idx")).expect("a directory");
+    let class = "htsjdk.samtools.util.RuntimeIOException: ";
+    for tool in [
+        &["SelectVariants", "-V"][..],
+        &["VariantFiltration", "-V"],
+        &["SortVcf", "-I"],
+    ] {
+        for (output, refusal) in [
+            (&missing, format!("{class}File not found: {missing}\n")),
+            (
+                &closed,
+                format!("{class}Unable to close index for file://{closed}\n"),
+            ),
+        ] {
+            let (status, stderr) = run(&[tool, &[&input, "-O", output]].concat());
+            assert_eq!(status, 3, "{tool:?}: {stderr}");
+            assert!(stderr.contains(&refusal), "{tool:?}: {stderr}");
+        }
+    }
+    let table = path("table.tsv");
+    std::os::unix::fs::symlink(path("missing/t.tsv"), &table).expect("a link");
+    let (status, stderr) = run(&["VariantsToTable", "-V", &input, "-F", "POS", "-O", &table]);
+    assert_eq!(status, 2, "{stderr}");
+    assert!(stderr.contains(&table), "{stderr}");
+
+    let reference = path("r.fasta");
+    std::fs::write(&reference, format!(">chr1\n{}\n", "A".repeat(1000))).expect("a reference");
+    std::fs::write(path("r.fasta.fai"), "chr1\t1000\t6\t1000\t1001\n").expect("its index");
+    std::fs::write(path("r.dict"), "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n").expect("its dictionary");
+    let copy = path("missing/o.fasta");
+    let (status, stderr) = run(&["FastaReferenceMaker", "-R", &reference, "-O", &copy]);
+    assert_eq!(status, 2, "{stderr}");
+    let refusal = format!("Couldn't create {copy}, encountered exception: {copy}\n");
+    assert!(stderr.contains(&refusal), "{stderr}");
+}

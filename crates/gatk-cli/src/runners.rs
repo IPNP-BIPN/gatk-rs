@@ -4551,8 +4551,20 @@ fn written_reference<T>(
     let empty =
         gatk_tools::fasta_reference_maker::empty_outputs(width).map_err(fasta_maker_error)?;
     let path = std::path::Path::new(output);
-    let file = output_file::open(path)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+    let file = output_file::open(path).map_err(|error| {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        // Java's `FileSystemException` says why where it has no class of its own for it.
+        let why = match error.kind() {
+            NotFound | PermissionDenied => String::new(),
+            _ => format!(
+                ": {}",
+                error.to_string().split(" (os error").next().unwrap()
+            ),
+        };
+        Thrown::user(format!(
+            "Couldn't create {output}, encountered exception: {output}{why}"
+        ))
+    })?;
     let mut out = std::io::BufWriter::with_capacity(1 << 16, file);
     let made = make(&mut out);
     drop(out);
@@ -18950,9 +18962,10 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
             std::io::Write::write_all(&mut file, out.as_bytes()).map_err(failed)?;
             file.into_inner()
                 .map_err(|error| failed(error.into_error()))?;
+            // `CouldNotCreateOutputFile`, as below.
             scratch
                 .put_in_place(std::path::Path::new(path))
-                .map_err(failed)?;
+                .map_err(|_| Thrown::user(path.clone()))?;
         }
         // `new PrintStream(out)` failing is `CouldNotCreateOutputFile`, a user error whose line
         // is the path.
@@ -24286,9 +24299,8 @@ pub(crate) struct StreamedVcf {
 
 impl StreamedVcf {
     pub(crate) fn create(output: &str, create_index: bool) -> Result<Self, Thrown> {
-        let (scratch, file) = Scratch::create(std::path::Path::new(output)).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-        })?;
+        let (scratch, file) = Scratch::create(std::path::Path::new(output))
+            .map_err(|error| vcf_stream::unwritten(output, error))?;
         Ok(StreamedVcf {
             output: output.to_string(),
             scratch,
@@ -24333,12 +24345,7 @@ impl StreamedVcf {
     }
 
     pub(crate) fn finish(self) -> Result<(), Thrown> {
-        let failed = |error: std::io::Error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {}: {error}", self.output),
-            )
-        };
+        let failed = |error| vcf_stream::unwritten(&self.output, error);
         self.file
             .into_inner()
             .map_err(|error| failed(error.into_error()))?;
@@ -24353,12 +24360,7 @@ impl StreamedVcf {
         // The path as given, as `write_variant_file` records it.
         let index = index.finish(&self.dictionary, &self.output, self.size, timestamp);
         let companion = format!("{}.idx", self.output);
-        std::fs::write(&companion, index).map_err(|error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {companion}: {error}"),
-            )
-        })
+        std::fs::write(&companion, index).map_err(|_| vcf_stream::unclosed_index(&self.output))
     }
 }
 
@@ -24389,9 +24391,8 @@ pub(crate) fn write_variant_file(
     } else {
         gatk_engine::vcf_text::written(text).into_owned()
     };
-    output_file::write(std::path::Path::new(output), &bytes).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })?;
+    output_file::write(std::path::Path::new(output), &bytes)
+        .map_err(|error| vcf_stream::unwritten(&java_absolute_path(output), error))?;
     write_variant_companions(
         parser,
         output,
@@ -24455,12 +24456,7 @@ fn write_variant_companions(
         let index = on_the_fly_index(text, &dictionary, output, size, source.timestamp);
         (index, format!("{output}.idx"))
     };
-    std::fs::write(&companion, index).map_err(|error| {
-        Thrown::non_user(
-            PORT_FAILURE,
-            format!("could not write {companion}: {error}"),
-        )
-    })
+    std::fs::write(&companion, index).map_err(|_| vcf_stream::unclosed_index(output))
 }
 
 /// [`write_variant_output`] fed one record at a time, for a tool that need not hold its records.
@@ -24583,9 +24579,8 @@ impl VariantStreamWriter {
             VariantSink::Text(String::new())
         } else {
             let made = Scratch::create(std::path::Path::new(output));
-            let (scratch, file) = made.map_err(|error| {
-                Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-            })?;
+            let (scratch, file) =
+                made.map_err(|error| vcf_stream::unwritten(&java_absolute_path(output), error))?;
             let file = std::io::BufWriter::new(file);
             if format == Some(VariantFormat::BlockCompressed) {
                 let (level, _) = output_compression(parser);
@@ -24687,9 +24682,7 @@ impl VariantStreamWriter {
 
     pub(crate) fn finish(mut self, parser: &Parser) -> Result<(), Thrown> {
         let output = self.output.as_str();
-        let failed = |error: std::io::Error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-        };
+        let failed = |error| vcf_stream::unwritten(&java_absolute_path(output), error);
         let mut end = 0;
         let scratch = match self.sink {
             // A Picard tool has no `--create-output-variant-index`: its BCF takes the index and the
@@ -24784,12 +24777,7 @@ impl VariantStreamWriter {
             vcf_stream::index_can_follow(output)?;
             let index = index.finish(&dictionary, output, size, modified_millis(output));
             let companion = format!("{output}.idx");
-            std::fs::write(&companion, index).map_err(|error| {
-                Thrown::non_user(
-                    PORT_FAILURE,
-                    format!("could not write {companion}: {error}"),
-                )
-            })?;
+            std::fs::write(&companion, index).map_err(|_| vcf_stream::unclosed_index(output))?;
         }
         if let Some(tabix) = streamed {
             vcf_stream::index_can_follow(output)?;
