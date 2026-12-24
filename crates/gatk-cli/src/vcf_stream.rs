@@ -800,7 +800,11 @@ impl<I: Iterator<Item = Result<Piece, Failure>>> Stretches<I> {
         match self.ready.front_mut() {
             Some(next) if next.contig == stretch.contig => {
                 let past = stretch.close(next.from - 1)?;
-                next.piece.text.insert_str(0, &past);
+                if !past.is_empty() {
+                    next.piece.text.insert_str(0, &past);
+                    // The traversal is not further on than the first of the lines.
+                    next.piece.traversal.clone_from(&stretch.piece.traversal);
+                }
             }
             _ => drop(stretch.close(i64::MAX - 1)?),
         }
@@ -1059,36 +1063,62 @@ mod tests {
                 }
             }
         }
-        for size in 1..body.len() + 2 {
-            let lines = LineReader::new(Box::new(body.as_bytes()), true);
-            let (mut walked, mut covered) = (Vec::new(), Vec::new());
-            for stretch in Stretches::new(Pieces::new(lines, None, size)) {
-                let stretch = stretch.unwrap();
-                let mut window = gatk_tools::genotype_gvcfs::LocusWindow::new(stretch.to);
-                let mut records = stretch.records(&file).map(Result::unwrap);
-                loop {
-                    let record = records.next();
-                    let until = record.as_ref().map_or(i64::MAX, |record| record.start);
-                    let visited = window.walk_to(until, |locus, over: &[VariantContext]| {
-                        if locus >= stretch.from {
-                            let over = over.iter().map(|record| record.id.as_str()).collect();
-                            walked.push((stretch.contig.clone(), locus, over));
-                        }
-                        Ok::<_, ()>(())
-                    });
-                    visited.unwrap();
-                    let Some(record) = record else { break };
-                    assert!(window.push(record));
+        let intervals = [
+            ("1", 11, 15),
+            ("1", 17, 30),
+            ("1", 78, 92),
+            ("12", 90, 200),
+            ("2", 8, 8),
+        ];
+        let intervals = intervals.map(|(contig, start, end)| {
+            SimpleInterval::new(contig, start, end).expect("an interval")
+        });
+        for walk in [None, Some(&intervals[..])] {
+            let traversal = Traversal::of(walk).unwrap();
+            let within = |contig: &str, locus: i64| {
+                walk.is_none_or(|intervals| {
+                    (intervals.iter()).any(|interval| {
+                        let loci = i64::from(interval.start)..=i64::from(interval.end);
+                        interval.contig == contig && loci.contains(&locus)
+                    })
+                })
+            };
+            let mut scanned = scanned.clone();
+            scanned.retain(|(contig, locus, _)| within(contig, *locus));
+            for size in 1..body.len() + 2 {
+                let lines = LineReader::new(Box::new(body.as_bytes()), true);
+                let (mut walked, mut covered) = (Vec::new(), Vec::new());
+                for stretch in Stretches::new(Pieces::new(lines, traversal.clone(), size)) {
+                    let stretch = stretch.unwrap();
+                    let mut window = gatk_tools::genotype_gvcfs::LocusWindow::new(stretch.to);
+                    let mut records = stretch.records(&file).map(Result::unwrap);
+                    loop {
+                        let record = records.next();
+                        let until = record.as_ref().map_or(i64::MAX, |record| record.start);
+                        let visited = window.walk_to(until, |locus, over: &[VariantContext]| {
+                            if locus >= stretch.from {
+                                let over = over.iter().map(|record| record.id.as_str()).collect();
+                                walked.push((stretch.contig.clone(), locus, over));
+                            }
+                            Ok::<_, ()>(())
+                        });
+                        visited.unwrap();
+                        let Some(record) = record else { break };
+                        assert!(window.push(record));
+                    }
+                    for &(from, to) in &stretch.covered {
+                        covered.extend((from..=to).map(|locus| (stretch.contig.clone(), locus)));
+                    }
                 }
-                for &(from, to) in &stretch.covered {
-                    covered.extend((from..=to).map(|locus| (stretch.contig.clone(), locus)));
-                }
+                // A record no interval has is not handed over.
+                walked.retain(|(contig, locus, _)| within(contig, *locus));
+                assert_eq!(walked, scanned, "size {size}");
+                covered.retain(|(contig, locus)| within(contig, *locus));
+                let loci = scanned
+                    .iter()
+                    .map(|(contig, locus, _)| (contig.clone(), *locus));
+                assert_eq!(covered, loci.collect::<Vec<_>>(), "size {size}");
             }
-            assert_eq!(walked, scanned, "size {size}");
-            let loci = scanned
-                .iter()
-                .map(|(contig, locus, _)| (contig.clone(), *locus));
-            assert_eq!(covered, loci.collect::<Vec<_>>(), "size {size}");
         }
         // A contig in two blocks, and a start that goes back.
         for more in ["1\t100\t.\tA\tC\t.\t.\t.\n", "2\t6\t.\tA\tC\t.\t.\t.\n"] {
