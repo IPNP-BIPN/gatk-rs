@@ -113,8 +113,8 @@ pub fn read_contamination(
         let line = table.row_lines[index];
         records.push(ContaminationRecord {
             sample: table.get(row, "sample")?.to_string(),
-            contamination: get_double(&table, row, "contamination", source, line)?,
-            error: get_double(&table, row, "error", source, line)?,
+            contamination: table.get_double(row, "contamination", source, line)?,
+            error: table.get_double(row, "error", source, line)?,
         });
     }
     Ok(records)
@@ -148,7 +148,7 @@ pub fn read_segments(
         let contig = table.get(row, "contig")?.to_string();
         let start = table.get_int(row, "start", source, line)?;
         let end = table.get_int(row, "end", source, line)?;
-        let fraction = get_double(&table, row, "minor_allele_fraction", source, line)?;
+        let fraction = table.get_double(row, "minor_allele_fraction", source, line)?;
         // The interval is what refuses a backwards or zero-based segment, once every column has
         // already been read.
         let segment = SimpleInterval::new(&contig, start, end).ok_or(
@@ -169,33 +169,6 @@ pub fn read_segments(
 /// `SimpleInterval.toString()`, which is `contig:start-end` and not what the columns hold.
 pub fn interval_to_string(segment: &SimpleInterval) -> String {
     format!("{}:{}-{}", segment.contig, segment.start, segment.end)
-}
-
-/// `DataLine.getDouble`, whose refusal is the int getter's message. See
-/// [`crate::pileup_summary`], where the same copy is described.
-fn get_double(
-    table: &Table,
-    row: &[String],
-    column: &str,
-    source: &str,
-    line: u64,
-) -> Result<f64, TableError> {
-    let value = table.get(row, column)?;
-    parse_java_double(value).ok_or_else(|| TableError::NotAnInteger {
-        source: source.to_string(),
-        line,
-        column: column.to_string(),
-        value: value.to_string(),
-    })
-}
-
-fn parse_java_double(value: &str) -> Option<f64> {
-    match value {
-        "NaN" => Some(f64::NAN),
-        "Infinity" | "+Infinity" => Some(f64::INFINITY),
-        "-Infinity" => Some(f64::NEG_INFINITY),
-        _ => value.parse::<f64>().ok(),
-    }
 }
 
 #[cfg(test)]

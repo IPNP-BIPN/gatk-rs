@@ -89,6 +89,33 @@ pub enum RawMqError {
     Malformed { raw: String },
 }
 
+/// What the user is shown. Both are `UserException.BadInput`, status 2, the malformed number too,
+/// because the Java catches it to say which annotation it was in:
+///
+/// ```java
+/// } catch (final NumberFormatException e) {
+///     throw new UserException.BadInput("malformed " + GATKVCFConstants.RAW_MAPPING_QUALITY_WITH_DEPTH_KEY + " annotation: " + rawDataString);
+/// }
+/// ```
+///
+/// `BadInput`'s constructor puts `Bad input: ` in front of what it is given.
+impl RawMqError {
+    pub fn class(&self) -> &'static str {
+        "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            RawMqError::WrongNumberOfValues { found } => format!(
+                "Bad input: Raw value for annotation has {found} values, expected {NUM_LIST_ENTRIES}"
+            ),
+            RawMqError::Malformed { raw } => {
+                format!("Bad input: malformed RAW_MQandDP annotation: {raw}")
+            }
+        }
+    }
+}
+
 /// `RMSMappingQuality.calculateRawData`: the `(sum of squares, reads used)` tuple, over every
 /// sample's reads in matrix order.
 ///

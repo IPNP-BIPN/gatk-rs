@@ -17,10 +17,10 @@ use gatk_tools::picard_gather_vcfs::{
 };
 
 use super::{
-    absolute, assert_readable, assert_writable, thrown, unroll_paths, vcf_prefix, vcf_text,
-    write_vcf,
+    absolute, assert_readable, assert_writable, read_refusal, thrown, unroll_paths, vcf_prefix,
+    vcf_text, write_vcf,
 };
-use crate::runners::{argument, arguments, flag, output_compression};
+use crate::runners::{argument, arguments, flag, java_path_uri, output_compression, unread_vcf};
 
 pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
     stderr.push_str(&log("INFO", "Checking inputs."));
@@ -61,6 +61,11 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
         reorder_input_by_first_variant: flag(parser, "REORDER_INPUT_BY_FIRST_VARIANT"),
     };
 
+    // The first header is read before the `try`.
+    let header = &texts[0][..crate::vcf_stream::header_end(&texts[0]).unwrap_or(texts[0].len())];
+    gatk_engine::feature_reader::read_vcf(header)
+        .map_err(|failure| unread_vcf(&java_path_uri(&paths[0]), header, failure))?;
+
     let gathered = if block_copy {
         checked_order(&inputs, &args).and_then(|order| {
             block_copied(parser, &order, &output).map_err(|error| Failure::Exit {
@@ -90,7 +95,7 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
                 let headers: Vec<_> = texts
                     .iter()
                     .map(|text| {
-                        htsjdk_vcf::reader::read_vcf(text)
+                        gatk_engine::feature_reader::read_vcf(text)
                             .ok()
                             .map(|file| file.header)
                     })
@@ -112,9 +117,14 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
             Err(thrown(&class, message))
         }
         Err(Failure::Exit { class, message }) => {
+            let refusal = read_refusal(&paths, thrown(&class, message));
             stderr.push_str(&log(
                 "ERROR",
-                &format!("There was a problem with gathering the INPUT.{class}: {message}"),
+                &format!(
+                    "There was a problem with gathering the INPUT.{}: {}",
+                    refusal.exception,
+                    refusal.message.unwrap_or_default()
+                ),
             ));
             let _ = std::fs::remove_file(&output);
             Ok(1)

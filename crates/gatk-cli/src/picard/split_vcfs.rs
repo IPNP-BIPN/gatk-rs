@@ -10,14 +10,14 @@
 mod stream;
 
 use gatk_barclay::Parser;
+use gatk_engine::feature_reader::read_vcf;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use gatk_tools::output_file::{variant_format, VariantFormat};
 use gatk_tools::split_vcfs::{split_stream, RecordType, Split, SplitError};
-use htsjdk_vcf::reader::read_vcf;
 
 use super::{
-    assert_readable, output_type, record_features, thrown, vcf_text, virtual_offsets, write_vcf,
-    TabixChecks,
+    assert_readable, header_as_read, output_type, read_refusal, record_features, thrown, vcf_text,
+    virtual_offsets, write_vcf, TabixChecks,
 };
 use crate::runners::{argument, flag, output_compression, write_variant_file};
 
@@ -34,6 +34,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let snp_output = argument(parser, "SNP_OUTPUT").unwrap_or_default();
     let indel_output = argument(parser, "INDEL_OUTPUT").unwrap_or_default();
     assert_readable(&input)?;
+    header_as_read(&input, &[&snp_output, &indel_output])?;
     // The streaming path writes text only; a BCF on either side takes the exact path.
     let any_bcf = crate::bcf::is_bcf(&input) || bcf(&snp_output) || bcf(&indel_output);
     if !any_bcf && stream::split(parser, &input, &snp_output, &indel_output) {
@@ -63,7 +64,10 @@ fn exact(
     let text = vcf_text(input)?;
     let create_index = flag(parser, "CREATE_INDEX");
     let given = given(parser)?;
-    let refuse = |error: SplitError| thrown(error.java_class(), error.message());
+    let refuse = |error: SplitError| {
+        let refusal = thrown(error.java_class(), error.message());
+        read_refusal(&[input.to_string()], refusal)
+    };
     // The library's own dictionary check is the header's; a given dictionary answers it instead.
     // The reader and the dictionary refuse before the two writers are built and refuse a name.
     let written = split_stream(

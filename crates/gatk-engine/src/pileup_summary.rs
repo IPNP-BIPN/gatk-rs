@@ -236,7 +236,7 @@ pub fn read_from_file(
         let ref_count = table.get_int(row, "ref_count", source, line)?;
         let alt_count = table.get_int(row, "alt_count", source, line)?;
         let other_alt_count = table.get_int(row, "other_alt_count", source, line)?;
-        let allele_frequency = get_double(&table, row, "allele_frequency", source, line)?;
+        let allele_frequency = table.get_double(row, "allele_frequency", source, line)?;
         records.push(PileupSummary::new(
             &contig,
             position,
@@ -247,41 +247,6 @@ pub fn read_from_file(
         ));
     }
     Ok((table.metadata.get(SAMPLE_METADATA_TAG).cloned(), records))
-}
-
-/// `DataLine.getDouble`, whose refusal is the **int** getter's message.
-///
-/// ```java
-/// throw formatErrorFactory.apply(String.format("expected int value for column %s but found %s", ...));
-/// ```
-///
-/// The line is copied twice into the double getter, once for each branch, so a malformed frequency
-/// is reported as a bad integer. It reaches the user, so the port says the same thing.
-fn get_double(
-    table: &Table,
-    row: &[String],
-    column: &str,
-    source: &str,
-    line: u64,
-) -> Result<f64, TableError> {
-    let value = table.get(row, column)?;
-    parse_java_double(value).ok_or_else(|| TableError::NotAnInteger {
-        source: source.to_string(),
-        line,
-        column: column.to_string(),
-        value: value.to_string(),
-    })
-}
-
-/// `Double.parseDouble`, for the spellings the writer produces and the ones a hand-written table
-/// may hold.
-pub fn parse_java_double(value: &str) -> Option<f64> {
-    match value {
-        "NaN" => Some(f64::NAN),
-        "Infinity" | "+Infinity" => Some(f64::INFINITY),
-        "-Infinity" => Some(f64::NEG_INFINITY),
-        _ => value.parse::<f64>().ok(),
-    }
 }
 
 /// `writeToFile(inputFiles, output)`: several tables concatenated, in the order they are given.

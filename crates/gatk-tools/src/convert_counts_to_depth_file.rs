@@ -94,8 +94,6 @@ pub fn can_decode(path: &str) -> bool {
 pub struct Refused {
     pub java_class: &'static str,
     pub message: String,
-    /// `MalformedFile` is a `UserException`; the JVM's own exceptions are not.
-    pub user: bool,
 }
 
 /// `SimpleCountCodec.decode`: `None` for a line of the header.
@@ -121,7 +119,6 @@ fn decode(line: &str) -> Result<DepthEvidence, Refused> {
         fields.get(index).copied().ok_or_else(|| Refused {
             java_class: "java.lang.ArrayIndexOutOfBoundsException",
             message: format!("Index {index} out of bounds for length {}", fields.len()),
-            user: false,
         })
     };
     let number = |index: usize| -> Result<i32, Refused> {
@@ -130,7 +127,6 @@ fn decode(line: &str) -> Result<DepthEvidence, Refused> {
             message: format!(
                 "Unknown file is malformed: Line = {line} is not formatted correctly."
             ),
-            user: true,
         })
     };
     let contig = field(0)?;
@@ -139,7 +135,6 @@ fn decode(line: &str) -> Result<DepthEvidence, Refused> {
         return Err(Refused {
             java_class: "java.lang.IllegalArgumentException",
             message: format!("Invalid interval. Contig:{contig} start:{start} end:{end}"),
-            user: false,
         });
     }
     Ok(DepthEvidence {
@@ -212,7 +207,6 @@ impl<L: FnMut(&mut String) -> io::Result<bool>> Iterator for Counts<L> {
                     return Some(Err(Refused {
                         java_class: READ_FAILURE,
                         message: error.to_string(),
-                        user: false,
                     }))
                 }
             }

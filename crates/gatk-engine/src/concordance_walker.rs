@@ -115,22 +115,40 @@ impl<T: ConcordanceRecord> ConcordanceRecord for (usize, &T) {
     }
 }
 
-/// `VariantContextComparator`: the contig's index in the dictionary, then the start.
-fn compare<T: ConcordanceRecord>(left: &T, right: &T, dictionary: &[String]) -> std::cmp::Ordering {
-    if left.contig() == right.contig() {
-        return left.start().cmp(&right.start());
+/// A record compared whose contig the walk's dictionary does not name: `VariantContextComparator`
+/// unboxes the index its map does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownContig;
+
+impl UnknownContig {
+    pub fn java_class(&self) -> &'static str {
+        "java.lang.NullPointerException"
     }
+
+    pub fn message(&self) -> &'static str {
+        "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \
+         \"java.util.Map.get(Object)\" is null"
+    }
+}
+
+/// `VariantContextComparator`: the contig's index in the dictionary, then the start.
+fn compare<T: ConcordanceRecord>(
+    left: &T,
+    right: &T,
+    dictionary: &[String],
+) -> Result<std::cmp::Ordering, UnknownContig> {
     let index = |record: &T| {
-        dictionary
-            .iter()
+        (dictionary.iter())
             .position(|contig| contig == record.contig())
-            // A contig the dictionary does not name is a refusal in the reference, thrown when the
-            // comparator is built rather than here; ordering it last keeps this function total.
-            .unwrap_or(usize::MAX)
+            .ok_or(UnknownContig)
     };
-    index(left)
-        .cmp(&index(right))
-        .then(left.start().cmp(&right.start()))
+    let here = index(left)?;
+    if left.contig() == right.contig() {
+        return Ok(left.start().cmp(&right.start()));
+    }
+    Ok(here
+        .cmp(&index(right)?)
+        .then(left.start().cmp(&right.start())))
 }
 
 /// The whole traversal: every step, in order.
@@ -142,10 +160,10 @@ pub fn concordance<T: ConcordanceRecord>(
     eval: &[T],
     dictionary: &[String],
     concordant: impl Fn(&T, &T) -> bool,
-) -> Vec<TruthVersusEval> {
+) -> Result<Vec<TruthVersusEval>, UnknownContig> {
     let numbered = |records| <[T]>::iter(records).enumerate().map(Ok);
     let mut steps = Vec::new();
-    let Ok(()) = concordance_stream(
+    concordance_stream(
         numbered(truth),
         numbered(eval),
         dictionary,
@@ -156,16 +174,16 @@ pub fn concordance<T: ConcordanceRecord>(
                 eval: eval.map(|(index, _)| index),
                 state,
             });
-            Ok::<(), std::convert::Infallible>(())
+            Ok::<(), UnknownContig>(())
         },
-    );
-    steps
+    )?;
+    Ok(steps)
 }
 
 /// [`concordance`] over records read as the walk needs them: each side holds the one record it is
 /// at, and `step` is given the records of a step, truth then eval, with its state. The walk ends at
 /// the first error, a record's or `step`'s.
-pub fn concordance_stream<T: ConcordanceRecord, E>(
+pub fn concordance_stream<T: ConcordanceRecord, E: From<UnknownContig>>(
     mut truth: impl Iterator<Item = Result<T, E>>,
     mut eval: impl Iterator<Item = Result<T, E>>,
     dictionary: &[String],
@@ -187,7 +205,7 @@ pub fn concordance_stream<T: ConcordanceRecord, E>(
             (None, None) => return Ok(()),
             (None, Some(eval)) => alone(eval),
             (Some(_), None) => ConcordanceState::FalseNegative,
-            (Some(truth), Some(eval)) => match compare(truth, eval, dictionary) {
+            (Some(truth), Some(eval)) => match compare(truth, eval, dictionary)? {
                 std::cmp::Ordering::Greater => alone(eval),
                 std::cmp::Ordering::Less => ConcordanceState::FalseNegative,
                 // Both consumed, and the agreement is never tested.
@@ -275,6 +293,17 @@ mod tests {
     }
 
     #[test]
+    fn a_contig_the_dictionary_lacks_is_refused_once_compared() {
+        let known = [record("chr1", 200, "A", "C", false)];
+        let unknown = [record("chr3", 200, "A", "C", false)];
+        let walk = |truth, eval| concordance(truth, eval, &dictionary(), concordant);
+        assert_eq!(walk(&known, &unknown), Err(UnknownContig));
+        assert_eq!(walk(&unknown, &unknown), Err(UnknownContig));
+        // With nothing on the other side there is nothing to compare.
+        assert_eq!(walk(&[], &unknown).map(|steps| steps.len()), Ok(1));
+    }
+
+    #[test]
     fn one_disagreement_puts_the_two_sides_out_of_step() {
         // The golden's records at 200 and 210.
         let truth = [
@@ -282,7 +311,7 @@ mod tests {
             record("chr1", 210, "A", "G", false),
         ];
         let eval = [record("chr1", 200, "A", "C", false)];
-        let steps = concordance(&truth, &eval, &dictionary(), concordant);
+        let steps = concordance(&truth, &eval, &dictionary(), concordant).unwrap();
         assert_eq!(
             steps.iter().map(|step| step.state).collect::<Vec<_>>(),
             vec![
@@ -300,11 +329,11 @@ mod tests {
     fn a_filtered_eval_record_is_labelled_by_what_truth_has() {
         let truth = [record("chr1", 140, "A", "C", false)];
         let eval = [record("chr1", 140, "A", "C", true)];
-        let both = concordance(&truth, &eval, &dictionary(), concordant);
+        let both = concordance(&truth, &eval, &dictionary(), concordant).unwrap();
         assert_eq!(both[0].state, ConcordanceState::FilteredFalseNegative);
         assert_eq!((both[0].truth, both[0].eval), (Some(0), Some(0)));
 
-        let alone = concordance(&[], &eval, &dictionary(), concordant);
+        let alone = concordance(&[], &eval, &dictionary(), concordant).unwrap();
         assert_eq!(alone[0].state, ConcordanceState::FilteredTrueNegative);
     }
 
@@ -316,7 +345,7 @@ mod tests {
         let kept: Vec<&Record> = eval.iter().filter(|record| !record.is_filtered()).collect();
         assert!(kept.is_empty());
 
-        let steps = concordance(&truth, &[], &dictionary(), concordant);
+        let steps = concordance(&truth, &[], &dictionary(), concordant).unwrap();
         assert_eq!(steps[0].state, ConcordanceState::FalseNegative);
     }
 
@@ -327,7 +356,7 @@ mod tests {
             record("chr2", 100, "A", "C", false),
         ];
         let eval = [record("chr2", 100, "A", "C", false)];
-        let steps = concordance(&truth, &eval, &dictionary(), concordant);
+        let steps = concordance(&truth, &eval, &dictionary(), concordant).unwrap();
         assert_eq!(
             steps.iter().map(|step| step.state).collect::<Vec<_>>(),
             vec![

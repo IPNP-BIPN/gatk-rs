@@ -329,6 +329,8 @@ pub struct SubsetArguments {
     /// selected samples, so `subContextFromSamples` takes its fast path and the record is written
     /// as read, with no AC, AN, AF or DP recomputed (broadinstitute/gatk#9646).
     pub concordance_track: bool,
+    /// `--fully-decode`, under which `addAnnotations` leaves the counts and the depth as they were.
+    pub fully_decode: bool,
 }
 
 /// A record and the names its genotype columns carry, which the engine's `Variant` does not hold.
@@ -440,7 +442,7 @@ pub fn into_subset(
     if kept_alleles.len() != allele_count {
         variant.genotypes = subset_alleles(
             &variant.genotypes,
-            2,
+            0,
             allele_count,
             &kept_alleles,
             AssignmentMethod::DoNotAssignGenotypes,
@@ -468,7 +470,9 @@ pub fn into_subset(
     variant
         .attributes
         .retain(|(key, _)| key != "MLEAC" && key != "MLEAF");
-    add_annotations(&mut variant, allele_count, depth, &kept_alleles, arguments);
+    if !arguments.fully_decode {
+        add_annotations(&mut variant, allele_count, depth, &kept_alleles, arguments);
+    }
 
     if !arguments.preserve_alleles && !never_trimmed(&variant.alleles) {
         // The trimmer refuses nothing this path can produce: the alleles come from the record's
@@ -1227,7 +1231,7 @@ pub struct OutputArguments {
 /// replaced: `calculateChromosomeCounts` is called with `removeStaleValues`, so a whole-cohort run
 /// that rewrites nothing else still rewrites this record's AC and AN, and adds the AF an input
 /// without one never had.
-pub fn set_filtered_genotypes_to_no_call(record: &mut Record) {
+pub fn set_filtered_genotypes_to_no_call(record: &mut Record) -> bool {
     let mut replaced = false;
     for genotype in &mut record.variant.genotypes {
         let called = !genotype.alleles.is_empty() && genotype.alleles.iter().any(Option::is_some);
@@ -1252,6 +1256,7 @@ pub fn set_filtered_genotypes_to_no_call(record: &mut Record) {
                 .retain(|(key, _)| key != "AN" && key != "AC" && key != "AF");
         }
     }
+    replaced
 }
 
 /// `dropAnnotations`, which is a no-op when nothing is named.

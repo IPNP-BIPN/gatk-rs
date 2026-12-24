@@ -64,7 +64,7 @@
 //!
 //! # Reading this file without reading Rust
 //!
-//! - `Result<Option<i64>, NonDoubleValue>` is three outcomes in one type: `Ok(Some(n))` a count,
+//! - `Result<Option<i64>, NonNumericValue>` is three outcomes in one type: `Ok(Some(n))` a count,
 //!   `Ok(None)` "nothing to say", `Err(e)` the exception the `TLOD` parse throws.
 //! - `?` after a call that returns a `Result` hands an `Err` straight back to the caller, like an
 //!   exception that is not caught; otherwise it unwraps the `Ok`.
@@ -76,7 +76,7 @@
 
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::context::ReferenceContext;
-use gatk_engine::variant_getters::{get_tumor_log_odds, max_element_index, NonDoubleValue};
+use gatk_engine::variant_getters::{get_tumor_log_odds, max_element_index, NonNumericValue};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::Tag;
 use htsjdk_vcf::variant::VariantContext;
@@ -128,7 +128,7 @@ impl OriginalAlignment {
         vc: &VariantContext,
         likelihoods: &AlleleLikelihoods<BamRecord>,
         current_contig: &str,
-    ) -> Result<Option<i64>, NonDoubleValue> {
+    ) -> Result<Option<i64>, NonNumericValue> {
         let Some(lods) = get_tumor_log_odds(vc)? else {
             return Ok(None);
         };

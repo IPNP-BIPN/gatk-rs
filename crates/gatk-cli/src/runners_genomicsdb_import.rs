@@ -76,7 +76,7 @@ fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thro
             break;
         }
     }
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    let file = gatk_engine::feature_reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: "htsjdk.tribble.TribbleException",
         message: Some(failure.error.message()),
@@ -652,8 +652,8 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     validate_dictionaries(
         parser,
         [master.as_ref(), reference.as_ref(), reads.as_ref()],
-        &[],
-        None,
+        &argument_dictionaries(parser),
+        Some(&dictionary).filter(|merged| !merged.sequences.is_empty()),
     )?;
 
     let merge_contigs = if incremental {

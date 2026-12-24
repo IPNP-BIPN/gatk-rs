@@ -4,10 +4,11 @@
 //! features the two breakpoints land in, and above all on whether the variant SPANS a feature or
 //! merely overlaps it. The duplication rule is built entirely out of that difference.
 //!
-//! Reading the GTF, the BED and the VCF is not ported, nor is the interval tree that makes the
-//! lookup fast: the transcripts a variant reaches are given to the rules directly. Every rule that
-//! turns a variant and a transcript into a word is.
+//! Reading the VCF is not ported, nor is the interval tree that makes the lookup fast: the
+//! transcripts a variant reaches are given to the rules directly. Every rule that turns a variant
+//! and a transcript into a word is.
 
+use crate::gtf_codec::{FeatureType, Gene, GtfLine};
 use crate::main_entry::Thrown;
 use crate::sv_contig_alignments::{GATK_EXCEPTION, ILLEGAL_ARGUMENT};
 use std::collections::HashMap;
@@ -1150,113 +1151,60 @@ pub fn sv_type_named(name: &str) -> Option<SvType> {
     })
 }
 
-fn gtf_attribute<'a>(attributes: &'a str, key: &str) -> Option<&'a str> {
-    attributes.split(';').find_map(|entry| {
-        let (name, value) = entry.trim().split_once(' ')?;
-        (name == key).then(|| value.trim().trim_matches('"'))
-    })
-}
-
-/// The transcripts of a protein-coding GTF as `buildIntervalTreesFromGTF` walks them: one per
-/// `transcript_id`, carrying its own line and every exon, CDS, codon and UTR line under it, and
-/// only on a contig `contigs` (the VCF's dictionary) names.
-///
-/// The GENCODE codec's validation is not ported: a file it would refuse is read here as far as its
-/// lines allow.
-pub fn transcripts_from_gtf(gtf: &str, contigs: &[String]) -> Vec<Transcript> {
-    let mut transcripts: Vec<Transcript> = Vec::new();
-    // Each id's first transcript, which its later lines belong to.
-    let mut by_id: HashMap<&str, usize> = HashMap::new();
-    for line in gtf.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 9 || !contigs.iter().any(|c| c == fields[0]) {
-            continue;
-        }
-        let (Ok(start), Ok(end)) = (fields[3].parse::<i32>(), fields[4].parse::<i32>()) else {
-            continue;
-        };
-        let Some(id) = gtf_attribute(fields[8], "transcript_id") else {
-            continue;
-        };
-        let kind = match fields[2] {
-            "transcript" => FeatureKind::Transcript,
-            "exon" => FeatureKind::Exon,
-            "CDS" => FeatureKind::Cds,
-            "start_codon" => FeatureKind::StartCodon,
-            "stop_codon" => FeatureKind::StopCodon,
-            "UTR" => FeatureKind::Utr,
-            _ => continue,
-        };
-        if kind == FeatureKind::Transcript {
-            by_id.entry(id).or_insert(transcripts.len());
-            transcripts.push(Transcript {
-                gene_name: gtf_attribute(fields[8], "gene_name")
-                    .unwrap_or_default()
-                    .to_string(),
-                contig: fields[0].to_string(),
-                start,
-                end,
-                negative_strand: fields[6] == "-",
-                features: vec![Feature { kind, start, end }],
-            });
-        } else if let Some(&index) = by_id.get(id) {
-            transcripts[index]
-                .features
-                .push(Feature { kind, start, end });
-        }
-    }
-    transcripts
-}
-
-/// The non-coding elements of a BED as `buildIntervalTreeFromBED` reads them: the name column, the
-/// start made one-based, header lines skipped, and an element on a contig the VCF does not name
-/// dropped. A data line whose coordinates do not parse is `Integer.parseInt`'s refusal.
-pub fn non_coding_from_bed(
-    bed: &str,
+/// `buildIntervalTreesFromGTF`: the transcripts of each gene of a protein-coding GTF with the
+/// features under them that the rules read, only on a contig `contigs` (the VCF's dictionary) names.
+pub fn transcripts_from_gtf<'a>(
+    genes: impl Iterator<Item = Result<Gene<'a>, Thrown>>,
     contigs: &[String],
-) -> Result<Vec<NonCodingElement>, AnnotateError> {
-    let mut elements = Vec::new();
-    for line in bed.lines() {
-        if line.is_empty()
-            || line.starts_with('#')
-            || line.starts_with("track")
-            || line.starts_with("browser")
-        {
-            continue;
+) -> Result<Vec<Transcript>, Thrown> {
+    let mut transcripts = Vec::new();
+    for gene in genes {
+        for transcript in gene?.transcripts("getContig()")? {
+            let line = &transcript.line;
+            if !contigs.iter().any(|contig| contig == line.contig) {
+                continue;
+            }
+            let feature = |line: &GtfLine| {
+                let kind = match line.feature_type {
+                    FeatureType::Transcript => FeatureKind::Transcript,
+                    FeatureType::Exon => FeatureKind::Exon,
+                    FeatureType::Cds => FeatureKind::Cds,
+                    FeatureType::StartCodon => FeatureKind::StartCodon,
+                    FeatureType::StopCodon => FeatureKind::StopCodon,
+                    FeatureType::Utr => FeatureKind::Utr,
+                    FeatureType::Gene | FeatureType::Selenocysteine => return None,
+                };
+                let (start, end) = (line.start, line.end);
+                Some(Feature { kind, start, end })
+            };
+            transcripts.push(Transcript {
+                gene_name: line.field("gene_name").unwrap_or_default().to_string(),
+                contig: line.contig.to_string(),
+                start: line.start,
+                end: line.end,
+                negative_strand: line.negative_strand,
+                features: transcript.lines().filter_map(feature).collect(),
+            });
         }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 3 {
-            continue;
-        }
-        let start: i32 = fields[1]
-            .trim()
-            .parse()
-            .map_err(|_| AnnotateError::NumberFormat {
-                text: fields[1].to_string(),
-            })?;
-        let end: i32 = fields[2]
-            .trim()
-            .parse()
-            .map_err(|_| AnnotateError::NumberFormat {
-                text: fields[2].to_string(),
-            })?;
-        if !contigs.iter().any(|c| c == fields[0]) {
-            continue;
-        }
-        elements.push(NonCodingElement {
-            name: fields
-                .get(3)
-                .map(|name| name.to_string())
-                .unwrap_or_default(),
-            interval: Interval {
-                contig: fields[0].to_string(),
-                start: start + 1,
-                end,
-            },
-        });
     }
-    Ok(elements)
+    Ok(transcripts)
+}
+
+/// `buildIntervalTreeFromBED`: the name of each feature, without those on a contig the VCF does not
+/// name.
+pub fn non_coding_from_bed(
+    features: Vec<htsjdk_tribble::bed::BedFeature>,
+    contigs: &[String],
+) -> Vec<NonCodingElement> {
+    let named = features.into_iter();
+    let named = named.filter(|feature| contigs.contains(&feature.contig));
+    let element = |feature: htsjdk_tribble::bed::BedFeature| NonCodingElement {
+        name: feature.name,
+        interval: Interval {
+            contig: feature.contig,
+            start: feature.start,
+            end: feature.end,
+        },
+    };
+    named.map(element).collect()
 }

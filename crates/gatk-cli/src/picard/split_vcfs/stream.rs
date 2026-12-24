@@ -31,6 +31,7 @@ use std::path::Path;
 
 use gatk_barclay::Parser;
 use gatk_engine::bgzf::{Reader as BgzfReader, Writer as BgzfWriter, WriterExt as _};
+use gatk_engine::feature_reader::read_vcf;
 use gatk_tools::feature_codec::{feature_of_line, Codec};
 use gatk_tools::output_file::{special, Scratch};
 use gatk_tools::split_vcfs::{record_type, RecordType};
@@ -38,7 +39,6 @@ use htsjdk_tribble::index_write::Feature;
 use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator};
 use htsjdk_vcf::encoder::VcfEncoder;
 use htsjdk_vcf::header::HeaderLine;
-use htsjdk_vcf::reader::read_vcf;
 
 use super::super::output_type;
 use super::{block, given};
@@ -132,11 +132,19 @@ enum Source {
 }
 
 impl Lines {
-    /// `vcf_text`'s choice: block compressed when the file starts as a gzip member does.
+    /// `vcf_text`'s choice: block compressed when the file starts as a gzip member does. `None` for
+    /// a gzip that is not in blocks, which is left to it.
     fn open(path: &str) -> Option<Lines> {
         let mut file = File::open(path).ok()?;
-        let mut magic = [0u8; 2];
-        let compressed = file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
+        let mut first = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(18)
+            .read_to_end(&mut first)
+            .ok()?;
+        let compressed = first.starts_with(&[0x1f, 0x8b]);
+        if compressed && !htsjdk_bgzf::read::is_valid_block_header(&first) {
+            return None;
+        }
         let file = File::open(path).ok()?;
         Some(Lines {
             source: if compressed {
