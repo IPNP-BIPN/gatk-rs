@@ -28,6 +28,11 @@ The first release. Reference: **GATK 4.7.0.0** (`0cde69eed303`), with Picard 3.5
   the same calls, bit for bit, for about a fifth less work on HG002 chr20 (PR #1734,
   [docs/fgkl-and-lorikeet.md](docs/fgkl-and-lorikeet.md)). `LOGLESS_CACHING` (the Java order alone) and
   `AVX_LOGLESS_CACHING` (GKL's kernel, GATK's own default on AVX hosts) are selected by name.
+- HaplotypeCaller, Mutect2, their Spark and Ramped forms, GenotypeGVCFs, CombineGVCFs, ReblockGVCF and
+  GenomicsDBImport use every core (`RAYON_NUM_THREADS`), with the bytes of one thread
+  ([docs/hc-m2-threads.md](docs/hc-m2-threads.md)). They retire 28 to 77 % fewer instructions than
+  before, and read the reference and their inputs in pieces
+  ([docs/speed/targets.md](docs/speed/targets.md), entries 14 to 22).
 
 ### Not yet
 
