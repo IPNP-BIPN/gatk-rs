@@ -157,6 +157,31 @@ for n in "123":
     c("B4.pipeline-debug." + n, "ReadsPipelineSpark", *E, "--known-sites", I + "/none.vcf", sides="gp" if n == "1" else "g")
 c("B4.walker-debug", "HaplotypeCaller", *E)
 
+# Third pass (R3): what the first two left open
+# B4, one argument at a time and twice each: what GATK leaves on disk, and whether it is stable
+DBG = {"alm-path": ["--alm-path", "d.out", "--alm-interval", "20:10009800-10009900"]}
+DBG |= {a: ["--" + a, "d.out"] for a in ("debug-assembly-region-state", "debug-genotyper-output", "graph-output",
+                                          "haplotype-debug-histogram-output", "pair-hmm-results-file")}
+DBG["debug-assembly-variants-out"] = ["--debug-assembly-variants-out", "d.vcf"]
+DBG["pdhmm-results-file"] = ["--pdhmm-results-file", "d.out", *PD, "--dragen-pd-pair-hmm-implementation", "LOGLESS_CACHING"]
+for a, x in DBG.items():
+    base = [*BAM, "-L", "20:10000000-10020000", *J, "-O", "o.vcf", *x]
+    for n in "12":
+        c(f"R3.B4.hcs.{a}.{n}", "HaplotypeCallerSpark", *base, sides="g")
+    c(f"R3.B4.rps.{a}", "ReadsPipelineSpark", *base, "--known-sites", I + "/none.vcf", sides="g")
+    c(f"R3.B4.walker.{a}", "HaplotypeCaller", *base)
+# A2: the only GVCF run that can succeed has no record; and the bands
+F0 = ["-R", L + "/Homo_sapiens_assembly38.fasta.gz", "-I", L + "/featureMapping/snv_feature_mapper_input.bam", "-L", "chr1:1-100", "--emit-ref-confidence", "GVCF"]
+c("R3.A2.empty", "FlowFeatureMapper", *F0, "-O", "o.g.vcf")
+c("R3.A2.empty.gz", "FlowFeatureMapper", *F0, "-O", "o.g.vcf.gz", "--gvcf-gq-bands", "20", "--gvcf-gq-bands", "60")
+for name, bands in (("order", "60 20"), ("zero", "0"), ("high", "101"), ("twice", "20 20")):
+    c("R3.A2.bands." + name, "FlowFeatureMapper", *F0, "-O", "o.g.vcf", *[x for b in bands.split() for x in ("--gvcf-gq-bands", b)])
+# A5: a BCF 2.2, which GATK does not write and pysam reads
+c("R3.A5.in.bcf22", *nv(I + "/v22.bcf", "o.vcf"), image="broad", sides="g")
+# A4: each side reads the other's workspace, before and after an update
+for name, args, prep in (("plain", mk, None), ("update", ["GenomicsDBImport", *g("s2"), "--genomicsdb-update-workspace-path", "ws"], mk)):
+    c("R3.A4.cross." + name, *args, prep=prep, then=read)
+
 ASIDE = re.compile(rb"##(GATKCommandLine|source)|# |@PG|#.*(Started|Date)")
 
 
@@ -256,8 +281,10 @@ def main():
     for f in sorted(os.listdir(I)):
         if f.startswith("g.") and not f.endswith(".idx") or f in ("noalt.vcf", "in.vcf", "none.vcf"):
             print("index", f, start("g", "pinned", ["IndexFeatureFile", "-I", f"{I}/{f}"], B + "/index", f + ".log"), flush=True)
-    done = {}
+    done, only = {}, re.compile(os.environ.get("ONLY", ""))
     for case in C:
+        if not only.match(case["id"]):
+            continue
         r = done[case["id"]] = one(case)
         json.dump(done, open(B + "/res.json", "w"), indent=1)
         g, p = r.get("g"), r.get("p")
@@ -266,6 +293,15 @@ def main():
             a, b = g["files"], p["files"]
             line += f" same {sum(b.get(f) == v for f, v in a.items())}/{len(a)}; differ {[f for f in a if a[f] != b.get(f)][:8]} extra {[f for f in b if f not in a][:5]}"
         print(line)
+        if ".cross." in case["id"]:
+            for reader, other in ("gp", "pg"):
+                d = f"{B}/out/{case['id']}/{reader}-reads-{other}"
+                shutil.copytree(f"{B}/out/{case['id']}/{other}/ws", d + "/ws")
+                os.makedirs(d + "/tmp")
+                rc = start(reader, "pinned", read, d, "LOG")
+                body = [l for l in open(d + "/read.vcf") if not ASIDE.match(l.encode())] if rc == 0 else None
+                own = f"{B}/out/{case['id']}/{reader}/read.vcf"
+                print(f"   {reader} reads {other}'s workspace rc={rc}; as it reads its own: {body == [l for l in open(own) if not ASIDE.match(l.encode())]}")
         for side, name in ((g, "GATK"), (p, "port")):
             if side:
                 print(f"   {name} rc={side['rc']} then={side['then']} {side['s']}s {side['kernel']} {side['msg'][:300]}", flush=True)
