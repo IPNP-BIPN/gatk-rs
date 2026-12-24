@@ -18150,6 +18150,25 @@ pub fn annotate_intervals(parser: &Parser) -> Outcome {
     ] {
         if let Some(path) = argument(parser, track) {
             let features = read_annotation_track(&path)?;
+            for feature in &features {
+                let (contig, start, stop) = (&feature.contig, feature.start + 1, feature.end);
+                let refused = if !best.sequences.iter().any(|one| one.name == *contig) {
+                    format!(
+                        "Contig {contig} given as location, but this contig isn't present in the \
+                         Fasta sequence dictionary"
+                    )
+                } else if stop < start {
+                    format!(
+                        "Parameters to GenomeLocParser are incorrect:The stop position {stop} is \
+                         less than start {start} in contig {contig}"
+                    )
+                } else {
+                    continue;
+                };
+                return Err(Thrown::user(format!(
+                    "Badly formed genome unclippedLoc: {refused}"
+                )));
+            }
             if annotate::track_has_overlaps(&features) {
                 let shown = std::path::absolute(&path)
                     .map(|path| path.to_string_lossy().into_owned())
@@ -18218,9 +18237,6 @@ pub fn annotate_intervals(parser: &Parser) -> Outcome {
 }
 
 /// A BED track as `BEDCodec` decodes it, in file order, its starts put back to zero-based.
-///
-/// shortcut: a feature on a contig the dictionary lacks is kept rather than refused as
-/// `genomeLocsFromLocatables` would; add the check when a case needs it.
 fn read_annotation_track(
     path: &str,
 ) -> Result<Vec<gatk_tools::annotate_intervals::BedFeature>, Thrown> {

@@ -94,6 +94,7 @@ of GATK and of the port:
 | a record past the end of its contig, c1:39999 of 30000 (`VariantEval`) | 3 | 0 |
 | a genotype-select over a `DP` of `abc` (`SelectVariants -select-genotype`) | 2 | 3 |
 | a genotype allele of `-1` where the samples are not in alphabetical order (`IndexFeatureFile`) | 3 | 2 |
+| BaseRecalibrator `--known-sites` with a BED line out of order, `c1 -399 400400` after `c1 400199 400200`, under an index made before the line was spoilt: GATK stops at the first site that starts past the read and so misses the long one for some reads | 0, 20439 observations | 0, 18250 observations |
 
 **The same refusal, told otherwise.** The exit code and what is wrong are GATK's; a detail of the text
 is not:
