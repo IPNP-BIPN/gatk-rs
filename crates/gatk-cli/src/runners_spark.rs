@@ -935,9 +935,12 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     };
     let output_insert_length = flag(parser, "output-insert-length");
     let show_verbose = flag(parser, "show-verbose");
+    let directory = std::path::Path::new(&output);
+    let name = |part: usize| directory.join(format!("part-{part:05}"));
 
     // A shard on a contig that the reads' header lacks has no read, and so no locus.
     let known = |shard: &SimpleInterval| header_knows(&header, std::slice::from_ref(shard));
+    let parts = Parts::new(parser, &source, &header, &contigs, &intervals, &filter)?;
 
     // A locus at a time over the shards, which are disjoint and in order, so their loci are each
     // shard's in turn. A run with no read, or with one that no shard takes, and any failure, drops
@@ -968,7 +971,13 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                 }
                 !unshardable.get()
             });
-            let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+            let writer = |file| std::io::BufWriter::with_capacity(1 << 20, file);
+            let mut out = writer(file);
+            // The parts there are, the last of them being written, the shard the last locus was in
+            // and its part.
+            let mut written = vec![(0, scratch)];
+            let mut own = shards.iter().peekable();
+            let mut current = None;
             let mut window = BaseWindow::default();
             let done = gatk_tools::locus_walker::for_each_streamed(
                 reads,
@@ -977,6 +986,27 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                 options,
                 &|_| true,
                 |one| {
+                    let locus = (&one.context.contig, one.context.position);
+                    let past =
+                        |shard: &&SimpleInterval| shard.contig != *locus.0 || shard.end < locus.1;
+                    while own.next_if(past).is_some() {
+                        current = None;
+                    }
+                    let part = *current
+                        .get_or_insert_with(|| own.peek().map_or(0, |shard| parts.of(shard)));
+                    if written.last().is_some_and(|(last, _)| *last != part) {
+                        let path = format!("{output}.part-{part:05}");
+                        let path = std::path::Path::new(&path);
+                        let Ok((scratch, file)) = gatk_tools::output_file::Scratch::create(path)
+                        else {
+                            return false;
+                        };
+                        if std::io::Write::flush(&mut out).is_err() {
+                            return false;
+                        }
+                        out = writer(file);
+                        written.push((part, scratch));
+                    }
                     let Some(base) = window.base(reference.as_mut(), &one) else {
                         return false;
                     };
@@ -991,12 +1021,12 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                     std::io::Write::write_all(&mut out, line.as_bytes()).is_ok()
                 },
             );
-            let written = done.is_ok()
+            let complete = done.is_ok()
                 && any.get()
                 && !unshardable.get()
                 && std::io::Write::flush(&mut out).is_ok();
             drop(out);
-            if written {
+            if complete {
                 // The whole-list path reads every contig here, and a refusal is its answer.
                 if let Some(source) = reference.as_mut() {
                     for (name, length) in source.sequences().to_vec() {
@@ -1004,10 +1034,14 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                             .map_err(|error| Thrown::user(format!("{error:?}")))?;
                     }
                 }
-                let directory = std::path::Path::new(&output);
                 std::fs::create_dir_all(directory)
-                    .and_then(|()| scratch.put_in_place(&directory.join("part-00000")))
-                    .and_then(|()| empty_parts(parser, directory))
+                    .and_then(|()| {
+                        (0..parts.files).try_for_each(|part| std::fs::write(name(part), b""))
+                    })
+                    .and_then(|()| {
+                        let mut written = written.into_iter();
+                        written.try_for_each(|(part, scratch)| scratch.put_in_place(&name(part)))
+                    })
                     .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
                     .map_err(|error| {
                         Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
@@ -1035,9 +1069,23 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             bases.insert(name, contig);
         }
     }
-    let mut text = String::new();
-    let shards = locus_shards(&contigs, &whole, shard_size, &header, &records, shuffle)?;
-    for (shard, own) in shards.iter().filter(|(shard, _)| known(shard)) {
+    // A shuffle groups the shards of each partition apart.
+    let groups: Vec<Vec<SimpleInterval>> = match shuffle {
+        true => (0..parts.partitions)
+            .map(|partition| {
+                let own = |shard: &SimpleInterval| parts.partition(shard) == partition;
+                shards_of(&whole, shard_size).filter(own).collect()
+            })
+            .collect(),
+        false => vec![whole.clone()],
+    };
+    let shards = groups
+        .iter()
+        .map(|group| locus_shards(&contigs, group, shard_size, &header, &records, shuffle))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut texts = vec![String::new(); parts.files];
+    for (shard, own) in shards.iter().flatten().filter(|(shard, _)| known(shard)) {
+        let text = &mut texts[parts.of(shard)];
         let applied = gatk_tools::locus_walker::traverse(
             own.as_ref().unwrap_or(&records),
             &header,
@@ -1082,46 +1130,113 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
         }
     }
 
-    let directory = std::path::Path::new(&output);
     std::fs::create_dir_all(directory)
-        .and_then(|()| std::fs::write(directory.join("part-00000"), &text))
-        .and_then(|()| empty_parts(parser, directory))
+        .and_then(|()| {
+            let mut texts = texts.iter().enumerate();
+            texts.try_for_each(|(part, text)| std::fs::write(name(part), text))
+        })
         .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     Ok(None)
 }
 
-/// The `part-NNNNN` files after the first that `saveAsTextFile` writes, one per partition: a BAM
-/// is read in splits of `--bam-partition-size`, 32 MiB when it is 0, and every split is a partition,
-/// with `--shuffle` too (`groupByKey` keeps its parent's count). `--num-reducers` is
+/// The `part-NNNNN` files `saveAsTextFile` writes, one per partition Disq cuts a BAM into, with
+/// `--shuffle` too (`groupByKey` keeps its parent's count). `--num-reducers` is
 /// `lines.coalesce(numReducers)`, which only ever lowers that count.
-///
-/// shortcut: every locus is written to part-00000, which is GATK's answer only when the traversed
-/// loci all fall in the first split, or with `--num-reducers 1`. Map each shard to its partition to
-/// upgrade.
-fn empty_parts(parser: &Parser, directory: &std::path::Path) -> std::io::Result<()> {
-    let input = arguments(parser, "input")
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    if !input.to_ascii_lowercase().ends_with(".bam") {
-        return Ok(());
+struct Parts<'a> {
+    partitions: usize,
+    files: usize,
+    contigs: &'a [SimpleInterval],
+    /// The partitions that have a read, with the place of their first.
+    firsts: Vec<(usize, (usize, i32))>,
+    shard_size: i32,
+    shuffle: bool,
+}
+
+impl<'a> Parts<'a> {
+    fn new(
+        parser: &Parser,
+        source: &ReadsDataSource,
+        header: &SamHeader,
+        contigs: &'a [SimpleInterval],
+        intervals: &[SimpleInterval],
+        filter: &dyn Fn(&BamRecord) -> bool,
+    ) -> Result<Self, Thrown> {
+        let mut parts = Parts {
+            partitions: 1,
+            files: 1,
+            contigs,
+            firsts: Vec::new(),
+            shard_size: shard_size(parser, "read-shard-size", 10000)?,
+            shuffle: flag(parser, "shuffle"),
+        };
+        let input = arguments(parser, "input").into_iter().next();
+        if !input.is_some_and(|input| input.to_ascii_lowercase().ends_with(".bam")) {
+            return Ok(parts);
+        }
+        let reads = disq_reads(parser, source, intervals)?;
+        parts.partitions = reads.chunks.len().max(1);
+        parts.files = match number_or(parser, "num-reducers", 0) {
+            reducers if reducers > 0 => parts.partitions.min(reducers as usize),
+            _ => parts.partitions,
+        };
+        if parts.partitions == 1 || parts.shuffle {
+            return Ok(parts);
+        }
+        let places = contig_places(contigs, header);
+        for partition in 0..parts.partitions {
+            let own = reads.iter(partition, |records| records);
+            for read in own.map_err(reads_traversal_error)? {
+                let read = read.map_err(reads_traversal_error)?;
+                if filter(&read) {
+                    let place = place_of(&read, &places, header).0;
+                    let first = place.map(|place| (partition, (place, read.alignment_start)));
+                    parts.firsts.extend(first);
+                    break;
+                }
+            }
+        }
+        Ok(parts)
     }
-    let split = match number_or(parser, "bam-partition-size", 0) {
-        size if size > 0 => size as u64,
-        _ => 32 * 1024 * 1024,
-    };
-    let length = std::fs::metadata(&input)
-        .map(|file| file.len())
-        .unwrap_or(0);
-    let parts = match number_or(parser, "num-reducers", 0) {
-        reducers if reducers > 0 => length.div_ceil(split).min(reducers as u64),
-        _ => length.div_ceil(split),
-    };
-    for part in 1..parts {
-        std::fs::write(directory.join(format!("part-{part:05}")), b"")?;
+
+    /// Where `SparkSharder` has a shard: in the first partition whose reads can reach it, by their
+    /// greatest length, and one before every read in the first; or where a shuffle's hash puts it.
+    fn partition(&self, shard: &SimpleInterval) -> usize {
+        if self.partitions == 1 {
+            return 0;
+        }
+        if self.shuffle {
+            let key = PendingShard::<()> {
+                shard: shard.clone(),
+                place: 0,
+                start: shard.start,
+                end: shard.end,
+                items: Vec::new(),
+            };
+            return key.hash().rem_euclid(self.partitions as i32) as usize;
+        }
+        let mut contigs = self.contigs.iter();
+        let place = contigs.position(|contig| contig.contig == shard.contig);
+        let place = place.expect("a shard is on a contig");
+        let reached = |(_, (contig, start)): &(usize, (usize, i32))| {
+            (place, shard.start) <= (*contig, start.saturating_add(self.shard_size))
+        };
+        let next = self.firsts.iter().skip(1).position(reached);
+        match self
+            .firsts
+            .get(next.unwrap_or(self.firsts.len().saturating_sub(1)))
+        {
+            Some((partition, first)) if (place, shard.end) >= *first => *partition,
+            _ => 0,
+        }
     }
-    Ok(())
+
+    /// The part file of a shard's loci. `coalesce` shares the partitions out evenly, in order.
+    fn of(&self, shard: &SimpleInterval) -> usize {
+        let partition = self.partition(shard);
+        let taken = |file: &usize| partition < (file + 1) * self.partitions / self.files;
+        (0..self.files).find(taken).unwrap_or(0)
+    }
 }
 
 /// `getAllIntervalsForReference` of the best dictionary: the reference's, else the reads'.

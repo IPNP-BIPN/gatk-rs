@@ -563,6 +563,59 @@ fn the_regions_of_a_strict_caller_are_not_shuffled() {
     }
 }
 
+/// `saveAsTextFile` writes a file for each partition, which has the loci of the shards that begin
+/// in it.
+#[test]
+fn a_pileup_is_written_in_the_parts_of_its_partitions() {
+    let mut random = gatk_engine::java_random::JavaRandom::new(7);
+    let sam = (0..4000).fold(HEADER.to_string(), |sam, at| {
+        let mut any = |of: &[u8]| of[random.next_int_bound(of.len() as i32) as usize] as char;
+        let bases: String = (0..100).map(|_| any(b"ACGT")).collect();
+        let qualities: String = (0..100).map(|_| any(b"5:?DI")).collect();
+        let start = 1 + at * 20;
+        sam + &format!(
+            "r{at}\t0\tchr1\t{start}\t60\t100M\t*\t0\t0\t{bases}\t{qualities}\tRG:Z:g1\n"
+        )
+    });
+    let pile = |more: &[&str]| -> Vec<String> {
+        let out = scratch("parts");
+        let output = out.to_string_lossy();
+        let args = [&["PileupSpark", "-I", "{in}", "-O", &output], more].concat();
+        let (status, stderr, _) = run_bam("parts", &sam, |_| {}, &args);
+        assert_eq!(status, 0, "{more:?}: {stderr}");
+        let texts = (0..)
+            .map(|part| out.join(format!("part-{part:05}")))
+            .take_while(|path| path.exists())
+            .map(|path| std::fs::read_to_string(path).expect("a part"))
+            .collect();
+        let _ = std::fs::remove_dir_all(&out);
+        texts
+    };
+    let whole = pile(&[]);
+    assert_eq!(whole.len(), 1);
+    let cut = ["--read-shard-size", "1000", "--bam-partition-size", "70000"];
+    let parts = pile(&cut);
+    assert!(parts.len() > 2, "{}", parts.len());
+    assert!(parts.iter().filter(|part| !part.is_empty()).count() > 2);
+    assert_eq!(parts.concat(), whole[0]);
+    let two = pile(&[&cut[..], &["--num-reducers", "2"]].concat());
+    assert_eq!(two.len(), 2);
+    assert_eq!(two[0], parts[..parts.len() / 2].concat());
+    // A shuffle gives the shards out by their hash.
+    let shuffled = pile(&[&cut[..], &["--shuffle", "true"]].concat());
+    assert_eq!(shuffled.len(), parts.len());
+    let sorted = |parts: &[String]| {
+        let mut lines: Vec<_> = parts
+            .iter()
+            .flat_map(|part| part.lines())
+            .map(String::from)
+            .collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(sorted(&shuffled), sorted(&whole));
+}
+
 /// A read whose CIGAR starts with a deletion, once no filter is there to drop it, is GATK's
 /// `MalformedRead`: a user error, but for a failed Spark job. Only HaplotypeCallerSpark throws the
 /// task's own exception again, and only outside the job that writes the calls. Recorded, but for
