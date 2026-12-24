@@ -270,3 +270,65 @@ fn a_names_md5s_come_out_in_the_hash_sets_order() {
          \t2e46001c07f539e7af723bd52446f3f7\treference.fasta\t\n"
     );
 }
+
+/// Rows as `show-snps -rlTH` writes them, of what `convertSnpsFileToVCF` reads: position, bases, contig.
+fn snps(rows: &[(i64, &str, &str, &str)]) -> String {
+    (rows.iter())
+        .map(|(at, reference, alt, contig)| {
+            format!(
+                "{at}\t{reference}\t{alt}{}\t{contig}\t{contig}\n",
+                "\t1".repeat(9)
+            )
+        })
+        .collect()
+}
+
+/// `convertSnpsFileToVCF`: the rows of one indel are one record, and what follows it by position
+/// alone joins it, on another contig too. The replay of GATK's `testFullAlignmentMode` has the
+/// tables MUMmer writes.
+#[test]
+fn mummers_rows_become_records() {
+    use gatk_tools::compare_references::snps_to_records;
+    let table = snps(&[
+        (5, "A", "g", "1"),
+        // An insertion's rows share the position of the base before it, a deletion's have their own.
+        (9, ".", "T", "1"),
+        (9, ".", "C", "1"),
+        (20, "G", ".", "1"),
+        (21, "T", ".", "1"),
+        (23, "C", ".", "1"),
+        (30, ".", "T", "1"),
+        (30, ".", "G", "2"),
+    ]);
+    let (records, failure) = snps_to_records(&table, |_, _| Ok("A".to_string()));
+    assert_eq!(failure, None);
+    let written: Vec<_> = records
+        .iter()
+        .map(|record| {
+            let [reference, alt] = [0, 1].map(|at| record.alleles[at].display_string());
+            format!("{}:{} {reference} {alt}", record.contig, record.start)
+        })
+        .collect();
+    let expected = [
+        "1:5 A G",
+        "1:8 A ATC",
+        "1:19 AGT A",
+        "1:22 AC A",
+        "1:29 A ATG",
+    ];
+    assert_eq!(written, expected);
+}
+
+/// The Java arithmetic at its edges: an insertion after the first base has no base before it, and
+/// what was made before the failure is kept.
+#[test]
+fn an_insertion_after_the_first_base_is_refused() {
+    use gatk_tools::compare_references::snps_to_records;
+    let table = snps(&[(5, "A", "G", "1"), (1, ".", "T", "1")]);
+    let (records, failure) = snps_to_records(&table, |_, _| Ok("A".to_string()));
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        failure.expect("a refusal").message,
+        "Invalid interval. Contig:1 start:0 end:0"
+    );
+}

@@ -160,6 +160,8 @@ refuses them.
 - `--chart`, `--produce-plot` and AnalyzeCovariates `--plots-report-file` draw with R, ggplot2 and
   cowplot, which the image has. Without them the metrics are written and the chart is skipped with
   a warning (docs/plots.md).
+- CompareReferences `--base-comparison FULL_ALIGNMENT` runs MUMmer 4 from the `PATH`, which the image
+  does not have, where GATK unpacks its own.
 - FilterVcf's JavaScript needs Nashorn.
 - The Python-backed tools (the gCNV tools, CNNScoreVariants and others) need their Python
   environment, which the image does not carry.

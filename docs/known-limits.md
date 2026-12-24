@@ -31,9 +31,10 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 |---|---|
 | formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; an indexless `--features-file` |
 | engine features | some GATK read filters; `-L unmapped`; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
-| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT` |
+| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
-| JavaScript | Nashorn JavaScript in FilterVcf (R is optional and draws every plot: docs/plots.md) |
+| JavaScript | Nashorn JavaScript in FilterVcf |
+| optional programs | R draws every plot (docs/plots.md); MUMmer 4 aligns for CompareReferences `--base-comparison FULL_ALIGNMENT` (section 2). Without them the run says what to install |
 | unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1 with a normal sample; GroundTruthReadsBuilder `--subsampling-ratio`: two runs of GATK differ (174 and 162 records, 11,682 and 11,702 lines) |
 | unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
 | JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
@@ -103,20 +104,34 @@ although its own test does not lacks something the test has: it is listed there 
 says nothing of the port.
 
 **None of them is excluded** (`exclusions.json` is empty). 62 commands need what the usual oracle image
-lacks, and run in an image of their own, which `gatk.json` names in their `image`: `gomp`, that image
-with `libgomp.so.1`, for the 51 that ask for an AVX PairHMM (GKL's `libgkl_utils.so` needs the library,
-and without it GATK says "Machine does not support AVX PairHMM" of any machine) and the 9 of
-CompareReferences' `FULL_ALIGNMENT` (the `nucmer` that GATK unpacks from its jar needs it too), and
-`broad`, GATK's published image, for the 2 that load NVScoreVariants' models. No golden is recorded
-with them. They have not been measured there yet.
+lacks, and run in an image of their own, which `gatk.json` names in their `image`: `broad`, GATK's
+published image, for the 51 that ask for an AVX PairHMM (GKL's `libgkl_utils.so` needs `libgomp.so.1`,
+and without it GATK says "Machine does not support AVX PairHMM" of any machine) and the 2 that load
+NVScoreVariants' models, and `gomp`, the oracle's with that library, for the 9 of CompareReferences'
+`FULL_ALIGNMENT` (the `nucmer` that GATK unpacks from its jar needs it too). No golden is recorded
+with them.
+
+GKL's AVX PairHMM takes its logarithms from the C library, so its last digits are the image's. The port
+writes those of glibc 2.35, the published image's; the `gomp` image has a later one, whose `log10f`
+differs.
+
+**CompareReferences `--base-comparison FULL_ALIGNMENT` needs MUMmer 4**, which GATK unpacks from its
+jar (4.0.0rc1, for x86-64 only) and the port looks for on the `PATH`: `nucmer`, `delta-filter` and
+`show-snps`, run with GATK's command lines, their table turned into GATK's VCF. Nothing of MUMmer is
+copied or shipped. `conda install -c bioconda mummer4` and `brew install mummer` install 4.0.1, not
+compared with 4.0.0rc1 here: the sources of `delta-filter` and `show-snps` are the same in both, and
+`nucmer`'s release notes name its SAM output and its builds. Debian's `mummer` is version 3. An
+insertion is written one base too far left, as GATK writes it: `show-snps` gives the base before it
+and GATK takes one more off. Two indels that meet by position on two contigs are one record on the
+first, as in GATK, which looks at the position alone.
 
 **All are replayed and counted**, a refusal of the port as a divergence. The ones that
 stay, and why:
 
 | invocations | why |
 |---|---|
-| CompareReferences `testFullAlignmentMode` (6) | an open difference: the port has no aligner and says so. GATK unpacks MUMmer 4.0.0rc1 from its jar and, for each sequence of one name and two MD5s, runs `nucmer --mum -p P ref1 ref2`, `delta-filter -1 P.delta` and `show-snps -rlTH`, then writes the rows as a VCF, consecutive single bases joined into one indel. With `libgomp.so.1` it exits 0 (measured 2026-12-22 on `hg19mini.fasta` against `hg19mini_chr1indel.fasta`, 1 record, and `hg19mini_chr2multiplesnps.fasta`, 3 records) |
-| Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` is cut by a shuffle without a seed: the reference differs from itself, and the port draws with a seed of its own (`permutect-shuffle` in [VALIDATION.md](VALIDATION.md)). The calls do not move. The learned priors of `filteringStats.tsv` differ too, and for `[7]` those of the orientation model, in their last digits: `exp`, `log` and `pow` are HotSpot's in GATK and the platform's in the port (`host-libm`) |
+| Mutect2 `testPermutectDataset`, and `testDreamTumorNormal[0]` to `[7]` from their Mutect2 step on: the dataset | a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` is cut by a shuffle without a seed: the reference differs from itself, and the port draws with a seed of its own (`permutect-shuffle` in [VALIDATION.md](VALIDATION.md)). With GATK's shuffle on the port's seed the datasets are the port's (measured 2026-12-24, arm64) |
+| The steps after Mutect2 of `testDreamTumorNormal`, and of `testTwoDreamTumorSamples[1]`: LearnReadOrientationModel's `orientation*.tar.gz` and FilterMutectCalls' `filteringStats.tsv` | open. On arm64, with the same shuffle on both sides, only the learned priors differ, in the last digits of the lines read; the C library's `exp`, `log` and `pow` are the likely cause (`host-libm`). On x86-64 the whole chain of `testDreamTumorNormal[0]` gives the same priors and the same calls, and only the shuffled dataset differs (measured 2026-12-24 under Rosetta); the other cases have yet to be read there |
 | RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score: the port writes what GATK writes on arm64, and each line where it differs is, on x86-64, what GATK writes there without HotSpot's `log10` stub (`calls-log10-cpu`) |
 | DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts (section 3) |
 | PileupSpark over a FASTA without a `.fai` | both sides refuse it, GATK in a worker with exit 3 and the name of a folder it draws, the port at the start with exit 2 |

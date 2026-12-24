@@ -282,7 +282,7 @@
         "run_array:tribble-mtime",
         "run_array:md5-of-dated"
       ],
-      "verdict": "byte-identical outside a metrics file's `# Started on` value, a MAF or segment file's `Date`, that of a `GATKCommandLine` header line, a log line's date and time of day, the seconds a local assembly took, a Tribble index's record of when the file the row wrote was last modified, and the digest in the `.md5` of a VCF that holds such a date",
+      "verdict": "byte-identical outside a metrics file's `# Started on` value, a MAF or segment file's `Date`, that of a `GATKCommandLine` header line, a log line's date and time of day, the seconds a local assembly took, a Tribble index's record of when the file the row wrote was last modified, and the digest in the `.md5` of a VCF or a BCF that holds such a date",
       "proof": [
         "`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`,",
         "`MafOutputRenderer.writeHeader` stamps `new Date()` after `| Date`, the `GATKCommandLine` line of a",
@@ -302,9 +302,9 @@
         "on one machine, so its witness gives the second run a sliver of a CPU, and both JVMs four",
         "processors to count: under emulation the test's two assemblies took 0 and 0 seconds with 4 CPUs,",
         "1 and 1 with 0.4, 3 and 2 with 0.2, and nothing else moved. The `.md5` that",
-        "`--create-output-variant-md5` writes beside a VCF digests the header's date with the rest: it is",
+        "`--create-output-variant-md5` writes beside a VCF or a BCF digests the header's date with the rest: it is",
         "first checked to be the digest of the file beside it, on each side, and then read as that of the",
-        "text without the date. A wrong digest, or the `.md5` of a VCF without a date, is compared as written."
+        "text without the date. A wrong digest, or the `.md5` of a file without a date, is compared as written."
       ],
       "witness": [
         {
@@ -419,7 +419,7 @@
       "tools": [
         "Mutect2"
       ],
-      "verdict": "the calls, their statistics and the F1R2 counts are the reference's; of a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` the port keeps as many reads as GATK, another draw, as between two runs of GATK. Nothing is masked, so the replays of `testDreamTumorNormal[2]`, `[3]` and `[7]` stay differences. The last digits of `filteringStats.tsv` in those tests, and of the orientation model in `[7]`, are `host-libm`'s",
+      "verdict": "the calls, their statistics and the F1R2 counts are the reference's; of a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` the port keeps as many reads as GATK, another draw, as between two runs of GATK. Nothing is masked, so `testPermutectDataset` and the steps of `testDreamTumorNormal` from Mutect2 on, which all hold its dataset, stay differences. The orientation models and `filteringStats.tsv` of the steps after Mutect2 are not this limit's",
       "proof": [
         "`FeaturizedReadSets` (line 80 at 4.7.0.0) calls `Collections.shuffle` on the reads and gives it no",
         "generator. Run 51222987938, x86-64: each step of `testDreamTumorNormal[2]` is replayed after the",
@@ -428,7 +428,11 @@
         "`1 60 29 0 1 30 71 318` in the second and `4 60 30 1 0 19 82 121` in the third. The port draws from",
         "a seed of its own and writes `4 60 31 1 0 41 60 209` each time. Of what Mutect2 itself writes in",
         "`[2]`, `[3]` and `[7]` the dataset alone differs. broadinstitute/gatk#9591 (open) gives the shuffle",
-        "a seeded generator."
+        "a seeded generator. The cause removed (2026-12-24, arm64): with the shuffle of GATK 4.7.0.0 drawing",
+        "from the port's seed and nothing else changed, every file of `testPermutectDataset` and of the",
+        "Mutect2 step of `testDreamTumorNormal[2]`, `[3]` and `[7]` is the port's, and so is the dataset in",
+        "the last three steps of each of its eight cases; without the seed `testPermutectDataset` differs, in",
+        "two of its datasets alone."
       ]
     },
     {
@@ -629,7 +633,9 @@
         "RampedHaplotypeCaller, `testOfframp[0]` (2026-12-24, x86-64 image, GATK as it is, GATK with that",
         "option, and the port at c123148a8): the calls are the same in all three. Of the 11,835 lines of the",
         "off-ramp file, 227 of the port's are not those of GATK as it is, and each of them is the line that",
-        "GATK writes with the option."
+        "GATK writes with the option. `testOfframp[2]`, run the same way: the calls are the same in all three,",
+        "and the three members of the port's off-ramp zip are, byte for byte, those GATK writes with the option;",
+        "`haplotypes.bam` and its index are not those of GATK as it is."
       ]
     },
     {

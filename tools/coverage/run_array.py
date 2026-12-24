@@ -157,8 +157,9 @@ def count_masks(found, result):
 PAST_THE_INTERPRETER = True
 PORT_WITH_R = "gatk-rs-port-with-r:4.7.0.0"
 BROAD = json.loads((REPO / "tools" / "conformance" / "manifest.json").read_text())["oracle_with_r"]
-# The images a replayed command may name in `image` for its reference. "gomp" is the pinned one with
-# libgomp1 (tools/coverage/oracle-gomp), without which GKL's AVX code and MUMmer do not load. Only a
+# The images a replayed command may name in `image`. "gomp" is the pinned one with libgomp1
+# (tools/coverage/oracle-gomp), without which GKL's AVX code and MUMmer do not load, and with GATK's
+# own MUMmer on the path for the port, which GATK does not look at. Only a
 # command that names one of those runs there: FASTEST_AVAILABLE takes another implementation in it,
 # so no golden comes from it. "broad" is the Broad's, for a test of a tool whose array stops at the
 # interpreter it lacks in the pinned one.
@@ -613,25 +614,28 @@ def as_mq_md5(path, raw):
 
 
 def md5_of_dated(path, raw):
-    """The `.md5` of a plain VCF whose header holds a command line's date, as the digest of what
-    `start-time` leaves of that VCF, or None.
+    """The `.md5` of a plain VCF or an uncompressed BCF whose header holds a command line's date, as
+    the digest of what `start-time` leaves of that file, or None.
 
-    So two of them agree where the files beside them do. None too for a VCF without a date, and for
+    So two of them agree where the files beside them do. None too for a file without a date, and for
     what is not the digest of the file beside it, a fault on either side: both are compared as written.
     """
     hashed = path.with_name(path.name[: -len(".md5")])
     if not hashed.is_file():
         return None
     body = hashed.read_bytes()
-    if not body.startswith(b"##fileformat=VCF") or raw[:32] != hashlib.md5(body).hexdigest().encode():
+    if not body.startswith((b"##fileformat=VCF", b"BCF")) or raw[:32] != hashlib.md5(body).hexdigest().encode():
         return None
-    if not COMMAND_LINE_DATE.search(body.decode("utf-8", "replace")):
+    masked = bcf_without_date(body)
+    if body.startswith(b"##"):
+        if not COMMAND_LINE_DATE.search(body.decode("utf-8", "replace")):
+            return None
+        if as_mq_filled(body) != body and note("as-mq-missing-element"):
+            body = as_mq_filled(body)
+        masked = COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", body.decode("utf-8", "replace")).encode()
+    if masked == body:
         return None
-    if as_mq_filled(body) != body and note("as-mq-missing-element"):
-        body = as_mq_filled(body)
-    text = body.decode("utf-8", "replace")
-    digest = hashlib.md5(COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", text).encode()).hexdigest()
-    return f"{digest}{raw[32:].decode('utf-8', 'replace')} (command line date masked)"
+    return f"{hashlib.md5(masked).hexdigest()}{raw[32:].decode('utf-8', 'replace')} (command line date masked)"
 
 
 BGZF_MAGIC = b"\x1f\x8b\x08\x04"
@@ -1277,6 +1281,20 @@ def port_glibc(workdir):
     return glibc
 
 
+def nvscore_weights(workdir):
+    """The two models NVScoreVariants scores with, taken from the Broad's jar as the port reads them."""
+    weights = workdir / "weights"
+    if not weights.exists():
+        weights.mkdir()
+        container_ran(subprocess.run(
+            ["docker", "run", "--rm", "--platform", PLATFORM, "-v", f"{REPO / 'tools' / 'nvscorevariants'}:/tool:ro",
+             "-v", f"{weights}:/out", BROAD["image"], "sh", "-c",
+             "python3 /tool/extract_weights.py /out && chmod -R a+rX /out"],
+            capture_output=True, text=True, check=True,
+        ))
+    return weights
+
+
 def bwa_image_masked(raw):
     """A BWA-MEM index image with its addresses and padding zeroed, or None if it is not one.
 
@@ -1564,12 +1582,16 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
     command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{port_program(binary, tool, image)} {tool} {cli}"
     in_broad = in_the_broads_image(tool, image)
-    broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else IMAGE, command]
+    # MUMmer's programs, which the port looks for on the path, are in the "gomp" image alone.
+    plain = NAMED_IMAGES["gomp"] if image == "gomp" else IMAGE
+    broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else plain, command]
     if in_broad:
         broad = [
             "-v", f"{port_glibc(workdir)}:/work/glibc:ro",
             "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}", "--entrypoint", "sh",
         ]
+        if tool == "NVScoreVariants":
+            broad += ["-v", f"{nvscore_weights(workdir)}:/work/weights:ro", "-e", "GATK_RS_NVSCORE_WEIGHTS=/work/weights"]
         image = [BROAD["image"], "-c", command]
     result = subprocess.run(
         [

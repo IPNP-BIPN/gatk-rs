@@ -1945,9 +1945,13 @@ def extract(options):
             # The index goes beside the input, in a checkout the replay cannot write: this one reads a copy.
             beside = f"{OUT}/{posixpath.basename(args[1])}"
             one["args"], one["copy"] = ["-I", beside, *args[2:]], [*one.get("copy", []), [args[1], beside]]
-        if NEEDS_GOMP & set(one["args"]):
+        if "FULL_ALIGNMENT" in one["args"]:
             one["image"] = "gomp"
-            one["why"] = "the library GATK loads or the program it runs here needs libgomp.so.1, which the oracle's image lacks"
+            one["why"] = "the program GATK runs here needs libgomp.so.1, which the oracle's image lacks"
+        elif NEEDS_AVX & set(one["args"]):
+            # Its logarithms are the C library's: the published image is the one whose numbers GATK's users get.
+            one["image"] = "broad"
+            one["why"] = "the library GATK loads here needs libgomp.so.1, which the oracle's image lacks"
         elif one["tool"] == "NVScoreVariants" and "expect" not in one:
             # Its port needs no python; its reference does, and its array is made to stop there.
             one["image"] = "broad"
@@ -2104,7 +2108,7 @@ OUTPUT_PATH = re.compile(rf"{OUT}/[^\s,:;]+")
 
 
 # The implementations a command names that load only where libgomp is: see `run_array.NAMED_IMAGES`.
-NEEDS_GOMP = {"AVX_LOGLESS_CACHING", "AVX_LOGLESS_CACHING_OMP", "AVX_ENABLED", "FULL_ALIGNMENT"}
+NEEDS_AVX = {"AVX_LOGLESS_CACHING", "AVX_LOGLESS_CACHING_OMP", "AVX_ENABLED"}
 
 
 def test_of(name):

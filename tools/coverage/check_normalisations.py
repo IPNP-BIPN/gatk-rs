@@ -190,6 +190,20 @@ run_array.OFF = None
 assert dated_md5(noon)[0] != dated_md5(later, 11)[0], "a record that differs is hidden"
 assert dated_md5(noon, md5="0" * 32) == ("0" * 32, False, False), "a wrong digest passes"
 assert dated_md5(None)[0] != dated_md5(None, 11)[0] and not dated_md5(None)[1], "the rule goes over a VCF without a date"
+# The same of a BCF, whose header's length holds the date's.
+def bcf_md5(raw, md5=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "o.bcf").write_bytes(raw)
+        (Path(tmp) / "o.bcf.md5").write_text(md5 or hashlib.md5(raw).hexdigest())
+        answer, rules = fired(lambda: run_array.read_output(Path(tmp)))
+        return answer.split("o.bcf.md5: ")[1], "md5-of-dated" in rules
+
+
+assert bcf_md5(early) == bcf_md5(late) and bcf_md5(early)[1], bcf_md5(early)
+assert bcf_md5(early)[0] != bcf_md5(bcf(b"9:59", b"\xff2"))[0], "a record that differs is lost"
+assert bcf_md5(early, "0" * 32) == ("0" * 32, False), "a wrong digest is not compared as written"
+undated = b"BCF\x02\x02" + (3).to_bytes(4, "little") + b"##x\xff1"
+assert bcf_md5(undated) == (hashlib.md5(undated).hexdigest(), False), "the rule goes over a BCF without a date"
 # An empty AS_MQ element filled in that text is the other rule at work: noted, and without it the two differ.
 empty, dot = (lambda: dated_md5(noon, info="AS_MQ=57.52,")), (lambda: dated_md5(later, info="AS_MQ=57.52,."))
 assert empty()[0] == dot()[0] and empty()[1:] == (True, True) and dot()[1:] == (True, False), (empty(), dot())
