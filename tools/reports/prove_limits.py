@@ -13,7 +13,7 @@ written to `--out` as JSON.
 Identity hashes are not redrawn in every run: HotSpot seeds each thread's generator the same way in
 every JVM, so two runs on one quiet machine can draw the same ones, however often they are repeated.
 A limit or a witness that rests on them names a `java_options` pair, the JVM options of each run; its
-second run takes the JVM's other generator, and what moves is what identity hashes decide.
+second run gives every object one hash (`-XX:hashCode=2`), and what moves is what identity hashes decide.
 
 CI runs it on a native x86-64 runner, so the proof no longer rests on an emulated container.
 
@@ -21,13 +21,13 @@ CI runs it on a native x86-64 runner, so the proof no longer rests on an emulate
 """
 
 import argparse
-import hashlib
 import json
 import platform
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -52,6 +52,7 @@ def run_twice(manifest, suite, workdir, java_options):
     """Both dumps of every case, each from its own run of the suite, under its own JVM options."""
     runs = []
     for attempt, options in enumerate(java_options, 1):
+        time.sleep(1)  # A date in seconds moves between any two runs.
         run_suite.run_suite(manifest, dict(suite, java_tool_options=options), workdir)
         kept = {}
         for case in suite["cases"]:
@@ -129,6 +130,7 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
 
         run_array.subprocess.run = spy
         run_array.FIRED.clear()
+        time.sleep(1)  # A date in seconds moves between any two runs.
         try:
             answer = run()
             compared = run_array.outcome(*answer, keep_output)

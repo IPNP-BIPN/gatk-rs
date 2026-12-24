@@ -38,13 +38,13 @@
         "did). Measured 2026-12-21 with the same jar on native arm64: seven runs with `--cpus 1` wrote one",
         "set of hashes, eight with 4 wrote three, and every 1-CPU run differed from every 4-CPU one on",
         "129 of 215 lines. The proof (`tools/reports/prove_limits.py`) therefore runs the dump once as",
-        "it is and once under HotSpot's other generator (`-XX:hashCode=0`): what moves is what identity",
+        "it is and once with one hash for every object (`-XX:hashCode=2`): what moves is what identity",
         "hashes decide. No port can be byte-identical to a reference its machine's CPUs change. The",
         "arrays' mask is proven the same way, on HaplotypeCaller's row 7."
       ],
       "java_options": [
         "",
-        "-XX:+UnlockExperimentalVMOptions -XX:hashCode=0"
+        "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
       ],
       "witness": [
         {
@@ -52,7 +52,7 @@
           "row": 7,
           "java_options": [
             "",
-            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=0"
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
           ]
         }
       ]
@@ -359,8 +359,8 @@
         "CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an",
         "enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a",
         "`HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the",
-        "reference twice (`tools/reports/prove_limits.py`), the second time under HotSpot's",
-        "other identity-hash generator (`-XX:hashCode=0`): on native x86-64 eight runs with the same CPUs",
+        "reference twice (`tools/reports/prove_limits.py`), the second time with one identity",
+        "hash for every object (`-XX:hashCode=2`): on native x86-64 eight runs with the same CPUs",
         "drew one order (run 50627869058, AMD EPYC 9V74), and so did runs with 1 and with 4 CPUs (run",
         "50667221613, Xeon 8573C)."
       ],
@@ -370,7 +370,7 @@
           "row": 0,
           "java_options": [
             "",
-            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=0"
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
           ]
         },
         {
@@ -378,7 +378,7 @@
           "row": 0,
           "java_options": [
             "",
-            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=0"
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
           ]
         }
       ]
