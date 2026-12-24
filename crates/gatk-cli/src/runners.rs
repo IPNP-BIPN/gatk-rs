@@ -19547,7 +19547,7 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
                 });
                 formats.collect()
             });
-        return walk_streamed(
+        let outcome = walk_streamed(
             &driving,
             readers,
             intervals.as_deref(),
@@ -19575,9 +19575,6 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
             |record, hand_over| {
                 let Some((_, record)) = record else {
                     walker.finish().ok()?;
-                    if walker.cut_blocks {
-                        warn_of_cut_blocks();
-                    }
                     return hand_over(std::mem::take(&mut walker.sites));
                 };
                 walker.accept(record).ok()?;
@@ -19590,8 +19587,12 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
                 write(lines.unwrap_or_default());
                 Some(())
             },
-        )
-        .unwrap_or_else(|| Err(streamed_run_restart()));
+        );
+        // After the last sites are merged, as a refusal of one of them comes first.
+        if outcome.is_some() && walker.cut_blocks {
+            warn_of_cut_blocks();
+        }
+        return outcome.unwrap_or_else(|| Err(streamed_run_restart()));
     }
     let (order, failure) = driving.merged(intervals.as_deref())?;
     let mut written = Vec::new();
@@ -19736,6 +19737,7 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_annotation::catalogue;
     use gatk_tools::genotyping_engine as genotyping;
     use gatk_tools::gvcf_blocks as blocks;
+    use gatk_tools::multi_variant::Located as _;
     use gatk_tools::reblock_gvcf as reblock;
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 
@@ -20025,6 +20027,7 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
             allow_missing_hom_ref_data: flag(parser, "allow-missing-hom-ref-data"),
             rgq_threshold: double_or(parser, "rgq-threshold-to-no-call", 0.0),
         },
+        &samples[0],
     );
     let mut header = VcfHeader {
         lines,
@@ -20053,7 +20056,7 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
 
     if let Some(readers) = readers.take() {
         apply_sites_only(parser, &mut header, &mut []);
-        type Records = Vec<htsjdk_vcf::variant::VariantContext>;
+        type Lines = Vec<blocks::GvcfLine>;
         /// A piece reblocked as if nothing came before it, or its records when that does not tell.
         enum Piece {
             Reblocked {
@@ -20064,15 +20067,30 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
                 walker: Box<reblock::Reblocker>,
                 held: String,
             },
-            InTurn(Records),
+            InTurn(Lines),
         }
-        let written = |walker: &mut reblock::Reblocker, encoding: &RecordLines, lines: String| {
-            let records = walker.writer.written.drain(..);
-            encoding.of(records.inspect(|record| record.genotypes.decode()), lines)
+        let filtered = scalar(parser, "variant-output-filtering").is_some_and(|m| m != "ANYWHERE");
+        // The lines of what the walker has written since they were last asked for.
+        let written = |walker: &mut reblock::Reblocker, encoding: &RecordLines| {
+            let add = |record: htsjdk_vcf::variant::VariantContext, lines: &mut String| {
+                record.genotypes.decode();
+                let more = encoding.of([record], std::mem::take(lines));
+                more.map(|more| *lines = more).ok_or(())
+            };
+            let encoded = blocks::RecordLines::new(&header, &add);
+            // The filter asks for a block's record.
+            let encoded = if filtered {
+                encoded.each_added()
+            } else {
+                encoded
+            };
+            let mut lines = String::new();
+            (walker.writer.drain_lines(&encoded, &mut lines)).ok()?;
+            Some(lines)
         };
         let closed = |mut walker: reblock::Reblocker, encoding: &RecordLines| {
             walker.writer.close().ok()?;
-            written(&mut walker, encoding, String::new())
+            written(&mut walker, encoding)
         };
         let references = std::sync::Mutex::new(vec![reference]);
         let a_reference = || {
@@ -20082,23 +20100,21 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
                 gatk_engine::reference::ReferenceFileSource::open(path).ok()
             })
         };
-        let make = |records: Records, encoding: &RecordLines| -> Option<Piece> {
+        let make = |lines: Lines, encoding: &RecordLines| -> Option<Piece> {
             let mut reference = a_reference()?;
             let mut source = ReferenceBases(&mut reference);
-            let mut records = records.into_iter();
-            let first = records.next()?;
+            let mut lines = lines.into_iter();
+            let first = lines.next()?;
             let piece = match reblocker.starting_with(first.clone(), &mut source).ok()? {
-                None => Piece::InTurn(std::iter::once(first).chain(records).collect()),
+                None => Piece::InTurn(std::iter::once(first).chain(lines).collect()),
                 Some(mut walker) => {
-                    let mut lines = String::new();
-                    for record in records {
-                        walker.apply(record, &mut source).ok()?;
-                        lines = written(&mut walker, encoding, lines)?;
+                    for line in lines {
+                        walker.apply_line(line, &mut source).ok()?;
                     }
                     Piece::Reblocked {
-                        contig: first.contig,
-                        start: first.start,
-                        lines: written(&mut walker, encoding, lines)?,
+                        contig: first.contig().to_string(),
+                        start: first.start(),
+                        lines: written(&mut walker, encoding)?,
                         held: closed(walker.clone(), encoding)?,
                         walker: Box::new(walker),
                     }
@@ -20116,7 +20132,24 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
             intervals.as_deref(),
             RecordSink::open(parser, &output, &header),
             &keep,
-            |piece, input| piece.records(&driving.inputs[input].file).collect(),
+            |piece, input| {
+                use crate::vcf_stream::Taken;
+                let file = &driving.inputs[input].file;
+                let (names_a_sample, mut contig) = (file.header.samples.len() == 1, "".into());
+                let mut block = |line: &str| match names_a_sample {
+                    true => blocks::RefBlock::of_line(line, &mut contig),
+                    false => None,
+                };
+                let mut records = piece.records(file);
+                std::iter::from_fn(|| records.next_with(&mut block))
+                    .map(|taken| {
+                        Ok(match taken? {
+                            Taken::Line(block) => blocks::GvcfLine::Block(block),
+                            Taken::Record(record) => record.into(),
+                        })
+                    })
+                    .collect()
+            },
             make,
             |record, hand_over| match record {
                 Some((_, record)) => cuts.take(record).map_or(Some(()), hand_over),
@@ -20124,17 +20157,15 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
             },
             |piece, encoding, write| {
                 match piece {
-                    Some(Piece::InTurn(records)) => {
+                    Some(Piece::InTurn(lines)) => {
                         let mut reference = a_reference()?;
-                        let mut lines = String::new();
-                        for record in records {
+                        for line in lines {
                             standing
-                                .apply(record, &mut ReferenceBases(&mut reference))
+                                .apply_line(line, &mut ReferenceBases(&mut reference))
                                 .ok()?;
-                            lines = written(&mut standing, encoding, lines)?;
                         }
                         references.lock().expect("a push").push(reference);
-                        write(lines);
+                        write(written(&mut standing, encoding)?);
                         held = None;
                     }
                     Some(Piece::Reblocked {
@@ -20213,7 +20244,7 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
         }
     }
 
-    let mut written = std::mem::take(&mut reblocker.writer.written);
+    let mut written = reblocker.writer.drain();
     for record in &written {
         record.genotypes.decode();
     }

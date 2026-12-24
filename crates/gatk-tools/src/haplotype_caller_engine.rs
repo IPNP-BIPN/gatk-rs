@@ -19,7 +19,7 @@
 use gatk_engine::alignment_state::MalformedRead;
 use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
 use gatk_engine::interval::SimpleInterval;
-use gatk_engine::locus_iterator::{elements_of, AlignmentContext};
+use gatk_engine::locus_iterator::{pieces_of, AlignmentContext, Piece};
 use gatk_engine::math_utils::{max_element_index, qual_to_prob};
 use gatk_engine::pileup::PileupElement;
 use gatk_engine::read_pileup::ReadPileup;
@@ -32,6 +32,7 @@ use htsjdk_vcf::variant::{Genotype, VariantContext};
 
 use crate::calculate_genotype_posteriors::gls_to_pls;
 use crate::genotyping_engine::{Configuration, EngineError, GenotypingEngine, SubsetMethod};
+use crate::reference_confidence_model::RefVsAnyTerms;
 
 /// `HaplotypeCallerEngine.AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD`.
 const AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD: f64 = 6.0;
@@ -132,7 +133,7 @@ pub struct ActiveRegionEvaluator {
     engine: GenotypingEngine,
     samples: Vec<String>,
     // What each pileup element adds to each genotype, per quality and alternate-ness.
-    terms: crate::reference_confidence_model::RefVsAnyTerms,
+    terms: RefVsAnyTerms,
     /// The last locus' likelihoods, to be written over.
     likelihoods: Vec<f64>,
 }
@@ -170,12 +171,16 @@ impl ActiveRegionEvaluator {
             AlleleFrequencyCalculator::make_calculator(&priors),
         );
         ActiveRegionEvaluator {
+            terms: RefVsAnyTerms::new(
+                ploidy,
+                arguments.min_base_quality_score,
+                arguments.active_region_alt_multiplier,
+            ),
             arguments,
             ploidy,
             calculator,
             engine,
             samples,
-            terms: crate::reference_confidence_model::RefVsAnyTerms::new(ploidy),
             likelihoods: Vec::new(),
         }
     }
@@ -234,7 +239,7 @@ impl ActiveRegionEvaluator {
 
     /// [`Self::is_active`] of each locus of `interval`, `None` where no read covers it, for a run
     /// of one sample: what its pileups add up to, added up one read after the other
-    /// ([`elements_of`]).
+    /// ([`pieces_of`]).
     ///
     /// `reads`, in the order of the pileups, hold all those over the interval, and `bases` are the
     /// contig's.
@@ -244,40 +249,41 @@ impl ActiveRegionEvaluator {
         interval: &SimpleInterval,
         bases: &[u8],
     ) -> Result<Vec<Option<ActivityState>>, MalformedRead> {
-        /// What a pileup adds up to, beside its likelihoods.
-        #[derive(Clone, Default)]
-        struct Locus {
-            covered: bool,
-            read_count: usize,
-            soft_clips: RunningAverage,
-        }
-        let count = self.ploidy + 1;
-        let mut loci = vec![Locus::default(); (interval.start..=interval.end).count()];
-        let mut likelihoods = vec![0.0; loci.len() * count];
+        let count = (interval.start..=interval.end).count();
+        let width = self.terms.width;
+        // Of each locus: whether a read covers it, its sums, and its soft clips.
+        let (mut covered, mut sums) = (vec![false; count], vec![0.0; count * width]);
+        let mut soft_clips = vec![RunningAverage::default(); count];
         for read in reads {
-            elements_of(read, (interval.start, interval.end), |position, element| {
-                let at = (position - interval.start) as usize;
-                let locus = &mut loci[at];
-                locus.covered = true;
-                self.add(
-                    &element,
-                    bases[position as usize - 1],
-                    &mut likelihoods[at * count..(at + 1) * count],
-                    &mut locus.read_count,
-                    &mut locus.soft_clips,
-                );
+            pieces_of(read, (interval.start, interval.end), |piece| match piece {
+                Piece::Run(run) => {
+                    let at = (run.locus - interval.start) as usize;
+                    let ref_bases = &bases[run.locus as usize - 1..][..run.bases.len()];
+                    covered[at..at + run.bases.len()].fill(true);
+                    (self.terms).add_run(&mut sums[at * width..], &run, ref_bases);
+                }
+                Piece::One(position, element) => {
+                    let at = (position - interval.start) as usize;
+                    covered[at] = true;
+                    self.add(
+                        &element,
+                        bases[position as usize - 1],
+                        &mut sums[at * width..(at + 1) * width],
+                        &mut soft_clips[at],
+                    );
+                }
             })?;
         }
-        let states = loci.iter().zip(likelihoods.chunks_exact_mut(count));
-        Ok(states
-            .map(|(locus, likelihoods)| {
-                locus.covered.then(|| {
-                    self.take_ploidy_off(likelihoods, locus.read_count);
-                    let prob = self.only_sample_prob(likelihoods);
-                    activity_state(prob, likelihoods, &locus.soft_clips)
-                })
+        let loci = covered.into_iter().zip(sums.chunks_exact_mut(width));
+        let states = loci.zip(&soft_clips).map(|((covered, sums), soft_clips)| {
+            covered.then(|| {
+                self.terms.take_ploidy_off(sums);
+                let likelihoods = &mut sums[..=self.ploidy];
+                let prob = self.only_sample_prob(likelihoods);
+                activity_state(prob, likelihoods, soft_clips)
             })
-            .collect())
+        });
+        Ok(states.collect())
     }
 
     /// The active probability of the one sample, whose genotype is read back only for its
@@ -349,29 +355,22 @@ impl ActiveRegionEvaluator {
     ) -> Vec<f64> {
         let mut likelihoods = std::mem::take(&mut self.likelihoods);
         likelihoods.clear();
-        likelihoods.resize(self.ploidy + 1, 0.0);
-        let mut read_count = 0;
+        likelihoods.resize(self.terms.width, 0.0);
         for element in &pileup.elements {
-            self.add(
-                element,
-                ref_base,
-                &mut likelihoods,
-                &mut read_count,
-                soft_clips,
-            );
+            self.add(element, ref_base, &mut likelihoods, soft_clips);
         }
-        self.take_ploidy_off(&mut likelihoods, read_count);
+        self.terms.take_ploidy_off(&mut likelihoods);
+        likelihoods.pop();
         likelihoods
     }
 
-    /// What one element of the pileup adds to it.
+    /// What one element of the pileup adds to its sums.
     #[inline]
     fn add(
         &mut self,
         element: &PileupElement<'_>,
         ref_base: u8,
-        likelihoods: &mut [f64],
-        read_count: &mut usize,
+        sums: &mut [f64],
         soft_clips: &mut RunningAverage,
     ) {
         let qual = if element.is_deletion() {
@@ -384,29 +383,13 @@ impl ActiveRegionEvaluator {
         {
             return;
         }
-        *read_count += 1;
         let is_alt = is_alt_before_assembly(element, ref_base);
-        let weight = if is_alt {
-            self.arguments.active_region_alt_multiplier
-        } else {
-            1.0
-        };
-        for (slot, term) in likelihoods.iter_mut().zip(self.terms.get(qual, is_alt)) {
-            *slot += weight * term;
-        }
+        self.terms.add(sums, qual, is_alt);
         if is_alt && element.is_next_to_soft_clip() {
             soft_clips.add(f64::from(count_high_quality_soft_clips(
                 element.read,
                 HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD,
             )));
-        }
-    }
-
-    /// `log10(ploidy)` taken off for each of the reads, which every term they added holds.
-    fn take_ploidy_off(&self, likelihoods: &mut [f64], read_count: usize) {
-        let denominator = read_count as f64 * self.terms.log10_ploidy;
-        for value in likelihoods {
-            *value -= denominator;
         }
     }
 }

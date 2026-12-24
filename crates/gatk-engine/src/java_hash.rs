@@ -252,6 +252,12 @@ pub fn byte_array_hash_code(bytes: &[u8]) -> i32 {
 /// but the comparator this feeds decides the order of an assembly region's reads, and a sort order
 /// that is right in practice is exactly the kind of thing that is wrong once.
 pub fn compare_strings(left: &str, right: &str) -> std::cmp::Ordering {
+    // A region's reads are sorted by their names where they start together, and the names of one
+    // run share most of their characters. In ASCII a unit is a byte, and `cmp` on two `str` goes
+    // over the bytes several at a time, where the loop below decodes one unit after the other.
+    if left.is_ascii() && right.is_ascii() {
+        return left.cmp(right);
+    }
     let mut left_units = left.encode_utf16();
     let mut right_units = right.encode_utf16();
     loop {
@@ -808,6 +814,22 @@ mod tests {
             map.iter().collect::<Vec<_>>(),
             vec![(&33, &'c'), (&1, &'b')]
         );
+    }
+
+    /// The names of reads, which differ in a digit or in their length, against every other kind of
+    /// character: the order is that of the UTF-16 units throughout.
+    #[test]
+    fn strings_are_ordered_by_their_utf16_units() {
+        // The last two sort before U+E000, where an order of scalars or of bytes has them last.
+        // `r:9` beside `r:9\u{e9}` is ASCII on one side only: that pair is for the units too.
+        let names =
+            "r:10 r:100 r:9 r:9\u{e9} r:\u{7f} \u{80} \u{e000} \u{ffff} \u{10000} \u{10ffff}";
+        for left in names.split(' ') {
+            for right in names.split(' ') {
+                let units = left.encode_utf16().cmp(right.encode_utf16());
+                assert_eq!(compare_strings(left, right), units, "{left:?} {right:?}");
+            }
+        }
     }
 
     #[test]

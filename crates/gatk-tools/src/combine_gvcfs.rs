@@ -40,6 +40,7 @@
 //! Both arguments together are therefore base-pair resolution whatever the grid says, and a grid of
 //! one also drops every `END`, which a grid of two does not.
 
+use crate::gvcf_blocks::number;
 use crate::multi_variant::Located;
 use crate::reference_confidence_merger::{
     is_unmixed_mnp_ignoring_non_ref, make_genotype_call, non_ref, MergeError, MergeNotes, Merger,
@@ -286,13 +287,6 @@ enum Holds {
     Text,
 }
 
-/// `text` when it is a number from 0 as Java prints it, and an `int`.
-fn number(text: &str) -> Option<i64> {
-    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-    let printed = digits && text.len() <= 9 && (text == "0" || !text.starts_with('0'));
-    printed.then(|| text.parse().ok()).flatten()
-}
-
 impl<'a> Blocks<'a> {
     pub fn new(input: usize, samples: usize, declared: Option<&'a HashSet<String>>) -> Self {
         Blocks {
@@ -308,7 +302,7 @@ impl<'a> Blocks<'a> {
     pub fn held(&mut self, line: &str) -> Option<Held> {
         let mut columns = line.split('\t');
         let contig = columns.next()?;
-        let start = number(columns.next()?)?;
+        let start: i64 = number(columns.next()?)?.into();
         let id = columns.next()?;
         let reference = columns.next()?;
         let of_a_block = !contig.is_empty()
@@ -320,7 +314,7 @@ impl<'a> Blocks<'a> {
         }
         let stop = match columns.next()? {
             "." => start,
-            info => number(info.strip_prefix("END=")?)?,
+            info => number(info.strip_prefix("END=")?)?.into(),
         };
         let format = columns.next()?;
         if stop < start || !(format == self.format || self.can_copy(format)) {

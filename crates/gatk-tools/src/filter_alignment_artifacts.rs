@@ -146,7 +146,7 @@ fn variant_region(
         end: end.unwrap_or(variant.stop as i32) + ASSEMBLY_PADDING,
     };
     let mut region = AssemblyRegion::with_padding(window, true, 0, header)?;
-    region.add_all(chosen.into_iter().cloned(), header)?;
+    region.add_all(chosen.into_iter().cloned().collect(), header)?;
     Ok(region)
 }
 

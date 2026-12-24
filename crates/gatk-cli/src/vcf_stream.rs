@@ -852,6 +852,7 @@ mod tests {
             ".\tA\t<NON_REF>\t.\t.\tEND=60",
             ".\tA\tC,*,<NON_REF>\t.\t.\tEND=50",
             ".\tA\t.\t.\t.\tEND=x;END=70",
+            ".\tA\tC\t.\t.\tEND=70",
             ".\tA\tA[2:7[\t1e3\tPASS\tDB",
             // `String.split` drops the empty alleles at the end, and those only.
             ".\tA\tC,\t.\t.\t.",

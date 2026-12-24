@@ -251,10 +251,9 @@ pub struct TraversedRegion {
 impl TraversedRegion {
     /// The region's own copies of its reads added to it, on any thread; nothing the second time.
     pub fn fill(&mut self, header: &SamHeader) -> Result<(), RegionError> {
-        for read in std::mem::take(&mut self.shared) {
-            self.region.add(Arc::unwrap_or_clone(read), header)?;
-        }
-        Ok(())
+        let shared = std::mem::take(&mut self.shared);
+        let reads = shared.into_iter().map(Arc::unwrap_or_clone).collect();
+        self.region.add_all(reads, header)
     }
 }
 

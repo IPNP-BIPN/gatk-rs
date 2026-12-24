@@ -78,6 +78,20 @@ impl<'l, E> RecordLines<'l, E> {
             blocks: blocks.filter(|_| declared),
         }
     }
+
+    /// The same without the short way: `add` is given every record, a block's too.
+    ///
+    /// For a caller whose `add` looks at a record before it encodes it. Under
+    /// `--variant-output-filtering` the reference's writer is an `IntervalFilteringVcfWriter`, whose
+    /// `add` passes on the records that `mode.test(detector, vc)` lets through.
+    ///
+    /// `..self` is every field not named here, as `self` has it.
+    pub fn each_added(self) -> Self {
+        RecordLines {
+            blocks: None,
+            ..self
+        }
+    }
 }
 
 impl HomRefBlock {
