@@ -23255,6 +23255,7 @@ pub fn select_variants(parser: &Parser) -> Outcome {
 
 /// The tool, the records `-L` names read as they are reached when `stream` says so.
 fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
+    use htsjdk_vcf::bcf2::decode::{fully_decode_indexed, FieldIndex};
     let (start, stream) = variant_walker_startup_streamed(parser, "SelectVariants")?;
     let stream_intervals = stream_intervals && stream.is_some();
     let VariantWalkerStart {
@@ -23469,6 +23470,20 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         discordance: discordance.as_mut().map(|track| track.lookup(compared)),
         concordance: concordance.as_mut().map(|track| track.lookup(compared)),
     };
+    // `vc.fullyDecode(header, lenient)`: the attributes become what the header declares them to be,
+    // so a number is written again in the writer's own form. A lenient one does not count them.
+    let declared = subset_arguments.fully_decode.then(|| {
+        let mut declared = file.header.clone();
+        if flag(parser, "lenient") {
+            for line in &mut declared.lines {
+                if let htsjdk_vcf::header::HeaderLine::Compound { number, .. } = line {
+                    *number = htsjdk_vcf::header::Cardinality::Unbounded;
+                }
+            }
+        }
+        let index = FieldIndex::new(&declared);
+        (declared, index)
+    });
     // Whether any expression reads a record: `passesJexlFilters` answers without one otherwise.
     let jexl = !(filter_arguments.select_expressions.is_empty()
         && filter_arguments.select_genotype_expressions.is_empty());
@@ -23549,8 +23564,9 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             check_variant_interval(original)?;
             // The rest looks at the record `fullyDecode` makes.
             let decoded;
-            let (original, names) = if subset_arguments.fully_decode {
-                decoded = fully_decoded(original, &file.header, flag(parser, "lenient"))?;
+            let (original, names) = if let Some((declared, index)) = &declared {
+                decoded = fully_decode_indexed(original, declared, index)
+                    .map_err(|error| Thrown::non_user(error.class, error.message))?;
                 bridged = crate::variant_bridge::site_to_engine(&decoded);
                 (&decoded, Names::new(&decoded, None))
             } else {
@@ -23737,24 +23753,6 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         }
     }
     Ok(None)
-}
-
-/// `vc.fullyDecode(header, lenient)`: the attributes become what the header declares them to be, so
-/// a number is written again in the writer's own form.
-fn fully_decoded(
-    record: &htsjdk_vcf::variant::VariantContext,
-    header: &htsjdk_vcf::header::VcfHeader,
-    lenient: bool,
-) -> Result<htsjdk_vcf::variant::VariantContext, Thrown> {
-    htsjdk_vcf::bcf2::decode::fully_decode(record, header).map_err(|error| {
-        // shortcut: the decoder has no lenient mode; give it one when a run needs both arguments.
-        if lenient && error.message.contains("Discordant field size detected") {
-            let refused =
-                "--fully-decode with --lenient over a field of another size than declared";
-            return Thrown::non_user(PORT_LIMITATION, refused);
-        }
-        Thrown::non_user(error.class, error.message)
-    })
 }
 
 /// What `BCF2Writer` is handed for a record `SelectVariants` changed: its INFO map rebuilt as

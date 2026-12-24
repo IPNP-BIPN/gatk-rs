@@ -967,3 +967,46 @@ fn a_file_of_no_intervals_is_refused_in_gatks_words() {
         assert!(stderr.contains(&expected), "{stderr}");
     }
 }
+
+/// `--fully-decode` writes each value again as the header declares it, and refuses one that is not
+/// so; `--lenient` leaves the count of the values out of it. A plain run copies them.
+#[test]
+fn a_fully_decoded_record_is_written_as_it_is_declared() {
+    let info = "##INFO=<ID=QD,Number=1,Type=Float,Description=\"x\">\n\
+                ##FORMAT=<ID=XF,Number=1,Type=Float,Description=\"x\">\n##contig";
+    let record = "chr1\t10\t.\tA\tC\t50\t.\tINFO\tGT:XF\t0/1:5f\n";
+    let input = vcf("fully-decoded", &[GOOD]);
+    let output = format!("{input}.out.vcf");
+    let (plain, lenient) = (
+        &["--fully-decode"][..],
+        &["--fully-decode", "--lenient"][..],
+    );
+    let invalid = "htsjdk.tribble.TribbleException$InvalidHeader: Your input file has a malformed \
+                   header: Discordant field size detected for field DP at chr1:10.  Field had 2 \
+                   values but the header says this should have 1 values";
+    for (value, more, expected) in [
+        ("QD=5d;DP=+5", &[][..], Ok("DP=+5;QD=5d\tGT:XF\t0/1:5f")),
+        ("QD=5d;DP=+5", plain, Ok("DP=5;QD=5.00\tGT:XF\t0/1:5.00")),
+        ("QD=1e3", plain, Ok("QD=1000.00\tGT:XF\t0/1:5.00")),
+        ("DP=1,2", plain, Err(invalid)),
+        ("DP=1,2", lenient, Ok("DP=1,2\tGT:XF\t0/1:5.00")),
+        ("DP=0x5", lenient, Err("DP")),
+    ] {
+        let text = HEADER.replacen("##contig", info, 1) + &record.replace("INFO", value);
+        std::fs::write(&input, text).expect("the input");
+        let run = run(&[&["SelectVariants", "-V", &input, "-O", &output], more].concat());
+        assert_eq!(
+            run.0,
+            if expected.is_ok() { 0 } else { 3 },
+            "{value}: {}",
+            run.1
+        );
+        match expected {
+            Ok(fields) => {
+                let written = std::fs::read_to_string(&output).expect("the output");
+                assert!(written.ends_with(&format!("\t{fields}\n")), "{written}");
+            }
+            Err(message) => assert!(run.1.contains(message), "{}", run.1),
+        }
+    }
+}
