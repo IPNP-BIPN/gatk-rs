@@ -24,6 +24,7 @@ use gatk_engine::read_realignment::realign_reads_to_their_best_haplotype;
 use gatk_engine::read_threading_assembler::{
     AssemblerError, AssemblerSettings, ReadThreadingAssembler,
 };
+use gatk_engine::reference::ContigBases;
 use gatk_engine::smith_waterman::{
     SmithWatermanAligner, SwParameters, ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS,
     NEW_SW_PARAMETERS, STANDARD_NGS,
@@ -90,7 +91,7 @@ pub fn assembly_region_rows(region: &AssemblyRegion) -> String {
 pub struct CallRegionContext<'a> {
     pub header: &'a SamHeader,
     pub samples: &'a [String],
-    pub contig_bases: &'a [u8],
+    pub contig_bases: ContigBases<'a>,
     pub assembly: &'a RegionAssemblyArguments,
     pub assembler: &'a ReadThreadingAssembler,
     pub aligner: &'a (dyn SmithWatermanAligner + Sync),
@@ -324,7 +325,10 @@ pub fn prepare_region(
             set.add(haplotype).map_err(|e| calling(format!("{e:?}")))?;
         }
         set.set_full_reference_with_padding(
-            context.contig_bases[padded_loc.start as usize - 1..padded_loc.end as usize].to_vec(),
+            context
+                .contig_bases
+                .bases(padded_loc.start, padded_loc.end)
+                .map_err(RegionAssemblyError::Calling)?,
         );
         // The reads are still assembled, for the region they leave to genotype.
         let untrimmed = assemble_reads(
@@ -346,7 +350,10 @@ pub fn prepare_region(
             .variation_events(context.genotyping.max_mnp_distance)
             .map_err(|e| calling(format!("{e:?}")))?;
         let padded = region.padded_span().clone();
-        let padded_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
+        let padded_bases = &context
+            .contig_bases
+            .bases(padded.start, padded.end)
+            .map_err(RegionAssemblyError::Calling)?;
         let trimmed = context
             .trimmer
             .trim(&region, &events, padded_bases, padded.start)
@@ -473,7 +480,10 @@ pub fn prepare_region(
             events = crate::pileup_based_alleles::events_for_trimming(&events, &given, &[]);
         }
         let padded = region.padded_span().clone();
-        let padded_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
+        let padded_bases = &context
+            .contig_bases
+            .bases(padded.start, padded.end)
+            .map_err(RegionAssemblyError::Calling)?;
         let trimmed = context
             .trimmer
             .trim(&region, &events, padded_bases, padded.start)
@@ -885,7 +895,10 @@ pub fn prepare_region(
     let padded_span = region.padded_span().clone();
     let collapsing = (threshold > 0
         && crate::haplotype_collapsing::needs_collapsing(
-            &context.contig_bases[padded_span.start as usize - 1..padded_span.end as usize],
+            &context
+                .contig_bases
+                .bases(padded_span.start, padded_span.end)
+                .map_err(RegionAssemblyError::Calling)?,
             threshold,
         ))
     .then(|| crate::haplotype_collapsing::HaplotypeCollapsing {
@@ -1223,7 +1236,7 @@ fn region_calls(
         &g.ref_loc,
         g.genotyping_region.span(),
         g.region.padded_span(),
-        context.contig_bases.len() as i32,
+        context.contig_bases.length(),
         annotator,
         &g.filtered,
         &g.suspicious,
@@ -1344,7 +1357,10 @@ fn reference_model_for_no_variation(
     }
     region.retain_reads(|read| !fails_genotyping_filters(read, threshold, keep_rg));
     let padded = region.padded_span().clone();
-    let ref_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
+    let ref_bases = &context
+        .contig_bases
+        .bases(padded.start, padded.end)
+        .map_err(RegionAssemblyError::Calling)?;
     let sample = &context.samples[0];
     // With one sample, the correction of overlapping mates has refused any read not of it.
     let one_sample =
@@ -1621,13 +1637,13 @@ pub fn padded_reference_loc(
 }
 
 /// `assembleReads(region, ...)`: the region finalized in place, then assembled against
-/// `contig_bases`, the whole of the region's contig.
+/// `contig_bases`, the region's contig.
 pub fn assemble_reads(
     region: &mut AssemblyRegion,
     arguments: &RegionAssemblyArguments,
     header: &SamHeader,
     samples: &[String],
-    contig_bases: &[u8],
+    contig_bases: ContigBases<'_>,
     assembler: &ReadThreadingAssembler,
     aligner: &dyn SmithWatermanAligner,
 ) -> Result<AssemblyResultSet, RegionAssemblyError> {
@@ -1643,9 +1659,11 @@ pub fn assemble_reads(
             arguments.kmer_length_for_read_error_correction
         )));
     }
-    let contig_length = contig_bases.len() as i32;
+    let contig_length = contig_bases.length();
     let ref_loc = padded_reference_loc(region, REFERENCE_PADDING_FOR_ASSEMBLY, contig_length);
-    let full_reference = contig_bases[ref_loc.start as usize - 1..ref_loc.end as usize].to_vec();
+    let full_reference = contig_bases
+        .bases(ref_loc.start, ref_loc.end)
+        .map_err(RegionAssemblyError::Calling)?;
     let ref_haplotype = reference_haplotype(region, contig_bases, &ref_loc)?;
     assembler
         .run_local_assembly(
@@ -1688,10 +1706,12 @@ fn assemble_bypassed(
     context: &CallRegionContext<'_>,
 ) -> Result<AssemblyResultSet, RegionAssemblyError> {
     finalize_for_assembly(region, context.assembly, context.header, context.samples)?;
-    let contig_length = context.contig_bases.len() as i32;
+    let contig_length = context.contig_bases.length();
     let ref_loc = padded_reference_loc(region, REFERENCE_PADDING_FOR_ASSEMBLY, contig_length);
-    let full_reference =
-        context.contig_bases[ref_loc.start as usize - 1..ref_loc.end as usize].to_vec();
+    let full_reference = context
+        .contig_bases
+        .bases(ref_loc.start, ref_loc.end)
+        .map_err(RegionAssemblyError::Calling)?;
     let ref_haplotype = reference_haplotype(region, context.contig_bases, &ref_loc)?;
     let mut set = AssemblyResultSet::new();
     set.set_region_for_genotyping(region.clone());
@@ -1706,7 +1726,7 @@ fn assemble_bypassed(
 /// reference haplotype aligned at their offset into the padded reference.
 pub fn reference_haplotype(
     region: &AssemblyRegion,
-    contig_bases: &[u8],
+    contig_bases: ContigBases<'_>,
     ref_loc: &SimpleInterval,
 ) -> Result<Haplotype, RegionAssemblyError> {
     let padded = region.padded_span();
@@ -1716,7 +1736,9 @@ pub fn reference_haplotype(
             "Bad alignment start in createReferenceHaplotype {alignment_start}"
         )));
     }
-    let bases = &contig_bases[padded.start as usize - 1..padded.end as usize];
+    let bases = &contig_bases
+        .bases(padded.start, padded.end)
+        .map_err(RegionAssemblyError::Calling)?;
     let mut haplotype = Haplotype::new(bases, true)
         .map_err(|e| RegionAssemblyError::IllegalState(e.to_string()))?;
     haplotype.set_genome_location(padded.clone());

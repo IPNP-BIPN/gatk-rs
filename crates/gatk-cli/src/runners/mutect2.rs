@@ -429,35 +429,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             intervals
         };
 
-    // A contig read once and shared: the clipper asks for one per read. Only the two contigs
-    // used last are kept, most recent first. A map of every contig visited grew to the whole
-    // reference over a genome (3 GB), and two, not one, because the clipper runs on the reads a
-    // window ahead of the regions, so at a contig boundary the two ask for adjacent contigs.
-    // A contig asked for again after eviction is read again: the same bases, so the same bytes.
-    let kept_bases: Vec<(String, std::sync::Arc<Vec<u8>>)> = Vec::new();
-    let reference = std::sync::Mutex::new((reference, kept_bases));
-    let shared_bases = |contig: &str| -> Result<std::sync::Arc<Vec<u8>>, String> {
-        let (reference, kept) = &mut *reference.lock().expect("no reader panics");
-        if let Some(at) = kept.iter().position(|(name, _)| name == contig) {
-            kept[..=at].rotate_right(1);
-            return Ok(kept[0].1.clone());
-        }
-        let length = reference
-            .sequences()
-            .iter()
-            .find(|(name, _)| name == contig)
-            .map(|(_, length)| *length as i32)
-            .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
-        let bases = std::sync::Arc::new(
-            reference
-                .query(contig, 1, length)
-                .map_err(|error| format!("{error:?}"))?,
-        );
-        kept.insert(0, (contig.to_string(), bases.clone()));
-        kept.truncate(2);
-        Ok(bases)
-    };
-    let mut contig_bases = |contig: &str| shared_bases(contig);
+    let reference = gatk_engine::reference::SharedReference::new(reference);
 
     // The filters, then `makePostReadFilterTransformer`'s palindrome clipper.
     let filter = read_filter(parser, &filters, &header)?;
@@ -475,11 +447,10 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         if !clip_itr {
             return Ok(Some(read));
         }
-        let bases = usize::try_from(read.reference_index)
-            .ok()
-            .and_then(|i| header.sequences.get(i))
-            .and_then(|sequence| shared_bases(&sequence.name).ok());
-        m2::palindrome_artifact_clip(read, &header, bases.as_ref().map(|bases| bases.as_slice()))
+        let sequence =
+            (usize::try_from(read.reference_index).ok()).and_then(|i| header.sequences.get(i));
+        let contig = || reference.contig(&sequence?.name);
+        m2::palindrome_artifact_clip(read, &header, contig)
             .map(Some)
             .map_err(|e| Thrown::non_user(PORT_FAILURE, e))
     };
@@ -901,7 +872,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
                     &arguments,
                     &resources,
                     &annotator,
-                    &mut contig_bases,
+                    &reference,
                     &mut random,
                     assembly_variants.as_ref().map(|(_, queue)| queue),
                     emit,

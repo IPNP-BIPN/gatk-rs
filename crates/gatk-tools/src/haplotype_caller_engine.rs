@@ -240,7 +240,7 @@ impl ActiveRegionEvaluator {
     /// pileups add up to, added up one read after the other ([`pieces_of`]).
     ///
     /// `reads` hold, sample by sample and in the order of the pileups, all those over the interval,
-    /// and `bases` are the contig's.
+    /// and `bases` are the reference's there.
     pub fn are_active(
         &mut self,
         reads: &[Vec<&BamRecord>],
@@ -261,7 +261,7 @@ impl ActiveRegionEvaluator {
                 pieces_of(read, (interval.start, interval.end), |piece| match piece {
                     Piece::Run(run) => {
                         let at = (run.locus - interval.start) as usize;
-                        let ref_bases = &bases[run.locus as usize - 1..][..run.bases.len()];
+                        let ref_bases = &bases[at..][..run.bases.len()];
                         covered[at..at + run.bases.len()].fill(true);
                         (self.terms).add_run(&mut sums[at * width..], &run, ref_bases);
                     }
@@ -270,7 +270,7 @@ impl ActiveRegionEvaluator {
                         covered[at] = true;
                         self.add(
                             &element,
-                            bases[position as usize - 1],
+                            bases[at],
                             &mut sums[at * width..(at + 1) * width],
                             &mut soft_clips[at],
                         );

@@ -34,6 +34,7 @@ use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
 use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineArguments;
+use gatk_engine::reference::SharedReference;
 use gatk_engine::smith_waterman::SmithWatermanJavaAligner;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -254,7 +255,7 @@ fn thrown_class(message: &str) -> Option<&str> {
 }
 
 /// The run: `reads` already filtered and in coordinate order, `intervals` the traversal
-/// intervals, and `contig_bases` a contig's whole sequence by name. What `digest` makes of each
+/// intervals, and `reference` has their contigs. What `digest` makes of each
 /// region's calls, on any thread, goes to `sink` in the regions' order as they are made, so that a
 /// writer can take them without the run's calls ever being held together (#1452). Hom-ref sites
 /// come as [`RefRecord::Sites`], for the GVCF block combiner to fold without building their
@@ -267,7 +268,7 @@ pub fn call_variants_to<T: Send>(
     arguments: &HaplotypeCallerArguments,
     annotator: &AnnotatorEngine,
     resources: &VariantResources,
-    contig_bases: &mut crate::mutect2::ContigBases<'_>,
+    reference: &SharedReference,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     digest: &(dyn Fn(Vec<RefRecord>) -> T + Sync),
@@ -343,7 +344,7 @@ pub fn call_variants_to<T: Send>(
         arguments,
         annotator,
         resources,
-        contig_bases,
+        reference,
         random,
         pd_engine.as_ref(),
         results.as_ref(),
@@ -392,7 +393,7 @@ fn call_variants_into<T: Send>(
     arguments: &HaplotypeCallerArguments,
     annotator: &AnnotatorEngine,
     resources: &VariantResources,
-    contig_bases: &mut crate::mutect2::ContigBases<'_>,
+    reference: &SharedReference,
     random: &mut JavaRandom,
     pd_engine: Option<&gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine>,
     pd_results: Option<&std::sync::Mutex<String>>,
@@ -557,9 +558,15 @@ fn call_variants_into<T: Send>(
     };
     for group in group_intervals_by_contig(intervals) {
         let contig = group[0].contig.clone();
-        let bases = contig_bases(&contig)
+        let bases = (reference.contig(&contig)).ok_or_else(|| {
+            HaplotypeCallerError::new(
+                "UserException",
+                format!("contig {contig} is not in the reference"),
+            )
+        })?;
+        // One that cannot be read to its end is refused before anything is called.
+        (bases.bases(bases.length(), bases.length()))
             .map_err(|message| HaplotypeCallerError::new("UserException", message))?;
-        let bases = bases.as_slice();
         let detection = &arguments.pileup_detection;
         // `region.getAlignmentData()`: every locus walked and not behind the regions, and the
         // reads `isActive` gives `MZ`: every read of a non-empty pileup it examines. Both are kept
@@ -613,7 +620,8 @@ fn call_variants_into<T: Send>(
                 let mut answers = Vec::new();
                 for interval in window.loci() {
                     // The walk below stops where a read is malformed, or tells what else fails.
-                    let states = evaluator.are_active(&reads, interval, bases).ok()?;
+                    let near = bases.bases(interval.start, interval.end).ok()?;
+                    let states = evaluator.are_active(&reads, interval, &near).ok()?;
                     answers.extend((interval.start..).zip(states).map(|(position, state)| {
                         let answer = if forced(&interval.contig, position) {
                             (1.0, None)
@@ -628,8 +636,9 @@ fn call_variants_into<T: Send>(
             if let Some(answers) = answers {
                 return (window.answered(answers), looked);
             }
+            let mut base_at = bases.one_by_one();
             let walked = window.walk(&partition, header, &mut |locus, context| {
-                let ref_base = bases[locus.start as usize - 1];
+                let ref_base = base_at(locus.start);
                 if forced(&locus.contig, locus.start) {
                     if track_pileups {
                         (looked.loci)
@@ -694,7 +703,7 @@ fn call_variants_into<T: Send>(
         } else {
             arguments.flow_collapse_hmer_size
         };
-        let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.len() as i32)
+        let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.length())
             .map_err(|e| HaplotypeCallerError::new("IllegalArgumentException", format!("{e:?}")))?;
         let context = CallRegionContext {
             header,

@@ -36,6 +36,7 @@ use gatk_engine::java_hash::{byte_array_hash_code, JavaHashCode, JavaHashMap};
 use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::read::flags;
 use gatk_engine::read_utils::{self, read_index_for_reference_coordinate, READ_INDEX_NOT_FOUND};
+use gatk_engine::reference::ContigBases;
 use gatk_engine::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
@@ -127,14 +128,13 @@ pub struct LocusSummary {
 }
 
 impl LocusSummary {
-    /// The counting half of `goodAndBadPileupEvents` for one locus, over `contig_bases` (the whole
-    /// contig, 0-based) for the reads' mismatch rates. `None` for a locus that counts nothing and
+    /// The counting half of `goodAndBadPileupEvents` for one locus, over `contig_bases` for the reads' mismatch rates. `None` for a locus that counts nothing and
     /// whose score does not matter to the locus before it, as one no read covers always is.
     pub fn new(
         context: &AlignmentContext<'_>,
         activity_score: f64,
         ref_base: u8,
-        contig_bases: &[u8],
+        contig_bases: ContigBases<'_>,
         min_base_quality_score: i32,
         arguments: &PileupDetectionArguments,
     ) -> Option<LocusSummary> {
@@ -187,7 +187,7 @@ impl LocusSummary {
 /// `addMismatchPercentageToRead`: an `MZ` the read already carries, else the mismatches (the `NM`
 /// tag, or `calculateSamNmTag` over the reference) less the indel bases, per thousand aligned
 /// bases.
-pub fn mismatch_percentage(read: &BamRecord, contig_bases: &[u8]) -> i32 {
+pub fn mismatch_percentage(read: &BamRecord, contig_bases: ContigBases<'_>) -> i32 {
     let tag = |name| read.tags.find(Tag::new(name));
     if let Some(TagValue::Int(value)) = tag(&MISMATCH_BASES_PERCENTAGE_TAG).as_deref() {
         return *value as i32;
@@ -197,12 +197,15 @@ pub fn mismatch_percentage(read: &BamRecord, contig_bases: &[u8]) -> i32 {
         _ => {
             let blocks =
                 htsjdk_bam::alignment_block::alignment_blocks(&read.cigar, read.alignment_start);
+            let start = read.alignment_start.max(1);
+            let end = gatk_engine::read_utils::end(read).min(contig_bases.length());
+            let bases = contig_bases.bases(start, end.max(start));
             htsjdk_bam::sequence::calculate_sam_nm_tag(
                 &read.read_bases,
                 &blocks,
                 &read.cigar,
-                contig_bases,
-                0,
+                &bases.expect("the reference is readable"),
+                start - 1,
                 read.flags & flags::READ_REVERSE_STRAND != 0,
                 false,
             )
@@ -306,7 +309,7 @@ impl SeenReads {
 pub fn tag_mismatch_percentage(
     region: &mut gatk_engine::assembly_region::AssemblyRegion,
     seen: &SeenReads,
-    contig_bases: &[u8],
+    contig_bases: ContigBases<'_>,
 ) {
     for read in region.reads_mut() {
         if read
@@ -431,13 +434,13 @@ fn to_event_map<K: JavaHashCode + PartialEq + Clone>(
 }
 
 /// `goodAndBadPileupEvents(alignmentData, args, header, minBaseQualityScore)`: the good and the bad
-/// events, each in its `HashSet`'s iteration order. `contig_bases` is the whole of `contig`, for
+/// events, each in its `HashSet`'s iteration order. `contig_bases` are `contig`'s, for
 /// the deletions' reference alleles.
 pub fn good_and_bad_pileup_events(
     contig: &str,
     loci: &[LocusSummary],
     arguments: &PileupDetectionArguments,
-    contig_bases: &[u8],
+    contig_bases: ContigBases<'_>,
 ) -> Result<(Vec<Event>, Vec<Event>), String> {
     let mut good: JavaHashMap<EventKey, ()> = JavaHashMap::new();
     let mut bad: JavaHashMap<EventKey, ()> = JavaHashMap::new();
@@ -501,10 +504,10 @@ pub fn good_and_bad_pileup_events(
             )
         })?;
         let deletion_events = to_event_map(&deletions, |length| {
-            let from = locus.position as usize - 1;
-            let to = (from + 1 + *length as usize).min(contig_bases.len());
+            let to = (locus.position + *length).min(contig_bases.length());
+            let bases = contig_bases.bases(locus.position, to)?;
             event(
-                Allele::create(&contig_bases[from..to], true).map_err(|e| format!("{e:?}"))?,
+                Allele::create(&bases, true).map_err(|e| format!("{e:?}"))?,
                 Allele::create(&[locus.ref_base], false).map_err(|e| format!("{e:?}"))?,
             )
         })?;

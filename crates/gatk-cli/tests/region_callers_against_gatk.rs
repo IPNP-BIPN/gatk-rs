@@ -197,3 +197,153 @@ fn the_spark_caller_detects_nothing_in_pileups() {
     assert_ne!(calls("HaplotypeCaller", true), 0);
     assert_eq!(calls("HaplotypeCallerSpark", true), 0);
 }
+
+/// The callers read the reference by pieces of 2^18 bases: the golden's first contig at the start of
+/// a contig, and at the end of another across two pieces.
+#[test]
+fn a_contigs_ends_and_the_pieces_of_the_reference_change_no_call() {
+    const PIECE: usize = 1 << 18;
+    let inputs = inputs("pieces");
+    let fasta = std::fs::read_to_string(inputs.path("ref.fasta")).unwrap();
+    let bases = fasta.lines().nth(1).unwrap();
+    let mut state = 1u32;
+    let filler: String = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        char::from(b"ACGT"[(state >> 30) as usize])
+    })
+    .take(PIECE - bases.len() / 2)
+    .collect();
+    // Of the golden's contig, the part that each contig holds and how far it moves: a call 50 bases
+    // off the start and one 50 bases off the end, and a deletion a few bases after the border.
+    let contigs = [
+        (
+            "first",
+            format!("{}{filler}", &bases[250..]),
+            250..1500,
+            -250,
+        ),
+        (
+            "last",
+            format!("{filler}{}", &bases[..1280]),
+            0..1280,
+            filler.len() as i64,
+        ),
+    ];
+    let (mut fasta, mut fai, mut dict) = (String::new(), String::new(), String::new());
+    let mut reads = String::new();
+    for (name, bases, held, shift) in &contigs {
+        fasta += &format!(">{name}\n");
+        let length = bases.len();
+        fai += &format!(
+            "{name}\t{length}\t{}\t{length}\t{}\n",
+            fasta.len(),
+            length + 1
+        );
+        fasta += &format!("{bases}\n");
+        dict += &format!("@SQ\tSN:{name}\tLN:{length}\n");
+        for line in inputs.sam.lines().filter(|line| !line.starts_with('@')) {
+            let mut fields: Vec<String> = line.split('\t').map(str::to_string).collect();
+            let start: usize = fields[3].parse().unwrap();
+            // No read's reference span is more than three bases longer than the read.
+            if fields[2] == "chr1" && held.contains(&(start - 1)) && start + 102 <= held.end {
+                assert_eq!((fields[6].as_str(), fields[7].as_str()), ("*", "0"));
+                fields[2] = name.to_string();
+                fields[3] = (start as i64 + shift).to_string();
+                reads += &(fields.join("\t") + "\n");
+            }
+        }
+    }
+    let groups = (inputs.sam.lines()).filter(|line| line.starts_with("@RG"));
+    let groups: String = groups.map(|line| format!("{line}\n")).collect();
+    let sam = format!("@HD\tVN:1.6\tSO:coordinate\n{dict}{groups}{reads}");
+    std::fs::write(inputs.path("ref.fasta"), fasta).unwrap();
+    std::fs::write(inputs.path("ref.fasta.fai"), fai).unwrap();
+    std::fs::write(inputs.path("ref.dict"), format!("@HD\tVN:1.6\n{dict}")).unwrap();
+    let bam = inputs.bam("pieces", &sam, true);
+    // GATK 4.7.0.0's own records of these files: site, QUAL and each genotype's first fields. The
+    // largest size wraps in `ActivityProfile.findEndOfRegion`, so GATK cuts the regions at every
+    // locus, and loses and repeats calls.
+    let expected = [
+        (
+            "HaplotypeCaller",
+            5,
+            [
+                "first 50 A C 662.12 0/1:7,6:13:99:172,0,220 1/1:0,14:14:42:504,42,0",
+                "first 270 C G 1521.13 1/1:0,29:29:87:1066,87,0 0/1:12,15:27:99:469,0,364",
+                "first 508 TTG T 894.46 0/1:15,12:27:99:452,0,584 0/1:15,12:27:99:452,0,584",
+                "first 748 A ATGT 448.88 0/1:15,12:27:99:457,0,585 0/0:27,0:27:81:0,81,1214",
+                "first 950 T A 792.50 0/1:15,12:27:99:344,0,468 0/1:13,15:28:99:458,0,397",
+                "first 980 C G 691.50 0/1:15,11:26:99:314,0,466 0/1:15,13:28:99:387,0,468",
+                "last 261694 A C 2190.50 0/1:15,12:27:99:346,0,468 0/1:30,58:88:99:1854,0,838",
+                "last 261914 C G 1521.13 1/1:0,29:29:87:1066,87,0 0/1:12,15:27:99:469,0,364",
+                "last 262152 TTG T 894.46 0/1:15,12:27:99:452,0,584 0/1:15,12:27:99:452,0,584",
+                "last 262392 A ATGT 448.88 0/1:15,12:27:99:457,0,585 0/0:27,0:27:81:0,81,1214",
+                "last 262594 T A 618.50 0/1:13,9:22:99:256,0,403 0/1:11,12:23:99:372,0,335",
+                "last 262624 C G 362.50 0/1:8,5:13:99:158,0,241 0/1:7,7:14:99:214,0,230",
+            ]
+            .to_vec(),
+            [
+                "first 50 A C 662.12 0/1:7,6:13:99:172,0,220 1/1:0,14:14:42:504,42,0",
+                "first 270 C G 1069.13 1/1:0,20:20:60:727,60,0 0/1:8,11:19:99:356,0,222",
+                "first 950 T A 416.50 0/1:7,6:13:99:178,0,220 0/1:6,8:14:99:248,0,192",
+                "first 980 C G 540.50 0/1:12,9:21:99:247,0,380 0/1:13,10:23:99:303,0,400",
+                "first 980 C G 540.50 0/1:12,9:21:99:247,0,380 0/1:13,10:23:99:303,0,400",
+                "last 261694 A C 2190.50 0/1:15,12:27:99:346,0,468 0/1:30,58:88:99:1854,0,838",
+                "last 261914 C G 1069.13 1/1:0,20:20:60:727,60,0 0/1:8,11:19:99:356,0,222",
+                "last 262594 T A 242.50 0/1:5,3:8:90:90,0,155 0/1:4,5:9:99:162,0,131",
+                "last 262624 C G 211.50 0/1:5,3:8:90:90,0,155 0/1:5,4:9:99:131,0,162",
+                "last 262624 C G 211.50 0/1:5,3:8:90:90,0,155 0/1:5,4:9:99:131,0,162",
+            ]
+            .to_vec(),
+        ),
+        (
+            "Mutect2",
+            3,
+            [
+                "first 50 A C . 0/1:7,6:0.467 0/1:0,14:0.939",
+                "first 270 C G . 0/1:0,29:0.968 0/1:12,15:0.552",
+                "first 508 TTG T . 0/1:15,12:0.448 0/1:15,12:0.448",
+                "first 748 A ATGT . 0/1:15,12:0.448 0/1:27,0:0.034",
+                "first 950 T A . 0/1:15,12:0.448 0/1:13,15:0.533",
+                "first 980 C G . 0/1:15,11:0.428 0/1:15,13:0.467",
+                "last 261694 A C . 0/1:15,12:0.448 0/1:30,58:0.656",
+                "last 261914 C G . 0/1:0,29:0.968 0/1:12,15:0.552",
+                "last 262152 TTG T . 0/1:15,12:0.448 0/1:15,12:0.448",
+                "last 262392 A ATGT . 0/1:15,12:0.448 0/1:27,0:0.034",
+                "last 262594 T A . 0/1:13,9:0.416 0/1:11,12:0.520",
+                "last 262624 C G . 0/1:8,5:0.400 0/1:7,7:0.500",
+            ]
+            .to_vec(),
+            [
+                "first 50 A C . 0/1:7,6:0.467 0/1:0,14:0.939",
+                "first 270 C G . 0/1:0,20:0.955 0/1:8,11:0.572",
+                "first 950 T A . 0/1:7,6:0.466 0/1:6,8:0.563",
+                "first 980 C G . 0/1:12,9:0.435 0/1:13,10:0.440",
+                "first 980 C G . 0/1:12,9:0.435 0/1:13,10:0.440",
+                "last 261694 A C . 0/1:15,12:0.448 0/1:30,58:0.656",
+                "last 261914 C G . 0/1:0,20:0.955 0/1:8,11:0.572",
+                "last 262594 T A . 0/1:5,3:0.399 0/1:4,5:0.546",
+                "last 262624 C G . 0/1:5,3:0.400 0/1:5,4:0.454",
+                "last 262624 C G . 0/1:5,3:0.400 0/1:5,4:0.454",
+            ]
+            .to_vec(),
+        ),
+    ];
+    for (tool, fields, calls, wrapped) in expected {
+        for (size, calls) in [("50", &calls), ("300", &calls), ("2147483647", &wrapped)] {
+            let output = format!("{tool}.{size}");
+            let run = inputs.run(tool, &bam, &output, &["--max-assembly-region-size", size]);
+            assert_eq!(run.status, 0, "{output}: {}", run.stderr);
+            let records = inputs.records(&output).into_iter().map(|record| {
+                let columns: Vec<&str> = record.split('\t').collect();
+                let mut call = [0, 1, 3, 4, 5].map(|at| columns[at]).join(" ");
+                for genotype in &columns[9..] {
+                    let first: Vec<&str> = genotype.split(':').take(fields).collect();
+                    call += &format!(" {}", first.join(":"));
+                }
+                call
+            });
+            assert_eq!(&records.collect::<Vec<_>>(), calls, "{output}");
+        }
+    }
+}
