@@ -2519,6 +2519,22 @@ fn spark_logs_warnings(parser: &Parser) -> bool {
     !matches!(level.to_uppercase().as_str(), "ERROR" | "FATAL" | "OFF")
 }
 
+/// The partitions Disq reads a BAM in, which every shuffle after it keeps. Any other input counts
+/// as one.
+fn bam_partitions(parser: &Parser) -> usize {
+    let inputs = arguments(parser, "input");
+    let bam = |path: &&String| path.to_ascii_lowercase().ends_with(".bam");
+    let Some(input) = inputs.first().filter(bam) else {
+        return 1;
+    };
+    let length = std::fs::metadata(input).map_or(0, |file| file.len());
+    let size = scalar(parser, "bam-partition-size").and_then(|text| text.parse::<i64>().ok());
+    let nio = flag(parser, "use-nio");
+    gatk_engine::reads::disq_path_splits(length as i64, size.unwrap_or(0) as i32, nio)
+        .len()
+        .max(1)
+}
+
 /// A task's failure in an assembly tool, whose contig alignments are a cached RDD: the block
 /// manager logs what stopped that one first, under the number the tool's RDDs have reached.
 fn assembly_task_failure(parser: &Parser, cached_rdd: u32, message: &str) -> Thrown {
@@ -3434,12 +3450,13 @@ fn pathseq_filter_arguments(
         host_kmer_threshold: number_or(parser, "host-kmer-thresh", 1),
         filter_duplicates: flag(parser, "filter-duplicates"),
         reads_per_partition: number_or(parser, "filter-reads-per-partition", 200000),
+        partitions: bam_partitions(parser),
     })
 }
 
 /// `PSFilter.doFilter` and `PSFilterFileLogger.close`, which the try-with-resources runs before
 /// anything is written.
-fn pathseq_run_filter<P: Fn(usize) -> (u32, u32)>(
+fn pathseq_run_filter<P: Fn(usize, usize, usize) -> (u32, u32)>(
     parser: &Parser,
     tool: &str,
     records: Traversal<'_>,
@@ -3575,12 +3592,11 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
         &filter_arguments,
         |counts| {
             let paired = partitions(counts.paired);
-            let pairs = spark_repartition(paired);
-            let others = spark_repartition(partitions(counts.unpaired));
-            move |read| {
-                let batch = match read.checked_sub(counts.paired) {
-                    None => pairs(read / 2),
-                    Some(read) => paired + others(read),
+            let others = partitions(counts.unpaired);
+            move |read, from, item| {
+                let batch = match read < counts.paired {
+                    true => spark_repartition(from, item / 2, paired),
+                    false => paired + spark_repartition(from, item, others),
                 };
                 (batch as u32, read as u32)
             }
@@ -3722,7 +3738,7 @@ pub fn pathseq_filter_spark(parser: &Parser) -> Outcome {
         (&source, &intervals, &filter_reads),
         &contigs,
         &arguments,
-        |_| |read| (0, read as u32),
+        |_| |read, _, _| (0, read as u32),
     )?;
 
     let mut cleared = header.clone();
