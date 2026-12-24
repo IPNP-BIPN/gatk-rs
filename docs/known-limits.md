@@ -50,11 +50,10 @@ about 52 sites in picard-rs and 9 in htsjdk-rs.
 through its codecs' rules, with these gaps, none of them silent:
 
 - `VariantFiltration --mask`, BaseRecalibrator `--known-sites` and VariantEval `--strat-intervals` and
-  `--known-cnvs` read VCF, BCF, BED, interval_list, table and GFF3, through the index as GATK does.
-  The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
-  `PortLimitation`: `VariantFiltration --mask g.seg` is exit 0 in GATK 4.7.0.0 and exit 3 in the
-  port, and so are `g.refseq`, `g.pileup`, `g.counts.tsv`, `g.rd.txt` and `g.baf.txt`. Pileup
-  `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
+  `--known-cnvs` read VCF, BCF, BED, interval_list, table, GFF3, pileup, counts and SV evidence
+  as text, through the index as GATK does. The other codecs' files (RefSeq, SEG, MAF, GTF, `.config`,
+  binary evidence) are a `PortLimitation`: `VariantFiltration --mask g.seg` and `--mask g.refseq` are
+  exit 0 in GATK 4.7.0.0 and exit 3 in the port. Pileup `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
   a `PortLimitation`, since GATK prints it as `htsjdk.tribble.bed.FullBEDFeature@6b14e7fb`, a number
   that changes from run to run.
 - A line its codec refuses ends the run wherever it is in the side files still read whole, VariantEval

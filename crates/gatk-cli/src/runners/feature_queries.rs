@@ -6,6 +6,8 @@ use super::*;
 use crate::vcf_stream::{Body, Failure, LineReader, Met, Records};
 use gatk_engine::feature_reader::line_span;
 use gatk_tools::base_recalibrator::KnownSites;
+use gatk_tools::convert_counts_to_depth_file as counts;
+use gatk_tools::sv_evidence_text::{self, Kind};
 use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
 use gatk_tools::variant_filtration::Mask;
 use htsjdk_tribble::index::{self, TribbleIndex};
@@ -37,6 +39,11 @@ enum Codec {
     IntervalList(SamHeader),
     Table,
     Gff3,
+    /// Structural variant evidence as text.
+    Evidence(Kind),
+    /// `.counts.tsv`.
+    Counts,
+    Pileup,
     /// Another of GATK's, of a file without an index, which the first query refuses unread.
     Unindexed,
 }
@@ -60,7 +67,7 @@ fn unread_format(path: &str) -> Thrown {
         PORT_LIMITATION,
         format!(
             "{path} is in a format GATK reads and this port does not read here: only VCF, BCF, \
-             BED, interval_list, table and GFF3. This message is the port's own and not GATK's."
+             BED, interval_list, table, GFF3, pileup, counts and SV evidence as text. This message is the port's own and not GATK's."
         ),
     )
 }
@@ -410,6 +417,18 @@ impl FeatureQueries {
                 return Err(refused());
             }
             Codec::Gff3
+        } else if let Some(kind) = evidence_kind(path) {
+            let mut line = String::new();
+            let read = lines.next_line(&mut line).map_err(|_| refused())?;
+            if matches!(kind, Kind::Depth) && !(read && line.split('\t').count() >= 3) {
+                return Err(refused());
+            }
+            Codec::Evidence(kind)
+        } else if counts::can_decode(path) {
+            counts::read_counts(|line| lines.next_line(line)).map_err(|_| refused())?;
+            Codec::Counts
+        } else if gatk_engine::sam_pileup::can_decode(path) {
+            Codec::Pileup
         } else if unread_features(path).is_some() && !has_feature_index(path) {
             Codec::Unindexed
         } else if unread_features(path).is_some() {
@@ -506,7 +525,12 @@ impl FeatureQueries {
                         })
                     }))
                 }
-                Codec::Bed | Codec::IntervalList(_) | Codec::Table => {
+                Codec::Bed
+                | Codec::IntervalList(_)
+                | Codec::Table
+                | Codec::Evidence(_)
+                | Codec::Counts
+                | Codec::Pileup => {
                     let mut line = String::new();
                     Box::new(std::iter::from_fn(move || loop {
                         match lines.next_line(&mut line) {
@@ -742,6 +766,15 @@ impl Codec {
                 .map(|interval| interval.map(|one| (one.contig, one.start, one.end, None)))
                 .map_err(|error| Unread(error.class(), error.message(), line.to_string())),
             Codec::Table => table_locus(line),
+            Codec::Evidence(kind) => sv_evidence_text::decode(*kind, line)
+                .map(|record| record.map(|one| (one.contig, one.start, one.end, None)))
+                .map_err(|(class, message)| Unread(class, message, line.to_string())),
+            Codec::Counts => counts::decode_line(line)
+                .map(|count| count.map(|one| (one.contig, one.start, one.end, None)))
+                .map_err(|error| Unread(error.java_class, error.message, line.to_string())),
+            Codec::Pileup => gatk_engine::sam_pileup::decode(line)
+                .map(|one| Some((one.contig, one.position, one.position, None)))
+                .map_err(|error| Unread(error.java_class(), error.message(), line.to_string())),
             Codec::Vcf(_) | Codec::Gff3 | Codec::Unindexed => unreachable!("no line codec"),
         }
     }
@@ -763,7 +796,12 @@ impl Codec {
                     })
                 }))
             }
-            Codec::Bed | Codec::IntervalList(_) | Codec::Table => {
+            Codec::Bed
+            | Codec::IntervalList(_)
+            | Codec::Table
+            | Codec::Evidence(_)
+            | Codec::Counts
+            | Codec::Pileup => {
                 Box::new(text.lines().filter_map(|line| self.locus(line).transpose()))
             }
             // `Gff3Codec` holds its features until a `###` or the end, so it has read every line of
@@ -1264,8 +1302,16 @@ fn is_gff3(path: &str, lines: &mut LineReader) -> bool {
         && ["+", "-", ".", "?"].contains(&fields[6])
 }
 
-/// The features, by their class's simple name, of a codec that asks for no more than a name and is
-/// not read here.
+/// The evidence of structural variants the file holds as text.
+fn evidence_kind(path: &str) -> Option<Kind> {
+    let codec = gatk_tools::sv_feature_codecs::find(path)?;
+    match codec.encoding {
+        gatk_tools::sv_feature_codecs::Encoding::Text { .. } => Kind::of(codec.feature_type),
+        gatk_tools::sv_feature_codecs::Encoding::Bci => None,
+    }
+}
+
+/// The features, by their class's simple name, of a codec that asks for no more than a name.
 fn unread_features(path: &str) -> Option<&'static str> {
     if let Some(codec) = gatk_tools::sv_feature_codecs::find(path) {
         return Some(codec.feature_type);

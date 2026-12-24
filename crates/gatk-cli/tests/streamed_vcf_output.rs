@@ -261,6 +261,16 @@ fn features(format: &str) -> String {
         "gff3" => ("##gff-version 3.1.25\n", |at| {
             format!("chr1\tx\tgene\t{at}\t{}\t.\t+\t.\tID=g{at}\n", at + 1)
         }),
+        "pileup" => ("", |at| format!("chr1\t{at}\tA\t1\t.\tI\n")),
+        "counts.tsv" => (
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000000\n@RG\tID:GATKCopyNumber\tSM:a\n\
+             CONTIG\tSTART\tEND\tCOUNT\n",
+            |at| format!("chr1\t{at}\t{}\t3\n", at + 1),
+        ),
+        "rd.txt" => ("#Chr\tStart\tEnd\ta\n", |at| {
+            format!("chr1\t{}\t{}\t3\n", at - 1, at + 1)
+        }),
+        "baf.txt" => ("", |at| format!("chr1\t{}\t0.5\ta\n", at - 1)),
         _ => unreachable!("{format}"),
     };
     head.to_string() + &[20, 500_000, 900_000].map(line).concat()
@@ -316,7 +326,17 @@ fn masked(path: &impl Fn(&str) -> String, mask: &str) -> (i32, String, Vec<Strin
 fn a_mask_is_read_in_every_format() {
     let path = scratch("mask-formats");
     let write = |name: &str, bytes: &[u8]| std::fs::write(path(name), bytes).expect("a mask");
-    for format in ["vcf", "bed", "interval_list", "table", "gff3"] {
+    for format in [
+        "vcf",
+        "bed",
+        "interval_list",
+        "table",
+        "gff3",
+        "pileup",
+        "counts.tsv",
+        "rd.txt",
+        "baf.txt",
+    ] {
         let (name, text) = (format!("mask.{format}"), features(format));
         write(&name, text.as_bytes());
         index(&path(&name), &text);
@@ -338,6 +358,10 @@ fn a_mask_is_read_in_every_format() {
         "mask.interval_list",
         "mask.table",
         "mask.gff3",
+        "mask.pileup",
+        "mask.counts.tsv",
+        "mask.rd.txt",
+        "mask.baf.txt",
         "upper.BED",
         "mask.vcf.gz",
         "mask.bed.gz",
