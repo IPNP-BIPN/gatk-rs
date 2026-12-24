@@ -613,25 +613,28 @@ def as_mq_md5(path, raw):
 
 
 def md5_of_dated(path, raw):
-    """The `.md5` of a plain VCF whose header holds a command line's date, as the digest of what
-    `start-time` leaves of that VCF, or None.
+    """The `.md5` of a plain VCF or an uncompressed BCF whose header holds a command line's date, as
+    the digest of what `start-time` leaves of that file, or None.
 
-    So two of them agree where the files beside them do. None too for a VCF without a date, and for
+    So two of them agree where the files beside them do. None too for a file without a date, and for
     what is not the digest of the file beside it, a fault on either side: both are compared as written.
     """
     hashed = path.with_name(path.name[: -len(".md5")])
     if not hashed.is_file():
         return None
     body = hashed.read_bytes()
-    if not body.startswith(b"##fileformat=VCF") or raw[:32] != hashlib.md5(body).hexdigest().encode():
+    if not body.startswith((b"##fileformat=VCF", b"BCF")) or raw[:32] != hashlib.md5(body).hexdigest().encode():
         return None
-    if not COMMAND_LINE_DATE.search(body.decode("utf-8", "replace")):
+    masked = bcf_without_date(body)
+    if body.startswith(b"##"):
+        if not COMMAND_LINE_DATE.search(body.decode("utf-8", "replace")):
+            return None
+        if as_mq_filled(body) != body and note("as-mq-missing-element"):
+            body = as_mq_filled(body)
+        masked = COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", body.decode("utf-8", "replace")).encode()
+    if masked == body:
         return None
-    if as_mq_filled(body) != body and note("as-mq-missing-element"):
-        body = as_mq_filled(body)
-    text = body.decode("utf-8", "replace")
-    digest = hashlib.md5(COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", text).encode()).hexdigest()
-    return f"{digest}{raw[32:].decode('utf-8', 'replace')} (command line date masked)"
+    return f"{hashlib.md5(masked).hexdigest()}{raw[32:].decode('utf-8', 'replace')} (command line date masked)"
 
 
 BGZF_MAGIC = b"\x1f\x8b\x08\x04"
