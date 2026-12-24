@@ -7,7 +7,8 @@
     "renders each entry into docs/VALIDATION.md, links it from the tools it names, and stops",
     "reporting a compare rule as quarantined once an entry for that tool covers it. An entry whose",
     "rule no suite of its tools declares any more is refused, so a lifted quarantine cannot leave",
-    "its excuse behind."
+    "its excuse behind. An entry with no `tools` covers every tool on which the measurements say one of",
+    "its rules, masks of a covering array or a replay, fired."
   ],
   "limits": [
     {
@@ -208,6 +209,7 @@
         "AnnotateVcfWithBamDepth",
         "ApplyVQSR",
         "BQSRPipelineSpark",
+        "BaseRecalibratorSpark",
         "BwaSpark",
         "CalculateGenotypePosteriors",
         "CollectAllelicCountsSpark",
@@ -641,6 +643,110 @@
         "On x86-64 GATK differs from itself with `-XX:-UseLibmIntrinsic` in 6 and 20 lines of",
         "`filteringStats.tsv` and in 30 and 28 of the 66 orientation priors, and in no call; the port",
         "(c123148a8) differs from GATK as it is in 5 and 19, in 0 and 4, and in no call."
+      ]
+    },
+    {
+      "id": "picard-clock",
+      "title": "Picard's metrics, headers, log lines and Tribble indexes carry the wall clock",
+      "rules": [
+        "picard-rs:run_array:start-time",
+        "picard-rs:run_array:line-prefixes",
+        "picard-rs:run_array:error-log-time",
+        "picard-rs:run_array:tribble-time"
+      ],
+      "verdict": "byte-identical outside a metrics file's `# Started on` line, the `##fileDate` line of the VCFs that ExtractFingerprint, IdentifyContaminant and GtcToVcf write, the `Generated on:` line of CreateExtendedIlluminaManifest's report, an htsjdk log line's date and time of day, and a Tribble index's record of when the file beside it was last modified",
+      "proof": [
+        "Picard 3.5.0's `CommandLineProgram` takes `new Date()` as a run starts and writes it as `# Started on`",
+        "(lines 214 and 216); `FingerprintUtils` (97) and `GtcToVcf` (555) put `new Date()` in `##fileDate`,",
+        "`CreateExtendedIlluminaManifest` (263) in `Generated on:`; htsjdk 5.0.0's `Log` (184) heads a line",
+        "with `yyyy-MM-dd HH:mm:ss`, and its `AbstractIndex` (262 and 281) writes `Files.getLastModifiedTime` of",
+        "the file it indexes. picard-rs's CI runs Picard twice on one row for each of the first three",
+        "(`tools/coverage/prove_masks.py`): the answers differ without the mask and agree with it. The",
+        "index's stamp was measured the same way on VcfFormatConverter's row 0, by a witness not in that CI",
+        "yet; `array-wall-clock`'s witnesses prove GATK's here."
+      ]
+    },
+    {
+      "id": "picard-log-frame",
+      "title": "A tool that answers on standard error answers between the lines Picard wraps every run in",
+      "tools": [
+        "CheckFingerprint",
+        "CheckIlluminaDirectory"
+      ],
+      "rules": [
+        "picard-rs:run_array:stderr-frame",
+        "picard-rs:run_array:run-frame"
+      ],
+      "verdict": "byte-identical in every line the tool logs; the bracketed command, host and elapsed-time lines, the memory footer, the help pointer, the start-up log and the frames of a stack trace are set aside",
+      "proof": [
+        "Picard 3.5.0's `CommandLineProgram` prints `new Date()`, the user, the host and the JVM before a run",
+        "(lines 253 and 268), then the elapsed minutes and `Runtime.totalMemory()` (292 and 293).",
+        "`stderr-frame` takes those lines off an answer that is a tool's standard error, `run-frame` off the log",
+        "of a run that ends in a code of its own (CheckFingerprint's EXIT_CODE_WHEN_EXPECTED_SAMPLE_NOT_FOUND).",
+        "picard-rs's CI proves the first (`tools/coverage/prove_masks.py`, CheckTerminatorBlock's row 0): two",
+        "runs of Picard differ without the mask and agree with it. The second was measured the same way, on",
+        "CheckFingerprint asked for a sample the genotypes lack, by a witness not in that CI yet."
+      ]
+    },
+    {
+      "id": "picard-hash-order",
+      "title": "Picard prints some sets in the order of a `HashSet` of enum constants",
+      "rules": [
+        "picard-rs:run_array:hashset-order"
+      ],
+      "verdict": "byte-identical once the listed names are put in alphabetical order: a metrics header's METRIC_ACCUMULATION_LEVEL, and the data types that CheckIlluminaDirectory misses or fakes; everything else is compared as written",
+      "proof": [
+        "An enum constant's hash is its identity hash, which the JVM draws, and a `HashSet` is walked in the",
+        "order of its hashes: `METRIC_ACCUMULATION_LEVEL` is one (htsjdk's `CollectionUtil.makeSet`, 57).",
+        "picard-rs's CI proves the mask (`tools/coverage/prove_masks.py`): Picard runs CollectInsertSizeMetrics'",
+        "row 1 as it is and with one hash for every object (`-XX:hashCode=2`), and the headers differ without",
+        "the mask and agree with it."
+      ]
+    },
+    {
+      "id": "picard-charts",
+      "title": "picard-rs's charts are drawn by scripts of its own",
+      "decision": true,
+      "tools": [
+        "CollectAlignmentSummaryMetrics",
+        "CollectBaseDistributionByCycle",
+        "CollectGcBiasMetrics",
+        "CollectInsertSizeMetrics",
+        "CollectMultipleMetrics",
+        "CollectRrbsMetrics",
+        "CollectWgsMetricsWithNonZeroCoverage",
+        "MeanQualityByCycle",
+        "QualityScoreDistribution"
+      ],
+      "rules": [
+        "picard-rs:run_array:pdf-pages"
+      ],
+      "verdict": "a decision, not an instability: a chart is compared by the number and the size of its pages and not by what is drawn on them; the metrics it is drawn from are compared byte for byte",
+      "proof": [
+        "Picard draws its PDFs with R scripts of its own, and picard-rs with rewrites of them on ggplot2 that",
+        "are given the same arguments (its docs/plots.md). The page is therefore not Picard's, on purpose.",
+        "`array-r-plots` is the same decision for GATK's plots."
+      ]
+    },
+    {
+      "id": "picard-log-exp-cpu",
+      "title": "The sign of a LOD score that comes to zero depends on the CPU's Math",
+      "decision": true,
+      "tools": [
+        "CrosscheckFingerprints",
+        "CrosscheckReadGroupFingerprints"
+      ],
+      "rules": [
+        "picard-rs:run_array:fdlibm-math"
+      ],
+      "verdict": "a decision: on every CPU the port writes what Picard writes with Java's own fdlibm, which HotSpot uses on arm64; Picard's default on x86-64 prints `-0` for some LOD scores where that gives `0`, or the reverse",
+      "proof": [
+        "The Java specification lets `Math.log10`, `log`, `exp` and `pow` be off by one ulp, HotSpot's x86-64",
+        "intrinsics use that, and fdlibm gives StrictMath's values (htsjdk-rs decision 0052). A row of Picard's",
+        "tests that differs is run once more by the same Picard, on the same machine, with those intrinsics",
+        "off, and counts as this rule's only if the port then agrees with it byte for byte. Between Picard's own two",
+        "answers on these rows the one thing that changes is the sign of a zero in LOD_SCORE,",
+        "LOD_SCORE_TUMOR_NORMAL or LOD_SCORE_NORMAL_TUMOR: no other digit and no verdict of a comparison."
       ]
     }
   ],

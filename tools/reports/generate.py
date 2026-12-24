@@ -25,6 +25,8 @@ Every number is read from a committed source, and a number that no source holds 
 * test resources, from `tools/coverage/test_resources/measured.json`: of the invocations the
   reference's `*IntegrationTest.java` make (`tools/coverage/test_resources.py`), how many the port
   answered identically, and how many were excluded in writing or could not be read statically;
+* what the comparisons of the covering arrays and of the replayed tests set aside, rule by rule, with
+  the rows of the replay each rule went over, from the same measurements;
 * whether the tool meets ROADMAP.md's "What 100% repro means", criterion by criterion.
 
     python3 tools/reports/generate.py            # writes docs/VALIDATION.md
@@ -107,7 +109,11 @@ def gather():
     measured_file = json.loads(MEASURED.read_text())
     measured = measured_file.get("tools", {})
     t3 = measured_file.get("t3", {})
-    replayed = json.loads(REPLAYED.read_text()).get("tools", {}) if REPLAYED.exists() else None
+    replayed_file = json.loads(REPLAYED.read_text()) if REPLAYED.exists() else {}
+    # GATK's tests (`tools`), and Picard's for the Picard tools carried here (`picard`, from
+    # `picard_tests.py`): each section is measured, or not, on its own.
+    replayed = replayed_file.get("tools")
+    replayed_picard = replayed_file.get("picard", {}).get("tools")
     # The stronger arrays, measured on the critical path only: `t3` beside the t=2 `tools`.
     stronger = {key: value for key, value in measured_file.items() if re.fullmatch(r"t\d+", key)}
     for level in (measured, *stronger.values()):
@@ -123,8 +129,8 @@ def gather():
                        # Absent from GATK's frozen replay, a GATK tool is one no integration test
                        # names. A Picard tool is measured by the replay of Picard's own tests, here
                        # or in the port that carries it, and is not measured until then.
-                       "tests": None if replayed is None else (
-                           replayed.get(name, {}) if entry["origin"] == "gatk" else replayed.get(name))}
+                       "tests": (None if replayed is None else replayed.get(name, {})) if entry["origin"] == "gatk"
+                       else (None if replayed_picard is None else replayed_picard.get(name))}
     for suite in manifest["suites"]:
         records, files, per_tool = count_suite(suite)
         for name in suite.get("tools", []):
@@ -164,6 +170,7 @@ def gather():
         for name, value in port.get("tests", {}).items():
             if name in tools and tools[name]["port"] == path.stem:
                 tools[name]["tests"] = value
+                tools[name]["rule_kinds"] = (path.stem, port.get("normalisations", {}))
     for name, value in measured.items():
         if name in tools and tools[name]["coverage"] is None:
             tools[name]["coverage"] = value
@@ -173,17 +180,26 @@ def gather():
         recorded = [entry.get("normalised") for entry in (tool["coverage"] or {}, tool["t3"]) if entry is not None]
         fired = None if None in recorded else sorted(set().union(*recorded))
         tool["normalised"] = fired
-        if "rule_kinds" in tool:
-            port, kinds = tool["rule_kinds"]
-            tool["quarantine"].update(f"{port}:run_array:{rule}" for rule in fired or () if kinds.get(rule) != "decode")
-        else:
-            tool["quarantine"].update(f"run_array:{rule}" for rule in fired or () if NORMALISATIONS[rule][0] == "mask")
+        # rule: whether an array's row went through it, and how many of the replayed tests' did. The
+        # replay reads an answer with the arrays' rules, so a limit holds for both.
+        tool["aside"] = aside = {}
+        port, kinds = tool.get("rule_kinds", (None, {rule: kind for rule, (kind, *_) in NORMALISATIONS.items()}))
+        replayed_rules = (tool["tests"] or {}).get("normalised", {})
+        for rule in {*(fired or ()), *replayed_rules}:
+            if kinds.get(rule) != "decode":
+                aside[f"{port}:run_array:{rule}" if port else f"run_array:{rule}"] = (
+                    rule in (fired or ()), replayed_rules.get(rule, 0))
+        tool["quarantine"].update(aside)
     for level in sorted(stronger, key=lambda key: int(key[1:])):
         for name, value in stronger[level].items():
             if name in tools:
                 tools[name]["stronger"] = value
     limits = json.loads(LIMITS.read_text())["limits"]
     for limit in limits:
+        if "tools" not in limit:
+            limit["tools"] = sorted(name for name, tool in tools.items() if not tool["aside"].keys().isdisjoint(limit["rules"]))
+            if not limit["tools"]:
+                raise SystemExit(f"limits.json: {limit['id']} names no tool, and its rules fired on none")
         for name in limit["tools"]:
             tool = tools[name]
             # A covering-array mask fires only on the rows that write its file, so one that did not
@@ -199,6 +215,11 @@ def gather():
 def whole(coverage):
     """Whether every row of the committed array matched."""
     return bool(coverage) and coverage.get("matched") == coverage.get("rows") and not coverage.get("older")
+
+
+def replay_masks_unmeasured(tests):
+    """Whether a tool's tests were not replayed, or by a replay that did not record its masks: not "none"."""
+    return tests is None or bool(tests.get("replayed")) and "normalised" not in tests
 
 
 def missing(tool, held):
@@ -221,7 +242,7 @@ def missing(tool, held):
     fuzz = tool["fuzz"]
     if not fuzz or fuzz.get("diverged", 0):
         gaps.append("fuzzer")
-    if coverage and tool.get("normalised") is None:
+    if coverage and tool.get("normalised") is None or tests and replay_masks_unmeasured(tests):
         gaps.append("masks unmeasured")
     if tool["quarantine"]:
         gaps.append("quarantine")
@@ -261,6 +282,26 @@ def tests_text(value, port):
     text = f"{value['matched']}/{value['replayed']}"
     notes = [f"{value[k]} {k}" for k in ("excluded", "unextracted", "inapplicable") if value.get(k)]
     return text + (f" ({', '.join(notes)})" if notes else "")
+
+
+def aside_table(tools, limits):
+    """Every mask of the covering arrays and of the replayed tests: where it fired, and its limit."""
+    lines = ["| rule | covering arrays | replayed tests, rows | limit |", "|---|---|---|---|"]
+    for rule in sorted({rule for tool in tools.values() for rule in tool["aside"]}):
+        over = {name: tool["aside"][rule] for name, tool in sorted(tools.items()) if rule in tool["aside"]}
+        arrays = [name for name, (in_array, _) in over.items() if in_array]
+        rows = {name: count for name, (_, count) in over.items() if count}
+        unread = [name for name in over if replay_masks_unmeasured(tools[name]["tests"])]
+        replayed = [f"{sum(rows.values())}: " + ", ".join(f"{n} {c}" for n, c in rows.items())] if rows else []
+        replayed += ["not measured" + ("" if unread == list(over) else f" for {', '.join(unread)}")] if unread else []
+        of = {limit["id"]: set(limit["tools"]) for limit in limits if rule in limit.get("rules", [])}
+        bare = sorted(set(over) - set().union(*of.values()))
+        held = [f"[{i}](#{i})" for i, names in of.items() if names & set(over)]
+        held += [f"**none for {', '.join(bare)}**"] if bare else []
+        lines.append(f"| `{rule}` | {', '.join(arrays) or '-'} "
+                     f"| {'; '.join(replayed) or '-'} "
+                     f"| {', '.join(held)} |")
+    return lines
 
 
 def fixture_summary(entry):
@@ -323,8 +364,8 @@ def render(inventory, tools, fixtures, limits):
         "`tests` is the reference's integration tests replayed on both sides, `t=2` and `t=3` the "
         "covering arrays (t=3 on the critical path only), `held-out` an argument no array varies, "
         "`fuzzer` the differential fuzzer, `quarantine` a field set aside (a `run_array:` entry is one "
-        "of the covering array's own masks, declared in `tools/coverage/run_array.py`), and `masks "
-        "unmeasured` a covering array whose run did not record which masks fired. A criterion nothing "
+        "of the masks of the covering arrays, or of the replayed tests, declared in `tools/coverage/run_array.py`), and `masks "
+        "unmeasured` a covering array or a replay whose run did not record which masks fired. A criterion nothing "
         "has measured is not met.",
         "",
         "HUNDRED",
@@ -382,6 +423,15 @@ def render(inventory, tools, fixtures, limits):
     lines[lines.index("HUNDRED")] = (
         f"**{complete} of {len(tools)} tools are at 100%: {complete - same_calls} bit-identical, "
         f"{same_calls} with the same calls under a listed decision.**")
+    replays = [tool["tests"] for tool in tools.values() if (tool["tests"] or {}).get("replayed")]
+    unread = sum(map(replay_masks_unmeasured, replays))
+    lines.extend(["", "## What the comparisons set aside", "",
+                  "Every declared mask that changed something on a covering array, or on the replay of the "
+                  "reference's own tests, with the rows of the replay it went over. Those rows are an upper bound: "
+                  "a mask that changed both sides alike is counted too. *Not measured* is a replay that has not "
+                  f"recorded its masks, as for {unread} of the {len(replays)} tools with replayed rows. A tool the last "
+                  "column names has no limit for the rule: the rule stands in its **quarantined** column and "
+                  "keeps it from 100%.", "", *aside_table(tools, limits)])
     lines.extend(["", "## Known limits", "", "From `tools/reports/limits.json`.", ""])
     for limit in limits:
         lines.extend([f"### {limit['id']}", "", f"**{limit['title']}.** Tools: "

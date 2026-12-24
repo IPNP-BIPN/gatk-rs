@@ -201,7 +201,8 @@ def main(argv):
             print(f"{'proven    ' if proven else 'NOT PROVEN'} {limit['id']} on {report['host']}"
                   f"{', no witness for ' + ', '.join(unproven) if unproven else ''}: {verdicts}", flush=True)
         for limit in limits:
-            rules = {r for r in limit.get("rules", []) if not r.startswith("run_array:")}
+            # A sibling port's masks (`picard-rs:run_array:<rule>`) are proven in its own CI.
+            rules = {r for r in limit.get("rules", []) if "run_array:" not in r}
             if not rules or options.limit and limit["id"] not in options.limit:
                 continue
             suites = [s for s in manifest["suites"]
