@@ -6930,7 +6930,7 @@ fn left_align_header(
     } else {
         header_in.samples.clone()
     };
-    samples.sort();
+    samples.sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
     update_header_contig_lines(parser, htsjdk_vcf::header::VcfHeader { lines, samples })
 }
 
@@ -9137,7 +9137,9 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     .unwrap_or_else(|_| file.header.lines.clone());
     // `new VCFHeader(headerLines, vcfSamples)` with `getSortedSampleSet`: a TreeSet, so the sample
     // columns come out sorted whatever order the input had.
-    header.samples.sort();
+    header
+        .samples
+        .sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
     for key in ["AC", "AF", "AN"] {
         // A set: the input's line stays beside a standard one that differs from it.
         if let Some(standard) = htsjdk_vcf::standard_header_lines::standard_info_line(key) {
@@ -18804,7 +18806,7 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
             Vec::new()
         } else {
             let mut names = file.header.samples.clone();
-            names.sort();
+            names.sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
             names
         };
     if samples.is_empty()
@@ -20445,7 +20447,7 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
         }
     }
     let mut samples = file.header.samples.clone();
-    samples.sort();
+    samples.sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
     samples.dedup();
     let mut header = VcfHeader {
         lines: unique.clone(),
@@ -20927,7 +20929,7 @@ fn variant_eval_report_run(
         )
         .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?
     };
-    samples_for_evaluation.sort();
+    samples_for_evaluation.sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
 
     let select_expressions = arguments(parser, "selectExps");
     let select_names = arguments(parser, "selectNames");
@@ -20993,7 +20995,7 @@ fn variant_eval_report_run(
         .iter()
         .flat_map(|input| input.file.header.samples.iter().cloned())
         .collect();
-    driving_samples.sort();
+    driving_samples.sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
     driving_samples.dedup();
     let pedigree = match argument(parser, "pedigree") {
         Some(path) => read_sample_db(&path)?,
@@ -22127,7 +22129,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         }
     }
     let mut samples = file.header.samples.clone();
-    samples.sort();
+    samples.sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
     samples.dedup();
     let mut header = VcfHeader {
         lines: unique,
@@ -27584,7 +27586,9 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
             }
         }
     }
-    header.samples.sort();
+    header
+        .samples
+        .sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
     header.lines.extend(default_tool_vcf_header_lines(
         parser,
         "FilterVariantTranches",
@@ -28589,7 +28593,9 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
             header.lines.push(line);
         }
     }
-    header.samples.sort();
+    header
+        .samples
+        .sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
     header.samples.dedup();
     header
         .lines
@@ -28982,7 +28988,9 @@ fn sv_stratify_run(parser: &Parser, stream: bool) -> Outcome {
     {
         header.lines.push(strat_line);
     }
-    header.samples.sort();
+    header
+        .samples
+        .sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
     header.samples.dedup();
     // One writer per file, in the order they were created: `default` first, then each stratum.
     let mut writers: Vec<(String, String, Vec<htsjdk_vcf::variant::VariantContext>)> = match &prefix
@@ -30374,7 +30382,9 @@ impl<'p> SvClusterWalker<'p> {
         // `createHeader`: the input's lines, the reference's contigs, and the tool's own lines.
         let mut header = driving.header();
         let index_dictionary = driving_index_dictionary(&header);
-        header.samples.sort();
+        header
+            .samples
+            .sort_by(|a, b| gatk_engine::java_hash::compare_strings(a, b));
         header.samples.dedup();
         header
             .lines
