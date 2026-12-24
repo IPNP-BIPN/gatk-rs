@@ -603,8 +603,12 @@ struct Plan {
     order: Vec<usize>,
     /// Per position in `order`.
     start: Vec<usize>,
-    /// Per position in `order`, the later positions whose snapshot it takes.
-    saves: Vec<Vec<usize>>,
+    /// Per position in `order` that resumes, the snapshot it resumes from.
+    slot: Vec<usize>,
+    /// Per position in `order`, the columns it takes a snapshot of, ascending, and which.
+    saves: Vec<Vec<(usize, usize)>>,
+    /// How many snapshots are held at once at most.
+    slots: usize,
     /// Every distinct haplotype byte, and each haplotype's bytes as indices into it.
     distinct: Vec<u8>,
     codes: Vec<Vec<u8>>,
@@ -625,18 +629,38 @@ impl Plan {
         }
         // The closest earlier position starting at or before this one's start computed (or was
         // given) that column, and every position in between starts later, so shares it.
-        let mut saves = vec![Vec::new(); order.len()];
+        let mut resumed = vec![Vec::new(); order.len()];
         for k in 1..order.len() {
             if start[k] > 0 {
                 let source = (0..k)
                     .rev()
                     .find(|&l| start[l] <= start[k])
                     .expect("position 0 starts at 0");
-                saves[source].push(k);
+                resumed[source].push(k);
             }
         }
-        for later in &mut saves {
-            later.sort_by_key(|&k| start[k]);
+        // A snapshot is held from the haplotype that takes it to the last one that resumes from it:
+        // one that starts where this one does resumes from this one's own.
+        let (mut slot, mut saves) = (vec![0; order.len()], vec![Vec::new(); order.len()]);
+        let (mut free, mut slots) = (Vec::new(), 0);
+        for k in 0..order.len() {
+            let mut last = start[k] > 0;
+            resumed[k].sort_by_key(|&later| start[later]);
+            for &later in &resumed[k] {
+                if start[later] == start[k] {
+                    slot[later] = slot[k];
+                    last = false;
+                } else {
+                    slot[later] = free.pop().unwrap_or_else(|| {
+                        slots += 1;
+                        slots - 1
+                    });
+                    saves[k].push((start[later], slot[later]));
+                }
+            }
+            if last {
+                free.push(slot[k]);
+            }
         }
         let mut distinct: Vec<u8> = Vec::new();
         let codes = haplotypes
@@ -657,7 +681,9 @@ impl Plan {
         Plan {
             order,
             start,
+            slot,
             saves,
+            slots,
             distinct,
             codes,
         }
@@ -688,10 +714,8 @@ fn lanes<const N: usize>(
     let width = haplotypes.iter().map(|h| h.len()).max().unwrap_or(0) + 1;
     space.previous.resize(width, Cell::ZERO);
     space.current.resize(width, Cell::ZERO);
-    if space.snapshots.len() < haplotypes.len() {
-        space
-            .snapshots
-            .resize_with(haplotypes.len(), Snapshot::default);
+    if space.snapshots.len() < plan.slots {
+        space.snapshots.resize_with(plan.slots, Snapshot::default);
     }
     for chunk in order.chunks(N) {
         sweep(plan, haplotypes, reads, out, chunk, &mut space);
@@ -750,7 +774,7 @@ fn sweep<const N: usize>(
             }
         }
     }
-    for snapshot in &mut space.snapshots[..haplotypes.len()] {
+    for snapshot in &mut space.snapshots[..plan.slots] {
         snapshot.cells.resize(longest + 1, Cell::ZERO);
         snapshot.partial.resize(N, 0.0);
     }
@@ -763,15 +787,10 @@ fn sweep<const N: usize>(
         let start = plan.start[k];
         let saves = &plan.saves[k];
         let initial = initial_condition() / haplotype.len() as f64;
-        let restore = std::mem::take(&mut space.snapshots[k]);
-        // A later haplotype resuming at this one's own start takes the snapshot this one was given.
-        for &later in saves {
-            if plan.start[later] == start {
-                let snapshot = &mut space.snapshots[later];
-                snapshot.cells.copy_from_slice(&restore.cells);
-                snapshot.partial.copy_from_slice(&restore.partial);
-            }
-        }
+        let restore = match start {
+            0 => Snapshot::default(),
+            _ => std::mem::take(&mut space.snapshots[plan.slot[k]]),
+        };
         let (mut previous, mut current) =
             (&mut space.previous[..width], &mut space.current[..width]);
         previous.fill(Cell {
@@ -790,15 +809,12 @@ fn sweep<const N: usize>(
             // The saves come in column order; an empty read's row-zero sum passes no snapshots,
             // since nothing resumes from it.
             let record = !snapshots.is_empty();
-            for &later in saves.iter().filter(|_| record) {
-                let column = plan.start[later];
-                if column > from {
-                    for cell in &row[next..=column] {
-                        total += cell.m[lane] + cell.x[lane];
-                    }
-                    next = column + 1;
-                    snapshots[later].partial[lane] = total;
+            for &(column, slot) in saves.iter().filter(|_| record) {
+                for cell in &row[next..=column] {
+                    total += cell.m[lane] + cell.x[lane];
                 }
+                next = column + 1;
+                snapshots[slot].partial[lane] = total;
             }
             for cell in &row[next..] {
                 total += cell.m[lane] + cell.x[lane];
@@ -844,11 +860,8 @@ fn sweep<const N: usize>(
                 *cell = next;
                 left = next;
             }
-            for &later in saves {
-                let column = plan.start[later];
-                if column > start {
-                    space.snapshots[later].cells[i + 1] = current[column];
-                }
+            for &(column, slot) in saves {
+                space.snapshots[slot].cells[i + 1] = current[column];
             }
             std::mem::swap(&mut previous, &mut current);
             for (lane, &r) in chunk.iter().enumerate() {
@@ -863,6 +876,8 @@ fn sweep<const N: usize>(
                 }
             }
         }
-        space.snapshots[k] = restore;
+        if start > 0 {
+            space.snapshots[plan.slot[k]] = restore;
+        }
     }
 }

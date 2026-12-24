@@ -510,7 +510,7 @@ fn haplotypes_sharing_prefixes_give_each_pairs_own_bits() {
             .map(|_| bases[next(4) as usize])
             .collect();
         let mut haplotypes = vec![base.clone()];
-        for _ in 0..next(12) {
+        for _ in 0..next(40) {
             let mut h = haplotypes[next(haplotypes.len() as u64) as usize].clone();
             match next(4) {
                 0 => {
