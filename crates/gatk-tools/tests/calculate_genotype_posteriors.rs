@@ -17,8 +17,8 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::calculate_genotype_posteriors::{
-    apply, dirichlet_multinomial, get_dirichlet_prior, gls_to_pls, Allele, Genotype, Options,
-    Record,
+    apply, calculate_posterior_probs, dirichlet_multinomial, get_dirichlet_prior, gls_to_pls,
+    record_from_vc, Allele, Genotype, Options, Record, Refused,
 };
 use std::collections::BTreeMap;
 
@@ -94,6 +94,7 @@ fn records(vcf: &str) -> Vec<Record> {
                         .split(['/', '|'])
                         .map(|value| value.parse().expect("an allele index"))
                         .collect(),
+                    filtered: false,
                     depth: get("DP").map(|value| value.parse().expect("a depth")),
                     gq: get("GQ").map(|value| value.parse().expect("a GQ")),
                     likelihoods: get("PL").map(|value| {
@@ -564,6 +565,7 @@ fn an_uninformative_hom_ref_is_a_no_call() {
         genotypes: vec![Genotype {
             sample: "s".to_string(),
             alleles: vec![0, 0],
+            filtered: false,
             gq: Some(0),
             depth: Some(4),
             likelihoods: Some(vec![0, 0, 0]),
@@ -575,14 +577,9 @@ fn an_uninformative_hom_ref_is_a_no_call() {
         ignore_input_samples_for_missing_resources: true,
         ..Options::default()
     };
-    let called = &gatk_tools::calculate_genotype_posteriors::calculate_posterior_probs(
-        &record,
-        &[],
-        0,
-        &options,
-    )
-    .expect("counts")
-    .genotypes[0];
+    let called = &calculate_posterior_probs(&record, &[], 0, &options)
+        .expect("counts")
+        .genotypes[0];
     let no_call = gatk_tools::calculate_genotype_posteriors::NO_CALL;
     assert_eq!(called.alleles, vec![no_call, no_call]);
     assert_eq!(called.posteriors, Some(vec![0, 0, 0]));
@@ -608,7 +605,7 @@ fn a_resource_with_one_count_for_two_alternates_is_refused() {
         .into(),
         genotypes: Vec::new(),
     };
-    let refusal = gatk_tools::calculate_genotype_posteriors::calculate_posterior_probs(
+    let refusal = calculate_posterior_probs(
         &record,
         std::slice::from_ref(&record),
         0,
@@ -678,7 +675,7 @@ fn a_callsets_counts_are_read_or_refused_as_gatk_does() {
             ),
         ),
     ] {
-        let record = codec(info, alternates);
+        let record = codec(info, alternates).expect("a record");
         let mut counts = BTreeMap::new();
         let added = gatk_tools::calculate_genotype_posteriors::add_allele_counts(
             &mut counts,
@@ -713,16 +710,103 @@ fn a_resource_whose_reference_disagrees_is_refused() {
         attributes: BTreeMap::new(),
         genotypes: Vec::new(),
     };
-    let refusal = gatk_tools::calculate_genotype_posteriors::calculate_posterior_probs(
-        &record("A"),
-        &[record("C")],
-        0,
-        &Options::default(),
-    )
-    .expect_err("two references");
+    let refusal = calculate_posterior_probs(&record("A"), &[record("C")], 0, &Options::default())
+        .expect_err("two references");
     assert_eq!(
         refusal.message("chr20"),
         "The provided variant file(s) have inconsistent references for the same position(s) at \
          chr20:100, C* vs. A*"
+    );
+}
+
+/// The two genotypes of one record as they are written, with their PL, and the record's `PG`; or
+/// what refuses the record.
+fn posteriors(columns: &str) -> Result<(Vec<String>, Vec<i32>), String> {
+    let text = format!(
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\n\
+         1\t5\t.\t{}\n",
+        columns.replace(' ', "\t")
+    );
+    let file = gatk_engine::feature_reader::read_vcf(&text).expect("a VCF");
+    let mut vc = file.records[0].clone();
+    let called = record_from_vc(&vc)
+        .and_then(|record| calculate_posterior_probs(&record, &[], 10, &Options::default()))
+        .map_err(|refusal: Refused| format!("{}: {}", refusal.class(), refusal.message("1")))?;
+    called.write_into(&mut vc);
+    let written = |genotype: &htsjdk_vcf::variant::Genotype| {
+        let alleles: Vec<String> = (genotype.alleles.iter())
+            .map(|allele| allele.display_string())
+            .collect();
+        format!("{} {:?}", alleles.join("/"), genotype.pl)
+    };
+    Ok((
+        vc.genotypes.iter().map(written).collect(),
+        called.prior.unwrap_or_default(),
+    ))
+}
+
+/// Genotypes that are not two alleles with a likelihood for each pair, and counts that are none.
+/// GATK 4.7.0.0 was run on the haploid ones.
+#[test]
+fn an_odd_genotype_is_called_or_refused_as_gatk_does() {
+    for (columns, expected) in [
+        // Three values under one allele are a diploid's.
+        (
+            "A G . . . GT:PL 1:90,60,0 0/1:90,0,90",
+            ["G/G Some([90, 60, 0])", "A/G Some([90, 0, 90])"],
+        ),
+        // A `PP` without a `PL` is called at its own ploidy.
+        (
+            "A G . . . GT:PP 0:0,90,120 0/1:90,0,90",
+            ["A None", "A/G None"],
+        ),
+        // The best genotype holds `<NON_REF>`.
+        (
+            "A G,<NON_REF> . . . GT:PL 0/1:90,90,90,90,90,0 0/1:90,0,90,90,90,90",
+            [
+                "A/A Some([0, 0, 0, 0, 0, 0])",
+                "A/G Some([90, 0, 90, 90, 90, 90])",
+            ],
+        ),
+        // Without data a hom-ref and a no-call lose their fields; half a no-call keeps them.
+        (
+            "A G . . . GT:DP:GQ:PL 0/0:0:0:0,30,60 ./0:0:0:0,30,60",
+            ["A/A None", "A/A Some([0, 30, 60])"],
+        ),
+    ] {
+        let (genotypes, _) = posteriors(columns).expect(columns);
+        assert_eq!(genotypes, expected, "{columns}");
+    }
+    let ploidy = "java.lang.IllegalStateException: Genotype posteriors not yet implemented for \
+                  ploidy != 2";
+    let number = |text| format!("java.lang.NumberFormatException: For input string: \"{text}\"");
+    for (columns, expected) in [
+        ("A G . . . GT:PL 0:0,10 1:10,0", ploidy.to_string()),
+        (
+            "A G . . . GT:PL 0/0/1:9,0,9,9 0/0:0,9,9",
+            ploidy.to_string(),
+        ),
+        (
+            "A G . . . GT:PL 0:0,10 0/1:10,0,10",
+            "java.lang.IllegalStateException: Likelihoods not of correct size: expected 3, \
+             observed 2"
+                .to_string(),
+        ),
+        ("A G . . MLEAC=. GT ./. ./.", number(".")),
+        ("A G . . AC=x GT ./. ./.", number("x")),
+        ("A G . . AN=. GT ./. ./.", number(".")),
+        ("A G . . AN=1.5 GT ./. ./.", number("1.5")),
+    ] {
+        assert_eq!(posteriors(columns), Err(expected), "{columns}");
+    }
+    // The alleles of a filtered genotype are not counted.
+    let prior = |columns| posteriors(columns).expect(columns).1;
+    assert_eq!(
+        prior("A G . . . GT:FT 1/1:q 1/1:q"),
+        prior("A G . . . GT ./. ./.")
+    );
+    assert_ne!(
+        prior("A G . . . GT:FT 1/1:PASS 1/1:PASS"),
+        prior("A G . . . GT:FT 1/1:q 1/1:q")
     );
 }

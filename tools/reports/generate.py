@@ -196,6 +196,10 @@ def gather():
                 tools[name]["stronger"] = value
     limits = json.loads(LIMITS.read_text())["limits"]
     for limit in limits:
+        if "tools" not in limit:
+            limit["tools"] = sorted(name for name, tool in tools.items() if not tool["aside"].keys().isdisjoint(limit["rules"]))
+            if not limit["tools"]:
+                raise SystemExit(f"limits.json: {limit['id']} names no tool, and its rules fired on none")
         for name in limit["tools"]:
             tool = tools[name]
             # A covering-array mask fires only on the rows that write its file, so one that did not

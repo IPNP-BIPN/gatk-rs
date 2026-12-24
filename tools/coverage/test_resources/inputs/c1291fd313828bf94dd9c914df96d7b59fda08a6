@@ -1,0 +1,3 @@
+HG00096	/work/out/testExplicitIndicesInSampleNameMap_vcfs4/HG00096.g.vcf
+HG00268	/work/out/testExplicitIndicesInSampleNameMap_vcfs4/HG00268.g.vcf	/work/out/testExplicitIndicesInSampleNameMap_indices3/HG00268.g.vcf.idx
+NA19625	/work/out/testExplicitIndicesInSampleNameMap_vcfs4/NA19625.g.vcf

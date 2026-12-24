@@ -424,17 +424,9 @@ fn add_datum(
     let complexity = assembly_complexity::annotate_with_event_maps(
         vc, fragments, haplotypes, false,
     )
-    .map_err(|e| match e {
-        assembly_complexity::ComplexityError::NoCarrier => {
-            runtime("java.util.NoSuchElementException", "No value present")
-        }
-        assembly_complexity::ComplexityError::NullPointer => {
-            runtime("java.lang.NullPointerException", "null")
-        }
-        assembly_complexity::ComplexityError::NoReference => runtime(
-            "java.lang.IndexOutOfBoundsException",
-            "no reference haplotype",
-        ),
+    .map_err(|e| {
+        let (class, message) = e.thrown();
+        runtime(class, message)
     })?;
     let tumor_reads = read_vectors(
         vc,

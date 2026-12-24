@@ -106,6 +106,8 @@ pub enum AlignmentError {
     BadTrim(&'static str),
     /// `SmithWatermanJavaAligner.align`: "Non-null, non-empty sequences are required".
     EmptySequence,
+    /// What Java, htsjdk or an interval refuses around the alignment: its class and its message.
+    Java(&'static str, String),
 }
 
 impl AlignmentError {
@@ -126,12 +128,14 @@ impl AlignmentError {
                     .to_string()
             }
             AlignmentError::Builder(error) => error.message().to_string(),
+            AlignmentError::Java(_, message) => message.clone(),
         }
     }
 
     pub fn class(&self) -> &'static str {
         match self {
             AlignmentError::Builder(error) => error.java_class(),
+            AlignmentError::Java(class, _) => class,
             _ => "java.lang.IllegalArgumentException",
         }
     }

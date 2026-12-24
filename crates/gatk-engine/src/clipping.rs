@@ -196,46 +196,45 @@ impl ClippingOp {
         header: Option<&SamHeader>,
     ) -> Result<BamRecord, ClipError> {
         match algorithm {
-            ClippingRepresentation::WriteNs => {
-                let mut copy = record.clone();
-                self.write_ns(&mut copy);
-                Ok(copy)
-            }
-            ClippingRepresentation::WriteQ0s => {
-                let mut copy = record.clone();
-                self.write_q0s(&mut copy);
-                Ok(copy)
-            }
-            ClippingRepresentation::WriteNsQ0s => {
-                let mut copy = record.clone();
-                self.write_ns(&mut copy);
-                self.write_q0s(&mut copy);
-                Ok(copy)
-            }
             ClippingRepresentation::HardclipBases => {
                 hard_clip_bases(record, self.start, self.stop, header)
             }
-            ClippingRepresentation::SoftclipBases => self.soft_clip_bases(record.clone()),
             ClippingRepresentation::RevertSoftclippedBases => {
                 revert_softclipped_bases(record, header)
             }
+            _ => self.apply_owned(algorithm, record.clone(), header),
         }
     }
 
-    /// [`ClippingOp::apply`] to a read the caller hands over, which a hard or a soft clip cuts in
-    /// place.
+    /// [`ClippingOp::apply`] to a read the caller hands over, changed in place by all but the
+    /// reverting of its soft clips.
     pub fn apply_owned(
         &self,
         algorithm: ClippingRepresentation,
-        record: BamRecord,
+        mut record: BamRecord,
         header: Option<&SamHeader>,
     ) -> Result<BamRecord, ClipError> {
         match algorithm {
+            ClippingRepresentation::WriteNs => {
+                self.write_ns(&mut record);
+                Ok(record)
+            }
+            ClippingRepresentation::WriteQ0s => {
+                self.write_q0s(&mut record);
+                Ok(record)
+            }
+            ClippingRepresentation::WriteNsQ0s => {
+                self.write_ns(&mut record);
+                self.write_q0s(&mut record);
+                Ok(record)
+            }
             ClippingRepresentation::HardclipBases => {
                 hard_clip_bases_owned(record, self.start, self.stop, header)
             }
             ClippingRepresentation::SoftclipBases => self.soft_clip_bases(record),
-            _ => self.apply(algorithm, &record, header),
+            ClippingRepresentation::RevertSoftclippedBases => {
+                revert_softclipped_bases(&record, header)
+            }
         }
     }
 
@@ -250,16 +249,14 @@ impl ClippingOp {
 
     fn write_ns(&self, record: &mut BamRecord) {
         // Nucleotide.N.encodeAsByte() is upper-case N.
-        let mut bases = record.read_bases.clone();
-        self.overwrite(&mut bases, b'N');
-        record.read_bases = bases;
+        self.overwrite(&mut record.read_bases, b'N');
         // `setBases` leaves htsjdk's record stale even when no base changed, so its tags are
         // written again from the sorted list rather than from the bytes read.
         record.tags.forget_raw();
     }
 
     fn write_q0s(&self, record: &mut BamRecord) {
-        let mut quals = record.base_qualities.clone();
+        let mut quals = std::mem::take(&mut record.base_qualities);
         self.overwrite(&mut quals, 0);
         read::set_base_qualities(record, quals);
         // `setBaseQualities`, stale whatever it set, as `setBases` in `write_ns`.
@@ -645,9 +642,9 @@ fn reference_clip_op(
     Ok(Some(ClippingOp { start, stop }))
 }
 
-/// [`ReadClipper::clip_read`] of a read the caller hands over, for one op: in place for a hard or a
-/// soft clip.
-fn clip_read_owned(
+/// [`ReadClipper::clip_read`] of a read the caller hands over, for one op. Several are as many
+/// calls: a read left without a base stays the same empty one.
+pub fn clip_read_owned(
     read: BamRecord,
     header: Option<&SamHeader>,
     op: ClippingOp,

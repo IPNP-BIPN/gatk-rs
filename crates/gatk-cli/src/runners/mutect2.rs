@@ -698,7 +698,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             gatk_tools::reference_confidence_model::SomaticRefConfidence::from_min_af(min_af),
     };
     let feature_input = |name: &str| match argument(parser, name) {
-        Some(path) => resource(parser, &path, &traversal, stream),
+        Some(path) => resource(parser, &path, stream),
         None => Ok(Default::default()),
     };
     let resources = m2::Resources {
@@ -1137,28 +1137,32 @@ fn reaches(spans: &[(i32, i32)], start: i32, end: i32) -> bool {
 
 /// `--germline-resource` or `--panel-of-normals`, each record kept only for what Mutect2 asks of it
 /// ([`m2::slim`]). A chromosome of gnomAD is five million records, and `FeatureDataSource` decodes
-/// only the ones its index finds near a query: with `near` and a tabix index, so does this. Else the
-/// records that can overlap the traversal are held.
-fn resource(
-    parser: &Parser,
-    path: &str,
-    traversal: &[gatk_engine::interval::SimpleInterval],
-    near: bool,
-) -> Result<m2::Resource, Thrown> {
+/// only the ones its index finds near a query, and so does this: with `near` and a tabix index, from
+/// one reading of the file.
+fn resource(parser: &Parser, path: &str, near: bool) -> Result<m2::Resource, Thrown> {
     // Opened twice: once for the loci's activity, once for the regions called behind them.
     let indexed = || near.then(|| IndexedResource::open(path)).flatten();
     if let (Some(first), Some(second)) = (indexed(), indexed()) {
         return Ok(m2::Resource::near([Box::new(first), Box::new(second)]));
     }
-    if !super::has_feature_index(path) {
-        super::SideVariants::open(parser, "Mutect2", path)?;
-        let refusal = super::feature_queries::unindexed(path).message;
-        return Ok(m2::Resource::Unindexed(refusal.unwrap_or_default()));
-    }
-    let records = super::records_near(parser, "Mutect2", path, traversal, |record| {
-        Ok(m2::slim(record.clone()))
-    })?;
-    Ok(m2::Resource::held(records))
+    let queries = || -> Result<std::cell::RefCell<Box<m2::Query>>, Thrown> {
+        // The queries borrow the input for as long as the run asks: two leaks per resource.
+        let input = Box::leak(Box::new(super::SideVariants::open(
+            parser, "Mutect2", path,
+        )?));
+        let mut lookup = input.lookup(super::Calls::Skipped).for_reads();
+        Ok(std::cell::RefCell::new(Box::new(
+            move |contig, start, end| {
+                (lookup.query(contig, start, end))
+                    .map_err(|thrown| (thrown.exception, thrown.message.unwrap_or_default()))?;
+                let found = lookup.over(contig, start.into(), end.into());
+                Ok((found.into_iter())
+                    .map(|record| m2::slim(record.clone()))
+                    .collect())
+            },
+        )))
+    };
+    Ok(m2::Resource::Queried([queries()?, queries()?]))
 }
 
 /// A tabix-indexed VCF read from wherever Mutect2's loci are.
@@ -1185,7 +1189,9 @@ impl IndexedResource {
         Some(IndexedResource {
             path: path.to_string(),
             index: index.into_iter().collect(),
-            file: Box::leak(Box::new(htsjdk_vcf::reader::read_vcf(&header).ok()?)),
+            file: Box::leak(Box::new(
+                gatk_engine::feature_reader::read_vcf(&header).ok()?,
+            )),
             header_lines,
             contig: String::new(),
             records: None,

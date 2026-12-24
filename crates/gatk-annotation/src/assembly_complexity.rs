@@ -72,8 +72,22 @@ pub enum ComplexityError {
     NoCarrier,
     /// `NullPointerException`: a haplotype without an event map, or a read with no best allele.
     NullPointer,
-    /// `IndexOutOfBoundsException`: reference mode over a matrix without a reference haplotype.
+    /// `getAllele(-1)`: reference mode over a matrix without a reference haplotype.
     NoReference,
+}
+
+impl ComplexityError {
+    /// The class and message GATK stops with.
+    pub fn thrown(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::NoCarrier => ("java.util.NoSuchElementException", "No value present"),
+            Self::NullPointer => ("java.lang.NullPointerException", "null"),
+            Self::NoReference => (
+                "java.lang.IllegalArgumentException",
+                "the index cannot be negative: -1",
+            ),
+        }
+    }
 }
 
 /// The three arrays, `Triple<int[], int[], double[]>`: `getLeft()` is `HEC`, `getMiddle()` is

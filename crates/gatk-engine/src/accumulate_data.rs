@@ -122,7 +122,12 @@ impl AccumulateError {
     pub fn class(&self) -> &'static str {
         match self {
             AccumulateError::NoTumorLogOdds => "java.lang.NullPointerException",
-            AccumulateError::Record(_) => "java.lang.IllegalArgumentException",
+            AccumulateError::Record(RecordError::AlleleDepthsMismatched) => {
+                "java.lang.IllegalArgumentException"
+            }
+            AccumulateError::Record(RecordError::IndexOutOfBounds { .. }) => {
+                "java.lang.IndexOutOfBoundsException"
+            }
         }
     }
 
@@ -131,8 +136,11 @@ impl AccumulateError {
             AccumulateError::NoTumorLogOdds => {
                 "Cannot read the array length because \"tumorLogOdds\" is null".to_string()
             }
-            AccumulateError::Record(_) => {
+            AccumulateError::Record(RecordError::AlleleDepthsMismatched) => {
                 "tumorADs must have one entry per allele including the ref allele".to_string()
+            }
+            AccumulateError::Record(RecordError::IndexOutOfBounds { index, length }) => {
+                format!("Index {index} out of bounds for length {length}")
             }
         }
     }

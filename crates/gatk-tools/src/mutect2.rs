@@ -174,21 +174,23 @@ pub struct Resources {
     pub panel_of_normals: Resource,
 }
 
-/// The [`Resources`]' records overlapping a region, for its calls.
+/// The [`Resources`]' records overlapping a region, for its calls. They are looked up in the order
+/// of the regions, before it is known whether the region has a call: GATK asks at a call only, so a
+/// refusal is one where the records are used and nowhere else.
 struct RegionRecords {
-    germline: Vec<VariantContext>,
-    panel_of_normals: Vec<VariantContext>,
+    germline: Result<Vec<VariantContext>, Mutect2Error>,
+    panel_of_normals: Result<Vec<VariantContext>, Mutect2Error>,
 }
 
 impl Resources {
-    fn of(&self, span: &SimpleInterval) -> Result<RegionRecords, Mutect2Error> {
+    fn of(&self, span: &SimpleInterval) -> RegionRecords {
         let records = |resource: &Resource| {
             resource.overlapping(Asker::Genotyping, &span.contig, span.start, span.end)
         };
-        Ok(RegionRecords {
-            germline: records(&self.germline)?,
-            panel_of_normals: records(&self.panel_of_normals)?,
-        })
+        RegionRecords {
+            germline: records(&self.germline),
+            panel_of_normals: records(&self.panel_of_normals),
+        }
     }
 }
 
@@ -579,10 +581,7 @@ fn call_variants_with(
                         let rows =
                             region_out.map(|_| crate::hc_region::assembly_region_rows(region));
                         handed_out += 1;
-                        let records = match resources.of(region.span()) {
-                            Ok(records) => records,
-                            Err(error) => return Some(Err(Stopped::Failed(error))),
-                        };
+                        let records = resources.of(region.span());
                         Some(Ok((
                             traversed,
                             region_loci,
@@ -1034,7 +1033,7 @@ impl Found {
         };
         for germline in found {
             let frequencies = attribute_as_double_list(&germline, "AF", 0.0)
-                .map_err(|message| failure("java.lang.NumberFormatException", message))?;
+                .map_err(|error| failure(error.class(), error.message()))?;
             let germline_ref = &germline.alleles[0];
             for (index, frequency) in frequencies.iter().enumerate() {
                 if *frequency < arguments.max_population_af {
@@ -1077,9 +1076,13 @@ pub enum Resource {
     /// The records near the last locus each asker asked about, from a file each reads as its loci
     /// advance.
     Near(Box<[std::cell::RefCell<Near>; 2]>),
-    /// A file without an index, and what the first query of it throws.
-    Unindexed(String),
+    /// The records of another file, each asker's own queries of it.
+    Queried([std::cell::RefCell<Box<Query>>; 2]),
 }
+
+/// `FeatureContext.getValues`: the records over a locus or a span, or the class and the message of
+/// what the query throws.
+pub type Query = dyn FnMut(&str, i32, i32) -> Result<Vec<VariantContext>, (&'static str, String)>;
 
 /// Who asks a [`Resource`]: `isActive` runs ahead of genotyping.
 #[derive(Clone, Copy)]
@@ -1226,8 +1229,9 @@ impl Resource {
     ) -> Result<Vec<VariantContext>, Mutect2Error> {
         match self {
             Resource::Held(held) => Ok(held.overlapping(contig, start, end)),
-            Resource::Unindexed(message) => {
-                Err(failure(crate::main_entry::USER_EXCEPTION, message.clone()))
+            Resource::Queried(queries) => {
+                (queries[asker as usize].borrow_mut())(contig, start, end)
+                    .map_err(|(class, message)| failure(class, message))
             }
             Resource::Near(near) => near[asker as usize]
                 .borrow_mut()
@@ -1261,11 +1265,11 @@ impl Held {
 
 /// `Mutect2Engine.getAttributeAsDoubleList(vc, key, default)`: each value of the attribute, `.`
 /// as the default; nothing when the attribute is absent.
-fn attribute_as_double_list(
+pub fn attribute_as_double_list(
     vc: &VariantContext,
     key: &str,
     default: f64,
-) -> Result<Vec<f64>, String> {
+) -> Result<Vec<f64>, htsjdk_vcf::attributes::AttributeError> {
     let Some(text) = vc
         .attributes
         .iter()
@@ -1279,8 +1283,7 @@ fn attribute_as_double_list(
             if value == "." {
                 Ok(default)
             } else {
-                crate::variant_recalibrator_model::java_parse_double(value)
-                    .ok_or_else(|| format!("For input string: \"{value}\""))
+                gatk_engine::variant_getters::java_double(value)
             }
         })
         .collect()
@@ -1370,7 +1373,7 @@ fn germline_alt_allele_frequencies(
     for vc in germline {
         let indices = allele_indices(all_alleles, &vc.alleles)?;
         let alt_frequencies = attribute_as_double_list(vc, "AF", default)
-            .map_err(|message| failure("java.lang.NumberFormatException", message))?;
+            .map_err(|error| failure(error.class(), error.message()))?;
         if alt_frequencies.len() != vc.alleles.len() - 1 {
             continue;
         }
@@ -2110,7 +2113,8 @@ fn call_mutations(
             |values: Vec<f64>| Value::List(values.into_iter().map(Value::Double).collect());
         // `getNegativeLogPopulationAFAnnotation`, from `featureContext.getValues(germline, loc)`:
         // the region's records that START at the call, not every one overlapping it.
-        let germline: Vec<&VariantContext> = (records.germline.iter())
+        let found = records.germline.as_ref().map_err(Clone::clone)?;
+        let germline: Vec<&VariantContext> = (found.iter())
             .filter(|vc| vc.start == i64::from(merged.start))
             .collect();
         let frequencies =
@@ -2154,7 +2158,8 @@ fn call_mutations(
             ));
         }
         // `featureContext.getValues(pon, mergedVC.getStart())`: a panel record STARTING there.
-        if (records.panel_of_normals.iter()).any(|vc| vc.start == i64::from(merged.start)) {
+        let panel = records.panel_of_normals.as_ref().map_err(Clone::clone)?;
+        if panel.iter().any(|vc| vc.start == i64::from(merged.start)) {
             vc.attributes.push(("PON".to_string(), Value::Bool(true)));
         }
         vc.genotypes = GenotypesContext::new(genotypes(

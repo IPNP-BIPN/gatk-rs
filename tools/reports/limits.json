@@ -7,7 +7,8 @@
     "renders each entry into docs/VALIDATION.md, links it from the tools it names, and stops",
     "reporting a compare rule as quarantined once an entry for that tool covers it. An entry whose",
     "rule no suite of its tools declares any more is refused, so a lifted quarantine cannot leave",
-    "its excuse behind."
+    "its excuse behind. An entry with no `tools` covers every tool on which the measurements say one of",
+    "its rules, masks of a covering array or a replay, fired."
   ],
   "limits": [
     {
@@ -38,12 +39,23 @@
         "did). Measured 2026-12-21 with the same jar on native arm64: seven runs with `--cpus 1` wrote one",
         "set of hashes, eight with 4 wrote three, and every 1-CPU run differed from every 4-CPU one on",
         "129 of 215 lines. The proof (`tools/reports/prove_limits.py`) therefore runs the dump once as",
-        "it is and once under HotSpot's other generator (`-XX:hashCode=0`): what moves is what identity",
-        "hashes decide. No port can be byte-identical to a reference its machine's CPUs change."
+        "it is and once with one hash for every object (`-XX:hashCode=2`): what moves is what identity",
+        "hashes decide. No port can be byte-identical to a reference its machine's CPUs change. The",
+        "arrays' mask is proven the same way, on HaplotypeCaller's row 7."
       ],
       "java_options": [
         "",
-        "-XX:+UnlockExperimentalVMOptions -XX:hashCode=0"
+        "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+      ],
+      "witness": [
+        {
+          "tool": "HaplotypeCaller",
+          "row": 7,
+          "java_options": [
+            "",
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+          ]
+        }
       ]
     },
     {
@@ -97,10 +109,21 @@
         "runs at `local[4]` gave eleven sets of bits and ranks 6 and 7; two identical runs in one",
         "container wrote HDF5 panels differing in 268 bytes (#1270). `docs/a-rank-is-not-a-byte.md`,",
         "`docs/spark-parallel.md`, suites `create-read-count-panel-of-normals`,",
-        "`create-read-count-panel-rank` and `create-read-count-panel-arpack`."
+        "`create-read-count-panel-rank` and `create-read-count-panel-arpack`. The witness runs one",
+        "array row with 1 and with 4 CPUs (`tools/reports/prove_limits.py`)."
       ],
       "rules": [
         "run_array:panel-solver"
+      ],
+      "witness": [
+        {
+          "tool": "CreateReadCountPanelOfNormals",
+          "row": 0,
+          "cpus": [
+            1,
+            4
+          ]
+        }
       ]
     },
     {
@@ -128,10 +151,17 @@
       "proof": [
         "BWA's serialiser writes in-process pointers through JNI, which address-space layout",
         "randomisation moves on every run: one reference built twice in one process gives two images",
-        "of the same length differing in nine bytes. `docs/pointers-that-reach-the-output.md`."
+        "of the same length differing in nine bytes. `docs/pointers-that-reach-the-output.md`. The",
+        "witness builds the image of one array row twice (`tools/reports/prove_limits.py`)."
       ],
       "rules": [
         "run_array:bwa-image-addresses"
+      ],
+      "witness": [
+        {
+          "tool": "BwaMemIndexImageCreator",
+          "row": 0
+        }
       ]
     },
     {
@@ -145,10 +175,17 @@
         "Two reference runs on the same input wrote 134 files of which 133 are identical; what",
         "differs is the fragment and `genomicsdb_meta` file names (a UUID, a thread id and the wall",
         "clock), `Date` in `vcfheader.vcf` and the absolute path in `__array_schema.tdb` (suite",
-        "`genomicsdb-import`, #1400)."
+        "`genomicsdb-import`, #1400). The witness imports one array row twice",
+        "(`tools/reports/prove_limits.py`)."
       ],
       "rules": [
         "run_array:genomicsdb-names"
+      ],
+      "witness": [
+        {
+          "tool": "GenomicsDBImport",
+          "row": 0
+        }
       ]
     },
     {
@@ -191,6 +228,7 @@
         "FilterMutectCalls",
         "FilterVariantTranches",
         "FilterVcf",
+        "FindBreakpointEvidenceSpark",
         "FixVcfHeader",
         "FlowFeatureMapper",
         "FuncotateSegments",
@@ -250,10 +288,19 @@
         "VCF's or a MAF's header ends in `Date=` and `ZonedDateTime.now()`, log4j heads a line with",
         "`%d{HH:mm:ss.SSS}` and htsjdk's `Log` with `yyyy-MM-dd HH:mm:ss`, and a Tribble index records",
         "`Files.getLastModifiedTime` of the file it indexes, which the row has just written. Each witness",
-        "row below is the reference run twice in the pinned image by `tools/reports/prove_limits.py`: what",
-        "it wrote differs, and what the array compares does not. The `source` and `GATKCommandLine` lines of",
+        "below, an array row or one of GATK's own tests, is the reference run twice in the pinned image by",
+        "`tools/reports/prove_limits.py`: the two answers differ with one of the masks left out, and agree",
+        "with it. The `source` and `GATKCommandLine` lines of",
         "a MAF change places with that date, and no mask hides it: the array computes the order GATK's",
-        "`HashSet` gives them from their own texts and refuses the other (`maf-header-order`)."
+        "`HashSet` gives them from their own texts and refuses the other (`maf-header-order`).",
+        "`FermiLiteAssemblyHandler` rounds two readings of `System.currentTimeMillis` to seconds, and",
+        "`AlignedAssemblyOrExcuse` writes them to the `--breakpoint-intervals` file. On",
+        "`StructuralVariationDiscoveryPipelineSparkIntegrationTest#testSVDiscoverPipelineRunnableLocal`,",
+        "x86-64, 2026-12-22, GATK wrote `produced 7 contigs in 1 secs.` and the port `in 0 secs.`: nothing",
+        "else differed, and the count of contigs is still compared. An assembly that short reads 0 twice",
+        "on one machine, so its witness gives the second run a sliver of a CPU, and both JVMs four",
+        "processors to count: under emulation the test's two assemblies took 0 and 0 seconds with 4 CPUs,",
+        "1 and 1 with 0.4, 3 and 2 with 0.2, and nothing else moved."
       ],
       "witness": [
         {
@@ -262,11 +309,8 @@
         },
         {
           "tool": "PileupSpark",
-          "row": 2
-        },
-        {
-          "tool": "HaplotypeCaller",
-          "row": 8
+          "row": 2,
+          "exit": 3
         },
         {
           "tool": "FuncotateSegments",
@@ -282,44 +326,20 @@
         },
         {
           "tool": "GatherVcfs",
-          "row": 3
-        }
-      ]
-    },
-    {
-      "id": "array-spark-task",
-      "title": "A Spark refusal names the task, stage and TID the scheduler reached",
-      "tools": [
-        "BQSRPipelineSpark",
-        "BwaSpark",
-        "CollectAllelicCountsSpark",
-        "CpxVariantReInterpreterSpark",
-        "DiscoverVariantsFromContigAlignmentsSAMSpark",
-        "ExtractSVEvidenceSpark",
-        "HaplotypeCallerSpark",
-        "MarkDuplicatesSpark",
-        "PileupSpark",
-        "PrintVariantsSpark",
-        "ReadsPipelineSpark",
-        "RevertSamSpark",
-        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
-      ],
-      "rules": [
-        "run_array:error-spark-task"
-      ],
-      "verdict": "byte-identical in the refusal's message; the task, stage and TID numbers in front of it are set aside",
-      "proof": [
-        "`Executor` logs `Exception in task <p>.<a> in stage <s>.<a> (TID <n>)`, numbered by the",
-        "partitions `local[*]` cut and the jobs run before, so by the host's CPU count. The",
-        "witness runs the reference twice with 1 and 4 CPUs (`tools/reports/prove_limits.py`)."
-      ],
-      "witness": [
+          "row": 3,
+          "exit": 4
+        },
         {
-          "tool": "PileupSpark",
-          "row": 2,
+          "tool": "FindBreakpointEvidenceSpark",
+          "test": "FindBreakpointEvidenceSparkIntegrationTest#testFindBreakpointRunnableLocal",
+          "index": 0,
           "cpus": [
-            1,
-            4
+            4,
+            0.05
+          ],
+          "java_options": [
+            "-XX:ActiveProcessorCount=4",
+            "-XX:ActiveProcessorCount=4"
           ]
         }
       ]
@@ -341,22 +361,26 @@
         "CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an",
         "enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a",
         "`HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the",
-        "reference twice (`tools/reports/prove_limits.py`), LocalAssembler's second time under HotSpot's",
-        "other identity-hash generator (`-XX:hashCode=0`): on native x86-64 eight runs with the same CPUs",
+        "reference twice (`tools/reports/prove_limits.py`), the second time with one identity",
+        "hash for every object (`-XX:hashCode=2`): on native x86-64 eight runs with the same CPUs",
         "drew one order (run 50627869058, AMD EPYC 9V74), and so did runs with 1 and with 4 CPUs (run",
         "50667221613, Xeon 8573C)."
       ],
       "witness": [
         {
           "tool": "CollectF1R2Counts",
-          "row": 0
+          "row": 0,
+          "java_options": [
+            "",
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+          ]
         },
         {
           "tool": "LocalAssembler",
           "row": 0,
           "java_options": [
             "",
-            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=0"
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
           ]
         }
       ]
@@ -374,9 +398,28 @@
         "arm64 (Java 17.0.21.1): the command of `DepthOfCoverageIntegrationTest`'s",
         "`testGeneListAllGenesCompletelyCoveredByIntervals`, run seven times, as it is, twice, and with",
         "`-XX:+UnlockExperimentalVMOptions -XX:hashCode=N` for N = 5 (the default), 0, 2, 3 and 1. The first",
-        "three give one order of `sample_gene_summary` and each of the other four an order of its own: gene",
-        "SLC35E2B's 1425331 comes before its 1530856, and after it with N = 1. Sorted, the rows of all seven",
-        "are the same. The same jar on x86-64 gives another order again, of the same rows."
+        "three give one order of `sample_gene_summary` and each of the other four an order of its own.",
+        "With N = 2, which gives every object the same hash, all six files GATK writes are byte for byte the",
+        "port's (d97b05b66). Sorted, the rows of all seven are the same. The same jar on x86-64 gives",
+        "another order again, of the same rows."
+      ]
+    },
+    {
+      "id": "permutect-shuffle",
+      "title": "Mutect2 cuts a Permutect dataset's large read sets by a shuffle without a seed",
+      "tools": [
+        "Mutect2"
+      ],
+      "verdict": "the calls, their statistics and the F1R2 counts are the reference's; of a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` the port keeps as many reads as GATK, another draw, as between two runs of GATK. Nothing is masked, so the replays of `testDreamTumorNormal[2]`, `[3]` and `[7]` stay differences. The last digits of `filteringStats.tsv` in those tests, and of the orientation model in `[7]`, are `host-libm`'s",
+      "proof": [
+        "`FeaturizedReadSets` (line 80 at 4.7.0.0) calls `Collections.shuffle` on the reads and gives it no",
+        "generator. Run 51222987938, x86-64: each step of `testDreamTumorNormal[2]` is replayed after the",
+        "steps before it, so GATK runs one and the same Mutect2 command once for each, in a JVM of its own.",
+        "Line 91 of its dataset, the numbers of one read, begins `4 60 31 1 1 28 73 358` in the first,",
+        "`1 60 29 0 1 30 71 318` in the second and `4 60 30 1 0 19 82 121` in the third. The port draws from",
+        "a seed of its own and writes `4 60 31 1 0 41 60 209` each time. Of what Mutect2 itself writes in",
+        "`[2]`, `[3]` and `[7]` the dataset alone differs. broadinstitute/gatk#9591 (open) gives the shuffle",
+        "a seeded generator."
       ]
     },
     {
@@ -540,7 +583,19 @@
         "gatk-rs-oracle:4.7.0.0 (x86-64, Temurin 17.0.19) writes -16.521042908945788 for read V:10;",
         "the same jar on arm64 (eclipse-temurin:17-jre, 17.0.21.1, native) writes -16.521042908945844,",
         "which is the port's, and the two Java runs differ on no other line of the matrix's 104.",
-        "The reference does not reproduce itself across CPUs, so no port can match both."
+        "The reference does not reproduce itself across CPUs, so no port can match both. The witness",
+        "runs one array row on x86-64 as it is and with `-XX:DisableIntrinsic=_dlog10`, which makes",
+        "HotSpot compute what it does on arm64 (`tools/reports/prove_limits.py`)."
+      ],
+      "witness": [
+        {
+          "tool": "HaplotypeBasedVariantRecaller",
+          "row": 14,
+          "java_options": [
+            "",
+            "-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10"
+          ]
+        }
       ]
     },
     {
@@ -549,7 +604,8 @@
       "decision": true,
       "tools": [
         "HaplotypeCaller",
-        "Mutect2"
+        "Mutect2",
+        "RampedHaplotypeCaller"
       ],
       "verdict": "a decision: on every CPU the port writes what GATK writes on arm64, and on x86-64 with HotSpot's log10 intrinsic off; GATK's default on x86-64 differs from both on isolated lines, which nothing masks",
       "proof": [
@@ -560,100 +616,38 @@
         "Mutect2, chr20 at 30x (run 51103554407): one line of 98,399, chr20:29328067, whose ECNTH is 6",
         "in GATK on x86-64 and 1 on arm64. GATK 4.7.0.0 on x86-64 run with",
         "`-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10` writes the port's line at",
-        "each of them. Upstream declined StrictMath for its cost (broadinstitute/gatk#8338)."
+        "each of them. Upstream declined StrictMath for its cost (broadinstitute/gatk#8338).",
+        "RampedHaplotypeCaller, `testOfframp[0]` (2026-12-24, x86-64 image, GATK as it is, GATK with that",
+        "option, and the port at c123148a8): the calls are the same in all three. Of the 11,835 lines of the",
+        "off-ramp file, 227 of the port's are not those of GATK as it is, and each of them is the line that",
+        "GATK writes with the option."
+      ]
+    },
+    {
+      "id": "host-libm",
+      "title": "The last digits of FilterMutectCalls' and LearnReadOrientationModel's learned priors depend on the machine's exp, log and pow",
+      "tools": [
+        "FilterMutectCalls",
+        "LearnReadOrientationModel"
+      ],
+      "verdict": "the calls are the same; the learned priors differ from their 12th digit on. Nothing is masked, so the replays of `testDreamTumorNormal[2]` and `[7]` stay differences",
+      "proof": [
+        "The Java specification lets Math.exp, log and pow be off by one ulp. On x86-64 HotSpot has a stub",
+        "for each; on arm64 its exp and pow are fdlibm's. The port takes the platform's exp and pow. Both",
+        "tools iterate to their priors, which carries that ulp into printed digits.",
+        "Measured 2026-12-24 on what `testDreamTumorNormal[2]` and `[7]` give the two tools. On arm64, GATK",
+        "4.7.0.0 with `-XX:DisableIntrinsic=_dexp,_dlog,_dlog10,_dpow` against a build of the port with fdlibm's",
+        "four functions: no bit differs in the 612 and 2,475 alleles the model learns from, nor in its",
+        "weights and priors after each of the 25 and 30 iterations, and `filteringStats.tsv`, the calls and",
+        "the orientation priors are the same. The port as it is differs there in 8 and 19 lines of the first.",
+        "On x86-64 GATK differs from itself with `-XX:-UseLibmIntrinsic` in 6 and 20 lines of",
+        "`filteringStats.tsv` and in 30 and 28 of the 66 orientation priors, and in no call; the port",
+        "(c123148a8) differs from GATK as it is in 5 and 19, in 0 and 4, and in no call."
       ]
     },
     {
       "id": "picard-clock",
       "title": "Picard's metrics, headers, log lines and Tribble indexes carry the wall clock",
-      "tools": [
-        "AccumulateVariantCallingMetrics",
-        "AddOrReplaceReadGroups",
-        "BedToIntervalList",
-        "CalculateFingerprintMetrics",
-        "CheckDuplicateMarking",
-        "CheckFingerprint",
-        "CheckIlluminaDirectory",
-        "CleanSam",
-        "ClusterCrosscheckMetrics",
-        "CollectAlignmentSummaryMetrics",
-        "CollectArraysVariantCallingMetrics",
-        "CollectBaseDistributionByCycle",
-        "CollectDuplicateMetrics",
-        "CollectGcBiasMetrics",
-        "CollectHiSeqXPfFailMetrics",
-        "CollectHsMetrics",
-        "CollectIlluminaBasecallingMetrics",
-        "CollectIlluminaLaneMetrics",
-        "CollectIndependentReplicateMetrics",
-        "CollectInsertSizeMetrics",
-        "CollectJumpingLibraryMetrics",
-        "CollectMultipleMetrics",
-        "CollectOxoGMetrics",
-        "CollectQualityYieldMetrics",
-        "CollectQualityYieldMetricsFlow",
-        "CollectQualityYieldMetricsSNVQ",
-        "CollectRawWgsMetrics",
-        "CollectRnaSeqMetrics",
-        "CollectRrbsMetrics",
-        "CollectSamErrorMetrics",
-        "CollectSequencingArtifactMetrics",
-        "CollectTargetedPcrMetrics",
-        "CollectUmiPrevalenceMetrics",
-        "CollectVariantCallingMetrics",
-        "CollectWgsMetrics",
-        "CollectWgsMetricsWithNonZeroCoverage",
-        "CombineGenotypingArrayVcfs",
-        "CompareGtcFiles",
-        "CompareMetrics",
-        "CompareSAMs",
-        "ConvertHaplotypeDatabaseToVcf",
-        "ConvertSequencingArtifactToOxoG",
-        "CreateBafRegressMetricsFile",
-        "CreateExtendedIlluminaManifest",
-        "CreateSequenceDictionary",
-        "CreateVerifyIDIntensityContaminationMetricsFile",
-        "CrosscheckFingerprints",
-        "CrosscheckReadGroupFingerprints",
-        "DownsampleSam",
-        "EstimateLibraryComplexity",
-        "ExtractFingerprint",
-        "ExtractIlluminaBarcodes",
-        "FastqToSam",
-        "FilterSamReads",
-        "FindMendelianViolations",
-        "FixMateInformation",
-        "GenotypeConcordance",
-        "GtcToVcf",
-        "IdentifyContaminant",
-        "IlluminaBasecallsToFastq",
-        "IlluminaBasecallsToSam",
-        "LiftoverVcf",
-        "MakeVcfSampleNameMap",
-        "MarkDuplicates",
-        "MarkDuplicatesWithMateCigar",
-        "MarkIlluminaAdapters",
-        "MeanQualityByCycle",
-        "MergeBamAlignment",
-        "MergePedIntoVcf",
-        "MergeSamFiles",
-        "PositionBasedDownsampleSam",
-        "QualityScoreDistribution",
-        "ReorderSam",
-        "ReplaceSamHeader",
-        "RevertOriginalBaseQualitiesAndAddMateCigar",
-        "RevertSam",
-        "SamFormatConverter",
-        "SamToFastq",
-        "SamToFastqWithTags",
-        "SimpleMarkDuplicatesWithMateCigar",
-        "SortGff",
-        "SortSam",
-        "SplitSamByLibrary",
-        "SplitSamByNumberOfReads",
-        "UmiAwareMarkDuplicatesWithMateCigar",
-        "ValidateSamFile"
-      ],
       "rules": [
         "picard-rs:run_array:start-time",
         "picard-rs:run_array:line-prefixes",
@@ -697,15 +691,6 @@
     {
       "id": "picard-hash-order",
       "title": "Picard prints some sets in the order of a `HashSet` of enum constants",
-      "tools": [
-        "CheckIlluminaDirectory",
-        "CollectAlignmentSummaryMetrics",
-        "CollectGcBiasMetrics",
-        "CollectInsertSizeMetrics",
-        "CollectMultipleMetrics",
-        "CollectRnaSeqMetrics",
-        "CollectRrbsMetrics"
-      ],
       "rules": [
         "picard-rs:run_array:hashset-order"
       ],
@@ -714,7 +699,8 @@
         "An enum constant's hash is its identity hash, which the JVM draws, and a `HashSet` is walked in the",
         "order of its hashes: `METRIC_ACCUMULATION_LEVEL` is one (htsjdk's `CollectionUtil.makeSet`, 57).",
         "picard-rs's CI proves the mask (`tools/coverage/prove_masks.py`): Picard runs CollectInsertSizeMetrics'",
-        "row 1 with 1 CPU and with 4, and the headers differ without the mask and agree with it."
+        "row 1 as it is and with one hash for every object (`-XX:hashCode=2`), and the headers differ without",
+        "the mask and agree with it."
       ]
     },
     {

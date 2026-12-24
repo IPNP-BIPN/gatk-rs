@@ -28,9 +28,11 @@ use std::borrow::Cow;
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_engine::genotype_index::{genotypes_in_canonical_order, subsetted_pl_indices};
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::as_double;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext, NO_LOG10_PERROR};
 
+use crate::genotype_gvcfs::{attribute, attribute_int};
 use crate::genotyping_engine::{
     make_genotype_call, most_likely_alleles_ensuring_alt, subset_alleles,
     subset_alleles_with_length_annotations, EngineError, GenotypingEngine, SubsetMethod,
@@ -159,42 +161,9 @@ pub fn is_hom_ref_block(vc: &VariantContext) -> bool {
     vc.alleles.len() == 2 && vc.alleles[1] == non_ref()
 }
 
-fn attribute<'a>(vc: &'a VariantContext, key: &str) -> Option<&'a Value> {
-    vc.attributes
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value)
-}
-
-/// `getAttributeAsInt(key, default)`.
-fn attribute_int(vc: &VariantContext, key: &str, default: i64) -> Result<i64, EngineError> {
-    match attribute(vc, key) {
-        None | Some(Value::Missing) => Ok(default),
-        Some(Value::Int(value)) => Ok(*value),
-        Some(other) => {
-            let text = value_to_string(other);
-            text.trim().parse().map_err(|_| EngineError::Runtime {
-                class: "java.lang.NumberFormatException".to_string(),
-                message: format!("For input string: \"{text}\""),
-            })
-        }
-    }
-}
-
 /// `getAttributeAsDouble(key, default)`.
 fn attribute_double(vc: &VariantContext, key: &str, default: f64) -> Result<f64, EngineError> {
-    match attribute(vc, key) {
-        None | Some(Value::Missing) => Ok(default),
-        Some(Value::Int(value)) => Ok(*value as f64),
-        Some(Value::Double(value)) => Ok(*value),
-        Some(other) => {
-            let text = value_to_string(other);
-            text.trim().parse().map_err(|_| EngineError::Runtime {
-                class: "java.lang.NumberFormatException".to_string(),
-                message: format!("For input string: \"{text}\""),
-            })
-        }
-    }
+    Ok(as_double(attribute(vc, key), default)?)
 }
 
 /// `MathUtils.minElementIndex`: the first minimum.
@@ -629,7 +598,7 @@ impl Reblocker {
             }
         }
         if attribute(low_quality, "DP").is_some() {
-            let depth = attribute_int(low_quality, "DP", 0)? as i32;
+            let depth = attribute_int(low_quality, "DP", 0)?;
             built.dp = Some(depth);
             put_extended(
                 &mut built,
@@ -778,7 +747,7 @@ impl Reblocker {
                 })
                 .collect();
             let depth = if attribute(variant, "DP").is_some() {
-                attribute_int(variant, "DP", 0)? as i32
+                attribute_int(variant, "DP", 0)?
             } else {
                 genotype.dp.unwrap_or(0)
             };
@@ -979,7 +948,7 @@ impl Reblocker {
             depth = match destination.iter().find(|(key, _)| key == "DP") {
                 Some((_, value)) => {
                     let text = value_to_string(value);
-                    text.trim().parse().map_err(|_| EngineError::Runtime {
+                    text.parse().map_err(|_| EngineError::Runtime {
                         class: "java.lang.NumberFormatException".to_string(),
                         message: format!("For input string: \"{text}\""),
                     })?
@@ -1123,7 +1092,7 @@ fn update_mq_annotations(
         put(
             destination,
             MAPPING_QUALITY_DEPTH_DEPRECATED,
-            Value::Int(depth),
+            Value::Int(i64::from(depth)),
         );
     }
     Ok(())

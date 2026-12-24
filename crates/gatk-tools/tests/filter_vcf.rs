@@ -141,6 +141,52 @@ fn all_gts_filtered_counts_only_variant_genotypes() {
     assert_eq!(sites, ["PASS", "AllGtsFiltered"]);
 }
 
+/// `AlleleBalanceFilter` balances the first two alleles of a het, whatever its ploidy. An AD that
+/// does not reach them ends the run, and so does an FS or a QD that is no number.
+#[test]
+fn a_het_is_balanced_by_its_first_two_alleles() {
+    let filtered = |info: &str, genotype: &str| {
+        let text = format!(
+            "##fileformat=VCFv4.2\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Depths\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n\
+             ##contig=<ID=chr1,length=1000>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\n\
+             chr1\t10\t.\tA\tG,<X>,<Y>\t.\t.\t{info}\tGT:AD:DP:GQ\t{genotype}:10:50\n"
+        );
+        let thresholds = Thresholds {
+            min_ab: 0.4,
+            ..Thresholds::default()
+        };
+        match filter(&text, &thresholds) {
+            Ok(output) => output
+                .lines()
+                .last()
+                .unwrap()
+                .split('\t')
+                .nth(6)
+                .unwrap()
+                .to_string(),
+            Err(error) => format!("{}: {}", error.java_class(), error.message()),
+        }
+    };
+    assert_eq!(filtered(".", "0/1/1:9,1,0,0"), "AlleleBalance");
+    assert_eq!(filtered(".", "0/0/1:9,1,0,0"), "PASS");
+    assert_eq!(filtered(".", "2/3:0,0,9,1"), "AlleleBalance");
+    assert_eq!(
+        filtered(".", "0/1:9"),
+        "java.lang.ArrayIndexOutOfBoundsException: Index 1 out of bounds for length 1"
+    );
+    for key in ["FS", "QD"] {
+        assert_eq!(
+            filtered(&format!("{key}=high"), "0/0:9,1,0,0"),
+            "java.lang.NumberFormatException: For input string: \"high\""
+        );
+    }
+}
+
 /// The record-at-a-time run refuses what the whole-file read refuses, in its order: a record the
 /// reader refuses, however late, beats a missing dictionary and an earlier record the encoder
 /// refuses.

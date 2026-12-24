@@ -31,6 +31,36 @@ pub const BANNER: &str = "******************************************************
 /// The prefix `handleUserException` hands the decorator.
 pub const USER_ERROR_PREFIX: &str = "A USER ERROR has occurred: ";
 
+/// What htsjdk's `VCFEncoder` throws at a record it cannot write: the class and the message.
+pub fn encode_refusal(error: htsjdk_vcf::encoder::EncodeError) -> (&'static str, String) {
+    use htsjdk_vcf::encoder::EncodeError;
+    match error {
+        EncodeError::MissingFromHeader {
+            key,
+            field,
+            contig,
+            start,
+        } => (
+            "java.lang.IllegalStateException",
+            format!(
+                "Key {key} found in VariantContext field {field} at {contig}:{start} but this key \
+                 isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers \
+                 by default."
+            ),
+        ),
+        EncodeError::UnavailableGenotype(_) => (
+            "java.lang.IllegalStateException",
+            "GTs cannot be missing for some samples if they are available for others in the record"
+                .to_string(),
+        ),
+        EncodeError::AlleleNotInVariant(allele) => (
+            "java.lang.RuntimeException",
+            format!("Allele {allele} is not an allele in the variant context"),
+        ),
+        EncodeError::Genotypes(error) => (error.class, error.message),
+    }
+}
+
 /// Which stream a path writes its usage to, which is the difference between asking for help and
 /// being refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +204,30 @@ impl Thrown {
         } else {
             non_user_exception_report(self.exception, self.message.as_deref())
         }
+    }
+}
+
+/// A column the table does not have is `DataLine`'s own refusal, anything else a `BadInput`, whose
+/// constructor puts `Bad input: ` in front of the message.
+impl From<gatk_engine::tsv_table::TableError> for Thrown {
+    fn from(error: gatk_engine::tsv_table::TableError) -> Self {
+        let (exception, message) = (error.java_class(), error.message());
+        match error {
+            gatk_engine::tsv_table::TableError::NoSuchColumn(_) => {
+                Self::non_user(exception, message)
+            }
+            _ => Self {
+                failure: Failure::User,
+                exception,
+                message: Some(format!("Bad input: {message}")),
+            },
+        }
+    }
+}
+
+impl From<gatk_engine::concordance_walker::UnknownContig> for Thrown {
+    fn from(error: gatk_engine::concordance_walker::UnknownContig) -> Self {
+        Self::non_user(error.java_class(), error.message())
     }
 }
 

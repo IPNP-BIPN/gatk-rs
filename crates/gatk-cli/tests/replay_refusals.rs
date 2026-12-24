@@ -699,7 +699,8 @@ fn a_depth_of_minus_one_is_no_depth() {
     assert_eq!(record[8..], ["GT:DP:GQ", "0/1:19:7", "./."], "{written}");
 }
 
-/// `SVAnnotateIntegrationTest.testSVAnnotate`, whose BED is block compressed.
+/// `SVAnnotateIntegrationTest.testSVAnnotate`, whose BED is block compressed and has its index:
+/// `FeatureDataSource` takes no such file without one.
 #[test]
 fn a_block_compressed_bed_is_read_as_the_plain_one() {
     let dir = std::env::temp_dir().join(format!("replay-bed-{}", std::process::id()));
@@ -718,6 +719,8 @@ fn a_block_compressed_bed_is_read_as_the_plain_one() {
         gatk_engine::bgzf::compress(bed, 5).unwrap(),
     )
     .unwrap();
+    let index = ["IndexFeatureFile", "-I", &path("a.bed.gz")];
+    assert_eq!(refusal(&index), (0, String::new()));
     let annotated = ["a.bed", "a.bed.gz"].map(|name| {
         let output = path("out.vcf");
         let (input, bed) = (path("in.vcf"), path(name));

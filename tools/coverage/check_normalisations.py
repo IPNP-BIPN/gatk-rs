@@ -36,6 +36,15 @@ def fired(call):
     return result, set(run_array.FIRED)
 
 
+# A rule left out, as tools/reports/prove_limits.py leaves one out, is the only one not applied; it is still noted.
+dated = "12:34:56.789 ERROR Executor - Exception in task 1.0 in stage 2.0 (TID 3) /temp45.x"
+for run_array.OFF, said in ((None, "ERROR Executor - Exception in a task /temp<n>.x"),
+                            ("error-log-time", "12:34:56.789 ERROR Executor - Exception in a task /temp<n>.x"),
+                            ("error-temp-file", "ERROR Executor - Exception in a task /temp45.x")):
+    line, rules = fired(lambda: run_array.first_error(dated))
+    assert line == said and rules == {"error-log-time", "error-spark-task", "error-temp-file"}, (line, rules)
+run_array.OFF = None
+
 text, rules = fired(lambda: run_array.without_start_time("# Started on: Mon Dec 07 10:00:00 UTC 2026\nx\n"))
 assert rules == {"start-time"} and "<start time>" in text, (text, rules)
 _, rules = fired(lambda: run_array.without_start_time("no clock here\n"))

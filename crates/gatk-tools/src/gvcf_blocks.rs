@@ -329,13 +329,17 @@ pub fn parse_partitions(bands: &[i32]) -> Result<Vec<(i32, i32)>, String> {
 /// htsjdk keeps only one line per key.
 ///
 /// htsjdk's `VCFHeader.addMetaDataLine` keeps the FIRST line for an INFO or FORMAT ID (or for
-/// any other line's key) and drops a later one. The test here is whole-line equality, which
-/// agrees whenever an existing `END` or `MIN_DP` line is the standard one; a header that already
-/// declares either with other text would keep both here.
+/// any other line's key) and drops a later one, so an input that declares `END` or `MIN_DP` in
+/// other words keeps its own.
 pub fn add_ranges_to_header(header: &mut VcfHeader, partitions: &[(i32, i32)]) {
     // A closure that captures `header` mutably, so the lines below each go through one check.
     let mut add = |line: HeaderLine| {
-        if !header.lines.contains(&line) {
+        let named = |line: &HeaderLine| match line {
+            HeaderLine::Compound { key, id, .. } => Some((key.clone(), Some(id.clone()))),
+            HeaderLine::Unstructured { key, .. } => Some((key.clone(), None)),
+            _ => None,
+        };
+        if !(header.lines.iter()).any(|existing| named(existing) == named(&line)) {
             header.lines.push(line);
         }
     };
@@ -391,23 +395,16 @@ pub struct HomRefBlock {
 /// ```
 ///
 /// `None` is the genotype without `PP`, which the Java callers test with
-/// `hasExtendedAttribute` before calling. One difference: an entry that is not an integer reads
-/// as 0 here, where `Integer.parseInt` throws.
-fn posteriors(genotype: &Genotype) -> Option<Vec<i32>> {
-    // `?` on an `Option` returns `None` from the function when the key is absent.
-    let (_, value) = genotype
-        .extended
-        .iter()
-        .find(|(key, _)| key == PHRED_SCALED_POSTERIORS_KEY)?;
+/// `hasExtendedAttribute` before calling.
+fn posteriors(genotype: &Genotype) -> Result<Option<Vec<i32>>, EngineError> {
+    let Some(value) = genotype.get(PHRED_SCALED_POSTERIORS_KEY) else {
+        return Ok(None);
+    };
     let text = value.format().unwrap_or_default();
     if text.starts_with('.') {
-        return genotype.pl.clone();
+        return Ok(genotype.pl.clone());
     }
-    Some(
-        text.split(',')
-            .map(|part| part.trim().parse().unwrap_or(0))
-            .collect(),
-    )
+    Ok(Some(gatk_engine::subset_alleles::parse_counts(&text)?))
 }
 
 impl HomRefBlock {
@@ -445,7 +442,7 @@ impl HomRefBlock {
         // `getMaxPloidy` falls back to the default only when every genotype has ploidy 0.
         let ploidy = if max == 0 { default_ploidy } else { max };
         let min_pls = g.pl.clone();
-        let min_pps = posteriors(g);
+        let min_pps = posteriors(g)?;
         let min_gq = match (&min_pps, &min_pls, g.gq) {
             (Some(pps), _, _) => calculate_gq_from_pls(pps)?,
             (None, Some(pls), _) => calculate_gq_from_pls(pls)?,
@@ -501,7 +498,7 @@ impl HomRefBlock {
             genotype.ploidy(),
             genotype.gq,
             genotype.pl.as_deref(),
-            posteriors(genotype),
+            posteriors(genotype)?,
             genotype.dp,
         )
     }
@@ -1561,6 +1558,23 @@ mod tests {
         assert_eq!(parse_partitions(&[60]).unwrap(), vec![(0, 60), (60, 100)]);
         assert!(parse_partitions(&[20, 20]).is_err());
         assert!(parse_partitions(&[101]).is_err());
+    }
+
+    /// `addMetaDataLine` keeps what an input declares itself.
+    #[test]
+    fn an_inputs_own_band_fields_are_declared_once() {
+        let text = "##fileformat=VCFv4.2\n\
+                    ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"own\">\n\
+                    ##INFO=<ID=END,Number=1,Type=Integer,Description=\"own\">\n\
+                    #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let mut header = gatk_engine::feature_reader::read_vcf(text)
+            .expect("a header")
+            .header;
+        let own = header.lines.clone();
+        add_ranges_to_header(&mut header, &[(0, 20)]);
+        add_ranges_to_header(&mut header, &[(0, 20)]);
+        assert_eq!(header.lines[..own.len()], own);
+        assert_eq!(header.lines.len(), own.len() + 1, "{:?}", header.lines);
     }
 
     #[test]
