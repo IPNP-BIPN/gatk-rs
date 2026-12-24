@@ -204,7 +204,15 @@ pub fn parse_interval(query: &str, header: &SamHeader) -> Result<SimpleInterval,
                 Err(ParseError::UnknownContig(query.to_string()))
             }
         }
-        1 => Ok(resolved.into_iter().next().unwrap()),
+        1 => {
+            let mut only = resolved.into_iter().next().unwrap();
+            // The end that a `SimpleInterval` of a whole contig prints: the contig's own is meant.
+            if only.end == i32::MAX {
+                let own = header.sequences.iter().find(|s| s.name == only.contig);
+                only.end = own.map_or(only.end, |sequence| sequence.length);
+            }
+            Ok(only)
+        }
         _ => Err(ParseError::Ambiguous(query.to_string())),
     }
 }
@@ -350,6 +358,15 @@ mod tests {
     fn a_trailing_plus_runs_to_the_end_of_the_contig() {
         let parsed = parse_interval("chr1:1900+", &header()).unwrap();
         assert_eq!((parsed.start, parsed.end), (1900, 2000));
+    }
+
+    /// `new SimpleInterval("chr1")` prints as `chr1:1-2147483647`, and GATK's tests give that to `-L`.
+    #[test]
+    fn the_largest_end_is_the_end_of_the_contig() {
+        let parsed = parse_interval("chr1:1900-2147483647", &header()).unwrap();
+        assert_eq!((parsed.start, parsed.end), (1900, 2000));
+        let one_less = parse_interval("chr1:1900-2147483646", &header()).unwrap();
+        assert_eq!(one_less.end, 2147483646);
     }
 
     #[test]
