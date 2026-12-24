@@ -400,6 +400,8 @@ fn first_tree(w: &mut Writer, forest: &Forest) {
     let columns = forest.statistics.len() as i64;
     let count = tree.nodes.len() as i64;
     w.raw(template::TREE_A);
+    w.int(forest.max_depth);
+    w.raw(template::TREE_A_DEPTH);
     w.int(i64::from(tree.random_state));
     w.raw(template::TREE_B);
     w.int(columns);
@@ -991,6 +993,14 @@ mod tests {
                 &rows
             )
         );
+    }
+
+    /// Forty rows are fewer than the 256 a tree samples: `ceil(log2(40))`, and not 8, in every tree.
+    #[test]
+    fn each_tree_holds_the_depth_of_its_forest() {
+        let bytes = write(&forest(3), SCRIPT_NAME);
+        let key = [BINGET, DEPTH_KEY, BININT1, 6, BINGET, 133];
+        assert_eq!(bytes.windows(key.len()).filter(|w| *w == key).count(), 3);
     }
 
     #[test]
