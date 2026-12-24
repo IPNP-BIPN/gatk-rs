@@ -1273,7 +1273,8 @@ impl Inflater {
         const SUCCESS: libdeflate_result = libdeflate_result_LIBDEFLATE_SUCCESS;
         const INSUFFICIENT_SPACE: libdeflate_result =
             libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE;
-        let mut room = (data.len() * 4).clamp(1 << 16, 1 << 20);
+        // A tile that needs more is inflated again, and the room it left serves the ones after it.
+        let mut room = 1 << 14;
         loop {
             out.reserve(room);
             let spare = out.capacity() - out.len();
@@ -1414,13 +1415,12 @@ impl Bytes {
     }
 
     /// Bytes `start..end` of the sequence, or `None` when it ends before `end` or `start` was
-    /// already let go of; everything before `start` is let go of.
+    /// already let go of; everything before `start` is let go of when more is read.
     fn range(&mut self, start: u64, end: u64) -> Result<Option<&[u8]>, Reason> {
         if start < self.base || end < start {
             return Ok(None);
         }
-        let drop = (start - self.base) as usize;
-        if drop >= (1 << 20) && drop * 2 >= self.window.len() {
+        if self.base + (self.window.len() as u64) < end {
             // `start` can lie past the window when the cells before it were skipped unread:
             // whole tiles are let go of until it is held.
             while self.base + (self.window.len() as u64) < start {
