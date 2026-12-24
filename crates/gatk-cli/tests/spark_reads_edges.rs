@@ -563,6 +563,35 @@ fn the_regions_of_a_strict_caller_are_not_shuffled() {
     }
 }
 
+/// The regions of `--strict --shuffle` end where the shuffle has no shard: only those that a read
+/// falls in have an activity.
+#[test]
+fn a_shuffled_strict_caller_has_the_shards_with_reads_alone() {
+    let sam = matching(120, "10M", 10, "RG:Z:g1");
+    let args = "HaplotypeCallerSpark -I {in} -R {ref} -O {vcf} -ERC GVCF --strict true \
+                --read-shard-size 100 --read-shard-padding 0";
+    let args: Vec<_> = args.split_whitespace().collect();
+    let shuffled = [&args[..], &["--shuffle", "true"]].concat();
+    for (args, first, last) in [(&args, 1, 600), (&shuffled, 101, 200)] {
+        let (status, stderr, output) = run_bam("runs", &sam, |_| {}, args);
+        assert_eq!(status, 0, "{stderr}");
+        let records: Vec<_> = output
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        let start = format!("chr1\t{first}\t");
+        assert!(
+            records.first().is_some_and(|one| one.starts_with(&start)),
+            "{records:?}"
+        );
+        let end = format!("END={last}\t");
+        assert!(
+            records.last().is_some_and(|one| one.contains(&end)),
+            "{records:?}"
+        );
+    }
+}
+
 /// `saveAsTextFile` writes a file for each partition, which has the loci of the shards that begin
 /// in it.
 #[test]

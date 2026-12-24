@@ -1212,7 +1212,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         resources
     };
     let mut arguments = HaplotypeCallerArguments {
-        intervals_apart: spark && !strict,
+        intervals_apart: spark && (!strict || shuffle),
         trimmer: TrimmerArguments {
             assembly_region_padding: region.assembly_region_padding,
             indel_padding_for_genotyping: region.indel_padding_for_genotyping,
@@ -1567,9 +1567,6 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         let found = (first.as_ref()).map(|read| spark::place_of(read, &places, &header));
         spark::first_refusal(parser, found, &traversal, shard_size)?;
         if strict {
-            // shortcut: `--shuffle` leaves the activity of the shards in the order of their hashes,
-            // so that regions end where two of them do not follow each other, and none for a shard
-            // without a read. Here it is as without it.
             if !shuffle {
                 refuse_unknown_contigs()?;
                 let reads = first.into_iter().map(Ok).chain(reads);
@@ -1893,6 +1890,21 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         })?
     } else {
         let mut traversal = traversal.clone();
+        if strict && shuffle {
+            // The activity of the shards that have a read comes in the shuffle's order, and a region
+            // ends where a contig's next shard does not follow the one before it.
+            use super::spark_runners::reads_per_shard;
+            let mut runs: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
+            for shard in reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, load()?) {
+                let (shard, _) = shard?;
+                match (runs.iter_mut()).rfind(|run| run.contig == shard.contig) {
+                    Some(run) if run.end + 1 == shard.start => run.end = shard.end,
+                    _ => runs.push(shard),
+                }
+            }
+            runs.sort_by_key(|run| run.start);
+            traversal = runs;
+        }
         if strict {
             // The regions take their reads in the order of the reads' own dictionary.
             traversal.sort_by_cached_key(|interval| {
