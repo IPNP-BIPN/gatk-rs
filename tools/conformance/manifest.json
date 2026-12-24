@@ -3006,11 +3006,11 @@
       "tools": [
         "VariantsToTable"
       ],
-      "why": "A VCF in and a tab-separated table out, where almost no column is a copy. NO FIELDS AT ALL MEANS EVERY FIELD THE HEADER DECLARES, and asking for no genotype field EMPTIES THE SAMPLE LIST. A missing field is the string NA rather than an empty cell, unless --error-if-missing-data turns it into a UserException. A field ending in `*` is a wildcard over the INFO keys joined in SORTED order. QUAL is Double.toString of the phred score, so an integer quality comes out 50.0, and FILTER is PASS for a record whose column said `.`. --split-multi-allelic produces one row per alternate and spreads a value across them ONLY when it is a list of exactly the right length, so a Number=R field lands whole in every row while a Number=A field is split; -ASF subsets an R-type field by dropping its first entry, and -ASGF AD is special-cased to a reference-and-alternate pair per row. --moltenize replaces the table with four columns and one line per value. Two of its cells carry Java's own rendering: the wildcard sorts the VALUES rather than the keys and joins a list as `[10, 5]`, brackets and space included, while -ASF strips the brackets and leaves the SPACE, so a split R-type column reads ` 5` with a leading blank.",
+      "why": "A VCF in and a tab-separated table out, where almost no column is a copy. NO FIELDS AT ALL MEANS EVERY FIELD THE HEADER DECLARES, and asking for no genotype field EMPTIES THE SAMPLE LIST. A missing field is the string NA rather than an empty cell, unless --error-if-missing-data turns it into a UserException, whose record prints its genotypes as the file wrote them until a column has read one. A field ending in `*` is a wildcard over the INFO keys joined in SORTED order. QUAL is Double.toString of the phred score, so an integer quality comes out 50.0, and FILTER is PASS for a record whose column said `.`. --split-multi-allelic produces one row per alternate and spreads a value across them ONLY when it is a list of exactly the right length, so a Number=R field lands whole in every row while a Number=A field is split; -ASF subsets an R-type field by dropping its first entry, and -ASGF AD is special-cased to a reference-and-alternate pair per row. --moltenize replaces the table with four columns and one line per value. Two of its cells carry Java's own rendering: the wildcard sorts the VALUES rather than the keys and joins a list as `[10, 5]`, brackets and space included, while -ASF strips the brackets and leaves the SPACE, so a split R-type column reads ` 5` with a leading blank.",
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 75,
+      "expect_rows": 77,
       "expect_contains": [
         "line\twildcard\t100\\t20.0,[10, 5]",
         "line\tsplit-allele-specific\t200\\tG\\t 3\\t 30.0",
@@ -3021,7 +3021,7 @@
         {
           "dump": "VariantsToTableDump",
           "golden": "crates/gatk-tools/tests/data/variants_to_table.txt.gz",
-          "why": "75 rows: one input of four records and sixteen runs, one per argument that changes a column. The records carry an rsID, an integer quality, a decimal one, a multi-allelic site, a filtered record, an indel missing an INFO field entirely, a filtered genotype and per-allele fields of both Number=A and Number=R. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 31758741297, and byte for byte what an Apple Silicon laptop produced."
+          "why": "77 rows: one input of four records and eighteen runs, one per argument that changes a column. The records carry an rsID, an integer quality, a decimal one, a multi-allelic site, a filtered record, an indel missing an INFO field entirely, a filtered genotype and per-allele fields of both Number=A and Number=R. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 31758741297, and byte for byte what an Apple Silicon laptop produced."
         }
       ]
     },
@@ -7360,7 +7360,7 @@
       "title": "AssemblyComplexity.annotate",
       "harness": "tools/readfilter-conformance",
       "tools": [],
-      "why": "The last annotation the assembly event model blocked (G3.1c, #1282): AssemblyComplexity.annotate credits each haplotype with the reads that best support it (ties to the first allele), groups haplotypes by their events away from the site (HEC, descending), takes the most supported haplotype as germline and the second if it has at least half the support (integer division), or the reference in reference mode, and per alternate allele reports the edit distance from its most supported carrier to the closest germline haplotype (HAPCOMP) and that carrier's share of the carriers' support (HAPDOM, one over the haplotype count when none has any); symbolic and * alleles get 0, an event map allele matches a context allele with the context's longer reference trimmed, and an allele no haplotype carries throws. Twenty-one cases: one SNP, a passenger event, the variant haplotype dominant (and reference mode), a germline het with a strong, weak, exactly-half and odd-half second haplotype, a far variant, ties, two carriers (and tied by bases), an unsupported carrier, two alternates, a deletion and a merged deletion context, * and <NON_REF> alleles, an allele not carried, and two samples.",
+      "why": "The last annotation the assembly event model blocked (G3.1c, #1282): AssemblyComplexity.annotate credits each haplotype with the reads that best support it (ties to the first allele), groups haplotypes by their events away from the site (HEC, descending), takes the most supported haplotype as germline and the second if it has at least half the support (integer division), or the reference in reference mode, and per alternate allele reports the edit distance from its most supported carrier to the closest germline haplotype (HAPCOMP) and that carrier's share of the carriers' support (HAPDOM, one over the haplotype count when none has any); symbolic and * alleles get 0, an event map allele matches a context allele with the context's longer reference trimmed, and an allele no haplotype carries, reference mode without a reference haplotype and a haplotype without an event map throw. Twenty-three cases: one SNP, a passenger event, the variant haplotype dominant (and reference mode), a germline het with a strong, weak, exactly-half and odd-half second haplotype, a far variant, ties, two carriers (and tied by bases), an unsupported carrier, two alternates, a deletion and a merged deletion context, * and <NON_REF> alleles, an allele not carried, no reference haplotype, no event map, and two samples.",
       "compare": {
         "mode": "lines"
       },
@@ -7369,7 +7369,7 @@
         "hapdom\ttwo-carriers-tied\t3fd5555555555555:0.3333333333333333",
         "error\tallele-not-carried\tNoSuchElementException: No value present"
       ],
-      "expect_rows": 185,
+      "expect_rows": 197,
       "cases": [
         {
           "dump": "AssemblyComplexityDump",
