@@ -200,7 +200,10 @@ pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     let start = i64::from(start);
     let reference = fields.nth(1)?;
     let info = fields.nth(3)?;
-    let mut ends = info.split(';').filter(|field| field.starts_with("END"));
+    // Most records have none: one search is cheaper than a look at each key.
+    let has_end = memchr::memmem::find(info.as_bytes(), b"END").is_some();
+    let keys = has_end.then(|| info.split(';')).into_iter().flatten();
+    let mut ends = keys.filter(|field| field.starts_with("END"));
     let stop = match (ends.next(), ends.next()) {
         (None, _) => Some(start + reference.len() as i64 - 1),
         (Some(end), None) => (end.strip_prefix("END="))
@@ -240,7 +243,7 @@ pub fn ordinary(line: &str, genotypes: bool) -> bool {
         && (quality == "." || quality.parse::<f64>().is_ok_and(|quality| quality >= 0.0))
         && ordinary_filter(filter)
         && !info.is_empty()
-        && !info.contains(' ')
+        && memchr::memchr(b' ', info.as_bytes()).is_none()
         && fields.next().is_some() == genotypes
 }
 
