@@ -354,8 +354,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     }
 }
 
-/// The tool. When `stream` says so its calls are written as they are made and its resources, where
-/// an index allows it, read near the loci asked about; else both are held.
+/// The tool. When `stream` says so its calls are written as they are made; else they are held.
 fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
     refuse_unported(parser)?;
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
@@ -698,7 +697,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             gatk_tools::reference_confidence_model::SomaticRefConfidence::from_min_af(min_af),
     };
     let feature_input = |name: &str| match argument(parser, name) {
-        Some(path) => resource(parser, &path, stream),
+        Some(path) => resource(parser, &path),
         None => Ok(Default::default()),
     };
     let resources = m2::Resources {
@@ -945,7 +944,6 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             (output.callable_sites, None)
         }
         Err(error) if error.class == "PortLimitation" => return Err(limitation(&error.message)),
-        Err(error) if error.class == m2::RESOURCE_UNREAD => return Err(streamed_run_restart()),
         Err(error) => (
             0,
             Some(super::walk_failure(
@@ -1136,25 +1134,24 @@ fn reaches(spans: &[(i32, i32)], start: i32, end: i32) -> bool {
 }
 
 /// `--germline-resource` or `--panel-of-normals`, each record kept only for what Mutect2 asks of it
-/// ([`m2::slim`]). A chromosome of gnomAD is five million records, and `FeatureDataSource` decodes
-/// only the ones its index finds near a query, and so does this: with `near` and a tabix index, from
-/// one reading of the file.
-fn resource(parser: &Parser, path: &str, near: bool) -> Result<m2::Resource, Thrown> {
-    // Opened twice: once for the loci's activity, once for the regions called behind them.
-    let indexed = || near.then(|| IndexedResource::open(path)).flatten();
-    if let (Some(first), Some(second)) = (indexed(), indexed()) {
-        return Ok(m2::Resource::near([Box::new(first), Box::new(second)]));
-    }
+/// ([`m2::slim`]).
+fn resource(parser: &Parser, path: &str) -> Result<m2::Resource, Thrown> {
     let queries = || -> Result<std::cell::RefCell<Box<m2::Query>>, Thrown> {
         // The queries borrow the input for as long as the run asks: two leaks per resource.
         let input = Box::leak(Box::new(super::SideVariants::open(
             parser, "Mutect2", path,
         )?));
         let mut lookup = input.lookup(super::Calls::Skipped).for_reads();
+        // GATK's loci and regions ask in turn through one cache, whose answers are those of a cache
+        // each while the index has the lines where they are.
+        lookup.vouch();
+        let path = path.to_string();
         Ok(std::cell::RefCell::new(Box::new(
             move |contig, start, end| {
-                (lookup.query(contig, start, end))
-                    .map_err(|thrown| (thrown.exception, thrown.message.unwrap_or_default()))?;
+                (lookup.query(contig, start, end)).map_err(|thrown| match thrown.exception {
+                    STREAMED_RUN_RESTART => ("PortLimitation", super::misindexed(&path)),
+                    class => (class, thrown.message.unwrap_or_default()),
+                })?;
                 let found = lookup.over(contig, start.into(), end.into());
                 Ok((found.into_iter())
                     .map(|record| m2::slim(record.clone()))
@@ -1162,99 +1159,7 @@ fn resource(parser: &Parser, path: &str, near: bool) -> Result<m2::Resource, Thr
             },
         )))
     };
-    Ok(m2::Resource::Queried([queries()?, queries()?]))
-}
-
-/// A tabix-indexed VCF read from wherever Mutect2's loci are.
-struct IndexedResource {
-    path: String,
-    /// Each contig's linear index.
-    index: std::collections::HashMap<String, Vec<u64>>,
-    /// The header, which the records being read borrow: one per run.
-    file: &'static htsjdk_vcf::reader::VcfFile,
-    header_lines: usize,
-    contig: String,
-    records: Option<crate::vcf_stream::Records<'static>>,
-}
-
-impl IndexedResource {
-    /// `None` for a file that is not read this way.
-    fn open(path: &str) -> Option<Self> {
-        let index = super::genomicsdb_import_runner::linear_index(&format!("{path}.tbi"))?;
-        let (codec, mut reader) = super::open_feature_stream(path).ok()?;
-        if codec != gatk_tools::feature_codec::Codec::Vcf {
-            return None;
-        }
-        let (header, header_lines) = reader.read_header().ok()?;
-        Some(IndexedResource {
-            path: path.to_string(),
-            index: index.into_iter().collect(),
-            file: Box::leak(Box::new(
-                gatk_engine::feature_reader::read_vcf(&header).ok()?,
-            )),
-            header_lines,
-            contig: String::new(),
-            records: None,
-        })
-    }
-}
-
-impl m2::IndexedRecords for IndexedResource {
-    fn seek(&mut self, contig: &str, start: i32) -> Result<(), String> {
-        use crate::vcf_stream::{Body, Records};
-        self.contig = contig.to_string();
-        // A contig the index does not name has no record.
-        self.records = match self.index.get(contig) {
-            None => None,
-            Some(offsets) if offsets.is_empty() => None,
-            Some(offsets) => {
-                let reader = super::genomicsdb_import_runner::open_at(&self.path, offsets, start)
-                    .ok_or_else(|| {
-                    format!("{} cannot be read at {contig}:{start}", self.path)
-                })?;
-                Some(Records::new(Body::Stream(reader), self.file, self.header_lines).sites())
-            }
-        };
-        Ok(())
-    }
-
-    fn next(&mut self, floor: i64) -> Result<Option<htsjdk_vcf::variant::VariantContext>, String> {
-        use crate::vcf_stream::Taken;
-        let Some(records) = &mut self.records else {
-            return Ok(None);
-        };
-        let contig = self.contig.as_bytes();
-        // A line of another contig ends this one's; one that ends before `floor` is passed over.
-        let mut take = |line: &str| match line_span(line.as_bytes()) {
-            Some((name, ..)) if name != contig => Some(true),
-            Some((_, _, end)) if i64::from(end) < floor => Some(false),
-            _ => None,
-        };
-        loop {
-            match records.next_with(&mut take) {
-                None | Some(Ok(Taken::Line(true))) => return Ok(None),
-                Some(Ok(Taken::Line(false))) => {}
-                Some(Ok(Taken::Record(record))) => return Ok(Some(record)),
-                Some(Err(failure)) => return Err(format!("{failure:?}")),
-            }
-        }
-    }
-}
-
-/// A VCF data line's contig, start and end, from its text: the end is the start plus the reference
-/// length, unless an `END` or a symbolic allele says otherwise, which leaves it open.
-fn line_span(line: &[u8]) -> Option<(&[u8], i32, i32)> {
-    let mut fields = line.split(|byte| *byte == b'\t');
-    let contig = fields.next()?;
-    let start: i32 = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    let (reference, alternate) = (fields.nth(1)?, fields.next()?);
-    let info = fields.nth(2).unwrap_or_default();
-    let end = if alternate.contains(&b'<') || info.windows(4).any(|window| window == b"END=") {
-        i32::MAX
-    } else {
-        start.saturating_add(reference.len() as i32 - 1)
-    };
-    Some((contig, start, end))
+    Ok(m2::Resource(Some([queries()?, queries()?])))
 }
 
 /// `--permutect-training-dataset` and `--permutect-test-dataset`, each with its truth, as

@@ -3,13 +3,12 @@
 //! What the codec refuses is refused when a query reads it, and not before.
 
 use super::*;
+use crate::index_places::{span_of, Line, LongReader};
 use crate::vcf_stream::{Body, Failure, LineReader, Met, Records};
-use gatk_engine::feature_reader::line_span;
 use gatk_tools::base_recalibrator::KnownSites;
 use gatk_tools::convert_counts_to_depth_file as counts;
 use gatk_tools::sv_evidence_text::{self, Kind};
 use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
-use gatk_tools::variant_filtration::Mask;
 use htsjdk_tribble::index::{self, TribbleIndex};
 use htsjdk_tribble::tabix_reader::{TabixReadError, TabixReader};
 use htsjdk_tribble::{bed, interval_list};
@@ -302,43 +301,6 @@ impl Index {
     }
 }
 
-/// Whether htsjdk reads, for a query of one of `intervals`, a line of the VCF at `path` that does not
-/// say where it is, the last one before it that does being of `contig` and starting at `start`.
-pub(super) fn read_unplaced(
-    path: &str,
-    intervals: &[gatk_engine::interval::SimpleInterval],
-    (contig, start): (&str, i64),
-) -> bool {
-    let Ok(FeatureQueries {
-        index: Some(mut index),
-        ..
-    }) = FeatureQueries::open(path)
-    else {
-        return true;
-    };
-    for interval in intervals {
-        // A query that reads a line after the one looked for, and not that one, starts past it, and
-        // so do those of the intervals that follow.
-        let mut past = false;
-        let asked = (&interval.contig[..], interval.start, interval.end);
-        let read = index.read(path, asked, &mut |_, line| match line_span(line) {
-            Some((name, from, _)) => {
-                past |= name != contig || from > start;
-                Ok(from <= i64::from(interval.end))
-            }
-            None if line.starts_with('#') => Ok(true),
-            None => Err(streamed_run_restart()),
-        });
-        if read.is_err() {
-            return true;
-        }
-        if past {
-            break;
-        }
-    }
-    false
-}
-
 /// `FeatureDataSource.queryAndPrefetch` of a file that has no index.
 pub(super) fn unindexed(path: &str) -> Thrown {
     Thrown::user(format!(
@@ -368,11 +330,14 @@ pub(super) struct FeatureQueries {
     pub(super) lookahead: i32,
     /// The last query the file was read for, which answers those inside it.
     cached: Option<(String, i32, i32)>,
-    /// The records of that query, or every one of a BCF that [`Self::records`] was asked for.
-    records: VecDeque<VariantContext>,
-    /// The features read since [`Self::mask`], and where the last query's begin.
-    found: Vec<(String, i32, i32)>,
-    last: usize,
+    /// The start, the end and, of a VCF, the record of each feature it found, but for those a later
+    /// one has gone past, in the file's order.
+    held: VecDeque<(i32, i32, Option<VariantContext>)>,
+    /// Every feature of a BCF, and its records once [`Self::records`] was asked for them.
+    bcf: Vec<(String, i32, i32)>,
+    bcf_records: VecDeque<VariantContext>,
+    /// What [`Self::sites`] reads the file with.
+    long: Option<LongReader>,
 }
 
 impl FeatureQueries {
@@ -446,7 +411,7 @@ impl FeatureQueries {
         })
     }
 
-    fn new(path: &str, codec: Codec, index: Option<Index>, found: Vec<(String, i32, i32)>) -> Self {
+    fn new(path: &str, codec: Codec, index: Option<Index>, bcf: Vec<(String, i32, i32)>) -> Self {
         FeatureQueries {
             path: path.to_string(),
             codec,
@@ -455,9 +420,10 @@ impl FeatureQueries {
             index,
             lookahead: LOOKAHEAD,
             cached: None,
-            records: VecDeque::new(),
-            found,
-            last: 0,
+            held: VecDeque::new(),
+            bcf,
+            bcf_records: VecDeque::new(),
+            long: None,
         }
     }
 
@@ -585,11 +551,14 @@ impl FeatureQueries {
         }
     }
 
-    /// `queryAndPrefetch(contig:start-end)`: whatever overlaps it is in the next [`Self::mask`].
-    pub(super) fn query(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
+    /// `queryAndPrefetch(contig:start-end)`, for what the two below hand over.
+    fn query(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
         if let Some((cached, from, to)) = &mut self.cached {
             if cached == contig && *from <= start && end <= *to {
                 *from = start;
+                go_past(&mut self.held, |&(from, to, _)| {
+                    (from < start).then_some(to >= start)
+                });
                 return Ok(());
             }
         }
@@ -608,8 +577,7 @@ impl FeatureQueries {
         if matches!(index, Index::Bcf) {
             return Ok(());
         }
-        self.last = self.found.len();
-        self.records.clear();
+        self.held.clear();
         let mut place = format!("at the first queried after {contig}:{start}");
         // The first feature a query gives names the contig it is taken to be on, and one on another
         // ends the block.
@@ -630,8 +598,7 @@ impl FeatureQueries {
                 }
                 if start <= to {
                     named.get_or_insert(name);
-                    self.found.push((contig.to_string(), from, to));
-                    self.records.extend(record);
+                    self.held.push_back((from, to, record));
                     place = format!("just after record at: {contig}:{from}-{to}");
                 }
             }
@@ -646,8 +613,8 @@ impl FeatureQueries {
     }
 
     /// Adds the sites on the lines that queries for reads within `contig:start-end` can reach.
-    /// `None` where one of the lines is refused or names another contig: what becomes of it is for
-    /// those queries to say.
+    /// `None` where one of the lines is refused, names another contig or is not where the index has
+    /// it: what becomes of it is for those queries to say.
     pub(super) fn sites(
         &mut self,
         contig: &str,
@@ -665,37 +632,36 @@ impl FeatureQueries {
             }
             _ => None,
         };
-        let query = (contig, start, end);
-        let read = self
-            .index
-            .as_mut()?
-            .read(&self.path, query, &mut |_, line| {
-                let read = |decoder: &crate::vcf_stream::LineDecoder| {
-                    decoder.decode(line, &mut 0, true, None).is_ok()
-                };
-                if matches!(codec, Codec::Vcf(_)) && line.is_empty()
-                    || !whole.as_ref().is_none_or(read)
-                {
-                    return Err(streamed_run_restart());
-                }
-                let plain = match codec {
-                    Codec::Vcf(_) => known_sites::plain_site_span(line, genotypes),
-                    _ => None,
-                };
-                let (from, to) = match plain {
-                    Some((name, from, to)) if name == contig => (from as i32, to as i32),
-                    _ => match codec.features(line, 0).next() {
-                        None => return Ok(true),
-                        Some(Ok((name, from, to, _))) if name == contig => (from, to),
-                        _ => return Err(streamed_run_restart()),
-                    },
-                };
-                if from <= end && start <= to {
-                    sites.push(contig, from, to);
-                }
-                Ok(from <= end)
-            });
-        read.ok()
+        if self.long.is_none() {
+            self.long = LongReader::beside(&self.path);
+        }
+        let query = (contig, start.into(), end.into());
+        let read = self.long.as_mut()?.read(query, &mut |_, line| {
+            let read = |decoder: &crate::vcf_stream::LineDecoder| {
+                decoder.decode(line, &mut 0, true, None).is_ok()
+            };
+            if matches!(codec, Codec::Vcf(_)) && line.is_empty() || !whole.as_ref().is_none_or(read)
+            {
+                return None;
+            }
+            let plain = match codec {
+                Codec::Vcf(_) => known_sites::plain_site_span(line, genotypes),
+                _ => None,
+            };
+            let (from, to) = match plain {
+                Some((name, from, to)) if name == contig => (from as i32, to as i32),
+                _ => match codec.features(line, 0).next() {
+                    None => return Some(Line::Skipped),
+                    Some(Ok((name, from, to, _))) if name == contig => (from, to),
+                    _ => return None,
+                },
+            };
+            if from <= end && start <= to {
+                sites.push(contig, from, to);
+            }
+            Some(Line::At(from.into(), to.into()))
+        });
+        read.map(|_| ())
     }
 
     /// `getValues(contig:start-end)` of a VCF: the records that overlap it, genotypes aside.
@@ -706,24 +672,21 @@ impl FeatureQueries {
         end: i32,
     ) -> Result<Vec<&VariantContext>, Thrown> {
         self.query(contig, start, end)?;
-        let bcf = matches!(self.index, Some(Index::Bcf));
-        if bcf && self.records.is_empty() {
-            self.records = Self::bcf_sites(&self.path)?.1;
+        if !matches!(self.index, Some(Index::Bcf)) {
+            let near = self.held.iter().take_while(|(from, ..)| *from <= end);
+            return Ok(near.filter_map(|(.., record)| record.as_ref()).collect());
         }
-        // The masks' features, which nothing here asks for.
-        (self.found, self.last) = (Vec::new(), 0);
-        let before = |record: &VariantContext| record.stop < i64::from(start);
-        while !bcf && self.records.front().is_some_and(before) {
-            self.records.pop_front();
+        if self.bcf_records.is_empty() {
+            self.bcf_records = Self::bcf_sites(&self.path)?.1;
         }
-        let near = (self.records.iter())
-            .take_while(|record| bcf || record.start <= i64::from(end))
-            .filter(|record| record.contig == contig && record.start <= i64::from(end));
-        Ok(near.filter(|record| !before(record)).collect())
+        let (start, end) = (i64::from(start), i64::from(end));
+        let over = |record: &&VariantContext| {
+            record.contig == contig && record.start <= end && record.stop >= start
+        };
+        Ok(self.bcf_records.iter().filter(over).collect())
     }
 
-    /// The spans of the features overlapping `contig:start-end`, with those the cache holds that
-    /// start there and stop before.
+    /// The spans of `getValues(contig:start-end)`, whatever the features are.
     pub(super) fn over(
         &mut self,
         contig: &str,
@@ -731,27 +694,24 @@ impl FeatureQueries {
         end: i32,
     ) -> Result<Vec<(i32, i32)>, Thrown> {
         self.query(contig, start, end)?;
-        self.found.drain(..self.last);
-        self.last = 0;
-        Ok((self.found.iter())
-            .filter(|(name, from, to)| name == contig && *from <= end && start <= *to.max(from))
-            .map(|(_, from, to)| (*from, *to))
-            .collect())
+        let near = self.held.iter().take_while(|(from, ..)| *from <= end);
+        let near = near.map(|(from, to, _)| (*from, *to));
+        let bcf = (self.bcf.iter())
+            .filter(|(name, from, to)| name == contig && *from <= end && start <= *to)
+            .map(|(_, from, to)| (*from, *to));
+        Ok(near.chain(bcf).collect())
     }
+}
 
-    /// The features the queries since the last call read, for a caller that keeps them all.
-    pub(super) fn taken(&mut self) -> Vec<(String, i32, i32)> {
-        self.last = 0;
-        std::mem::take(&mut self.found)
+/// `FeatureCache.trimToNewStartPosition`: `before` says of a feature that starts before the
+/// position whether it reaches it.
+fn go_past<T>(held: &mut VecDeque<T>, before: impl Fn(&T) -> Option<bool>) {
+    let mut over = Vec::new();
+    while let Some(reaches) = held.front().and_then(&before) {
+        over.extend(held.pop_front().filter(|_| reaches));
     }
-
-    /// The features the queries since the last call found, with those a later query inside the last
-    /// one may ask for again.
-    pub(super) fn mask(&mut self) -> Mask {
-        let mask = self.found.iter().cloned().collect();
-        self.found.drain(..self.last);
-        self.last = 0;
-        mask
+    while let Some(one) = over.pop() {
+        held.push_front(one);
     }
 }
 
@@ -865,6 +825,8 @@ impl VariantInput {
             cut: None,
             lookahead: LOOKAHEAD,
             stretch: None,
+            ahead: None,
+            vouched: None,
             most: HELD_TEXT,
             held: VecDeque::new(),
         }
@@ -920,6 +882,10 @@ pub(super) struct VariantQueries<'a> {
     cut: Option<i64>,
     lookahead: i32,
     stretch: Option<Stretch>,
+    /// What reads ahead of the calls.
+    ahead: Option<LongReader>,
+    /// The one of [`Self::vouch`].
+    vouched: Option<LongReader>,
     most: usize,
     /// Its records, but for those a driving record has gone past, in the file's order.
     held: VecDeque<Held>,
@@ -940,6 +906,9 @@ struct Stretch {
     over: Option<(String, i32, i32)>,
     /// Each line's start and stop, and the furthest stop up to it, in the file's order.
     lines: Vec<(i64, i64, i64, String)>,
+    long: Option<LongReader>,
+    /// Whether it asks to start again where the index does not have a line where that is.
+    vouched: bool,
 }
 
 impl Stretch {
@@ -955,24 +924,35 @@ impl Stretch {
         let within =
             |(name, from, to): &(String, i32, i32)| name == contig && *from <= start && end <= *to;
         if !self.over.as_ref().is_some_and(within) {
-            self.lines.clear();
-            let mut to = end.saturating_add(1 << 16);
+            let lines = &mut self.lines;
+            lines.clear();
+            if self.long.is_none() {
+                self.long = LongReader::beside(path);
+            }
+            let query = (contig, start.into(), end.saturating_add(1 << 16).into());
             let (mut reach, mut text) = (0, 0);
-            let read = index.read(path, (contig, start, to), &mut |_, line| {
-                let (from, stop) = tabix_span(line).ok_or_else(streamed_run_restart)?;
-                if text > most && from > i64::from(end) {
-                    to = from as i32 - 1;
-                    return Ok(false);
-                }
-                text += line.len();
-                reach = stop.max(reach);
-                self.lines.push((from, stop, reach, line.to_string()));
-                Ok(true)
+            let read = self.long.as_mut().and_then(|long| {
+                long.read(query, &mut |_, line| {
+                    let (from, stop) = span_of(line)?;
+                    if text > most && from > i64::from(end) {
+                        return Some(Line::Last(from, stop));
+                    }
+                    // One before the query, or past it.
+                    if from <= query.2 && query.1 <= stop {
+                        text += line.len();
+                        reach = stop.max(reach);
+                        lines.push((from, stop, reach, line.to_string()));
+                    }
+                    Some(Line::At(from, stop))
+                })
             });
-            self.over = read.is_ok().then(|| (contig.to_string(), start, to));
+            self.over = read.map(|to| (contig.to_string(), start, to as i32));
         }
         if self.over.is_none() {
-            // What cannot be read may be past the query.
+            if self.vouched && self.long.as_ref().is_some_and(|long| long.misplaced) {
+                return Err(streamed_run_restart());
+            }
+            // What cannot be read, or is out of place, may be past the query.
             return index.read(path, (contig, start, end), take);
         }
         let (start, end) = (i64::from(start), i64::from(end));
@@ -986,20 +966,6 @@ impl Stretch {
     }
 }
 
-/// The first and last bases of a VCF's line as `TabixReader.getIntv` has them.
-fn tabix_span(line: &str) -> Option<(i64, i64)> {
-    let mut fields = line.split('\t');
-    let start: i64 = fields.nth(1)?.parse().ok()?;
-    let reference = fields.nth(1)?;
-    let info = fields.nth(3)?;
-    let end = (info.strip_prefix("END=")).or_else(|| Some(info.split_once(";END=")?.1));
-    let stop = match end {
-        Some(end) => end.split(';').next()?.parse().ok()?,
-        None => start + reference.len() as i64 - 1,
-    };
-    Some((start, stop))
-}
-
 impl VariantQueries<'_> {
     /// See [`FeatureQueries::for_reads`].
     pub(super) fn look_ahead_for_reads(&mut self) {
@@ -1011,8 +977,17 @@ impl VariantQueries<'_> {
         self.lookahead = bases;
     }
 
+    /// Has a query answer for all those within it: it asks to start again where the index does not
+    /// have a line it reads where that is.
+    pub(super) fn vouch(&mut self) {
+        match &mut self.stretch {
+            Some(stretch) => stretch.vouched = true,
+            None => self.vouched = LongReader::beside(self.path),
+        }
+    }
+
     /// [`Self::query`] for a call that may not come, by a reader of its own: what the query of any
-    /// call there could read has been read, and was not refused.
+    /// call there could read has been read, was not refused and is where the index has it.
     pub(super) fn read_ahead(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
         let far = add_exact(end, READS_LOOKAHEAD)?;
         let read = |(cached, from, to): &(String, i32, i32)| {
@@ -1023,6 +998,9 @@ impl VariantQueries<'_> {
             self.cached = None;
         }
         self.lookahead = AHEAD_LOOKAHEAD;
+        if self.ahead.is_none() {
+            self.ahead = Some(LongReader::beside(self.path).ok_or_else(streamed_run_restart)?);
+        }
         self.query(contig, start, end)
     }
 
@@ -1035,7 +1013,10 @@ impl VariantQueries<'_> {
                 if self.cut.is_some_and(|cut| cut <= i64::from(end)) {
                     self.read((contig, start, end), Some(covered))?;
                 } else {
-                    self.go_past(start.into());
+                    let start = i64::from(start);
+                    go_past(&mut self.held, |held| {
+                        (held.start < start).then_some(held.stop >= start)
+                    });
                 }
             }
             _ => self.read((contig, start, end), None)?,
@@ -1049,17 +1030,6 @@ impl VariantQueries<'_> {
             }
         }
         Ok(())
-    }
-
-    /// `FeatureCache.trimToNewStartPosition`.
-    fn go_past(&mut self, start: i64) {
-        let mut over = Vec::new();
-        while self.held.front().is_some_and(|held| held.start < start) {
-            over.extend(self.held.pop_front().filter(|held| held.stop >= start));
-        }
-        while let Some(held) = over.pop() {
-            self.held.push_front(held);
-        }
     }
 
     /// The records from `start` on, those up to `end` held at least. All that the cache is to cover
@@ -1077,6 +1047,8 @@ impl VariantQueries<'_> {
             cut,
             lookahead,
             stretch,
+            ahead,
+            vouched,
             most,
             held,
             ..
@@ -1092,6 +1064,7 @@ impl VariantQueries<'_> {
         // ends the block; so does one past the query.
         let mut named: Option<String> = None;
         let mut last = None;
+        let span = std::cell::Cell::new(None);
         let mut take = |_: usize, line: &str| -> Result<bool, Thrown> {
             if covered.is_some() && cut.is_some() {
                 return Ok(false);
@@ -1117,6 +1090,7 @@ impl VariantQueries<'_> {
             else {
                 return Ok(true);
             };
+            span.set(Some((from, stop)));
             let name = line.split('\t').next().unwrap_or_default();
             if from > i64::from(to) || named.as_ref().is_some_and(|named| named != name) {
                 return Ok(false);
@@ -1141,9 +1115,31 @@ impl VariantQueries<'_> {
             Ok(true)
         };
         let place = (contig, start, to);
-        match stretch {
-            Some(stretch) => stretch.read(index, path, place, *most, &mut take)?,
-            None => index.read(path, place, &mut take)?,
+        match (ahead, stretch) {
+            (Some(ahead), _) => {
+                let place = (contig, start.into(), to.into());
+                let read = ahead.read(place, &mut |_, line| {
+                    span.set(None);
+                    take(0, line).ok()?;
+                    Some(
+                        span.get()
+                            .map_or(Line::Skipped, |(from, to)| Line::At(from, to)),
+                    )
+                });
+                read.ok_or_else(streamed_run_restart)?;
+            }
+            (None, Some(stretch)) => stretch.read(index, path, place, *most, &mut take)?,
+            (None, None) => {
+                if let Some(long) = vouched {
+                    long.read((contig, start.into(), to.into()), &mut |_, line| {
+                        Some(span_of(line).map_or(Line::Skipped, |(from, to)| Line::At(from, to)))
+                    });
+                    if long.misplaced {
+                        return Err(streamed_run_restart());
+                    }
+                }
+                index.read(path, place, &mut take)?
+            }
         }
         self.cached = Some((contig.to_string(), start, to));
         Ok(())

@@ -96,7 +96,7 @@ of GATK and of the port:
 | a genotype allele of `-1` where the samples are not in alphabetical order (`IndexFeatureFile`) | 3 | 2 |
 | `GenotypeGVCFs -L c1:1-1150` with `--include-non-variant-sites` or `--force-output-intervals`, and a malformed line at c1:3307: GATK reads ahead of the interval | 3, `Error parsing` | 0, the sites of the interval |
 | FilterMutectCalls `--stats` whose `callable` is `NaN` | 3, "logValues must be non-infinite and non-NAN" | 0 |
-| BaseRecalibrator `--known-sites` with a BED line out of order, `c1 -399 400400` after `c1 400199 400200`, under an index made before the line was spoilt: GATK stops at the first site that starts past the read and so misses the long one for some reads | 0, 20439 observations | 0, 18250 observations |
+| a VCF edited after it was indexed, so that its lines are out of order or not where the index has them, read through that index by `--alleles`, Mutect2 (`--germline-resource`, `--panel-of-normals`), `FastaAlternateReferenceMaker`, GroundTruthScorer `--features-file` or `GenomicsDBImport`: GATK's queries miss some of its records | 0 with part of the records, or 2 from GenomicsDB, "Error initializing GenomicsDBImporter" | 3, "cannot be read as its index says" |
 
 **The same refusal, told otherwise.** The exit code and what is wrong are GATK's; a detail of the text
 is not:

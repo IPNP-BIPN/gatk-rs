@@ -194,10 +194,6 @@ impl Resources {
     }
 }
 
-/// The class of the failure that says a resource could not be read near the loci asked about: the
-/// run is to start again with the resource held.
-pub const RESOURCE_UNREAD: &str = "gatk_rs::ResourceUnread";
-
 /// What a run produces beside its calls.
 #[derive(Debug, Clone)]
 pub struct Mutect2Output {
@@ -1069,16 +1065,9 @@ impl Found {
     }
 }
 
-/// A feature input, asked about by locus.
-pub enum Resource {
-    /// Every record, by locus.
-    Held(Held),
-    /// The records near the last locus each asker asked about, from a file each reads as its loci
-    /// advance.
-    Near(Box<[std::cell::RefCell<Near>; 2]>),
-    /// The records of another file, each asker's own queries of it.
-    Queried([std::cell::RefCell<Box<Query>>; 2]),
-}
+/// A feature input, asked about by locus by each [`Asker`]: none when the argument is not given.
+#[derive(Default)]
+pub struct Resource(pub Option<[std::cell::RefCell<Box<Query>>; 2]>);
 
 /// `FeatureContext.getValues`: the records over a locus or a span, or the class and the message of
 /// what the query throws.
@@ -1089,90 +1078,6 @@ pub type Query = dyn FnMut(&str, i32, i32) -> Result<Vec<VariantContext>, (&'sta
 enum Asker {
     Activity,
     Genotyping,
-}
-
-impl Default for Resource {
-    fn default() -> Self {
-        Resource::Held(Held::default())
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct Held {
-    records: Vec<VariantContext>,
-    /// Each contig's records as (start, place in the file), sorted by start, and its longest span.
-    by_contig: std::collections::HashMap<String, (Vec<(i64, usize)>, i64)>,
-}
-
-/// A sorted, indexed file's records, read from anywhere.
-pub trait IndexedRecords {
-    /// The next record is the first of `contig` that can overlap `start`, or one before it.
-    fn seek(&mut self, contig: &str, start: i32) -> Result<(), String>;
-    /// The contig's next record that ends at `floor` or later, `None` past its last. One that ends
-    /// before may be handed back too.
-    fn next(&mut self, floor: i64) -> Result<Option<VariantContext>, String>;
-}
-
-/// How far a locus may go back from the last without the file being read again from there.
-const NEAR_BEHIND: i64 = 1000;
-/// How far ahead of what was read a locus is before the file is read from there instead of up to
-/// there: two of the index's windows.
-const NEAR_AHEAD: i64 = 1 << 15;
-
-/// The records of `source` read since it last sought `contig`, less those that end before `floor`.
-pub struct Near {
-    source: Box<dyn IndexedRecords>,
-    contig: Option<String>,
-    floor: i64,
-    records: std::collections::VecDeque<VariantContext>,
-    /// The start of the last record read, and of the last locus asked about.
-    read: i64,
-    asked: i64,
-    /// No record of the contig is left to read.
-    over: bool,
-}
-
-impl Near {
-    fn overlapping(
-        &mut self,
-        contig: &str,
-        start: i32,
-        end: i32,
-    ) -> Result<Vec<VariantContext>, String> {
-        let (start_at, end) = (i64::from(start), i64::from(end));
-        if self.contig.as_deref() != Some(contig)
-            || start_at < self.floor
-            || start_at > self.read.max(self.asked) + NEAR_AHEAD
-        {
-            self.source.seek(contig, start)?;
-            self.contig = Some(contig.to_string());
-            self.records.clear();
-            (self.floor, self.read, self.over) = (start_at, 0, false);
-        }
-        self.asked = start_at;
-        self.floor = self.floor.max(start_at - NEAR_BEHIND);
-        self.records.retain(|record| record.stop >= self.floor);
-        // Up to the first record past the locus.
-        while !self.over && self.read <= end {
-            let Some(record) = self.source.next(self.floor)? else {
-                self.over = true;
-                break;
-            };
-            if record.start < self.read {
-                return Err(format!("{contig}:{} is out of order", record.start));
-            }
-            self.read = record.start;
-            if record.stop >= self.floor {
-                self.records.push_back(slim(record));
-            }
-        }
-        Ok(self
-            .records
-            .iter()
-            .filter(|record| record.start <= end && record.stop >= start_at)
-            .cloned()
-            .collect())
-    }
 }
 
 /// A resource record as Mutect2 reads it: its locus, its alleles and its `AF`, and nothing else
@@ -1188,36 +1093,6 @@ pub fn slim(mut vc: VariantContext) -> VariantContext {
 }
 
 impl Resource {
-    /// The records of a sorted, indexed file opened twice, few of them held at a time.
-    pub fn near(sources: [Box<dyn IndexedRecords>; 2]) -> Self {
-        Resource::Near(Box::new(sources.map(|source| {
-            std::cell::RefCell::new(Near {
-                source,
-                contig: None,
-                floor: 0,
-                records: Default::default(),
-                read: 0,
-                asked: 0,
-                over: false,
-            })
-        })))
-    }
-
-    pub fn held(records: Vec<VariantContext>) -> Self {
-        let records: Vec<VariantContext> = records.into_iter().map(slim).collect();
-        let mut by_contig: std::collections::HashMap<String, (Vec<(i64, usize)>, i64)> =
-            std::collections::HashMap::new();
-        for (at, vc) in records.iter().enumerate() {
-            let (starts, longest) = by_contig.entry(vc.contig.clone()).or_default();
-            starts.push((vc.start, at));
-            *longest = (*longest).max(vc.stop - vc.start);
-        }
-        for (starts, _) in by_contig.values_mut() {
-            starts.sort_unstable();
-        }
-        Resource::Held(Held { records, by_contig })
-    }
-
     /// `FeatureContext.getValues(input, interval)`: the records overlapping `start..=end`, in the
     /// file's order.
     fn overlapping(
@@ -1227,39 +1102,11 @@ impl Resource {
         start: i32,
         end: i32,
     ) -> Result<Vec<VariantContext>, Mutect2Error> {
-        match self {
-            Resource::Held(held) => Ok(held.overlapping(contig, start, end)),
-            Resource::Queried(queries) => {
-                (queries[asker as usize].borrow_mut())(contig, start, end)
-                    .map_err(|(class, message)| failure(class, message))
-            }
-            Resource::Near(near) => near[asker as usize]
-                .borrow_mut()
-                .overlapping(contig, start, end)
-                .map_err(|message| failure(RESOURCE_UNREAD, message)),
-        }
-    }
-}
-
-impl Held {
-    fn overlapping(&self, contig: &str, start: i32, end: i32) -> Vec<VariantContext> {
-        let Some((starts, longest)) = self.by_contig.get(contig) else {
-            return Vec::new();
+        let Some(queries) = &self.0 else {
+            return Ok(Vec::new());
         };
-        let (start, end) = (i64::from(start), i64::from(end));
-        // A record ending at `start` or later begins no earlier than `start - longest`.
-        let first = starts.partition_point(|&(s, _)| s < start - longest);
-        let mut found: Vec<usize> = starts[first..]
-            .iter()
-            .take_while(|&&(s, _)| s <= end)
-            .map(|&(_, at)| at)
-            .filter(|&at| self.records[at].stop >= start)
-            .collect();
-        found.sort_unstable();
-        found
-            .into_iter()
-            .map(|at| self.records[at].clone())
-            .collect()
+        (queries[asker as usize].borrow_mut())(contig, start, end)
+            .map_err(|(class, message)| failure(class, message))
     }
 }
 
@@ -2690,99 +2537,6 @@ pub fn palindrome_artifact_clip(
             .map_err(|e| format!("{e:?}"))
     } else {
         Ok(read)
-    }
-}
-
-#[cfg(test)]
-mod resource_tests {
-    use super::*;
-
-    /// A file's records on two contigs, read back from up to 16,384 bases before the place sought,
-    /// as an index does.
-    struct Listed {
-        records: Vec<VariantContext>,
-        contig: String,
-        at: usize,
-    }
-
-    impl IndexedRecords for Listed {
-        fn seek(&mut self, contig: &str, start: i32) -> Result<(), String> {
-            let window = i64::from((start - 1) >> 14 << 14) + 1;
-            self.contig = contig.to_string();
-            self.at = (self.records.iter())
-                .position(|record| record.contig == contig && record.stop >= window)
-                .unwrap_or(self.records.len());
-            Ok(())
-        }
-
-        fn next(&mut self, _: i64) -> Result<Option<VariantContext>, String> {
-            let record = self.records.get(self.at);
-            self.at += 1;
-            Ok(record
-                .filter(|record| record.contig == self.contig)
-                .cloned())
-        }
-    }
-
-    #[test]
-    fn the_records_near_a_locus_are_the_held_ones() {
-        let mut random = JavaRandom::new(7);
-        let mut records = Vec::new();
-        for contig in ["1", "2"] {
-            let mut start = 1;
-            for _ in 0..3000 {
-                start += i64::from(random.next_int_bound(40)) * i64::from(random.next_int_bound(9));
-                // Mostly single bases, a few deletions, some of them thousands of bases long.
-                let length = match random.next_int_bound(20) {
-                    0 => 1 + random.next_int_bound(30),
-                    1 => 1 + random.next_int_bound(5000),
-                    _ => 1,
-                };
-                let alleles = vec![
-                    Allele::create(&vec![b'A'; length as usize], true).unwrap(),
-                    Allele::create(b"C", false).unwrap(),
-                ];
-                let mut record = VariantContext::new(contig, start, alleles);
-                record.stop = start + i64::from(length) - 1;
-                records.push(record);
-            }
-        }
-        let held = Resource::held(records.clone());
-        let listed = || -> Box<dyn IndexedRecords> {
-            Box::new(Listed {
-                records: records.clone(),
-                contig: String::new(),
-                at: 0,
-            })
-        };
-        let near = Resource::near([listed(), listed()]);
-        let mut found = 0;
-        // Two passes over the first contig, as `isActive` and genotyping make, a contig without
-        // records, then the second contig.
-        for contig in ["1", "1", "3", "2"] {
-            let mut start = 1;
-            for _ in 0..4000 {
-                start += match random.next_int_bound(200) {
-                    0 => 100_000,
-                    1 => -20_000,
-                    2..=20 => -random.next_int_bound(1500),
-                    _ => random.next_int_bound(200),
-                };
-                start = start.max(1);
-                let end = start + random.next_int_bound(3);
-                let expected = held
-                    .overlapping(Asker::Activity, contig, start, end)
-                    .unwrap();
-                assert_eq!(
-                    near.overlapping(Asker::Activity, contig, start, end)
-                        .unwrap(),
-                    expected,
-                    "{contig}:{start}-{end}"
-                );
-                found += expected.len();
-            }
-        }
-        assert!(found > 5000, "{found}");
     }
 }
 

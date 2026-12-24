@@ -2175,17 +2175,39 @@ enum BadRecord {
     Genotypes(Box<htsjdk_vcf::variant::VariantContext>, Thrown),
 }
 
+/// Whether a scan of the file at `input` finds what GATK's queries of `intervals` do. One without an
+/// index is refused elsewhere.
+// shortcut: a BCF's lines are not looked at; check them when a BCF is read by its index.
+fn scanned(input: &str, intervals: Option<&[gatk_engine::interval::SimpleInterval]>) -> bool {
+    gatk_engine::variant_source::intervals_for_traversal(intervals).is_none_or(|intervals| {
+        genomicsdb_query_runner::genomicsdb_path(input).is_some()
+            || crate::bcf::is_bcf(input)
+            || !has_feature_index(input)
+            || crate::index_places::follows_index(input, intervals)
+    })
+}
+
 /// The driving file `input`, read whole, or the first record of it GATK's own readers refuse. One
-/// that holds such a record is read again, by the queries of a traversal of `intervals`: GATK
-/// decodes no line that none of them meets.
+/// that holds such a record, or whose index does not have its lines where they are, is read again,
+/// by the queries of a traversal of the intervals `asked`: GATK decodes no line that none of them
+/// meets.
 fn read_driving_vcf(
     input: &str,
     text: &str,
-    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    asked: Option<&[gatk_engine::interval::SimpleInterval]>,
 ) -> Result<htsjdk_vcf::reader::VcfFile, BadRecord> {
     use gatk_engine::feature_reader::{read_vcf_with, GenotypeParsing, ReadError};
+    let intervals = asked;
+    let a_file = genomicsdb_query_runner::genomicsdb_path(input).is_none();
+    let intervals = gatk_engine::variant_source::intervals_for_traversal(intervals)
+        .filter(|_| a_file && !crate::bcf::is_bcf(input));
     let failure = match gatk_engine::feature_reader::read_vcf(text) {
-        Ok(file) => return Ok(file),
+        Ok(file) => {
+            return match intervals.filter(|_| !scanned(input, asked)) {
+                Some(intervals) => feature_queries::queried_vcf(input, intervals),
+                None => Ok(file),
+            };
+        }
         Err(failure) => failure,
     };
     let at = failure.records.len();
@@ -2194,11 +2216,8 @@ fn read_driving_vcf(
     if !of_a_record {
         return Err(BadRecord::Line(thrown));
     }
-    require_feature_index(input, intervals).map_err(BadRecord::Line)?;
-    let a_file = genomicsdb_query_runner::genomicsdb_path(input).is_none();
-    if let Some(intervals) = gatk_engine::variant_source::intervals_for_traversal(intervals)
-        .filter(|_| a_file && !crate::bcf::is_bcf(input))
-    {
+    require_feature_index(input, asked).map_err(BadRecord::Line)?;
+    if let Some(intervals) = intervals {
         return feature_queries::queried_vcf(input, intervals);
     }
     if let Ok(mut file) = read_vcf_with(text, GenotypeParsing::Deferred) {
@@ -2537,12 +2556,14 @@ pub fn count_variants(parser: &Parser) -> Outcome {
         intervals,
     } = variant_walker_startup(parser, "CountVariants")?;
     let intervals = intervals.as_deref();
-    let file = feature_reader::read_vcf_with(&text, feature_reader::GenotypeParsing::Deferred)
-        .or_else(|failure| match read_driving_vcf(&input, &text, intervals) {
-            Err(BadRecord::Genotypes(..)) => Err(refused_vcf(&input, &text, failure)),
-            Err(BadRecord::Line(thrown)) => Err(thrown),
-            Ok(file) => Ok(file),
-        })?;
+    let file = match feature_reader::read_vcf_with(&text, feature_reader::GenotypeParsing::Deferred)
+    {
+        Ok(file) if scanned(&input, intervals) => file,
+        read => read_driving_vcf(&input, &text, intervals).map_err(|bad| match (bad, read) {
+            (BadRecord::Genotypes(..), Err(failure)) => refused_vcf(&input, &text, failure),
+            (BadRecord::Genotypes(_, thrown) | BadRecord::Line(thrown), _) => thrown,
+        })?,
+    };
     let count = traversal_indices(&file.records, intervals, &input)?.len() as i64;
 
     let output = argument(parser, "output");
@@ -4102,7 +4123,8 @@ pub(crate) fn pileup_features(
         records,
     } in metadata
     {
-        if features.over(contig, position, position)?.is_empty() {
+        let over = features.over(contig, position, position)?;
+        if over.is_empty() {
             continue;
         }
         let Some(records) = records else {
@@ -4115,15 +4137,14 @@ pub(crate) fn pileup_features(
                 ),
             ));
         };
-        let over = |record: &&htsjdk_vcf::variant::VariantContext| {
-            record.contig == contig
-                && record.start <= i64::from(position)
-                && i64::from(position) <= record.stop
-        };
-        printed.extend(
-            (records.iter().filter(over))
-                .map(|record| java_variant_context_string(record, "Unknown")),
-        );
+        // The records are in the file's order, as what the query found is.
+        let mut records = records.iter();
+        printed.extend(over.iter().filter_map(|&(start, stop)| {
+            let found = (contig, i64::from(start), i64::from(stop));
+            let record =
+                records.find(|record| (&record.contig[..], record.start, record.stop) == found)?;
+            Some(java_variant_context_string(record, "Unknown"))
+        }));
     }
     Ok(printed)
 }
@@ -5870,42 +5891,31 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
                 splits.push(split.collect::<Result<Vec<_>, _>>()?);
             }
         }
-        let mut mask = filtration::Mask::default();
-        if let Some(features) = &mut mask_features {
+        let mut filter = |record: &htsjdk_vcf::variant::VariantContext| {
+            let mut masked = false;
             // A record that has the mask's filter already is not asked about.
-            let masked = |record: &htsjdk_vcf::variant::VariantContext| {
-                !tool_arguments.invalidate_previous_filters
-                    && (record.filters.iter().flatten())
-                        .any(|name| *name == tool_arguments.mask_name)
-            };
-            let whole = kept
-                .iter()
-                .filter(|record| !allele_specific && !masked(record));
-            for record in whole.chain(splits.iter().flatten()) {
+            let has_it = !tool_arguments.invalidate_previous_filters
+                && (record.filters.iter().flatten()).any(|name| *name == tool_arguments.mask_name);
+            if let Some(features) = mask_features.as_mut().filter(|_| !has_it) {
                 let extension = tool_arguments.mask_extension;
                 let start = (record.start as i32).saturating_sub(extension).max(1);
                 let stop = feature_queries::add_exact(record.stop as i32, extension)?;
-                features.query(&record.contig, start, stop)?;
+                masked = !features.over(&record.contig, start, stop)?.is_empty();
             }
-            mask = features.mask();
-        }
+            let (site, genotype) = (&site, &genotype);
+            filtration::filter_one(record, clusters, site, genotype, masked, &tool_arguments)
+                .map_err(refused_match)
+        };
         // The alternates' results are merged by `addAlleleAndSiteFilters`, and the record's
         // genotypes are never filtered at all, because the split carries none.
-        let filtered = if allele_specific {
-            Vec::new()
-        } else {
-            let (site, genotype) = (&site, &genotype);
-            filtration::filter_among(&kept, clusters, site, genotype, &mask, &tool_arguments)
-                .map_err(refused_match)?
-        };
+        let whole = kept.iter().filter(|_| !allele_specific);
+        let filtered = whole.map(&mut filter).collect::<Result<Vec<_>, _>>()?;
         let mut allele_filters: Vec<Vec<Vec<String>>> = Vec::new();
         for split in &splits {
-            let filters = split.iter().map(|split| {
-                let (site, genotype, mask) = (&site, &genotype, &mask);
-                filtration::filter_one(split, clusters, site, genotype, mask, &tool_arguments)
-                    .map(|one| one.filters.unwrap_or_default())
-            });
-            allele_filters.push(filters.collect::<Result<_, _>>().map_err(refused_match)?);
+            let filters = split
+                .iter()
+                .map(|split| filter(split).map(|one| one.filters.unwrap_or_default()));
+            allele_filters.push(filters.collect::<Result<_, _>>()?);
         }
 
         let mut written = kept;
@@ -14186,6 +14196,15 @@ pub(crate) fn given_alleles(
     )))
 }
 
+/// Why a file is refused that is read otherwise than by GATK's own queries, in their order, when
+/// those might find something else.
+pub(crate) fn misindexed(path: &str) -> String {
+    format!(
+        "{path} cannot be read as its index says: its lines are out of order or not where the index \
+         has them, as after an edit. Sort and index it again."
+    )
+}
+
 /// What `keep` makes of the records of a `FeatureInput<VariantContext>` that a caller asks for at
 /// each locus of `traversal` and over each of its regions' padded spans.
 // shortcut: they are read at once and held, as far as the queries of the loci read. What a region's
@@ -14203,6 +14222,19 @@ pub(crate) fn records_near<T>(
     let mut input = SideVariants::open(parser, tool, path)?;
     let mut lookup = input.lookup(Calls::Copied);
     lookup.look_ahead(0);
+    lookup.vouch();
+    let query = |lookup: &mut FeatureLookup, contig: &str, from, to| {
+        (lookup.query(contig, from, to)).map_err(|refused| {
+            if refused.exception != STREAMED_RUN_RESTART {
+                return refused;
+            }
+            let what = misindexed(path);
+            Thrown::non_user(
+                PORT_LIMITATION,
+                format!("{what} This message is the port's own and not GATK's."),
+            )
+        })
+    };
     // A tool without regions, whose arguments declare none, asks at its loci alone.
     let padding = number_or(parser, "assembly-region-padding", 0);
     let mut near = Vec::new();
@@ -14223,13 +14255,13 @@ pub(crate) fn records_near<T>(
                 break;
             }
             let to = end.min(from.saturating_add(TILE - 1));
-            if let Err(refused) = lookup.query(contig, from, to) {
+            if let Err(refused) = query(&mut lookup, contig, from, to) {
                 let (first, last) = (from.max(interval.start), to.min(interval.end));
-                if (first, last) == (from, to) {
+                if (first, last) == (from, to) || refused.exception == PORT_LIMITATION {
                     return Err(refused);
                 }
                 if first <= last {
-                    lookup.query(contig, first, last)?;
+                    query(&mut lookup, contig, first, last)?;
                 } else {
                     asked = Some((contig, to));
                     from = to.saturating_add(1);
@@ -14251,7 +14283,7 @@ pub(crate) fn records_near<T>(
             let ahead = feature_queries::READS_LOOKAHEAD;
             let last = interval.end - (interval.end - from) % (ahead + 1);
             let to = feature_queries::add_exact(last, ahead)?;
-            lookup.query(contig, interval.end, to)?;
+            query(&mut lookup, contig, interval.end, to)?;
             read = Some((contig, to));
         }
     }
@@ -14321,14 +14353,6 @@ pub(crate) fn variant_resources(
         None => None,
     };
     Ok((names, resources, population))
-}
-
-/// A `FeatureInput<VariantContext>`: the file's records and the samples its header declares.
-fn feature_variants(
-    path: &str,
-) -> Result<(Vec<htsjdk_vcf::variant::VariantContext>, Vec<String>), Thrown> {
-    let (_, file) = feature_vcf(path)?;
-    Ok((file.records, file.header.samples))
 }
 
 /// What `FastaAlternateReferenceMaker` refused with, told apart by whose refusal it is.
@@ -16141,13 +16165,15 @@ fn ground_truth_scorer_traverse(
     // A feature is looked at for its place alone.
     let features: Option<Result<Vec<Locus>, Thrown>> = match argument(parser, "features-file") {
         Some(path) => {
-            let locus = |record: htsjdk_vcf::variant::VariantContext| Locus {
-                contig: record.contig,
-                start: record.start as i32,
-                stop: record.stop as i32,
+            let locus = |record: &htsjdk_vcf::variant::VariantContext| {
+                Ok(Locus {
+                    contig: record.contig.clone(),
+                    start: record.start as i32,
+                    stop: record.stop as i32,
+                })
             };
             // Barclay itself makes the `FeatureDataSource`, whose refusal is then an argument's.
-            let (_, text) = open_feature_input(&path).map_err(|_| {
+            SideVariants::open(parser, "GroundTruthScorer", &path).map_err(|_| {
                 Thrown::command_line(format!(
                     "Argument features-file has a bad value: {path}. Failure constructing \
                      'FeatureDataSource' from the string '{path}'."
@@ -16156,8 +16182,19 @@ fn ground_truth_scorer_traverse(
             // Its first query is what an unindexed file refuses, not the opening.
             Some(match has_feature_index(&path) {
                 true => {
-                    let records = parsed_vcf(&path, &text)?.records.into_iter();
-                    Ok(records.map(locus).collect())
+                    let contigs = header.sequences.iter().map(|sequence| SimpleInterval {
+                        contig: sequence.name.clone(),
+                        start: 1,
+                        end: sequence.length,
+                    });
+                    let contigs: Vec<_> = contigs.collect();
+                    Ok(records_near(
+                        parser,
+                        "GroundTruthScorer",
+                        &path,
+                        &contigs,
+                        locus,
+                    )?)
                 }
                 false => Err(feature_queries::unindexed(&path)),
             })
@@ -17196,29 +17233,6 @@ pub fn base_recalibrator(parser: &Parser) -> Outcome {
     Ok(Some("SUCCESS".to_string()))
 }
 
-/// The sites of the known-sites `files` as `BaseRecalibrator` and `JoinReadsWithVariants` ask for
-/// them: for what overlaps each read counted, in the traversal's order. A refusal comes with how
-/// many reads are counted before the one that met it.
-fn ask_known_sites(
-    header: &SamHeader,
-    reads: impl Iterator<Item = BamRecord>,
-    files: &mut [feature_queries::FeatureQueries],
-    known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
-) -> Result<(), (usize, Thrown)> {
-    for (before, record) in reads.enumerate() {
-        // A read whose span is no valid interval is handed no feature.
-        if let Some((contig, start, end)) = gatk_tools::base_recalibrator::span(&record, header) {
-            for file in files.iter_mut() {
-                (file.query(contig, start, end)).map_err(|refusal| (before, refusal))?;
-                for (contig, from, to) in file.taken() {
-                    known_sites.push(&contig, from, to);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
 /// traversal and `BaseRecalibratorSparkFn`'s one partition are the same engine over the same
 /// known sites, each read joined with the sites overlapping its own span.
@@ -17363,10 +17377,10 @@ where
         let kept = |read: &Result<BamRecord, _>| read.as_ref().map_or(true, &filter);
         reads().map(|reads| reads.filter(kept))
     };
-    let mut count = |known_sites: &bqsr::SitesIn<'_>, before: usize| {
+    let mut count = |known_sites: bqsr::Sites<'_>| {
         bqsr::base_recalibrator(
             reads_header,
-            kept().map_err(BaseRecalibratorError::Reads)?.take(before),
+            kept().map_err(BaseRecalibratorError::Reads)?,
             &mut bases,
             known_sites,
             &arguments_for_engine,
@@ -17379,10 +17393,9 @@ where
         .all(feature_queries::FeatureQueries::have_sites)
     {
         let windows = known_sites::Windows::new(std::mem::take(&mut asked));
-        let counted = count(
-            &|contig, start, end| windows.sites(contig, start, end),
-            usize::MAX,
-        );
+        let counted = count(bqsr::Sites::In(&|contig, start, end| {
+            windows.sites(contig, start, end)
+        }));
         match windows.damaged() {
             true => asked = open_sites()?,
             false => table = Some(counted),
@@ -17390,23 +17403,12 @@ where
     }
     let table = match table {
         Some(table) => table,
-        None => {
-            // Reads that are refused, all or from one on, are refused by the pass that counts.
-            let reads = kept().into_iter().flatten().map_while(Result::ok);
-            let mut known_sites = bqsr::KnownSites::default();
-            let met = ask_known_sites(header, reads, &mut asked, &mut known_sites).err();
-            let before = met.as_ref().map_or(usize::MAX, |(before, _)| *before);
-            known_sites.sort();
-            let known_sites = std::sync::Arc::new(known_sites);
-            let table = count(&|_, _, _| known_sites.clone(), before);
-            // What a read met comes after what refuses one before it, and before the quantization.
-            use gatk_engine::base_recalibration_engine::EngineError::Quantizer;
-            use BaseRecalibratorError::Engine;
-            if let (Some((_, refusal)), Ok(_) | Err(Engine(Quantizer(_)))) = (met, &table) {
-                return Err(refused(refusal));
+        None => count(bqsr::Sites::Over(&mut |contig, start, end, sites| {
+            for file in &mut asked {
+                sites.extend(file.over(contig, start, end)?);
             }
-            table
-        }
+            Ok(())
+        })),
     };
     let error = match table {
         Ok(table) => return Ok(Ok(table)),
@@ -17421,6 +17423,7 @@ where
             gatk_engine::base_recalibration_engine::EngineError::Quantizer(error),
         )) => return Err(Thrown::non_user(error.java_class(), error.message())),
         Err(BaseRecalibratorError::Engine(error)) => return Ok(Err(error)),
+        Err(BaseRecalibratorError::Sites(refusal)) => return Err(refused(refusal)),
         Err(BaseRecalibratorError::Reads(error)) => error,
     };
     Err(match error {
@@ -17865,10 +17868,29 @@ fn pileup_summaries_streamed(
     } else {
         crate::vcf_stream::LineReader::new(Box::new(file), false)
     };
-    let mut lines = lines.of(variants);
-    let (header_text, header_lines) = lines.read_header().ok()?;
+    let (header_text, header_lines) = lines.of(variants).read_header().ok()?;
     crate::vcf_stream::header_end(&header_text)?;
     let vcf = gatk_engine::feature_reader::read_vcf(&header_text).ok()?;
+    // What the loci's queries read, or none of it.
+    let near: Vec<_> = match walk.intervals {
+        [] => (walk.header.sequences.iter())
+            .map(|contig| (contig.name.clone(), 1, contig.length))
+            .collect(),
+        given => (given.iter())
+            .map(|one| (one.contig.clone(), one.start, one.end))
+            .collect(),
+    };
+    let near: Vec<_> = (near.into_iter())
+        .map(
+            |(contig, start, end)| gatk_engine::interval::SimpleInterval {
+                contig,
+                start,
+                end: end.saturating_add(feature_queries::READS_LOOKAHEAD),
+            },
+        )
+        .collect();
+    let long = crate::index_places::LongReader::beside(variants)?;
+    let lines = crate::index_places::lines_near(long, &near).of(variants);
     let declares_allele_frequency = vcf.header.lines.iter().any(|line| {
         matches!(
             line,
@@ -20866,13 +20888,7 @@ fn variant_eval_report_run(
 
     let strat_intervals = feature_track(parser, "strat-intervals")?;
     let known_cnvs = feature_track(parser, "known-cnvs")?;
-    let gold_standard = match argument(parser, "gold-standard") {
-        Some(path) => {
-            let (_, text) = open_feature_input(&path)?;
-            Some(parsed_vcf(&path, &text)?.records)
-        }
-        None => None,
-    };
+    let gold_standard = feature_track(parser, "gold-standard")?;
 
     // `MultiVariantDataSource.setIntervalsForTraversal`.
     if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some() {
@@ -23646,23 +23662,24 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         }
         // A query per interval, which may reach a record more than once and out of file order.
         Some(reached) => match records.by_ref().collect::<Result<Vec<_>, _>>() {
-            Ok(all) => {
+            Err(refused) if crate::bcf::is_bcf(&input) => return Err(refused),
+            Ok(all) if scanned(&input, intervals.as_deref()) => {
                 for at in reached_indices(&all, intervals.as_deref(), &input)? {
                     select(std::borrow::Cow::Borrowed(&all[at]))?;
                 }
             }
-            // The queries may stay short of that line, and have their own words for it.
-            Err(refused) if !crate::bcf::is_bcf(&input) => {
+            // The queries may stay short of a line that is refused, and have their own words for
+            // it; or the index does not have the lines where they are.
+            scanned => {
                 let queried =
                     feature_queries::queried_vcf(&input, reached).map_err(|bad| match bad {
                         BadRecord::Line(thrown) => thrown,
-                        BadRecord::Genotypes(..) => refused,
+                        BadRecord::Genotypes(_, thrown) => scanned.err().unwrap_or(thrown),
                     })?;
                 for record in queried.records {
                     select(std::borrow::Cow::Owned(record))?;
                 }
             }
-            Err(refused) => return Err(refused),
         },
     }
     for (_, vc) in pending.drain() {
@@ -27311,7 +27328,7 @@ impl SideRecords {
     /// The queries of [`OverlapInput::query`], by a reader of their own.
     fn queried(
         &self,
-        before: Option<&gatk_engine::interval::SimpleInterval>,
+        before: &[gatk_engine::interval::SimpleInterval],
         span: &gatk_engine::interval::SimpleInterval,
     ) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
         let answer = |lookup: &mut FeatureLookup<'_>| {
@@ -27323,7 +27340,7 @@ impl SideRecords {
         }
         let mut input = SideVariants::Vcf(feature_queries::VariantInput::open(&self.path)?);
         let mut lookup = input.lookup(Calls::Skipped).for_reads();
-        if let Some(before) = before {
+        for before in before {
             lookup.query(&before.contig, before.start, before.end)?;
         }
         answer(&mut lookup)
@@ -27362,7 +27379,7 @@ impl OverlapInput for SideRecords {
 
     fn query(
         &self,
-        before: Option<&gatk_engine::interval::SimpleInterval>,
+        before: &[gatk_engine::interval::SimpleInterval],
         span: &gatk_engine::interval::SimpleInterval,
     ) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, gatk_tools::genotyping_engine::EngineError>
     {
@@ -27402,6 +27419,13 @@ impl FeatureLookup<'_> {
     fn look_ahead(&mut self, bases: i32) {
         if let FeatureLookup::Queried(queries) = self {
             queries.look_ahead(bases);
+        }
+    }
+
+    /// See [`feature_queries::VariantQueries::vouch`].
+    fn vouch(&mut self) {
+        if let FeatureLookup::Queried(queries) = self {
+            queries.vouch();
         }
     }
 

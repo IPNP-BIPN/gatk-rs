@@ -126,11 +126,11 @@ pub trait OverlapInput {
     /// itself says whether it reads that far.
     fn read_ahead(&self, span: &SimpleInterval) -> Option<Vec<VariantContext>>;
 
-    /// `FeatureContext.getValues`: the records over `span`, `before` being the last query that read
-    /// the file.
+    /// `FeatureContext.getValues`: the records over `span`, `before` being the queries the cache
+    /// holds the answers of: the one that read the file, and the last it answered.
     fn query(
         &self,
-        before: Option<&SimpleInterval>,
+        before: &[SimpleInterval],
         span: &SimpleInterval,
     ) -> Result<Vec<VariantContext>, EngineError>;
 }
@@ -145,8 +145,8 @@ pub struct VariantResources {
     /// one input under two names.
     overlaps: Vec<Rc<dyn OverlapInput>>,
     dbsnp: Option<Rc<dyn OverlapInput>>,
-    /// The last query of the calls made so far that read the files, from where they are read on.
-    filled: RefCell<Option<SimpleInterval>>,
+    /// Of the calls made so far, the last query that read the files, and the last one it answered.
+    filled: RefCell<Vec<SimpleInterval>>,
 }
 
 impl VariantResources {
@@ -192,16 +192,16 @@ impl VariantResources {
     /// `FeatureCache.cacheHit`, else the cache filled by a query of `span`.
     fn fill(&self, span: &SimpleInterval) {
         let mut filled = self.filled.borrow_mut();
-        match &mut *filled {
-            Some(last)
-                if last.contig == span.contig
+        let answered = match (filled.first(), filled.last()) {
+            (Some(read), Some(last)) => {
+                last.contig == span.contig
                     && last.start <= span.start
-                    && span.end <= last.end.saturating_add(FEATURE_LOOKAHEAD) =>
-            {
-                last.start = span.start;
+                    && span.end <= read.end.saturating_add(FEATURE_LOOKAHEAD)
             }
-            last => *last = Some(span.clone()),
-        }
+            _ => false,
+        };
+        filled.truncate(answered.into());
+        filled.push(span.clone());
     }
 }
 
@@ -243,11 +243,8 @@ impl Features<'_> {
             }
             Features::InTurn(inputs) => inputs,
         };
-        let query = |input: &Rc<dyn OverlapInput>| {
-            input
-                .query(inputs.filled.borrow().as_ref(), span)
-                .map(Arc::new)
-        };
+        let query =
+            |input: &Rc<dyn OverlapInput>| input.query(&inputs.filled.borrow(), span).map(Arc::new);
         let dbsnp = inputs.dbsnp.as_ref().map(query).transpose()?;
         let overlaps = (inputs.overlaps.iter())
             .map(query)

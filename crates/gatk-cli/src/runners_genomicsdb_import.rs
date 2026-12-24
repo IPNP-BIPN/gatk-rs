@@ -12,9 +12,11 @@
 //! the leftovers are not reproduced.
 
 use super::*;
+use crate::index_places::{lines_near, LongReader, Places};
 use gatk_tools::genomicsdb as gdb;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn limitation(what: &str) -> Thrown {
     Thrown::non_user(
@@ -1042,97 +1044,8 @@ fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<S
 /// The contigs the `.tbi` at `index` lists, in the file's order: htsjdk and htslib both name a
 /// contig when they meet its first record.
 pub(crate) fn tabix_contigs(index: &str) -> Option<Vec<String>> {
-    let contigs = linear_index(index)?;
+    let contigs = crate::index_places::tabix_contigs(index)?;
     Some(contigs.into_iter().map(|(name, _)| name).collect())
-}
-
-/// A reader of `path` from the first record tabix's linear index at `index` says can overlap
-/// `contig:start`; `None` when there is no index or it does not say, and the read starts at the
-/// header. The records before the interval that it still reads are filtered as any others.
-pub(crate) fn seek_to(
-    path: &str,
-    index: &str,
-    contig: &str,
-    start: i32,
-) -> Option<crate::vcf_stream::LineReader> {
-    let contigs = linear_index(index)?;
-    let (_, offsets) = contigs.iter().find(|(name, _)| name == contig)?;
-    open_at(path, offsets, start)
-}
-
-/// The contigs of the `.tbi` at `index`, in the order its file holds them, each with where the
-/// first record overlapping each of its 16,384-base windows is (0 for an empty window).
-///
-/// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, since
-/// the htsjdk-rs pin has neither a tabix reader nor a BGZF seek; htsjdk-rs #327 (perf/sprint-io)
-/// has both, and the pin bump replaces this.
-pub(crate) fn linear_index(index: &str) -> Option<Vec<(String, Vec<u64>)>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    htsjdk_bgzf::read::BgzfReader::new(std::fs::File::open(index).ok()?)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let mut at = 0usize;
-    let mut take = |n: usize| -> Option<&[u8]> {
-        let slice = bytes.get(at..at + n)?;
-        at += n;
-        Some(slice)
-    };
-    let int = |slice: &[u8]| i32::from_le_bytes(slice.try_into().expect("four bytes"));
-    if take(4)? != b"TBI\x01" {
-        return None;
-    }
-    let references = int(take(4)?);
-    // format, col_seq, col_beg, col_end, meta, skip
-    take(24)?;
-    let names_length = usize::try_from(int(take(4)?)).ok()?;
-    let names: Vec<&str> = std::str::from_utf8(take(names_length)?)
-        .ok()?
-        .split('\0')
-        .filter(|name| !name.is_empty())
-        .collect();
-    if usize::try_from(references).ok()? != names.len() {
-        return None;
-    }
-    let mut contigs = Vec::with_capacity(names.len());
-    for name in names {
-        let bins = int(take(4)?);
-        for _ in 0..bins {
-            take(4)?;
-            let chunks = usize::try_from(int(take(4)?)).ok()?;
-            take(chunks * 16)?;
-        }
-        let windows = usize::try_from(int(take(4)?)).ok()?;
-        let (offsets, _) = take(windows * 8)?.as_chunks();
-        let offsets = offsets.iter().copied().map(u64::from_le_bytes).collect();
-        contigs.push((name.to_string(), offsets));
-    }
-    Some(contigs)
-}
-
-/// A reader of `path` from the first record that can overlap `start`, by its contig's `offsets`.
-pub(crate) fn open_at(
-    path: &str,
-    offsets: &[u64],
-    start: i32,
-) -> Option<crate::vcf_stream::LineReader> {
-    use std::io::{Read, Seek};
-    let window = (usize::try_from(start.max(1) - 1).ok()? >> 14).min(offsets.len().checked_sub(1)?);
-    // htsjdk leaves 0 in an empty window: the last earlier one that is not, or, ahead of the
-    // contig's first record, that record's.
-    let (before, after) = offsets.split_at(window + 1);
-    let offset = *(before.iter().rev())
-        .chain(after)
-        .find(|offset| **offset != 0)?;
-    let mut file = std::fs::File::open(path).ok()?;
-    file.seek(std::io::SeekFrom::Start(offset >> 16)).ok()?;
-    let mut reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
-    std::io::copy(
-        &mut (&mut reader).take(offset & 0xffff),
-        &mut std::io::sink(),
-    )
-    .ok()?;
-    Some(crate::vcf_stream::LineReader::new(Box::new(reader), true))
 }
 
 /// One sample of a batch and what of it goes into one array.
@@ -1177,8 +1090,8 @@ impl Row<'_> {
             .index
             .clone()
             .unwrap_or_else(|| format!("{}.tbi", sample.path));
-        let contigs = linear_index(&index);
-        let open = move |at: usize| self.lines_in(at, contigs.as_deref(), size);
+        let places = Places::read(&index).map(Arc::new);
+        let open = move |at: usize| self.lines_in(at, places.as_ref(), size);
         let first = (!self.intervals.is_empty()).then(|| open(0)).transpose()?;
         let later = (1..self.intervals.len()).flat_map(move |at| {
             open(at).unwrap_or_else(|thrown| Box::new(std::iter::once(Err(thrown))) as Read)
@@ -1186,26 +1099,21 @@ impl Row<'_> {
         Ok(first.into_iter().flatten().chain(later))
     }
 
-    /// Its lines in interval `at`. The reference's index query starts at the interval: so do these,
-    /// when `contigs`, what the index holds, says where, and after the header otherwise.
+    /// Its lines in interval `at`: those the reference's index query reads where `places` says, and
+    /// all of them when there is no index this reads.
     fn lines_in<'s>(
         &'s self,
         at: usize,
-        contigs: Option<&[(String, Vec<u64>)]>,
+        places: Option<&Arc<Places>>,
         size: usize,
     ) -> Result<Read<'s>, Thrown> {
         let path = &self.sample.path;
         let interval = &self.intervals[at].0;
         let (contig, end) = (interval.contig.as_str(), interval.end);
-        let found = contigs.map(|contigs| contigs.iter().find(|(name, _)| name == contig));
-        let reader = match found {
-            // The index names every contig the file has a record on.
-            Some(None) => return Ok(Box::new(std::iter::empty())),
-            Some(Some((_, offsets))) => open_at(path, offsets, interval.start),
-            None => None,
-        };
-        let reader = match reader {
-            Some(reader) => reader,
+        let long = places.and_then(|places| LongReader::open(path, places.clone()));
+        let indexed = long.is_some();
+        let reader = match long {
+            Some(long) => lines_near(long, std::slice::from_ref(interval)),
             None => {
                 let (_, mut reader) = open_feature_stream(path)?;
                 reader.read_header().map_err(|_| unreadable(path))?;
@@ -1220,6 +1128,9 @@ impl Row<'_> {
             }
             let text = match pieces.next()? {
                 Ok(piece) => piece.text,
+                Err(_) if indexed => {
+                    return Some(Err(limitation(&misindexed(path))));
+                }
                 Err(_) => return Some(Err(self.unread())),
             };
             let seen_contig = on_contig;
@@ -1448,93 +1359,4 @@ fn write_fragment(
     loaded.map_err(failed)?;
     unwritten.map_or(Ok(()), Err).map_err(failed)?;
     writer.finish().map_err(failed)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// From any start, the seeked read is a tail of the file's record lines that holds every
-    /// record reaching that start or past it, blocks that span windows included.
-    #[test]
-    fn a_seek_through_the_index_keeps_every_record_from_the_start() {
-        use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("gatk-cli-import-seek-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
-        let path = dir.join("s.g.vcf.gz").display().to_string();
-        let mut text = String::from(
-            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=400000>\n\
-             ##contig=<ID=chr2,length=400000>\n\
-             ##contig=<ID=chr3,length=400000>\n\
-             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
-             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
-        );
-        // Blocks of every length up to some that span several 16 kb windows.
-        let mut records: Vec<(String, i64, i64)> = Vec::new();
-        for contig in ["chr1", "chr2"] {
-            let mut position = 1;
-            let mut step = 1;
-            while position < 300_000 {
-                let end = position + (step * 37) % 50_000;
-                records.push((contig.to_string(), position, end));
-                position = end + 1;
-                step += 1;
-            }
-        }
-        // Its first windows are empty, and htsjdk leaves 0 for them.
-        records.push(("chr3".to_string(), 100_000, 100_000));
-        for (contig, start, end) in &records {
-            text.push_str(&format!(
-                "{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\n"
-            ));
-        }
-        let mut writer =
-            htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(&path).expect("a file"));
-        writer.write_all(text.as_bytes()).expect("written");
-        writer.finish().expect("finished");
-        drop(writer);
-        let indexed = crate::run(&[
-            "IndexFeatureFile".to_string(),
-            "-I".to_string(),
-            path.clone(),
-        ]);
-        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
-        let lines: Vec<String> = records
-            .iter()
-            .map(|(contig, start, end)| {
-                format!("{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}")
-            })
-            .collect();
-        let mut seeked_somewhere = false;
-        for contig in ["chr1", "chr2", "chr3"] {
-            for start in [
-                1, 2, 16_384, 16_385, 40_000, 99_999, 250_000, 299_999, 350_000,
-            ] {
-                let Some(mut reader) = seek_to(&path, &format!("{path}.tbi"), contig, start) else {
-                    continue;
-                };
-                let mut tail = Vec::new();
-                let mut line = String::new();
-                while reader.next_line(&mut line).expect("a line") {
-                    tail.push(line.clone());
-                }
-                assert!(lines.ends_with(&tail), "{contig}:{start} is not a tail");
-                seeked_somewhere |= tail.len() < lines.len();
-                let first_needed = records
-                    .iter()
-                    .position(|(c, _, end)| c == contig && *end >= i64::from(start));
-                if let Some(first) = first_needed {
-                    assert!(
-                        lines.len() - tail.len() <= first,
-                        "{contig}:{start} starts too late"
-                    );
-                }
-            }
-        }
-        assert!(seeked_somewhere);
-        assert!(seek_to(&path, &format!("{path}.tbi"), "chr3", 1).is_some());
-        assert!(seek_to(&path, &format!("{path}.tbi"), "chrX", 1).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

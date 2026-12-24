@@ -22,6 +22,7 @@
 mod bcf;
 pub mod command_line;
 pub mod definitions;
+mod index_places;
 pub mod picard;
 mod read_window;
 pub mod remote;
