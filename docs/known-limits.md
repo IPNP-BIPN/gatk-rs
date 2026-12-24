@@ -95,30 +95,30 @@ a `FILTER` the header does not declare, and `FilterVariantTranches`' of resource
 ## 2. The reference's own tests
 
 `tools/coverage/test_resources.py` replays the tool runs GATK 4.7.0.0's tests make, on both sides:
-2,679 invocations over 205 tools, and 120 tests not extracted, each with its reason (39 read a bucket,
+2,737 invocations over 205 tools, and 90 tests not extracted, each with its reason (39 read a bucket,
 32 are disabled). 102 of the invocations are of 27 tools gatk-rs does not carry
 (GATK's examples, the walkers its tests declare, Picard's NormalizeFasta) and are not replayed. The
 counts per tool are `tools/coverage/test_resources/measured.json`'s. A replay the reference refuses
 although its own test does not lacks something the test has: it is listed there under `refused`, and
 says nothing of the port.
 
-**46 invocations are excluded** (`exclusions.json`): the test asks for
-`-pairHMM AVX_LOGLESS_CACHING`, which the reference itself refuses on the CI runner ("Machine does
-not support AVX PairHMM"): HaplotypeCaller 40, HaplotypeCallerSpark 3,
-DirichletAlleleDepthAndFraction 2, Mutect2 1. The oracle image lacks `libgomp.so.1`,
-which GKL's `libgkl_utils.so` needs and `IntelPairHmm.load` loads first (read in the jar; no run with that
-library has been made). An image that installs it should give them an answer to be compared with.
+**None of them is excluded** (`exclusions.json` is empty). 62 commands need what the usual oracle image
+lacks, and run in an image of their own, which `gatk.json` names in their `image`: `gomp`, that image
+with `libgomp.so.1`, for the 51 that ask for an AVX PairHMM (GKL's `libgkl_utils.so` needs the library,
+and without it GATK says "Machine does not support AVX PairHMM" of any machine) and the 9 of
+CompareReferences' `FULL_ALIGNMENT` (the `nucmer` that GATK unpacks from its jar needs it too), and
+`broad`, GATK's published image, for the 2 that load NVScoreVariants' models. No golden is recorded
+with them. They have not been measured there yet.
 
-**Everything else is replayed and counted**, a refusal of the port as a divergence. The ones that
+**All are replayed and counted**, a refusal of the port as a divergence. The ones that
 stay, and why:
 
 | invocations | why |
 |---|---|
-| CompareReferences `testFullAlignmentMode` (6) | the port has no aligner and says so. The reference fails too, but only in the oracle image: the `nucmer` GATK unpacks from its jar needs `libgomp.so.1`, which the image does not install (exit 127). With that library beside it GATK exits 0 and writes the differences as a VCF (measured 2026-12-22 in the same image, on `hg19mini.fasta` against `hg19mini_chr1indel.fasta` and `hg19mini_chr2multiplesnps.fasta`), so these are a gap of the port and are not excluded |
-| Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` is cut by a shuffle without a seed: the reference differs from itself, and the port draws with a seed of its own (`permutect-shuffle` in [VALIDATION.md](VALIDATION.md)). The calls do not move. The learned priors of `filteringStats.tsv` differ too, and for `[7]` those of the orientation model: their last digits where it was measured (arm64), the cause not established yet on x86-64 |
-| RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score. The port writes what GATK writes on arm64; that HotSpot's x86-64 `Math.log10` makes the difference is the likely cause, not proved yet |
+| CompareReferences `testFullAlignmentMode` (6) | an open difference: the port has no aligner and says so. GATK unpacks MUMmer 4.0.0rc1 from its jar and, for each sequence of one name and two MD5s, runs `nucmer --mum -p P ref1 ref2`, `delta-filter -1 P.delta` and `show-snps -rlTH`, then writes the rows as a VCF, consecutive single bases joined into one indel. With `libgomp.so.1` it exits 0 (measured 2026-12-22 on `hg19mini.fasta` against `hg19mini_chr1indel.fasta`, 1 record, and `hg19mini_chr2multiplesnps.fasta`, 3 records) |
+| Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` is cut by a shuffle without a seed: the reference differs from itself, and the port draws with a seed of its own (`permutect-shuffle` in [VALIDATION.md](VALIDATION.md)). The calls do not move. The learned priors of `filteringStats.tsv` differ too, and for `[7]` those of the orientation model, in their last digits: `exp`, `log` and `pow` are HotSpot's in GATK and the platform's in the port (`host-libm`) |
+| RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score: the port writes what GATK writes on arm64, and each line where it differs is, on x86-64, what GATK writes there without HotSpot's `log10` stub (`calls-log10-cpu`) |
 | DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts (section 3) |
-| NVScoreVariants `test1DModel`, `test2DModel`, DetermineGermlineContigPloidy `testCase`, GermlineCNVCaller `testCase`, `testCohortWithInputModel` | the reference refuses: the image has no Python environment, or the model an earlier test writes is missing |
 | PileupSpark over a FASTA without a `.fai` | both sides refuse it, GATK in a worker with exit 3 and the name of a folder it draws, the port at the start with exit 2 |
 
 **Refusals in other words**, with GATK's exit status (measured on the native 4.7.0.0 jar, 2026-12-23):
