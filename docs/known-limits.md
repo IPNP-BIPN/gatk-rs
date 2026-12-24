@@ -234,6 +234,11 @@ pipe's reader receives nothing (`PrintVariantsSpark` and `PrintReadsSpark`, meas
 writes into the pipe, as both do in the other tools. Over an old file or a link it does as GATK: a
 new file has the name, and what the link led to is left alone.
 
+**A folder that has the output's name is not deleted.** When a Spark tool writes reads to
+`-O out.bam` and `out.bam` is a folder, GATK 4.7.0.0 deletes the folder with everything in it, puts the
+file there and ends 0 (`PrintReadsSpark` to `.bam`, `.sam` and `.cram`, measured). The port leaves the
+folder as it is and ends 3, and says that the output is an existing folder.
+
 **What a failed HaplotypeCaller or Mutect2 run leaves can end elsewhere.** The refusal and the exit
 status are GATK's, but the port drops the whole window of loci in which the walk failed, where GATK has
 written the blocks that were over before the read. Measured on small files whose read cannot be read or

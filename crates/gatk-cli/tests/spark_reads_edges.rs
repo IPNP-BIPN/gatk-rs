@@ -1583,6 +1583,28 @@ fn a_read_with_a_base_of_no_code_is_not_shuffled() {
     }
 }
 
+/// GATK deletes a folder that has the output's name, with what is in it. This port does not.
+#[test]
+fn a_folder_with_the_name_of_the_output_is_left_alone() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let folder = scratch("folder").with_extension("bam");
+    let kept = folder.join("kept");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(&kept, "kept").expect("a file");
+    let output = folder.to_string_lossy();
+    let (status, stderr, _) = run(
+        "exists",
+        &sam,
+        &["PrintReadsSpark", "-I", "{in}", "-O", &output],
+    );
+    let left = std::fs::read_to_string(&kept);
+    let _ = std::fs::remove_dir_all(&folder);
+    assert_eq!(status, 3, "{stderr}");
+    let said = format!("The output {output} is an existing folder.");
+    assert!(stderr.contains(&said), "{stderr}");
+    assert_eq!(left.ok().as_deref(), Some("kept"));
+}
+
 /// Hadoop makes the folders a joined output lacks.
 #[test]
 fn a_spark_tool_makes_the_folder_of_its_reads() {

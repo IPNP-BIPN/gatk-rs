@@ -7197,6 +7197,16 @@ fn write_joined<T>(
 ) -> Result<T, Thrown> {
     let path = std::path::Path::new(output);
     let place = gatk_tools::output_file::Scratch::take_name;
+    if path.is_dir() {
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            format!(
+                "The output {output} is an existing folder. GATK deletes it with everything in it \
+                 and puts the file there; this port leaves it alone. This message is the port's \
+                 own and not GATK's."
+            ),
+        ));
+    }
     let failed = |error: std::io::Error| write_failure(output, error.to_string());
     let missing = |dir: &&std::path::Path| !dir.as_os_str().is_empty() && !dir.exists();
     let above = path.ancestors().skip(1);
