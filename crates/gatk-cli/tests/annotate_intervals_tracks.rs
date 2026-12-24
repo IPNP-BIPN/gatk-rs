@@ -73,4 +73,6 @@ fn a_track_with_a_malformed_line_is_refused() {
                    LineIteratorImpl(SynchronousLineReader) just after record at: chr1:21-30, \
                    for input source: ";
     assert!(outcome.stderr.contains(refusal), "{}", outcome.stderr);
+    let cause = "\nCaused by: java.lang.NumberFormatException: For input string: ";
+    assert!(outcome.stderr.contains(cause), "{}", outcome.stderr);
 }

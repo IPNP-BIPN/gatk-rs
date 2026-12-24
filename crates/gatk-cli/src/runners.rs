@@ -7652,17 +7652,16 @@ fn unread_line(
     }
     let (class, message) = match source {
         // Where the line should be, Java prints the reader it came from.
-        Some(source) if class == "java.lang.NumberFormatException" => (
-            MALFORMED_FEATURE_FILE,
-            if has_block_compressed_extension(source) {
-                format!("Error parsing line: {line}, for input source: {source}")
+        Some(source) if class == "java.lang.NumberFormatException" => {
+            let what = if has_block_compressed_extension(source) {
+                format!("Error parsing line: {line}")
             } else {
-                format!(
-                    "Error parsing LineIteratorImpl(SynchronousLineReader) {place}, for input \
-                     source: {source}"
-                )
-            },
-        ),
+                format!("Error parsing LineIteratorImpl(SynchronousLineReader) {place}")
+            };
+            let refusal =
+                format!("{what}, for input source: {source}\nCaused by: {class}: {message}");
+            (MALFORMED_FEATURE_FILE, refusal)
+        }
         Some(source) if class.starts_with("htsjdk.tribble.") => {
             (class, format!("{message}, for input source: {source}"))
         }
