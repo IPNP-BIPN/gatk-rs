@@ -4,6 +4,7 @@
 //! Every VCF of this workspace is read through here and not through `htsjdk_vcf` directly, which
 //! takes a few records that htsjdk's `AbstractVCFCodec` refuses or reads otherwise.
 
+use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
 use htsjdk_vcf::header_parse::VcfVersion;
 pub use htsjdk_vcf::reader::{GenotypeParsing, ReadError, ReadFailure, VcfFile};
 use htsjdk_vcf::record_parse::{self, DecodedRecord, InfoTypes, RecordError};
@@ -123,10 +124,20 @@ fn plainly_spelt(line: &str) -> Option<String> {
     plain.then(|| fields.join("\t"))
 }
 
+/// `VCFHeader.samplesWereAlreadySorted`.
+pub fn samples_are_sorted(header: &VcfHeader) -> bool {
+    header.samples.windows(2).all(|pair| {
+        htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
+            != std::cmp::Ordering::Greater
+    })
+}
+
 /// `AbstractVCFCodec.decodeLoc` over the lines after a header: where each record is, refused where
-/// the codec refuses it. Its genotypes are never parsed.
+/// the codec refuses it. Its genotypes are parsed where the samples are not sorted, as
+/// `parseVCFLine` parses them whoever asks.
 pub struct Sites {
     file: VcfFile,
+    sorted: bool,
     info_types: InfoTypes,
     line_number: usize,
 }
@@ -137,6 +148,7 @@ impl Sites {
         Ok(Sites {
             info_types: InfoTypes::new(&file.header),
             line_number: header.lines().count(),
+            sorted: samples_are_sorted(&file.header),
             file,
         })
     }
@@ -148,7 +160,7 @@ impl Sites {
         }
         let header = &self.file.header;
         if let Some((contig, start, Some(stop))) = line_span(line) {
-            if ordinary(line, !header.samples.is_empty()) {
+            if self.sorted && ordinary(line, !header.samples.is_empty()) {
                 self.line_number += 1;
                 return Ok(Some((contig, start, stop)));
             }
@@ -157,7 +169,26 @@ impl Sites {
         let decoded = decode_line_with(line, header, &self.info_types, self.line_number, version)?;
         self.line_number += 1;
         let contig = line.split('\t').next().unwrap_or(line);
-        Ok(decoded.map(|decoded| (contig, decoded.variant.start, decoded.variant.stop)))
+        let Some(DecodedRecord {
+            variant,
+            genotype_block,
+            ..
+        }) = decoded
+        else {
+            return Ok(None);
+        };
+        if let Some(block) = genotype_block.filter(|_| !self.sorted) {
+            let context = GenotypeContext {
+                line,
+                header,
+                version,
+                contig,
+                pos: variant.start,
+                line_number: self.line_number,
+            };
+            parse_genotypes(&block, &variant.alleles, &context)?;
+        }
+        Ok(Some((contig, variant.start, variant.stop)))
     }
 }
 

@@ -634,11 +634,26 @@ impl FeatureQueries {
         let end = add_exact(end, self.lookahead).ok()?;
         let codec = &self.codec;
         let genotypes = matches!(codec, Codec::Vcf(file) if !file.header.samples.is_empty());
+        // The codec parses the genotypes of samples that are not sorted, whoever reads.
+        let whole = match codec {
+            Codec::Vcf(file) if !gatk_engine::feature_reader::samples_are_sorted(&file.header) => {
+                Some(crate::vcf_stream::LineDecoder::new(file))
+            }
+            _ => None,
+        };
         let query = (contig, start, end);
         let read = self
             .index
             .as_mut()?
             .read(&self.path, query, &mut |_, line| {
+                let read = |decoder: &crate::vcf_stream::LineDecoder| {
+                    decoder.decode(line, &mut 0, true, None).is_ok()
+                };
+                if matches!(codec, Codec::Vcf(_)) && line.is_empty()
+                    || !whole.as_ref().is_none_or(read)
+                {
+                    return Err(streamed_run_restart());
+                }
                 let plain = match codec {
                     Codec::Vcf(_) => known_sites::plain_site_span(line, genotypes),
                     _ => None,

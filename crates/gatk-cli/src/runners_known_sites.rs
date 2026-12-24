@@ -50,8 +50,8 @@ impl Windows {
 ///
 /// Vouched for, check by check against `decode_line` on a file without samples: exactly eight
 /// non-empty columns (so the splitter's condensing never applies), a `POS` that parses, any `ID`,
-/// a `QUAL` that is `.` or parses, a `FILTER` other than `0`, an INFO without a space and without
-/// an `END` key (the one key that moves the stop), a reference of `ACGTN` in either case and
+/// a `QUAL` that is `.` or is not negative, a `FILTER` other than `0`, an INFO without a space and
+/// without an `END` key (the one key that moves the stop), a reference of `ACGTN` in either case and
 /// alternates of upper-case `ACGTN`, none equal to the reference or to another. The stop is then
 /// the record's: the start plus the reference's length, less one.
 ///
@@ -88,7 +88,7 @@ pub(super) fn plain_site_span(line: &str, genotypes: bool) -> Option<(&str, i64,
         return None;
     }
     let start = i64::from(pos.parse::<i32>().ok()?);
-    if qual != "." && qual.parse::<f64>().is_err() {
+    if qual != "." && !qual.parse::<f64>().is_ok_and(|qual| qual >= 0.0) {
         return None;
     }
     if !gatk_engine::feature_reader::ordinary_filter(filter) || info.contains(' ') {
@@ -145,6 +145,7 @@ mod tests {
             ("chr20\t100\t.\tA\t*\t.\tPASS\t.", false),
             ("chr20\t100\t.\tA\tC\t.\t0\t.", false),
             ("chr20\t100\t.\tA\tC\tabc\tPASS\t.", false),
+            ("chr20\t100\t.\tA\tC\t-5\tPASS\t.", false),
             ("chr20\tx\t.\tA\tC\t.\tPASS\t.", false),
             ("chr20\t4294967396\t.\tA\tC\t.\tPASS\t.", false),
             ("chr20\t100\t.\tA\tC\t.\tPASS", false),

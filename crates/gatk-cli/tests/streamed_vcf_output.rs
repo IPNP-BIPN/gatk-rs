@@ -188,8 +188,11 @@ fn a_bad_genotype_is_refused_where_the_samples_are_unsorted() {
     let (input, bad, out) = (path("in.vcf"), path("bad.vcf"), path("out.vcf"));
     for position in [15, 20] {
         for (samples, status) in [("b\ta", 3), ("a\tb", 0)] {
-            std::fs::write(&bad, genotyped(samples, position, "0/7")).expect("an input");
+            std::fs::write(&bad, genotyped(samples, position, "0/1")).expect("an input");
             assert_eq!(run(&["IndexFeatureFile", "-I", &bad]).0, 0);
+            std::fs::write(&bad, genotyped(samples, position, "0/7")).expect("an input");
+            let (indexed, stderr) = run(&["IndexFeatureFile", "-I", &bad, "-O", &path("x.idx")]);
+            assert_eq!(indexed, if status == 3 { 2 } else { 0 }, "{stderr}");
             for (args, source) in [
                 (&["MakeSitesOnlyVcf", "-I", &bad][..], "file://"),
                 (&["SelectVariants", "-V", &input, "--concordance", &bad], ""),

@@ -182,10 +182,7 @@ impl<'a> LineDecoder<'a> {
             info_types: InfoTypes::new(header),
             version: file.codec_version,
             samples: Arc::from(header.samples.clone()),
-            samples_were_already_sorted: header.samples.windows(2).all(|pair| {
-                htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
-                    != std::cmp::Ordering::Greater
-            }),
+            samples_were_already_sorted: gatk_engine::feature_reader::samples_are_sorted(header),
         }
     }
 
