@@ -13,8 +13,8 @@ use gatk_tools::sort_vcf::{contig_indexes, sort, Checks, SortError};
 use std::io::{BufRead, Write};
 
 use super::{
-    absolute, assert_readable, given_dictionary, thrown, vcf_lines, vcf_text, with_contigs,
-    write_vcf, VcfStream,
+    absolute, assert_readable, given_dictionary, read_refusal, thrown, vcf_lines, vcf_text,
+    with_contigs, write_vcf, VcfStream,
 };
 use crate::runners::{argument, arguments, flag};
 use crate::vcf_stream::{Body, Records};
@@ -82,7 +82,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 .replace("<masked>", &absolute(&inputs[index])),
             None => error.message(),
         };
-        thrown(error.java_class(), message)
+        read_refusal(&inputs, thrown(error.java_class(), message))
     })?;
     write_vcf(parser, &output, &sorted, create_index)?;
     Ok(0)
@@ -123,7 +123,7 @@ fn streamed(
             }
             _ => text,
         };
-        let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+        let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
         checks.add(file.header.clone()).ok()?;
         readers.push((lines, header_lines));
         files.push(file);
@@ -279,7 +279,7 @@ fn samples(text: &str) -> Vec<String> {
 
 /// The input's own dictionary, from its contig lines.
 fn own(text: &str) -> Vec<Sequence> {
-    htsjdk_vcf::reader::read_vcf(text)
+    gatk_engine::feature_reader::read_vcf(text)
         .ok()
         .and_then(|file| dictionary(&file.header))
         .unwrap_or_default()

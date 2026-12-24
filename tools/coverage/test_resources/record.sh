@@ -3,7 +3,7 @@
 #
 # Runs the GATK integration tests named in TESTS (record.txt beside this script, a Class#method per
 # line) with Record.java writing down each command they give GATK's Main and the files it reads.
-# `test_resources.py record OUT` folds what this leaves in OUT into recorded.json and inputs/.
+# `test_resources.py record --gatk GATK OUT` folds what this leaves in OUT into recorded.json and inputs/.
 #
 # GATK_CHECKOUT is the tag GATK_JAR was built from, its LFS files fetched; it is only read, and the
 # container mounts it read-only. A JDK 17 compiles the tests against that jar and the test libraries
@@ -41,6 +41,8 @@ for path in source.rglob("*.java"):
     new = re.sub(r"com\.google\.common(?!\.jimfs)", r"org.broadinstitute.hellbender.relocated.\g<0>", text)
     # A test runs even where the one it depends on fails, as a Python tool's may in the image.
     new = new.replace("dependsOnMethods =", "alwaysRun = true, dependsOnMethods =")
+    # ReblockGVCFUnitTest writes its input in the working directory, which is the read-only checkout here.
+    new = new.replace("new File(inputPrefix+inputSuffix)", 'new File("/work/out", inputPrefix+inputSuffix)')
     if new != text:
         path.write_text(new, encoding="utf-8")
 package = source / "org/broadinstitute/hellbender"

@@ -12,8 +12,8 @@ use gatk_tools::main_entry::Thrown;
 use gatk_tools::merge_vcfs::{merge, merge_sorted, HeaderChecks, MergeError};
 
 use super::{
-    absolute, assert_readable, given_dictionary, thrown, unroll_paths, vcf_lines, vcf_text,
-    with_contigs, write_vcf_with_dictionary, VcfStream,
+    absolute, assert_readable, given_dictionary, read_refusal, thrown, unroll_paths, vcf_lines,
+    vcf_text, with_contigs, write_vcf_with_dictionary, VcfStream,
 };
 use crate::runners::{argument, arguments, flag};
 use crate::vcf_stream::{Body, Records};
@@ -40,8 +40,9 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let merged = match merge(&texts, given, &arguments(parser, "COMMENT")) {
         Ok(merged) => merged,
         Err(error) => {
-            return Err(header_refusal(&texts, given, &paths)
-                .unwrap_or_else(|| thrown(error.java_class(), error.message())))
+            return Err(header_refusal(&texts, given, &paths).unwrap_or_else(|| {
+                read_refusal(&paths, thrown(error.java_class(), error.message()))
+            }))
         }
     };
     // `setReferenceDictionary(sequenceDictionary)`: SEQUENCE_DICTIONARY when given, which is what
@@ -93,9 +94,11 @@ fn streamed(
         let mut lines = vcf_lines(path)?;
         let (text, header_lines) = lines.read_header().ok()?;
         let text = with_dictionary(text, &mut dictionary);
-        let file =
-            htsjdk_vcf::reader::read_vcf_with(&text, htsjdk_vcf::reader::GenotypeParsing::Deferred)
-                .ok()?;
+        let file = gatk_engine::feature_reader::read_vcf_with(
+            &text,
+            gatk_engine::feature_reader::GenotypeParsing::Deferred,
+        )
+        .ok()?;
         checks.add(&file.header).ok()?;
         inputs.push((file, lines, header_lines));
     }

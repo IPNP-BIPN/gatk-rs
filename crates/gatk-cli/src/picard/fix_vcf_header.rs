@@ -5,7 +5,7 @@ use gatk_tools::fix_vcf_header::{fix, fix_with_header, Invented};
 use gatk_tools::main_entry::Thrown;
 use gatk_tools::output_file::{variant_format, VariantFormat};
 
-use super::{assert_readable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream};
+use super::{assert_readable, read_refusal, thrown, vcf_lines, vcf_text, write_vcf, VcfStream};
 use crate::runners::{argument, flag, scalar};
 use crate::vcf_stream::{Body, Records};
 
@@ -34,7 +34,15 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         ),
         None => fix(&text, check_first_n_records),
     }
-    .map_err(|error| thrown(error.java_class(), error.message()))?;
+    .map_err(|error| {
+        read_refusal(
+            &[Some(input), header]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+            thrown(error.java_class(), error.message()),
+        )
+    })?;
 
     write_indexed_vcf(parser, &output, &fixed)?;
     Ok(0)
@@ -53,7 +61,7 @@ fn streamed(
 ) -> Option<Result<(), Thrown>> {
     let mut lines = vcf_lines(input)?;
     let (text, header_lines) = lines.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
     let mut invented = Invented::new(&file.header);
     for (index, record) in Records::new(Body::Stream(lines), &file, header_lines).enumerate() {
         // The scan stops at the limit, but every record is read: the whole file is decoded first.
@@ -67,7 +75,7 @@ fn streamed(
 
     let mut lines = vcf_lines(input)?;
     let (text, header_lines) = lines.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
     let mut out = VcfStream::create(parser, output, &header, true, None)?;
     let bcf = variant_format(output) == Some(VariantFormat::Bcf);
     let mut records = Records::new(Body::Stream(lines), &file, header_lines);

@@ -35,14 +35,16 @@
 
 use std::sync::Arc;
 
+use gatk_engine::feature_reader::{decode_line_with, read_vcf, ReadError, VcfFile};
+use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::as_double;
 use htsjdk_vcf::encoder::{EncodeError, VcfEncoder};
 use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
 use htsjdk_vcf::genotype_type::compare_sample_names;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
-use htsjdk_vcf::reader::{read_vcf, ReadError, VcfFile};
-use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes};
-use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
+use htsjdk_vcf::record_parse::InfoTypes;
+use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
 
 use crate::javascript_variant_filter::JavascriptVariantFilter;
@@ -152,106 +154,68 @@ pub fn added_header_lines() -> Vec<HeaderLine> {
     ]
 }
 
-/// `getAttributeAsDouble(key, default)`, which parses a string and falls back on the default.
-fn attribute_as_double(record: &VariantContext, key: &str, default: f64) -> f64 {
-    record
-        .attributes
-        .iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, value)| match value {
-            Value::Double(number) => Some(*number),
-            Value::Int(number) => Some(*number as f64),
-            Value::Str(text) => text.parse().ok(),
-            _ => None,
-        })
-        .unwrap_or(default)
+/// `getAttributeAsDouble(key, default)`, the default for an absent key alone.
+fn attribute_as_double(
+    record: &VariantContext,
+    key: &str,
+    default: f64,
+) -> Result<f64, FilterError> {
+    let value = record.attributes.iter().find(|(name, _)| name == key);
+    as_double(value.map(|(_, value)| value), default)
+        .map_err(|error| FilterError::Vcf(error.class().to_string(), error.message()))
 }
 
 /// `AlleleBalanceFilter.filter`.
-fn allele_balance(record: &VariantContext, min_ab: f64) -> Option<String> {
-    if !record.genotypes.iter().any(is_het) {
-        return None;
-    }
+fn allele_balance(record: &VariantContext, min_ab: f64) -> Result<Option<String>, FilterError> {
     // Upstream walks `getGenotypesOrderedByName()` into a map keyed by the allele list. The tallies
     // are integer sums and the verdict is whether any is below the threshold, so neither order can
     // reach the answer, and the genotypes are taken as they come.
-    let mut tallies: Vec<(Vec<String>, i64, i64)> = Vec::new();
-    for genotype in record.genotypes.iter() {
-        if !is_het(genotype) || genotype.ad.is_none() {
-            continue;
-        }
-        let depths = genotype.ad.as_ref().expect("a genotype with AD");
-        let alleles: Vec<String> = genotype
-            .alleles
-            .iter()
-            .map(|allele| allele.base_string())
-            .collect();
-        let first = allele_index(record, &alleles[0]);
-        let second = allele_index(record, &alleles[1]);
-        let (Some(first), Some(second)) = (first, second) else {
+    let mut tallies: Vec<(&[Allele], i64, i64)> = Vec::new();
+    for genotype in record.genotypes.iter().filter(|genotype| genotype.is_het()) {
+        let Some(depths) = &genotype.ad else {
             continue;
         };
-        let entry = match tallies.iter_mut().find(|(key, _, _)| *key == alleles) {
-            Some(entry) => entry,
-            None => {
-                tallies.push((alleles.clone(), 0, 0));
-                tallies.last_mut().expect("just pushed")
+        // Its first two alleles, whatever its ploidy: `0/0/1` balances the reference with itself.
+        let depth = |allele: &Allele| {
+            let index = record.alleles.iter().position(|own| own == allele);
+            let index = index.expect("a genotype's alleles are its record's");
+            depths.get(index).copied().map(i64::from).ok_or_else(|| {
+                FilterError::Vcf(
+                    "java.lang.ArrayIndexOutOfBoundsException".to_string(),
+                    format!("Index {index} out of bounds for length {}", depths.len()),
+                )
+            })
+        };
+        let first = depth(&genotype.alleles[0])?;
+        let second = depth(&genotype.alleles[1])?;
+        match (tallies.iter_mut()).find(|(alleles, _, _)| *alleles == genotype.alleles) {
+            Some(tally) => {
+                tally.1 += first;
+                tally.2 += second;
             }
-        };
-        entry.1 += i64::from(*depths.get(first).unwrap_or(&0));
-        entry.2 += i64::from(*depths.get(second).unwrap_or(&0));
-    }
-    for (_, first, second) in &tallies {
-        let total = first + second;
-        if total > 0 && (*first.min(second) as f64) / (total as f64) < min_ab {
-            return Some(ALLELE_BALANCE.to_string());
+            None => tallies.push((&genotype.alleles, first, second)),
         }
     }
-    None
-}
-
-/// `Genotype.isHet()`: called, and two different alleles, compared by `base_string`.
-fn is_het(genotype: &Genotype) -> bool {
-    let [first, second] = genotype.alleles.as_slice() else {
-        return false;
+    let unbalanced = |&(_, first, second): &(&[Allele], i64, i64)| {
+        let total = first + second;
+        total > 0 && (first.min(second) as f64) / (total as f64) < min_ab
     };
-    if first.is_no_call() || second.is_no_call() {
-        return false;
-    }
-    // `base_string` without building it: a symbolic allele's is empty, any other's is its bases.
-    let same = match (first.is_symbolic(), second.is_symbolic()) {
-        (true, true) => true,
-        (true, false) => second.is_empty(),
-        (false, true) => first.is_empty(),
-        (false, false) => first.equals_ignore_ref(second),
-    };
-    !same
-}
-
-fn allele_index(record: &VariantContext, bases: &str) -> Option<usize> {
-    record
-        .alleles
-        .iter()
-        .position(|allele| allele.base_string() == bases)
+    Ok((tallies.iter().any(unbalanced)).then(|| ALLELE_BALANCE.to_string()))
 }
 
 /// `FilterApplyingVariantIterator.next`, for one record.
-pub fn filter_record(record: &VariantContext, thresholds: &Thresholds) -> VariantContext {
-    filter_owned(record.clone(), thresholds)
-}
-
-/// [`filter_record`] on a record the caller hands over, which is changed rather than copied.
-pub fn filter_owned(mut record: VariantContext, thresholds: &Thresholds) -> VariantContext {
+fn filter_record(
+    mut record: VariantContext,
+    thresholds: &Thresholds,
+) -> Result<VariantContext, FilterError> {
     let mut filters: Vec<String> = Vec::new();
-    if let Some(name) = allele_balance(&record, thresholds.min_ab) {
-        filters.push(name);
-    }
+    filters.extend(allele_balance(&record, thresholds.min_ab)?);
     // `getAttributeAsDouble("FS", 0)`, so an absent FS is zero.
-    if attribute_as_double(&record, "FS", 0.0) > thresholds.max_fs {
+    if attribute_as_double(&record, "FS", 0.0)? > thresholds.max_fs {
         filters.push(STRAND_BIAS.to_string());
     }
     // `getAttributeAsDouble("QD", -1)`, and a negative value means absent.
-    let qd = attribute_as_double(&record, "QD", -1.0);
+    let qd = attribute_as_double(&record, "QD", -1.0)?;
     if qd >= 0.0 && qd < thresholds.min_qd {
         filters.push(LOW_QD.to_string());
     }
@@ -288,7 +252,7 @@ pub fn filter_owned(mut record: VariantContext, thresholds: &Thresholds) -> Vari
     filters.sort();
     // `passFilters()` for an empty set, which is `Some(empty)` here and prints PASS.
     record.filters = Some(filters);
-    record
+    Ok(record)
 }
 
 /// A site's filters in the order `FilterApplyingVariantIterator.next` adds them to its `HashSet`:
@@ -433,12 +397,14 @@ where
             continue;
         }
         out.clear();
-        match encoder.encode_into(&filter_owned(variant, thresholds), &mut out) {
+        let written = filter_record(variant, thresholds)
+            .and_then(|record| encoder.encode_into(&record, &mut out).map_err(encode_error));
+        match written {
             Ok(()) => {
                 out.push('\n');
                 emit(&out)?;
             }
-            Err(error) => refusal = Some(encode_error(error)),
+            Err(error) => refusal = Some(error),
         }
     }
     refusal.map_or(Ok(()), Err)
@@ -485,25 +451,8 @@ fn output_header(read: &VcfHeader, script: Option<&ScriptFilter>) -> VcfHeader {
 }
 
 fn encode_error(error: EncodeError) -> FilterError {
-    match error {
-        EncodeError::MissingFromHeader {
-            key,
-            field,
-            contig,
-            start,
-        } => FilterError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!(
-                "Key {key} found in VariantContext field {field} at {contig}:{start} but this key \
-                 isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers \
-                 by default."
-            ),
-        ),
-        other => FilterError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{other:?}"),
-        ),
-    }
+    let (class, message) = crate::main_entry::encode_refusal(error);
+    FilterError::Vcf(class.to_string(), message)
 }
 
 /// The whole-file run, for a text with no column line or a run with a script.
@@ -536,7 +485,7 @@ fn filter_whole(
             }
             None => None,
         };
-        let mut filtered = filter_owned(record, thresholds);
+        let mut filtered = filter_record(record, thresholds)?;
         if let Some(name) = rejected {
             let filters = filtered.filters.get_or_insert_with(Vec::new);
             if !filters.contains(&name) {

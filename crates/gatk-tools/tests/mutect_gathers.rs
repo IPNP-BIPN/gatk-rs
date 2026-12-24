@@ -15,7 +15,7 @@
 use gatk_corpus as corpus;
 use gatk_tools::mutect_gathers::{
     gather_pileup_summaries, merge_stats, normal_artifact_header, normal_artifact_records,
-    GatherError,
+    read_stats, GatherError, MutectStat,
 };
 
 fn golden() -> String {
@@ -54,8 +54,8 @@ const SUMMARY_COLUMNS: &str =
     "contig\tposition\tref_count\talt_count\tother_alt_count\tallele_frequency\n";
 
 /// The shards of each stats run.
-fn stats_run(label: &str) -> Vec<&'static str> {
-    match label {
+fn stats_run(label: &str) -> Vec<Vec<MutectStat>> {
+    let shards = match label {
         "three-shards" => vec![
             "statistic\tvalue\ncallable\t100.0\n",
             "statistic\tvalue\ncallable\t250.0\n",
@@ -69,7 +69,10 @@ fn stats_run(label: &str) -> Vec<&'static str> {
         "empty-shard" => vec!["statistic\tvalue\ncallable\t7.5\n", "statistic\tvalue\n"],
         "unknown-statistic" => vec!["statistic\tvalue\ncallable\t1.0\nother\t2.0\n"],
         other => panic!("{other} is in the golden but not configured here"),
-    }
+    };
+    (shards.iter())
+        .map(|shard| read_stats(shard, "x").expect("a table"))
+        .collect()
 }
 
 /// The shards of each pileup run, each with the name the messages use.

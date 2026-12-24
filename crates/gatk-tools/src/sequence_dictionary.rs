@@ -304,6 +304,11 @@ pub fn compare(
         return Compatibility::NonCanonicalHumanOrder;
     }
 
+    // What everything below finds of two that agree contig by contig, which most do.
+    if !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equivalent(a, b)) {
+        return Compatibility::Identical;
+    }
+
     let common = common_contigs(a, b);
     if common.is_empty() {
         // Two EMPTY dictionaries land here as well: an empty intersection is an empty

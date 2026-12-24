@@ -177,6 +177,21 @@ pub fn genotype_without_likelihoods<'a>(genotypes: &[&'a Genotype]) -> Option<&'
 /// `InbreedingCoeff.MIN_SAMPLES`, which gates whether the counts are asked for at all.
 pub const INBREEDING_MIN_SAMPLES: usize = MIN_SAMPLES;
 
+/// `java.lang.ArrayIndexOutOfBoundsException`: a genotype has fewer likelihoods than the alleles
+/// of its record ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LikelihoodsTooShort {
+    pub index: usize,
+    pub length: usize,
+}
+
+fn at(likelihoods: &[f64], index: usize) -> Result<f64, LikelihoodsTooShort> {
+    (likelihoods.get(index).copied()).ok_or(LikelihoodsTooShort {
+        index,
+        length: likelihoods.len(),
+    })
+}
+
 /// `GenotypeLikelihoods.getAsVector()` for a genotype whose likelihoods came from PLs.
 fn log10_likelihoods(genotype: &Genotype) -> Option<Vec<f64>> {
     genotype
@@ -193,7 +208,7 @@ pub fn compute_diploid_genotype_counts(
     vc: &VariantContext,
     genotypes: &[&Genotype],
     round_contribution_from_each_genotype: bool,
-) -> GenotypeCounts {
+) -> Result<GenotypeCounts, LikelihoodsTooShort> {
     const IDX_AA: usize = 0;
     const IDX_AB: usize = 1;
     const IDX_BB: usize = 2;
@@ -251,14 +266,15 @@ pub fn compute_diploid_genotype_counts(
                 with_no_refs += 1.0;
                 continue;
             }
-            let mut max_likelihood = normalized[IDX_AB];
+            let mut max_likelihood = at(&normalized, IDX_AB)?;
             let mut het_index = IDX_AB;
             let mut var_index = IDX_BB;
             for (alt_index, _) in vc.alternate_alleles().iter().enumerate() {
                 let idx_vector = gl_indices_of_alternate_allele(alt_index + 1);
                 let temp_index = idx_vector[1];
-                if normalized[temp_index] > max_likelihood {
-                    max_likelihood = normalized[temp_index];
+                let likelihood = at(&normalized, temp_index)?;
+                if likelihood > max_likelihood {
+                    max_likelihood = likelihood;
                     het_index = temp_index;
                     var_index = idx_vector[2];
                 }
@@ -267,9 +283,9 @@ pub fn compute_diploid_genotype_counts(
             // `None` is the reference's negative-sum throw, which three non-negative entries
             // cannot reach, so the `continue` is never taken.
             match normalize_sum_to_one(&[
-                normalized[IDX_AA],
-                normalized[het_index],
-                normalized[var_index],
+                at(&normalized, IDX_AA)?,
+                at(&normalized, het_index)?,
+                at(&normalized, var_index)?,
             ]) {
                 Some(values) => values,
                 None => continue,
@@ -278,9 +294,9 @@ pub fn compute_diploid_genotype_counts(
             normalized
         };
 
-        let ref_likelihood = biallelic[IDX_AA];
-        let het_likelihood = biallelic[IDX_AB];
-        let var_likelihood = biallelic[IDX_BB];
+        let ref_likelihood = at(&biallelic, IDX_AA)?;
+        let het_likelihood = at(&biallelic, IDX_AB)?;
+        let var_likelihood = at(&biallelic, IDX_BB)?;
 
         if round_contribution_from_each_genotype {
             with_two_refs += fast_round(ref_likelihood) as f64;
@@ -301,11 +317,11 @@ pub fn compute_diploid_genotype_counts(
         }
     }
 
-    GenotypeCounts {
+    Ok(GenotypeCounts {
         refs: with_two_refs,
         hets: with_one_ref,
         homs: with_no_refs,
-    }
+    })
 }
 
 /// `ExcessHet.exactTest`: the Wigginton, Cutler and Abecasis right-sided p-value.
@@ -405,29 +421,30 @@ pub fn excess_het_value(counts: GenotypeCounts, sample_count: usize) -> Option<S
 }
 
 /// `ExcessHet.annotate`: `ExcessHet`, or nothing.
-pub fn excess_het(vc: &VariantContext) -> Option<String> {
+pub fn excess_het(vc: &VariantContext) -> Result<Option<String>, LikelihoodsTooShort> {
     let genotypes: Vec<&Genotype> = vc.genotypes.iter().collect();
     if genotypes.is_empty() || !vc.is_variant() {
-        return None;
+        return Ok(None);
     }
-    let counts = compute_diploid_genotype_counts(vc, &genotypes, true);
+    let counts = compute_diploid_genotype_counts(vc, &genotypes, true)?;
     let sample_count = genotypes
         .iter()
         .filter(|g| is_called_and_diploid_with_likelihoods_or_with_gq(g))
         .count();
-    let (sample_count, eh) = calculate_eh(counts, sample_count)?;
-    if sample_count < 1 {
-        return None;
-    }
-    Some(format_decimals(eh, 4))
+    Ok(calculate_eh(counts, sample_count)
+        .filter(|(sample_count, _)| *sample_count >= 1)
+        .map(|(_, eh)| format_decimals(eh, 4)))
 }
 
 /// `InbreedingCoeff.calculateIC`.
-pub fn calculate_ic(vc: &VariantContext, genotypes: &[&Genotype]) -> Option<(usize, f64)> {
+pub fn calculate_ic(
+    vc: &VariantContext,
+    genotypes: &[&Genotype],
+) -> Result<Option<(usize, f64)>, LikelihoodsTooShort> {
     if genotypes.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let counts = compute_diploid_genotype_counts(vc, genotypes, false);
+    let counts = compute_diploid_genotype_counts(vc, genotypes, false)?;
     let sample_count = genotypes
         .iter()
         .filter(|g| {
@@ -441,21 +458,19 @@ pub fn calculate_ic(vc: &VariantContext, genotypes: &[&Genotype]) -> Option<(usi
     // No guard: a monomorphic cohort has zero expected hets and F is then NaN or -Infinity, and
     // the annotation writes it out as such.
     let f = 1.0 - (counts.hets / expected_hets);
-    Some((sample_count, f))
+    Ok(Some((sample_count, f)))
 }
 
 /// `InbreedingCoeff.annotate`: `InbreedingCoeff`, or nothing below ten samples.
-pub fn inbreeding_coeff(vc: &VariantContext) -> Option<String> {
+pub fn inbreeding_coeff(vc: &VariantContext) -> Result<Option<String>, LikelihoodsTooShort> {
     let genotypes: Vec<&Genotype> = vc.genotypes.iter().collect();
     // The first test is on how many genotypes exist at all, the second on how many were usable.
     if genotypes.len() < MIN_SAMPLES || !vc.is_variant() {
-        return None;
+        return Ok(None);
     }
-    let (sample_count, f) = calculate_ic(vc, &genotypes)?;
-    if sample_count < MIN_SAMPLES {
-        return None;
-    }
-    Some(format_decimals(f, 4))
+    Ok(calculate_ic(vc, &genotypes)?
+        .filter(|(sample_count, _)| *sample_count >= MIN_SAMPLES)
+        .map(|(_, f)| format_decimals(f, 4)))
 }
 
 /// Unused, kept so the signature matches the reference's, which takes an allele it never reads
@@ -555,7 +570,9 @@ pub fn approximate_diploid_log10_likelihoods_from_gq(gq: i32, num_alleles: usize
 }
 
 /// `HeterozygosityCalculator`'s constructor, which does all its work eagerly.
-pub fn heterozygosity_counts(vc: &VariantContext) -> HeterozygosityCounts {
+pub fn heterozygosity_counts(
+    vc: &VariantContext,
+) -> Result<HeterozygosityCounts, LikelihoodsTooShort> {
     let mut counts = HeterozygosityCounts::default();
     if vc.genotypes.is_empty() || !vc.is_variant() {
         // On a non-variant site `sampleCount` stays at its initial **-1** in the reference, and
@@ -563,7 +580,7 @@ pub fn heterozygosity_counts(vc: &VariantContext) -> HeterozygosityCounts {
         // `if (heterozygosityUtils.getSampleCount() < MIN_SAMPLES) {`. Here it is zero, which that
         // guard treats the same way. An empty genotype list returns here too, where the reference
         // builds zero-filled maps; every lookup answers zero either way.
-        return counts;
+        return Ok(counts);
     }
     let num_alleles = vc.alleles.len();
     let reference = vc.reference().clone();
@@ -597,27 +614,28 @@ pub fn heterozygosity_counts(vc: &VariantContext) -> HeterozygosityCounts {
             for i in 0..num_alleles {
                 if i == alt_index {
                     // Hom-var mass, counted twice because a homozygote carries two copies.
+                    let hom_var = at(&normalized, pl_index(alt_index, alt_index))?;
                     if let Some(slot) = counts.allele_counts.iter_mut().find(|(a, _)| a == alt) {
-                        slot.1 += 2.0 * normalized[pl_index(alt_index, alt_index)];
+                        slot.1 += 2.0 * hom_var;
                     }
                     continue;
                 }
                 // The pair `(i, alt)`. For `i` another alternate this is a het such as `1/2`, and
                 // the reference still adds it to the reference allele's count below ("these are
                 // guaranteed to be hets"), so a non-reference het raises the reference's count.
-                let idx_ab = pl_index(i.min(alt_index), i.max(alt_index));
+                let het = at(&normalized, pl_index(i.min(alt_index), i.max(alt_index)))?;
                 if let Some(slot) = counts.het_counts.iter_mut().find(|(a, _)| a == alt) {
-                    slot.1 += normalized[idx_ab];
+                    slot.1 += het;
                 }
                 if let Some(slot) = counts.allele_counts.iter_mut().find(|(a, _)| a == alt) {
-                    slot.1 += normalized[idx_ab];
+                    slot.1 += het;
                 }
                 if let Some(slot) = counts
                     .allele_counts
                     .iter_mut()
                     .find(|(a, _)| *a == reference)
                 {
-                    slot.1 += normalized[idx_ab];
+                    slot.1 += het;
                 }
             }
             // Inside the alternate loop: see the type's note.
@@ -630,7 +648,7 @@ pub fn heterozygosity_counts(vc: &VariantContext) -> HeterozygosityCounts {
             }
         }
     }
-    counts
+    Ok(counts)
 }
 
 impl HeterozygosityCounts {

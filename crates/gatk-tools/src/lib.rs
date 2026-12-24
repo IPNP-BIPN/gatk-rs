@@ -125,6 +125,7 @@ pub mod gnarly_genotyper;
 pub mod ground_truth_reads_builder;
 pub mod ground_truth_scorer;
 pub mod grouped_sv_cluster;
+pub mod gtf_codec;
 pub mod gtf_to_bed;
 pub mod gvcf_blocks;
 pub mod h5py_scores;

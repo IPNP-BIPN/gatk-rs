@@ -12,7 +12,8 @@
 //! `GatherPileupSummaries` sorts its FILES by their first record against the sequence dictionary,
 //! having first dropped the files with no records at all, and does not sort within a file.
 //!
-//! `GatherNormalArtifactData` concatenates in the order it was given, empty shards included.
+//! `GatherNormalArtifactData` concatenates in the order it was given, empty shards included, and
+//! writes each record again from what it decoded.
 //!
 //! # The sum is a double
 //!
@@ -78,14 +79,14 @@ pub struct MutectStat {
 }
 
 /// `MutectStats.readFromFile`, which is the two columns and nothing else.
-pub fn read_stats(text: &str) -> Vec<MutectStat> {
-    text.lines()
-        .skip(1)
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(statistic, value)| MutectStat {
-            statistic: statistic.to_string(),
-            value: value.parse().unwrap_or(f64::NAN),
+pub fn read_stats(text: &str, source: &str) -> Result<Vec<MutectStat>, TableError> {
+    let table = Table::parse(text, source)?;
+    (table.rows.iter().zip(&table.row_lines))
+        .map(|(row, &line)| {
+            Ok(MutectStat {
+                statistic: table.get(row, STATS_COLUMNS[0])?.to_string(),
+                value: table.get_double(row, STATS_COLUMNS[1], source, line)?,
+            })
         })
         .collect()
 }
@@ -96,29 +97,28 @@ pub fn read_stats(text: &str) -> Vec<MutectStat> {
 /// The reference accumulates into a `HashMap` and writes the entry set, so a file with more than
 /// one statistic would have Java's hash order; every file this port has met carries `callable`
 /// alone, which is the only key the aggregation map allows anyway, so first-seen order is enough.
-pub fn merge_stats(shards: &[&str]) -> Result<String, GatherError> {
-    let mut order: Vec<String> = Vec::new();
-    let mut totals: Vec<f64> = Vec::new();
-    for shard in shards {
-        for stat in read_stats(shard) {
-            match order.iter().position(|name| *name == stat.statistic) {
-                Some(index) => totals[index] += stat.value,
-                None => {
-                    order.push(stat.statistic);
-                    totals.push(stat.value);
-                }
+pub fn merge_stats(shards: &[Vec<MutectStat>]) -> Result<String, GatherError> {
+    let mut order: Vec<&String> = Vec::new();
+    let mut values: Vec<Vec<f64>> = Vec::new();
+    for stat in shards.iter().flatten() {
+        match order.iter().position(|name| **name == stat.statistic) {
+            Some(index) => values[index].push(stat.value),
+            None => {
+                order.push(&stat.statistic);
+                values.push(vec![stat.value]);
             }
         }
     }
     for statistic in &order {
-        if statistic != CALLABLE_SITES_NAME {
-            return Err(GatherError::UnknownStatistic(statistic.clone()));
+        if *statistic != CALLABLE_SITES_NAME {
+            return Err(GatherError::UnknownStatistic(statistic.to_string()));
         }
     }
     let mut text = STATS_COLUMNS.join("\t");
     text.push('\n');
-    for (statistic, total) in order.iter().zip(totals.iter()) {
-        text.push_str(&format!("{statistic}\t{}\n", java_double_to_string(*total)));
+    for (statistic, values) in order.iter().zip(&values) {
+        let total = gatk_engine::stream_sum::double_stream_sum(values);
+        text.push_str(&format!("{statistic}\t{}\n", java_double_to_string(total)));
     }
     Ok(text)
 }
@@ -194,7 +194,7 @@ fn plain_artifact_records(text: &str) -> Option<String> {
             return None;
         }
         if !spelt.contains_key(downsampling) {
-            let number = pileup_summary::parse_java_double(downsampling)?;
+            let number = htsjdk_vcf::genotype_likelihoods::parse_java_double(downsampling)?;
             spelt.insert(downsampling, java_double_to_string(number));
         }
         out.push_str(&line[..line.len() - rest.len()]);
@@ -216,18 +216,10 @@ fn read_artifact_records(text: &str, source: &str) -> Result<String, GatherError
             let count = table.get_int(row, column, source, *line);
             let _ = write!(out, "{}\t", count.map_err(GatherError::Table)?);
         }
-        let get = |column| table.get(row, column).map_err(GatherError::Table);
-        let (column, kind) = ("downsampling", "type");
-        let downsampling = pileup_summary::parse_java_double(get(column)?).ok_or_else(|| {
-            // `DataLine.getDouble` says `int` too.
-            GatherError::Table(TableError::NotAnInteger {
-                source: source.to_string(),
-                line: *line,
-                column: column.to_string(),
-                value: get(column).unwrap_or_default().to_string(),
-            })
-        })?;
-        let kind = gatk_engine::tsv_table::quote_if_needed(get(kind)?);
+        let downsampling = table.get_double(row, "downsampling", source, *line);
+        let downsampling = downsampling.map_err(GatherError::Table)?;
+        let kind = table.get(row, "type").map_err(GatherError::Table)?;
+        let kind = gatk_engine::tsv_table::quote_if_needed(kind);
         let _ = writeln!(out, "{}\t{kind}", java_double_to_string(downsampling));
     }
     Ok(out)

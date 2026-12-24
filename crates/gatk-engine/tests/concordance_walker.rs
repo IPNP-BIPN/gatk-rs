@@ -140,6 +140,7 @@ fn mine(text: &str, run: &str) -> Vec<(String, String, String)> {
         .collect();
 
     concordance(&truth, &eval, &dictionary, concordant)
+        .unwrap()
         .into_iter()
         .map(|step| {
             (

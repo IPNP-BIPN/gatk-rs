@@ -86,11 +86,63 @@ pub(super) fn site(record: &htsjdk_vcf::variant::VariantContext) -> extract::Rec
     }
 }
 
-/// `hasGenotypes` and `isPolymorphicInSamples` of a resource record.
-fn genotype_facts(record: &htsjdk_vcf::variant::VariantContext) -> (bool, bool) {
-    let has = record.genotypes.iter().next().is_some();
+/// `LabeledVariantAnnotationsDatum`: the row of one extracted entry. An annotation that is no
+/// number is a `NaN`, but a list read as one number is refused, and so is a list shorter than the
+/// alternates.
+pub(super) fn datum(
+    record: &htsjdk_vcf::variant::VariantContext,
+    reduced: &extract::Record,
+    extracted: &extract::Extracted,
+    names: &[String],
+    allele_specific: bool,
+) -> Result<extract::Row, Thrown> {
+    use gatk_engine::variant_getters::{attribute, string_as_double};
+    use htsjdk_vcf::attributes::{as_double, as_list, AttributeError};
+
+    for name in names {
+        let value = attribute(record, name);
+        let read = if allele_specific && name.starts_with(extract::ALLELE_SPECIFIC_PREFIX) {
+            let values = as_list(value);
+            let mut alternates = reduced.alternates.iter();
+            let index = alternates.position(|alternate| *alternate == extracted.alternates[0]);
+            let index = index.expect("one of the record's own alternates");
+            match values.get(index) {
+                Some(value) => string_as_double(value),
+                None if values.is_empty() => continue,
+                None => {
+                    return Err(Thrown::non_user(
+                        "java.lang.IndexOutOfBoundsException",
+                        match value {
+                            Some(htsjdk_vcf::variant::Value::List(_)) => {
+                                format!("Index {index} out of bounds for length {}", values.len())
+                            }
+                            _ => format!("Index: {index}, Size: 1"),
+                        },
+                    ))
+                }
+            }
+        } else {
+            as_double(value, f64::NAN)
+        };
+        if let Err(error @ AttributeError::ClassCast(_)) = read {
+            return Err(Thrown::user(format!(
+                "Could not extract annotation {name} from variant context: {}. Encountered \
+                 exception: {}: {}",
+                java_variant_context_string(record, "Unknown"),
+                error.class(),
+                error.message()
+            )));
+        }
+    }
+    Ok(extract::row(reduced, extracted, names, allele_specific))
+}
+
+/// `!hasGenotypes() || isPolymorphicInSamples()` of a resource record.
+fn may_be_polymorphic(record: &htsjdk_vcf::variant::VariantContext) -> Result<bool, Thrown> {
+    let genotypes =
+        (record.genotypes.try_get()).map_err(|error| unread_genotypes(record, error))?;
     let (mut called, mut reference) = (0, 0);
-    for genotype in record.genotypes.iter() {
+    for genotype in genotypes {
         for allele in &genotype.alleles {
             if allele.is_no_call() {
                 continue;
@@ -101,7 +153,7 @@ fn genotype_facts(record: &htsjdk_vcf::variant::VariantContext) -> (bool, bool) 
             }
         }
     }
-    (has, record.alleles.len() > 1 && called != reference)
+    Ok(genotypes.is_empty() || (record.alleles.len() > 1 && called != reference))
 }
 
 /// The labels the resources give one record, or one of its alternates.
@@ -116,31 +168,15 @@ fn matching_labels(
     for resource in resources {
         // `FeatureContext.getValues`.
         resource.records.reach(variant)?;
-        let mut matched = false;
         for candidate in resource.records.starting_at(variant) {
-            // Only `isPolymorphicInSamples` looks at a resource's genotypes.
-            let (has_genotypes, polymorphic) = if arguments.trust_all_polymorphic {
-                (false, false)
-            } else {
-                (candidate.genotypes.try_get())
-                    .map_err(|error| unread_genotypes(candidate, error))?;
-                genotype_facts(candidate)
-            };
-            matched = extract::is_matching_variant(
-                record,
-                &site(candidate),
-                alternate,
-                arguments.trust_all_polymorphic,
-                polymorphic,
-                has_genotypes,
-                arguments.strategy,
-            );
-            if matched {
-                break;
+            // Its genotypes are read only where the rest holds.
+            let (trust, strategy) = (arguments.trust_all_polymorphic, arguments.strategy);
+            let site = site(candidate);
+            if extract::is_matching_variant(record, &site, alternate, trust, true, true, strategy)
+                && (trust || may_be_polymorphic(candidate)?)
+            {
+                labels.extend(resource.labels.iter().cloned());
             }
-        }
-        if matched {
-            labels.extend(resource.labels.iter().cloned());
         }
     }
     Ok(labels)
@@ -344,8 +380,8 @@ pub(super) fn open_resources(parser: &Parser, tool: &str) -> Result<Vec<OpenedRe
             let one = |value: &gatk_barclay::Value| match value {
                 gatk_barclay::Value::Tagged {
                     value, attributes, ..
-                } => Some((value.clone(), attributes.clone())),
-                gatk_barclay::Value::Str(text) => Some((text.clone(), Vec::new())),
+                } => Some((on_disk(definition, value), attributes.clone())),
+                gatk_barclay::Value::Str(text) => Some((on_disk(definition, text), Vec::new())),
                 _ => None,
             };
             match &definition.value {
@@ -508,7 +544,7 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
     let prefix = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let file = parsed_vcf(&input, &text)?;
+    let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let mut opened = open_resources(parser, "ExtractVariantAnnotations")?;
     let start = labelled_walker_start(parser, &prefix, &file.header.lines, &opened)?;
     let header = labels_header(parser, &start, vcf_dictionary(&text))?;
@@ -519,8 +555,7 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
     for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
         written.extend(extraction.of(record, &mut resources)?);
     }
-    let text = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let text = write_vcf_honouring_lenient(parser, &header, &written)?;
     extraction.finish(&prefix, || write_variant_output(parser, &vcf_path, &text))
 }
 
@@ -632,13 +667,13 @@ impl Extraction {
         let reduced_record = reduced(record, names);
         let unlabeled = self.maximum > 0;
         let found = metadata(record, &reduced_record, resources, arguments, unlabeled)?;
-        let rows = |labeled: bool| -> Vec<extract::Row> {
+        let rows = |labeled: bool| -> Result<Vec<extract::Row>, Thrown> {
             (found.iter())
                 .filter(|e| e.labels.is_empty() != labeled)
-                .map(|e| extract::row(&reduced_record, e, names, *allele_specific))
+                .map(|e| datum(record, &reduced_record, e, names, *allele_specific))
                 .collect()
         };
-        let labeled = rows(true);
+        let labeled = rows(true)?;
         let mut written = None;
         if !labeled.is_empty() {
             labeled.into_iter().for_each(|row| self.labeled.push(row));
@@ -663,19 +698,16 @@ impl Extraction {
             }
             written = Some(out);
         }
-        if self.maximum > 0 {
-            let unlabeled = rows(false);
-            if !unlabeled.is_empty() {
-                if self.unlabeled_index < self.maximum {
-                    self.reservoir.push(unlabeled);
-                } else {
-                    let j = self.random.next_int_bound(self.unlabeled_index as i32) as usize;
-                    if j < self.maximum {
-                        self.reservoir[j] = unlabeled;
-                    }
+        if self.maximum > 0 && found.iter().any(|e| e.labels.is_empty()) {
+            if self.unlabeled_index < self.maximum {
+                self.reservoir.push(rows(false)?);
+            } else {
+                let j = self.random.next_int_bound(self.unlabeled_index as i32) as usize;
+                if j < self.maximum {
+                    self.reservoir[j] = rows(false)?;
                 }
-                self.unlabeled_index += 1;
             }
+            self.unlabeled_index += 1;
         }
         Ok(written)
     }

@@ -34,9 +34,8 @@
 //! input's samples are kept and the header file's are discarded, so a sites-only header still
 //! writes the input's columns.
 
-use htsjdk_vcf::encoder::EncodeError;
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::standard_header_lines::{standard_format_line, PRIMARY_KEYS};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
@@ -60,14 +59,7 @@ pub enum FixError {
         reader: String,
         input: String,
     },
-    /// A key the fixing did not declare, met by the writer at the record that uses it.
-    MissingFromHeader {
-        key: String,
-        field: String,
-        contig: String,
-        start: i64,
-    },
-    /// The reader refused.
+    /// The reader refused, or the writer: a key the fixing did not declare.
     Vcf(String, String),
 }
 
@@ -77,7 +69,6 @@ impl FixError {
             FixError::DifferentSampleCount | FixError::SampleMismatch { .. } => {
                 "picard.PicardException"
             }
-            FixError::MissingFromHeader { .. } => "java.lang.IllegalStateException",
             FixError::Vcf(class, _) => class,
         }
     }
@@ -92,16 +83,6 @@ impl FixError {
                 reader,
                 input,
             } => format!("Mismatch in the {index}th sample: '{reader}' != '{input}'"),
-            FixError::MissingFromHeader {
-                key,
-                field,
-                contig,
-                start,
-            } => format!(
-                "Key {key} found in VariantContext field {field} at {contig}:{start} but this key \
-                 isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers \
-                 by default."
-            ),
             FixError::Vcf(_, message) => message.clone(),
         }
     }
@@ -328,21 +309,8 @@ fn write(
 ) -> Result<String, FixError> {
     let mut header = header.clone();
     header.samples = samples;
-    write_vcf(&header, &file.records).map_err(|error| match error {
-        EncodeError::MissingFromHeader {
-            key,
-            field,
-            contig,
-            start,
-        } => FixError::MissingFromHeader {
-            key,
-            field: field.to_string(),
-            contig,
-            start,
-        },
-        other => FixError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{other:?}"),
-        ),
+    write_vcf(&header, &file.records).map_err(|error| {
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        FixError::Vcf(class.to_string(), message)
     })
 }

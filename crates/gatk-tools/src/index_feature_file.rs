@@ -57,8 +57,10 @@
 // `VCFCodec.decodeLoc` and `BEDCodec.decodeLoc` are the codec's rather than this tool's, and two
 // tools reach them now, so they live in [`crate::feature_codec`]. They are re-exported here
 // because a caller that indexes a file names this module, not the codec.
-pub use crate::feature_codec::{codec_for, feature_of_line, features, features_by, Codec};
+pub use crate::feature_codec::{codec_for, feature_of_line, features, Codec};
 
+use gatk_engine::feature_reader::Sites;
+use htsjdk_tribble::bed;
 use htsjdk_tribble::index::{IntervalChrIndex, TribbleIndex, INTERVAL_TREE, LINEAR, VERSION};
 use htsjdk_tribble::index_write::{
     BalanceApproach, BuiltIndex, DynamicIndexCreator, Feature, LinearIndexCreator,
@@ -129,10 +131,11 @@ impl Refusal {
 
     /// Whether `handleUserException` is the handler this reaches, which decides the status.
     ///
-    /// By the class: a stream that promised to be block compressed and was not is a
-    /// `SAMFormatException`, and exits three rather than two.
+    /// `SAMFormatException` is no `UserException`, so a stream that promised to be block compressed
+    /// and was not exits three rather than two, and neither is a malformed number.
     pub fn is_user(&self) -> bool {
-        self.java_class().contains(".UserException")
+        self.java_class()
+            .starts_with(crate::main_entry::USER_EXCEPTION)
     }
 
     pub fn message(&self) -> String {
@@ -187,10 +190,7 @@ impl Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndexCodec {
     Walker(Codec),
-    /// `GencodeGtfCodec` and `EnsemblGtfCodec`, which takes any `.gtf` the first does not: one
-    /// feature a gene, whose transcripts, exons and the rest are read into it.
-    // shortcut: the lines under a gene are not checked, so a malformed one is indexed over where
-    // GATK refuses the file, upgrade when a replay meets one.
+    /// [`crate::gtf_codec`]: one feature a gene, with the lines under it.
     Gtf,
     /// `SAMPileupCodec`: one feature a line, of one base. Its `decodeLoc` reads the locus alone, so
     /// bases and qualities that disagree are indexed, and refused by whoever reads the line.
@@ -229,8 +229,6 @@ impl IndexCodec {
 
     /// The feature on a line of a codec that refuses one it cannot read.
     fn checked(self, line: &str) -> Result<Option<Feature>, Refusal> {
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        let line = line.strip_suffix('\r').unwrap_or(line);
         let place = |contig, start, end| Feature { contig, start, end };
         match self {
             IndexCodec::Evidence(kind) => evidence::decode(kind, line)
@@ -242,7 +240,7 @@ impl IndexCodec {
                     class: refused.java_class,
                     message: refused.message,
                 }),
-            _ => Ok(self.feature(line)),
+            _ => unreachable!("[`LineFeatures::feature`] reads the others itself"),
         }
     }
 
@@ -282,57 +280,6 @@ impl IndexCodec {
         }
     }
 
-    /// Every feature of the file's text, each at the offset its line starts at.
-    ///
-    /// The reader has the next feature before the order of one is looked at, so a line it cannot
-    /// read is refused before the feature just above it is.
-    fn features(self, text: &str, path: &str) -> Result<Vec<(Feature, i64)>, Refusal> {
-        if let Some(refusal) = self.header_refusal(text) {
-            return Err(refusal);
-        }
-        let (mut found, mut offset) = (Vec::new(), 0);
-        for line in text.split_inclusive('\n') {
-            match self.checked(line) {
-                Ok(feature) => found.extend(feature.map(|feature| (feature, offset))),
-                Err(refusal) => {
-                    found.pop();
-                    let above: Vec<Feature> = found.into_iter().map(|(one, _)| one).collect();
-                    ordered(&above, path)?;
-                    return Err(refusal);
-                }
-            }
-            offset += line.len() as i64;
-        }
-        Ok(found)
-    }
-
-    fn feature(self, line: &str) -> Option<Feature> {
-        match self {
-            IndexCodec::Walker(codec) => feature_of_line(line, codec),
-            IndexCodec::Gtf => {
-                let columns: Vec<&str> = line.split('\t').take(5).collect();
-                if line.starts_with('#') || columns.get(2) != Some(&"gene") {
-                    return None;
-                }
-                Some(Feature {
-                    contig: columns[0].to_string(),
-                    start: columns.get(3)?.parse().ok()?,
-                    end: columns.get(4)?.parse().ok()?,
-                })
-            }
-            IndexCodec::Evidence(_) | IndexCodec::Counts => self.checked(line).ok().flatten(),
-            IndexCodec::Pileup => {
-                let columns = htsjdk_tribble::bed::split_bed_line(line.trim());
-                let start: i32 = columns.get(1)?.parse().ok()?;
-                Some(Feature {
-                    contig: columns[0].to_string(),
-                    start,
-                    end: start,
-                })
-            }
-        }
-    }
-
     /// `getTabixFormat`. A `.gtf` name is never block compressed, so its codec is never asked.
     fn tabix_format(self) -> TabixFormat {
         match self {
@@ -343,6 +290,194 @@ impl IndexCodec {
             IndexCodec::Counts => TabixFormat::new(0, 1, 2, 3, b'@', 0),
         }
     }
+}
+
+/// `IndexFactory.FeatureIterator`: the codec's header, then where the feature of each line is, the
+/// lines handed over in the file's order.
+struct LineFeatures<'a> {
+    codec: IndexCodec,
+    path: &'a str,
+    /// The header read so far, a VCF's as its text; `None` past it.
+    header: Option<String>,
+    sites: Option<Sites>,
+    /// Where the reader was after the last feature: a line without one counts with the next.
+    position: Option<i64>,
+}
+
+impl<'a> LineFeatures<'a> {
+    fn new(codec: IndexCodec, path: &'a str) -> Self {
+        LineFeatures {
+            codec,
+            path,
+            header: Some(String::new()),
+            sites: None,
+            position: None,
+        }
+    }
+
+    /// The feature of the line at `offset` with the position it is indexed at.
+    fn feature(&mut self, line: &str, offset: i64) -> Result<Option<(Feature, i64)>, Refusal> {
+        let line = line.trim_end_matches(['\n', '\r']);
+        let found = match self.codec {
+            IndexCodec::Walker(Codec::Vcf) => {
+                if let Some(header) = &mut self.header {
+                    header.push_str(line);
+                    header.push('\n');
+                    if !line.starts_with("##") {
+                        self.sites = Some(self.vcf_header()?);
+                        self.header = None;
+                    }
+                    return Ok(None);
+                }
+                let sites = self.sites.as_mut().expect("the header was read");
+                sites
+                    .span(line)
+                    .map_err(|error| self.refused(error.class(), error.message().to_string()))?
+                    .map(|(contig, start, end)| Feature {
+                        contig: contig.to_string(),
+                        start: start as i32,
+                        end: end as i32,
+                    })
+            }
+            IndexCodec::Walker(Codec::Bed) => {
+                if self.header.is_some() && bed::is_header_line(line) {
+                    return Ok(None);
+                }
+                self.header = None;
+                bed::decode(line, bed::StartOffset::One)
+                    .map_err(|error| self.refused(error.class(), error.message()))?
+                    .map(|feature| Feature {
+                        contig: feature.contig,
+                        start: feature.start,
+                        end: feature.end,
+                    })
+            }
+            IndexCodec::Gtf => unreachable!("[`genes`] reads a `.gtf`, which is never compressed"),
+            IndexCodec::Pileup => {
+                let (contig, start) = gatk_engine::sam_pileup::decode_loc(line)
+                    .map_err(|error| self.refused(error.java_class(), error.message()))?;
+                let end = start;
+                Some(Feature { contig, start, end })
+            }
+            IndexCodec::Evidence(_) | IndexCodec::Counts => {
+                if let Some(header) = &mut self.header {
+                    header.push_str(line);
+                    header.push('\n');
+                    // A counts file's goes on to the first line that is none of a SAM header.
+                    if line.starts_with('@') {
+                        return Ok(None);
+                    }
+                    self.finish()?;
+                    self.header = None;
+                    // The codecs of the other kinds read none.
+                    if matches!(
+                        self.codec,
+                        IndexCodec::Evidence(Kind::Depth) | IndexCodec::Counts
+                    ) {
+                        return Ok(None);
+                    }
+                }
+                self.codec.checked(line)?
+            }
+        };
+        let position = *self.position.get_or_insert(offset);
+        Ok(found.map(|feature| {
+            self.position = None;
+            (feature, position)
+        }))
+    }
+
+    fn read(mut self, text: &str, found: &mut Vec<(Feature, i64)>) -> Result<(), Refusal> {
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            found.extend(self.feature(line, offset)?);
+            offset += line.len() as i64;
+        }
+        self.finish()
+    }
+
+    /// What the codec refuses of the header read, which may end the file.
+    fn finish(&self) -> Result<(), Refusal> {
+        let Some(header) = &self.header else {
+            return Ok(());
+        };
+        match self.codec {
+            IndexCodec::Walker(Codec::Vcf) => self.vcf_header().map(drop),
+            codec => codec.header_refusal(header).map_or(Ok(()), Err),
+        }
+    }
+
+    fn vcf_header(&self) -> Result<Sites, Refusal> {
+        Sites::after(self.header.as_deref().unwrap_or_default())
+            .map_err(|error| self.refused(error.class(), error.message()))
+    }
+
+    /// What the tool makes of what its codec throws.
+    fn refused(&self, class: &'static str, message: String) -> Refusal {
+        if class.starts_with("htsjdk.tribble.TribbleException") {
+            Refusal::CouldNotIndexFile {
+                path: self.path.to_string(),
+                detail: format!("{}: {message}", class.replace('$', ".")),
+            }
+        } else {
+            Refusal::Unread { class, message }
+        }
+    }
+}
+
+/// [`read_features`] of a `.gtf`: each gene at the line after the gene before it, which is the first
+/// one of a gene that a comment lost.
+fn genes(
+    text: &str,
+    path: &str,
+    found: &mut Vec<(Feature, i64)>,
+) -> Result<(), crate::main_entry::Thrown> {
+    let mut codec = crate::gtf_codec::GtfCodec::open(path, text)?;
+    let lines = text.split_inclusive('\n');
+    let mut position: usize = lines.clone().take(codec.header).map(str::len).sum();
+    // Where the last line read begins and ends: a gene is read when the next one's line is.
+    let read = std::cell::Cell::new((position, position));
+    let lines = lines.skip(codec.header).map(|line| {
+        let (_, end) = read.get();
+        read.set((end, end + line.len()));
+        line.trim_end_matches(['\n', '\r'])
+    });
+    for gene in codec.genes(lines) {
+        let line = gene?.line;
+        let feature = Feature {
+            contig: line.contig.to_string(),
+            start: line.start,
+            end: line.end,
+        };
+        found.push((feature, position as i64));
+        position = read.get().0;
+    }
+    Ok(())
+}
+
+/// The features of the whole text and the positions they are indexed at. Where the codec refuses a
+/// line, `check` is first asked for what the indexer refused before it.
+fn read_features(
+    codec: IndexCodec,
+    text: &str,
+    path: &str,
+    check: impl FnOnce(&[(Feature, i64)]) -> Result<(), Refusal>,
+) -> Result<Vec<(Feature, i64)>, Refusal> {
+    let mut found = Vec::new();
+    let read = match codec {
+        IndexCodec::Gtf => genes(text, path, &mut found).map_err(|refused| Refusal::Unread {
+            class: refused.exception,
+            message: refused.message.unwrap_or_default(),
+        }),
+        _ => LineFeatures::new(codec, path).read(text, &mut found),
+    };
+    if let Err(refusal) = read {
+        // The iterator reads a feature ahead: the last one was not checked yet.
+        found.pop();
+        check(&found)?;
+        return Err(refusal);
+    }
+    Ok(found)
 }
 
 /// `createAppropriateIndexInMemory`'s choice, made from the name alone.
@@ -447,24 +582,24 @@ pub fn build_tabix(
     let codec = IndexCodec::for_file(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
         path: source.path.clone(),
     })?;
-    tabix_by(codec, compressed, source, level)
+    let (text, map) = block_map(compressed, &source.path)?;
+    let indexed = |found: &[(Feature, i64)]| {
+        let mut tabix = TabixStream::with_format(codec.tabix_format(), &source.path);
+        for (feature, offset) in found {
+            tabix.add(feature.clone(), map.virtual_offset(*offset as usize));
+        }
+        tabix
+    };
+    let found = read_features(codec, &text, &source.path, |found| indexed(found).refusal())?;
+    indexed(&found).finish(map.virtual_offset(map.text_length), level)
 }
 
 /// [`build_tabix`] of a VCF this run wrote, which is not read to see what it is: a pipe has nothing
 /// to read.
 pub fn build_vcf_tabix(compressed: &[u8], source: &Source, level: u32) -> Result<Vec<u8>, Refusal> {
-    tabix_by(IndexCodec::Walker(Codec::Vcf), compressed, source, level)
-}
-
-fn tabix_by(
-    codec: IndexCodec,
-    compressed: &[u8],
-    source: &Source,
-    level: u32,
-) -> Result<Vec<u8>, Refusal> {
     let (text, map) = block_map(compressed, &source.path)?;
-    let mut tabix = TabixStream::with_format(codec.tabix_format(), &source.path);
-    for (feature, offset) in codec.features(&text, &source.path)? {
+    let mut tabix = TabixStream::new(Codec::Vcf, &source.path);
+    for (feature, offset) in features(&text, Codec::Vcf) {
         tabix.add(feature, map.virtual_offset(offset as usize));
     }
     tabix.finish(map.virtual_offset(map.text_length), level)
@@ -561,11 +696,17 @@ impl TabixStream {
         htsjdk_tribble::index_write::check_ordering(&witness, &self.path).err()
     }
 
-    /// The index, its end the virtual offset where the text ends.
-    pub fn finish(self, end: i64, level: u32) -> Result<Vec<u8>, Refusal> {
-        if let Some(refusal) = self.ordering.or(self.creating) {
-            return Err(refusal);
+    /// What was refused of the features added so far.
+    fn refusal(&mut self) -> Result<(), Refusal> {
+        match self.ordering.take().or(self.creating.take()) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
         }
+    }
+
+    /// The index, its end the virtual offset where the text ends.
+    pub fn finish(mut self, end: i64, level: u32) -> Result<Vec<u8>, Refusal> {
+        self.refusal()?;
         let index = self
             .creator
             .finish(end)
@@ -694,9 +835,9 @@ impl DisqTabix {
 
 /// [`build_tabix`] in one pass over the blocks, holding a line at a time rather than the text and
 /// every feature. `None` wherever `build_tabix`, or the whole text's UTF-8 check before it, would
-/// refuse (a block that does not decode, an empty file, text that is not UTF-8, features out of
-/// order, a feature the creator refuses), so the caller then runs the whole one, which refuses in
-/// its own words and order.
+/// refuse (a block that does not decode, an empty file, text that is not UTF-8, a line the codec
+/// refuses, features out of order, a feature the creator refuses), so the caller then runs the
+/// whole one, which refuses in its own words and order.
 ///
 /// Each line's pointer is the block its first byte is in and that byte's offset there, as
 /// `BlockMap` gives it, and the end is the address past the last block.
@@ -708,24 +849,13 @@ pub fn build_tabix_streamed(
 ) -> Option<Vec<u8>> {
     let codec = IndexCodec::for_file(file_name)?;
     let mut creator = TabixIndexCreator::new(codec.tabix_format());
+    let mut lines = LineFeatures::new(codec, &source.path);
     // `check_ordering`'s state: each contig met, and the last feature.
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut last: Option<Feature> = None;
-    // The lines `readActualHeader` reads, until they are looked at.
-    let mut header = Some(String::new());
     let mut add = |line: &[u8], pointer: i64| -> Option<()> {
         let line = std::str::from_utf8(line).ok()?;
-        if let Some(lines) = &mut header {
-            lines.push_str(line);
-            // A counts file's goes on to the first line that is none of a SAM header.
-            if !line.starts_with('@') {
-                if codec.header_refusal(lines).is_some() {
-                    return None;
-                }
-                header = None;
-            }
-        }
-        let Some(feature) = codec.checked(line).ok()? else {
+        let Some((feature, pointer)) = lines.feature(line, pointer).ok()? else {
             return Some(());
         };
         let same_contig = last
@@ -782,9 +912,7 @@ pub fn build_tabix_streamed(
     if let Some(start) = line_start {
         add(&line, start)?;
     }
-    if header.is_some_and(|lines| codec.header_refusal(&lines).is_some()) {
-        return None;
-    }
+    lines.finish().ok()?;
     let end = pointer(end_address, 0) as i64;
     write_tabix(creator, end, source, level).ok()
 }
@@ -818,20 +946,19 @@ pub fn build(text: &str, source: &Source, file_name: &str) -> Result<Vec<u8>, Re
     let codec = IndexCodec::for_file(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
         path: source.path.clone(),
     })?;
-    build_from(
-        &codec.features(text, &source.path)?,
-        text.len() as i64,
-        source,
-        file_name,
-    )
+    let found = read_features(codec, text, &source.path, |found| {
+        check_ordering(found, source)
+    })?;
+    build_from(&found, text.len() as i64, source, file_name)
 }
 
-/// Tribble's `checkSorted` of every feature. Its complaint names the plain path, where the index's
-/// header holds a URI.
-fn ordered(features: &[Feature], path: &str) -> Result<(), Refusal> {
-    htsjdk_tribble::index_write::check_ordering(features, path).map_err(|error| {
+/// `createIndex`'s refusal of features out of order.
+fn check_ordering(found: &[(Feature, i64)], source: &Source) -> Result<(), Refusal> {
+    let ordered: Vec<Feature> = found.iter().map(|(feature, _)| feature.clone()).collect();
+    // Tribble's own complaint names the plain path here, where the index header holds a URI.
+    htsjdk_tribble::index_write::check_ordering(&ordered, &source.path).map_err(|error| {
         Refusal::CouldNotIndexFile {
-            path: path.to_string(),
+            path: source.path.clone(),
             detail: wrapped(&error),
         }
     })
@@ -845,8 +972,7 @@ pub fn build_from(
     source: &Source,
     file_name: &str,
 ) -> Result<Vec<u8>, Refusal> {
-    let features: Vec<Feature> = found.iter().map(|(feature, _)| feature.clone()).collect();
-    ordered(&features, &source.path)?;
+    check_ordering(found, source)?;
 
     let indexed_path = crate::gatk_path::file_uri(&source.path);
     let (index_type, properties, contigs, interval_contigs) = match index_kind(file_name) {

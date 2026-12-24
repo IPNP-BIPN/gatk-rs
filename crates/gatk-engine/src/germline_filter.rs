@@ -100,6 +100,8 @@ pub enum GermlineError {
     /// `MathUtils.addToArrayInPlace`: the arrays must have the same length, and a genotype with no
     /// `AF` supplies a one-element default whatever the record's allele count is.
     ArrayLengthsDiffer,
+    /// `POPAF` or `NLOD` is shorter than the index of the greatest `TLOD`.
+    IndexOutOfRange { index: usize, length: usize },
     /// `logSumExp` or the normalisation over a sum that is not finite.
     NonFiniteSum(NonFiniteSum),
 }
@@ -107,9 +109,21 @@ pub enum GermlineError {
 impl GermlineError {
     pub fn class(&self) -> &'static str {
         match self {
-            GermlineError::AlleleDepth(_) => "java.lang.ArrayIndexOutOfBoundsException",
+            GermlineError::AlleleDepth(error) => error.class(),
             GermlineError::ArrayLengthsDiffer => "java.lang.IllegalArgumentException",
-            GermlineError::NonFiniteSum(_) => "java.lang.IllegalArgumentException",
+            GermlineError::IndexOutOfRange { .. } => "java.lang.ArrayIndexOutOfBoundsException",
+            GermlineError::NonFiniteSum(error) => error.class(),
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            GermlineError::AlleleDepth(error) => error.message(),
+            GermlineError::ArrayLengthsDiffer => "Arrays must have same length".to_string(),
+            GermlineError::IndexOutOfRange { index, length } => {
+                format!("Index {index} out of bounds for length {length}")
+            }
+            GermlineError::NonFiniteSum(error) => error.message().to_string(),
         }
     }
 }
@@ -228,9 +242,15 @@ pub fn germline_error_probabilities<T>(
         .map(|value| crate::allele_likelihoods::log10_to_log(*value))
         .collect();
     let max_lod_index = max_element_index(&somatic_log_odds, 0, somatic_log_odds.len());
+    let at_max_lod = |values: &[f64]| {
+        (values.get(max_lod_index).copied()).ok_or(GermlineError::IndexOutOfRange {
+            index: max_lod_index,
+            length: values.len(),
+        })
+    };
 
     // `Math.pow(10, -POPAF[maxLodIndex])`, and the two brackets around it.
-    let population_af = pow10(-population_negative_log10_af[max_lod_index]);
+    let population_af = pow10(-at_max_lod(population_negative_log10_af)?);
     if population_af < EPSILON {
         return Ok(vec![0.0; alternate_count]);
     } else if population_af > 1.0 - EPSILON {
@@ -268,7 +288,7 @@ pub fn germline_error_probabilities<T>(
 
     // `NLOD` is log10 and is converted; absent, it is zero rather than a skip.
     let normal_lod = match normal_log_10_odds {
-        Some(odds) => crate::allele_likelihoods::log10_to_log(odds[max_lod_index]),
+        Some(odds) => crate::allele_likelihoods::log10_to_log(at_max_lod(odds)?),
         None => 0.0,
     };
 

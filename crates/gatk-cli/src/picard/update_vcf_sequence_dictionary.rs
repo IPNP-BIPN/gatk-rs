@@ -11,8 +11,8 @@ use gatk_tools::picard_update_vcf_dictionary::{update, updated_header, Sequence}
 use htsjdk_bam::header::SequenceRecord;
 
 use super::{
-    assert_readable, assert_writable, index_needs_dictionary, output_type, thrown, vcf_lines,
-    vcf_text, write_vcf, VcfStream,
+    assert_readable, assert_writable, header_as_read, index_needs_dictionary, output_type,
+    read_refusal, thrown, vcf_lines, vcf_text, write_vcf, VcfStream,
 };
 use crate::runners::reads_input::stringency;
 use crate::runners::{argument, extracted_dictionary, flag};
@@ -25,6 +25,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     assert_readable(&input)?;
     assert_readable(&source)?;
     assert_writable(&output)?;
+    header_as_read(&input, &[&output])?;
 
     let sequence = |record: SequenceRecord| Sequence {
         length: record.length.into(),
@@ -55,8 +56,12 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 .to_string(),
         ));
     };
-    let updated =
-        update(&text, &dictionary).map_err(|error| thrown(error.java_class(), error.message()))?;
+    let updated = update(&text, &dictionary).map_err(|error| {
+        read_refusal(
+            std::slice::from_ref(&input),
+            thrown(error.java_class(), error.message()),
+        )
+    })?;
     write_vcf(parser, &output, &updated, flag(parser, "CREATE_INDEX"))?;
     Ok(0)
 }
@@ -66,7 +71,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
 fn streamed(parser: &Parser, input: &str, output: &str, dictionary: &[Sequence]) -> Option<()> {
     let mut lines = vcf_lines(input)?;
     let (text, header_lines) = lines.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
     let header = updated_header(&file.header, dictionary);
     let mut out = VcfStream::create(parser, output, &header, flag(parser, "CREATE_INDEX"), None)?;
     for record in Records::new(Body::Stream(lines), &file, header_lines).deferring(&file) {

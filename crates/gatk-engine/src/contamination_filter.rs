@@ -74,6 +74,8 @@ pub const EPSILON: f64 = 1.0e-10;
 pub enum ContaminationError {
     /// `altADs[i]` past the end, which a `POPAF` longer than the record reaches.
     IndexOutOfRange { index: usize, length: usize },
+    /// `MathUtils.sum(ADs)` of a tumour genotype without an `AD`.
+    NoAlleleDepths,
     /// `logSumExp` over a sum that is not finite.
     NonFiniteSum(NonFiniteSum),
 }
@@ -84,6 +86,7 @@ impl ContaminationError {
             ContaminationError::IndexOutOfRange { .. } => {
                 Some("java.lang.ArrayIndexOutOfBoundsException")
             }
+            ContaminationError::NoAlleleDepths => Some("java.lang.IllegalArgumentException"),
             ContaminationError::NonFiniteSum(error) => Some(error.class()),
         }
     }
@@ -92,6 +95,9 @@ impl ContaminationError {
         match self {
             ContaminationError::IndexOutOfRange { index, length } => {
                 Some(format!("Index {index} out of bounds for length {length}"))
+            }
+            ContaminationError::NoAlleleDepths => {
+                Some("Null object is not allowed here.".to_string())
             }
             ContaminationError::NonFiniteSum(error) => Some(error.message().to_string()),
         }
@@ -152,7 +158,9 @@ pub fn contamination_error_probabilities<T>(
         let contamination = clamp_contamination(contaminations[sample]);
         let allele_depths = &genotype.allele_depths;
         let total_ad = (allele_depths.iter().map(|d| i64::from(*d)).sum::<i64>()) as i32;
-        let alt_allele_depths = &allele_depths[1..];
+        let Some(alt_allele_depths) = allele_depths.get(1..) else {
+            return Err(ContaminationError::NoAlleleDepths);
+        };
 
         // `MathUtils.applyToArray(negativeLog10AlleleFrequencies, x -> Math.pow(10, -x))`.
         let allele_frequencies: Vec<f64> = negative_log10_frequencies

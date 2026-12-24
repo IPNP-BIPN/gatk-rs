@@ -15,6 +15,10 @@
 //! with the reference base of its new first position. `vcfOutputEnd` is the last position written,
 //! and a reference record starting at or before it is moved past it or dropped.
 //!
+//! What waits there is a [`GvcfLine`]: the values of a plain block's line ([`RefBlock`]), or the
+//! record of any other line. Both are cut and handed on in the order of the Java's buffer; only the
+//! work differs, since a cut block of values needs no record to be built again.
+//!
 //! # Posteriors
 //!
 //! A genotype carrying `PP` switches `HomRefBlock` to phred-scaled posteriors for its GQ: the
@@ -332,13 +336,19 @@ pub fn parse_partitions(bands: &[i32]) -> Result<Vec<(i32, i32)>, String> {
 /// htsjdk keeps only one line per key.
 ///
 /// htsjdk's `VCFHeader.addMetaDataLine` keeps the FIRST line for an INFO or FORMAT ID (or for
-/// any other line's key) and drops a later one. The test here is whole-line equality, which
-/// agrees whenever an existing `END` or `MIN_DP` line is the standard one; a header that already
-/// declares either with other text would keep both here.
+/// any other line's key) and drops a later one, so an input that declares `END` or `MIN_DP` in
+/// other words keeps its own.
 pub fn add_ranges_to_header(header: &mut VcfHeader, partitions: &[(i32, i32)]) {
     // A closure that captures `header` mutably, so the lines below each go through one check.
     let mut add = |line: HeaderLine| {
-        if !header.lines.contains(&line) {
+        // What two lines may not share: the ID of an INFO or FORMAT, the key of a line of text. A
+        // line of another kind has no such name here, and none of the lines added below is one.
+        let named = |line: &HeaderLine| match line {
+            HeaderLine::Compound { key, id, .. } => Some((key.clone(), Some(id.clone()))),
+            HeaderLine::Unstructured { key, .. } => Some((key.clone(), None)),
+            _ => None,
+        };
+        if !(header.lines.iter()).any(|existing| named(existing) == named(&line)) {
             header.lines.push(line);
         }
     };
@@ -394,23 +404,17 @@ pub struct HomRefBlock {
 /// ```
 ///
 /// `None` is the genotype without `PP`, which the Java callers test with
-/// `hasExtendedAttribute` before calling. One difference: an entry that is not an integer reads
-/// as 0 here, where `Integer.parseInt` throws.
-fn posteriors(genotype: &Genotype) -> Option<Vec<i32>> {
-    // `?` on an `Option` returns `None` from the function when the key is absent.
-    let (_, value) = genotype
-        .extended
-        .iter()
-        .find(|(key, _)| key == PHRED_SCALED_POSTERIORS_KEY)?;
+/// `hasExtendedAttribute` before calling. An entry that is not a number is the `Err`: it ends the
+/// run, as `Integer.parseInt` does.
+fn posteriors(genotype: &Genotype) -> Result<Option<Vec<i32>>, EngineError> {
+    let Some(value) = genotype.get(PHRED_SCALED_POSTERIORS_KEY) else {
+        return Ok(None);
+    };
     let text = value.format().unwrap_or_default();
     if text.starts_with('.') {
-        return genotype.pl.clone();
+        return Ok(genotype.pl.clone());
     }
-    Some(
-        text.split(',')
-            .map(|part| part.trim().parse().unwrap_or(0))
-            .collect(),
-    )
+    Ok(Some(gatk_engine::subset_alleles::parse_counts(&text)?))
 }
 
 impl HomRefBlock {
@@ -448,7 +452,7 @@ impl HomRefBlock {
         // `getMaxPloidy` falls back to the default only when every genotype has ploidy 0.
         let ploidy = if max == 0 { default_ploidy } else { max };
         let min_pls = g.pl.clone();
-        let min_pps = posteriors(g);
+        let min_pps = posteriors(g)?;
         let min_gq = match (&min_pps, &min_pls, g.gq) {
             (Some(pps), _, _) => calculate_gq_from_pls(pps)?,
             (None, Some(pls), _) => calculate_gq_from_pls(pls)?,
@@ -504,7 +508,7 @@ impl HomRefBlock {
             genotype.ploidy(),
             genotype.gq,
             genotype.pl.as_deref(),
-            posteriors(genotype),
+            posteriors(genotype)?,
             genotype.dp,
         )
     }
@@ -616,6 +620,21 @@ impl HomRefBlock {
 
     /// The block `HomRefBlock`'s constructor makes of a record with these values and nothing more to
     /// it. Two alleles give a genotype of ploidy n its n + 1 PLs, so their number tells the ploidy.
+    ///
+    /// These are all the constructor reads, its superclass's part included:
+    ///
+    /// ```java
+    /// this.ref = startingVC.getReference();
+    /// this.end = startingVC.getAttributeAsInt(VCFConstants.END_KEY, getStart());
+    /// final Genotype g = startingVC.getGenotype(0);
+    /// if (g.hasDP()) {
+    ///     DPs.add(Math.max(g.getDP(), 0)); // DP must be >= 0
+    /// }
+    /// ```
+    ///
+    /// The Java also keeps the record, of which the written block shows the ID, QUAL and FILTER. Here
+    /// they are missing, as `VariantContext::new` leaves them, so a record that has one of them must
+    /// go through [`HomRefBlock::new`]. So must one with `PP`, which would decide the GQ.
     fn of_values(
         (contig, start, stop): (&str, i64, i64),
         reference: Allele,
@@ -762,6 +781,9 @@ impl ReblockingOptions {
     /// `!genotype.hasGQ() || genotype.getGQ() < rgqThreshold || genotype.getGQ() == 0`, which
     /// `--drop-low-quals` drops. The `int` is compared to the `double` threshold after widening, as
     /// Java's `<` does.
+    ///
+    /// The records' path and the lines' path both ask it, and both before the marker of the last
+    /// variant is looked at: a dropped block must not clear that marker.
     fn drops(&self, gq: Option<i32>) -> bool {
         self.drop_low_quals && gq.is_none_or(|gq| f64::from(gq) < self.rgq_threshold || gq == 0)
     }
@@ -1270,7 +1292,8 @@ pub fn move_start(vc: &mut VariantContext, new_start: i64, reference: &mut dyn R
 #[derive(Clone)]
 pub struct ReblockingWriter {
     pub combiner: BlockCombiner,
-    /// `homRefBlockBuffer`: reference records held back, kept sorted by start.
+    /// `homRefBlockBuffer`: reference records held back, kept sorted by start. A line's values and
+    /// the record of another line may stand side by side in it.
     buffer: Vec<GvcfLine>,
     /// `vcfOutputEnd`: the last position handed to the combiner on this contig, 0 for none.
     vcf_output_end: i64,
@@ -1279,7 +1302,8 @@ pub struct ReblockingWriter {
     /// No buffered block ends after it, which `bufferEnd` does not promise.
     reach: i64,
     current_contig: Option<String>,
-    /// What reached the underlying writer, in order, since it was last drained.
+    /// What reached the underlying writer, in order, since it was last drained. A block stays a block
+    /// here: whoever drains it says whether it becomes a record or goes straight to its line.
     written: Vec<Ready>,
 }
 
@@ -1370,6 +1394,11 @@ impl ReblockingWriter {
 
     /// `super.submit(vc)` followed by the writer's `output()`: block it, and collect whatever the
     /// combiner finished.
+    ///
+    /// A record takes the full path, with the two warnings of [`BlockCombiner::add_hom_ref_site`]
+    /// for a missing PL. A block of values cannot need them, having its PLs. The warnings name the
+    /// record's start and go out here, not when the line is read: so they come in the order in which
+    /// blocks leave the buffer, and name the start a cut has left, as the Java's do.
     fn submit_to_combiner(&mut self, line: GvcfLine) -> Result<(), EngineError> {
         match line {
             GvcfLine::Block(block) => self.combiner.submit_block(&block),
@@ -1621,6 +1650,23 @@ mod tests {
         assert_eq!(parse_partitions(&[60]).unwrap(), vec![(0, 60), (60, 100)]);
         assert!(parse_partitions(&[20, 20]).is_err());
         assert!(parse_partitions(&[101]).is_err());
+    }
+
+    /// `addMetaDataLine` keeps what an input declares itself.
+    #[test]
+    fn an_inputs_own_band_fields_are_declared_once() {
+        let text = "##fileformat=VCFv4.2\n\
+                    ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"own\">\n\
+                    ##INFO=<ID=END,Number=1,Type=Integer,Description=\"own\">\n\
+                    #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let mut header = gatk_engine::feature_reader::read_vcf(text)
+            .expect("a header")
+            .header;
+        let own = header.lines.clone();
+        add_ranges_to_header(&mut header, &[(0, 20)]);
+        add_ranges_to_header(&mut header, &[(0, 20)]);
+        assert_eq!(header.lines[..own.len()], own);
+        assert_eq!(header.lines.len(), own.len() + 1, "{:?}", header.lines);
     }
 
     #[test]
