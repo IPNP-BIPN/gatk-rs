@@ -197,3 +197,19 @@ fn the_spark_caller_detects_nothing_in_pileups() {
     assert_ne!(calls("HaplotypeCaller", true), 0);
     assert_eq!(calls("HaplotypeCallerSpark", true), 0);
 }
+
+/// A call that fails while the VCF is written: `SparkHadoopWriter` logs the exception itself before
+/// the executor names the task. The flow order is asked for of a sample without a read in the region.
+#[test]
+fn the_spark_writer_names_a_failed_calls_own_exception() {
+    let inputs = inputs("spark-writer");
+    let sam = (inputs.sam).replacen("@RG", "@RG\tID:none\tSM:a_sample_without_reads\n@RG", 1);
+    let bam = inputs.bam("input", &sam, true);
+    let extra = ["--likelihood-calculation-engine", "FlowBased"];
+    let outcome = inputs.run("HaplotypeCallerSpark", &bam, "refused", &extra);
+    assert_eq!(outcome.status, 3, "{}", outcome.stderr);
+    let expected =
+        "org.broadinstitute.hellbender.exceptions.GATKException: Unable to perform flow \
+                    based operations without the flow order";
+    assert!(outcome.stderr.contains(expected), "{}", outcome.stderr);
+}
