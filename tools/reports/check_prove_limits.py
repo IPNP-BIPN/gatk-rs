@@ -20,6 +20,7 @@ import run_array  # noqa: E402
 
 REFUSED = "12:00:0{}.000 ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)"
 REAL_RUN = subprocess.run
+prove_limits.time = SimpleNamespace(sleep=lambda _: None)  # made-up runs need no second between them
 
 
 def proven(witness, rule, code, stderr="", files=None):
