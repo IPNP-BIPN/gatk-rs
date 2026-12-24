@@ -79,13 +79,7 @@ impl Dir {
 #[test]
 fn a_kept_site_under_the_floor_keeps_its_genotypes_text() {
     let dir = Dir::new("floor");
-    let called = "500.6\t.\tDP=30;MLEAC=1,0;MLEAF=0.500,0.00;RAW_MQandDP=108000,30\tGT:AD:DP:GQ:PL:SB\t0/1:15,15,0:30:99:508,0,508,553,553,1106:8,7,8,7";
-    let under = ".\t.\tDP=30;QUALapprox=10;RAW_MQandDP=108000,30;VarDP=30\tGT:AD:DP:GQ:PL:SB\t0/1:15,15,0:30:99:508,0,508,553,553,1106:.";
-    let declared = "##INFO=<ID=QUALapprox,Number=1,Type=Integer,Description=\"QUAL\">\n\
-        ##INFO=<ID=RAW_MQandDP,";
-    let text = gvcf(called, under).replace("##INFO=<ID=RAW_MQandDP,", declared);
-    let vardp = "##INFO=<ID=VarDP,Number=1,Type=Integer,Description=\"DP\">\n##contig=<ID=chr1,";
-    let input = dir.write("floor.g.vcf", &text.replace("##contig=<ID=chr1,", vardp));
+    let input = under_the_floor(&dir);
     let (status, stderr, records) = dir.run("GnarlyGenotyper", &input, &["--keep-all-sites"]);
     assert_eq!(status, 0, "{stderr}");
     assert_eq!(
@@ -93,6 +87,72 @@ fn a_kept_site_under_the_floor_keeps_its_genotypes_text() {
         "chr1\t20\t.\tA\tT,<NON_REF>\t.\tLowQual\tAC_adj=0;DP=30;MQ=60.00;QUALapprox=10;VarDP=30\t\
          GT:AD:DP:GQ:PL:SB\t0/1:15,15,0:30:99:508,0,508,553,553,1106:."
     );
+}
+
+/// The database keeps such a site's genotypes too, under a header without samples: as the text a
+/// workspace streams, or as the FORMAT column alone once `BCF2Codec` has read them.
+#[test]
+fn the_database_keeps_the_genotypes_of_a_site_under_the_floor() {
+    let dir = Dir::new("floor-db");
+    let input = under_the_floor(&dir);
+    dir.write("floor.g.vcf.idx", "");
+    let workspace = dir.0.join("ws").to_string_lossy().into_owned();
+    let import = [
+        "GenomicsDBImport",
+        "-V",
+        &input,
+        "-L",
+        "chr1",
+        "--genomicsdb-workspace-path",
+        &workspace,
+    ];
+    let imported = gatk_cli::run(&import.map(String::from));
+    assert_eq!(imported.status, 0, "{}", imported.stderr);
+    let database = dir.0.join("db.vcf").to_string_lossy().into_owned();
+    for (codec, genotypes) in [
+        (
+            "false",
+            "GT:AD:GQ:PL:DP\t0/1:15,15,0:99:508,0,508,553,553,1106:30",
+        ),
+        ("true", "GT:AD:DP:GQ:PL"),
+    ] {
+        let extra = [
+            "--output-db",
+            &database,
+            "--genomicsdb-use-bcf-codec",
+            codec,
+        ];
+        let gendb = format!("gendb://{workspace}");
+        let (status, stderr, _) = dir.run("GnarlyGenotyper", &gendb, &extra);
+        assert_eq!(status, 0, "{stderr}");
+        let written = std::fs::read_to_string(&database).expect("the database");
+        let site = written.lines().find(|line| line.starts_with("chr1\t20"));
+        let columns = site.expect("the site").splitn(9, '\t').last();
+        assert_eq!(columns, Some(genotypes), "{codec}");
+    }
+    // The spanning query reaches the site, which starts in neither interval.
+    let outside =
+        "--merge-input-intervals -L chr1:1-5 -L chr1:30-40 --variant-output-filtering STARTS_IN";
+    let mut extra = vec!["--output-db", &database];
+    extra.extend(outside.split(' '));
+    let (status, stderr, _) = dir.run("GnarlyGenotyper", &format!("gendb://{workspace}"), &extra);
+    assert_eq!(status, 0, "{stderr}");
+    let written = std::fs::read_to_string(&database).expect("the database");
+    assert!(
+        written.lines().all(|line| line.starts_with('#')),
+        "{written}"
+    );
+}
+
+/// [`gvcf`] with its variant under GnarlyGenotyper's floor, and the fields the tool asks of one.
+fn under_the_floor(dir: &Dir) -> String {
+    let called = "500.6\t.\tDP=30;MLEAC=1,0;MLEAF=0.500,0.00;RAW_MQandDP=108000,30\tGT:AD:DP:GQ:PL:SB\t0/1:15,15,0:30:99:508,0,508,553,553,1106:8,7,8,7";
+    let under = ".\t.\tDP=30;QUALapprox=10;RAW_MQandDP=108000,30;VarDP=30\tGT:AD:DP:GQ:PL:SB\t0/1:15,15,0:30:99:508,0,508,553,553,1106:.";
+    let declared = "##INFO=<ID=QUALapprox,Number=1,Type=Integer,Description=\"QUAL\">\n\
+        ##INFO=<ID=RAW_MQandDP,";
+    let text = gvcf(called, under).replace("##INFO=<ID=RAW_MQandDP,", declared);
+    let vardp = "##INFO=<ID=VarDP,Number=1,Type=Integer,Description=\"DP\">\n##contig=<ID=chr1,";
+    dir.write("floor.g.vcf", &text.replace("##contig=<ID=chr1,", vardp))
 }
 
 const TOOLS: [&str; 4] = [

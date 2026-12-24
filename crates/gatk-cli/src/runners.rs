@@ -20613,12 +20613,16 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &text)?;
     if let Some(path) = &database_output {
-        // `createVCFWriter` gives the database the same `--sites-only-vcf-output` as the output.
+        // `createVCFWriter` gives the database the same `--variant-output-filtering` and
+        // `--sites-only-vcf-output` as the output.
+        database.retain(kept);
         let mut database_header = database_header;
         apply_sites_only(parser, &mut database_header, &mut database);
         let text = write_vcf_honouring_lenient(parser, &database_header, &database)?;
         // A record whose genotypes `noGenotypes()` cleared has no sample column under a header
-        // with no samples; one written from its file text keeps every column.
+        // with no samples; one written from its file text keeps every column, and one that was
+        // decoded, or that `BCF2Codec` read, its FORMAT column alone.
+        let bcf = genomicsdb_input(parser) && flag(parser, "genomicsdb-use-bcf-codec");
         let mut records = database.iter();
         let text: String = text
             .split_inclusive('\n')
@@ -20627,14 +20631,15 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
                     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n".to_string()
                 } else if line.starts_with('#') {
                     line.to_string()
-                } else if records
-                    .next()
-                    .is_some_and(|record| record.genotypes.is_empty())
-                {
-                    let columns: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
-                    format!("{}\n", columns[..columns.len().min(8)].join("\t"))
                 } else {
-                    line.to_string()
+                    let genotypes = &records.next().expect("a line per record").genotypes;
+                    let kept = match genotypes.unparsed() {
+                        _ if genotypes.is_empty() => 8,
+                        Some(_) if !bcf => return line.to_string(),
+                        _ => 9,
+                    };
+                    let columns: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+                    format!("{}\n", columns[..columns.len().min(kept)].join("\t"))
                 }
             })
             .collect();
