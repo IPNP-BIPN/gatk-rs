@@ -18203,6 +18203,10 @@ fn read_annotation_track(
     let file =
         std::fs::File::open(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
     let mut text = String::new();
+    if let Some(found) = feature_queries::feature_type(path).filter(|found| *found != "BEDFeature")
+    {
+        return Err(wrong_feature_type(path, "BEDFeature", found));
+    }
     let read = if path.ends_with(".gz") {
         std::io::Read::read_to_string(&mut flate2::read::MultiGzDecoder::new(file), &mut text)
     } else {
