@@ -1856,7 +1856,9 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 strict_order: false,
             };
             // A file beside the calls is each shard's own, as are the loci and the reads pileup
-            // detection gathers. Regions told apart by their intervals need these in order.
+            // detection gathers, and the shards of a shuffle are in no order.
+            // shortcut: each of these is called by an engine of its own, which knows no deletion of
+            // the shard before; carry the engine over if a run ever disagrees.
             let apart = shuffle
                 || arguments.leaves_files()
                 || arguments.pileup_detection.use_pileup_detection;

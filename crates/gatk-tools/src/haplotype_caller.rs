@@ -57,8 +57,9 @@ use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 #[derive(Debug, Clone)]
 pub struct HaplotypeCallerArguments {
     pub region: AssemblyRegionArgs,
-    /// Each traversal interval is a shard of its own, called as if the others were not there, as
-    /// HaplotypeCallerSpark cuts them; else a contig's intervals are one shard.
+    /// Each traversal interval is a shard of its own, its regions cut as if the others were not
+    /// there, as HaplotypeCallerSpark cuts them; else a contig's intervals are one shard. One engine
+    /// calls them all, as one does a partition's.
     pub intervals_apart: bool,
     pub is_active: IsActiveArguments,
     /// `--ploidy-regions`: each interval with the ploidy its name gives.
@@ -791,8 +792,6 @@ fn call_variants_into<T: Send>(
         } else {
             shards_of(&group)
         };
-        // With the intervals apart, the one the last region is in.
-        let mut interval = 0;
         // How far the loci and the reads seen were last dropped.
         let mut forgotten = 0;
         // The walk stops before each draw the downsampler makes, until the regions the reference
@@ -860,15 +859,11 @@ fn call_variants_into<T: Send>(
                         span.start,
                         span.end,
                     );
-                    let mut first = false;
-                    while arguments.intervals_apart && group[interval].end < span.start {
-                        (interval, first) = (interval + 1, true);
-                    }
                     // Only an active region's calls ask for features.
                     let records = (region.is_active())
                         .then(|| resources.of(region.padded_span()))
                         .flatten();
-                    Some(Ok((traversed, region_loci, local, records, (rows, first))))
+                    Some(Ok((traversed, region_loci, local, records, rows)))
                 },
                 prepare: |(mut traversed, region_loci, local, records, rows): (
                     TraversedRegion,
@@ -907,20 +902,15 @@ fn call_variants_into<T: Send>(
                     });
                     (prepared, local, records, rows)
                 },
-                finish: |(prepared, local, records, (rows, first)): (
+                finish: |(prepared, local, records, rows): (
                     Result<_, HaplotypeCallerError>,
                     _,
                     _,
-                    (Option<String>, bool),
+                    Option<String>,
                 ),
                          random: &mut JavaRandom| {
                     if let (Some(out), Some(rows)) = (region_out, rows) {
                         out.lock().expect("a sink").push_str(&rows);
-                    }
-                    if first {
-                        // Another shard's engine: it has emitted no deletion.
-                        engine = engine.apart();
-                        custom_engines.values_mut().for_each(|e| *e = e.apart());
                     }
                     let local_engine = match local {
                         Some(ploidy) => custom_engines
