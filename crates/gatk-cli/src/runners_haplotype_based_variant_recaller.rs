@@ -73,12 +73,16 @@ fn engine_refusal(text: &str) -> Thrown {
 pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
     use gatk_engine::interval::SimpleInterval;
     use gatk_tools::haplotype_based_variant_recaller as hbvr;
-    let ReadWalkerStart {
-        source,
-        header,
-        intervals,
-        filters,
-    } = read_walker_startup(parser, "HaplotypeBasedVariantRecaller")?;
+    // The parser lets `--input` out, and only `TrimmedReadsReader` misses it, after the other files.
+    let inputs = arguments(parser, "input");
+    let started = if inputs.is_empty() {
+        resolve_read_filters(parser, "HaplotypeBasedVariantRecaller")?;
+        feature_tool_startup(parser, &[], None)?;
+        None
+    } else {
+        let started = read_walker_startup(parser, "HaplotypeBasedVariantRecaller")?;
+        Some(started)
+    };
 
     // traverse(): the engine first.
     let threshold = number_or(parser, "base-quality-score-threshold", 18);
@@ -171,6 +175,19 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             htsjdk_bam::text_parse::ValidationStringency::Strict,
         )?
     };
+    let Some(ReadWalkerStart {
+        source,
+        header,
+        intervals,
+        filters,
+    }) = started
+    else {
+        // `samReaders.get(0)`.
+        return Err(Thrown::non_user(
+            "java.lang.IndexOutOfBoundsException",
+            "Index: 0, Size: 0".to_string(),
+        ));
+    };
     // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
     let intervals: Vec<SimpleInterval> = if intervals.is_empty() && !source.traverses_unmapped() {
         header
@@ -186,7 +203,6 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
         intervals
     };
     // `TrimmedReadsReader` opens each input on its own, and its first header is the filters'.
-    let inputs = arguments(parser, "input");
     let mut readers = Vec::with_capacity(inputs.len());
     if inputs.len() == 1 {
         readers.push(source);

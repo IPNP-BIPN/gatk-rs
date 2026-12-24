@@ -1793,6 +1793,10 @@ fn read_walker_startup_with(
         .or_else(|| reference.clone())
         .unwrap_or_else(|| header.clone());
     if best.sequences.is_empty() && intervals_specified(parser) {
+        // A reference whose file names no contig has a null dictionary, not an empty one.
+        if master.is_none() && reference.is_some() {
+            return Err(Thrown::user(NO_DICTIONARY_FOR_INTERVALS));
+        }
         let refusal = gatk_tools::read_walker_refusal::Refusal::EmptyDictionary;
         return Err(Thrown::non_user(refusal.exception(), refusal.message()));
     }
@@ -5002,7 +5006,7 @@ fn calculate_mixing_fractions_run(parser: &Parser, stream: bool) -> Outcome {
                 .enumerate()
                 .map(|(i, (contig, (_, start, _)))| (*contig, *start, i)),
         );
-        each_input_read(parser, &resolved, |contig, read| {
+        each_input_read(parser, &resolved, !sites.is_empty(), |contig, read| {
             let (low, high) = mixing::overlapped_starts(read);
             for i in index.starting_in(contig, low, high) {
                 let (sample, start, alt_base) = &sites[i].1;
@@ -5142,16 +5146,21 @@ fn annotate_vcf_with_expected_allele_fraction_run(parser: &Parser, stream: bool)
 
 /// Every read of every `-I`, in order, through the tool's read filters, with the name of the
 /// contig its reference index points at (empty when none): what a variant walker that counts the
-/// reads at its sites walks, a read at a time.
+/// reads at its sites walks, a read at a time. None is read when no site is `asked` for: the
+/// reference queries its reads at a site, and one it never reaches cannot be refused.
 fn each_input_read(
     parser: &Parser,
     resolved: &[gatk_tools::filter_resolution::ResolvedFilter],
+    asked: bool,
     mut each: impl FnMut(&str, &htsjdk_bam::record::BamRecord),
 ) -> Result<(), Thrown> {
     for path in arguments(parser, "input") {
         let source = open_reads(parser, std::path::Path::new(&path), None)?;
         let header = source.header().clone();
         let filter = read_filter(parser, resolved, &header)?;
+        if !asked {
+            continue;
+        }
         for read in gatk_tools::read_walker::traverse_iter(&source, &[], false, &filter)
             .map_err(reads_traversal_error)?
         {
@@ -5281,7 +5290,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
     let file = match gatk_engine::feature_reader::read_vcf(&text) {
         Ok(file) => file,
         Err(_) => {
-            each_input_read(parser, &resolved, |_, _| {})?;
+            each_input_read(parser, &resolved, true, |_, _| {})?;
             driving_vcf(&input, &text, intervals.as_deref())?
         }
     };
@@ -5391,7 +5400,7 @@ fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
             }
         }
     }
-    each_input_read(parser, &resolved, |contig, read| {
+    each_input_read(parser, &resolved, !records.is_empty(), |contig, read| {
         let read = counted(contig, read);
         for index in sites.starting_in(contig, read.start, read.end) {
             if depth::counts_towards_depth(&read, records[index]) {
@@ -17080,6 +17089,7 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
 /// `--add-output-vcf-command-line` adds `##source` and `##GATKCommandLine`, and the second carries
 /// the run's own DATE, which is why the suite's comparable runs turn it off.
 pub fn methylation_type_caller(parser: &Parser) -> Outcome {
+    use gatk_engine::context::ContextError;
     use gatk_tools::methylation_type_caller as caller;
 
     let ReadWalkerStart {
@@ -17139,7 +17149,13 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         VariantStreamWriter::create(parser, &output, &vcf_header.write(), dictionary.clone())?;
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&vcf_header);
     let write = |record| writer.write(&encoder, &record);
-    if let Some(written) = caller::each_record(&source, &mut reference, bounds, &filter, write) {
+    let options = gatk_tools::locus_walker::Options {
+        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
+        ..gatk_tools::locus_walker::Options::default()
+    };
+    if let Some(written) =
+        caller::each_record(&source, &mut reference, bounds, options, &filter, write)
+    {
         written?;
         writer.finish(parser)?;
         return Ok(None);
@@ -17151,9 +17167,18 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
         bounds,
         default_lines,
         sites_only,
+        options,
         &filter,
     )
     .map_err(|error| match error {
+        caller::MethylationError::Bases(ContextError::ContigNotInReference(contig)) => {
+            Thrown::user(format!(
+                "Contig {contig} not present in the sequence dictionary {}\n",
+                gatk_tools::sequence_dictionary::pretty_print(
+                    &gatk_tools::reference_walker::dictionary(&reference).sequences
+                )
+            ))
+        }
         caller::MethylationError::Reads(error) => reads_traversal_error(error),
         caller::MethylationError::Loci(error) => locus_traversal_error(error),
         error => Thrown::user(error.message()),
@@ -18630,6 +18655,16 @@ fn shift_error(error: gatk_tools::shift_fasta::ShiftError) -> Thrown {
 /// so the filter chain the command line resolved is SELECTED and never consulted: a
 /// `--read-filter` on this tool changes what `--disable-read-filter` lists and nothing else.
 pub fn transfer_read_tags(parser: &Parser) -> Outcome {
+    if arguments(parser, "input").is_empty() {
+        // The parser lets it out, and `directlyAccessEngineReadsDataSource` has nothing to give.
+        resolve_read_filters(parser, "TransferReadTags")?;
+        feature_tool_startup(parser, &[], None)?;
+        let refusal = "Attempted to retrieve null reads!";
+        return Err(Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            refusal,
+        ));
+    }
     let ReadWalkerStart {
         source,
         header,
@@ -18871,9 +18906,6 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
         if !table_arguments.show_filtered && record.is_filtered() {
             return Ok(());
         }
-        if table_arguments.read_genotypes() {
-            (record.genotypes.try_get()).map_err(|error| unread_genotypes(record, error))?;
-        }
         emitted += 1;
         gatk_tools::variants_to_table::extract_fields(
             record,
@@ -18895,6 +18927,7 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
                 };
                 Thrown::user(format!("Missing field {field} in vc Unknown at {record}"))
             }
+            Refusal::Genotypes(error) => unread_genotypes(record, error),
             Refusal::NullPointer(message) => {
                 Thrown::non_user("java.lang.NullPointerException", message)
             }
@@ -20530,10 +20563,6 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
         if !record.attributes.iter().any(|(key, _)| key == "QUALapprox") {
             return Ok(());
         }
-        (record.genotypes.try_get()).map_err(|error| genotyping::EngineError::Runtime {
-            class: error.class.to_string(),
-            message: error.message,
-        })?;
         let (called, db) = engine.finalize_genotype(record, database_output.is_some(), random)?;
         if let Some(db) = db {
             database.push(db);
@@ -20613,12 +20642,16 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &text)?;
     if let Some(path) = &database_output {
-        // `createVCFWriter` gives the database the same `--sites-only-vcf-output` as the output.
+        // `createVCFWriter` gives the database the same `--variant-output-filtering` and
+        // `--sites-only-vcf-output` as the output.
+        database.retain(kept);
         let mut database_header = database_header;
         apply_sites_only(parser, &mut database_header, &mut database);
         let text = write_vcf_honouring_lenient(parser, &database_header, &database)?;
         // A record whose genotypes `noGenotypes()` cleared has no sample column under a header
-        // with no samples; one written from its file text keeps every column.
+        // with no samples; one written from its file text keeps every column, and one that was
+        // decoded, or that `BCF2Codec` read, its FORMAT column alone.
+        let bcf = genomicsdb_input(parser) && flag(parser, "genomicsdb-use-bcf-codec");
         let mut records = database.iter();
         let text: String = text
             .split_inclusive('\n')
@@ -20627,14 +20660,15 @@ fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
                     "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n".to_string()
                 } else if line.starts_with('#') {
                     line.to_string()
-                } else if records
-                    .next()
-                    .is_some_and(|record| record.genotypes.is_empty())
-                {
-                    let columns: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
-                    format!("{}\n", columns[..columns.len().min(8)].join("\t"))
                 } else {
-                    line.to_string()
+                    let genotypes = &records.next().expect("a line per record").genotypes;
+                    let kept = match genotypes.unparsed() {
+                        _ if genotypes.is_empty() => 8,
+                        Some(_) if !bcf => return line.to_string(),
+                        _ => 9,
+                    };
+                    let columns: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+                    format!("{}\n", columns[..columns.len().min(kept)].join("\t"))
                 }
             })
             .collect();
@@ -25917,6 +25951,9 @@ fn tool_startup(
             [only] => Some(only.clone()),
             _ => last,
         });
+    // The dictionary of a reference whose file names no contig is null.
+    let nameless = (reference.as_ref()).is_some_and(|header| header.sequences.is_empty());
+    let best = best.filter(|header| !(nameless && header.sequences.is_empty()));
     let intervals = match &best {
         Some(header) => interval_arguments(parser, header)?.map(|parameters| parameters.intervals),
         None if !arguments(parser, "intervals").is_empty()
@@ -25974,12 +26011,7 @@ fn validate_dictionaries(
                 &right.sequences,
                 superset,
                 false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })?;
+            )?;
         }
     }
     Ok(())
@@ -29240,12 +29272,7 @@ fn sv_concordance_run(parser: &Parser, stream: bool) -> Outcome {
         &truth_dictionary.sequences,
         false,
         true,
-    )
-    .map_err(|refusal| Thrown {
-        failure: Failure::User,
-        exception: refusal.java_class(),
-        message: Some(refusal.message()),
-    })?;
+    )?;
     let sequences: Vec<(String, i32)> = dictionary
         .sequences
         .iter()
@@ -31213,9 +31240,16 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         intervals,
         ..
     } = variant_walker_startup(parser, "SVAnnotate")?;
-    let output = argument(parser, "output").ok_or_else(|| {
-        Thrown::command_line("Argument output was missing: Argument 'output' is required")
-    })?;
+    let Some(output) = argument(parser, "output") else {
+        // The parser lets it out ("defaults to STDOUT"), and `createVCFWriter(null)` refuses once the
+        // GTF and the BED are read, before the first record is.
+        let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
+        let _ = sv_annotator(parser, &driving_vcf(&input, &text[..end], None)?.header)?;
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Null object is not allowed here.",
+        ));
+    };
     let file = driving_vcf(&input, &text, intervals.as_deref())?;
     let (mut header, annotator) = sv_annotator(parser, &file.header)?;
 

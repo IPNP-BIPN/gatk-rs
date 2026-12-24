@@ -1304,12 +1304,110 @@ jobs:
             test-resources-shard-*.json
           if-no-files-found: error
 
+  picard-tests:
+    name: "Picard's own tests, on both sides (shard ${{ matrix.shard }}/2)"
+    # The same criterion for the Picard tools this port carries: every tool run Picard 3.5.0's
+    # `src/test/java` makes, read into tools/coverage/test_resources/picard.json (statically, and
+    # from a capture of Picard's own test run where a test builds its input in Java), is run as
+    # `gatk <Tool>` against the pinned oracle, whose GATK 4.7.0.0 bundles Picard 3.5.0, and against
+    # the port. Its number goes to measured.json's `picard` section.
+    needs: changes
+    if: needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned Picard sources
+        run: |
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/picard.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/picard.json"))["source"]["sha"])')
+          git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/picard.git picard-src
+          test "$(git -C picard-src rev-parse HEAD)" = "$sha"
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: nasm, which gkl-igzip needs to build
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --release -p gatk-cli
+
+      - name: Replay the shard's invocations against both sides
+        run: |
+          python3 tools/coverage/picard_tests.py run --picard picard-src --port target/release/gatk-rs \
+            --shard ${{ matrix.shard }}/2 --jobs 2 --out picard-tests-shard-${{ matrix.shard }}.json
+
+      - name: Publish the shard
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: picard-tests-shard-${{ matrix.shard }}
+          path: picard-tests-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+
+  picard-tests-measured:
+    name: Picard's tests' replay, folded into one measurement
+    needs: [changes, picard-tests]
+    if: always() && needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: picard-tests-shard-*
+          merge-multiple: true
+
+      - name: Fold the shards
+        run: |
+          git show HEAD:tools/coverage/test_resources/measured.json > /tmp/picard-tests-committed.json
+          python3 tools/coverage/picard_tests.py merge picard-tests-shard-*.json
+          git --no-pager diff --stat tools/coverage/test_resources/measured.json
+
+      - name: The committed measurement is the one this run produces
+        run: |
+          python3 tools/coverage/picard_tests.py compare /tmp/picard-tests-committed.json \
+            tools/coverage/test_resources/measured.json picard-tests-shard-*.json
+
+      - name: Publish what the run measured
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate-picard-tests
+          path: |
+            tools/coverage/test_resources/measured.json
+            picard-tests-shard-*.json
+          if-no-files-found: error
+
   limit-proofs:
     name: The known limits, re-proven on native x86-64
     # Each limit in tools/reports/limits.json that lifts a suite's comparison rule rests on a proof
     # that the reference does not reproduce itself there. Some of those proofs were measured under
-    # emulation on an arm64 laptop; this re-measures them on the runner: every suite concerned runs
-    # twice, and must differ with the rules off and agree with them on. On main and on demand only.
+    # emulation on an arm64 laptop; this re-measures them on the runner: every suite and witness
+    # runs twice, and must agree with the rules on and differ with each one off. On main and on demand only.
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: oracle-image
     runs-on: ubuntu-latest
@@ -1336,10 +1434,37 @@ jobs:
           sudo rm -rf /usr/local/lib/android
           docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
 
-      - name: Run each limit's suites twice, and each array limit's witness rows
+      - name: The pinned GATK sources, without their LFS payloads
+        # A witness can be one of GATK's own tests, as `test-resources` replays them.
+        run: |
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["sha"])')
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/gatk.git gatk-src
+          test "$(git -C gatk-src rev-parse HEAD)" = "$sha"
+          python3 -c 'import json; print(*(w["test"] + "[%d]" % w["index"] for l in json.load(open("tools/reports/limits.json"))["limits"] for w in l.get("witness", []) if "test" in w), sep="\n")' > /tmp/witness-tests
+          python3 tools/coverage/test_resources.py lfs-include --only /tmp/witness-tests > /tmp/lfs-include
+          echo "lfs_key=$(sha256sum /tmp/lfs-include | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
+        with:
+          path: gatk-src/.git/lfs
+          key: gatk-test-resources-lfs-${{ env.lfs_key }}
+
+      - name: The LFS files the witnesses' tests name
+        run: |
+          cd gatk-src
+          git lfs install --local
+          git lfs pull --include "$(cat /tmp/lfs-include)"
+
+      - name: h5py, which reads a witness's HDF5 output back
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq python3-h5py
+
+      - name: Run each limit's suites twice, and each array limit's witnesses
         run: |
           lscpu | grep -E 'Model name|Architecture'
-          python3 tools/reports/prove_limits.py --out limit-proofs.json
+          python3 tools/reports/prove_limits.py --gatk gatk-src --out limit-proofs.json
 
       - name: Publish the proofs
         if: always()
@@ -1674,10 +1799,17 @@ jobs:
         # ones the extraction, the exclusions and the manifest give today.
         run: python3 tools/coverage/test_resources.py check
 
+      - name: Picard's tests' replay is consistent with what it replays
+        # The same for tools/coverage/test_resources/picard.json and measured.json's `picard`.
+        run: python3 tools/coverage/picard_tests.py check
+
       - name: The covering array's masks are the declared ones
         # tools/coverage/run_array.py rewrites an output only through a rule it declares, so the
         # set of masks a tool's 100% is judged against stays closed.
         run: python3 tools/coverage/check_normalisations.py
+
+      - name: The prover of the limits refuses a witness that shows nothing
+        run: python3 tools/reports/check_prove_limits.py
 
       - name: The covering arrays are made from the fixtures
         # An array generated without its fixtures has rows with nothing to read, which match.
@@ -1756,6 +1888,8 @@ jobs:
       - fuzz
       - test-resources
       - test-resources-measured
+      - picard-tests
+      - picard-tests-measured
       - limit-proofs
       - nvscorevariants
       - spark-threads

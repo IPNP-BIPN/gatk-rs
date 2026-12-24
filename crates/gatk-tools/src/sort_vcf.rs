@@ -46,8 +46,8 @@ pub enum SortError {
     /// An input with no contig lines and no dictionary supplied. The path is masked, as the golden
     /// masks it: the message names wherever the run happened.
     MissingDictionary,
-    /// A later input whose dictionary is not the first's.
-    DifferentDictionaries,
+    /// A later input whose dictionary is not the first's: `assertSameDictionary`'s message.
+    DifferentDictionaries(String),
     /// A later input whose sorted sample names are not the first's.
     DifferentSamples,
     /// A record on a contig the dictionary does not declare, which htsjdk meets as a null pointer.
@@ -60,7 +60,7 @@ impl SortError {
     pub fn java_class(&self) -> &str {
         match self {
             SortError::MissingDictionary
-            | SortError::DifferentDictionaries
+            | SortError::DifferentDictionaries(_)
             | SortError::DifferentSamples => "java.lang.IllegalArgumentException",
             SortError::UndeclaredContig => "java.lang.NullPointerException",
             SortError::Vcf(class, _) => class,
@@ -73,8 +73,9 @@ impl SortError {
                  VCF: <masked> Please add a sequence dictionary to this VCF or specify \
                  SEQUENCE_DICTIONARY."
                 .to_string(),
-            SortError::DifferentDictionaries => {
-                "java.lang.AssertionError: SAM dictionaries are not the same".to_string()
+            // `new IllegalArgumentException(assertionError)`: the cause's `toString` is the message.
+            SortError::DifferentDictionaries(detail) => {
+                format!("java.lang.AssertionError: {detail}")
             }
             SortError::DifferentSamples => {
                 "Input file <masked> has sample names that don't match the other files.".to_string()
@@ -122,8 +123,9 @@ impl Checks {
         }
         match &self.dictionary {
             None => self.dictionary = Some(contigs),
-            Some(first) => assert_same_dictionary(first, &contigs)
-                .map_err(|_| SortError::DifferentDictionaries)?,
+            Some(first) => {
+                assert_same_dictionary(first, &contigs).map_err(SortError::DifferentDictionaries)?
+            }
         }
         let names = sample_names_in_order(&header);
         match &self.samples {

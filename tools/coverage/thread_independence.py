@@ -88,10 +88,14 @@ def sample(rows, count):
 
 def digest(path):
     """A file's digest, with the wall clocks the arrays also mask taken out: a metrics file's
-    start time, a Tribble index's last-modified time, a tar.gz's entry times."""
+    start time, the date in a VCF's `##GATKCommandLine`, a Tribble index's last-modified time, a
+    tar.gz's entry times."""
     raw = path.read_bytes()
     if raw.startswith(b"## htsjdk.samtools.metrics"):
         raw = run_array.without_start_time(raw.decode("utf-8")).encode()
+    elif raw.startswith(b"##fileformat=VCF"):
+        # ISO-8859-1, as htsjdk writes a VCF: every byte is a character and comes back as itself.
+        raw = run_array.COMMAND_LINE_DATE.sub(r"\1\2", raw.decode("latin-1")).encode("latin-1")
     elif path.name.endswith(".idx"):
         raw = run_array.tribble_index_masked(raw) or raw
     elif path.name.endswith(".tar.gz"):

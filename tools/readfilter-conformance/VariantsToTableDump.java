@@ -94,6 +94,11 @@ public class VariantsToTableDump {
         run(dir, "missing", input, "-F", "POS", "-F", "ZZ");
         run(dir, "missing-is-an-error", input, "-F", "POS", "-F", "ZZ",
                 "--error-if-missing-data", "true");
+        // The record in the message has its genotypes as the file wrote them until a column reads one.
+        run(dir, "missing-before-the-genotypes", input, "-ASF", "ZZ", "-GF", "GT",
+                "--error-if-missing-data", "true");
+        run(dir, "missing-after-a-count", input, "-F", "HET", "-F", "ZZ",
+                "--error-if-missing-data", "true");
         run(dir, "wildcard", input, "-F", "POS", "-F", "AS_*");
 
         // The genotype fields.

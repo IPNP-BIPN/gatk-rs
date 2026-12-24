@@ -844,16 +844,12 @@ fn annotate_jumbo_info<E: Clone + PartialEq>(
                 .collect();
             let complexity =
                 ac::annotate_with_event_maps(vc, likelihoods, &by_allele, reference_mode).map_err(
-                    |error| EngineError::Runtime {
-                        class: match error {
-                            ac::ComplexityError::NoCarrier => "java.util.NoSuchElementException",
-                            ac::ComplexityError::NullPointer => "java.lang.NullPointerException",
-                            ac::ComplexityError::NoReference => {
-                                "java.lang.IndexOutOfBoundsException"
-                            }
+                    |error| {
+                        let (class, message) = error.thrown();
+                        EngineError::Runtime {
+                            class: class.to_string(),
+                            message: message.to_string(),
                         }
-                        .to_string(),
-                        message: format!("{error:?}"),
                     },
                 )?;
             Ok(vec![

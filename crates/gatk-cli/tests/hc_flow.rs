@@ -412,6 +412,18 @@ fn the_recaller_scores_flow_reads() {
         let outcome = gatk_cli::run(&args);
         assert_eq!(outcome.status, 0, "{}: {}", args[0], outcome.stderr);
     }
+    // Without `-I`, which its parser lets out, GATK opens every other file and then has no reader.
+    let line = format!(
+        "HaplotypeBasedVariantRecaller --alleles-file-vcf {calls} --haplotypes-file-bam {haplotypes} \
+         --matrix-file-csv {} -R {reference}",
+        path("none.csv")
+    );
+    let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+    let outcome = gatk_cli::run(&args);
+    assert_eq!(outcome.status, 3, "{}", outcome.stderr);
+    let refusal = "java.lang.IndexOutOfBoundsException: Index: 0, Size: 0";
+    assert!(outcome.stderr.contains(refusal), "{}", outcome.stderr);
+    assert_eq!(std::fs::read(path("none.csv")).expect("the matrix"), b"");
     let written = std::fs::read_to_string(&matrix).expect("the matrix");
     let lines: Vec<&str> = written.lines().collect();
     assert_eq!(lines.len(), 137);

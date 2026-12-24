@@ -99,7 +99,7 @@ NORMALISATIONS = {
     "match-type-order": ("mask", "the order of CompareDuplicatesSpark's MatchType counts, a HashSet of enums"),
     "scorer-pickle": ("mask", "a scorer pickle's frames and its script's temporary-file digits"),
     "bwa-image-addresses": ("mask", "a BWA-MEM index image's pointers and structure padding"),
-    "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's or a MAF's GATKCommandLine Date"),
+    "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's, a BCF's or a MAF's GATKCommandLine Date"),
     "assembly-seconds": ("mask", "how many seconds each local assembly took, in FindBreakpointEvidenceSpark's intervals"),
     "maf-header-order": ("decode", "a MAF's `source` and `GATKCommandLine` lines put in one order when they stand as "
                                    "their hash codes say"),
@@ -109,6 +109,8 @@ NORMALISATIONS = {
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
     "md5-of-compressed": ("mask", "a block-compressed file's .md5 checked against that file's own bytes "
                                   "rather than compared, the file itself compared inflated"),
+    "md5-of-dated": ("mask", "the .md5 of a VCF whose header holds the wall clock, checked against that file's own "
+                             "bytes and then read as the digest of its text with the date masked"),
     "r-missing-skipped": ("mask", "a refusal for a missing Rscript after the outputs, read as the skipped plot (#1732)"),
     "pairhmm-log10-ulp": ("mask", "HaplotypeBasedVariantRecaller's likelihood matrix rounded to 12 decimals: "
                                   "x86-64 Java's Math.log10 and the port's (arm64 Java's fdlibm) differ by an ulp"),
@@ -116,17 +118,18 @@ NORMALISATIONS = {
                                       "and the .md5 of that VCF taken over the text so read"),
 }
 FIRED = set()
+OFF = None  # a rule left out: `tools/reports/prove_limits.py` reads GATK's runs without it to prove it
 ROW = threading.local()  # `fired`: the same for the one replayed row this thread is on, when a replay sets it
 
 
 def note(rule):
-    """Record that a declared normalisation changed something on this run."""
+    """Record that a declared normalisation changes something on this run, and say whether to apply it."""
     if rule not in NORMALISATIONS:
         raise KeyError(f"undeclared normalisation {rule!r}: declare it in NORMALISATIONS")
     FIRED.add(rule)
     if hasattr(ROW, "fired"):
         ROW.fired.add(rule)
-    return True
+    return rule != OFF
 
 
 def masks():
@@ -484,9 +487,9 @@ def read_output(out_dir, row_args=()):
         raw = path.read_bytes()
         name = path.relative_to(out_dir).as_posix()
         if path in fragments:
-            raw, name = fragments[path]
-            if name != path.relative_to(out_dir).as_posix() or path.name in ("vcfheader.vcf", "__array_schema.tdb"):
-                note("genomicsdb-names")
+            stable = fragments[path]
+            if stable[1] == name and path.name not in ("vcfheader.vcf", "__array_schema.tdb") or note("genomicsdb-names"):
+                raw, name = stable
             parts.append(f"{name}: sha256={hashlib.sha256(raw).hexdigest()} bytes={len(raw)}")
             continue
         if name.endswith(".tar.gz") and note("tar-members"):
@@ -504,16 +507,14 @@ def read_output(out_dir, row_args=()):
             continue
         if name.endswith(".idx"):
             masked = tribble_index_masked(raw)
-            if masked is not None:
-                note("tribble-mtime")
+            if masked is not None and note("tribble-mtime"):
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: TRIBBLE INDEX sha256={digest} bytes={len(raw)} (mtime masked)")
                 continue
-        if name.endswith((".data.rds", ".ggplot.rds", ".af_combined.png")):
+        if name.endswith((".data.rds", ".ggplot.rds", ".af_combined.png")) and note("r-exports-skipped"):
             # What the rewritten plot scripts add (#807), which the reference does not write: the
             # exports, whose numbers suite `r-plots` measures against the reference's own traced
             # ones, and AlleleFrequencyQC's combined figure. The same list as r_plots_end_to_end.rs.
-            note("r-exports-skipped")
             continue
         if name.endswith((".vcf.gz", ".vcf.bgz")) and raw[:2] == b"\x1f\x8b":
             # A block compressed VCF whose header holds the run's wall clock: its blocks cannot be
@@ -529,17 +530,15 @@ def read_output(out_dir, row_args=()):
         if name.endswith(".pdf") and raw[:5] == b"%PDF-" and note("pdf-shape"):
             parts.append(f"{name}: {pdf_shape(raw)}")
             continue
-        if name.endswith(".scorer.pkl"):
+        if name.endswith(".scorer.pkl") and note("scorer-pickle"):
             # The masked length: the script's random digits are not always the same count.
             masked = scorer_masked(raw)
-            note("scorer-pickle")
             digest = hashlib.sha256(masked).hexdigest()
             parts.append(f"{name}: SCORER sha256={digest} bytes={len(masked)} (frames and the script's digits masked)")
             continue
         if name.endswith(".img"):
             masked = bwa_image_masked(raw)
-            if masked is not None:
-                note("bwa-image-addresses")
+            if masked is not None and note("bwa-image-addresses"):
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)")
                 continue
@@ -548,6 +547,9 @@ def read_output(out_dir, row_args=()):
             continue
         if name == likelihood_matrix(row_args) and note("pairhmm-log10-ulp"):
             parts.append(f"{name}: {log10_ulp_rounded(raw.decode('utf-8'))}")
+            continue
+        if name.endswith(".md5") and md5_of_dated(path, raw) is not None and note("md5-of-dated"):
+            parts.append(f"{name}: {md5_of_dated(path, raw)}")
             continue
         if name.endswith(".md5") and as_mq_md5(path, raw) is not None and note("as-mq-missing-element"):
             parts.append(f"{name}: {as_mq_md5(path, raw)}")
@@ -562,9 +564,22 @@ def read_output(out_dir, row_args=()):
             text = without_start_time(raw.decode("utf-8"))
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
         except UnicodeDecodeError:
+            masked = bcf_without_date(raw)
+            if masked != raw and note("start-time"):
+                parts.append(f"{name}: BCF sha256={hashlib.sha256(masked).hexdigest()} (command line date masked)")
+                continue
             digest = hashlib.sha256(raw).hexdigest()
             parts.append(f"{name}: BINARY sha256={digest} bytes={len(raw)}")
     return "\n".join(parts)
+
+
+def bcf_without_date(raw):
+    """A BCF's bytes with its command line's date out, and out of the header's length; others as they are."""
+    if raw[:3] != b"BCF":
+        return raw
+    end = 9 + int.from_bytes(raw[5:9], "little")
+    header = COMMAND_LINE_DATE.sub(r"\1\2", raw[9:end].decode("latin-1")).encode("latin-1")
+    return raw[:5] + len(header).to_bytes(4, "little") + header + raw[end:]
 
 
 AS_MQ = re.compile(rb"(?m)^((?:[^#\t\n][^\t\n]*\t)(?:[^\t\n]*\t){6}(?:[^\t\n]*;)?AS_MQ=)([0-9.,NaInfity-]*)(?=[;\t\n])")
@@ -595,6 +610,28 @@ def as_mq_md5(path, raw):
     if filled == body or raw[:32] != hashlib.md5(body).hexdigest().encode():
         return None
     return hashlib.md5(filled).hexdigest() + raw[32:].decode("utf-8", "replace")
+
+
+def md5_of_dated(path, raw):
+    """The `.md5` of a plain VCF whose header holds a command line's date, as the digest of what
+    `start-time` leaves of that VCF, or None.
+
+    So two of them agree where the files beside them do. None too for a VCF without a date, and for
+    what is not the digest of the file beside it, a fault on either side: both are compared as written.
+    """
+    hashed = path.with_name(path.name[: -len(".md5")])
+    if not hashed.is_file():
+        return None
+    body = hashed.read_bytes()
+    if not body.startswith(b"##fileformat=VCF") or raw[:32] != hashlib.md5(body).hexdigest().encode():
+        return None
+    if not COMMAND_LINE_DATE.search(body.decode("utf-8", "replace")):
+        return None
+    if as_mq_filled(body) != body and note("as-mq-missing-element"):
+        body = as_mq_filled(body)
+    text = body.decode("utf-8", "replace")
+    digest = hashlib.md5(COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", text).encode()).hexdigest()
+    return f"{digest}{raw[32:].decode('utf-8', 'replace')} (command line date masked)"
 
 
 BGZF_MAGIC = b"\x1f\x8b\x08\x04"
@@ -900,9 +937,7 @@ def tribble_index_masked(raw):
 
 def identity_hashes_masked(name, text):
     masked = _identity_hashes_masked(name, text)
-    if masked != text:
-        note("identity-hashes")
-    return masked
+    return masked if masked != text and note("identity-hashes") else text
 
 
 def _identity_hashes_masked(name, text):
@@ -1044,9 +1079,8 @@ def tar_gz_members(raw):
             text = f"BINARY sha256={hashlib.sha256(content).hexdigest()} bytes={len(content)}"
         if member.name.endswith(".alt_histogram"):
             sorted_text = histogram_columns_sorted(text)
-            if sorted_text != text:
-                note("histogram-columns")
-            text = sorted_text
+            if sorted_text != text and note("histogram-columns"):
+                text = sorted_text
         rendered.append(f"[{member.name}: {text}]")
     return "TAR.GZ " + " ".join(rendered)
 
@@ -1433,12 +1467,10 @@ def without_start_time(text):
     masked = STARTED_ON.sub("# Started on: <start time>", text)
     masked = COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", masked)
     masked = MAF_DATE.sub(r"\g<1><date>\g<2>", masked)
-    if masked != text:
-        note("start-time")
-    timed = ASSEMBLY_SECONDS.sub(r"\1<seconds>\2", masked)
-    if timed != masked:
-        note("assembly-seconds")
-    return timed
+    if masked != text and note("start-time"):
+        text = masked
+    timed = ASSEMBLY_SECONDS.sub(r"\1<seconds>\2", text)
+    return timed if timed != text and note("assembly-seconds") else text
 
 
 # log4j's `%d{HH:mm:ss.SSS}` at the head of a GATK log line.
@@ -1492,20 +1524,24 @@ def error_line_masked(line, picard=False):
     ):
         if applies:
             masked = pattern.sub(replacement, line)
-            if masked != line:
-                note(rule)
-            line = masked
+            if masked != line and note(rule):
+                line = masked
     return line
 
 
-def port_program(binary, tool):
+def in_the_broads_image(tool, image=None):
+    """Whether the port's side runs in the Broad's image, as the reference's does."""
+    return past_the_interpreter(tool) == "python" or image == "broad"
+
+
+def port_program(binary, tool, image=None):
     """How the port is called in the container `run_port` gives the tool: the Broad's glibc is older
     than the one the binary is linked against, so there the pinned image's loader starts it."""
-    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if past_the_interpreter(tool) == "python" else ""
+    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if in_the_broads_image(tool, image) else ""
     return f"{loader}/work/port-binary/{Path(binary).name}"
 
 
-def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
+def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=(), setup="", image=None):
     """Run the port binary on the same row, IN THE CONTAINER, at the same paths.
 
     Not on the host, and the reason is the output itself: a Tribble index records the file it was
@@ -1526,10 +1562,10 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     binary = Path(binary).resolve()
     copies, row_args = writable_copies(tool, row_args)
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
-    python = past_the_interpreter(tool) == "python"
-    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{port_program(binary, tool)} {tool} {cli}"
+    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{port_program(binary, tool, image)} {tool} {cli}"
+    in_broad = in_the_broads_image(tool, image)
     broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else IMAGE, command]
-    if python:
+    if in_broad:
         broad = [
             "-v", f"{port_glibc(workdir)}:/work/glibc:ro",
             "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}", "--entrypoint", "sh",
@@ -1604,9 +1640,8 @@ def match_types_sorted(stdout):
     for at, line in enumerate(lines):
         block = lines[at + 1 : at + 1 + len(MATCH_TYPES)]
         if line == "#" * 30 and {entry.split(": ")[0] for entry in block} == MATCH_TYPES:
-            if block != sorted(block):
-                note("match-type-order")
-            lines[at + 1 : at + 1 + len(MATCH_TYPES)] = sorted(block)
+            if block != sorted(block) and note("match-type-order"):
+                lines[at + 1 : at + 1 + len(MATCH_TYPES)] = sorted(block)
     return "\n".join(lines)
 
 

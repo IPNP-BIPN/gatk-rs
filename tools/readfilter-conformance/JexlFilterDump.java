@@ -239,6 +239,15 @@ public class JexlFilterDump {
         return values;
     }
 
+    /** JexlException.parserError cuts the text at the error's column, and throws where that is past its end. */
+    static String messageOf(final Exception e) {
+        try {
+            return String.valueOf(e.getMessage());
+        } catch (final StringIndexOutOfBoundsException unsaid) {
+            return "getMessage throws " + unsaid;
+        }
+    }
+
     static void probeEngine(final String expression, final Map<String, Object> values) {
         String outcome;
         try {
@@ -247,8 +256,7 @@ public class JexlFilterDump {
             outcome = value == null ? "ok:null" : "ok:" + value.getClass().getSimpleName() + ":"
                     + (value.getClass().isArray() ? "" : value);
         } catch (final Exception e) {
-            outcome = "E:" + e.getClass().getName() + ": " + String.valueOf(e.getMessage())
-                    .replace("\n", "\\n");
+            outcome = "E:" + e.getClass().getName() + ": " + messageOf(e).replace("\n", "\\n");
         }
         System.out.printf("expr\t%s\t%s%n", expression, outcome);
     }

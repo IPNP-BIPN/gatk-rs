@@ -61,8 +61,10 @@ impl Default for Arguments {
 /// The default is the LEGACY type: the rank is `p/100 * (n + 1)`, a rank below one is the
 /// minimum, a rank at or above `n` is the maximum, and anything between is interpolated linearly
 /// between the two neighbouring order statistics. It is NOT the type most other libraries use.
+/// `NaN`s are left out (`NaNStrategy.REMOVED`): the only sample of a panel is divided by itself, so
+/// each of its zeros is one.
 pub fn percentile(values: &[f64], p: f64) -> f64 {
-    let mut sorted: Vec<f64> = values.to_vec();
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| !v.is_nan()).collect();
     sorted.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
     let n = sorted.len();
     if n == 0 {
