@@ -149,7 +149,10 @@ impl FromIterator<(String, i32, i32)> for Mask {
     fn from_iter<I: IntoIterator<Item = (String, i32, i32)>>(features: I) -> Self {
         let mut contigs: std::collections::HashMap<String, Vec<(i32, i32)>> = Default::default();
         for (contig, start, stop) in features {
-            contigs.entry(contig).or_default().push((start, stop));
+            // `FeatureCache` keeps a feature that starts where the query does, whatever its stop:
+            // a BED line of no length stops a base before it starts.
+            let span = (start, stop.max(start));
+            contigs.entry(contig).or_default().push(span);
         }
         for spans in contigs.values_mut() {
             spans.sort_unstable();
@@ -592,6 +595,15 @@ mod tests {
             Some(vec!["OldFilter".to_string(), "LowQD".to_string()])
         );
         assert_eq!(rendered_filters(&kept[0]), "LowQD;OldFilter");
+    }
+
+    /// GATK masks the record at 101 with the BED line `1 100 100`.
+    #[test]
+    fn a_feature_of_no_length_masks_the_base_it_starts_at() {
+        let contig = record(1, true, &[], None).contig;
+        let mask: Mask = [(contig, 101, 100)].into_iter().collect();
+        let masked = [100, 101, 102].map(|at| mask.overlaps(&record(at, true, &[], None), 0));
+        assert_eq!(masked, [false, true, false]);
     }
 
     /// The scan the index replaced: every record, for every SNP.

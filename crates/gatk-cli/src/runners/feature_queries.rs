@@ -698,7 +698,8 @@ impl FeatureQueries {
         Ok(near.filter(|record| !before(record)).collect())
     }
 
-    /// The spans of the features overlapping `contig:start-end`.
+    /// The spans of the features overlapping `contig:start-end`, with those the cache holds that
+    /// start there and stop before.
     pub(super) fn over(
         &mut self,
         contig: &str,
@@ -709,7 +710,7 @@ impl FeatureQueries {
         self.found.drain(..self.last);
         self.last = 0;
         Ok((self.found.iter())
-            .filter(|(name, from, to)| name == contig && *from <= end && start <= *to)
+            .filter(|(name, from, to)| name == contig && *from <= end && start <= *to.max(from))
             .map(|(_, from, to)| (*from, *to))
             .collect())
     }
